@@ -4,181 +4,322 @@
 import AVFoundation
 import CloudKit
 import Combine
-import os.log
+import CoreLocation
+import os
 import UIKit
+import UserNotifications
 
-class RootViewController: UIViewController {
+final class RootViewController: UIViewController {
     private var cancellables = Set<AnyCancellable>()
+    private var didPresentOnboarding = false
+    private var isTransitioningPresentation = false
+
     lazy var onboarding: UINavigationController = {
-        let c = UINavigationController(rootViewController: onboardingICloud)
-        c.navigationBar.prefersLargeTitles = true
-        c.modalPresentationStyle = .fullScreen
-        return c
+        let navigation = UINavigationController(rootViewController: onboardingICloud)
+        navigation.setNavigationBarHidden(true, animated: false)
+        navigation.delegate = self
+        navigation.modalTransitionStyle = .crossDissolve
+        navigation.modalPresentationStyle = .fullScreen
+        return navigation
     }()
 
     // MARK: - Onboarding
 
     lazy var onboardingICloud: OnboardingViewController = {
-        OnboardingViewController(title: L10n.titleIcloud,
-                                 image: UIImage(systemName: "icloud.fill"),
-                                 description: L10n.bodyIcloudUse,
-                                 buttonText: L10n.promptAuthorization,
-                                 valueAction: { [unowned self] controller in
-
-                                     CKContainer.default().requestApplicationPermission(.userDiscoverability) { status, error in
-                                         switch error {
-                                         case let .some(error):
-                                             os_log("%@", log: .cloudKit, type: .error, error.localizedDescription)
-                                             controller.show(error: error.localizedDescription)
-                                         case .none: break
-                                         }
-
-                                         switch status {
-                                         case .granted:
-                                             DispatchQueue.main.async {
-                                                 CKContainer.default().currentUser()
-                                                 self.onboarding.pushViewController(self.onboardingCamera, animated: true)
-                                             }
-                                         case .couldNotComplete, .denied, .initialState:
-                                             self.openSettings()
-                                        @unknown default: os_log("Unknown applicatoin permissions", log: .cloudKit, type: .error)
-                                         }
-                                     }
-        })
+        OnboardingViewController(
+            step: .iCloud,
+            title: L10n.onboardingIcloud,
+            image: UIImage(systemName: "icloud.fill"),
+            description: L10n.onboardingIcloudBody,
+            buttonText: L10n.onboardingContinue,
+            valueAction: { [weak self] controller in
+                guard let self else { return }
+                controller.show(error: nil)
+                controller.setLoading(true)
+                Task { @MainActor in
+                    defer { controller.setLoading(false) }
+                    do {
+                        let container = CKContainer.default()
+                        let permission = try await container.requestApplicationPermission(.userDiscoverability)
+                        guard permission == .granted else {
+                            self.openAppSettings()
+                            return
+                        }
+                        container.currentUser()
+                        await self.advance(after: .iCloud)
+                    } catch {
+                        os_log("%@", log: .cloudKit, type: .error, error.localizedDescription)
+                        controller.show(error: error.localizedDescription)
+                    }
+                }
+            }
+        )
     }()
 
     lazy var onboardingCamera: OnboardingViewController = {
-        OnboardingViewController(title: L10n.titleCamera,
-                                 image: UIImage(systemName: "camera.fill"),
-                                 description: L10n.bodyCameraUse,
-                                 buttonText: L10n.promptAuthorization,
-                                 valueAction: { [unowned self] _ in
-
-                                     AVCaptureDevice.requestAccess(for: .video) { granted in
-                                         switch granted {
-                                         case true:
-                                             DispatchQueue.main.async {
-                                                 self.onboarding.pushViewController(self.onboardingMicrophone, animated: true)
-                                             }
-                                         case false: self.openSettings()
-                                         }
-                                     }
-        })
+        OnboardingViewController(
+            step: .camera,
+            title: L10n.onboardingCamera,
+            image: UIImage(systemName: "camera.fill"),
+            description: L10n.bodyCameraUse,
+            buttonText: L10n.onboardingAllowCamera,
+            valueAction: { [weak self] controller in
+                guard let self else { return }
+                controller.show(error: nil)
+                // On Simulator without camera hardware, continue onboarding cleanly.
+                guard AVCaptureDevice.default(for: .video) != nil else {
+                    Task { @MainActor in await self.advance(after: .camera) }
+                    return
+                }
+                switch AVCaptureDevice.authorizationStatus(for: .video) {
+                case .authorized:
+                    Task { @MainActor in await self.advance(after: .camera) }
+                case .denied, .restricted:
+                    controller.show(error: "Camera access is disabled. Enable Camera for TapSnap in Settings, then return here.")
+                    controller.setButtonTitle(L10n.onboardingSettings)
+                    self.openAppSettings()
+                case .notDetermined:
+                    controller.setLoading(true)
+                    Task { @MainActor in
+                        defer { controller.setLoading(false) }
+                        let granted = await AVCaptureDevice.requestAccess(for: .video)
+                        if granted {
+                            await self.advance(after: .camera)
+                        } else {
+                            controller.show(error: "Camera access is required to capture taps. Tap below to enable it in Settings.")
+                            controller.setButtonTitle(L10n.onboardingSettings)
+                        }
+                    }
+                @unknown default:
+                    Task { @MainActor in await self.advance(after: .camera) }
+                }
+            }
+        )
     }()
 
     lazy var onboardingMicrophone: OnboardingViewController = {
-        OnboardingViewController(title: L10n.titleMicrophone,
-                                 image: UIImage(systemName: "mic.fill"),
-                                 description: L10n.bodyMicrophoneUse,
-                                 buttonText: L10n.promptAuthorization,
-                                 valueAction: { [unowned self] _ in
-
-                                     AVCaptureDevice.requestAccess(for: .audio) { granted in
-                                         switch granted {
-                                         case true:
-                                             DispatchQueue.main.async {
-                                                 self.onboarding.pushViewController(self.onboardingNotifications, animated: true)
-                                             }
-                                         case false: self.openSettings()
-                                         }
-                                     }
-        })
+        OnboardingViewController(
+            step: .microphone,
+            title: L10n.onboardingMicrophone,
+            image: UIImage(systemName: "mic.fill"),
+            description: L10n.bodyMicrophoneUse,
+            buttonText: L10n.onboardingAllowMicrophone,
+            valueAction: { [weak self] controller in
+                guard let self else { return }
+                controller.show(error: nil)
+                guard AVCaptureDevice.default(for: .audio) != nil else {
+                    Task { @MainActor in await self.advance(after: .microphone) }
+                    return
+                }
+                switch AVCaptureDevice.authorizationStatus(for: .audio) {
+                case .authorized:
+                    Task { @MainActor in await self.advance(after: .microphone) }
+                case .denied, .restricted:
+                    controller.show(error: "Microphone access is disabled. Enable Microphone for TapSnap in Settings, then return here.")
+                    controller.setButtonTitle(L10n.onboardingSettings)
+                    self.openAppSettings()
+                case .notDetermined:
+                    controller.setLoading(true)
+                    Task { @MainActor in
+                        defer { controller.setLoading(false) }
+                        let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                        if granted {
+                            await self.advance(after: .microphone)
+                        } else {
+                            controller.show(error: "Microphone access is required to record audio with video taps. Tap below to enable it in Settings.")
+                            controller.setButtonTitle(L10n.onboardingSettings)
+                        }
+                    }
+                @unknown default:
+                    Task { @MainActor in await self.advance(after: .microphone) }
+                }
+            }
+        )
     }()
 
     lazy var onboardingNotifications: OnboardingViewController = {
-        OnboardingViewController(title: L10n.titleNotifications,
-                                 image: UIImage(systemName: "app.badge.fill"),
-                                 description: L10n.bodyNotificationsUse,
-                                 buttonText: L10n.promptAuthorization,
-                                 valueAction: { [unowned self] _ in
-
-                                     UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, error in
-                                         switch error {
-                                         case let .some(error): os_log("%@", log: .cloudKit, type: .error, error.localizedDescription)
-                                         case .none: break
-                                         }
-
-                                         DispatchQueue.main.async {
-                                             self.onboarding.pushViewController(self.onboardingLocation, animated: true)
-                                         }
-                                     }
-        })
+        OnboardingViewController(
+            step: .notifications,
+            title: L10n.onboardingNotifications,
+            image: UIImage(systemName: "bell.fill"),
+            description: L10n.bodyNotificationsUse,
+            buttonText: L10n.onboardingAllowNotifications,
+            secondaryButtonText: L10n.onboardingNotNow,
+            valueAction: { [weak self] controller in
+                guard let self else { return }
+                controller.setLoading(true)
+                Task { @MainActor in
+                    defer { controller.setLoading(false) }
+                    do {
+                        _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+                    } catch {
+                        os_log("%@", log: .userNotification, type: .error, error.localizedDescription)
+                    }
+                    await self.advance(after: .notifications)
+                }
+            },
+            secondaryAction: { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor in
+                    await self.advance(after: .notifications)
+                }
+            }
+        )
     }()
 
     lazy var onboardingLocation: OnboardingViewController = {
-        OnboardingViewController(title: L10n.titleLocation,
-                                 image: UIImage(systemName: "location.fill"),
-                                 description: L10n.bodyLocationUse,
-                                 buttonText: L10n.promptAuthorization,
-                                 valueAction: { [unowned self] _ in
-                                     Current.locationManager.requestWhenInUseAuthorization()
-
-        })
+        OnboardingViewController(
+            step: .location,
+            title: L10n.onboardingLocation,
+            image: UIImage(systemName: "mappin.and.ellipse"),
+            description: L10n.bodyLocationUse,
+            buttonText: L10n.onboardingAllowLocation,
+            secondaryButtonText: L10n.onboardingNotNow,
+            valueAction: { [weak self] controller in
+                guard let self else { return }
+                let status = Current.locationManager.authorizationStatus
+                if status == .notDetermined {
+                    controller.setLoading(true)
+                    Current.locationManager.requestWhenInUseAuthorization()
+                } else {
+                    self.completeOnboarding()
+                }
+            },
+            secondaryAction: { [weak self] _ in
+                self?.completeOnboarding()
+            }
+        )
     }()
 
     // MARK: - Lifecycle
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        view.backgroundColor = .systemBackground
         bootstrap()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        switch UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete) {
-        case false: present(onboarding, animated: true, completion: nil)
-        case true: CKContainer.default().currentUser()
+        guard !isTransitioningPresentation, presentedViewController == nil else { return }
+        if UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete) {
+            CKContainer.default().currentUser()
+        } else if !didPresentOnboarding {
+            didPresentOnboarding = true
+            present(onboarding, animated: false)
         }
     }
 
     // MARK: - Private
 
+    private func advance(after step: OnboardingStep) async {
+        for candidate in OnboardingStep.allCases.dropFirst(step.rawValue + 1) {
+            if await needsPrompt(for: candidate) {
+                pushOnboardingController(controller(for: candidate))
+                return
+            }
+        }
+        completeOnboarding()
+    }
+
+    private func needsPrompt(for step: OnboardingStep) async -> Bool {
+        switch step {
+        case .iCloud:
+            return true
+        case .camera:
+            guard AVCaptureDevice.default(for: .video) != nil else { return false }
+            return AVCaptureDevice.authorizationStatus(for: .video) != .authorized
+        case .microphone:
+            guard AVCaptureDevice.default(for: .audio) != nil else { return false }
+            return AVCaptureDevice.authorizationStatus(for: .audio) != .authorized
+        case .notifications:
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            return settings.authorizationStatus == .notDetermined
+        case .location:
+            return Current.locationManager.authorizationStatus == .notDetermined
+        }
+    }
+
+    private func controller(for step: OnboardingStep) -> OnboardingViewController {
+        switch step {
+        case .iCloud: return onboardingICloud
+        case .camera: return onboardingCamera
+        case .microphone: return onboardingMicrophone
+        case .notifications: return onboardingNotifications
+        case .location: return onboardingLocation
+        }
+    }
+
+    private func pushOnboardingController(_ next: OnboardingViewController) {
+        guard !onboarding.viewControllers.contains(next) else { return }
+        onboarding.pushViewController(next, animated: true)
+    }
+
+    private func completeOnboarding() {
+        onboardingLocation.setLoading(false)
+        UserDefaults.standard.set(true, forKey: Constant.isOnboardingComplete)
+        guard !isTransitioningPresentation else { return }
+        if presentedViewController === onboarding {
+            isTransitioningPresentation = true
+            onboarding.dismiss(animated: true) { [weak self] in
+                guard let self else { return }
+                self.isTransitioningPresentation = false
+                self.login()
+            }
+        } else {
+            login()
+        }
+    }
+
     private func login() {
-        DispatchQueue.main.async {
-            switch self.presentedViewController {
-            case let .some(presented):
-                switch presented {
-                case is LoggedInViewController: break
-                default: presented.dismiss(animated: true,
-                                           completion: { self.showLogin() })
-                }
-            case .none:
+        guard !isTransitioningPresentation else { return }
+        switch presentedViewController {
+        case is LoggedInViewController:
+            break
+        case let .some(presented):
+            isTransitioningPresentation = true
+            presented.dismiss(animated: true) { [weak self] in
+                guard let self else { return }
+                self.isTransitioningPresentation = false
                 self.showLogin()
             }
+        case .none:
+            showLogin()
         }
     }
 
     private func logout() {
-        DispatchQueue.main.async {
-            switch self.presentedViewController {
-            case let .some(presented):
-                switch presented {
-                case is LoggedOutViewController: break
-                default: presented.dismiss(animated: true,
-                                           completion: { self.showLogout() })
-                }
-            case .none:
+        guard !isTransitioningPresentation else { return }
+        switch presentedViewController {
+        case is LoggedOutViewController:
+            break
+        case let .some(presented):
+            isTransitioningPresentation = true
+            presented.dismiss(animated: true) { [weak self] in
+                guard let self else { return }
+                self.isTransitioningPresentation = false
                 self.showLogout()
             }
+        case .none:
+            showLogout()
         }
     }
 
     private func showLogin() {
         let loggedIn = LoggedInViewController()
         loggedIn.modalPresentationStyle = .fullScreen
-        present(loggedIn, animated: false, completion: nil)
+        present(loggedIn, animated: false)
     }
 
     private func showLogout() {
         let loggedOut = LoggedOutViewController()
         loggedOut.modalPresentationStyle = .fullScreen
-        present(loggedOut, animated: true, completion: nil)
+        present(loggedOut, animated: true)
     }
 
-    private func openSettings() {
-        DispatchQueue.main.async {
-            UIApplication.shared.open(URL(string: "App-Prefs:root=General")!, options: [:], completionHandler: nil)
-        }
+    private func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
     }
 }
 
@@ -189,26 +330,43 @@ extension RootViewController: ViewBootstrappable {
         Current.currentLocationAuthorizationSubject
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
-            .sink { status in
-                switch status {
-                case .authorizedWhenInUse:
-                    UserDefaults.standard.set(true, forKey: Constant.isOnboardingComplete)
-                    self.onboarding.dismiss(animated: true) {
-                        self.login()
-                    }
-                default: break
+            .sink { [weak self] status in
+                guard let self,
+                      !UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete),
+                      self.onboarding.topViewController === self.onboardingLocation else {
+                    return
                 }
-            }.store(in: &cancellables)
+                switch status {
+                case .authorizedWhenInUse, .authorizedAlways, .denied, .restricted:
+                    self.completeOnboarding()
+                case .notDetermined:
+                    break
+                @unknown default:
+                    self.completeOnboarding()
+                }
+            }
+            .store(in: &cancellables)
 
         Current.cloudKitUserSubject
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
-            .sink { record in
-                guard UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete) else { return }
-                switch record {
-                case .some: self.login()
-                case .none: self.logout()
+            .sink { [weak self] record in
+                guard let self, UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete) else { return }
+                if record != nil {
+                    self.login()
+                } else {
+                    self.logout()
                 }
-            }.store(in: &cancellables)
+            }
+            .store(in: &cancellables)
+    }
+}
+
+extension RootViewController: UINavigationControllerDelegate {
+    func navigationController(_: UINavigationController,
+                              animationControllerFor operation: UINavigationController.Operation,
+                              from _: UIViewController,
+                              to _: UIViewController) -> UIViewControllerAnimatedTransitioning? {
+        operation == .push ? OnboardingTransition() : nil
     }
 }

@@ -59,6 +59,7 @@
 		ED82F23B2468DF64005070E7 /* RootViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BC2468DF64005070E7 /* RootViewController.swift */; };
 		ED82F23C2468DF64005070E7 /* LoggedOutViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BE2468DF64005070E7 /* LoggedOutViewController.swift */; };
 		ED82F23D2468DF64005070E7 /* OnboardingViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */; };
+		820DA54C317E84A300DDBD4B /* OnboardingPhotoStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = 820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */; };
 		ED82F23E2468DF64005070E7 /* LoggedInViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C12468DF64005070E7 /* LoggedInViewController.swift */; };
 		ED82F23F2468DF64005070E7 /* SubscriptionValueViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C32468DF64005070E7 /* SubscriptionValueViewController.swift */; };
 		ED82F2402468DF64005070E7 /* SubscriptionViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C42468DF64005070E7 /* SubscriptionViewController.swift */; };
@@ -117,7 +118,18 @@
 		ED82F2752468DF64005070E7 /* MenuViewController+UITableViewDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F20D2468DF64005070E7 /* MenuViewController+UITableViewDelegate.swift */; };
 		EDBDACC1247DD6F500A3F4F1 /* GroupHeaderCollectionReusableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDBDACC0247DD6F500A3F4F1 /* GroupHeaderCollectionReusableView.swift */; };
 		EDBDACC3247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDBDACC2247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift */; };
+		AA1122334455667788990001 /* TapsnapTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1122334455667788990002 /* TapsnapTests.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		AA1122334455667788990003 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = D0BD78D46161BCEF6F917A8C /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9495FDBD704DC879B6B218A9;
+			remoteInfo = Tapsnap;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
 		1C91A7E84958BFD9517292B6 /* Tapsnap.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Tapsnap.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -175,6 +187,7 @@
 		ED82F1BC2468DF64005070E7 /* RootViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RootViewController.swift; sourceTree = "<group>"; };
 		ED82F1BE2468DF64005070E7 /* LoggedOutViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LoggedOutViewController.swift; sourceTree = "<group>"; };
 		ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnboardingViewController.swift; sourceTree = "<group>"; };
+		820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnboardingPhotoStack.swift; sourceTree = "<group>"; };
 		ED82F1C12468DF64005070E7 /* LoggedInViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LoggedInViewController.swift; sourceTree = "<group>"; };
 		ED82F1C32468DF64005070E7 /* SubscriptionValueViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SubscriptionValueViewController.swift; sourceTree = "<group>"; };
 		ED82F1C42468DF64005070E7 /* SubscriptionViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SubscriptionViewController.swift; sourceTree = "<group>"; };
@@ -233,6 +246,8 @@
 		ED82F20D2468DF64005070E7 /* MenuViewController+UITableViewDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "MenuViewController+UITableViewDelegate.swift"; sourceTree = "<group>"; };
 		EDBDACC0247DD6F500A3F4F1 /* GroupHeaderCollectionReusableView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupHeaderCollectionReusableView.swift; sourceTree = "<group>"; };
 		EDBDACC2247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "UICollectionReusableView+Extensions.swift"; sourceTree = "<group>"; };
+		AA1122334455667788990002 /* TapsnapTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = TapsnapTests.swift; sourceTree = "<group>"; };
+		AA1122334455667788990004 /* TapsnapTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = TapsnapTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -241,6 +256,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				ED28B8412420987700B9C7A3 /* CloudKit.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA1122334455667788990005 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -261,6 +283,7 @@
 		6803BFD8A97340E540815774 = {
 			isa = PBXGroup;
 			children = (
+				AA1122334455667788990006 /* TapsnapTests */,
 				5A6F49659D49014364C59390 /* Tapsnap */,
 				832B0EE083BC0F4BCBBF460A /* Products */,
 				ED28B83F2420987700B9C7A3 /* Frameworks */,
@@ -270,6 +293,7 @@
 		832B0EE083BC0F4BCBBF460A /* Products */ = {
 			isa = PBXGroup;
 			children = (
+				AA1122334455667788990004 /* TapsnapTests.xctest */,
 				1C91A7E84958BFD9517292B6 /* Tapsnap.app */,
 			);
 			name = Products;
@@ -433,6 +457,7 @@
 				ED82F1BC2468DF64005070E7 /* RootViewController.swift */,
 				ED82F1BD2468DF64005070E7 /* LoggedOut */,
 				ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */,
+				820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */,
 				ED82F1C02468DF64005070E7 /* LoggedIn */,
 			);
 			path = Root;
@@ -686,6 +711,14 @@
 			path = Manager;
 			sourceTree = "<group>";
 		};
+		AA1122334455667788990006 /* TapsnapTests */ = {
+			isa = PBXGroup;
+			children = (
+				AA1122334455667788990002 /* TapsnapTests.swift */,
+			);
+			path = TapsnapTests;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -707,6 +740,25 @@
 			productName = Tapsnap;
 			productReference = 1C91A7E84958BFD9517292B6 /* Tapsnap.app */;
 			productType = "com.apple.product-type.application";
+		};
+		D714C02D509E7AC733447861 /* TapsnapTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA1122334455667788990007 /* Build configuration list for PBXNativeTarget "TapsnapTests" */;
+			buildPhases = (
+				AA1122334455667788990008 /* Sources */,
+				AA1122334455667788990005 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AA1122334455667788990009 /* PBXTargetDependency */,
+			);
+			name = TapsnapTests;
+			packageProductDependencies = (
+			);
+			productName = TapsnapTests;
+			productReference = AA1122334455667788990004 /* TapsnapTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
 		};
 /* End PBXNativeTarget section */
 
@@ -730,6 +782,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+				D714C02D509E7AC733447861 /* TapsnapTests */,
 				9495FDBD704DC879B6B218A9 /* Tapsnap */,
 			);
 		};
@@ -829,6 +882,7 @@
 				ED82F21F2468DF64005070E7 /* CAAnimationGroup+Extensions.swift in Sources */,
 				ED82F24C2468DF64005070E7 /* KeyboardAccessoryView.swift in Sources */,
 				ED82F23D2468DF64005070E7 /* OnboardingViewController.swift in Sources */,
+				820DA54C317E84A300DDBD4B /* OnboardingPhotoStack.swift in Sources */,
 				ED82F2542468DF64005070E7 /* SearchContactsViewController+UISearchControllerDelegate.swift in Sources */,
 				ED82F2492468DF64005070E7 /* CameraViewController.swift in Sources */,
 				ED82F23B2468DF64005070E7 /* RootViewController.swift in Sources */,
@@ -862,7 +916,23 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA1122334455667788990008 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1122334455667788990001 /* TapsnapTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AA1122334455667788990009 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9495FDBD704DC879B6B218A9 /* Tapsnap */;
+			targetProxy = AA1122334455667788990003 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin PBXVariantGroup section */
 		CBB92E046CD027936FF1AB84 /* LaunchScreen.storyboard */ = {
@@ -1028,6 +1098,48 @@
 			};
 			name = Release;
 		};
+		AA112233445566778899000A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.tapsnap.tap.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Tapsnap.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Tapsnap";
+			};
+			name = Debug;
+		};
+		AA112233445566778899000B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.tapsnap.tap.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Tapsnap.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Tapsnap";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1048,6 +1160,15 @@
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = "";
+		};
+		AA1122334455667788990007 /* Build configuration list for PBXNativeTarget "TapsnapTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA112233445566778899000A /* Debug */,
+				AA112233445566778899000B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
 	};

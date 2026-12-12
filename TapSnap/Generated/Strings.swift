@@ -11,21 +11,21 @@ import Foundation
 // swiftlint:disable explicit_type_interface function_parameter_count identifier_name line_length
 // swiftlint:disable nesting type_body_length type_name
 internal enum L10n {
-  /// Tapsnap is a video and photo app and uses your camera to create videos and photos.
+  /// Tap a group to send a photo. Press and hold to record a video.
   internal static let bodyCameraUse = L10n.tr("Localizable", "body_camera_use")
   /// Type the word "CONFIRM" in caps to confirm group deletion
   internal static let bodyDeleteGroup = L10n.tr("Localizable", "body_delete_group")
   /// Tapsnap uses your iCloud Apple ID account as your account. You will not be able to use Tapsnap without an iCloud account.
   internal static let bodyIcloudUse = L10n.tr("Localizable", "body_icloud_use")
-  /// Tapsnap can share your location with your taps.
+  /// Share your location with friends when you send a photo or video.
   internal static let bodyLocationUse = L10n.tr("Localizable", "body_location_use")
-  /// Tapsnap uses your microphone to record your voice and audio for your video taps.
+  /// Use your microphone to record sound with your videos.
   internal static let bodyMicrophoneUse = L10n.tr("Localizable", "body_microphone_use")
   /// Enter a name for your new group
   internal static let bodyNewGroup = L10n.tr("Localizable", "body_new_group")
   /// You are currently not connected to the Internet, please connect to cellular or Wi-Fi.
   internal static let bodyNoConnectivity = L10n.tr("Localizable", "body_no_connectivity")
-  /// Tapsnap can alert you whenever new messages are available.
+  /// Get notified when a friend sends you a photo or video.
   internal static let bodyNotificationsUse = L10n.tr("Localizable", "body_notifications_use")
   /// Type "RESET KEYS" Reset public and private keys
   internal static let bodyResetKeys = L10n.tr("Localizable", "body_reset_keys")
@@ -55,6 +55,36 @@ internal enum L10n {
   }
   /// Member
   internal static let memberGroups = L10n.tr("Localizable", "member_groups")
+  /// Allow Camera
+  internal static let onboardingAllowCamera = L10n.tr("Localizable", "onboarding_allow_camera")
+  /// Allow Location
+  internal static let onboardingAllowLocation = L10n.tr("Localizable", "onboarding_allow_location")
+  /// Allow Microphone
+  internal static let onboardingAllowMicrophone = L10n.tr("Localizable", "onboarding_allow_microphone")
+  /// Allow Notifications
+  internal static let onboardingAllowNotifications = L10n.tr("Localizable", "onboarding_allow_notifications")
+  /// See it. Snap it.
+  internal static let onboardingCamera = L10n.tr("Localizable", "onboarding_camera")
+  /// Continue with iCloud
+  internal static let onboardingContinue = L10n.tr("Localizable", "onboarding_continue")
+  /// Your friends, one tap away.
+  internal static let onboardingIcloud = L10n.tr("Localizable", "onboarding_icloud")
+  /// Sign in with iCloud to send photos and videos to your friends.
+  internal static let onboardingIcloudBody = L10n.tr("Localizable", "onboarding_icloud_body")
+  /// Put your taps on the map.
+  internal static let onboardingLocation = L10n.tr("Localizable", "onboarding_location")
+  /// Bring sound to your taps.
+  internal static let onboardingMicrophone = L10n.tr("Localizable", "onboarding_microphone")
+  /// Not Now
+  internal static let onboardingNotNow = L10n.tr("Localizable", "onboarding_not_now")
+  /// Never miss a tap.
+  internal static let onboardingNotifications = L10n.tr("Localizable", "onboarding_notifications")
+  /// Step %d of %d
+  internal static func onboardingProgress(_ p1: Int, _ p2: Int) -> String {
+    return L10n.tr("Localizable", "onboarding_progress", p1, p2)
+  }
+  /// Open Settings
+  internal static let onboardingSettings = L10n.tr("Localizable", "onboarding_settings")
   /// Owned
   internal static let ownedGroups = L10n.tr("Localizable", "owned_groups")
   /// Photo from %@
