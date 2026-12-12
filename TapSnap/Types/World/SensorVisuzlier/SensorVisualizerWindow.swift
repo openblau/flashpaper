@@ -10,30 +10,25 @@ public class SensorVisualizerWindow: UIWindow {
 
     var touchPointViews = [UITouch: UIView]()
 
-    internal let visualizationWindow: UIWindow = {
-        let window = UIWindow(frame: UIScreen.main.bounds)
-        window.isUserInteractionEnabled = false
-        window.windowLevel = UIWindow.Level.statusBar
-        window.backgroundColor = .clear
-        window.isHidden = false
-        window.rootViewController = UIViewController()
-        window.rootViewController?.view.frame = UIScreen.main.bounds
-        return window
-    }()
+    internal let visualizationWindow: UIWindow
 
-    /// Initialize a sensor visualizer window
-    ///
-    /// - Parameters:
-    ///     - frame: The size of the window which is usually the screen bounds
-    ///     - primary (optional): The tap and shake color which defaults to the tint color
-    ///     - secondary (optional): The tap border color which defaults to the tint color
-    public init(frame: CGRect,
-                primary: UIColor = UIView().tintColor,
-                secondary: UIColor = UIView().tintColor) {
+    /// Initialize a sensor visualizer window attached to a window scene.
+    public init(windowScene: UIWindowScene,
+                primary: UIColor = .systemBlue,
+                secondary: UIColor = .systemBlue) {
         primaryColor = primary
         secondaryColor = secondary
 
-        super.init(frame: frame)
+        let overlay = UIWindow(windowScene: windowScene)
+        overlay.isUserInteractionEnabled = false
+        overlay.windowLevel = .statusBar
+        overlay.backgroundColor = .clear
+        overlay.isHidden = !Current.showTouchVisuzlierSubject.value
+        overlay.rootViewController = UIViewController()
+        visualizationWindow = overlay
+
+        super.init(windowScene: windowScene)
+
         if let windowView = visualizationWindow.rootViewController?.view {
             animator = UIDynamicAnimator(referenceView: windowView)
         }

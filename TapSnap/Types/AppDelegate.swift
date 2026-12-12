@@ -12,13 +12,7 @@ import UserNotifications
 
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate {
-    var window: UIWindow?
     private var cancellables = Set<AnyCancellable>()
-    lazy var sensorVisualizerWindow: SensorVisualizerWindow = {
-        SensorVisualizerWindow(frame: UIScreen.main.bounds,
-                               primary: .systemBlue,
-                               secondary: .systemBlue)
-    }()
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         bootstrap()
@@ -70,19 +64,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             UIBarButtonItem.appearance().tintColor = .label
         }
 
-        window = sensorVisualizerWindow
-        window?.rootViewController = RootViewController()
-        window?.makeKeyAndVisible()
-
         return true
-    }
-
-    func applicationWillEnterForeground(_: UIApplication) {
-        if CLLocationManager.authorizationStatus() == .authorizedWhenInUse {
-            Current.locationManager.startMonitoringSignificantLocationChanges()
-        }
-        CKContainer.default().fetchAllGroups()
-        CKContainer.default().fetchUnreadMessages()
     }
 
     func application(_: UIApplication,
@@ -94,11 +76,46 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             }
         }
     }
+}
 
-    // MARK: - CloudKit
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    private var visualizerSubscription: AnyCancellable?
 
-    func application(_: UIApplication,
-                     userDidAcceptCloudKitShareWith cloudKitShareMetadata: CKShare.Metadata) {
+    func scene(_ scene: UIScene,
+               willConnectTo _: UISceneSession,
+               options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        let window = SensorVisualizerWindow(windowScene: windowScene)
+        window.rootViewController = RootViewController()
+        self.window = window
+        window.makeKeyAndVisible()
+
+        visualizerSubscription = Current.showTouchVisuzlierSubject
+            .receive(on: DispatchQueue.main)
+            .sink { [weak window] showVisualizer in
+                window?.visualizationWindow.isHidden = !showVisualizer
+            }
+
+        if let metadata = connectionOptions.cloudKitShareMetadata {
+            acceptShare(metadata)
+        }
+    }
+
+    func sceneWillEnterForeground(_: UIScene) {
+        guard UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete) else { return }
+        if Current.locationManager.authorizationStatus == .authorizedWhenInUse {
+            Current.locationManager.startMonitoringSignificantLocationChanges()
+        }
+        CKContainer.default().fetchAllGroups()
+        CKContainer.default().fetchUnreadMessages()
+    }
+
+    func windowScene(_: UIWindowScene, userDidAcceptCloudKitShareWith metadata: CKShare.Metadata) {
+        acceptShare(metadata)
+    }
+
+    private func acceptShare(_ cloudKitShareMetadata: CKShare.Metadata) {
         let acceptShareOperation = CKAcceptSharesOperation(shareMetadatas: [cloudKitShareMetadata])
 
         acceptShareOperation.qualityOfService = .userInteractive
@@ -120,14 +137,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
 extension AppDelegate: ViewBootstrappable {
     func configureStreams() {
-        Current.showTouchVisuzlierSubject
-            .receive(on: DispatchQueue.main)
-            .sink { showVisualizer in
-                self.sensorVisualizerWindow
-                    .visualizationWindow
-                    .isHidden = !showVisualizer
-            }.store(in: &cancellables)
-
         Current.inboxURLsSubject
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
