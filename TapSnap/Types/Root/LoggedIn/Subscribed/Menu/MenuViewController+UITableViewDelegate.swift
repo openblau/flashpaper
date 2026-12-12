@@ -11,6 +11,8 @@ extension MenuViewController: UITableViewDelegate {
         switch indexPath {
         case IndexPath(row: 0, section: 0):
             presentEditDisplayNameAlert()
+        case IndexPath(row: 1, section: 0):
+            navigationController?.pushViewController(SavedTapsViewController(), animated: true)
         case IndexPath(row: 0, section: 1):
             let myGroups = MyGroupsViewController()
             navigationController?.pushViewController(myGroups, animated: true)
@@ -34,6 +36,10 @@ extension MenuViewController: UITableViewDelegate {
             guard let settings = URL(string: UIApplication.openSettingsURLString) else { return }
             UIApplication.shared.open(settings)
         case IndexPath(row: 0, section: 4):
+            presentFlushMessagesSheet(sourceView: tableView.cellForRow(at: indexPath))
+        case IndexPath(row: 1, section: 4):
+            presentAutoFlushPolicySheet(sourceView: tableView.cellForRow(at: indexPath))
+        case IndexPath(row: 0, section: 5):
             let alert = ResetKeysAlertFactory.makeAlert()
             present(alert, animated: true)
         default:

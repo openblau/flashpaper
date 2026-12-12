@@ -5,7 +5,11 @@ import CryptoKit
 import Foundation
 
 nonisolated struct PublicKeyCryptography: Sendable {
-    let protocolSalt = Data("Working on the weekend as usual, way off in the deepend as usual".utf8)
+    private let protocolSalt: Data
+
+    init(protocolSalt: Data = Data("Working on the weekend as usual, way off in the deepend as usual".utf8)) {
+        self.protocolSalt = protocolSalt
+    }
 
     enum DecryptionErrors: Error, Equatable, Sendable {
         case authenticationError

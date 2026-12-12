@@ -3,9 +3,14 @@
 
 import AVFoundation
 import CloudKit
+import CoreImage
 import CoreLocation
 import CryptoKit
 import Foundation
+import ImageIO
+import MapKit
+import MediaPlayer
+import PencilKit
 import Synchronization
 import Testing
 import UIKit
@@ -164,7 +169,7 @@ struct TimestampAndMetadataTests {
         #expect(Formatter.dateFromISO8601OrTimestamp(input) == nil)
     }
 
-    @Test func `photo watermark then metadata round-trip preserves EXIF, GPS, timestamp, music, and avatar`() throws {
+    @Test func `photo watermark then metadata round-trip preserves EXIF, GPS, timestamp and avatar without music`() throws {
         let baseImage = makeSolidImage(size: CGSize(width: 240, height: 320), color: .systemBlue)
         let watermark = makeSolidImage(size: CGSize(width: 240, height: 80), color: .systemYellow)
         let avatarData = try #require(makeSolidImage(size: CGSize(width: 32, height: 32), color: .systemGreen).pngData())
@@ -174,9 +179,6 @@ struct TimestampAndMetadataTests {
 
         let captureDate = Date(timeIntervalSince1970: 1_797_085_413.25)
         let location = CLLocation(latitude: -33.8688, longitude: -151.2093) // South + West hemisphere test
-        let cover = try #require(makeSolidImage(size: CGSize(width: 64, height: 64), color: .purple).pngData())
-        let music = MusicMetadataSnapshot(coverArtData: cover, title: "Midnight City", artist: "M83", songId: "12345")
-
         let withMetadata = try #require(
             encoded.updateMetadata(
                 group: "Weekend Crew",
@@ -184,8 +186,7 @@ struct TimestampAndMetadataTests {
                 address: "Sydney, NSW",
                 location: location,
                 date: captureDate,
-                avatarData: avatarData,
-                music: music
+                avatarData: avatarData
             )
         )
 
@@ -197,10 +198,11 @@ struct TimestampAndMetadataTests {
         #expect(parsed.author == "Joe")
         #expect(parsed.address == "Sydney, NSW")
         #expect(abs(parsed.date.timeIntervalSince(captureDate)) < 0.005)
-        #expect(parsed.title == "Midnight City")
-        #expect(parsed.artist == "M83")
-        #expect(parsed.songId == "12345")
-        #expect(parsed.coverArt?.size == CGSize(width: 64, height: 64))
+        #expect(parsed.title == nil)
+        #expect(parsed.artist == nil)
+        #expect(parsed.songId == nil)
+        #expect(parsed.coverArt == nil)
+        #expect(try withMetadata.removingLegacyPhotoMusic() == withMetadata)
         #expect(parsed.thumbnail.size.width > 0)
 
         let parsedLocation = try #require(parsed.location)
@@ -231,7 +233,8 @@ struct TimestampAndMetadataTests {
             author: "Alice",
             address: "San Francisco, CA",
             location: location,
-            date: captureDate
+            date: captureDate,
+            music: MusicMetadataSnapshot(coverArtData: nil, title: "Midnight City", artist: "M83", songId: "1674217008")
         )
 
         try await writeSyntheticPortraitMovie(to: inputURL, metadata: metadata)
@@ -255,6 +258,9 @@ struct TimestampAndMetadataTests {
         let loadedMetadataItems = try await exportedAsset.load(.metadata)
         let parsed = await loadedMetadataItems.loadPlaybackMetadata()
         #expect(parsed.group == "Road Trip")
+        #expect(parsed.title == "Midnight City")
+        #expect(parsed.artist == "M83")
+        #expect(parsed.songId == "1674217008")
         #expect(parsed.author == "Alice")
         #expect(parsed.address == "San Francisco, CA")
         #expect(abs(parsed.date.timeIntervalSince(captureDate)) < 2.0)
@@ -285,6 +291,78 @@ struct TimestampAndMetadataTests {
 
 @Suite("CloudKit Routing & Sync")
 struct CloudKitRoutingTests {
+    @Test("Inbox downloads only unprocessed taps addressed to the current user")
+    func selectiveInboxDownload() async throws {
+        func header(_ name: String, _ recipient: String) -> CKRecord {
+            let message = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: name))
+            message[MessageKey.recipientRecordName] = recipient
+            return message
+        }
+        let seen = header("seen", "me")
+        let other = header("other", "someoneElse")
+        let new = header("new", "me")
+        let removed = header("removed", "me")
+        let changed = header("changed", "me")
+        let fetched = header("new", "me")
+        fetched[MessageKey.notification] = "New Tap"
+        let messages = try await MessageRoutingHelper.inboxMessages(
+            from: [other, seen, new, removed, changed], for: "me", processed: ["seen"]
+        ) { ids in
+            #expect(ids == [new.recordID, removed.recordID, changed.recordID])
+            return [new.recordID: fetched, changed.recordID: header("changed", "someoneElse")]
+        }
+        #expect(messages.map(\.recordID) == [seen.recordID, new.recordID])
+        #expect(messages.last?[MessageKey.notification] as? String == "New Tap")
+        #expect(Set(MessageRoutingHelper.routingKeys) == Set(["recipientRecordName", "recipient"]))
+
+        let retry = try await MessageRoutingHelper.inboxMessages(from: [seen, other], for: "me", processed: ["seen"]) { _ in
+            Issue.record("An already delivered video should require only a deletion retry")
+            return [:]
+        }
+        #expect(retry.map(\.recordID) == [seen.recordID])
+    }
+
+    @Test("Pushes during one poll share one follow-up and keep the background fetch alive")
+    @MainActor
+    func pushDuringPoll() async {
+        let refresh = InboxRefreshCoordinator()
+        var scans = 0
+        let poll = refresh.request(triggeredByPush: false) {
+            scans += 1
+            if scans == 1 {
+                for isPush in [true, true, false] {
+                    _ = refresh.request(triggeredByPush: isPush) {
+                        Issue.record("Another scan started while the first one was in flight")
+                        return .failed
+                    }
+                }
+                return .noData
+            }
+            return .newData
+        }
+        let result = await poll.value
+        #expect(result == .newData)
+        #expect(scans == 2)
+        let next = await refresh.request(triggeredByPush: false) { .noData }.value
+        #expect(next == .noData)
+    }
+
+    @Test("Empty groups and missing keys skip media reads and never produce upload batches")
+    @MainActor
+    func noRecipientBatches() async {
+        let group = CKRecord(recordType: .group)
+        let movie = MediaCapture.movie(URL(filePath: "/missing.mov"))
+        for count in [0, 1] {
+            let recipients = MessageRecipients(group: group, groupName: "Test", scope: .private, expectedCount: count, publicKeys: [])
+            let result = await CKContainer.tapsnap.prepareMessages(for: .success(recipients), with: movie)
+            switch result {
+            case .noOtherParticipants(groupName: "Test"): #expect(count == 0)
+            case .missingRecipientKeys(groupName: "Test", expectedCount: 1): #expect(count == 1)
+            default: Issue.record("Unexpected preparation result")
+            }
+        }
+    }
+
     @Test func `group ownership distinguishes private zone from shared zone`() {
         let ownedZone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
         let ownedGroup = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "g1", zoneID: ownedZone))
@@ -375,67 +453,111 @@ struct CloudKitRoutingTests {
 
 @Suite("Pending Send State Machine")
 struct PendingSendStateMachineTests {
-    @Test func `fast encryption waits for countdown then sends`() {
-        var sm = PendingSendStateMachine<[String]>()
-        let (sendID, flushed) = sm.beginCapture()
-        #expect(flushed == nil)
-        #expect(sm.isCancellable)
+    @Test func `cancel and recording meters share the entire top area`() {
+        let container = UIView(frame: CGRect(x: 0, y: 0, width: 420, height: 912))
+        let recording = RecordProgressView(frame: .zero)
+        let countdown = CancelSendProgressView(frame: .zero)
+        CameraProgressLayout.install(recording, in: container)
+        CameraProgressLayout.install(countdown, in: container)
+        countdown.display(CancelSendWindow(sendID: UUID()))
+        container.layoutIfNeeded()
 
-        let readyResult = sm.markPayloadReady(["msg1"], for: sendID)
-        #expect(readyResult == nil)
-        let toSend = sm.markCountdownElapsed(for: sendID)
-        #expect(toSend == ["msg1"])
-        #expect(!sm.isCancellable)
+        #expect(countdown.frame == recording.frame)
+        #expect(countdown.frame.origin == .zero)
+        #expect(countdown.bounds.width == container.bounds.width)
+        #expect(countdown.frame.maxY == container.safeAreaLayoutGuide.layoutFrame.minY + 12)
+        #expect(!countdown.isUserInteractionEnabled)
+        countdown.display(nil)
+        #expect(countdown.isHidden)
     }
 
-    @Test func `slow encryption after countdown sends immediately when ready`() {
-        var sm = PendingSendStateMachine<[String]>()
-        let (sendID, _) = sm.beginCapture()
-
-        let elapsedResult = sm.markCountdownElapsed(for: sendID)
-        #expect(elapsedResult == nil)
-        let toSend = sm.markPayloadReady(["video-msg"], for: sendID)
-        #expect(toSend == ["video-msg"])
+    @Test func `countdown drains linearly over exactly three seconds`() {
+        let start = ContinuousClock.now
+        let window = CancelSendWindow(sendID: UUID(), now: start)
+        #expect(window.deadline == start + .seconds(3))
+        #expect(window.fractionRemaining(at: start) == 1)
+        #expect(window.fractionRemaining(at: start + .milliseconds(1500)) == 0.5)
+        #expect(window.fractionRemaining(at: start + .milliseconds(2999)) > 0)
+        #expect(window.fractionRemaining(at: window.deadline) == 0)
     }
 
-    @Test func `cancelling before encryption completes discards payload`() {
-        var sm = PendingSendStateMachine<[String]>()
-        let (sendID, _) = sm.beginCapture()
-
-        let didCancel = sm.cancelActiveSend()
-        #expect(didCancel)
-        let readyAfterCancel = sm.markPayloadReady(["cancelled-msg"], for: sendID)
-        #expect(readyAfterCancel == nil)
-        let elapsedAfterCancel = sm.markCountdownElapsed(for: sendID)
-        #expect(elapsedAfterCancel == nil)
+    @Test func `fast encryption waits for countdown then sends once`() {
+        var sm = PendingSendStateMachine<String>()
+        let id = UUID()
+        sm.begin(CancelSendWindow(sendID: id))
+        #expect(sm.markPayloadReady("photo", for: id) == nil)
+        #expect(!sm.isSending)
+        #expect(sm.markCountdownElapsed(for: id) == "photo")
+        #expect(sm.markCountdownElapsed(for: id) == nil)
+        #expect(sm.latestWindow == nil)
+        #expect(sm.isSending)
+        sm.finish(id)
+        #expect(!sm.isSending)
     }
 
-    @Test func `cancelling during countdown prevents send when timer fires`() {
-        var sm = PendingSendStateMachine<[String]>()
-        let (sendID, _) = sm.beginCapture()
-
-        let readyResult = sm.markPayloadReady(["msg"], for: sendID)
-        #expect(readyResult == nil)
-        let didCancel = sm.cancelActiveSend()
-        #expect(didCancel)
-        let elapsedAfterCancel = sm.markCountdownElapsed(for: sendID)
-        #expect(elapsedAfterCancel == nil)
+    @Test func `slow encryption after countdown sends immediately when ready and clears progress`() {
+        var sm = PendingSendStateMachine<String>()
+        let id = UUID()
+        sm.begin(CancelSendWindow(sendID: id))
+        #expect(sm.markCountdownElapsed(for: id) == nil)
+        #expect(sm.isSending)
+        #expect(sm.markPayloadReady("video", for: id) == "video")
+        sm.finish(id)
+        #expect(!sm.isSending)
     }
 
-    @Test func `rapid second capture flushes ready first payload`() {
-        var sm = PendingSendStateMachine<[String]>()
-        let (firstID, _) = sm.beginCapture()
-        let firstReady = sm.markPayloadReady(["first-group"], for: firstID)
-        #expect(firstReady == nil)
+    @Test func `cancelling before encryption completes discards late payloads and timers`() {
+        var sm = PendingSendStateMachine<String>()
+        let id = UUID()
+        sm.begin(CancelSendWindow(sendID: id))
+        sm.finish(id)
+        #expect(sm.markPayloadReady("cancelled", for: id) == nil)
+        #expect(sm.markCountdownElapsed(for: id) == nil)
+        #expect(!sm.isSending)
+    }
 
-        let (secondID, flushed) = sm.beginCapture()
-        #expect(flushed == ["first-group"])
-        let staleElapsed = sm.markCountdownElapsed(for: firstID)
-        #expect(staleElapsed == nil)
-        let secondReady = sm.markPayloadReady(["second-group"], for: secondID)
-        #expect(secondReady == nil)
-        let secondElapsed = sm.markCountdownElapsed(for: secondID)
-        #expect(secondElapsed == ["second-group"])
+    @Test func `rapid captures have separate deadlines and cancel only releases the selected files`() {
+        var sm = PendingSendStateMachine<String>()
+        let now = ContinuousClock.now
+        let first = CancelSendWindow(sendID: UUID(), now: now)
+        let second = CancelSendWindow(sendID: UUID(), now: now + .seconds(1))
+        sm.begin(first)
+        #expect(sm.markPayloadReady("first", for: first.sendID) == nil)
+        sm.begin(second)
+        #expect(sm.markPayloadReady("second", for: second.sendID) == nil)
+        #expect(sm.latestWindow == second)
+        #expect(sm.finish(second.sendID) == "second")
+        #expect(sm.latestWindow == first)
+        #expect(sm.markCountdownElapsed(for: second.sendID) == nil)
+        #expect(sm.markCountdownElapsed(for: first.sendID) == "first")
+    }
+
+    @Test func `finishing one send leaves other countdowns and uploads alone`() {
+        var sm = PendingSendStateMachine<String>()
+        let first = CancelSendWindow(sendID: UUID())
+        let second = CancelSendWindow(sendID: UUID())
+        sm.begin(first)
+        _ = sm.markCountdownElapsed(for: first.sendID)
+        sm.begin(second)
+        #expect(sm.latestWindow == second)
+        #expect(sm.isSending)
+        _ = sm.markCountdownElapsed(for: second.sendID)
+        sm.finish(first.sendID)
+        #expect(sm.isSending)
+        sm.finish(second.sendID)
+        #expect(!sm.isSending)
+    }
+
+    @Test func `throbber stops even if it has not been drawn yet`() {
+        let indicator = IndeterminateProgressView()
+        #expect(indicator.subviews.first?.backgroundColor == .systemBlue)
+        indicator.startAnimating()
+        indicator.stopAnimating(withExitTransition: true, completion: nil)
+        #expect(!indicator.isAnimating)
+        indicator.isAnimating = true
+        indicator.isAnimating = false
+        #expect(!indicator.isAnimating)
+        #expect(indicator.subviews.first?.layer.opacity == 0)
     }
 }
 
@@ -564,6 +686,120 @@ struct CloudKitBootstrapAndOnboardingTests {
 struct PlaybackCardTests {
     private let size = CGSize(width: 370, height: 660)
 
+    @Test("The heart keeps the original movie and metadata after an immediate inbox swipe")
+    @MainActor
+    func savedMovie() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SavedTapStore(directory: root.appending(path: "gallery", directoryHint: .isDirectory))
+        #expect(try store.items().isEmpty)
+        let url = root.appending(component: "0001-first.mov")
+        let metadata = [AVMetadataItem].movieMetadata(group: "Friends", author: "Alex", address: nil, location: nil, date: Date())
+        try await writeSyntheticPortraitMovie(to: url, metadata: metadata)
+        let bytes = try Data(contentsOf: url)
+        let tap = PlaybackViewController(messageURL: url, savedTaps: store)
+        tap.loadViewIfNeeded()
+        let heart = try #require(tap.view.descendant(UIButton.self, label: "Favorite"))
+        heart.sendActions(for: .touchUpInside)
+        #expect(heart.accessibilityLabel == "Remove from Saved Taps")
+        #expect(tap.view.descendant(UIButton.self, label: "Save to Photos")?.isEnabled == true)
+        #expect(try store.directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+        try store.save(url)
+        #expect(try store.items().count == 1)
+        heart.sendActions(for: .touchUpInside)
+        #expect(try store.items().isEmpty)
+        #expect(try Data(contentsOf: url) == bytes)
+        heart.sendActions(for: .touchUpInside)
+        try FileManager.default.removeItem(at: url)
+        let reopened = SavedTapStore(directory: store.directory)
+        let saved = try #require(try reopened.items().first)
+        #expect(try Data(contentsOf: saved) == bytes)
+        let asset = AVURLAsset(url: saved)
+        let received = try await asset.load(.metadata).loadPlaybackMetadata()
+        #expect(received.author == "Alex")
+        #expect(received.group == "Friends")
+        #expect(try await asset.load(.isPlayable))
+        try reopened.remove(saved)
+        #expect(try reopened.items().isEmpty)
+    }
+
+    @Test("Gallery playback moves in both directions without consuming saved taps")
+    @MainActor
+    func savedPages() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SavedTapStore(directory: root.appending(path: "gallery", directoryHint: .isDirectory))
+        let first = root.appending(component: "0001-first.mov")
+        let second = root.appending(component: "0002-second.mov")
+        try await writeSyntheticPortraitMovie(to: first, metadata: [])
+        try FileManager.default.copyItem(at: first, to: second)
+        try store.save(first)
+        try store.save(second)
+        let items = try store.items()
+        #expect(items.map(\.lastPathComponent) == [second.lastPathComponent, first.lastPathComponent])
+        let pager = SavedTapPager(items: items, startingAt: 1, store: store)
+        #expect(pager.navigationOrientation == .vertical)
+        let current = try #require(pager.viewControllers?.first as? PlaybackViewController)
+        #expect(current.messageURL == items[1])
+        #expect(current.view.descendant(UIButton.self, label: "Remove from Saved Taps") != nil)
+        #expect(current.view.descendant(UIButton.self, label: "Save to Photos") != nil)
+        #expect(current.view.descendant(PlaybackCardStack.self) == nil)
+        #expect(pager.pageViewController(pager, viewControllerAfter: current) == nil)
+        let previous = try #require(pager.pageViewController(pager, viewControllerBefore: current) as? PlaybackViewController)
+        #expect(previous.messageURL == items[0])
+        #expect(pager.pageViewController(pager, viewControllerBefore: previous) == nil)
+        let next = pager.pageViewController(pager, viewControllerAfter: previous) as? PlaybackViewController
+        #expect(next?.messageURL == items[1])
+        current.dismissAction()
+        #expect(try store.items() == items)
+    }
+
+    @Test("New arrivals join the end of the active movie queue without replacing the player or preview")
+    @MainActor
+    func livePlayback() async throws {
+        let files = (0 ..< 4).map { _ in URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov") }
+        defer { for url in files { try? FileManager.default.removeItem(at: url) } }
+        try await writeSyntheticPortraitMovie(to: files[0], metadata: [])
+        for url in files.dropFirst() { try FileManager.default.copyItem(at: files[0], to: url) }
+        let deck = PlaybackNavigationController()
+        deck.enqueue([files[0]])
+        let first = try #require(deck.topViewController as? PlaybackViewController)
+        first.loadViewIfNeeded()
+        let player = try #require(first.looper)
+        #expect(deck.preview == nil)
+        deck.enqueue([files[2], files[1], files[0]])
+        let second = try #require(deck.preview)
+        #expect(second.messageURL == files[1])
+        deck.enqueue([files[2], files[3], files[1], files[0], files[3]])
+        #expect(deck.topViewController === first)
+        #expect(first.looper === player)
+        #expect(deck.preview === second)
+        for expected in files.dropFirst() {
+            #expect(deck.advance())
+            #expect((deck.topViewController as? PlaybackViewController)?.messageURL == expected)
+            deck.enqueue(files)
+        }
+        #expect(!deck.advance())
+    }
+
+    @Test("A preview arriving under a moving card leaves the gesture intact")
+    @MainActor
+    func arrivalDuringDrag() throws {
+        let stack = PlaybackCardStack(frame: CGRect(origin: .zero, size: size))
+        let visible = UIView()
+        let incoming = UIView()
+        stack.show(visible, over: nil)
+        stack.track(CGPoint(x: -126, y: 25))
+        let front = try #require(visible.superview)
+        let moving = front.layer.transform
+        #expect(!CATransform3DIsIdentity(moving))
+        stack.setPreview(incoming)
+        #expect(incoming.superview?.isHidden == false)
+        #expect(CATransform3DEqualToTransform(moving, front.layer.transform))
+    }
+
     @Test("Drag pulses increase with travel, stay quiet at rest and rearm after pulling back")
     func dragFeedback() {
         var feedback = PlaybackDragFeedback()
@@ -607,7 +843,7 @@ struct PlaybackCardTests {
         controller.additionalSafeAreaInsets = UIEdgeInsets(top: 110, left: 0, bottom: 90, right: 0)
         controller.view.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
         controller.view.layoutIfNeeded()
-        #expect(controller.toolbarItems?.contains { $0.customView is CurrentSongView } == false)
+        #expect(controller.view.descendant(CurrentSongView.self)?.isHidden == true)
         let stack = try #require(controller.view.subviews.compactMap { $0 as? PlaybackCardStack }.first)
         let card = UIView()
         let preview = UIView()
@@ -619,30 +855,271 @@ struct PlaybackCardTests {
         #expect(preview.superview?.layer.cornerRadius == 0)
     }
 
-    @Test("A title alone shows the song between Save and Heart, even on a narrow screen")
+    @Test("Legacy photos ignore song info and omit it when saved", arguments: ["public.jpeg", "public.heic"])
     @MainActor
-    func songWithoutArtwork() throws {
+    func legacyPhoto(_ type: String) throws {
+        let fields = ["group": "Weekend", "author": "Jane", "songTitle": "Title", "songArtist": "Artist",
+                      "songId": "12345", "songCoverArt": "Y292ZXI="]
+        let comment = try JSONEncoder().encode(fields).base64EncodedString()
+        let metadata = [kCGImagePropertyExifDictionary: [kCGImagePropertyExifUserComment: comment]]
+        let image = makeSolidImage(size: CGSize(width: 64, height: 64), color: .blue)
+        let bytes = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(bytes, type as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try #require(image.cgImage), metadata as CFDictionary)
+        try #require(CGImageDestinationFinalize(dest))
+        let photo = bytes as Data
+        #expect(photo.playbackMetadata?.group == "Weekend")
+        #expect(photo.playbackMetadata?.title == nil)
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try photo.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let controller = PlaybackViewController(messageURL: url)
+        controller.loadViewIfNeeded()
+        #expect(controller.view.descendant(CurrentSongView.self)?.isHidden == true)
+
+        let saved = try photo.removingLegacyPhotoMusic()
+        let source = try #require(CGImageSourceCreateWithData(saved as CFData, nil))
+        let props = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any])
+        let exif = try #require(props[kCGImagePropertyExifDictionary as String] as? [String: Any])
+        let clean = try #require(exif[kCGImagePropertyExifUserComment as String] as? String)
+        let data = try #require(Data(base64Encoded: clean))
+        let result = try JSONDecoder().decode([String: String].self, from: data)
+        #expect(result == ["group": "Weekend", "author": "Jane"])
+    }
+
+    @Test("The song spans the video above the map or gallery footer even without artwork",
+          arguments: [false, true])
+    @MainActor
+    func songWithoutArtwork(gallery: Bool) async throws {
         let title = "A very long song title that needs to truncate"
         let music = MusicMetadataSnapshot(coverArtData: nil, title: title, artist: nil, songId: nil)
-        let image = makeSolidImage(size: CGSize(width: 32, height: 48), color: .blue)
-        let photo = try #require(image.jpegData(compressionQuality: 1))
-        let data = try #require(photo.updateMetadata(group: nil, author: nil, address: nil,
-                                                     location: nil, date: Date(), music: music))
-        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("jpg")
-        try data.write(to: url)
+        let metadata = [AVMetadataItem].movieMetadata(group: nil, author: nil, address: "Stale address",
+                                                      location: nil, date: Date(), music: music)
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        try await writeSyntheticPortraitMovie(to: url, metadata: metadata)
         defer { try? FileManager.default.removeItem(at: url) }
 
-        let controller = PlaybackViewController(messageURL: url)
+        let controller = PlaybackViewController(messageURL: url, source: gallery ? .gallery : .inbox)
         controller.view.frame = CGRect(x: 0, y: 0, width: 320, height: 568)
         controller.view.layoutIfNeeded()
-        let items = try #require(controller.toolbarItems)
-        #expect(items.first?.accessibilityLabel == "Save to Photos")
-        #expect(items.last?.accessibilityLabel == "Favorite")
-        let song = try #require(items.compactMap { $0.customView as? CurrentSongView }.first)
+        let deadline = ContinuousClock.now + .seconds(3)
+        let song = try #require(controller.view.descendant(CurrentSongView.self))
+        while song.isHidden, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!song.isHidden)
         #expect(song.accessibilityLabel == title)
-        let size = song.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-        #expect(size.width > 100 && size.width < 200)
-        #expect(size.height == 48)
+        controller.view.layoutIfNeeded()
+        let save = try #require(controller.view.descendant(UIButton.self, label: "Save to Photos"))
+        let heart = try #require(controller.view.descendant(UIButton.self, label: "Favorite"))
+        let location = try #require(controller.view.descendant(PlaybackLocationView.self))
+        #expect(song.frame.minX == save.frame.minX)
+        #expect(song.frame.maxX == heart.frame.maxX)
+        #expect(song.frame.height == 60)
+        #expect(song.allTargets.count == 1)
+        #expect(location.accessibilityLabel == "Location not shared, Just now")
+        #expect(controller.view.descendant(MKMapView.self) == nil)
+        #expect(controller.view.descendant(MapViewOverlay.self) == nil)
+        let mosaic = song.superview?.subviews.compactMap { $0 as? UIImageView }
+            .first { $0.image === MapViewOverlay.privacyMosaic }
+        if gallery {
+            #expect(mosaic == nil)
+            #expect(song.frame.maxY == save.frame.minY - 16)
+        } else {
+            let map = try #require(mosaic)
+            #expect(map.layer.magnificationFilter == .nearest)
+            #expect(song.frame.maxY == map.frame.minY - 16)
+            #expect(map.frame.contains(location.frame))
+        }
+    }
+
+    @Test("A sender pin uses the embedded portrait, never the song cover or the viewer's location",
+          arguments: [true, false])
+    @MainActor
+    func senderMapPin(hasPortrait: Bool) async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let portrait = makeSolidImage(size: CGSize(width: 70, height: 42), color: .green)
+        let album = makeSolidImage(size: CGSize(width: 42, height: 42), color: .red)
+        let song = MusicMetadataSnapshot(coverArtData: album.pngData(), title: "Song", artist: "Artist", songId: nil)
+        let metadata = [AVMetadataItem].movieMetadata(group: "Friends", author: "Alex", address: nil,
+                                                      location: CLLocation(latitude: 37.8, longitude: -122.45), date: Date(),
+                                                      avatarData: hasPortrait ? portrait.pngData() : nil, music: song)
+        try await writeSyntheticPortraitMovie(to: url, metadata: metadata)
+        let controller = PlaybackViewController(messageURL: url)
+        controller.view.frame = CGRect(x: 0, y: 0, width: 420, height: 912)
+        controller.view.layoutIfNeeded()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while controller.view.descendant(MKMapView.self) == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let map = try #require(controller.view.descendant(MKMapView.self))
+        controller.view.layoutIfNeeded()
+        let songView = try #require(controller.view.descendant(CurrentSongView.self))
+        #expect(songView.accessibilityLabel == "Song, Artist")
+        #expect(songView.frame.maxY == map.convert(map.bounds, to: songView.superview).minY - 16)
+        let link = try #require(songView.subviews.compactMap { $0 as? UIImageView }
+            .first { $0.image == UIImage(systemName: "arrow.up.right") })
+        #expect(link.bounds.width > 0 && link.bounds.width == link.intrinsicContentSize.width)
+        let sender = try #require(map.annotations.compactMap { $0 as? MKPointAnnotation }.first)
+        let marker = try #require(controller.mapView(map, viewFor: sender))
+        #expect(controller.mapView(map, viewFor: map.userLocation) == nil)
+        #expect(controller.view.descendant(UIButton.self, label: "Next tap") == nil)
+        if hasPortrait {
+            let pin = try #require(marker as? SenderPhotoPin)
+            let image = try #require(pin.image)
+            #expect(pin.accessibilityLabel == "Alex")
+            #expect(pin.centerOffset.y == -image.size.height / 2)
+            let ci = try #require(CIImage(image: image))
+            let context = CIContext()
+            func pixel(_ y: CGFloat) -> [UInt8] {
+                var rgba = [UInt8](repeating: 0, count: 4)
+                context.render(ci, toBitmap: &rgba, rowBytes: 4,
+                               bounds: CGRect(x: ci.extent.midX, y: y * image.scale, width: 1, height: 1),
+                               format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+                return rgba
+            }
+            let center = pixel(30)
+            #expect(center[1] > 220 && center[0] < 60)
+            #expect(pixel(7)[3] == 255, "There should be no seam between the tip and portrait")
+        } else {
+            #expect((marker as? MKMarkerAnnotationView)?.markerTintColor == .systemYellow)
+        }
+    }
+
+    @Test("The footer omits stale addresses and distances without a valid shared location")
+    @MainActor
+    func locationPrivacy() {
+        let panel = PlaybackLocationView()
+        var metadata = PlaybackMetadata(group: "Friends", author: "Alex", thumbnail: UIImage(), date: .now,
+                                        location: CLLocation(latitude: 37.8, longitude: -122.45),
+                                        address: "San Francisco, California, United States")
+        panel.configure(playbackMetadata: metadata)
+        #expect(panel.accessibilityLabel?.contains("San Francisco") == true)
+        metadata.location = CLLocation(latitude: 100, longitude: 0)
+        panel.configure(playbackMetadata: metadata)
+        #expect(panel.accessibilityLabel == "Location not shared, Just now")
+        metadata.location = nil
+        panel.configure(playbackMetadata: metadata)
+        #expect(panel.accessibilityLabel == "Location not shared, Just now")
+        panel.configure(playbackMetadata: nil)
+        #expect(panel.isHidden)
+        #expect(panel.accessibilityLabel == nil)
+    }
+
+    @Test("Header, map and footer buttons line up on both edges", arguments: [320, 402, 420])
+    @MainActor
+    func playbackControlAlignment(width: Int) throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("jpg")
+        let image = makeSolidImage(size: CGSize(width: 32, height: 48), color: .blue)
+        let photo = try #require(image.jpegData(compressionQuality: 1))
+        let shared = try #require(photo.updateMetadata(group: "Test", author: "Alex",
+                                                        address: "San Francisco, California, United States",
+                                                        location: CLLocation(latitude: 37.8, longitude: -122.45),
+                                                        date: .now))
+        try shared.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let controller = PlaybackViewController(messageURL: url)
+        controller.view.frame = CGRect(x: 0, y: 0, width: width, height: 800)
+        controller.view.layoutIfNeeded()
+        let root = try #require(controller.view)
+        func frame(_ name: String) throws -> CGRect {
+            let control = try #require(root.descendant(UIButton.self, label: name))
+            return control.convert(control.bounds, to: root)
+        }
+        let close = try frame("Close taps")
+        #expect(root.descendant(UIButton.self, label: "Next tap") == nil)
+        let dismiss = try #require(root.descendant(UIButton.self, label: "Close taps"))
+        #expect(dismiss.configuration?.image == UIImage(systemName: "xmark"))
+        #expect(dismiss.accessibilityCustomActions?.contains { $0.name == "Next tap" } == true)
+        #expect(close.size == CGSize(width: 48, height: 48))
+        let save = try frame("Save to Photos")
+        let heart = try frame("Favorite")
+        let panel = try #require(root.descendant(PlaybackLocationView.self))
+        let footer = panel.convert(panel.bounds, to: root)
+        #expect(!panel.isHidden)
+        #expect(panel.accessibilityLabel?.contains("San Francisco") == true)
+        #expect(footer.midX == root.bounds.midX)
+        #expect(footer.minX == save.maxX + 12)
+        #expect(footer.maxX == heart.minX - 12)
+        #expect(footer.midY == save.midY && footer.height == save.height)
+        #expect(save.midX == close.midX)
+        #expect(root.descendant(CurrentSongView.self)?.isHidden == true)
+        for label in ["Favorite", "Show 3D map", "Show both locations"] {
+            let other = try frame(label)
+            #expect(other.midX == CGFloat(width) - close.midX)
+            #expect(other.size == close.size)
+        }
+    }
+
+    @Test("Apple Music links use a positive catalog ID or an escaped title and artist search")
+    func songDestinations() throws {
+        let song = try #require(PlaybackSong(title: "  Midnight City ", artist: "M83", songID: "1674217008"))
+        #expect(song.musicURL?.absoluteString == "https://music.apple.com/song/1674217008")
+        for id in [nil, "0", "invalid/track", "-1"] as [String?] {
+            let track = try #require(PlaybackSong(title: "A+B & C", artist: "X #2", songID: id))
+            #expect(track.musicURL?.absoluteString == "https://music.apple.com/search?term=A%2BB%20%26%20C%20X%20%232")
+        }
+        #expect(PlaybackSong(title: "  ", artist: "M83", songID: nil) == nil)
+    }
+
+    private func project(_ p: CGPoint, through t: CATransform3D) -> CGPoint {
+        let w = t.m14 * p.x + t.m24 * p.y + t.m44
+        return CGPoint(x: (t.m11 * p.x + t.m21 * p.y + t.m41) / w,
+                       y: (t.m12 * p.x + t.m22 * p.y + t.m42) / w)
+    }
+
+    @Test("The grabbed point stays under the finger as the card tilts in 3D")
+    func gripTracking() {
+        for grip in [CGPoint.zero, CGPoint(x: 85, y: -220), CGPoint(x: -96, y: 192)] {
+            let motion = PlaybackCardMotion(size: size, grip: grip)
+            #expect(CATransform3DIsIdentity(motion.drag(.zero)))
+            for delta in [CGPoint(x: 150, y: 35), CGPoint(x: 0, y: -195), CGPoint(x: -60, y: 130)] {
+                let pose = motion.drag(delta)
+                let position = project(grip, through: pose)
+                #expect(abs(position.x - grip.x - delta.x) < 0.001)
+                #expect(abs(position.y - grip.y - delta.y) < 0.001)
+                #expect(!CATransform3DIsAffine(pose))
+            }
+        }
+    }
+
+    @Test("Opposite grips spin in opposite directions for both horizontal and vertical swipes")
+    func gripChangesRoll() {
+        let right = CGPoint(x: 165, y: 0)
+        let up = CGPoint(x: 0, y: -165)
+        let top = PlaybackCardMotion(size: size, grip: CGPoint(x: 0, y: -120))
+        let bottom = PlaybackCardMotion(size: size, grip: CGPoint(x: 0, y: 120))
+        let left = PlaybackCardMotion(size: size, grip: CGPoint(x: -120, y: 0))
+        let rightHand = PlaybackCardMotion(size: size, grip: CGPoint(x: 120, y: 0))
+        #expect(top.drag(right).m12 > 0.1)
+        #expect(bottom.drag(right).m12 < -0.1)
+        #expect(left.drag(up).m21 < -0.1)
+        #expect(rightHand.drag(up).m21 > 0.1)
+        let end = PlaybackFlick.exitPoint(along: right, in: size)
+        let slow = top.flight(to: end, speed: 0)
+        let fast = top.flight(to: end, speed: 2200)
+        #expect(abs(atan2(fast.m12, fast.m11)) > abs(atan2(slow.m12, slow.m11)))
+    }
+
+    @Test("Every rotated corner clears the screen even on a tall phone")
+    func flightClearsScreen() {
+        for viewport in [CGSize(width: 420, height: 912), CGSize(width: 1024, height: 768)] {
+            let halfX = viewport.width / 2
+            let halfY = viewport.height / 2
+            let corners = [CGPoint(x: halfX, y: halfY), CGPoint(x: -halfX, y: halfY),
+                           CGPoint(x: -halfX, y: -halfY), CGPoint(x: halfX, y: -halfY)]
+            let motion = PlaybackCardMotion(size: viewport, grip: CGPoint(x: 60, y: -120))
+            for angle in stride(from: 0.0, to: 2 * Double.pi, by: Double.pi / 8) {
+                let direction = CGPoint(x: cos(angle), y: sin(angle))
+                let destination = PlaybackFlick.exitPoint(along: direction, in: viewport)
+                let pose = motion.flight(to: destination, speed: 2200)
+                let points = corners.map { project($0, through: pose) }
+                let clearsX = points.allSatisfy { $0.x > halfX } || points.allSatisfy { $0.x < -halfX }
+                let clearsY = points.allSatisfy { $0.y > halfY } || points.allSatisfy { $0.y < -halfY }
+                #expect(clearsX || clearsY)
+            }
+        }
     }
 
     @Test("A short drag or a pull back toward the center keeps the current tap")
@@ -681,10 +1158,12 @@ struct PlaybackCardTests {
         stack.onFeedback = { cues.append($0) }
         stack.onAdvance = { advances += 1 }
         stack.track(CGPoint(x: 210, y: 30))
-        #expect(card.superview?.transform.tx == 210)
+        let movingLayer = try #require(card.superview?.layer)
+        let position = project(.zero, through: movingLayer.transform)
+        #expect(position == CGPoint(x: 210, y: 30))
         stack.release(velocity: .zero, cancelled: true)
         #expect(!stack.isAdvancing)
-        #expect(card.superview?.transform == .identity)
+        #expect(CATransform3DIsIdentity(movingLayer.transform))
         #expect(advances == 0)
         #expect(!cues.contains(.flick))
 
@@ -701,27 +1180,652 @@ struct PlaybackCardTests {
     }
 }
 
-@Suite("Camera Flip Animation")
-struct CameraFlipAnimationTests {
-    @Test("Flip direction is symmetric between front and back cameras")
-    func symmetricFlipDirection() {
-        let toFront = CameraFlipGeometry.directionSign(for: .front)
-        let toBack = CameraFlipGeometry.directionSign(for: .back)
-        #expect(toFront == -toBack)
-        #expect(abs(toFront) == 1.0)
+@Suite("Movie recording across camera changes")
+struct MovieRecordingTests {
+    @Test("HEVC delivery budget preserves 1080p, frame rate and lower camera bitrates")
+    func videoDeliveryBudget() throws {
+        func settings(codec: AVVideoCodecType = .hevc, rate: Int = 7_651_584, fps: Int = 30) -> [String: Any] {
+            CameraOrientationPolicy.portraitVideoSettings(from: [
+                AVVideoCodecKey: codec, AVVideoWidthKey: 1920, AVVideoHeightKey: 1080,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: rate, AVVideoExpectedSourceFrameRateKey: fps,
+                    AVVideoMaxKeyFrameIntervalKey: 30,
+                ],
+            ])
+        }
+        let adjusted = settings()
+        let properties = try #require(adjusted[AVVideoCompressionPropertiesKey] as? [String: Int])
+        #expect(adjusted[AVVideoWidthKey] as? Int == 1080)
+        #expect(adjusted[AVVideoHeightKey] as? Int == 1920)
+        #expect(properties[AVVideoAverageBitRateKey] == 5_000_000)
+        #expect(properties[AVVideoExpectedSourceFrameRateKey] == 30)
+        #expect(properties[AVVideoMaxKeyFrameIntervalKey] == 30)
+        for (raw, expected) in [(settings(rate: 3_000_000), 3_000_000), (settings(fps: 60), 7_651_584),
+                                (settings(codec: .h264), 7_651_584)] {
+            let original = try #require(raw[AVVideoCompressionPropertiesKey] as? [String: Int])
+            #expect(original[AVVideoAverageBitRateKey] == expected)
+        }
     }
 
-    @Test("Flip transform applies 3D perspective and non-zero midpoint scale")
-    func transformPerspectiveAndScale() {
-        let rest = CameraFlipGeometry.transform(angle: 0, scale: 1.0)
-        #expect(rest.m34 == CameraFlipGeometry.perspectiveDepth)
-        #expect(rest.m34 < 0)
+    // Capture supplies per-channel VBR settings on the iPhone Air and 17 Pro.
+    private var deviceAudioSettings: [String: Any] {
+        [
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateStrategyKey: AVAudioBitRateStrategy_Variable,
+            AVEncoderAudioQualityForVBRKey: 91, AVEncoderBitRatePerChannelKey: 96_000,
+        ]
+    }
 
-        let midpoint = CameraFlipGeometry.transform(angle: .pi / 2, scale: CameraFlipGeometry.midpointScale)
-        let expectedPerspectiveTerm = abs(CameraFlipGeometry.perspectiveDepth * CameraFlipGeometry.midpointScale)
-        #expect(abs(abs(midpoint.m14) - expectedPerspectiveTerm) < 0.00001)
-        #expect(abs(midpoint.m22 - CameraFlipGeometry.midpointScale) < 0.0001)
-        #expect(CameraFlipGeometry.midpointScale > 0.85)
+    @Test("AAC uses exactly one bitrate key, preserving the device's VBR configuration")
+    func musicEncoderSettings() {
+        let adjusted = RecordingAudioSettings.highFidelityAudioSettings(from: deviceAudioSettings)
+        #expect(adjusted[AVEncoderBitRateKey] == nil)
+        #expect(adjusted[AVEncoderBitRatePerChannelKey] as? Int == 128_000)
+        #expect(adjusted[AVEncoderBitRateStrategyKey] as? String == AVAudioBitRateStrategy_Variable)
+        #expect(adjusted[AVEncoderAudioQualityForVBRKey] as? Int == 91)
+        let pcm = RecordingAudioSettings.highFidelityAudioSettings(from: [AVFormatIDKey: kAudioFormatLinearPCM])
+        #expect(pcm[AVEncoderBitRateKey] == nil)
+    }
+
+    @Test("The sent movie starts at touch-down and drains stabilized frames only through release")
+    func pressToRelease() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let start = CMTime(value: 900, timescale: 30)
+        func time(_ index: Int) -> CMTime { start + CMTime(value: Int64(index), timescale: 30) }
+        let pressed = CapturePreroll(pressedAt: start)
+        #if targetEnvironment(simulator)
+        let codec = AVVideoCodecType.h264
+        #else
+        let codec = AVVideoCodecType.hevc
+        #endif
+        let movie = try MovieRecording(
+            url: url,
+            videoSettings: [AVVideoCodecKey: codec, AVVideoWidthKey: 1080, AVVideoHeightKey: 1920],
+            audioSettings: deviceAudioSettings, metadata: []
+        )
+        let pcm = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true))
+        let tone = testTone(frequency: 600, count: 1600)
+        // Reuse one camera surface. Each frame has a distinct luminance to detect stale pixels.
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 1080, 1920, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                         cameraPixelAttributes, &storage) == kCVReturnSuccess)
+        let shared = try #require(storage)
+        for tick in -2 ... 30 {
+            let index = tick - 3 // Video stabilization lags the microphone by 100 ms.
+            if tick == 11 { try pressed.drain(into: movie) }
+            if tick == 26 {
+                movie.release(at: time(26))
+                #expect(!movie.hasReachedRelease)
+            }
+            let sound = try makeAudioSampleBuffer(samples: tone, format: pcm, timestamp: time(tick))
+            var fresh: CVPixelBuffer?
+            if tick >= 11 {
+                try #require(CVPixelBufferCreate(nil, 1080, 1920, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                                 cameraPixelAttributes, &fresh) == kCVReturnSuccess)
+            }
+            let pixels = fresh ?? shared
+            CVPixelBufferLockBaseAddress(pixels, [])
+            for plane in 0 ..< 2 {
+                let bytes = CVPixelBufferGetBytesPerRowOfPlane(pixels, plane) * CVPixelBufferGetHeightOfPlane(pixels, plane)
+                memset(CVPixelBufferGetBaseAddressOfPlane(pixels, plane), plane == 0 ? Int32(48 + index * 6) : 128, bytes)
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: time(index), decodeTimeStamp: .invalid)
+            let frame = try CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                           formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                           sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+            if tick < 11 {
+                pressed.capture(sound, isVideo: false, rotation: 0)
+                pressed.capture(frame, isVideo: true, rotation: 0)
+            } else {
+                try movie.append(sound, isVideo: false)
+                try movie.append(frame, isVideo: true)
+                try await Task.sleep(for: .milliseconds(33))
+            }
+        }
+        #expect(movie.hasReachedRelease)
+        let written = try await withCheckedThrowingContinuation { continuation in
+            movie.finish { continuation.resume(with: $0) }
+        }
+        let ready = try await VideoWatermarkCompositor.prepare(AVURLAsset(url: written), watermark: nil, metadata: [], music: nil)
+        let asset = AVURLAsset(url: ready)
+        let duration = try await asset.load(.duration)
+        #expect(abs(duration.seconds - 26.0 / 30) < 0.01)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let track = try #require(tracks.first)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        ])
+        let provider = reader.outputProvider(for: output)
+        try reader.start()
+        var values = [Int]()
+        while let frame = try await provider.next() {
+            let luma = try frame.withUnsafeSampleBuffer { sample -> Int in
+                let pixels = try #require(sample.imageBuffer)
+                CVPixelBufferLockBaseAddress(pixels, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+                let base = try #require(CVPixelBufferGetBaseAddressOfPlane(pixels, 0))
+                return Int(base.load(as: UInt8.self))
+            }
+            values.append(luma)
+        }
+        #expect(values.count == 26)
+        #expect(zip(values, values.dropFirst()).allSatisfy { $0 < $1 })
+        #expect(abs((values.first ?? 0) - 48) <= 4)
+        #expect(abs((values.last ?? 0) - 198) <= 4)
+    }
+
+    @Test("A lens switch cuts the missing frames from both tracks, including release during the switch",
+          arguments: [true, false])
+    func lensGap(releaseDuringGap: Bool) async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let music = MusicMetadataSnapshot(coverArtData: nil, title: "Song", artist: "Artist", songId: "12345")
+        let metadata = [AVMetadataItem].movieMetadata(group: "Group", author: "A", address: nil, location: nil,
+                                                      date: Date(), music: music)
+        let recorder = try MovieRecording(
+            url: url,
+            videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 180, AVVideoHeightKey: 320],
+            audioSettings: deviceAudioSettings,
+            metadata: metadata
+        )
+        let frames = releaseDuringGap ? 12 : 24
+        let pcm = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1,
+                                             interleaved: true))
+        let tone = testTone(frequency: 600, count: 1600)
+        for index in 0 ..< frames {
+            let timestamp = CMTime(value: Int64(index), timescale: 30)
+            if !(8 ..< 15).contains(index) {
+                var storage: CVPixelBuffer?
+                // Exercise the recorder's fallback for buffers without IOSurface backing.
+                let status = CVPixelBufferCreate(nil, 180, 320, kCVPixelFormatType_32BGRA, nil, &storage)
+                try #require(status == kCVReturnSuccess)
+                let pixels = try #require(storage)
+                CVPixelBufferLockBaseAddress(pixels, [])
+                if let base = CVPixelBufferGetBaseAddress(pixels) {
+                    memset(base, index < 8 ? 0 : 255, CVPixelBufferGetBytesPerRow(pixels) * CVPixelBufferGetHeight(pixels))
+                }
+                CVPixelBufferUnlockBaseAddress(pixels, [])
+                let format = try CMVideoFormatDescription(imageBuffer: pixels)
+                let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                                presentationTimeStamp: timestamp, decodeTimeStamp: .invalid)
+                let frame = try CMSampleBuffer(imageBuffer: pixels, dataReady: true, formatDescription: format,
+                                               sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+                try recorder.append(frame, isVideo: true)
+                if index == 15 { try recorder.append(frame, isVideo: true) }
+            }
+
+            let sound = try makeAudioSampleBuffer(samples: tone, format: pcm, timestamp: timestamp)
+            try recorder.append(sound, isVideo: false)
+            try await Task.sleep(for: .milliseconds(8))
+        }
+        let writtenURL = try await withCheckedThrowingContinuation { continuation in
+            recorder.finish { continuation.resume(with: $0) }
+        }
+        let asset = AVURLAsset(url: writtenURL)
+        let videos = try await asset.loadTracks(withMediaType: .video)
+        let audios = try await asset.loadTracks(withMediaType: .audio)
+        #expect(videos.count == 1)
+        #expect(audios.count == 1)
+        let videoRange = try await #require(videos.first).load(.timeRange)
+        let audioRange = try await #require(audios.first).load(.timeRange)
+        let expected = Double(releaseDuringGap ? 8 : 17) / 30
+        let duration = try await asset.load(.duration)
+        #expect(abs(duration.seconds - expected) < 0.02)
+        #expect(abs(videoRange.duration.seconds - expected) < 0.02)
+        #expect(abs(audioRange.duration.seconds - expected) < 0.04)
+        let parsed = try await asset.load(.metadata).loadPlaybackMetadata()
+        #expect(parsed.group == "Group")
+        #expect(parsed.title == "Song")
+        #expect(parsed.artist == "Artist")
+        #expect(parsed.songId == "12345")
+        let unavailable = MusicClip(url: url.appendingPathExtension("missing"), start: 0)
+        let fallback = try await VideoWatermarkCompositor.prepare(asset, watermark: nil, metadata: metadata, music: unavailable)
+        #expect(fallback == url)
+        let levels = try await audioLevels(in: AVURLAsset(url: fallback))
+        #expect(levels.microphone > 4_000)
+        #expect(levels.music < 500)
+    }
+
+    @Test("Releasing before the first video frame fails without sending an empty movie")
+    func noFrames() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let recorder = try MovieRecording(
+            url: url,
+            videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 180, AVVideoHeightKey: 320],
+            audioSettings: nil, metadata: []
+        )
+        let result = await withCheckedContinuation { continuation in
+            recorder.finish { continuation.resume(returning: $0) }
+        }
+        if case .success = result { Issue.record("An empty recording should fail") }
+    }
+}
+
+@MainActor
+private final class PreviewPlayer: NSObject, MusicPlaybackControlling {
+    var nowPlayingItem: MPMediaItem? { nil }
+    var playbackState = MPMusicPlaybackState.paused
+    var currentPlaybackTime: TimeInterval = 63
+    func play() { playbackState = .playing }
+    func pause() { playbackState = .paused }
+    func beginGeneratingPlaybackNotifications() {}
+    func endGeneratingPlaybackNotifications() {}
+}
+
+@Suite("Inviting to TapSnap")
+@MainActor
+struct GroupInvitationTests {
+    @Test("Menu offers Invite and only the sender’s own groups can be included")
+    func menu() {
+        let menu = MenuViewController()
+        menu.loadViewIfNeeded()
+        #expect(menu.navigationItem.rightBarButtonItem?.title == "Invite")
+        let mine = CKRecord(recordType: .group)
+        let theirs = CKRecordZone.ID(zoneName: "SharedZone", ownerName: "_anotherUser")
+        let other = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "g", zoneID: theirs))
+        #expect(GroupInvitation.ownedGroups([other, mine]).map(\.recordID) == [mine.recordID])
+        #expect(GroupInvitation.ownedGroups([other]).isEmpty)
+    }
+
+    @Test("A single share message keeps the group and optional TestFlight links together")
+    func invitation() throws {
+        let group = try #require(URL(string: "https://www.icloud.com/share/test-group"))
+        let beta = "https://testflight.apple.com/join/AbCd1234"
+        let invitation = GroupInvitation(group: ("Friends", group), publicLink: beta)
+        #expect(invitation.message.contains("Friends"))
+        #expect(invitation.message.contains(group.absoluteString))
+        #expect(invitation.message.contains(beta))
+        let appOnly = GroupInvitation(publicLink: beta)
+        #expect(appOnly.message.contains(beta))
+        #expect(!appOnly.message.contains(group.absoluteString))
+        for value in [nil, "", "$(TESTFLIGHT_PUBLIC_LINK)", "https://example.com/join/abc", "https://testflight.apple.com/join/"] as [String?] {
+            let message = GroupInvitation(group: ("Friends", group), publicLink: value).message
+            #expect(message.contains(group.absoluteString))
+            #expect(!message.contains("TestFlight"))
+            #expect(!GroupInvitation(publicLink: value).message.contains("https://"))
+        }
+    }
+
+    @Test("Invites survive temporary iCloud errors but revoked shares stop retrying")
+    func retry() {
+        #expect(GroupInvitationInbox.shouldRetry(CKError(.notAuthenticated)))
+        #expect(GroupInvitationInbox.shouldRetry(CKError(.networkUnavailable)))
+        #expect(!GroupInvitationInbox.shouldRetry(CKError(.unknownItem)))
+        #expect(!GroupInvitationInbox.shouldRetry(CKError(.permissionFailure)))
+    }
+}
+
+@Suite("Camera group grid")
+@MainActor
+struct CameraGroupGridTests {
+    @Test("Only groups occupy the camera grid, starting at the top left")
+    func firstGroup() throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 420, height: 210)
+        #expect(grid.showGroups([]) == 0)
+        grid.layoutIfNeeded()
+        #expect(grid.numberOfItems(inSection: 0) == 0)
+
+        let record = CKRecord(recordType: .group)
+        record[GroupKey.name] = "Test"
+        #expect(grid.showGroups([record]) == 1)
+        grid.layoutIfNeeded()
+        #expect(grid.numberOfItems(inSection: 0) == 1)
+        let first = IndexPath(item: 0, section: 0)
+        let group = try #require(grid.cellForItem(at: first) as? ContactCollectionViewCell)
+        #expect(group.descendant(UILabel.self)?.text == "Test")
+        #expect(group.frame.origin == .zero)
+    }
+
+    @Test("Each camera page fits eight groups", arguments: [375, 402, 420])
+    func paging(width: Int) throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(width) / 2)
+        let records = (0..<17).map { _ in CKRecord(recordType: .group) }
+        for (count, pages) in [(8, 1), (9, 2), (16, 2), (17, 3), (1, 1)] {
+            #expect(grid.showGroups(Array(records.prefix(count))) == pages)
+            grid.layoutIfNeeded()
+            #expect(grid.numberOfItems(inSection: 0) == count)
+            #expect(abs(grid.contentSize.width - CGFloat(width * pages)) < 1)
+            let index = count - 1
+            let last = try #require(grid.layoutAttributesForItem(at: IndexPath(item: index, section: 0)))
+            #expect(abs(last.frame.minX - CGFloat(index / 8 * width) - CGFloat(index % 4 * width) / 4) < 1)
+            #expect(abs(last.frame.minY - CGFloat(index % 8 / 4 * width) / 4) < 1)
+        }
+    }
+}
+
+@Suite("Camera editing and switching", .serialized)
+struct CameraFlipAnimationTests {
+    @Test("Camera launch and backgrounding keep the keyboard closed without erasing the draft")
+    @MainActor
+    func cameraKeyboardFocus() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let delegate = SceneDelegate()
+        let window = UIWindow(windowScene: scene)
+        delegate.window = window
+        let previous = Current.editingSubject.value
+        defer { Current.editingSubject.send(previous) }
+        Current.editingSubject.send(.none)
+        let overlay = CameraOverlayView()
+        window.addSubview(overlay)
+        let text = try #require(overlay.descendant(TextOverlayView.self))
+        #expect(!text.canBecomeFirstResponder)
+        #expect(!text.becomeFirstResponder())
+        #expect(!text.isFirstResponder)
+        let keyboard = try #require(overlay.descendant(UIButton.self, label: "Text"))
+        keyboard.sendActions(for: .touchUpInside)
+        #expect(Current.editingSubject.value == .keyboard)
+        #expect(text.canBecomeFirstResponder)
+        text.text = "Keep this caption"
+        delegate.sceneDidEnterBackground(scene)
+        await Task.yield()
+        #expect(Current.editingSubject.value == .none)
+        #expect(!text.canBecomeFirstResponder)
+        #expect(!text.isFirstResponder)
+        #expect(text.text == "Keep this caption")
+    }
+
+    @Test("Drawing keeps the caption and pen settings across Music, and clearing leaves Draw selected")
+    @MainActor
+    func drawingEditor() async throws {
+        let overlay = CameraOverlayView()
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 420, height: 616))
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: host.topAnchor),
+            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
+        host.layoutIfNeeded()
+        let text = try #require(overlay.descendant(TextOverlayView.self))
+        let canvas = try #require(overlay.descendant(PKCanvasView.self))
+        let mode = Current.editingSubject.value
+        defer { Current.editingSubject.send(mode) }
+        text.text = "Hey"
+        let drawButton = try #require(overlay.descendant(UIButton.self, label: "Draw"))
+        drawButton.sendActions(for: .touchUpInside)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let panel = try #require(text.inputView as? DrawingToolsView)
+        #expect(canvas.pencilKitResponderState.activeToolPicker == nil)
+        #expect(canvas.pencilKitResponderState.toolPickerVisibility == .inactive)
+        let sizes = try #require(panel.descendant(UISegmentedControl.self))
+        #expect(sizes.numberOfSegments == 5)
+        let names = ["White", "Red", "Orange", "Yellow", "Black", "Green", "Blue", "Purple"]
+        let colors = try names.map { name in try #require(panel.descendant(UIButton.self, label: name)) }
+        #expect(colors[0].isSelected)
+        #expect(sizes.selectedSegmentIndex == 2)
+        for (index, width) in [1, 6, 12, 18, 25].enumerated() {
+            sizes.selectedSegmentIndex = index
+            sizes.sendActions(for: .valueChanged)
+            let pen = try #require(canvas.tool as? PKInkingTool)
+            #expect(pen.inkType == .pen)
+            #expect(pen.width == CGFloat(width))
+        }
+        for color in colors {
+            color.sendActions(for: .touchUpInside)
+            #expect(colors.filter { $0.isSelected } == [color])
+        }
+        let selected = try #require(canvas.tool as? PKInkingTool)
+        #expect(selected.width == 25)
+        let purple = UIColor.systemPurple.resolvedColor(with: panel.traitCollection)
+        #expect(selected == PKInkingTool(.pen, color: purple.withAlphaComponent(0.8), width: 25))
+        Current.editingSubject.send(.music)
+        while canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let music = try #require(text.inputView as? MusicPlaybackView)
+        #expect(music.frame.height == panel.frame.height)
+        #expect(music.cornerConfiguration == panel.cornerConfiguration)
+        #expect(music.cornerConfiguration == .uniformEdges(topRadius: .fixed(34), bottomRadius: .containerConcentric(minimum: 34)))
+        Current.editingSubject.send(.drawing)
+        while !canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(text.inputView === panel)
+        #expect((canvas.tool as? PKInkingTool) == selected)
+        #expect(text.text == "Hey")
+        host.layoutIfNeeded()
+        #expect(canvas.bounds.width == 420)
+        #expect(overlay.captureWatermarkImage() != nil)
+        overlay.clearEdits()
+        #expect(overlay.captureWatermarkImage() == nil)
+        #expect(Current.editingSubject.value == .drawing)
+        Current.editingSubject.send(.none)
+        while canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(text.inputView == nil)
+        #expect(!canvas.isUserInteractionEnabled)
+    }
+
+    #if !targetEnvironment(simulator)
+    @Test("Music Sync stays open across playback ticks and item changes",
+          .enabled(if: MPMediaLibrary.authorizationStatus() == .authorized))
+    @MainActor
+    func musicRefresh() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let panel = MusicPlaybackView(keyboardHeight: 347)
+        panel.frame.size.width = 420
+        let player = MPMusicPlayerController.systemMusicPlayer
+        for _ in 0 ..< 2 {
+            window.addSubview(panel)
+            try await Task.sleep(for: .milliseconds(1150))
+            NotificationCenter.default.post(name: .MPMusicPlayerControllerNowPlayingItemDidChange, object: player)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(panel.descendant(UISwitch.self)?.isEnabled == true)
+            panel.removeFromSuperview()
+        }
+    }
+    #endif
+
+    @Test("Both the artwork and native switch toggle music sync exactly once")
+    @MainActor
+    func musicSyncCard() throws {
+        let original = Current.musicSyncSubject.value
+        defer { Current.musicSyncSubject.send(original) }
+        Current.musicSyncSubject.send(false)
+        let panel = MusicPlaybackView(keyboardHeight: 347, player: PreviewPlayer())
+        panel.frame.size.width = 420
+        panel.configure(artwork: nil, title: "Song", artist: "Artist", position: 63, duration: 158)
+        panel.layoutIfNeeded()
+        let toggle = try #require(panel.descendant(UISwitch.self))
+        let card = try #require(toggle.superview as? UIControl)
+        #expect(panel.hitTest(CGPoint(x: 90, y: 175), with: nil) === card)
+        #expect(panel.hitTest(CGPoint(x: 262, y: 140), with: nil) === card)
+        let slider = try #require(panel.descendant(UISlider.self, label: "Song position"))
+        let timeline = try #require(slider.superview as? UIStackView)
+        #expect(timeline.arrangedSubviews.compactMap { ($0 as? UILabel)?.text } == ["1:03", "2:38"])
+        #expect(slider.accessibilityValue == "1:03 of 2:38")
+        card.sendActions(for: .touchUpInside)
+        #expect(toggle.isOn)
+        #expect(Current.musicSyncSubject.value)
+        toggle.isOn = false
+        toggle.sendActions(for: .valueChanged)
+        #expect(!Current.musicSyncSubject.value)
+        panel.configure(artwork: nil, title: nil, artist: nil, position: .nan, duration: nil)
+        #expect(timeline.isHidden)
+        #expect(panel.descendant(UIStackView.self, label: "Not Playing, Start a song in Apple Music to sync") != nil)
+    }
+
+    @Test("Preview, rewind and scrubbing set the recording playhead independently of Music Sync")
+    @MainActor
+    func musicControls() throws {
+        let sync = Current.musicSyncSubject.value
+        let player = PreviewPlayer()
+        let panel = MusicPlaybackView(keyboardHeight: 328, player: player)
+        panel.frame.size.width = 375
+        panel.configure(artwork: nil, title: "Song", artist: "Artist", position: 63, duration: 158)
+        panel.layoutIfNeeded()
+        let play = try #require(panel.descendant(UIButton.self, label: "Play"))
+        let rewind = try #require(panel.descendant(UIButton.self, label: "Rewind 5 seconds"))
+        let slider = try #require(panel.descendant(UISlider.self, label: "Song position"))
+        #expect(rewind.configuration?.image != nil)
+        for control in [play, rewind, slider] as [UIControl] {
+            let rect = control.convert(control.bounds, to: panel)
+            #expect(rect.height >= 44 && rect.width >= 44)
+            let hit = try #require(panel.hitTest(CGPoint(x: rect.midX, y: rect.midY), with: nil))
+            #expect(hit.isDescendant(of: control))
+        }
+        play.sendActions(for: .touchUpInside)
+        #expect(player.playbackState == .playing)
+        #expect(play.accessibilityLabel == "Pause")
+        rewind.sendActions(for: .touchUpInside)
+        #expect(player.currentPlaybackTime == 58)
+        #expect(player.playbackState == .playing)
+        play.sendActions(for: .touchUpInside)
+        #expect(player.playbackState == .paused)
+        #expect(play.accessibilityLabel == "Play")
+        slider.sendActions(for: .touchDown)
+        slider.value = 90
+        slider.sendActions(for: .valueChanged)
+        #expect(slider.accessibilityValue == "1:30 of 2:38")
+        #expect(player.currentPlaybackTime == 58)
+        slider.sendActions(for: .touchUpOutside)
+        #expect(player.currentPlaybackTime == 90)
+        slider.sendActions(for: .touchDown)
+        slider.value = 47
+        slider.sendActions(for: .valueChanged)
+        slider.sendActions(for: .touchCancel)
+        #expect(slider.value == 90)
+        #expect(player.currentPlaybackTime == 90)
+        slider.value = 3
+        slider.sendActions(for: .valueChanged)
+        #expect(player.currentPlaybackTime == 3)
+        #expect(slider.accessibilityValue == "0:03 of 2:38")
+        rewind.sendActions(for: .touchUpInside)
+        #expect(player.currentPlaybackTime == 0)
+        play.sendActions(for: .touchUpInside)
+        player.currentPlaybackTime = 9.5
+        panel.finishPreview()
+        #expect(player.playbackState == .paused)
+        #expect(player.currentPlaybackTime == 9.5)
+        #expect(Current.musicSyncSubject.value == sync)
+    }
+
+    @Test("An untouched song keeps playing and a stale drag cannot seek a new track")
+    @MainActor
+    func musicTrackChange() throws {
+        let player = PreviewPlayer()
+        player.play()
+        let panel = MusicPlaybackView(keyboardHeight: 347, player: player)
+        panel.configure(artwork: nil, title: "Song", artist: nil, position: 63, duration: 158)
+        let slider = try #require(panel.descendant(UISlider.self))
+        slider.sendActions(for: .touchDown)
+        slider.value = 14
+        slider.sendActions(for: .valueChanged)
+        player.currentPlaybackTime = 1
+        panel.configure(artwork: nil, title: "Next", artist: nil, position: 1, duration: 100)
+        slider.sendActions(for: .touchUpInside)
+        #expect(player.currentPlaybackTime == 1)
+        #expect(slider.value == 1)
+        panel.configure(artwork: nil, title: "Live", artist: nil, position: .nan, duration: .infinity)
+        #expect(slider.superview?.isHidden == true)
+        #expect(panel.descendant(UIButton.self, label: "Rewind 5 seconds")?.isEnabled == false)
+        panel.finishPreview()
+        #expect(player.playbackState == .playing)
+    }
+
+    @Test("Closing the editor highlights only attached edits, and clearing them restores monochrome")
+    @MainActor
+    func attachmentColors() async throws {
+        let previousMode = Current.editingSubject.value
+        let previousSync = Current.musicSyncSubject.value
+        defer {
+            Current.editingSubject.send(previousMode)
+            Current.musicSyncSubject.send(previousSync)
+        }
+        Current.editingSubject.send(.keyboard)
+        let overlay = CameraOverlayView()
+        let text = try #require(overlay.descendant(TextOverlayView.self))
+        let caption = try #require(overlay.descendant(UIButton.self, label: "Text"))
+        let music = try #require(overlay.descendant(UIButton.self, label: "Music Sync"))
+        let draw = try #require(overlay.descendant(UIButton.self, label: "Draw"))
+        text.text = "Hey"
+        Current.musicSyncSubject.send(true)
+        Current.editingSubject.send(.none)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while (!caption.isSelected || !music.isSelected), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(caption.tintColor == CameraEditorTool.text.color)
+        #expect(music.tintColor == .systemRed)
+        #expect(!draw.isSelected && draw.tintColor == .label)
+        overlay.clearEdits()
+        #expect(!caption.isSelected && caption.tintColor == .label)
+        #expect(music.isSelected)
+        Current.musicSyncSubject.send(false)
+        while music.isSelected, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(music.tintColor == .label)
+    }
+
+    @Test("Both lock icons are filled and only the active lock is yellow")
+    @MainActor
+    func lockTint() throws {
+        let original = Current.lockMeidaBetweenSendSubject.value
+        defer { Current.lockMeidaBetweenSendSubject.send(original) }
+        Current.lockMeidaBetweenSendSubject.send(false)
+        let overlay = CameraOverlayView()
+        let lock = try #require(overlay.descendant(UIButton.self, label: "Keep edits between sends"))
+        #expect(!lock.isSelected && lock.tintColor == .label)
+        let off = try #require(UIImage(systemName: "lock.slash.fill"))
+        let on = try #require(UIImage(systemName: "lock.fill"))
+        #expect(lock.image(for: .normal) == off)
+        #expect(lock.image(for: .selected) == on)
+        lock.sendActions(for: .touchUpInside)
+        #expect(lock.isSelected && lock.tintColor == .systemYellow)
+        let reopened = CameraOverlayView()
+        let restored = try #require(reopened.descendant(UIButton.self, label: "Keep edits between sends"))
+        #expect(restored.isSelected && restored.tintColor == .systemYellow)
+        lock.sendActions(for: .touchUpInside)
+        #expect(!lock.isSelected && lock.tintColor == .label)
+    }
+
+    @Test("Flipping during recording preserves the active capture")
+    @MainActor
+    func flipDuringRecording() throws {
+        let overlay = CameraOverlayView()
+        let preview = try #require(overlay.descendant(UIView.self, label: "Camera preview"))
+        let flip = try #require(preview.accessibilityCustomActions?.first { $0.name == "Flip camera" })
+        let start = Current.activeCameraSubject.value
+        let action = Current.mediaActionSubject.value
+        defer {
+            Current.activeCameraSubject.send(start)
+            Current.mediaActionSubject.send(action)
+        }
+        Current.mediaActionSubject.send(.captureVideoStart)
+        #expect(flip.actionHandler?(flip) == true)
+        #expect(Current.activeCameraSubject.value != start)
+        #expect(Current.mediaActionSubject.value == .captureVideoStart)
+        #expect(flip.actionHandler?(flip) == true)
+        #expect(Current.activeCameraSubject.value == start)
+    }
+
+    @Test("The live preview stays full-size during the hardware switch")
+    @MainActor
+    func blurOnlyFlip() async throws {
+        let preview = CameraPreviewView(session: AVCaptureSession())
+        var switched = false
+        preview.animateCameraFlip(reduceMotion: false) {
+            #expect(preview.isFlipBlurVisible)
+            #expect(CATransform3DIsIdentity(preview.previewLayerTransform))
+            switched = true
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !switched, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(switched)
     }
 
     @Test("Rapidly interrupted camera flips settle cleanly at identity with blur hidden")
@@ -732,12 +1836,12 @@ struct CameraFlipAnimationTests {
         preview.layoutIfNeeded()
 
         let completedSwitches = Mutex<[AVCaptureDevice.Position]>([])
-        preview.animateCameraFlip(to: .front, reduceMotion: false) {
+        preview.animateCameraFlip(reduceMotion: false) {
             try? await Task.sleep(for: .milliseconds(30))
             completedSwitches.withLock { $0.append(.front) }
         }
         try await Task.sleep(for: .milliseconds(40))
-        preview.animateCameraFlip(to: .back, reduceMotion: false) {
+        preview.animateCameraFlip(reduceMotion: false) {
             try? await Task.sleep(for: .milliseconds(20))
             completedSwitches.withLock { $0.append(.back) }
         }
@@ -762,7 +1866,7 @@ struct CameraFlipAnimationTests {
         preview.layoutIfNeeded()
 
         let didSwitch = Mutex(false)
-        preview.animateCameraFlip(to: .front, reduceMotion: true) {
+        preview.animateCameraFlip(reduceMotion: true) {
             try? await Task.sleep(for: .milliseconds(20))
             didSwitch.withLock { $0 = true }
         }
@@ -776,6 +1880,200 @@ struct CameraFlipAnimationTests {
         #expect(didSwitch.withLock { $0 })
         #expect(!preview.isFlipBlurVisible)
         #expect(CATransform3DEqualToTransform(preview.previewLayerTransform, CATransform3DIdentity))
+    }
+
+    @Test("The glass count pops on arrival and stays quiet during refresh and playback")
+    @MainActor
+    func unreadArrivals() throws {
+        let button = UnreadTapsButton(frame: .zero)
+        let spinner = UnreadTapsButton.makeLoadingIndicator()
+        #expect(spinner.isAnimating)
+        #expect(spinner.color == UIColor.systemRed)
+        #expect(spinner.color == button.configuration?.baseBackgroundColor)
+        let first = URL(filePath: "/first.mov")
+        let second = URL(filePath: "/second.heic")
+        button.update(from: [], to: [first], reduceMotion: false)
+        let entry = try #require(button.layer.animation(forKey: "arrival") as? CAKeyframeAnimation)
+        #expect(entry.keyPath == "transform.scale")
+        #expect(button.accessibilityValue == "1")
+        #expect(button.intrinsicContentSize == CGSize(width: 44, height: 44))
+        #expect(button.configuration?.title == "1")
+        #expect(button.layer.shadowOpacity == 0)
+        #expect(button.transform == .identity)
+
+        button.layer.removeAnimation(forKey: "arrival")
+        button.update(from: [first], to: [first, second], reduceMotion: false)
+        #expect(button.layer.animation(forKey: "arrival") != nil)
+        #expect(button.configuration?.title == "2")
+        button.layer.removeAnimation(forKey: "arrival")
+        button.update(from: [first, second], to: [second, first])
+        button.update(from: [second, first], to: [first])
+        button.update(from: [first], to: [first])
+        #expect(button.layer.animation(forKey: "arrival") == nil)
+        #expect(button.accessibilityValue == "1")
+
+        button.update(from: [first], to: [second], reduceMotion: true)
+        let fade = try #require(button.layer.animation(forKey: "arrival") as? CABasicAnimation)
+        #expect(fade.keyPath == "opacity")
+    }
+
+    @Test("Music and Draw use the same keyboard height and follow keyboard resizing")
+    @MainActor
+    func editorModeHeight() {
+        let panel = MusicPlaybackView(keyboardHeight: 347)
+        #expect(panel.bounds.height == 347)
+        let air = CGSize(width: 420, height: 912)
+        let pro = CGSize(width: 402, height: 874)
+        let measured = CGSize(width: 420, height: 368)
+        #expect(CameraEditorBar.panelHeight(in: air, measuredKeyboard: nil) == 347)
+        #expect(CameraEditorBar.panelHeight(in: pro, measuredKeyboard: nil) == 328)
+        #expect(CameraEditorBar.panelHeight(in: air, measuredKeyboard: measured) == 368)
+        #expect(CameraEditorBar.panelHeight(in: pro, measuredKeyboard: measured) == 328)
+
+        let parent = UIView(frame: CGRect(x: 0, y: 0, width: 420, height: 912))
+        let bar = CameraEditorBar(frame: .zero)
+        parent.addSubview(bar)
+        let aboveKeyboard = bar.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -357)
+        aboveKeyboard.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            bar.centerXAnchor.constraint(equalTo: parent.centerXAnchor),
+            bar.widthAnchor.constraint(equalToConstant: 388),
+            bar.heightAnchor.constraint(equalToConstant: 44),
+            aboveKeyboard,
+        ])
+        func layout(_ mode: EditState, keyboardHeight: CGFloat) {
+            bar.show(mode)
+            aboveKeyboard.constant = -keyboardHeight - 10
+            // This detached host has no window to schedule a layout pass.
+            parent.setNeedsLayout()
+            parent.layoutIfNeeded()
+        }
+        layout(.keyboard, keyboardHeight: 347)
+        let reference = bar.frame
+        #expect(reference.maxY == 555)
+        layout(.drawing, keyboardHeight: 347)
+        #expect(bar.frame == reference)
+        layout(.music, keyboardHeight: 347)
+        #expect(bar.frame == reference)
+        layout(.drawing, keyboardHeight: 381)
+        #expect(bar.frame.maxY == 521)
+        layout(.keyboard, keyboardHeight: 381)
+        #expect(bar.frame.maxY == 521)
+    }
+
+    @Test("Inactive camera shortcuts are monochrome and editor symbols stay white in every mode",
+          arguments: [320, 375, 402, 420])
+    @MainActor
+    func cameraTools(width: Int) throws {
+        let overlay = CameraOverlayView()
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: CGFloat(width), height: 540))
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: host.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+        ])
+        host.layoutIfNeeded()
+        #expect(overlay.bounds.width == CGFloat(width))
+        let bar = CameraEditorBar(frame: .zero)
+        let selector = try #require(bar.descendant(UISegmentedControl.self))
+        let location = try #require(overlay.descendant(UIButton.self, label: "Include location"))
+        let lock = try #require(overlay.descendant(UIButton.self, label: "Keep edits between sends"))
+        let locationOff = try #require(UIImage(systemName: "location.slash.fill"))
+        let locationOn = try #require(UIImage(systemName: "location.fill"))
+        #expect(location.image(for: .normal) == locationOff)
+        #expect(location.image(for: .selected) == locationOn)
+        #expect(location.tintColor == (location.isSelected ? UIColor.systemBlue : .label))
+        #expect(lock.tintColor == (lock.isSelected ? UIColor.systemYellow : .label))
+        let previous = Current.editingSubject.value
+        defer { Current.editingSubject.send(previous) }
+        var right = lock.convert(lock.bounds, to: overlay).maxX
+        let modes: [EditState] = [.drawing, .music, .keyboard]
+        for (index, name) in ["Draw", "Music Sync", "Text"].enumerated() {
+            let button = try #require(overlay.descendant(UIButton.self, label: name))
+            let frame = button.convert(button.bounds, to: overlay)
+            #expect(frame.width >= 44)
+            #expect(frame.minX - right >= (index == 0 ? 24 : 7))
+            right = frame.maxX
+            #expect(button.tintColor == .label)
+            bar.show(modes[index])
+            for segment in modes.indices {
+                let icon = try #require(selector.imageForSegment(at: segment))
+                let symbol = CameraEditorTool.all[segment].symbol
+                let white = UIImage(systemName: symbol)?.withTintColor(.white, renderingMode: .alwaysOriginal)
+                #expect(icon.renderingMode == .alwaysOriginal)
+                #expect(icon == white)
+            }
+            #expect(selector.selectedSegmentIndex == index)
+            selector.sendActions(for: .valueChanged)
+            #expect(Current.editingSubject.value == modes[index])
+        }
+        #expect(abs(right - CGFloat(width - 8)) < 1)
+    }
+
+    @Test("Camera zoom presets stay accessible without a visible zoom control")
+    @MainActor
+    func zoomWithoutReadout() throws {
+        let overlay = CameraOverlayView()
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: host.topAnchor),
+            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
+        host.layoutIfNeeded()
+
+        #expect(overlay.descendant(UIButton.self, label: "Camera zoom") == nil)
+        #expect(overlay.descendant(UIButton.self, label: "Flip camera") == nil)
+        let gestures = overlay.gestureRecognizers?.compactMap { $0 as? UITapGestureRecognizer }
+        #expect(gestures?.contains { $0.numberOfTapsRequired == 2 && $0.isEnabled } == true)
+        let preview = try #require(overlay.descendant(UIView.self, label: "Camera preview"))
+        #expect(preview.accessibilityCustomActions?.contains { $0.name == "Cycle camera zoom" } == true)
+        let centers = try ["Include location", "Keep edits between sends", "Draw", "Music Sync", "Text"].map { name in
+            let button = try #require(overlay.descendant(UIButton.self, label: name))
+            return button.convert(button.bounds, to: overlay).midX
+        }
+        #expect(centers == [36, 100, 226, 290, 354])
+        #expect(overlay.captureWatermarkImage() == nil)
+    }
+}
+
+@Suite("Group icons")
+struct GroupIconTests {
+    @Test func `the ten group symbols are available and editable after saving`() throws {
+        #expect(GroupIcon.symbols.count == 10)
+        #expect(Set(GroupIcon.symbols.map(\.0)).count == 10)
+        for (symbol, _) in GroupIcon.symbols {
+            #expect(UIImage(systemName: symbol) != nil)
+            let icon = GroupIcon(mark: .symbol(symbol), tint: .teal)
+            let avatar = try icon.pngData()
+            #expect(UIImage(data: avatar)?.size == CGSize(width: 512, height: 512))
+            #expect(GroupIcon.read(from: avatar) == icon)
+        }
+    }
+
+    @Test func `keyboard emoji round trip with skin tones flags and joined characters`() throws {
+        let emoji = ["👍🏽", "🇮🇹", "🏳️‍🌈", "👩🏾‍🚀", "1️⃣", "❤️", "🪩"]
+        for (value, tint) in zip(emoji, GroupIcon.Tint.allCases) {
+            let icon = GroupIcon(mark: .emoji(value), tint: tint)
+            let avatar = try icon.pngData()
+            #expect(GroupIcon.read(from: avatar) == icon)
+        }
+        for character in "word #1*字" {
+            #expect(!GroupIcon.isEmoji(character))
+        }
+    }
+
+    @Test func `regular photos and unsupported icon data are not interpreted as editable icons`() throws {
+        let photo = try #require(GroupIcon().image().pngData())
+        #expect(GroupIcon.read(from: photo) == nil)
+        for mark in [GroupIcon.Mark.symbol("unknown"), .emoji("abc"), .emoji("🌵🌵")] {
+            let data = try GroupIcon(mark: mark).pngData()
+            #expect(GroupIcon.read(from: data) == nil)
+        }
     }
 }
 
@@ -877,7 +2175,903 @@ struct ProximityPairingTests {
     }
 }
 
+@Suite("Server Message Flush & Retention")
+struct ServerMessageFlushTests {
+    @Test("MessageFlushWindow computes accurate 1-week, 1-month, 1-year, and all cutoffs")
+    func flushWindowCutoffs() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 12)))
+
+        let weekCutoff = try #require(MessageFlushWindow.oneWeek.cutoffDate(relativeTo: now, calendar: calendar))
+        let monthCutoff = try #require(MessageFlushWindow.oneMonth.cutoffDate(relativeTo: now, calendar: calendar))
+        let yearCutoff = try #require(MessageFlushWindow.oneYear.cutoffDate(relativeTo: now, calendar: calendar))
+
+        #expect(weekCutoff == calendar.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 12)))
+        #expect(monthCutoff == calendar.date(from: DateComponents(year: 2026, month: 11, day: 12, hour: 12)))
+        #expect(yearCutoff == calendar.date(from: DateComponents(year: 2025, month: 12, day: 12, hour: 12)))
+        #expect(MessageFlushWindow.all.cutoffDate(relativeTo: now, calendar: calendar) == nil)
+    }
+
+    @Test("shouldFlush enforces age cutoffs and protects other members' messages in shared zones")
+    func shouldFlushAgeAndScopeBoundaries() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 12)))
+        let eightDaysAgo = try #require(calendar.date(byAdding: .day, value: -8, to: now))
+        let twoDaysAgo = try #require(calendar.date(byAdding: .day, value: -2, to: now))
+
+        // Owner's private SharedZone: all expired messages are eligible regardless of recipient.
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: eightDaysAgo,
+            recipientRecordName: "_friendA",
+            creatorRecordName: "_friendB",
+            scope: .private,
+            currentUserRecordName: "_me",
+            window: .oneWeek,
+            now: now,
+            calendar: calendar
+        ))
+
+        // Newer than 1 week is preserved.
+        #expect(!MessageRoutingHelper.shouldFlush(
+            creationDate: twoDaysAgo,
+            recipientRecordName: "_friendA",
+            creatorRecordName: "_me",
+            scope: .private,
+            currentUserRecordName: "_me",
+            window: .oneWeek,
+            now: now,
+            calendar: calendar
+        ))
+
+        // In someone else's shared zone: messages between two other users are NEVER flushed.
+        #expect(!MessageRoutingHelper.shouldFlush(
+            creationDate: eightDaysAgo,
+            recipientRecordName: "_friendA",
+            creatorRecordName: "_friendB",
+            scope: .shared,
+            currentUserRecordName: "_me",
+            window: .oneWeek,
+            now: now,
+            calendar: calendar
+        ))
+
+        // In someone else's shared zone: expired messages sent by me OR addressed to me ARE flushed.
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: eightDaysAgo,
+            recipientRecordName: "_friendA",
+            creatorRecordName: "_me",
+            scope: .shared,
+            currentUserRecordName: "_me",
+            window: .oneWeek,
+            now: now,
+            calendar: calendar
+        ))
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: eightDaysAgo,
+            recipientRecordName: "_me",
+            creatorRecordName: "_friendB",
+            scope: .shared,
+            currentUserRecordName: "_me",
+            window: .oneWeek,
+            now: now,
+            calendar: calendar
+        ))
+
+        // Window `.all` matches even recent messages belonging to this scope/user.
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: twoDaysAgo,
+            recipientRecordName: "_friendA",
+            creatorRecordName: "_me",
+            scope: .private,
+            currentUserRecordName: "_me",
+            window: .all,
+            now: now,
+            calendar: calendar
+        ))
+    }
+
+    @Test("AutoFlushPolicy persists selected retention window cleanly")
+    func autoFlushPolicyPersistence() throws {
+        let suiteName = "app.tapsnap.tests.flush.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(AutoFlushPolicy.current(defaults: defaults) == .off)
+        #expect(AutoFlushPolicy.off.flushWindow == nil)
+
+        for policy in [AutoFlushPolicy.oneWeek, .oneMonth, .oneYear, .off] {
+            AutoFlushPolicy.setCurrent(policy, defaults: defaults)
+            #expect(AutoFlushPolicy.current(defaults: defaults) == policy)
+        }
+    }
+}
+
+@Suite("Camera orientation & smooth multi-lens zoom")
+struct CameraOrientationAndZoomTests {
+    #if !targetEnvironment(simulator)
+    @Test("Front and rear connections use their own portrait angles after each switch",
+          .enabled(if: AVCaptureDevice.authorizationStatus(for: .video) == .authorized))
+    @MainActor
+    func cameraConnectionCalibration() async throws {
+        guard #available(iOS 27.0, *) else { return }
+        let controller = CameraSessionController()
+        let preview = CameraPreviewView(session: controller.session)
+        controller.attachPreviewLayer(preview.previewLayer)
+        // Configure the physical sensors without starting capture or recording.
+        controller.bootstrap()
+        let checkMicrophone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        for (index, position) in [AVCaptureDevice.Position.front, .back, .front, .back].enumerated() {
+            // Queue the same audio transitions used when opening and closing the inbox.
+            if checkMicrophone, index == 1 { controller.detachMicrophoneForPlayback() }
+            if checkMicrophone, index == 2 { controller.restoreMicrophone() }
+            let actual = await controller.setCamera(to: position)
+            if checkMicrophone {
+                let audio = AVAudioSession.sharedInstance()
+                let output = try #require(controller.session.outputs.compactMap { $0 as? AVCaptureAudioDataOutput }.first)
+                #expect(audio.mode == .default)
+                #expect(audio.categoryOptions.contains(.mixWithOthers))
+                #expect(audio.category == .playAndRecord)
+                #expect(audio.categoryOptions.contains(.defaultToSpeaker))
+                if index == 1 {
+                    #expect(output.connection(with: .audio) == nil)
+                } else {
+                    #expect(output.connection(with: .audio)?.isEnabled == true)
+                }
+            }
+            try #require(actual == position)
+            let output = try #require(controller.session.outputs.compactMap { $0 as? AVCaptureVideoDataOutput }.first)
+            let video = try #require(output.connection(with: .video))
+            let display = try #require(preview.previewLayer?.connection)
+            let input = try #require(video.inputPorts.first?.input as? AVCaptureDeviceInput)
+            let rotation = AVCaptureDevice.RotationCoordinator(device: input.device, previewLayer: nil)
+            let portrait = rotation.videoRotationAngleRelative(toDeviceOrientation: .portrait)
+            #expect(input.device.position == position)
+            #expect(display.inputPorts.first?.input === input)
+            #expect(video.videoRotationAngle == portrait)
+            #expect(display.videoRotationAngle == portrait)
+            #expect(video.isVideoMirrored == (position == .front))
+            #expect(display.isVideoMirrored == (position == .front))
+            #expect(!output.deliversPreviewSizedOutputBuffers)
+            #expect(controller.session.sessionPreset == .hd1920x1080)
+        }
+    }
+    #endif
+
+    @Test("CameraOrientationPolicy normalizes angles, portrait settings, and dynamic aspect ratios")
+    func orientationPolicyCalculations() {
+        #expect(CameraOrientationPolicy.normalizedAngle(0) == 0)
+        #expect(CameraOrientationPolicy.normalizedAngle(90) == 90)
+        #expect(CameraOrientationPolicy.normalizedAngle(180) == 180)
+        #expect(CameraOrientationPolicy.normalizedAngle(270) == 270)
+        #expect(CameraOrientationPolicy.normalizedAngle(360) == 0)
+        #expect(CameraOrientationPolicy.normalizedAngle(-90) == 270)
+        #expect(CameraOrientationPolicy.normalizedAngle(450) == 90)
+
+        // Landscape sensor (needs 90° rotation for portrait) -> pick 16:9 so rotated frame is 9:16 portrait.
+        let ratios: [AVCaptureDevice.AspectRatio] = [.ratio4x3, .ratio3x4, .ratio16x9, .ratio9x16, .ratio1x1]
+        #expect(CameraOrientationPolicy.preferredDynamicAspectRatio(supported: ratios, portraitRotationAngle: 90) == .ratio16x9)
+        #expect(CameraOrientationPolicy.preferredDynamicAspectRatio(supported: ratios, portraitRotationAngle: 270) == .ratio16x9)
+        // Native portrait sensor (needs 0° or 180° rotation) -> pick 9:16 directly.
+        #expect(CameraOrientationPolicy.preferredDynamicAspectRatio(supported: ratios, portraitRotationAngle: 0) == .ratio9x16)
+        #expect(CameraOrientationPolicy.preferredDynamicAspectRatio(supported: ratios, portraitRotationAngle: 180) == .ratio9x16)
+        #expect(CameraOrientationPolicy.preferredDynamicAspectRatio(supported: [], portraitRotationAngle: 90) == nil)
+
+        // Portrait video settings always enforce width < height and aspect-fill scaling.
+        let landscapeSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: 1920,
+            AVVideoHeightKey: 1080,
+        ]
+        let normalized = CameraOrientationPolicy.portraitVideoSettings(from: landscapeSettings)
+        #expect((normalized[AVVideoWidthKey] as? Int) == 1080)
+        #expect((normalized[AVVideoHeightKey] as? Int) == 1920)
+        #expect((normalized[AVVideoScalingModeKey] as? String) == AVVideoScalingModeResizeAspectFill)
+        for width in [1920, 1440] {
+            let cropped = CameraOrientationPolicy.portraitVideoSettings(from: [
+                AVVideoWidthKey: width, AVVideoHeightKey: 1920,
+            ])
+            #expect(cropped[AVVideoWidthKey] as? Int == 1080)
+            #expect(cropped[AVVideoHeightKey] as? Int == 1920)
+        }
+
+        // Residual rotation angle accounts for connection angle lag during camera swaps.
+        #expect(CameraOrientationPolicy.residualRotationAngle(expectedPortraitAngle: 90, connectionAngle: 90) == 0)
+        #expect(CameraOrientationPolicy.residualRotationAngle(expectedPortraitAngle: 90, connectionAngle: 0) == 90)
+        #expect(CameraOrientationPolicy.residualRotationAngle(expectedPortraitAngle: 0, connectionAngle: 90) == 270)
+    }
+
+    @Test("VideoFrameNormalizer rotates landscape pixels 90° clockwise into upright portrait pixels")
+    func pixelAccurateClockwiseRotation() throws {
+        // Create 320x180 BGRA landscape buffer: top half (y < 90) = RED, bottom half (y >= 90) = BLUE.
+        var storage: CVPixelBuffer?
+        let status = CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_32BGRA, nil, &storage)
+        try #require(status == kCVReturnSuccess)
+        let source = try #require(storage)
+
+        CVPixelBufferLockBaseAddress(source, [])
+        let base = try #require(CVPixelBufferGetBaseAddress(source)).assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRow(source)
+        for y in 0 ..< 180 {
+            let isTop = y < 90
+            for x in 0 ..< 320 {
+                let offset = y * stride + x * 4
+                base[offset + 0] = isTop ? 0 : 255   // B
+                base[offset + 1] = 0                 // G
+                base[offset + 2] = isTop ? 255 : 0   // R
+                base[offset + 3] = 255               // A
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(source, [])
+
+        let normalizer = VideoFrameNormalizer(targetWidth: 180, targetHeight: 320)
+        defer { normalizer.invalidate() }
+
+        let rotated = try #require(normalizer.normalizePixelBuffer(
+            source,
+            sourceWidth: 320,
+            sourceHeight: 180,
+            sourceFormat: kCVPixelFormatType_32BGRA,
+            targetFormat: kCVPixelFormatType_32BGRA,
+            rotationDegrees: 90
+        ))
+        #expect(CVPixelBufferGetWidth(rotated) == 180)
+        #expect(CVPixelBufferGetHeight(rotated) == 320)
+
+        // Rotating 90° CW sends old TOP half -> new RIGHT half (x > 90), old BOTTOM half -> new LEFT half (x < 90).
+        CVPixelBufferLockBaseAddress(rotated, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(rotated, .readOnly) }
+        let outBase = try #require(CVPixelBufferGetBaseAddress(rotated)).assumingMemoryBound(to: UInt8.self)
+        let outStride = CVPixelBufferGetBytesPerRow(rotated)
+
+        let leftPixel = 160 * outStride + 30 * 4
+        let rightPixel = 160 * outStride + 150 * 4
+        #expect(outBase[leftPixel + 0] > 200 && outBase[leftPixel + 2] < 50)   // Blue on left
+        #expect(outBase[rightPixel + 2] > 200 && outBase[rightPixel + 0] < 50) // Red on right
+    }
+
+    // Red above blue is asymmetric under all quarter turns. The square sensor
+    // has green edges outside the 9:16 crop, so stretching also fails this test.
+    private func paintOrientationMarkers(_ pixels: CVPixelBuffer, angle: Int, invalid: Bool) throws {
+        CVPixelBufferLockBaseAddress(pixels, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixels, []) }
+        let base = try #require(CVPixelBufferGetBaseAddress(pixels)).assumingMemoryBound(to: UInt32.self)
+        let stride = CVPixelBufferGetBytesPerRow(pixels) / 4
+        let width = CVPixelBufferGetWidth(pixels)
+        let height = CVPixelBufferGetHeight(pixels)
+        for y in 0 ..< height {
+            for x in 0 ..< width {
+                let top = switch angle {
+                case 90: x < width / 2
+                case 270: x >= width / 2
+                default: y < height / 2
+                }
+                let outside = width == height && (x < width / 5 || x >= width * 4 / 5)
+                let red: UInt32 = angle == 0 ? 0xFFFF0000 : 0xFFFFFF00
+                base[y * stride + x] = invalid || outside ? 0xFF00FF00 : (top ? red : 0xFF0000FF)
+            }
+        }
+    }
+
+    private func checkDecodedMovie(_ movie: AVURLAsset, watermarked: Bool) async throws {
+        let size = try await OutgoingMovie.validate(movie)
+        #expect(size == CGSize(width: 180, height: 320))
+        let audio = try await movie.loadTracks(withMediaType: .audio)
+        #expect(audio.count == 1)
+        let generator = AVAssetImageGenerator(asset: movie)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = CMTime(value: 2, timescale: 30)
+        generator.requestedTimeToleranceAfter = .zero
+        let context = CIContext()
+        for index in 0 ..< 24 {
+            let time = CMTime(value: Int64(index), timescale: 30)
+            let image = try await generator.image(at: time).image
+            let ci = CIImage(cgImage: image)
+            func pixel(_ x: Int, _ y: Int) -> [UInt8] {
+                var rgba = [UInt8](repeating: 0, count: 4)
+                context.render(ci, toBitmap: &rgba, rowBytes: 4, bounds: CGRect(x: x, y: y, width: 1, height: 1),
+                               format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+                return rgba
+            }
+            // Core Image uses a bottom-left origin. Check both sides of the crop.
+            for x in [16, 164] {
+                let top = pixel(x, 245)
+                let bottom = pixel(x, 75)
+                #expect(top[0] > 160 && top[2] < 90, "Top of frame \\(index) at \\(x)")
+                #expect(bottom[2] > 160 && bottom[0] < 90, "Bottom of frame \\(index) at \\(x)")
+                if index % 6 == 4 {
+                    // Every alternate lens has a yellow top, so a frozen video cannot pass.
+                    #expect((top[1] > 130) == (index / 6 % 2 == 1))
+                }
+            }
+            if watermarked {
+                let center = pixel(90, 160)
+                #expect(center[0] > 160 && center[1] > 160 && center[2] > 160)
+            }
+        }
+    }
+
+    @Test("Full HD camera buffers retain 1080 × 1920 after a lens change and watermark export")
+    func fullHDExport() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        #if targetEnvironment(simulator)
+        let codec = AVVideoCodecType.h264
+        #else
+        let codec = AVVideoCodecType.hevc
+        #endif
+        let writer = try MovieRecording(
+            url: url,
+            videoSettings: [AVVideoCodecKey: codec, AVVideoWidthKey: 1920, AVVideoHeightKey: 1080],
+            audioSettings: nil, metadata: []
+        )
+        let sources = [(1080, 1920, 0), (1920, 1080, 90), (1440, 1920, 0), (1080, 1920, 0)]
+        for (index, (width, height, angle)) in sources.enumerated() {
+            var storage: CVPixelBuffer?
+            try #require(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                             cameraPixelAttributes, &storage) == kCVReturnSuccess)
+            let pixels = try #require(storage)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            for plane in 0 ..< CVPixelBufferGetPlaneCount(pixels) {
+                let ptr = try #require(CVPixelBufferGetBaseAddressOfPlane(pixels, plane))
+                let count = CVPixelBufferGetBytesPerRowOfPlane(pixels, plane) * CVPixelBufferGetHeightOfPlane(pixels, plane)
+                memset(ptr, plane == 0 ? Int32(50 + 50 * index) : 128, count)
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: CMTime(value: Int64(index), timescale: 30),
+                                            decodeTimeStamp: .invalid)
+            let frame = try CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                           formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                           sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+            try writer.append(frame, isVideo: true, residualRotationDegrees: CGFloat(angle))
+            try await Task.sleep(for: .milliseconds(34))
+        }
+        let written = try await withCheckedThrowingContinuation { continuation in
+            writer.finish { continuation.resume(with: $0) }
+        }
+        let movie = AVURLAsset(url: written)
+        let size = try await OutgoingMovie.validate(movie)
+        #expect(size == CGSize(width: 1080, height: 1920))
+        let watermark = makeSolidImage(size: CGSize(width: 180, height: 12), color: .white)
+        let output = try await VideoWatermarkCompositor.addWatermark(to: movie, image: watermark)
+        defer { try? FileManager.default.removeItem(at: output) }
+        let rendered = AVURLAsset(url: output)
+        let exportedSize = try await OutgoingMovie.validate(rendered)
+        #expect(exportedSize == size)
+        let duration = try await rendered.load(.duration)
+        #expect(duration.seconds >= 0.1)
+    }
+
+    @Test("Reject a sideways delivery before encryption")
+    func rejectLandscapeMovie() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeSyntheticPortraitMovie(to: url, metadata: [], portrait: false)
+        await #expect(throws: OutgoingMovie.ValidationError.self) {
+            _ = try await OutgoingMovie.validate(AVURLAsset(url: url))
+        }
+    }
+
+    @Test("MovieRecording produces upright portrait video across mid-recording orientation and aspect-ratio flips")
+    func movieRecordingAcrossOrientationAndAspectRatioFlips() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        // Deliberately pass landscape settings to verify portrait normalization kicks in automatically.
+        let recorder = try MovieRecording(
+            url: url,
+            videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180],
+            audioSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 1],
+            metadata: []
+        )
+        #expect(recorder.targetVideoSize == CGSize(width: 180, height: 320))
+
+        let pcm = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true))
+        let tone = testTone(frequency: 600, count: 1600)
+        for index in 0 ..< 24 {
+            let timestamp = CMTime(value: Int64(index), timescale: 30)
+            // At each handoff inject a sideways buffer with no trustworthy rotation.
+            let invalid = index > 0 && index.isMultiple(of: 6)
+            let (w, h, residual): (Int, Int, Int) = switch index {
+            case 6, 12, 18: (320, 180, 0)
+            case 0 ..< 6: (180, 320, 0)
+            case 7 ..< 12: (320, 180, 90)
+            case 13 ..< 18: (240, 240, 0)
+            default: (320, 180, 270)
+            }
+
+            var storage: CVPixelBuffer?
+            try #require(CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, cameraPixelAttributes, &storage) == kCVReturnSuccess)
+            let pixels = try #require(storage)
+            try paintOrientationMarkers(pixels, angle: residual, invalid: invalid)
+            let format = try CMVideoFormatDescription(imageBuffer: pixels)
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: timestamp, decodeTimeStamp: .invalid)
+            let frame = try CMSampleBuffer(imageBuffer: pixels, dataReady: true, formatDescription: format,
+                                           sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+            try recorder.append(frame, isVideo: true, residualRotationDegrees: CGFloat(residual))
+
+            let sound = try makeAudioSampleBuffer(samples: tone, format: pcm, timestamp: timestamp)
+            try recorder.append(sound, isVideo: false)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        let writtenURL = try await withCheckedThrowingContinuation { continuation in
+            recorder.finish { continuation.resume(with: $0) }
+        }
+        let asset = AVURLAsset(url: writtenURL)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        let videoTrack = try #require(tracks.first)
+        let (naturalSize, transform, range) = try await videoTrack.load(.naturalSize, .preferredTransform, .timeRange)
+        #expect(naturalSize == CGSize(width: 180, height: 320))
+        #expect(transform == .identity)
+        #expect(range.duration.seconds > 0.7)
+        try await checkDecodedMovie(asset, watermarked: false)
+
+        let watermark = makeSolidImage(size: CGSize(width: 180, height: 16), color: .white)
+        // The first second of the song is silent. Only the selected position contains music.
+        let song = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("caf")
+        defer { try? FileManager.default.removeItem(at: song) }
+        try writeTestSong(to: song, format: pcm)
+        let exported = try await VideoWatermarkCompositor.prepare(asset, watermark: watermark, metadata: [],
+                                                                  music: MusicClip(url: song, start: 1))
+        defer { try? FileManager.default.removeItem(at: exported) }
+        let pki = PublicKeyCryptography()
+        let sender = Curve25519.Signing.PrivateKey()
+        let recipient = Curve25519.KeyAgreement.PrivateKey()
+        let data = try Data(contentsOf: exported)
+        let sealed = try pki.encrypt(data, to: recipient.publicKey, signedBy: sender)
+        let received = try pki.decrypt(sealed, using: recipient, from: sender.publicKey)
+        #expect(data == received)
+        let copy = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try received.write(to: copy)
+        let receivedMovie = AVURLAsset(url: copy)
+        try await checkDecodedMovie(receivedMovie, watermarked: true)
+        let levels = try await audioLevels(in: receivedMovie)
+        #expect(levels.microphone > 1_500)
+        #expect(levels.music > 1_500)
+    }
+
+    @Test("A movie without recorded sound cannot silently proceed to upload")
+    func rejectMissingSound() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeSyntheticPortraitMovie(to: url, metadata: [])
+        await #expect(throws: OutgoingMovie.ValidationError.self) {
+            _ = try await VideoWatermarkCompositor.prepare(AVURLAsset(url: url), watermark: nil, metadata: [], music: nil)
+        }
+    }
+
+    @Test("CameraZoomProfile configures Triple, DualWide, and Single-lens cameras accurately")
+    func zoomProfileAcrossCameraHardware() {
+        // Triple camera (e.g. iPhone 17 Pro / 15 Pro Max): 0.5x Ultra Wide, 1x Wide, 5x Telephoto.
+        let triple = CameraZoomProfile.make(
+            minAvailableZoomFactor: 1.0,
+            maxAvailableZoomFactor: 120.0,
+            formatMaxZoomFactor: 120.0,
+            displayMultiplier: 0.5,
+            switchOverFactors: [2.0, 10.0],
+            hasUltraWideConstituent: true
+        )
+        #expect(triple.supportsZoom)
+        #expect(triple.minZoomFactor == 1.0)
+        #expect(triple.defaultZoomFactor == 2.0)
+        #expect(triple.displayZoom(for: 1.0) == 0.5)
+        #expect(triple.displayZoom(for: 2.0) == 1.0)
+        #expect(triple.displayZoom(for: 10.0) == 5.0)
+        #expect(triple.maxZoomFactor == 30.0) // 15x display ceiling (3x beyond 5x telephoto)
+        #expect(triple.opticalPresetFactors == [1.0, 2.0, 4.0, 10.0])
+        #expect(triple.nextOpticalPreset(after: 1.0) == 2.0)
+        #expect(triple.nextOpticalPreset(after: 2.0) == 4.0)
+        #expect(triple.nextOpticalPreset(after: 4.0) == 10.0)
+        #expect(triple.nextOpticalPreset(after: 10.0) == 1.0) // wraps to 0.5x
+
+        // Dual Wide camera (0.5x Ultra Wide + 1x Wide): default must be 2.0 (1x Wide), not 1.0!
+        let dualWide = CameraZoomProfile.make(
+            minAvailableZoomFactor: 1.0,
+            maxAvailableZoomFactor: 20.0,
+            formatMaxZoomFactor: 20.0,
+            displayMultiplier: 0.5,
+            switchOverFactors: [2.0],
+            hasUltraWideConstituent: true
+        )
+        #expect(dualWide.defaultZoomFactor == 2.0)
+        #expect(dualWide.opticalPresetFactors == [1.0, 2.0, 4.0])
+
+        // Single Wide camera (e.g. iPhone Air): 1x Wide -> 2x optical crop -> 10x max.
+        let singleWide = CameraZoomProfile.make(
+            minAvailableZoomFactor: 1.0,
+            maxAvailableZoomFactor: 10.0,
+            formatMaxZoomFactor: 10.0,
+            displayMultiplier: 1.0,
+            switchOverFactors: [],
+            hasUltraWideConstituent: false
+        )
+        #expect(singleWide.defaultZoomFactor == 1.0)
+        #expect(singleWide.maxZoomFactor == 10.0)
+        #expect(singleWide.opticalPresetFactors == [1.0, 2.0])
+    }
+
+    @Test("Logarithmic zoom tracks finger 1:1 continuously across all lens switchovers with zero jumps or dead zones")
+    func smoothLogarithmicZoomContinuity() {
+        let triple = CameraZoomProfile.make(
+            minAvailableZoomFactor: 1.0,
+            maxAvailableZoomFactor: 120.0,
+            formatMaxZoomFactor: 120.0,
+            displayMultiplier: 0.5,
+            switchOverFactors: [2.0, 8.0],
+            hasUltraWideConstituent: true
+        )
+
+        // Sweep continuously from 0.5x (raw 1.0) across 1x (raw 2.0) and 4x (raw 8.0) up to 12x (raw 24.0).
+        var zoom = triple.minZoomFactor
+        let expectedStepRatio = pow(2.0, 1.0 / CameraZoomProfile.defaultPointsPerDoubling)
+        var switchOversCrossed = 0
+
+        for _ in 0 ..< 800 {
+            let next = triple.zoomFactor(from: zoom, verticalDelta: -1.0)
+            if next < triple.maxZoomFactor {
+                let ratio = next / zoom
+                #expect(abs(ratio - expectedStepRatio) < 1e-6)
+            }
+            if triple.didCrossSwitchOver(from: zoom, to: next) {
+                switchOversCrossed += 1
+            }
+            zoom = next
+        }
+
+        // Must have smoothly crossed both switchovers (0.5x->1x and 1x->4x) exactly once each!
+        #expect(switchOversCrossed == 2)
+        #expect(zoom > 16.0)
+
+        // Reversing direction after hitting the floor has zero dead zone.
+        let atFloor = triple.zoomFactor(from: triple.minZoomFactor, verticalDelta: 400)
+        #expect(atFloor == triple.minZoomFactor)
+        let nudgedUp = triple.zoomFactor(from: atFloor, verticalDelta: -5)
+        #expect(nudgedUp > triple.minZoomFactor)
+
+        // Round-trip drag up 180pt and back down 180pt lands exactly back on start.
+        let doubled = triple.zoomFactor(from: 2.0, verticalDelta: -180)
+        #expect(abs(doubled - 4.0) < 1e-6)
+        let returned = triple.zoomFactor(from: doubled, verticalDelta: 180)
+        #expect(abs(returned - 2.0) < 1e-6)
+
+        let pinched = triple.zoomFactor(from: 2.0, pinchScaleDelta: 1.5)
+        #expect(pinched == 3.0)
+        #expect(abs(triple.zoomFactor(from: pinched, pinchScaleDelta: 2.0 / 3.0) - 2.0) < 1e-6)
+        #expect(triple.zoomFactor(from: triple.maxZoomFactor, pinchScaleDelta: 1.1) == triple.maxZoomFactor)
+    }
+
+    @Test("AAC settings preserve per-channel quality for mono and stereo")
+    func recordingBitRates() {
+        // AAC settings upgrade iOS's 64 kbps default to >= 128 kbps per channel.
+        let monoUpgraded = RecordingAudioSettings.highFidelityAudioSettings(from: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 64_000,
+        ])
+        #expect((monoUpgraded[AVEncoderBitRateKey] as? Int) == 128_000)
+
+        let stereoUpgraded = RecordingAudioSettings.highFidelityAudioSettings(from: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 96_000,
+        ])
+        #expect((stereoUpgraded[AVEncoderBitRateKey] as? Int) == 256_000)
+    }
+
+    @Test("MovieTimelineAlignment trims overhanging audio or video tails so loops never pause")
+    func timelineAlignmentTrimsOverhangs() {
+        // Audio overhangs video by 150ms and starts 20ms late -> intersection clips both ends cleanly.
+        let video = CMTimeRange(start: .zero, duration: CMTime(seconds: 2.95, preferredTimescale: 600))
+        let audio = CMTimeRange(
+            start: CMTime(seconds: 0.02, preferredTimescale: 600),
+            duration: CMTime(seconds: 3.08, preferredTimescale: 600)
+        )
+        let aligned = MovieTimelineAlignment.alignedTimeRange(
+            videoRange: video,
+            audioRange: audio,
+            containerDuration: CMTime(seconds: 3.10, preferredTimescale: 600)
+        )
+        #expect(aligned.isValid)
+        #expect(abs(aligned.start.seconds - 0.02) < 0.001)
+        #expect(abs(aligned.end.seconds - 2.95) < 0.001)
+        #expect(abs(aligned.duration.seconds - 2.93) < 0.001)
+
+        // Video longer than audio -> trims silent tail so audio never drops out at the loop seam.
+        let shortAudio = CMTimeRange(start: .zero, duration: CMTime(seconds: 2.80, preferredTimescale: 600))
+        let trimmedTail = MovieTimelineAlignment.alignedTimeRange(
+            videoRange: video,
+            audioRange: shortAudio,
+            containerDuration: video.duration
+        )
+        #expect(abs(trimmedTail.start.seconds) < 0.001)
+        #expect(abs(trimmedTail.duration.seconds - 2.80) < 0.001)
+
+        // Short clips repeat enough times inside a single in-memory composition to avoid per-loop teardown pauses.
+        #expect(MovieTimelineAlignment.seamlessRepeatCount(for: CMTime(seconds: 3.0, preferredTimescale: 600)) == 20)
+        #expect(MovieTimelineAlignment.seamlessRepeatCount(for: CMTime(seconds: 10.0, preferredTimescale: 600)) == 6)
+    }
+
+    @Test("Music Sync recording discards pre-music hold preroll and tracks camera-flip segments for song alignment")
+    func musicSyncPrerollTrimAndSegmentAlignment() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let t0 = CMTime(value: 300, timescale: 30) // Touch-down at 10.0s
+        let musicStart = t0 + CMTime(value: 11, timescale: 30) // Music starts 0.367s later on long-press .began
+        let preroll = CapturePreroll(pressedAt: t0)
+        let pcm = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: true))
+        let tone = testTone(frequency: 600, count: 1600)
+
+        let movie = try MovieRecording(
+            url: url,
+            videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 180, AVVideoHeightKey: 320],
+            audioSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1],
+            metadata: []
+        )
+
+        func makePortraitFrame(at timestamp: CMTime, luma: UInt8) throws -> CMSampleBuffer {
+            var storage: CVPixelBuffer?
+            try #require(CVPixelBufferCreate(nil, 180, 320, kCVPixelFormatType_32BGRA, cameraPixelAttributes, &storage) == kCVReturnSuccess)
+            let pixels = try #require(storage)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            if let base = CVPixelBufferGetBaseAddress(pixels) {
+                memset(base, Int32(luma), CVPixelBufferGetBytesPerRow(pixels) * CVPixelBufferGetHeight(pixels))
+            }
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: timestamp, decodeTimeStamp: .invalid)
+            return try CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                      formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                      sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+        }
+
+        // Capture 11 pre-music frames (0..10) + 2 post-music frames (11..12) into preroll.
+        for i in 0 ... 12 {
+            let ts = t0 + CMTime(value: Int64(i), timescale: 30)
+            preroll.capture(try makePortraitFrame(at: ts, luma: UInt8(i * 10)), isVideo: true, rotation: 0)
+            preroll.capture(try makeAudioSampleBuffer(samples: tone, format: pcm, timestamp: ts), isVideo: false, rotation: 0)
+        }
+        // Drain with overrideStart = musicStart: pre-music frames 0..10 MUST be discarded!
+        try preroll.drain(into: movie, startingAt: musicStart)
+
+        // Continue recording: frames 13..18, then a 0.20s camera-flip hole (19..24), then frames 25..30.
+        for i in 13 ... 30 {
+            let ts = t0 + CMTime(value: Int64(i), timescale: 30)
+            if !(19 ... 24).contains(i) {
+                try movie.append(try makePortraitFrame(at: ts, luma: UInt8(min(255, i * 8))), isVideo: true)
+            }
+            try movie.append(try makeAudioSampleBuffer(samples: tone, format: pcm, timestamp: ts), isVideo: false)
+        }
+
+        let recorded = try await withCheckedThrowingContinuation { continuation in
+            movie.finishMovie { continuation.resume(with: $0) }
+        }
+        // Expect 2 continuous segments separated by the 6-frame (0.20s) camera-flip cut!
+        #expect(recorded.segments.count == 2)
+        #expect(abs(recorded.segments[0].outputStart.seconds) < 0.001)
+        #expect(abs(recorded.segments[0].sourceOffset.seconds) < 0.001)
+        #expect(abs(recorded.segments[0].duration.seconds - 8.0 / 30.0) < 0.02)
+        // Segment 2 starts immediately after segment 1 in output time, but jumps +0.20s in source/song time.
+        #expect(abs(recorded.segments[1].outputStart.seconds - 8.0 / 30.0) < 0.02)
+        #expect(abs(recorded.segments[1].sourceOffset.seconds - 14.0 / 30.0) < 0.02)
+
+        // Verify total recorded movie is strictly post-music (~14 frames = 0.47s), NOT including the 0.37s preroll.
+        let rawAsset = AVURLAsset(url: recorded.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let rawDuration = try await rawAsset.load(.duration)
+        #expect(abs(rawDuration.seconds - 14.0 / 30.0) < 0.04)
+
+        // Verify mixMusic aligns the overlaid song across the segments and trims to exact video∩audio overlap.
+        let songURL = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("caf")
+        defer { try? FileManager.default.removeItem(at: songURL) }
+        try writeTestSong(to: songURL, format: pcm)
+        let mixedURL = try await VideoWatermarkCompositor.prepare(
+            rawAsset,
+            watermark: nil,
+            metadata: [],
+            music: MusicClip(url: songURL, start: 1.0),
+            segments: recorded.segments
+        )
+        defer { try? FileManager.default.removeItem(at: mixedURL) }
+
+        let mixedAsset = AVURLAsset(url: mixedURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let vRange = try await #require(try await mixedAsset.loadTracks(withMediaType: .video).first).load(.timeRange)
+        let aRange = try await #require(try await mixedAsset.loadTracks(withMediaType: .audio).first).load(.timeRange)
+        #expect(abs(vRange.duration.seconds - aRange.duration.seconds) < 0.05)
+        let levels = try await audioLevels(in: mixedAsset)
+        #expect(levels.microphone > 1_000)
+        #expect(levels.music > 1_000)
+    }
+
+    @Test("PlayerLooper builds a seamless multi-loop composition trimmed to exact video∩audio overlap")
+    func seamlessLoopCompositionTrimsOverhangAndPreservesOrientation() async throws {
+        // Create a movie where audio intentionally overhangs video by 200ms (the classic loop-pause trigger).
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 180,
+            AVVideoHeightKey: 320,
+        ])
+        videoInput.expectsMediaDataInRealTime = false
+        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 128_000,
+        ])
+        audioInput.expectsMediaDataInRealTime = false
+        let videoReceiver = writer.inputReceiver(for: videoInput)
+        let audioReceiver = writer.inputReceiver(for: audioInput)
+        try writer.start()
+        writer.startSession(atSourceTime: .zero)
+
+        let pcm = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: true))
+        let tone = testTone(frequency: 600, count: 1600)
+
+        // Write 15 frames of video (0.50s) and 21 buffers of audio (0.70s -> 200ms audio overhang!).
+        for i in 0 ..< 21 {
+            let ts = CMTime(value: Int64(i), timescale: 30)
+            if i < 15 {
+                var storage: CVPixelBuffer?
+                try #require(CVPixelBufferCreate(nil, 180, 320, kCVPixelFormatType_32BGRA, cameraPixelAttributes, &storage) == kCVReturnSuccess)
+                let pixels = try #require(storage)
+                let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                                presentationTimeStamp: ts, decodeTimeStamp: .invalid)
+                nonisolated(unsafe) let frame = try CMSampleBuffer(
+                    imageBuffer: pixels, dataReady: true,
+                    formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                    sampleTiming: timing, makeDataReadyHandler: { _ in noErr }
+                )
+                try await videoReceiver.append(CMReadySampleBuffer(unsafeBuffer: frame))
+            }
+            nonisolated(unsafe) let sound = try makeAudioSampleBuffer(samples: tone, format: pcm, timestamp: ts)
+            try await audioReceiver.append(CMReadySampleBuffer(unsafeBuffer: sound))
+        }
+        videoReceiver.finish()
+        audioReceiver.finish()
+        await writer.finishWriting()
+        #expect(writer.status == .completed)
+
+        let sourceAsset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let seamless = try #require(try await PlayerLooper.buildSeamlessLoopComposition(from: sourceAsset, targetWindowSeconds: 5))
+        #expect(seamless.repeatCount >= 8)
+        // Single loop duration must trim away the 200ms audio overhang (~0.50s, not ~0.70s!).
+        #expect(abs(seamless.singleLoopRange.duration.seconds - 0.50) < 0.04)
+
+        let compVideo = try #require(seamless.composition.tracks(withMediaType: .video).first)
+        let compAudio = try #require(seamless.composition.tracks(withMediaType: .audio).first)
+        let compVideoRange = compVideo.timeRange
+        let compAudioRange = compAudio.timeRange
+        // Video and audio tracks in the seamless loop composition are locked to the exact same duration!
+        #expect(abs(compVideoRange.duration.seconds - compAudioRange.duration.seconds) < 0.01)
+        #expect(abs(compVideoRange.duration.seconds - seamless.singleLoopRange.duration.seconds * Double(seamless.repeatCount)) < 0.02)
+    }
+}
+
+private func testTone(frequency: Double, count: Int) -> [Int16] {
+    let increment = 2 * Double.pi * frequency / 48_000
+    return (0 ..< count).map { Int16(10_000 * sin(increment * Double($0))) }
+}
+
+private func writeTestSong(to url: URL, format: AVAudioFormat) throws {
+    let samples = [Int16](repeating: 0, count: 48_000) + testTone(frequency: 1200, count: 48_000)
+    let file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
+    let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)))
+    buffer.frameLength = buffer.frameCapacity
+    let channel = try #require(buffer.int16ChannelData?[0])
+    channel.update(from: samples, count: samples.count)
+    try file.write(from: buffer)
+}
+
+/// Measure the two distinct signals in the decoded AAC, including after encryption and delivery.
+private func audioLevels(in asset: AVURLAsset) async throws -> (microphone: Double, music: Double) {
+    let reader = try AVAssetReader(asset: asset)
+    let tracks = try await asset.loadTracks(withMediaType: .audio)
+    let track = try #require(tracks.first)
+    let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1,
+        AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
+    ])
+    let provider = reader.outputProvider(for: output)
+    try reader.start()
+    var samples: [Int16] = []
+    while let frame = try await provider.next() {
+        let decoded: [Int16] = try frame.withUnsafeSampleBuffer { buffer in
+            try readAudioSamples(from: buffer, count: CMSampleBufferGetNumSamples(buffer))
+        }
+        samples.append(contentsOf: decoded)
+    }
+    try #require(!samples.isEmpty)
+    func amplitude(_ frequency: Double) -> Double {
+        let increment = 2 * Double.pi * frequency / 48_000
+        var cosine = 0.0
+        var sine = 0.0
+        for (i, sample) in samples.enumerated() {
+            let phase = increment * Double(i)
+            cosine += Double(sample) * cos(phase)
+            sine += Double(sample) * sin(phase)
+        }
+        return 2 * hypot(cosine, sine) / Double(samples.count)
+    }
+    return (amplitude(600), amplitude(1200))
+}
+
+private func makeAudioSampleBuffer<T>(samples: [T], format: AVAudioFormat, timestamp: CMTime) throws -> CMSampleBuffer {
+    let byteCount = samples.count * MemoryLayout<T>.stride
+    var blockStorage: CMBlockBuffer?
+    try #require(CMBlockBufferCreateWithMemoryBlock(
+        allocator: kCFAllocatorDefault,
+        memoryBlock: nil,
+        blockLength: byteCount,
+        blockAllocator: kCFAllocatorDefault,
+        customBlockSource: nil,
+        offsetToData: 0,
+        dataLength: byteCount,
+        flags: 0,
+        blockBufferOut: &blockStorage
+    ) == kCMBlockBufferNoErr)
+    let block = try #require(blockStorage)
+    try samples.withUnsafeBytes { raw in
+        let base = try #require(raw.baseAddress)
+        try #require(CMBlockBufferReplaceDataBytes(
+            with: base,
+            blockBuffer: block,
+            offsetIntoDestination: 0,
+            dataLength: byteCount
+        ) == kCMBlockBufferNoErr)
+    }
+    let timing = CMSampleTimingInfo(
+        duration: CMTime(value: 1, timescale: 48_000),
+        presentationTimeStamp: timestamp,
+        decodeTimeStamp: .invalid
+    )
+    return try CMSampleBuffer(
+        dataBuffer: block,
+        dataReady: true,
+        formatDescription: format.formatDescription,
+        numSamples: samples.count,
+        sampleTimings: [timing],
+        sampleSizes: [MemoryLayout<T>.stride],
+        makeDataReadyHandler: { _ in noErr }
+    )
+}
+
+private func readAudioSamples<T>(from sampleBuffer: CMSampleBuffer, count: Int) throws -> [T] {
+    let block = try #require(CMSampleBufferGetDataBuffer(sampleBuffer))
+    let byteCount = count * MemoryLayout<T>.stride
+    var data = Data(count: byteCount)
+    try data.withUnsafeMutableBytes { dst in
+        let base = try #require(dst.baseAddress)
+        try #require(CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: byteCount, destination: base) == kCMBlockBufferNoErr)
+    }
+    return data.withUnsafeBytes { raw in
+        Array(raw.bindMemory(to: T.self))
+    }
+}
+
 // MARK: - Test Helpers
+
+// AVCapture and the on-device real-time encoder use IOSurface-backed buffers.
+private var cameraPixelAttributes: CFDictionary {
+    [kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any]] as CFDictionary
+}
+
+private extension UIView {
+    func descendant<T: UIView>(_ type: T.Type, label: String? = nil) -> T? {
+        if let view = self as? T, label == nil || accessibilityLabel == label { return view }
+        for child in subviews {
+            if let match = child.descendant(type, label: label) { return match }
+        }
+        return nil
+    }
+}
 
 private func makeSolidImage(size: CGSize, color: UIColor) -> UIImage {
     let format = UIGraphicsImageRendererFormat()
@@ -889,7 +3083,7 @@ private func makeSolidImage(size: CGSize, color: UIColor) -> UIImage {
     }
 }
 
-private func writeSyntheticPortraitMovie(to url: URL, metadata: [AVMetadataItem]) async throws {
+private func writeSyntheticPortraitMovie(to url: URL, metadata: [AVMetadataItem], portrait: Bool = true) async throws {
     let width = 320
     let height = 180
 
@@ -904,7 +3098,7 @@ private func writeSyntheticPortraitMovie(to url: URL, metadata: [AVMetadataItem]
     let input = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
     input.expectsMediaDataInRealTime = false
     // Rotate 90° clockwise like an iPhone portrait video capture.
-    input.transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: CGFloat(height), ty: 0)
+    if portrait { input.transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: CGFloat(height), ty: 0) }
 
     let adaptor = AVAssetWriterInputPixelBufferAdaptor(
         assetWriterInput: input,

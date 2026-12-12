@@ -73,14 +73,14 @@ final class MyGroupsViewController: UIViewController {
     // MARK: - Actions
 
     @objc func newGroupAction() {
+        GroupEditorViewController.presentNewGroup(from: self)
+    }
+
+    func editGroup(_ record: CKRecord) {
+        guard record.isOwnedByCurrentUser else { return }
         Haptics.play(.tap)
-        let alert = NewGroupAlertFactory.makeAlert { [weak self] groupName in
-            guard let self else { return }
-            Task {
-                await CKContainer.tapsnap.createNewGroup(with: groupName, from: self)
-            }
-        }
-        present(alert, animated: true)
+        let editor = GroupEditorViewController(group: record)
+        present(UINavigationController(rootViewController: editor), animated: true)
     }
 
     @objc func pairNearbyAction() {

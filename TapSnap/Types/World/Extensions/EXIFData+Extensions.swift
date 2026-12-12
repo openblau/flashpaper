@@ -7,11 +7,18 @@ import ImageIO
 import MediaPlayer
 import UIKit
 
+/// Used only on the sender, never serialized into the tap's metadata.
+nonisolated struct MusicClip: Sendable {
+    let url: URL
+    let start: TimeInterval
+}
+
 nonisolated struct MusicMetadataSnapshot: Sendable {
     let coverArtData: Data?
     let title: String?
     let artist: String?
     let songId: String?
+    var clip: MusicClip?
 }
 
 // MARK: - Photo Metadata
@@ -24,25 +31,13 @@ extension Data {
         let author = UserDefaults.standard.string(forKey: Constant.currentUserName)
         let avatarData = UserDefaults.standard.data(forKey: Constant.currentUserAvatar)
 
-        var music: MusicMetadataSnapshot?
-        if Current.musicSyncSubject.value,
-           let nowPlaying = MPMusicPlayerController.systemMusicPlayer.nowPlayingItem {
-            music = MusicMetadataSnapshot(
-                coverArtData: nowPlaying.artwork?.image(at: CGSize(width: 128, height: 128))?.jpegData(compressionQuality: 0.75),
-                title: nowPlaying.title,
-                artist: nowPlaying.artist,
-                songId: String(nowPlaying.playbackStoreID)
-            )
-        }
-
         return updateMetadata(
             group: name,
             author: author,
             address: address,
             location: location,
             date: Date(),
-            avatarData: avatarData,
-            music: music
+            avatarData: avatarData
         )
     }
 
@@ -51,8 +46,7 @@ extension Data {
                                     address: String?,
                                     location: CLLocation?,
                                     date: Date,
-                                    avatarData: Data? = nil,
-                                    music: MusicMetadataSnapshot? = nil) -> Data? {
+                                    avatarData: Data? = nil) -> Data? {
         guard let source = CGImageSourceCreateWithData(self as CFData, nil),
               let imageType = CGImageSourceGetType(source),
               let copiedMetadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else {
@@ -62,25 +56,15 @@ extension Data {
         var metadata = copiedMetadata
         var exif = (metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]) ?? [:]
 
-        var exifProperties = EXIFProperties(
+        let exifProperties = EXIFProperties(
             address: address,
             group: name,
             author: author,
             timestamp: date.timeIntervalSince1970,
-            avatarData: avatarData,
-            songTitle: music?.title,
-            songArtist: music?.artist,
-            songId: music?.songId,
-            songCoverArt: music?.coverArtData
+            avatarData: avatarData
         )
 
-        // Leave room in the JPEG EXIF segment for the camera metadata and avatar.
-        var comment = try? JSONEncoder().encode(exifProperties).base64EncodedString()
-        if exifProperties.songCoverArt != nil, let length = comment?.utf8.count, length > 48_000 {
-            exifProperties.songCoverArt = nil
-            comment = try? JSONEncoder().encode(exifProperties).base64EncodedString()
-        }
-        if let exifCommentString = comment {
+        if let exifCommentString = try? JSONEncoder().encode(exifProperties).base64EncodedString() {
             exif[kCGImagePropertyExifUserComment as String] = exifCommentString
         }
 
@@ -114,6 +98,37 @@ extension Data {
         return destinationData as Data
     }
 
+    // Older versions embedded the current song in the TapSnap EXIF comment.
+    // Replace only that comment when exporting a legacy photo, without recompressing it.
+    nonisolated func removingLegacyPhotoMusic() throws -> Data {
+        guard let source = CGImageSourceCreateWithData(self as CFData, nil),
+              let type = CGImageSourceGetType(source),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let exif = properties[kCGImagePropertyExifDictionary as String] as? [String: Any],
+              let comment = exif[kCGImagePropertyExifUserComment as String] as? String,
+              let data = Data(base64Encoded: comment),
+              var fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return self }
+
+        let songKeys = ["songTitle", "songArtist", "songId", "songCoverArt"]
+        guard songKeys.contains(where: { fields[$0] != nil }) else { return self }
+        for key in songKeys { fields.removeValue(forKey: key) }
+
+        let cleanComment = try JSONSerialization.data(withJSONObject: fields).base64EncodedString()
+        guard let existing = CGImageSourceCopyMetadataAtIndex(source, 0, nil),
+              let changes = CGImageMetadataCreateMutableCopy(existing) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let output = NSMutableData()
+        let options = [kCGImageDestinationMetadata: changes] as CFDictionary
+        guard CGImageMetadataSetValueMatchingImageProperty(changes, kCGImagePropertyExifDictionary,
+                                                          kCGImagePropertyExifUserComment, cleanComment as CFString),
+              let destination = CGImageDestinationCreateWithData(output, type, 1, nil),
+              CGImageDestinationCopyImageSource(destination, source, options, nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return output as Data
+    }
+
     nonisolated var playbackMetadata: PlaybackMetadata? {
         guard let source = CGImageSourceCreateWithData(self as CFData, nil),
               let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else {
@@ -125,10 +140,6 @@ extension Data {
         var address: String?
         var date: Date?
         var avatar: UIImage?
-        var title: String?
-        var artist: String?
-        var songId: String?
-        var coverArt: UIImage?
 
         if let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any] {
             if let exifCommentString = exif[kCGImagePropertyExifUserComment as String] as? String,
@@ -137,10 +148,6 @@ extension Data {
                 group = exifProperties.group
                 author = exifProperties.author
                 address = exifProperties.address
-                title = exifProperties.songTitle
-                artist = exifProperties.songArtist
-                songId = exifProperties.songId
-                coverArt = exifProperties.songCoverArt.flatMap { UIImage(data: $0) }
                 if let timestamp = exifProperties.timestamp, timestamp.isFinite, timestamp > 0 {
                     date = Date(timeIntervalSince1970: timestamp)
                 }
@@ -185,16 +192,62 @@ extension Data {
             thumbnail: avatar ?? UIImage(),
             date: date ?? Date(),
             location: location,
-            address: address,
-            coverArt: coverArt,
-            title: title,
-            artist: artist,
-            songId: songId
+            address: address
         )
     }
 }
 
 // MARK: - Movie Metadata
+
+nonisolated struct MovieMetadataSnapshot: Sendable {
+    let group: String?
+    let author: String?
+    let address: String?
+    let location: CLLocation?
+    let date: Date
+    let avatarData: Data?
+    let music: MusicMetadataSnapshot?
+
+    var items: [AVMetadataItem] {
+        [AVMetadataItem].movieMetadata(group: group, author: author, address: address, location: location,
+                                       date: date, avatarData: avatarData, music: music)
+    }
+
+    @MainActor static func capture(group name: String?) -> MovieMetadataSnapshot {
+        let includeLocation = Current.locationTaggingEnabledSubject.value
+        let location = includeLocation ? Current.currentLocationSubject.value : nil
+        let address = includeLocation ? Current.currentAddressSubject.value : nil
+        let author = UserDefaults.standard.string(forKey: Constant.currentUserName)
+        let avatarData = UserDefaults.standard.data(forKey: Constant.currentUserAvatar)
+
+        var music: MusicMetadataSnapshot?
+        if Current.musicSyncSubject.value,
+           let nowPlaying = MPMusicPlayerController.systemMusicPlayer.nowPlayingItem {
+            music = MusicMetadataSnapshot(
+                coverArtData: nowPlaying.artwork?.image(at: CGSize(width: 128, height: 128))?.pngData(),
+                title: nowPlaying.title,
+                artist: nowPlaying.artist ?? nowPlaying.albumArtist,
+                songId: String(nowPlaying.playbackStoreID)
+            )
+            if !nowPlaying.hasProtectedAsset, let url = nowPlaying.assetURL {
+                let position = MPMusicPlayerController.systemMusicPlayer.currentPlaybackTime
+                if position.isFinite, position >= 0 {
+                    music?.clip = MusicClip(url: url, start: position)
+                }
+            }
+        }
+
+        return MovieMetadataSnapshot(
+            group: name,
+            author: author,
+            address: address,
+            location: location,
+            date: Date(),
+            avatarData: avatarData,
+            music: music
+        )
+    }
+}
 
 extension Array where Element: AVMetadataItem {
     nonisolated func loadPlaybackMetadata(fallbackDate: Date = Date()) async -> PlaybackMetadata {
@@ -231,35 +284,6 @@ extension Array where Element: AVMetadataItem {
             title: title,
             artist: artist,
             songId: songId
-        )
-    }
-
-    static func movieMetadata(group name: String?) -> [AVMetadataItem] {
-        let includeLocation = Current.locationTaggingEnabledSubject.value
-        let location = includeLocation ? Current.currentLocationSubject.value : nil
-        let address = includeLocation ? Current.currentAddressSubject.value : nil
-        let author = UserDefaults.standard.string(forKey: Constant.currentUserName)
-        let avatarData = UserDefaults.standard.data(forKey: Constant.currentUserAvatar)
-
-        var music: MusicMetadataSnapshot?
-        if Current.musicSyncSubject.value,
-           let nowPlaying = MPMusicPlayerController.systemMusicPlayer.nowPlayingItem {
-            music = MusicMetadataSnapshot(
-                coverArtData: nowPlaying.artwork?.image(at: CGSize(width: 128, height: 128))?.pngData(),
-                title: nowPlaying.title,
-                artist: nowPlaying.artist,
-                songId: String(nowPlaying.playbackStoreID)
-            )
-        }
-
-        return movieMetadata(
-            group: name,
-            author: author,
-            address: address,
-            location: location,
-            date: Date(),
-            avatarData: avatarData,
-            music: music
         )
     }
 

@@ -21,7 +21,7 @@ final class IndeterminateProgressView: UIView {
 
     private lazy var bit: UIView = {
         let view = UIView()
-        view.backgroundColor = .label
+        view.backgroundColor = .systemBlue
         self.addSubview(view)
         return view
     }()
@@ -95,6 +95,7 @@ final class IndeterminateProgressView: UIView {
             performExitTransition(withCompletion: completion)
         } else {
             bit.layer.removeAnimation(forKey: bitAnimationKey)
+            bit.layer.removeAnimation(forKey: bitExitTransitionKey)
             bit.layer.opacity = 0
             completion?()
         }
@@ -102,7 +103,7 @@ final class IndeterminateProgressView: UIView {
 
     private func performExitTransition(withCompletion completion: IndeterminateCompletionHandler?) {
         guard isAnimating, let presentationLayer = bit.layer.presentation() else {
-            completion?()
+            stopAnimating(withExitTransition: false, completion: completion)
             return
         }
 

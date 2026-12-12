@@ -35,6 +35,7 @@ final class LoggedInViewController: UIViewController {
             async let subscription: Void = CKContainer.tapsnap.subscribeToInbox()
             _ = await (groups, subscription)
             await CKContainer.tapsnap.fetchUnreadMessages()
+            await CKContainer.tapsnap.autoFlushExpiredMessagesIfEnabled()
         }
     }
 

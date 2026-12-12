@@ -2,7 +2,48 @@
 // Copyright (c) 2020 Tapsnap, LLC
 
 import CloudKit
+import CoreMedia
 import UIKit
+
+/// Observe the physical touch without claiming the collection view's pan or the photo tap.
+private final class VideoHoldGesture: UILongPressGestureRecognizer {
+    private(set) var pressedAt: CMTime?
+    private(set) var releasedAt: CMTime?
+
+    private func hostTime(for touch: UITouch) -> CMTime {
+        let delay = max(0, ProcessInfo.processInfo.systemUptime - touch.timestamp)
+        return CMClock.hostTimeClock.time - CMTime(seconds: delay, preferredTimescale: 1_000_000)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if pressedAt == nil, let touch = touches.first {
+            switch Current.mediaActionSubject.value {
+            case .primeVideo, .captureVideoStart:
+                state = .failed
+                return
+            default:
+                let time = hostTime(for: touch)
+                pressedAt = time
+                Current.mediaActionSubject.send(.primeVideo(at: time))
+            }
+        }
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let touch = touches.first { releasedAt = hostTime(for: touch) }
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func reset() {
+        if let pressedAt, Current.mediaActionSubject.value == .primeVideo(at: pressedAt) {
+            Current.mediaActionSubject.send(.none)
+        }
+        pressedAt = nil
+        releasedAt = nil
+        super.reset()
+    }
+}
 
 final class ContactCollectionViewCell: UICollectionViewCell {
     private lazy var contactImageView: UIImageView = {
@@ -32,6 +73,7 @@ final class ContactCollectionViewCell: UICollectionViewCell {
 
     private var record: CKRecord?
     private var isRecordingFromCell = false
+    private var lastRecordingTouchY: CGFloat?
 
     // MARK: - Lifecycle
 
@@ -68,28 +110,45 @@ final class ContactCollectionViewCell: UICollectionViewCell {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        endHold(at: CMClock.hostTimeClock.time)
+        record = nil
         contactImageView.image = nil
         contactTitleLabel.text = nil
-        isRecordingFromCell = false
     }
 
     // MARK: - Actions
 
-    @objc func handleVideoAction(_ recognizer: UILongPressGestureRecognizer) {
+    @objc private func handleVideoAction(_ recognizer: VideoHoldGesture) {
+        let coordinateSpace = window ?? contentView
         switch recognizer.state {
         case .began:
-            guard let record else { return }
+            guard let record, let pressedAt = recognizer.pressedAt,
+                  Current.mediaActionSubject.value == .primeVideo(at: pressedAt) else { return }
             isRecordingFromCell = true
+            lastRecordingTouchY = recognizer.location(in: coordinateSpace).y
             Current.cloudKitSelectedGroupSubject.send(record)
             Current.mediaActionSubject.send(.captureVideoStart)
-        case .ended, .cancelled, .failed:
+        case .changed:
             guard isRecordingFromCell else { return }
-            isRecordingFromCell = false
-            guard Current.mediaActionSubject.value == .captureVideoStart else { return }
-            Current.mediaActionSubject.send(.captureVideoEnd)
+            let currentY = recognizer.location(in: coordinateSpace).y
+            let deltaY = currentY - (lastRecordingTouchY ?? currentY)
+            lastRecordingTouchY = currentY
+            if deltaY != 0 {
+                Current.zoomCommandSubject.send(.verticalDrag(deltaY: deltaY))
+            }
+        case .ended, .cancelled, .failed:
+            endHold(at: recognizer.releasedAt ?? CMClock.hostTimeClock.time)
         default:
             break
         }
+    }
+
+    private func endHold(at time: CMTime) {
+        guard isRecordingFromCell else { return }
+        isRecordingFromCell = false
+        lastRecordingTouchY = nil
+        guard Current.mediaActionSubject.value == .captureVideoStart else { return }
+        Current.mediaActionSubject.send(.captureVideoEnd(at: time))
     }
 
     @objc func handlePhotoAction(_ recognizer: UITapGestureRecognizer) {
@@ -100,14 +159,6 @@ final class ContactCollectionViewCell: UICollectionViewCell {
         }
         Current.cloudKitSelectedGroupSubject.send(record)
         Current.mediaActionSubject.send(.capturePhoto)
-    }
-
-    @objc private func zoomCameraAction(_ recognizer: UIPanGestureRecognizer) {
-        guard isRecordingFromCell, recognizer.state == .changed else { return }
-        let velocity = recognizer.velocity(in: contentView)
-        if abs(velocity.y) > abs(velocity.x) {
-            Current.zoomVeloictySubject.send(velocity)
-        }
     }
 }
 
@@ -129,18 +180,15 @@ extension ContactCollectionViewCell: ViewBootstrappable {
     }
 
     func configureGestureRecoginzers() {
-        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleVideoAction(_:)))
+        let longPress = VideoHoldGesture(target: self, action: #selector(handleVideoAction(_:)))
         longPress.minimumPressDuration = 0.35
         longPress.delegate = self
         contentView.addGestureRecognizer(longPress)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handlePhotoAction(_:)))
+        tap.require(toFail: longPress)
         tap.delegate = self
         contentView.addGestureRecognizer(tap)
-
-        let zoom = UIPanGestureRecognizer(target: self, action: #selector(zoomCameraAction(_:)))
-        zoom.delegate = self
-        contentView.addGestureRecognizer(zoom)
     }
 }
 

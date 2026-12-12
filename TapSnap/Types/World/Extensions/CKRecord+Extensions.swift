@@ -39,6 +39,8 @@ nonisolated extension CKRecord {
 
 nonisolated extension CKRecord.RecordType {
     static let message = "Message"
+    static let videoEnvelope = "VideoEnvelope"
+    static let videoReceipt = "VideoReceipt"
     static let group = "Group"
     static let userAlias = "UserAlias"
     static let inbox = "Inbox"

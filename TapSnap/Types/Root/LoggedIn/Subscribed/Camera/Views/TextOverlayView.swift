@@ -25,6 +25,12 @@ final class TextOverlayView: UITextView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    // The caption doubles as the input host for Draw and Music. Never let
+    // UIKit restore keyboard focus while the camera is just showing a draft.
+    override var canBecomeFirstResponder: Bool {
+        Current.editingSubject.value != .none && super.canBecomeFirstResponder
+    }
+
     override func point(inside _: CGPoint, with _: UIEvent?) -> Bool {
         false
     }

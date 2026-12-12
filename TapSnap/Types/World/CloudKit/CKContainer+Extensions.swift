@@ -150,16 +150,18 @@ nonisolated extension CKContainer {
     /// which requires no CloudKit queryable indexes on `recordName` or custom fields.
     func fetchAllRecordsInZone(zoneID: CKRecordZone.ID,
                                in database: CKDatabase,
-                               recordType: CKRecord.RecordType) async throws -> [CKRecord] {
+                               recordType: CKRecord.RecordType,
+                               including additionalTypes: Set<CKRecord.RecordType> = [],
+                               desiredKeys: [CKRecord.FieldKey]) async throws -> [CKRecord] {
         var recordsByID = [CKRecord.ID: CKRecord]()
         var token: CKServerChangeToken?
 
         while true {
-            let page = try await database.recordZoneChanges(inZoneWith: zoneID, since: token)
+            let page = try await database.recordZoneChanges(inZoneWith: zoneID, since: token, desiredKeys: desiredKeys)
             for (_, modification) in page.modificationResultsByID {
                 switch modification {
                 case let .success(change):
-                    if change.record.recordType == recordType {
+                    if change.record.recordType == recordType || additionalTypes.contains(change.record.recordType) {
                         recordsByID[change.record.recordID] = change.record
                     }
                 case let .failure(error):

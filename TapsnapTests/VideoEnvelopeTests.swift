@@ -1,0 +1,246 @@
+// VideoEnvelopeTests.swift
+// Copyright (c) 2026 Tapsnap, LLC
+
+import CloudKit
+import CryptoKit
+import Foundation
+import Testing
+@testable import Tapsnap
+
+@Suite("Group video envelopes")
+struct VideoEnvelopeTests {
+    private let group = CKRecord(recordType: .group, recordID: CKRecord.ID(
+        recordName: "group", zoneID: CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+    ))
+    private let sender = Curve25519.Signing.PrivateKey()
+    private let alice = Curve25519.KeyAgreement.PrivateKey()
+    private let bob = Curve25519.KeyAgreement.PrivateKey()
+    private let movie = Data(repeating: 0xa5, count: 256 * 1024)
+
+    private func seal() throws -> CKRecord {
+        try VideoEnvelope.seal(movie, in: group, recipients: ["alice": alice.publicKey, "bob": bob.publicKey],
+                               signedBy: sender, notification: "New video")
+    }
+
+    private func asset(_ record: CKRecord) throws -> URL {
+        try #require((record[MessageKey.ciphertext] as? CKAsset)?.fileURL)
+    }
+
+    private func header(_ record: CKRecord) -> CKRecord {
+        let copy = CKRecord(recordType: record.recordType, recordID: record.recordID)
+        copy.setParent(group)
+        for key in VideoEnvelope.routingKeys { copy[key] = record[key] }
+        return copy
+    }
+
+    @Test("One video asset opens for each intended recipient, with no access for an unrelated key")
+    func oneUpload() throws {
+        let record = try seal()
+        let ciphertext = try asset(record)
+        let output = URL.randomURL
+        defer {
+            try? FileManager.default.removeItem(at: ciphertext)
+            try? FileManager.default.removeItem(at: output)
+        }
+        #expect(record.recordType == .videoEnvelope)
+        #expect(record.parent?.recordID == group.recordID)
+        #expect(record.allKeys().filter { record[$0] is CKAsset } == ["ciphertext"])
+        #expect(!VideoEnvelope.routingKeys.contains("ciphertext"))
+        #expect(try Data(contentsOf: ciphertext).count == movie.count + 28)
+        let envelope = try VideoEnvelope(record)
+        #expect(envelope.notification == "New video")
+        #expect(throws: (any Error).self) {
+            try envelope.receive(for: "alice", using: bob, processed: [], destination: output)
+        }
+        #expect(throws: (any Error).self) {
+            try envelope.receive(for: "other", using: alice, processed: [], destination: output)
+        }
+        #expect(!FileManager.default.fileExists(atPath: output.path))
+        for (name, key) in [("alice", alice), ("bob", bob)] {
+            let receipt = try envelope.receive(for: name, using: key, processed: [], destination: output)
+            #expect(try Data(contentsOf: output) == movie)
+            #expect(receipt.recordType == .videoReceipt)
+            #expect(receipt.parent?.recordID == record.recordID)
+            let ref = try #require(receipt[MessageKey.videoReference] as? CKRecord.Reference)
+            #expect(ref.recordID == record.recordID)
+            #expect(ref.action == .deleteSelf)
+            try FileManager.default.removeItem(at: output)
+        }
+    }
+
+    @Test("A late reader can still download after other readers finish, retry, or receive duplicate pushes")
+    func offlineReader() throws {
+        let record = try seal()
+        let ciphertext = try asset(record)
+        let output = URL.randomURL
+        defer {
+            try? FileManager.default.removeItem(at: ciphertext)
+            try? FileManager.default.removeItem(at: output)
+        }
+        let stub = header(record)
+        let envelope = try VideoEnvelope(record)
+        let aliceReceipt = try envelope.receive(for: "alice", using: alice, processed: [], destination: output)
+        let processed: Set<String> = [envelope.processedID(for: "alice")]
+        let retry = VideoEnvelope.plan(headers: [stub], recipient: "alice", processed: processed)
+        #expect(retry.downloads.isEmpty)
+        #expect(retry.completed.isEmpty)
+        let retryRecord = try #require(retry.receiptRetries.first)
+        #expect(retryRecord[MessageKey.ciphertext] == nil)
+        let repeated = try VideoEnvelope(retryRecord).receive(for: "alice", using: alice, processed: processed)
+        #expect(repeated.recordID == aliceReceipt.recordID)
+        let fake = CKRecord(recordType: .videoReceipt, recordID: CKRecord.ID(
+            recordName: "receipt-" + UUID().uuidString, zoneID: record.recordID.zoneID
+        ))
+        fake.setParent(record)
+        fake[MessageKey.videoReference] = aliceReceipt[MessageKey.videoReference]
+        let partial = [stub, aliceReceipt, repeated, fake]
+        for name in ["alice", "bob", "other"] {
+            let plan = VideoEnvelope.plan(headers: partial, recipient: name, processed: processed)
+            #expect(plan.downloads == (name == "bob" ? [record.recordID] : []))
+            #expect(plan.receiptRetries.isEmpty)
+            #expect(plan.completed.isEmpty)
+        }
+        let bobReceipt = try envelope.receive(for: "bob", using: bob, processed: [], destination: output)
+        #expect(aliceReceipt.recordID != bobReceipt.recordID)
+        let done = VideoEnvelope.plan(headers: [bobReceipt] + partial, recipient: "alice", processed: [])
+        #expect(done.completed == [record.recordID])
+        #expect(done.downloads.isEmpty)
+        #expect(done.receiptRetries.isEmpty)
+        bobReceipt.setParent(group)
+        #expect(VideoEnvelope.plan(headers: partial + [bobReceipt], recipient: "bob", processed: []).completed.isEmpty)
+    }
+
+    @Test("A damaged video, failed write or altered recipient manifest cannot produce a delivery")
+    func failedDelivery() throws {
+        let record = try seal()
+        let other = try seal()
+        let firstURL = try asset(record)
+        let otherURL = try asset(other)
+        let output = URL.randomURL
+        defer {
+            try? FileManager.default.removeItem(at: firstURL)
+            try? FileManager.default.removeItem(at: otherURL)
+            try? FileManager.default.removeItem(at: output)
+        }
+        #expect(try Data(contentsOf: firstURL) != Data(contentsOf: otherURL))
+        let envelope = try VideoEnvelope(record)
+        #expect(throws: (any Error).self) {
+            try envelope.receive(for: "alice", using: alice, processed: [],
+                                 destination: output.appendingPathComponent("missing/movie.mov"))
+        }
+        record[MessageKey.ciphertext] = CKAsset(fileURL: otherURL)
+        #expect(throws: PublicKeyCryptography.DecryptionErrors.authenticationError) {
+            try envelope.receive(for: "alice", using: alice, processed: [], destination: output)
+        }
+        #expect(!FileManager.default.fileExists(atPath: output.path))
+        #expect(VideoEnvelope.plan(headers: [record], recipient: "alice", processed: []).downloads == [record.recordID])
+        record[MessageKey.manifestSignature] = other[MessageKey.manifestSignature]
+        #expect(throws: (any Error).self) { try VideoEnvelope(record) }
+        record[MessageKey.videoManifest] = other[MessageKey.videoManifest]
+        #expect(throws: (any Error).self) { try VideoEnvelope(record) }
+        let invalid = VideoEnvelope.plan(headers: [record], recipient: "alice", processed: [])
+        #expect(invalid.downloads.isEmpty)
+        #expect(invalid.completed.isEmpty)
+    }
+
+    @Test("Only complete key sets can send and compatibility is negotiated for movies only")
+    func compatibility() {
+        func publicKey(_ name: String, _ key: Curve25519.KeyAgreement.PrivateKey) -> CKRecord {
+            let record = CKRecord(recordType: .publicKey)
+            record[CryptoKey.creator] = CKRecord.Reference(recordID: CKRecord.ID(recordName: name), action: .none)
+            record[CryptoKey.encryption] = key.publicKey.rawRepresentation
+            record[CryptoKey.videoEnvelopeVersion] = NSNumber(value: VideoEnvelope.version)
+            return record
+        }
+        let a = publicKey("alice", alice)
+        let b = publicKey("bob", bob)
+        func recipients(_ records: [CKRecord], _ scope: CKDatabase.Scope = .private) -> MessageRecipients {
+            MessageRecipients(group: group, groupName: "Test", scope: scope, expectedCount: 2, publicKeys: records)
+        }
+        let capture = MediaCapture.movie(.randomURL)
+        #expect(recipients([a]).encryptionKeys == nil)
+        #expect(recipients([a, a]).encryptionKeys == nil)
+        #expect(recipients([a, b]).encryptionKeys?.count == 2)
+        #expect(recipients([a, b]).usesVideoEnvelope(for: capture))
+        #expect(recipients([a, b], .shared).usesVideoEnvelope(for: capture))
+        #expect(!recipients([a, b], .public).usesVideoEnvelope(for: capture))
+        #expect(!recipients([a, b]).usesVideoEnvelope(for: .photo(.randomURL)))
+        b[CryptoKey.videoEnvelopeVersion] = nil
+        #expect(!recipients([a, b]).usesVideoEnvelope(for: capture))
+        b[CryptoKey.encryption] = Data([42])
+        #expect(recipients([a, b]).encryptionKeys == nil)
+    }
+
+    @Test("Manual and scheduled flushes cannot remove protected movies or receipts")
+    func flushProtection() {
+        let fallback = CKRecord(recordType: .message, recordID: CKRecord.ID(
+            recordName: MessageRoutingHelper.legacyMoviePrefix + UUID().uuidString
+        ))
+        for record in [CKRecord(recordType: .videoEnvelope), CKRecord(recordType: .videoReceipt), fallback] {
+            for window in MessageFlushWindow.allCases {
+                #expect(!MessageRoutingHelper.shouldFlush(record: record, scope: .private,
+                                                          currentUserRecordName: "owner", window: window))
+            }
+        }
+    }
+}
+
+#if DEBUG && TAPSNAP_CLOUDKIT_TESTS
+/// Opt in on a development device with iCloud. No group share, invitations or real media.
+@Suite("Private CloudKit video delivery")
+struct VideoCloudTests {
+    @Test("Two independent downloads gate the asset and receipt cascade")
+    func receiptRoundTrip() async throws {
+        let db = CKContainer.tapsnap.privateCloudDatabase
+        let zone = try await db.save(CKRecordZone(zoneName: "EnvelopeTest-" + UUID().uuidString))
+        do {
+            try await checkDelivery(in: db, zone: zone.zoneID)
+        } catch {
+            _ = try await db.deleteRecordZone(withID: zone.zoneID)
+            throw error
+        }
+        _ = try await db.deleteRecordZone(withID: zone.zoneID)
+    }
+
+    private func checkDelivery(in db: CKDatabase, zone: CKRecordZone.ID) async throws {
+        let group = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "temporary", zoneID: zone))
+        group[GroupKey.name] = "Synthetic video test"
+        _ = try await db.save(group)
+        let alice = Curve25519.KeyAgreement.PrivateKey()
+        let bob = Curve25519.KeyAgreement.PrivateKey()
+        let movie = Data(repeating: 0xBA, count: 512 * 1024)
+        let video = try VideoEnvelope.seal(movie, in: group, recipients: ["alice": alice.publicKey, "bob": bob.publicKey],
+                                           signedBy: Curve25519.Signing.PrivateKey(), notification: "Test")
+        let output = URL.randomURL
+        defer {
+            CKContainer.tapsnap.cleanUpAssetFiles(for: [video])
+            try? FileManager.default.removeItem(at: output)
+        }
+        _ = try await db.save(video)
+        func scan() async throws -> [CKRecord] {
+            try await CKContainer.tapsnap.fetchAllRecordsInZone(
+                zoneID: zone, in: db, recordType: .message, including: [.videoEnvelope, .videoReceipt],
+                desiredKeys: MessageRoutingHelper.routingKeys + VideoEnvelope.routingKeys
+            )
+        }
+        for (name, key) in [("alice", alice), ("bob", bob)] {
+            let headers = try await scan()
+            #expect(headers.allSatisfy { $0[MessageKey.ciphertext] == nil })
+            let plan = VideoEnvelope.plan(headers: headers, recipient: name, processed: [])
+            try #require(plan.completed.isEmpty && plan.downloads == [video.recordID])
+            let record = try await db.record(for: video.recordID)
+            let receipt = try VideoEnvelope(record).receive(for: name, using: key, processed: [], destination: output)
+            try #require(try Data(contentsOf: output) == movie)
+            try FileManager.default.removeItem(at: output)
+            _ = try await db.save(receipt)
+        }
+        let headers = try await scan()
+        try #require(headers.count == 3)
+        let completed = VideoEnvelope.plan(headers: headers, recipient: "sender", processed: []).completed
+        try #require(completed == [video.recordID])
+        _ = try await db.deleteRecord(withID: video.recordID)
+        let remaining = try await scan()
+        #expect(remaining.isEmpty)
+    }
+}
+#endif

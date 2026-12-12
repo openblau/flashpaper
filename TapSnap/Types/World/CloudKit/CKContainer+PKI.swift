@@ -80,20 +80,21 @@ nonisolated extension CKContainer {
         }
     }
 
+    func localEncryptionKey() async -> Curve25519.KeyAgreement.PrivateKey? {
+        let store = GenericPasswordStore()
+        if let key: Curve25519.KeyAgreement.PrivateKey = try? store.readKey(account: Constant.privateEncryptionKey) {
+            return key
+        }
+        await bootstrapKeys(reset: false)
+        return try? store.readKey(account: Constant.privateEncryptionKey)
+    }
+
     /// Decrypts a sealed message using the local private encryption key and writes it to the local inbox directory.
     /// - Returns: The local inbox file URL if decryption and saving succeeded, or `nil` otherwise.
     func decrypt(sealed message: SealedMessage,
                  publicKey signing: Curve25519.Signing.PublicKey,
                  creationDate: Date = Date()) async -> URL? {
-        let store = GenericPasswordStore()
-        var pvEncryption: Curve25519.KeyAgreement.PrivateKey? = try? store.readKey(account: Constant.privateEncryptionKey)
-
-        if pvEncryption == nil {
-            await bootstrapKeys(reset: false)
-            pvEncryption = try? store.readKey(account: Constant.privateEncryptionKey)
-        }
-
-        guard let privateKey = pvEncryption else {
+        guard let privateKey = await localEncryptionKey() else {
             AppLogger.cryptoKit.error("Missing private encryption key; cannot decrypt message")
             return nil
         }
@@ -162,6 +163,7 @@ nonisolated extension CKContainer {
                                          creatorReference: CKRecord.Reference) async throws {
         let recordID = Self.publicKeyRecordID(for: creatorReference.recordID)
         let record = CKRecord(recordType: .publicKey, recordID: recordID)
+        record[CryptoKey.videoEnvelopeVersion] = NSNumber(value: VideoEnvelope.version)
         record[CryptoKey.encryption] = encryption.rawRepresentation
         record[CryptoKey.signing] = signing.rawRepresentation
         record[CryptoKey.creator] = creatorReference
@@ -184,6 +186,11 @@ nonisolated extension CKContainer {
         if let existing = try await fetchRecordIfExists(for: recordID, in: publicCloudDatabase),
            (existing[CryptoKey.encryption] as? Data) == encryption.rawRepresentation,
            (existing[CryptoKey.signing] as? Data) == signing.rawRepresentation {
+            if (existing[CryptoKey.videoEnvelopeVersion] as? NSNumber)?.intValue != VideoEnvelope.version {
+                // Preserve the change tag so an upgrade cannot overwrite a concurrent key rotation.
+                existing[CryptoKey.videoEnvelopeVersion] = NSNumber(value: VideoEnvelope.version)
+                _ = try await publicCloudDatabase.save(existing)
+            }
             return
         }
 

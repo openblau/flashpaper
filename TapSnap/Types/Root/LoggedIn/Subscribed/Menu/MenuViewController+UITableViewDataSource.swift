@@ -40,10 +40,38 @@ extension MenuViewController: UITableViewDataSource {
                 enabled: UserDefaults.standard.bool(forKey: Constant.showVisualizer)
             )
             return cell
+        case IndexPath(row: 0, section: 4):
+            let cell = tableView.dequeueReusableCell(withIdentifier: MenuCellTableViewCell.id, for: indexPath)
+            let menuItem = menuSections[indexPath.section].menuItems[indexPath.row]
+            (cell as? MenuCellTableViewCell)?.configure(menuItem: menuItem)
+            if isFlushingMessages {
+                let spinner = UIActivityIndicatorView(style: .medium)
+                spinner.startAnimating()
+                cell.accessoryView = spinner
+                cell.accessoryType = .none
+            } else {
+                cell.accessoryView = nil
+                cell.accessoryType = .none
+            }
+            return cell
+        case IndexPath(row: 1, section: 4):
+            let cell = tableView.dequeueReusableCell(withIdentifier: MenuCellTableViewCell.id, for: indexPath)
+            let baseItem = menuSections[indexPath.section].menuItems[indexPath.row]
+            let dynamicItem = MenuItem(
+                systemName: baseItem.systemName,
+                titleText: baseItem.titleText,
+                subtitleText: AutoFlushPolicy.current().subtitle
+            )
+            (cell as? MenuCellTableViewCell)?.configure(menuItem: dynamicItem)
+            cell.accessoryView = nil
+            cell.accessoryType = .disclosureIndicator
+            return cell
         default:
             let cell = tableView.dequeueReusableCell(withIdentifier: MenuCellTableViewCell.id, for: indexPath)
             let menuItem = menuSections[indexPath.section].menuItems[indexPath.row]
             (cell as? MenuCellTableViewCell)?.configure(menuItem: menuItem)
+            cell.accessoryView = nil
+            cell.accessoryType = indexPath.section == 0 ? .disclosureIndicator : .none
             return cell
         }
     }

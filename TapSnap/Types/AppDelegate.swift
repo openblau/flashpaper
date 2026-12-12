@@ -68,23 +68,16 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_: UIApplication,
                      didReceiveRemoteNotification _: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
-        await CKContainer.tapsnap.fetchAllGroups()
-        return await CKContainer.tapsnap.fetchUnreadMessages(silent: true)
+        let container = CKContainer.tapsnap
+        async let groups: Void = container.fetchAllGroups()
+        let result = await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
+        await groups
+        return result
     }
 
     func application(_: UIApplication,
                      userDidAcceptCloudKitShareWith cloudKitShareMetadata: CKShare.Metadata) {
-        Task {
-            do {
-                let container = CKContainer(identifier: cloudKitShareMetadata.containerIdentifier)
-                _ = try await container.accept(cloudKitShareMetadata)
-                await CKContainer.tapsnap.fetchAllGroups()
-                await CKContainer.tapsnap.subscribeToInbox()
-                await CKContainer.tapsnap.fetchUnreadMessages()
-            } catch {
-                AppLogger.cloudKit.error("Failed accepting CloudKit share: \(error.localizedDescription, privacy: .public)")
-            }
-        }
+        GroupInvitationInbox.shared.receive(cloudKitShareMetadata)
     }
 }
 
@@ -96,6 +89,12 @@ nonisolated extension ProcessInfo {
 
 extension AppDelegate: ViewBootstrappable {
     func configureStreams() {
+        Current.cloudKitUserSubject
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { _ in GroupInvitationInbox.shared.resumeAfterSignIn() }
+            .store(in: &cancellables)
+
         Current.inboxURLsSubject
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -116,7 +115,10 @@ extension AppDelegate: ViewBootstrappable {
             .reachabilitySubject
             .receive(on: DispatchQueue.main)
             .sink { status in
-                guard case .offline = status else { return }
+                guard case .offline = status else {
+                    GroupInvitationInbox.shared.resumeAfterSignIn()
+                    return
+                }
                 UNUserNotificationCenter.current().add(UNNotificationRequest.noConnectivity)
             }
             .store(in: &cancellables)

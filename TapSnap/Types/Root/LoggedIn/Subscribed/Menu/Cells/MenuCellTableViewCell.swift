@@ -15,6 +15,7 @@ final class MenuCellTableViewCell: UITableViewCell {
     }
 
     func configure(menuItem: MenuItem) {
+        imageView?.tintColor = menuItem.systemName == "heart.fill" ? .systemPink : .label
         imageView?.image = UIImage(systemName: menuItem.systemName)
         textLabel?.text = menuItem.titleText
         detailTextLabel?.text = menuItem.subtitleText

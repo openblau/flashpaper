@@ -35,13 +35,21 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             .store(in: &cancellables)
 
         if let metadata = connectionOptions.cloudKitShareMetadata {
-            acceptCloudKitShare(metadata: metadata)
+            GroupInvitationInbox.shared.receive(metadata)
         }
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        guard scene === window?.windowScene, Current.editingSubject.value != .none else { return }
+        // Close the panel before the scene is restored. Keep the caption and ink.
+        Current.editingSubject.send(.none)
+        window?.endEditing(true)
     }
 
     func sceneWillEnterForeground(_: UIScene) {
         guard !ProcessInfo.processInfo.isRunningUnitTests else { return }
 
+        GroupInvitationInbox.shared.resumeAfterSignIn()
         let status = Current.locationManager.authorizationStatus
         if status == .authorizedWhenInUse || status == .authorizedAlways {
             Current.locationManager.startMonitoringSignificantLocationChanges()
@@ -57,25 +65,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                 await CKContainer.tapsnap.subscribeToInbox()
             }
             await CKContainer.tapsnap.fetchUnreadMessages(silent: true)
+            await CKContainer.tapsnap.autoFlushExpiredMessagesIfEnabled()
         }
     }
 
     func windowScene(_: UIWindowScene,
                      userDidAcceptCloudKitShareWith cloudKitShareMetadata: CKShare.Metadata) {
-        acceptCloudKitShare(metadata: cloudKitShareMetadata)
-    }
-
-    private func acceptCloudKitShare(metadata: CKShare.Metadata) {
-        Task {
-            do {
-                let container = CKContainer(identifier: metadata.containerIdentifier)
-                _ = try await container.accept(metadata)
-                await CKContainer.tapsnap.fetchAllGroups()
-                await CKContainer.tapsnap.subscribeToInbox()
-                await CKContainer.tapsnap.fetchUnreadMessages()
-            } catch {
-                AppLogger.cloudKit.error("Failed to accept CloudKit share: \(error.localizedDescription, privacy: .public)")
-            }
-        }
+        GroupInvitationInbox.shared.receive(cloudKitShareMetadata)
     }
 }

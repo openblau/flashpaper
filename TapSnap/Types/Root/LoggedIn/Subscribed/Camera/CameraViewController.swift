@@ -9,90 +9,160 @@ import MediaPlayer
 import os
 import UIKit
 
-/// Pure state machine coordinating the 3-second cancel window with asynchronous watermarking and encryption.
+nonisolated struct CancelSendWindow: Equatable, Sendable {
+    static let duration: Duration = .seconds(3)
+    let sendID: UUID
+    let deadline: ContinuousClock.Instant
+
+    init(sendID: UUID, now: ContinuousClock.Instant = .now) {
+        self.sendID = sendID
+        deadline = now + Self.duration
+    }
+
+    func fractionRemaining(at now: ContinuousClock.Instant) -> Double {
+        min(1, max(0, (deadline - now) / Self.duration))
+    }
+}
+
+/// Each capture has its own deadline. Preparing another capture never releases an earlier one.
 nonisolated struct PendingSendStateMachine<Payload> {
-    private(set) var activeSendID: UUID?
-    private(set) var readyPayload: Payload?
-    private(set) var countdownElapsed = false
-
-    var isCancellable: Bool {
-        activeSendID != nil && !countdownElapsed
+    private enum Stage {
+        case countdown(CancelSendWindow, Payload?)
+        case preparing
+        case uploading
     }
 
-    /// Starts a new capture send. Returns the new send ID and any prior ready payload that should be flushed immediately.
-    mutating func beginCapture() -> (sendID: UUID, flushedPayload: Payload?) {
-        let flushed = readyPayload
-        let sendID = UUID()
-        activeSendID = sendID
-        readyPayload = nil
-        countdownElapsed = false
-        return (sendID, flushed)
+    private var sends: [UUID: Stage] = [:]
+
+    var latestWindow: CancelSendWindow? {
+        sends.values.compactMap { stage -> CancelSendWindow? in
+            guard case let .countdown(window, _) = stage else { return nil }
+            return window
+        }.max { $0.deadline < $1.deadline }
     }
 
-    /// Cancels the active send if one is in progress. Returns `true` if a send was cancelled.
+    var isSending: Bool {
+        sends.values.contains { stage in
+            if case .countdown = stage { return false }
+            return true
+        }
+    }
+
+    func contains(_ id: UUID) -> Bool { sends[id] != nil }
+
+    mutating func begin(_ window: CancelSendWindow) {
+        sends[window.sendID] = .countdown(window, nil)
+    }
+
+    mutating func markPayloadReady(_ payload: Payload, for id: UUID) -> Payload? {
+        switch sends[id] {
+        case let .countdown(window, _):
+            sends[id] = .countdown(window, payload)
+            return nil
+        case .preparing:
+            sends[id] = .uploading
+            return payload
+        case .uploading, nil:
+            return nil
+        }
+    }
+
+    mutating func markCountdownElapsed(for id: UUID) -> Payload? {
+        guard case let .countdown(_, payload) = sends[id] else { return nil }
+        sends[id] = payload == nil ? .preparing : .uploading
+        return payload
+    }
+
+    /// Return any unsent assets so cancellation only removes files for this capture.
     @discardableResult
-    mutating func cancelActiveSend() -> Bool {
-        guard activeSendID != nil else { return false }
-        activeSendID = nil
-        readyPayload = nil
-        countdownElapsed = false
-        return true
+    mutating func finish(_ id: UUID) -> Payload? {
+        guard case let .countdown(_, payload) = sends.removeValue(forKey: id) else { return nil }
+        return payload
+    }
+}
+
+/// One native glass surface, with an arrival animation independent of navigation transitions.
+final class UnreadTapsButton: UIButton {
+    private static let notificationColor = UIColor.systemRed
+
+    static func makeLoadingIndicator() -> UIActivityIndicatorView {
+        let indicator = UIActivityIndicatorView(style: .medium)
+        indicator.color = notificationColor
+        indicator.startAnimating()
+        return indicator
     }
 
-    /// Registers an encrypted payload for `sendID`. Returns the payload to upload immediately if the cancel window already elapsed.
-    mutating func markPayloadReady(_ payload: Payload, for sendID: UUID) -> Payload? {
-        guard sendID == activeSendID else { return nil }
-        if countdownElapsed {
-            activeSendID = nil
-            readyPayload = nil
-            countdownElapsed = false
-            return payload
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        var config = UIButton.Configuration.prominentGlass()
+        config.baseBackgroundColor = Self.notificationColor
+        config.baseForegroundColor = .white
+        config.cornerStyle = .capsule
+        config.contentInsets = .init(top: 0, leading: 10, bottom: 0, trailing: 10)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
+            return attributes
         }
-        readyPayload = payload
-        return nil
+        configuration = config
+        accessibilityLabel = "Unread taps"
+        translatesAutoresizingMaskIntoConstraints = false
     }
 
-    /// Marks the 3-second cancel window complete for `sendID`. Returns the payload to upload immediately if already prepared.
-    mutating func markCountdownElapsed(for sendID: UUID) -> Payload? {
-        guard sendID == activeSendID else { return nil }
-        countdownElapsed = true
-        if let payload = readyPayload {
-            activeSendID = nil
-            readyPayload = nil
-            countdownElapsed = false
-            return payload
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: max(44, super.intrinsicContentSize.width), height: 44)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(from previous: [URL], to urls: [URL], reduceMotion: Bool = UIAccessibility.isReduceMotionEnabled) {
+        let count = String(urls.count)
+        if configuration?.title != count {
+            configuration?.title = count
+            accessibilityValue = count
         }
-        return nil
+
+        // A refresh can reorder files or replace a viewed tap without changing the count.
+        let seen = Set(previous)
+        guard urls.contains(where: { !seen.contains($0) }) else { return }
+        if reduceMotion {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = previous.isEmpty ? 0 : 0.65
+            fade.toValue = 1
+            fade.duration = 0.16
+            layer.add(fade, forKey: "arrival")
+            return
+        }
+
+        let pop = CAKeyframeAnimation(keyPath: "transform.scale")
+        pop.values = [previous.isEmpty ? 0.48 : 0.94, 1.13, 0.98, 1]
+        pop.keyTimes = [0, 0.43, 0.76, 1]
+        pop.timingFunctions = [.init(name: .easeOut), .init(name: .easeInEaseOut), .init(name: .easeOut)]
+        pop.duration = previous.isEmpty ? 0.36 : 0.3
+        layer.add(pop, forKey: "arrival")
     }
 }
 
 final class CameraViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
 
-    var sendCancellable: Bool = false {
-        didSet {
-            cancelSendButton.isHidden = !sendCancellable
-            cancelBackground.isHidden = !sendCancellable
-        }
-    }
-
     var currentGroup: CKRecord?
-    var activeCaptureSendID: UUID?
-    var activeCaptureGroup: CKRecord?
-    var activeCaptureWatermark: UIImage?
-    var activeVideoMetadata: [AVMetadataItem] = []
-
+    var photoCaptures = [Int64: PhotoCapture]()
+    private var recording: (sendID: UUID, syncMusic: Bool)?
+    private let cancelProgressView = CancelSendProgressView(frame: .zero)
+    private let sendProgressView = IndeterminateProgressView()
     private var sendStateMachine = PendingSendStateMachine<OutgoingMessageBatch>()
-    private var cancelCountdownTask: Task<Void, Never>?
     private var inboxSyncTask: Task<Void, Never>?
     private var statusToastTask: Task<Void, Never>?
-    private var inboxMessageURLs: [URL]?
+    private var inboxMessageURLs: [URL] = []
 
     // Photo & Video
     private let cameraSession = CameraSessionController()
-    var backgroundRecordingID: UIBackgroundTaskIdentifier = .invalid
-    var photoData: Data?
-    var processedPhotoFileType: AVFileType?
+    private var backgroundSends = [UUID: UIBackgroundTaskIdentifier]()
+
+    isolated deinit {
+        for task in backgroundSends.values { UIApplication.shared.endBackgroundTask(task) }
+    }
 
     // Top left
     private lazy var menuButton: UIBarButtonItem = {
@@ -100,34 +170,43 @@ final class CameraViewController: UIViewController {
                                   style: .plain,
                                   target: self,
                                   action: #selector(showMenuAction))
+        bbi.accessibilityLabel = "Menu"
         bbi.tintColor = .label
         return bbi
     }()
 
     private lazy var clearButton: UIBarButtonItem = {
-        let bbi = UIBarButtonItem(image: UIImage(systemName: "clear"),
+        let bbi = UIBarButtonItem(image: UIImage(systemName: "xmark"),
                                   style: .plain,
                                   target: self,
                                   action: #selector(clearEditingAction))
+        bbi.accessibilityLabel = "Clear text and drawing"
         bbi.tintColor = .label
         return bbi
     }()
 
     private lazy var zoomInOutPan: UIPanGestureRecognizer = {
         let r = UIPanGestureRecognizer(target: self, action: #selector(zoomCameraAction(_:)))
+        r.maximumNumberOfTouches = 1
+        r.delegate = self
+        return r
+    }()
+
+    private lazy var zoomPinch: UIPinchGestureRecognizer = {
+        let r = UIPinchGestureRecognizer(target: self, action: #selector(pinchZoomCameraAction(_:)))
         r.delegate = self
         return r
     }()
 
     // Top center
     private lazy var cancelSendButton: UIButton = {
-        var config = UIButton.Configuration.filled()
+        var config = UIButton.Configuration.clearGlass()
         config.title = L10n.titleCancelSend
         config.image = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(scale: .small))
         config.imagePadding = 6
-        config.baseBackgroundColor = .systemBlue
         config.baseForegroundColor = .white
-        config.cornerStyle = .medium
+        config.cornerStyle = .capsule
+        config.titleLineBreakMode = .byTruncatingTail
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var outgoing = incoming
             outgoing.font = UIFont.preferredFont(forTextStyle: .headline)
@@ -135,24 +214,25 @@ final class CameraViewController: UIViewController {
         }
         let b = UIButton(configuration: config)
         b.translatesAutoresizingMaskIntoConstraints = false
+        b.accessibilityLabel = L10n.titleCancelSend
+        b.accessibilityHint = "Cancels the most recent pending send."
         b.addTarget(self, action: #selector(cancelSendAction), for: .touchUpInside)
         b.isHidden = true
         return b
     }()
 
-    private lazy var cancelBackground: UIView = {
-        let v = UIView()
-        v.translatesAutoresizingMaskIntoConstraints = false
-        v.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.3)
-        v.isHidden = true
-        return v
-    }()
-
     // Top right
+    private let unreadButton = UnreadTapsButton(frame: .zero)
     private lazy var notificationButtonItem: UIBarButtonItem = {
-        let item = UIBarButtonItem(title: nil, style: .prominent, target: self, action: #selector(showPlaybackAction))
-        item.tintColor = .systemRed
-        item.accessibilityLabel = "Unread taps"
+        unreadButton.addTarget(self, action: #selector(showPlaybackAction), for: .touchUpInside)
+        // The bar sizes a direct UIButton to its title. A transparent stack
+        // keeps the 44-point hit area and leaves the glass free to animate.
+        let slot = UIStackView(arrangedSubviews: [unreadButton])
+        slot.translatesAutoresizingMaskIntoConstraints = false
+        slot.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        slot.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        let item = UIBarButtonItem(customView: slot)
+        item.hidesSharedBackground = true
         return item
     }()
 
@@ -176,26 +256,13 @@ final class CameraViewController: UIViewController {
     }()
 
     let contactPageControl = UIPageControl()
+    private let editorBar = CameraEditorBar(frame: .zero)
+    private lazy var pageItem = UIBarButtonItem(customView: contactPageControl)
 
     private lazy var contactsCollectionView: ContactsCollectionView = {
         let cv = ContactsCollectionView()
         cv.delegate = self
         return cv
-    }()
-
-    private lazy var emptyPairButton: UIButton = {
-        var config = UIButton.Configuration.tinted()
-        config.title = "Tap Phones to Pair"
-        config.image = UIImage(systemName: "iphone.gen3.radiowaves.left.and.right")
-        config.imagePadding = 8
-        config.cornerStyle = .capsule
-        config.baseBackgroundColor = .systemBlue
-        config.baseForegroundColor = .white
-        let b = UIButton(configuration: config)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        b.isHidden = true
-        b.addTarget(self, action: #selector(showProximityPairingAction), for: .touchUpInside)
-        return b
     }()
 
     private lazy var menuViewController: UINavigationController = {
@@ -206,25 +273,12 @@ final class CameraViewController: UIViewController {
         UINavigationController(rootViewController: SearchContactsViewController())
     }()
 
-    private lazy var playbackViewController: UINavigationController = {
-        let nc = UINavigationController(navigationBarClass: PassthroughNavigationBar.self, toolbarClass: nil)
-        nc.modalPresentationStyle = .overCurrentContext
-        nc.modalTransitionStyle = .crossDissolve
-        nc.isToolbarHidden = false
-        nc.interactivePopGestureRecognizer?.isEnabled = false
-        nc.interactiveContentPopGestureRecognizer?.isEnabled = false
-        return nc
-    }()
+    private weak var playbackViewController: PlaybackNavigationController?
 
     // MARK: - Lifecycle
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        navigationController?.navigationBar.layer.shadowColor = UIColor.black.cgColor
-        navigationController?.navigationBar.layer.shadowOffset = .zero
-        navigationController?.navigationBar.layer.shadowRadius = 3
-        navigationController?.navigationBar.layer.shadowOpacity = 1
-
         view.backgroundColor = .systemBackground
 
         navigationItem.leftBarButtonItem = menuButton
@@ -241,30 +295,38 @@ final class CameraViewController: UIViewController {
             break
         }
 
-        toolbarItems = [
-            UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil),
-            UIBarButtonItem(customView: contactPageControl),
-            UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil),
-        ]
+        toolbarItems = [.flexibleSpace(), pageItem, .flexibleSpace()]
 
+        cameraSession.attachPreviewLayer(previewView.previewLayer)
+        previewView.onWindowChange = { [weak self] in
+            self?.cameraSession.refreshOrientation()
+        }
         cameraSession.bootstrap()
         bootstrap()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        cameraSession.refreshOrientation()
         cameraSession.startRunningIfNeeded()
         startForegroundInboxSync()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        guard playbackViewController == nil else { return }
         inboxSyncTask?.cancel()
         inboxSyncTask = nil
     }
 
+    private func updatePageControlVisibility() {
+        let hidden = contactsCollectionView.isHidden || contactPageControl.numberOfPages == 0
+        contactPageControl.isHidden = hidden
+        pageItem.hidesSharedBackground = hidden
+    }
+
     private func startForegroundInboxSync() {
-        inboxSyncTask?.cancel()
+        guard inboxSyncTask == nil else { return }
         inboxSyncTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 if Current.reachability.reachabilitySubject.value != .offline {
@@ -296,12 +358,12 @@ final class CameraViewController: UIViewController {
 
     func makePhotoSettings() -> AVCapturePhotoSettings {
         let settings: AVCapturePhotoSettings
-        if AVCaptureSession.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+        if cameraSession.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
         } else {
             settings = AVCapturePhotoSettings()
         }
-        settings.maxPhotoDimensions = AVCaptureSession.photoOutput.maxPhotoDimensions
+        settings.maxPhotoDimensions = cameraSession.photoOutput.maxPhotoDimensions
         settings.photoQualityPrioritization = .speed
         if let firstPreviewPixelFormat = settings.availablePreviewPhotoPixelFormatTypes.first {
             settings.previewPhotoFormat = [
@@ -311,75 +373,81 @@ final class CameraViewController: UIViewController {
         return settings
     }
 
-    func startPendingSend() -> UUID {
-        cancelCountdownTask?.cancel()
-        let (sendID, flushedBatch) = sendStateMachine.beginCapture()
-        activeCaptureSendID = sendID
-        activeCaptureGroup = currentGroup
-        activeCaptureWatermark = previewView.captureCurrentWatermarkImage()
-
-        if let flushedBatch, !flushedBatch.records.isEmpty {
-            Task { [weak self] in
-                await self?.uploadBatch(flushedBatch)
-            }
+    // The temporary movie can be removed before the cancel window closes.
+    // Keep background time tied to the send, including overlapping captures.
+    private func beginBackgroundSend(_ id: UUID) {
+        let task = UIApplication.shared.beginBackgroundTask(withName: "Send tap") { [weak self] in
+            self?.endBackgroundSend(id)
         }
-        return sendID
+        if task != .invalid { backgroundSends[id] = task }
+    }
+
+    private func endBackgroundSend(_ id: UUID) {
+        if let task = backgroundSends.removeValue(forKey: id) {
+            UIApplication.shared.endBackgroundTask(task)
+        }
+    }
+
+    private func finishSend(_ id: UUID) {
+        if let unsent = sendStateMachine.finish(id) {
+            CKContainer.tapsnap.cleanUpAssetFiles(for: unsent.records)
+        }
+        updateSendProgress()
+        endBackgroundSend(id)
     }
 
     func startCancelCountdown(for sendID: UUID) {
-        sendCancellable = true
-        cancelCountdownTask?.cancel()
-        cancelCountdownTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled, let self else { return }
-            self.sendCancellable = false
-            if let readyBatch = self.sendStateMachine.markCountdownElapsed(for: sendID) {
-                await self.uploadBatch(readyBatch)
-            }
+        let window = CancelSendWindow(sendID: sendID)
+        sendStateMachine.begin(window)
+        updateSendProgress()
+        Task { [weak self] in
+            do { try await Task.sleep(until: window.deadline, clock: .continuous) }
+            catch { return }
+            guard let self, self.sendStateMachine.contains(sendID) else { return }
+            let batch = self.sendStateMachine.markCountdownElapsed(for: sendID)
+            self.updateSendProgress()
+            if let batch { await self.uploadBatch(batch, for: sendID) }
         }
+    }
+
+    private func updateSendProgress() {
+        let window = sendStateMachine.latestWindow
+        cancelSendButton.isHidden = window == nil
+        cancelProgressView.display(window)
+        let sending = sendStateMachine.isSending
+        if sending != sendProgressView.isAnimating {
+            sendProgressView.isAnimating = sending
+        }
+    }
+
+    func isSendPending(_ id: UUID) -> Bool {
+        sendStateMachine.contains(id)
     }
 
     func handlePreparedMessages(_ result: SendPreparationResult, for sendID: UUID) {
+        guard sendStateMachine.contains(sendID) else {
+            if case let .ready(batch) = result { CKContainer.tapsnap.cleanUpAssetFiles(for: batch.records) }
+            return
+        }
+
         switch result {
         case let .ready(batch):
-            if let readyBatch = sendStateMachine.markPayloadReady(batch, for: sendID) {
-                Task { [weak self] in
-                    await self?.uploadBatch(readyBatch)
-                }
-            } else if sendStateMachine.activeSendID != sendID {
-                // Send was already cancelled before encryption finished; discard temp encrypted assets.
-                CKContainer.tapsnap.cleanUpAssetFiles(for: batch.records)
-            } else {
-                Current.outboxRecordsSubject.send(batch.records)
+            if let ready = sendStateMachine.markPayloadReady(batch, for: sendID) {
+                Task { await self.uploadBatch(ready, for: sendID) }
             }
-
+            return
         case let .noOtherParticipants(groupName):
-            cancelCountdownTask?.cancel()
-            if sendStateMachine.activeSendID == sendID {
-                sendStateMachine.cancelActiveSend()
-                sendCancellable = false
-            }
             showSendError("No other members in \"\(groupName)\" yet", feedback: .warning)
-
         case let .missingRecipientKeys(groupName, _):
-            cancelCountdownTask?.cancel()
-            if sendStateMachine.activeSendID == sendID {
-                sendStateMachine.cancelActiveSend()
-                sendCancellable = false
-            }
             showSendError("Waiting for friend's key in \"\(groupName)\" — open TapSnap on their phone", feedback: .warning)
-
         case let .failed(message):
-            cancelCountdownTask?.cancel()
-            if sendStateMachine.activeSendID == sendID {
-                sendStateMachine.cancelActiveSend()
-                sendCancellable = false
-            }
             showSendError("Send failed: \(message)")
         }
+        finishSend(sendID)
     }
 
-    private func uploadBatch(_ batch: OutgoingMessageBatch) async {
+    private func uploadBatch(_ batch: OutgoingMessageBatch, for sendID: UUID) async {
+        defer { finishSend(sendID) }
         if !batch.records.isEmpty { Haptics.play(.send) }
         switch await CKContainer.tapsnap.sendMessages(batch) {
         case let .sent(count, _):
@@ -405,7 +473,7 @@ final class CameraViewController: UIViewController {
 
     @objc private func clearEditingAction() {
         Haptics.play(.cancel)
-        Current.editingSubject.value = .clear
+        previewView.clearEdits()
     }
 
     @objc private func searchContactsAction() {
@@ -413,35 +481,43 @@ final class CameraViewController: UIViewController {
         present(searchViewController, animated: true)
     }
 
-    @objc private func showProximityPairingAction() {
-        Haptics.play(.tap)
-        let pairing = ProximityPairingViewController()
-        let nav = UINavigationController(rootViewController: pairing)
-        nav.modalPresentationStyle = .pageSheet
-        present(nav, animated: true)
-    }
-
     @objc private func zoomCameraAction(_ recognizer: UIPanGestureRecognizer) {
         switch recognizer.state {
+        case .began:
+            recognizer.setTranslation(.zero, in: previewView)
         case .changed:
-            let velocity = recognizer.velocity(in: previewView)
-            Current.zoomVeloictySubject.send(velocity)
+            let translation = recognizer.translation(in: previewView)
+            recognizer.setTranslation(.zero, in: previewView)
+            if translation.y != 0 {
+                Current.zoomCommandSubject.send(.verticalDrag(deltaY: translation.y))
+            }
+        default:
+            break
+        }
+    }
+
+    @objc private func pinchZoomCameraAction(_ recognizer: UIPinchGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            recognizer.scale = 1.0
+        case .changed:
+            let scaleDelta = recognizer.scale
+            recognizer.scale = 1.0
+            if scaleDelta > 0, scaleDelta != 1.0 {
+                Current.zoomCommandSubject.send(.pinch(scaleDelta: scaleDelta))
+            }
         default:
             break
         }
     }
 
     @objc private func cancelSendAction() {
-        Current.mediaActionSubject.send(.cancelMediaStart)
+        guard let countdown = sendStateMachine.latestWindow, countdown.deadline > .now else { return }
+        finishSend(countdown.sendID)
+        Haptics.play(.cancel)
     }
 
     func cleanUp(url: URL) {
-        if backgroundRecordingID != .invalid {
-            let taskID = backgroundRecordingID
-            backgroundRecordingID = .invalid
-            UIApplication.shared.endBackgroundTask(taskID)
-        }
-
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
             try FileManager.default.removeItem(at: url)
@@ -457,6 +533,15 @@ extension CameraViewController: UIGestureRecognizerDelegate {
     func gestureRecognizer(_: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer) -> Bool {
         true
     }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === zoomInOutPan || gestureRecognizer === zoomPinch {
+            if let touchedView = touch.view, touchedView is UIControl {
+                return false
+            }
+        }
+        return true
+    }
 }
 
 // MARK: - ViewBootstrappable
@@ -469,22 +554,36 @@ extension CameraViewController: ViewBootstrappable {
         contactsCollectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor).isActive = true
         contactsCollectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor).isActive = true
 
-        view.addSubview(emptyPairButton)
-        emptyPairButton.centerXAnchor.constraint(equalTo: contactsCollectionView.centerXAnchor).isActive = true
-        emptyPairButton.centerYAnchor.constraint(equalTo: contactsCollectionView.centerYAnchor).isActive = true
-        emptyPairButton.heightAnchor.constraint(equalToConstant: 44).isActive = true
-
         view.addSubview(previewView)
         previewView.topAnchor.constraint(equalTo: view.topAnchor).isActive = true
         previewView.bottomAnchor.constraint(equalTo: contactsCollectionView.topAnchor).isActive = true
         previewView.leadingAnchor.constraint(equalTo: view.leadingAnchor).isActive = true
         previewView.trailingAnchor.constraint(equalTo: view.trailingAnchor).isActive = true
 
-        view.addSubview(cancelBackground)
-        cancelBackground.topAnchor.constraint(equalTo: view.topAnchor).isActive = true
-        cancelBackground.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12).isActive = true
-        cancelBackground.leadingAnchor.constraint(equalTo: view.leadingAnchor).isActive = true
-        cancelBackground.trailingAnchor.constraint(equalTo: view.trailingAnchor).isActive = true
+        view.addSubview(editorBar)
+        let aboveKeyboard = editorBar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -10)
+        aboveKeyboard.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            editorBar.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+            editorBar.heightAnchor.constraint(equalToConstant: 44),
+            editorBar.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
+            editorBar.widthAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.widthAnchor, constant: -32),
+            editorBar.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor),
+            editorBar.topAnchor.constraint(lessThanOrEqualTo: previewView.bottomAnchor, constant: 16),
+            aboveKeyboard,
+        ])
+        let fillWidth = editorBar.widthAnchor.constraint(equalTo: view.safeAreaLayoutGuide.widthAnchor, constant: -32)
+        fillWidth.priority = .defaultHigh
+        fillWidth.isActive = true
+
+        CameraProgressLayout.install(cancelProgressView, in: view)
+        view.addSubview(sendProgressView)
+        NSLayoutConstraint.activate([
+            sendProgressView.bottomAnchor.constraint(equalTo: previewView.bottomAnchor),
+            sendProgressView.leadingAnchor.constraint(equalTo: previewView.leadingAnchor),
+            sendProgressView.trailingAnchor.constraint(equalTo: previewView.trailingAnchor),
+            sendProgressView.heightAnchor.constraint(equalToConstant: 4),
+        ])
 
         view.addSubview(statusToastLabel)
         statusToastLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12).isActive = true
@@ -494,18 +593,30 @@ extension CameraViewController: ViewBootstrappable {
         statusToastLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
 
         cancelSendButton.heightAnchor.constraint(equalToConstant: 44).isActive = true
-        cancelSendButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
     }
 
     func configureStreams() {
+        NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification, object: cameraSession.session)
+            .merge(with: NotificationCenter.default.publisher(for: AVCaptureSession.runtimeErrorNotification, object: cameraSession.session))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard self?.recording != nil else { return }
+                Current.mediaActionSubject.send(.captureVideoEnd(at: CMClock.hostTimeClock.time))
+            }
+            .store(in: &cancellables)
+
         Current.activeCameraSubject
+            .removeDuplicates()
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] position in
                 guard let self else { return }
                 let sessionController = self.cameraSession
-                self.previewView.animateCameraFlip(to: position) {
-                    await sessionController.setCamera(to: position)
+                self.previewView.animateCameraFlip {
+                    let actual = await sessionController.setCamera(to: position)
+                    guard !Task.isCancelled, actual != position else { return }
+                    Haptics.play(.warning)
+                    if actual != .unspecified { Current.activeCameraSubject.send(actual) }
                 }
             }
             .store(in: &cancellables)
@@ -517,24 +628,29 @@ extension CameraViewController: ViewBootstrappable {
                 guard let self else { return }
                 switch present {
                 case .camera:
+                    self.playbackViewController = nil
                     self.dismiss(animated: true) { [weak self] in
                         guard let self else { return }
-                        self.playbackViewController.setViewControllers([], animated: false)
                         CKContainer.tapsnap.loadInbox()
-                        self.cameraSession.enableBackgroundAudio()
+                        self.cameraSession.restoreMicrophone()
                     }
                 case .playback:
-                    let urls = (self.inboxMessageURLs ?? []).filter { FileManager.default.fileExists(atPath: $0.path) }
-                    guard !urls.isEmpty else {
+                    let deck = PlaybackNavigationController(navigationBarClass: PassthroughNavigationBar.self, toolbarClass: nil)
+                    deck.modalPresentationStyle = .overCurrentContext
+                    deck.modalTransitionStyle = .crossDissolve
+                    deck.isNavigationBarHidden = true
+                    deck.isToolbarHidden = true
+                    deck.interactivePopGestureRecognizer?.isEnabled = false
+                    deck.interactiveContentPopGestureRecognizer?.isEnabled = false
+                    deck.enqueue(self.inboxMessageURLs)
+                    guard deck.topViewController != nil else {
                         Current.presentViewContollersSubject.send(.none)
                         CKContainer.tapsnap.loadInbox()
                         return
                     }
-                    let controllers = urls.map { PlaybackViewController(messageURL: $0) }
-                    self.playbackViewController.setViewControllers(controllers, animated: false)
-                    self.present(self.playbackViewController, animated: true) { [weak self] in
-                        self?.cameraSession.disableBackgroundAudio()
-                    }
+                    self.playbackViewController = deck
+                    self.cameraSession.detachMicrophoneForPlayback()
+                    self.present(deck, animated: true)
                 case .none, .menu, .search:
                     break
                 }
@@ -559,7 +675,13 @@ extension CameraViewController: ViewBootstrappable {
         Current.editingSubject
             .receive(on: DispatchQueue.main)
             .sink { [weak self] editState in
-                self?.zoomInOutPan.isEnabled = (editState == .none)
+                guard let self else { return }
+                let allowCameraZoom = (editState == .none)
+                self.zoomInOutPan.isEnabled = allowCameraZoom
+                self.zoomPinch.isEnabled = allowCameraZoom
+                self.editorBar.show(editState)
+                self.contactsCollectionView.isHidden = editState != .none
+                self.updatePageControlVisibility()
             }
             .store(in: &cancellables)
 
@@ -568,103 +690,113 @@ extension CameraViewController: ViewBootstrappable {
             .sink { [weak self] action in
                 guard let self else { return }
                 switch action {
+                case let .primeVideo(time):
+                    self.cameraSession.primeRecording(at: time)
                 case .none:
-                    self.sendCancellable = false
+                    self.cameraSession.discardPrimedRecording()
+                    self.contactsCollectionView.isScrollEnabled = true
                 case .capturePhoto:
-                    guard AVCaptureSession.photoOutput.connection(with: .video) != nil else {
+                    self.cameraSession.discardPrimedRecording()
+                    guard self.cameraSession.photoOutput.connection(with: .video) != nil else {
                         Haptics.play(.error)
                         AppLogger.avFoundation.notice("No video camera connection available for photo capture")
                         return
                     }
-                    let sendID = self.startPendingSend()
+                    let sendID = UUID()
+                    self.beginBackgroundSend(sendID)
                     let settings = self.makePhotoSettings()
-                    self.processedPhotoFileType = settings.processedFileType
-                    AVCaptureSession.photoOutput.capturePhoto(with: settings, delegate: self)
+                    self.photoCaptures[settings.uniqueID] = PhotoCapture(
+                        sendID: sendID, group: self.currentGroup, fileType: settings.processedFileType,
+                        watermark: Current.currentWatermarkSubject.value ?? self.previewView.captureCurrentWatermarkImage()
+                    )
+                    self.cameraSession.photoOutput.capturePhoto(with: settings, delegate: self)
+                    self.cameraSession.resetZoomToDefault(animated: !UIAccessibility.isReduceMotionEnabled)
                     Haptics.play(.shutter)
                     self.previewView.flash()
                     self.startCancelCountdown(for: sendID)
                 case .captureVideoStart:
-                    guard AVCaptureSession.movieFileOutput.connection(with: .video) != nil else {
-                        Haptics.play(.error)
-                        AppLogger.avFoundation.notice("No video camera connection available for video recording")
-                        return
-                    }
-                    self.sendCancellable = false
-                    _ = self.startPendingSend()
+                    guard self.recording == nil else { return }
+                    let sendID = UUID()
+                    self.contactsCollectionView.isScrollEnabled = false
 
-                    if Current.musicSyncSubject.value {
-                        MPMusicPlayerController.systemMusicPlayer.prepareToPlay { _ in
-                            MPMusicPlayerController.systemMusicPlayer.play()
+                    self.beginBackgroundSend(sendID)
+
+                    let group = self.currentGroup
+                    let metadata = MovieMetadataSnapshot.capture(group: group?[GroupKey.name] as? String)
+                    let url = URL.randomOutboxSaveURL(with: .mov)
+                    let watermark = Current.currentWatermarkSubject.value ?? self.previewView.captureCurrentWatermarkImage()
+                    self.recording = (sendID, metadata.music != nil)
+                    let musicStartHostTime: CMTime?
+                    if metadata.music != nil {
+                        // play() resumes the current queue. Anchor recording start right when music starts
+                        // so preroll silence never desyncs video/mic from the overlaid song or creates a loop pause.
+                        MPMusicPlayerController.systemMusicPlayer.play()
+                        musicStartHostTime = CMClock.hostTimeClock.time
+                    } else {
+                        musicStartHostTime = nil
+                    }
+                    self.cameraSession.startRecording(url: url, metadata: metadata, startAtHostTime: musicStartHostTime) { [weak self] result in
+                        guard let self else { return }
+                        switch result {
+                        case let .success(movie):
+                            Task {
+                                await self.finishRecording(movie, metadata: metadata, watermark: watermark,
+                                                           group: group, sendID: sendID)
+                            }
+                        case let .failure(error):
+                            AppLogger.avFoundation.error("Video recording failed: \(error.localizedDescription, privacy: .public)")
+                            if self.recording?.sendID == sendID {
+                                self.recording = nil
+                                self.endBackgroundSend(sendID)
+                                self.contactsCollectionView.isScrollEnabled = true
+                                if metadata.music != nil { MPMusicPlayerController.systemMusicPlayer.pause() }
+                                Current.mediaActionSubject.send(.none)
+                                self.showSendError("Couldn’t record video.")
+                            } else {
+                                self.handlePreparedMessages(.failed("Couldn’t record video."), for: sendID)
+                            }
+                            self.cleanUp(url: url)
                         }
                     }
-
-                    self.backgroundRecordingID = UIApplication.shared.beginBackgroundTask { [weak self] in
-                        guard let self, self.backgroundRecordingID != .invalid else { return }
-                        UIApplication.shared.endBackgroundTask(self.backgroundRecordingID)
-                        self.backgroundRecordingID = .invalid
-                    }
-
-                    if let movieConnection = AVCaptureSession.movieFileOutput.connection(with: .video) {
-                        if movieConnection.isVideoRotationAngleSupported(90) {
-                            movieConnection.videoRotationAngle = 90
-                        }
-                        if AVCaptureSession.movieFileOutput.availableVideoCodecTypes.contains(.hevc) {
-                            AVCaptureSession.movieFileOutput.setOutputSettings(
-                                [AVVideoCodecKey: AVVideoCodecType.hevc],
-                                for: movieConnection
-                            )
-                        }
-                    }
-
-                    let videoMetadata = [AVMetadataItem].movieMetadata(group: self.activeCaptureGroup?[GroupKey.name] as? String)
-                    self.activeVideoMetadata = videoMetadata
-                    AVCaptureSession.movieFileOutput.metadata = videoMetadata
-                    AVCaptureSession.movieFileOutput.startRecording(
-                        to: URL.randomOutboxSaveURL(with: .mov),
-                        recordingDelegate: self
-                    )
                     Haptics.play(.recordingStarted)
-                case .captureVideoEnd:
-                    guard AVCaptureSession.movieFileOutput.isRecording else { return }
-                    if Current.musicSyncSubject.value {
-                        MPMusicPlayerController.systemMusicPlayer.stop()
+                case let .captureVideoEnd(releasedAt):
+                    self.contactsCollectionView.isScrollEnabled = true
+                    guard let recording = self.recording else { return }
+                    self.recording = nil
+                    self.cameraSession.stopRecording(at: releasedAt)
+                    if recording.syncMusic {
+                        MPMusicPlayerController.systemMusicPlayer.pause()
                     }
-                    AVCaptureSession.movieFileOutput.stopRecording()
+                    self.cameraSession.resetZoomToDefault(animated: !UIAccessibility.isReduceMotionEnabled)
                     Haptics.play(.recordingStopped)
                     self.previewView.flash()
-                    if let sendID = self.activeCaptureSendID {
-                        self.startCancelCountdown(for: sendID)
-                    }
-                case .cancelMediaStart:
-                    self.cancelCountdownTask?.cancel()
-                    if self.sendStateMachine.cancelActiveSend() { Haptics.play(.cancel) }
-                    Current.outboxRecordsSubject.send(nil)
-                    CKContainer.tapsnap.cleanUpEncryptedOutbox()
-                    self.sendCancellable = false
-                case .cancelMediaEnd:
-                    self.sendCancellable = false
+                    self.startCancelCountdown(for: recording.sendID)
                 }
             }
             .store(in: &cancellables)
 
-        Current.zoomVeloictySubject
-            .sink { [weak self] zoomVelocity in
-                self?.cameraSession.zoom(with: Float(zoomVelocity.y))
+        Current.zoomCommandSubject
+            .sink { [weak self] command in
+                self?.cameraSession.handleZoomCommand(command)
+            }
+            .store(in: &cancellables)
+
+        GroupInvitationInbox.shared.errorMessage
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] message in
+                guard let self else { return }
+                self.showSendError(message)
+                GroupInvitationInbox.shared.errorMessage.send(nil)
             }
             .store(in: &cancellables)
 
         Current.cloudKitGroupsSubject
             .receive(on: DispatchQueue.main)
             .sink { [weak self] groups in
-                guard let self, let groups else { return }
-                let items = groups.map { GroupValue(record: $0) }
-
-                var snapshot = NSDiffableDataSourceSnapshot<GroupSection, GroupValue>()
-                snapshot.appendSections([.ownedGroups])
-                snapshot.appendItems(items, toSection: .ownedGroups)
-                self.contactsCollectionView.diffableDataSource?.apply(snapshot, animatingDifferences: true)
-                self.contactPageControl.numberOfPages = max(1, Int(ceil(Double(items.count) / 8.0)))
-                self.emptyPairButton.isHidden = !items.isEmpty
+                guard let self else { return }
+                self.contactPageControl.numberOfPages = self.contactsCollectionView.showGroups(groups ?? [])
+                self.updatePageControlVisibility()
             }
             .store(in: &cancellables)
 
@@ -684,19 +816,20 @@ extension CameraViewController: ViewBootstrappable {
                     break
                 case .fetching:
                     guard self.navigationItem.rightBarButtonItem !== self.notificationButtonItem else { return }
-                    let indicator = UIActivityIndicatorView(style: .medium)
-                    indicator.startAnimating()
+                    let indicator = UnreadTapsButton.makeLoadingIndicator()
                     self.navigationItem.rightBarButtonItem = UIBarButtonItem(customView: indicator)
                 case let .completedFetching(urls):
-                    if let urls, !urls.isEmpty {
-                        self.inboxMessageURLs = urls
-                        self.notificationButtonItem.title = "\(urls.count)"
-                        self.notificationButtonItem.accessibilityValue = "\(urls.count)"
-                        self.navigationItem.rightBarButtonItem = self.notificationButtonItem
-                    } else {
-                        self.inboxMessageURLs = []
+                    let previous = self.inboxMessageURLs
+                    self.inboxMessageURLs = urls ?? []
+                    guard let urls, !urls.isEmpty else {
                         self.navigationItem.rightBarButtonItem = nil
+                        return
                     }
+                    if self.navigationItem.rightBarButtonItem !== self.notificationButtonItem {
+                        self.navigationItem.rightBarButtonItem = self.notificationButtonItem
+                    }
+                    self.playbackViewController?.enqueue(urls)
+                    self.unreadButton.update(from: previous, to: urls)
                 }
             }
             .store(in: &cancellables)
@@ -726,5 +859,6 @@ extension CameraViewController: ViewBootstrappable {
 
     func configureGestureRecoginzers() {
         previewView.addGestureRecognizer(zoomInOutPan)
+        previewView.addGestureRecognizer(zoomPinch)
     }
 }

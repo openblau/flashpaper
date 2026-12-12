@@ -52,22 +52,41 @@ nonisolated enum PhotoCompositor {
 }
 
 extension CameraViewController: AVCapturePhotoCaptureDelegate {
+    // Delegate callbacks can arrive after another shutter tap. Keep the recipient,
+    // watermark and send ID tied to the original photo settings.
+    struct PhotoCapture {
+        let sendID: UUID
+        let group: CKRecord?
+        let fileType: AVFileType?
+        let watermark: UIImage?
+    }
+
+    private func failPhoto(_ id: Int64) {
+        guard let capture = photoCaptures.removeValue(forKey: id) else { return }
+        handlePreparedMessages(.failed("Couldn’t capture photo."), for: capture.sendID)
+    }
+
     nonisolated func photoOutput(_: AVCapturePhotoOutput,
                                  didFinishProcessingPhoto photo: AVCapturePhoto,
                                  error: Error?) {
+        let id = photo.resolvedSettings.uniqueID
         guard error == nil, let rawImageData = photo.fileDataRepresentation() else {
             if let error {
                 AppLogger.avFoundation.error("Error capturing photo: \(error.localizedDescription, privacy: .public)")
             }
-            Task { @MainActor in Haptics.play(.error) }
+            Task { @MainActor [weak self] in self?.failPhoto(id) }
             return
         }
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            let group = self.activeCaptureGroup ?? self.currentGroup
-            let groupName = group?[GroupKey.name] as? String
-            let watermark = self.activeCaptureWatermark ?? Current.currentWatermarkSubject.value
+            guard let self, let capture = self.photoCaptures.removeValue(forKey: id) else { return }
+            let sendID = capture.sendID
+            guard let targetGroup = capture.group else {
+                self.handlePreparedMessages(.failed("No group selected."), for: sendID)
+                return
+            }
+            let groupName = targetGroup[GroupKey.name] as? String
+            let watermark = capture.watermark
 
             let baseData: Data
             if let watermark, let originalImage = UIImage(data: rawImageData) {
@@ -85,18 +104,15 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
             do {
                 try finalPhotoData.write(to: outputFileURL, options: .atomic)
             } catch {
-                Haptics.play(.error)
+                self.handlePreparedMessages(.failed("Couldn’t save photo."), for: sendID)
                 AppLogger.fileManager.error("Failed writing captured photo: \(error.localizedDescription, privacy: .public)")
                 return
             }
 
-            guard let targetGroup = group, let sendID = self.activeCaptureSendID else {
-                Current.cleanupSubject.send(.cleanUp(outputFileURL))
-                return
-            }
-
-            let uti = self.processedPhotoFileType?.rawValue
-            let preparationResult = await CKContainer.tapsnap.prepareMessages(for: targetGroup, with: .photo(outputFileURL))
+            let uti = capture.fileType?.rawValue
+            let container = CKContainer.tapsnap
+            let recipients = await container.resolveRecipients(for: targetGroup)
+            let preparationResult = await container.prepareMessages(for: recipients, with: .photo(outputFileURL))
             self.handlePreparedMessages(preparationResult, for: sendID)
 
             if case .ready = preparationResult, UserDefaults.standard.bool(forKey: Constant.settingAutoSave) {
@@ -112,9 +128,11 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
     }
 
     nonisolated func photoOutput(_: AVCapturePhotoOutput,
-                                 didFinishCaptureFor _: AVCaptureResolvedPhotoSettings,
+                                 didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings,
                                  error: Error?) {
         if let error {
+            let id = settings.uniqueID
+            Task { @MainActor [weak self] in self?.failPhoto(id) }
             AppLogger.avFoundation.error("Photo capture finished with error: \(error.localizedDescription, privacy: .public)")
         }
     }

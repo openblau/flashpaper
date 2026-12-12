@@ -24,6 +24,8 @@ nonisolated struct ConstantsKeys: Sendable {
     let messagePublicSubscriptionCached = "message_public_subscription_cached"
     let databaseSubscriptionsCached = "database_subscriptions_cached_v2"
     let processedMessageRecordNames = "processed_message_record_names"
+    let autoFlushServerMessages = "auto_flush_server_messages_policy"
+    let lastAutoFlushDate = "last_auto_flush_server_messages_date"
 
     let creatorReference = "cloudkit_creator_reference"
     let creatorPredicate = "cloudkit_creator_predicate"

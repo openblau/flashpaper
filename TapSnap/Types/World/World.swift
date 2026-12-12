@@ -7,7 +7,6 @@ import Combine
 import Contacts
 import CoreLocation
 import MapKit
-import PencilKit
 import UIKit
 
 nonisolated enum EditState: Equatable, Sendable {
@@ -15,7 +14,6 @@ nonisolated enum EditState: Equatable, Sendable {
     case keyboard
     case drawing
     case music
-    case clear
 }
 
 nonisolated enum ShowViewController: Equatable, Sendable {
@@ -45,10 +43,9 @@ nonisolated enum LeftNavBarItem: Equatable, Sendable {
 nonisolated enum MediaAction: Equatable, Sendable {
     case none
     case capturePhoto
+    case primeVideo(at: CMTime)
     case captureVideoStart
-    case captureVideoEnd
-    case cancelMediaStart
-    case cancelMediaEnd
+    case captureVideoEnd(at: CMTime)
 }
 
 nonisolated enum MediaCapture: Sendable {
@@ -101,10 +98,9 @@ struct World {
     let presentViewContollersSubject = CurrentValueSubject<ShowViewController, Never>(.none)
     let mapDimensionSubject = CurrentValueSubject<MapDimension, Never>(.two)
     let mapAnnotationsSubject = CurrentValueSubject<AnnotationGroup, Never>(.them)
-    let drawingColorSubject = CurrentValueSubject<UIColor, Never>(.white)
     let topLeftNavBarSubject = CurrentValueSubject<LeftNavBarItem, Never>(.menu)
     let mediaActionSubject = CurrentValueSubject<MediaAction, Never>(.none)
-    let zoomVeloictySubject = CurrentValueSubject<CGPoint, Never>(.zero)
+    let zoomCommandSubject = PassthroughSubject<CameraZoomCommand, Never>()
     let cleanupSubject = CurrentValueSubject<CleanupAction?, Never>(nil)
 
     let currentLocationSubject = CurrentValueSubject<CLLocation?, Never>(nil)

@@ -7,6 +7,21 @@ import UIKit
 final class MyGroupCollectionViewCell: UICollectionViewCell {
     public private(set) var record: CKRecord?
 
+    var onEdit: ((CKRecord) -> Void)?
+
+    private lazy var editButton: UIButton = {
+        var config = UIButton.Configuration.glass()
+        config.image = UIImage(systemName: "pencil")
+        config.cornerStyle = .capsule
+        config.baseForegroundColor = .white
+        let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
+            guard let self, let record, record.isOwnedByCurrentUser else { return }
+            onEdit?(record)
+        })
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }()
+
     private lazy var contactImageView: UIImageView = {
         let v = UIImageView()
         v.translatesAutoresizingMaskIntoConstraints = false
@@ -50,6 +65,7 @@ final class MyGroupCollectionViewCell: UICollectionViewCell {
         contactImageView.image = nil
         contactTitleLabel.text = nil
         record = nil
+        onEdit = nil
     }
 
     func configure(record: CKRecord) {
@@ -70,6 +86,8 @@ final class MyGroupCollectionViewCell: UICollectionViewCell {
         }
 
         contactTitleLabel.text = record[GroupKey.name] as? String
+        editButton.isHidden = !record.isOwnedByCurrentUser
+        editButton.accessibilityLabel = "Edit \(contactTitleLabel.text ?? L10n.titleGroupName)"
     }
 }
 
@@ -80,6 +98,14 @@ extension MyGroupCollectionViewCell: ViewBootstrappable {
         contactImageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor).isActive = true
         contactImageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor).isActive = true
         contactImageView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor).isActive = true
+
+        contentView.addSubview(editButton)
+        NSLayoutConstraint.activate([
+            editButton.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
+            editButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+            editButton.widthAnchor.constraint(equalToConstant: 44),
+            editButton.heightAnchor.constraint(equalTo: editButton.widthAnchor)
+        ])
 
         contentView.addSubview(contactTitleLabel)
         contactTitleLabel.heightAnchor.constraint(equalToConstant: 28).isActive = true

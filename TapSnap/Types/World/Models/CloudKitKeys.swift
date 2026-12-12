@@ -9,7 +9,7 @@ nonisolated enum UserAliasKey: String, Sendable {
     case creator
 }
 
-nonisolated enum GroupKey: String, Sendable {
+nonisolated enum GroupKey: String, CaseIterable, Sendable {
     case name
     case avatar
     case userCount
@@ -24,9 +24,13 @@ nonisolated enum MessageKey: String, Sendable {
     case recipient
     case recipientRecordName
     case notification
+    case videoManifest
+    case manifestSignature
+    case videoReference
 }
 
 nonisolated enum CryptoKey: String, Sendable {
+    case videoEnvelopeVersion
     case encryption
     case signing
     case creator

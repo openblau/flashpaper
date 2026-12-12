@@ -3,7 +3,7 @@
 
 import Foundation
 
-nonisolated struct SealedMessage: Sendable, Equatable {
+nonisolated struct SealedMessage: Codable, Sendable, Equatable {
     let ephemeralPublicKeyData: Data
     let ciphertextData: Data
     let signatureData: Data

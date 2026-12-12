@@ -43,6 +43,8 @@
 	<string>Tapsnap saves taps to your photo library when you tap save or enable Auto-Save</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Tapsnap will automatically save sent taps to your photo library</string>
+	<key>TestFlightPublicLink</key>
+	<string>$(TESTFLIGHT_PUBLIC_LINK)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

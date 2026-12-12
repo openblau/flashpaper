@@ -334,27 +334,15 @@ final class ProximityPairingViewController: UIViewController {
 
     @objc private func createNewGroupForPairingAction() {
         Haptics.play(.tap)
-        let alert = NewGroupAlertFactory.makeAlert { [weak self] name in
+        let editor = GroupEditorViewController { [weak self] group in
             guard let self else { return }
-            self.spinnerView.startAnimating()
-            self.statusTitleLabel.text = "Creating \(name)..."
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                do {
-                    let group = try await CKContainer.tapsnap.createGroupForPairing(named: name)
-                    Haptics.play(.success)
-                    self.selectedGroup = group
-                    self.modeControl.selectedSegmentIndex = 1
-                    self.groupSelectorScrollView.isHidden = false
-                    self.syncAvailableGroups(Current.cloudKitGroupsSubject.value ?? [group])
-                    self.coordinator.startHosting(group: group)
-                } catch {
-                    self.spinnerView.stopAnimating()
-                    self.render(state: .error(error.localizedDescription))
-                }
-            }
+            self.selectedGroup = group
+            self.modeControl.selectedSegmentIndex = 1
+            self.groupSelectorScrollView.isHidden = false
+            self.syncAvailableGroups(Current.cloudKitGroupsSubject.value ?? [group])
+            self.coordinator.startHosting(group: group)
         }
-        present(alert, animated: true)
+        present(UINavigationController(rootViewController: editor), animated: true)
     }
 
     @objc private func primaryActionTapped() {

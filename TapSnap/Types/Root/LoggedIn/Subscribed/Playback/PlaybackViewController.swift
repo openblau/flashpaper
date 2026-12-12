@@ -10,68 +10,90 @@ import MapKit
 import os
 import UIKit
 
+/// One viewing session. Only the visible tap and its preview need players and maps.
+final class PlaybackNavigationController: UINavigationController {
+    private var seen = Set<URL>()
+    private var pending: [URL] = []
+    private(set) var preview: PlaybackViewController?
+
+    func enqueue(_ inbox: [URL]) {
+        guard !isBeingDismissed else { return }
+        // Inbox snapshots are newest first. Pop from the end so each new batch
+        // follows everything already queued, even if a late file has an older date.
+        let arrivals = inbox.filter {
+            !seen.contains($0) && FileManager.default.fileExists(atPath: $0.path) && seen.insert($0).inserted
+        }
+        guard !arrivals.isEmpty else { return }
+        pending.insert(contentsOf: arrivals, at: 0)
+        if topViewController == nil {
+            guard let first = takeNext() else { return }
+            preview = takeNext()
+            setViewControllers([first], animated: false)
+        } else if preview == nil {
+            preview = takeNext()
+            (topViewController as? PlaybackViewController)?.updatePreview()
+        }
+    }
+
+    private func takeNext() -> PlaybackViewController? {
+        while let url = pending.popLast() {
+            if FileManager.default.fileExists(atPath: url.path) {
+                return PlaybackViewController(messageURL: url)
+            }
+        }
+        return nil
+    }
+
+    func advance() -> Bool {
+        guard let next = preview else { return false }
+        preview = takeNext()
+        setViewControllers([next], animated: false)
+        return true
+    }
+}
+
 final class PlaybackViewController: UIViewController {
+    enum Source { case inbox, gallery }
+    private let source: Source
+    private let savedTaps: SavedTapStore
     var cancellables = Set<AnyCancellable>()
     private let mediaCapture: MediaCapture
+    var messageURL: URL {
+        switch mediaCapture {
+        case let .movie(url), let .photo(url): url
+        }
+    }
+
     private var playbackMetadata: PlaybackMetadata?
     private var photoImageData: Data?
-    var senderImage: UIImage?
+    var senderImage: UIImage? { playbackMetadata?.thumbnail }
 
-    private lazy var backButton: UIBarButtonItem = {
-        let b = UIBarButtonItem(image: UIImage(systemName: "chevron.down"),
-                                style: .plain,
-                                target: self,
-                                action: #selector(dismissAction))
-        b.tintColor = .label
-        return b
+    private let backButton = PlaybackControls.button(symbol: "xmark", label: "Close taps")
+    private let saveButton = PlaybackControls.button(symbol: "square.and.arrow.down", label: "Save to Photos")
+    private let heartButton = PlaybackControls.button(symbol: "heart", label: "Favorite")
+    private let locationView = PlaybackLocationView()
+    private let currentSongView = CurrentSongView()
+    private var song: PlaybackSong?
+
+    private let senderLabel: UILabel = {
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.textAlignment = .center
+        label.font = .preferredFont(forTextStyle: .headline)
+        label.adjustsFontForContentSizeCategory = true
+        label.lineBreakMode = .byTruncatingTail
+        label.accessibilityTraits = .header
+        label.floatLabel()
+        return label
     }()
 
-    private lazy var nextButton: UIBarButtonItem = {
-        let bbi = UIBarButtonItem(image: UIImage(systemName: "forward.end"),
-                                  style: .plain,
-                                  target: self,
-                                  action: #selector(nextAction))
-        bbi.tintColor = .label
-        return bbi
-    }()
-
-    private lazy var saveButton: UIBarButtonItem = {
-        let bbi = UIBarButtonItem(image: UIImage(systemName: "square.and.arrow.down"),
-                                  style: .plain,
-                                  target: self,
-                                  action: #selector(saveTapAction))
-        bbi.tintColor = .label
-        return bbi
-    }()
-
-    private lazy var heartButton: UIBarButtonItem = {
-        let bbi = UIBarButtonItem(image: UIImage(systemName: "heart"),
-                                  style: .plain,
-                                  target: self,
-                                  action: #selector(heartTapAction))
-        bbi.tintColor = .label
-        return bbi
-    }()
-
-    private lazy var currentSongView = CurrentSongView()
-
-    private lazy var currentSongButton: UIBarButtonItem = {
-        let item = UIBarButtonItem(customView: currentSongView)
-        item.hidesSharedBackground = true
-        return item
-    }()
-
-    private var songWidth: NSLayoutConstraint?
-
-    var isHearted: Bool = false {
+    private var isHearted = false {
         didSet {
-            if isHearted {
-                heartButton.image = UIImage(systemName: "heart.fill")
-                heartButton.tintColor = .systemPink
-            } else {
-                heartButton.image = UIImage(systemName: "heart")
-                heartButton.tintColor = .label
-            }
+            heartButton.configuration?.image = isHearted
+                ? UIImage(systemName: "heart.fill")?.withTintColor(.systemPink, renderingMode: .alwaysOriginal)
+                : UIImage(systemName: "heart")
+            heartButton.accessibilityLabel = isHearted ? "Remove from Saved Taps" : "Favorite"
+            heartButton.accessibilityHint = isHearted ? nil : "Adds to Saved Taps on this iPhone"
         }
     }
 
@@ -94,6 +116,8 @@ final class PlaybackViewController: UIViewController {
         v.translatesAutoresizingMaskIntoConstraints = false
         v.isUserInteractionEnabled = true
         v.contentMode = .scaleAspectFill
+        v.layer.magnificationFilter = .nearest
+        v.backgroundColor = .secondarySystemBackground
         v.clipsToBounds = true
         return v
     }()
@@ -113,15 +137,16 @@ final class PlaybackViewController: UIViewController {
         return v
     }()
 
-    private lazy var mapOverlayView = MapViewOverlay()
-
     var looper: PlayerLooper?
     private var didDeleteAfterViewing = false
 
     // MARK: - Lifecycle
 
-    init(messageURL: URL) {
-        if let data = try? Data(contentsOf: messageURL), CKContainer.isImageData(data) {
+    init(messageURL: URL, source: Source = .inbox, savedTaps: SavedTapStore = .current) {
+        self.source = source
+        self.savedTaps = savedTaps
+        if messageURL.pathExtension.lowercased() != "mov",
+           let data = try? Data(contentsOf: messageURL), CKContainer.isImageData(data) {
             mediaCapture = .photo(messageURL)
             photoImageData = data
             playbackMetadata = data.playbackMetadata
@@ -139,12 +164,9 @@ final class PlaybackViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        navigationController?.navigationBar.layer.shadowColor = UIColor.black.cgColor
-        navigationController?.navigationBar.layer.shadowOffset = .zero
-        navigationController?.navigationBar.layer.shadowRadius = 3
-        navigationController?.navigationBar.layer.shadowOpacity = 1
-
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .clear
+        card.backgroundColor = .systemBackground
+        isHearted = savedTaps.contains(messageURL)
 
         switch mediaCapture {
         case let .photo(url):
@@ -153,10 +175,11 @@ final class PlaybackViewController: UIViewController {
             }
             applyPlaybackMetadata(playbackMetadata)
         case let .movie(url):
-            updateToolbar()
-            looper = PlayerLooper(videoURL: url, loopCount: 0)
+            let movieLooper = PlayerLooper(videoURL: url, loopCount: 0)
+            movieLooper.prepare()
+            looper = movieLooper
             Task { [weak self] in
-                let asset = AVURLAsset(url: url)
+                let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
                 let fallbackDate = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
                 let items = (try? await asset.load(.metadata)) ?? []
                 let loaded = await items.loadPlaybackMetadata(fallbackDate: fallbackDate)
@@ -165,8 +188,8 @@ final class PlaybackViewController: UIViewController {
                 self.applyPlaybackMetadata(loaded)
                 self.refreshMapCamera(for: Current.mapDimensionSubject.value)
 
-                // Show a still while the next video is behind the active card.
-                if self.navigationController?.topViewController !== self {
+                // Show the first frame immediately so neither the active card nor the next card flashes black.
+                if self.playerView.image == nil {
                     let generator = AVAssetImageGenerator(asset: asset)
                     generator.appliesPreferredTrackTransform = true
                     generator.maximumSize = CGSize(width: 1024, height: 1024)
@@ -182,15 +205,21 @@ final class PlaybackViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        let next = navigationController?.viewControllers.dropLast().last as? PlaybackViewController
-        next?.loadViewIfNeeded()
-        cardStack.show(card, over: next?.card)
+        guard source == .inbox else { return }
+        cardStack.show(card, over: nil)
+        updatePreview()
+    }
+
+    fileprivate func updatePreview() {
+        guard isViewLoaded, let deck = navigationController as? PlaybackNavigationController,
+              deck.topViewController === self, let next = deck.preview else { return }
+        next.loadViewIfNeeded()
+        cardStack.setPreview(next.card)
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         looper?.updateFrame(playerView.bounds)
-        updateSongWidth()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -207,21 +236,20 @@ final class PlaybackViewController: UIViewController {
         looper?.stop()
 
         let isClosing = isBeingDismissed || isMovingFromParent || (navigationController?.isBeingDismissed ?? false)
-        if isClosing {
+        if source == .inbox, isClosing {
             removeViewedTap()
-            mapView.removeOverlays(mapView.overlays)
-            mapView.removeAnnotations(mapView.annotations)
+            if playbackMetadata?.sharedLocation != nil {
+                mapView.removeOverlays(mapView.overlays)
+                mapView.removeAnnotations(mapView.annotations)
+            }
             cancellables.forEach { $0.cancel() }
         }
     }
 
     private func removeViewedTap() {
-        guard !didDeleteAfterViewing else { return }
+        guard source == .inbox, !didDeleteAfterViewing else { return }
         didDeleteAfterViewing = true
-        switch mediaCapture {
-        case let .photo(url), let .movie(url):
-            try? FileManager.default.removeItem(at: url)
-        }
+        try? FileManager.default.removeItem(at: messageURL)
         CKContainer.tapsnap.loadInbox()
     }
 
@@ -230,23 +258,20 @@ final class PlaybackViewController: UIViewController {
     @objc func dismissAction() {
         guard !cardStack.isAdvancing else { return }
         Haptics.play(.cancel)
+        if source == .gallery {
+            dismiss(animated: true)
+            return
+        }
         removeViewedTap()
         Current.presentViewContollersSubject.send(.camera)
-    }
-
-    @objc func nextAction() {
-        cardStack.advance()
     }
 
     private func advanceToNextTap() {
         guard let navigationController, navigationController.topViewController === self,
               !navigationController.isBeingDismissed else { return }
-        if navigationController.viewControllers.count > 1 {
-            navigationController.popViewController(animated: false)
-        } else {
-            removeViewedTap()
-            Current.presentViewContollersSubject.send(.camera)
-        }
+        removeViewedTap()
+        if let deck = navigationController as? PlaybackNavigationController, deck.advance() { return }
+        Current.presentViewContollersSubject.send(.camera)
     }
 
     @objc func saveTapAction() {
@@ -259,7 +284,7 @@ final class PlaybackViewController: UIViewController {
                     showSaveError("Allow Tapsnap to add photos and videos in Settings, then try again.")
                     return
                 }
-                saveButton.image = UIImage(systemName: "checkmark.circle.fill")?.withTintColor(.systemGreen, renderingMode: .alwaysOriginal)
+                saveButton.configuration?.image = UIImage(systemName: "checkmark.circle.fill")?.withTintColor(.systemGreen, renderingMode: .alwaysOriginal)
                 saveButton.accessibilityLabel = "Saved to Photos"
                 Haptics.play(.success)
             } catch {
@@ -282,7 +307,7 @@ final class PlaybackViewController: UIViewController {
         switch mediaCapture {
         case let .photo(url):
             let data = try photoImageData ?? Data(contentsOf: url)
-            return try await PhotoLibraryAsset.photo(data).save()
+            return try await PhotoLibraryAsset.photo(data.removingLegacyPhotoMusic()).save()
         case let .movie(url):
             // Keep the video available to Photos if the user advances during the save.
             let temporaryURL = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
@@ -293,58 +318,85 @@ final class PlaybackViewController: UIViewController {
     }
 
     @objc func heartTapAction() {
-        Haptics.play(.selection)
-        isHearted.toggle()
+        guard !cardStack.isAdvancing, !didDeleteAfterViewing else { return }
+        if source == .gallery {
+            Haptics.play(.warning)
+            let alert = UIAlertController(title: "Remove from Saved Taps?",
+                                          message: "This removes the copy in TapSnap. Anything saved to Photos stays there.",
+                                          preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in Haptics.play(.cancel) })
+            alert.addAction(UIAlertAction(title: "Remove", style: .destructive) { [weak self] _ in
+                self?.setFavorite(false)
+            })
+            present(alert, animated: true)
+        } else {
+            setFavorite(!isHearted)
+        }
     }
 
-    private func updateSongWidth() {
-        guard let songWidth else { return }
-        // Leave room for both 48-point controls, the toolbar margins and a gap on either side.
-        let available = view.safeAreaLayoutGuide.layoutFrame.width - 2 * (48 + 28 + 10)
-        songWidth.constant = max(80, available)
+    private func setFavorite(_ favorite: Bool) {
+        do {
+            if favorite {
+                try savedTaps.save(messageURL)
+            } else {
+                try savedTaps.remove(messageURL)
+            }
+            isHearted = favorite
+            Haptics.play(favorite ? .success : .selection)
+            if source == .gallery { dismiss(animated: true) }
+        } catch {
+            Haptics.play(.error)
+            let alert = UIAlertController(title: favorite ? "Couldn’t Save Tap" : "Couldn’t Remove Tap",
+                                          message: error.localizedDescription, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            present(alert, animated: true)
+        }
     }
 
-    private func updateToolbar() {
-        guard let title = playbackMetadata?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !title.isEmpty else {
-            toolbarItems = [saveButton, .flexibleSpace(), heartButton]
-            return
+    @objc private func toggleMovie(_ button: UIButton) {
+        guard let looper else { return }
+        Haptics.play(.tap)
+        looper.isPaused.toggle()
+        button.isSelected = looper.isPaused
+        button.accessibilityLabel = looper.isPaused ? "Play video" : "Pause video"
+    }
+
+    @objc private func openSong() {
+        guard !cardStack.isAdvancing, let url = song?.musicURL else { return }
+        Haptics.play(.tap)
+        UIApplication.shared.open(url) { opened in
+            if !opened { Haptics.play(.error) }
         }
-        currentSongView.configure(image: playbackMetadata?.coverArt, artist: playbackMetadata?.artist, title: title)
-        if songWidth == nil {
-            songWidth = currentSongView.widthAnchor.constraint(equalToConstant: 0)
-        }
-        updateSongWidth()
-        songWidth?.isActive = true
-        toolbarItems = [saveButton, .flexibleSpace(), currentSongButton, .flexibleSpace(), heartButton]
     }
 
     private func applyPlaybackMetadata(_ metadata: PlaybackMetadata?) {
-        senderImage = metadata?.thumbnail
-
         title = [metadata?.author, metadata?.group].compactMap { $0 }
             .filter { !$0.isEmpty && $0 != "-" }
             .joined(separator: " · ")
 
-        updateToolbar()
-
-        mapView.removeAnnotations(mapView.annotations.filter { !($0 is MKUserLocation) })
-        if let theirCoordinate = metadata?.location?.coordinate {
-            let annotation = MKPointAnnotation()
-            annotation.coordinate = theirCoordinate
-            annotation.title = metadata?.author
-            mapView.addAnnotation(annotation)
+        senderLabel.text = title
+        locationView.configure(playbackMetadata: metadata)
+        if case .movie = mediaCapture, let metadata,
+           let track = PlaybackSong(title: metadata.title, artist: metadata.artist, songID: metadata.songId) {
+            song = track
+            currentSongView.configure(image: metadata.coverArt, song: track)
         }
 
-        mapOverlayView.configure(playbackMetadata: metadata)
+        guard source == .inbox else { return }
+        guard let location = metadata?.sharedLocation else {
+            mapViewContainer.image = MapViewOverlay.privacyMosaic
+            return
+        }
+
+        configureSharedMap()
+        let annotation = MKPointAnnotation()
+        annotation.coordinate = location.coordinate
+        annotation.title = metadata?.author
+        mapView.addAnnotation(annotation)
     }
 
     private func refreshMapCamera(for dimension: MapDimension) {
-        guard let coordinate = mapView.annotations
-            .first(where: { !($0 is MKUserLocation) })?
-            .coordinate ?? Current.currentLocationSubject.value?.coordinate else {
-            return
-        }
+        guard source == .inbox, let coordinate = playbackMetadata?.sharedLocation?.coordinate else { return }
 
         mapCamera.centerCoordinate = coordinate
 
@@ -361,41 +413,55 @@ final class PlaybackViewController: UIViewController {
             mapCamera.heading = 45
         }
 
-        updateMapSnapshot()
-    }
-
-    private func updateMapSnapshot() {
-        UIView.animate(withDuration: 0.5, animations: {
-            self.mapView.camera = self.mapCamera
-        }) { [weak self] completed in
-            guard completed, let self else { return }
-            let size = self.mapView.frame.size
-            guard size.width > 0, size.height > 0 else { return }
-
-            let options = MKMapSnapshotter.Options()
-            options.camera = self.mapCamera
-            options.scale = max(1.0, self.traitCollection.displayScale)
-            options.size = size
-
-            let snapshotter = MKMapSnapshotter(options: options)
-            snapshotter.start { [weak self] snapshot, _ in
-                self?.mapViewContainer.image = snapshot?.image
-            }
-        }
+        mapView.setCamera(mapCamera, animated: mapView.window != nil && !UIAccessibility.isReduceMotionEnabled)
     }
 }
 
 extension PlaybackViewController: ViewBootstrappable {
+    func configureButtonTargets() {
+        backButton.addTarget(self, action: #selector(dismissAction), for: .touchUpInside)
+        saveButton.addTarget(self, action: #selector(saveTapAction), for: .touchUpInside)
+        heartButton.addTarget(self, action: #selector(heartTapAction), for: .touchUpInside)
+        currentSongView.addTarget(self, action: #selector(openSong), for: .touchUpInside)
+    }
+
     func configureViews() {
-        navigationItem.leftBarButtonItem = backButton
-        navigationItem.rightBarButtonItem = nextButton
+        if source == .gallery {
+            backButton.accessibilityLabel = "Back to Saved Taps"
+            card.frame = view.bounds
+            card.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(card)
+            playerView.frame = card.bounds
+            playerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            playerView.translatesAutoresizingMaskIntoConstraints = true
+            playerView.clipsToBounds = true
+            card.addSubview(playerView)
+            if case .movie = mediaCapture {
+                let pause = UIButton(type: .custom)
+                pause.frame = card.bounds
+                pause.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                pause.accessibilityLabel = "Pause video"
+                pause.tintColor = .white.withAlphaComponent(0.9)
+                pause.setImage(UIImage(systemName: "play.circle.fill", withConfiguration:
+                    UIImage.SymbolConfiguration(pointSize: 58)), for: .selected)
+                pause.addTarget(self, action: #selector(toggleMovie), for: .touchUpInside)
+                card.addSubview(pause)
+            }
+        } else {
+            configureInboxCard()
+        }
+        configurePlaybackControls()
+    }
 
-        backButton.accessibilityLabel = "Close taps"
-        nextButton.accessibilityLabel = "Next tap"
-        saveButton.accessibilityLabel = "Save to Photos"
-        heartButton.accessibilityLabel = "Favorite"
-
+    private func configureInboxCard() {
         cardStack.onAdvance = { [weak self] in self?.advanceToNextTap() }
+        backButton.accessibilityCustomActions = [
+            UIAccessibilityCustomAction(name: "Next tap") { [weak self] _ in
+                guard let self, !self.cardStack.isAdvancing else { return false }
+                self.cardStack.advance()
+                return true
+            },
+        ]
         cardStack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(cardStack)
         card.addSubview(playerView)
@@ -416,12 +482,18 @@ extension PlaybackViewController: ViewBootstrappable {
             mapViewContainer.trailingAnchor.constraint(equalTo: card.trailingAnchor),
         ])
 
+        cardStack.show(card, over: nil)
+    }
+
+    private func configureSharedMap() {
         mapViewContainer.addSubview(mapView)
+        mapView.layoutMargins.bottom = PlaybackControls.size + 16
         mapView.topAnchor.constraint(equalTo: mapViewContainer.topAnchor).isActive = true
         mapView.bottomAnchor.constraint(equalTo: mapViewContainer.bottomAnchor).isActive = true
         mapView.leadingAnchor.constraint(equalTo: mapViewContainer.leadingAnchor).isActive = true
         mapView.trailingAnchor.constraint(equalTo: mapViewContainer.trailingAnchor).isActive = true
 
+        let mapOverlayView = MapViewOverlay()
         mapViewContainer.addSubview(mapOverlayView)
         mapOverlayView.topAnchor.constraint(equalTo: mapViewContainer.topAnchor).isActive = true
         mapOverlayView.bottomAnchor.constraint(equalTo: mapViewContainer.bottomAnchor).isActive = true
@@ -429,7 +501,39 @@ extension PlaybackViewController: ViewBootstrappable {
         mapOverlayView.trailingAnchor.constraint(equalTo: mapViewContainer.trailingAnchor).isActive = true
     }
 
+    private func configurePlaybackControls() {
+        // Keep all controls on the moving card and align their centers to the same two columns.
+        for control in [backButton, senderLabel, saveButton, locationView, heartButton, currentSongView] {
+            card.addSubview(control)
+        }
+        let safe = card.safeAreaLayoutGuide
+        let gap: CGFloat = 12
+        let songBottom = source == .inbox ? playerView.bottomAnchor : saveButton.topAnchor
+        NSLayoutConstraint.activate([
+            backButton.topAnchor.constraint(equalTo: safe.topAnchor, constant: 4),
+            backButton.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: PlaybackControls.margin),
+            senderLabel.leadingAnchor.constraint(equalTo: backButton.trailingAnchor, constant: gap),
+            senderLabel.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
+            senderLabel.centerYAnchor.constraint(equalTo: backButton.centerYAnchor),
+
+            saveButton.centerXAnchor.constraint(equalTo: backButton.centerXAnchor),
+            saveButton.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -8),
+            heartButton.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -PlaybackControls.margin),
+            heartButton.bottomAnchor.constraint(equalTo: saveButton.bottomAnchor),
+            locationView.leadingAnchor.constraint(equalTo: saveButton.trailingAnchor, constant: gap),
+            locationView.trailingAnchor.constraint(equalTo: heartButton.leadingAnchor, constant: -gap),
+            locationView.topAnchor.constraint(equalTo: saveButton.topAnchor),
+            locationView.bottomAnchor.constraint(equalTo: saveButton.bottomAnchor),
+
+            currentSongView.leadingAnchor.constraint(equalTo: saveButton.leadingAnchor),
+            currentSongView.trailingAnchor.constraint(equalTo: heartButton.trailingAnchor),
+            currentSongView.bottomAnchor.constraint(equalTo: songBottom, constant: -16),
+            currentSongView.heightAnchor.constraint(equalToConstant: 60),
+        ])
+    }
+
     func configureStreams() {
+        guard source == .inbox else { return }
         Current.mapDimensionSubject
             .receive(on: DispatchQueue.main)
             .sink { [weak self] dimension in
@@ -440,11 +544,12 @@ extension PlaybackViewController: ViewBootstrappable {
         Current.mapAnnotationsSubject
             .receive(on: DispatchQueue.main)
             .sink { [weak self] annotationsGroup in
-                guard let self else { return }
+                guard let self, self.playbackMetadata?.sharedLocation != nil else { return }
                 switch annotationsGroup {
                 case .them:
-                    self.refreshMapCamera(for: .two)
+                    self.refreshMapCamera(for: Current.mapDimensionSubject.value)
                 case .all:
+                    self.mapView.mapType = .mutedStandard
                     if !self.mapView.annotations.isEmpty {
                         self.mapView.showAnnotations(self.mapView.annotations, animated: true)
                     }
