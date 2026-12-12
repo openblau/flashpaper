@@ -12,6 +12,7 @@ extension MyGroupsViewController: UICollectionViewDelegate {
               let record = cell.record else {
             return
         }
+        Haptics.play(.tap)
         Task { [weak self] in
             guard let self else { return }
             await CKContainer.tapsnap.manage(group: record, sender: self)
@@ -43,6 +44,7 @@ extension MyGroupsViewController: UICollectionViewDelegate {
 
         let share = UIAction(title: L10n.titleShare, image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
             guard let self else { return }
+            Haptics.play(.tap)
             Task {
                 await CKContainer.tapsnap.manage(group: selectedGroup, sender: self)
             }
@@ -51,6 +53,7 @@ extension MyGroupsViewController: UICollectionViewDelegate {
         if selectedGroup.isOwnedByCurrentUser {
             let rename = UIAction(title: L10n.titleRename, image: UIImage(systemName: "square.and.pencil")) { [weak self] _ in
                 guard let self else { return }
+                Haptics.play(.tap)
                 let alert = RenameGroupAlertFactory.makeAlert(
                     record: selectedGroup,
                     currentName: selectedGroup[GroupKey.name] as? String ?? ""
@@ -60,6 +63,7 @@ extension MyGroupsViewController: UICollectionViewDelegate {
 
             let image = UIAction(title: L10n.titleImage, image: UIImage(systemName: "photo")) { [weak self] _ in
                 guard let self else { return }
+                Haptics.play(.tap)
                 var config = PHPickerConfiguration(photoLibrary: .shared())
                 config.selectionLimit = 1
                 config.filter = .images
@@ -70,6 +74,7 @@ extension MyGroupsViewController: UICollectionViewDelegate {
 
             let delete = UIAction(title: L10n.titleDelete, image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
                 guard let self else { return }
+                Haptics.play(.tap)
                 let alert = DeleteGroupAlertFactory.makeAlert(record: selectedGroup)
                 self.present(alert, animated: true)
             }
@@ -78,8 +83,10 @@ extension MyGroupsViewController: UICollectionViewDelegate {
             return UIMenu(title: "", children: [pairNearby, share, rename, image, destructiveMenu])
         } else {
             let leave = UIAction(title: "Leave Group", image: UIImage(systemName: "rectangle.portrait.and.arrow.right"), attributes: .destructive) { _ in
+                Haptics.play(.tap)
                 Task {
-                    await CKContainer.tapsnap.leaveGroup(record: selectedGroup)
+                    let left = await CKContainer.tapsnap.leaveGroup(record: selectedGroup)
+                    Haptics.confirm(left)
                 }
             }
             let destructiveMenu = UIMenu(title: "", options: .displayInline, children: [leave])
@@ -117,7 +124,8 @@ extension MyGroupsViewController: PHPickerViewControllerDelegate {
                     AppLogger.fileManager.error("Failed writing group image temp file: \(error.localizedDescription, privacy: .public)")
                     return
                 }
-                await CKContainer.tapsnap.updateGroup(recordID: recordID, image: outputFileURL)
+                let saved = await CKContainer.tapsnap.updateGroup(recordID: recordID, image: outputFileURL)
+                Haptics.confirm(saved)
             }
         }
     }

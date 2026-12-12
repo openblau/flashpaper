@@ -13,6 +13,7 @@ enum ResetKeysAlertFactory {
                                       preferredStyle: .alert)
 
         let resetAction = UIAlertAction(title: L10n.titleReset, style: .destructive) { _ in
+            Haptics.play(.warning)
             Task {
                 await CKContainer.tapsnap.removeAllSubscriptions()
                 await CKContainer.tapsnap.bootstrapKeys(reset: true)
@@ -29,7 +30,7 @@ enum ResetKeysAlertFactory {
             }, for: .editingChanged)
         }
 
-        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in Haptics.play(.cancel) })
         alert.addAction(resetAction)
         return alert
     }

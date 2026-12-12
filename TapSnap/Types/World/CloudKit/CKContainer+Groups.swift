@@ -136,7 +136,9 @@ extension CKContainer {
             share.publicPermission = .readWrite
             share[CKShare.SystemFieldKey.title] = trimmed
 
-            _ = try await privateCloudDatabase.modifyRecords(saving: [group, share], deleting: [])
+            let result = try await privateCloudDatabase.modifyRecords(saving: [group, share], deleting: [])
+            for saved in result.saveResults.values { _ = try saved.get() }
+            Haptics.play(.success)
 
             let coordinator = CloudSharingCoordinator.shared
             coordinator.currentTitle = trimmed
@@ -348,8 +350,9 @@ extension CKContainer {
     }
 
     private func presentErrorAlert(on viewController: UIViewController, message: String) {
+        Haptics.play(.error)
         let alert = UIAlertController(title: L10n.titleIcloud, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default))
+        alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default) { _ in Haptics.play(.tap) })
         viewController.present(alert, animated: true)
     }
 }

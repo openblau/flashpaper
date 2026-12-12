@@ -12,4 +12,5 @@ nonisolated struct EXIFProperties: Codable, Equatable, Sendable {
     var songTitle: String?
     var songArtist: String?
     var songId: String?
+    var songCoverArt: Data?
 }

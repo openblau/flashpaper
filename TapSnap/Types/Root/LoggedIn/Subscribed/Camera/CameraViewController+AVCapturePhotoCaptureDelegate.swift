@@ -55,12 +55,13 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
     nonisolated func photoOutput(_: AVCapturePhotoOutput,
                                  didFinishProcessingPhoto photo: AVCapturePhoto,
                                  error: Error?) {
-        if let error {
-            AppLogger.avFoundation.error("Error capturing photo: \(error.localizedDescription, privacy: .public)")
+        guard error == nil, let rawImageData = photo.fileDataRepresentation() else {
+            if let error {
+                AppLogger.avFoundation.error("Error capturing photo: \(error.localizedDescription, privacy: .public)")
+            }
+            Task { @MainActor in Haptics.play(.error) }
             return
         }
-
-        guard let rawImageData = photo.fileDataRepresentation() else { return }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -84,6 +85,7 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
             do {
                 try finalPhotoData.write(to: outputFileURL, options: .atomic)
             } catch {
+                Haptics.play(.error)
                 AppLogger.fileManager.error("Failed writing captured photo: \(error.localizedDescription, privacy: .public)")
                 return
             }

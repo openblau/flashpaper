@@ -73,6 +73,7 @@ final class MyGroupsViewController: UIViewController {
     // MARK: - Actions
 
     @objc func newGroupAction() {
+        Haptics.play(.tap)
         let alert = NewGroupAlertFactory.makeAlert { [weak self] groupName in
             guard let self else { return }
             Task {
@@ -87,6 +88,7 @@ final class MyGroupsViewController: UIViewController {
     }
 
     func presentPairing(for group: CKRecord?) {
+        Haptics.play(.tap)
         let pairing = ProximityPairingViewController(initialGroup: group)
         let nav = UINavigationController(rootViewController: pairing)
         nav.modalPresentationStyle = .pageSheet

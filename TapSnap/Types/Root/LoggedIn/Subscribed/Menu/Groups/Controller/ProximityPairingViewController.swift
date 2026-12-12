@@ -15,7 +15,6 @@ final class ProximityPairingViewController: UIViewController {
     private var availableGroups: [CKRecord] = []
 
     private let softHaptic = UIImpactFeedbackGenerator(style: .soft)
-    private let successHaptic = UINotificationFeedbackGenerator()
     private var lastHapticZone = 0
     private var isPulseAnimating = false
 
@@ -312,12 +311,14 @@ final class ProximityPairingViewController: UIViewController {
     // MARK: - Actions
 
     @objc private func closeAction() {
+        Haptics.play(.cancel)
         stopIdlePulse()
         coordinator.stop()
         dismiss(animated: true)
     }
 
     @objc private func modeChangedAction() {
+        Haptics.play(.selection)
         startActiveMode()
     }
 
@@ -325,12 +326,14 @@ final class ProximityPairingViewController: UIViewController {
         guard availableGroups.indices.contains(sender.tag) else { return }
         let group = availableGroups[sender.tag]
         guard group.recordID != selectedGroup?.recordID || coordinator.role != .host else { return }
+        Haptics.play(.selection)
         selectedGroup = group
         rebuildGroupPills()
         coordinator.startHosting(group: group)
     }
 
     @objc private func createNewGroupForPairingAction() {
+        Haptics.play(.tap)
         let alert = NewGroupAlertFactory.makeAlert { [weak self] name in
             guard let self else { return }
             self.spinnerView.startAnimating()
@@ -339,6 +342,7 @@ final class ProximityPairingViewController: UIViewController {
                 guard let self else { return }
                 do {
                     let group = try await CKContainer.tapsnap.createGroupForPairing(named: name)
+                    Haptics.play(.success)
                     self.selectedGroup = group
                     self.modeControl.selectedSegmentIndex = 1
                     self.groupSelectorScrollView.isHidden = false
@@ -362,6 +366,7 @@ final class ProximityPairingViewController: UIViewController {
         case .createGroup:
             createNewGroupForPairingAction()
         case .retry:
+            Haptics.play(.tap)
             startActiveMode()
         case .done:
             closeAction()
@@ -460,7 +465,7 @@ final class ProximityPairingViewController: UIViewController {
 
         case let .sendingInvite(peerName, groupName):
             stopIdlePulse()
-            successHaptic.notificationOccurred(.success)
+            Haptics.play(.send)
             updateAccentColor(.systemGreen)
             centerIconView.image = UIImage(systemName: "paperplane.circle.fill")
             statusTitleLabel.text = "Invited \(peerName)"
@@ -472,7 +477,7 @@ final class ProximityPairingViewController: UIViewController {
 
         case let .acceptingInvite(groupName, hostName):
             stopIdlePulse()
-            successHaptic.notificationOccurred(.success)
+            Haptics.play(.tap)
             updateAccentColor(.systemGreen)
             centerIconView.image = UIImage(systemName: "icloud.and.arrow.down.fill")
             statusTitleLabel.text = "Joining \"\(groupName)\"..."
@@ -484,7 +489,7 @@ final class ProximityPairingViewController: UIViewController {
 
         case let .joined(groupName, hostName, alreadyMember):
             stopIdlePulse()
-            successHaptic.notificationOccurred(.success)
+            Haptics.play(.success)
             updateAccentColor(.systemGreen)
             centerIconView.image = UIImage(systemName: "checkmark.circle.fill")
             statusTitleLabel.text = alreadyMember ? "Already in \"\(groupName)\"" : "Joined \"\(groupName)\"!"
@@ -498,6 +503,7 @@ final class ProximityPairingViewController: UIViewController {
 
         case let .error(message):
             stopIdlePulse()
+            Haptics.play(.error)
             updateAccentColor(.systemOrange)
             centerIconView.image = UIImage(systemName: "exclamationmark.triangle.fill")
             statusTitleLabel.text = "Pairing Interrupted"
@@ -712,6 +718,7 @@ extension ProximityPairingViewController: ViewBootstrappable {
 
     func configureStreams() {
         coordinator.stateSubject
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
                 self?.render(state: state)
@@ -719,9 +726,16 @@ extension ProximityPairingViewController: ViewBootstrappable {
             .store(in: &cancellables)
 
         coordinator.pairedMembersSubject
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] members in
-                self?.renderPairedMembers(members)
+                guard let self else { return }
+                self.renderPairedMembers(members)
+                switch members.first?.outcome {
+                case .joined, .alreadyMember: Haptics.play(.success)
+                case .failed: Haptics.play(.error)
+                case nil: break
+                }
             }
             .store(in: &cancellables)
 

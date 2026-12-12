@@ -1,10 +1,14 @@
 // RecordProgressView.swift
 // Copyright (c) 2020 Tapsnap, LLC
 
+import AVFoundation
 import Combine
 import UIKit
 
 final class RecordProgressView: UIView {
+    private let recordingDuration: TimeInterval = 10
+    private var endingCue: Task<Void, Never>?
+
     lazy var progressView: UIView = {
         let v = UIView()
         v.backgroundColor = .systemRed
@@ -46,6 +50,15 @@ extension RecordProgressView: ViewBootstrappable {
                 guard let self else { return }
                 switch action {
                 case .captureVideoStart:
+                    self.endingCue?.cancel()
+                    self.endingCue = Task { [weak self] in
+                        guard let duration = self?.recordingDuration else { return }
+                        try? await Task.sleep(for: .seconds(duration - 1))
+                        guard !Task.isCancelled, self?.window != nil,
+                              AVCaptureSession.movieFileOutput.isRecording,
+                              Current.mediaActionSubject.value == .captureVideoStart else { return }
+                        Haptics.play(.recordingEnding)
+                    }
                     self.progressView.layer.removeAllAnimations()
                     self.widthConstraint?.constant = 0
                     self.layoutIfNeeded()
@@ -53,7 +66,7 @@ extension RecordProgressView: ViewBootstrappable {
                     let targetWidth = self.bounds.width > 0 ? self.bounds.width : (self.superview?.bounds.width ?? 390)
                     self.widthConstraint?.constant = targetWidth
 
-                    UIView.animate(withDuration: 10.0,
+                    UIView.animate(withDuration: self.recordingDuration,
                                    delay: 0.0,
                                    options: .curveLinear,
                                    animations: {
@@ -74,6 +87,8 @@ extension RecordProgressView: ViewBootstrappable {
                                                                                    alpha: 1.0)
                                    })
                 case .none, .captureVideoEnd, .cancelMediaStart:
+                    self.endingCue?.cancel()
+                    self.endingCue = nil
                     self.progressView.layer.removeAllAnimations()
                     self.progressView.backgroundColor = .systemRed
                     self.widthConstraint?.constant = 0

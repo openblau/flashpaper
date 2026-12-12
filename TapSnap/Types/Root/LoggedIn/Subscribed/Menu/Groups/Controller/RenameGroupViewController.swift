@@ -15,9 +15,11 @@ enum RenameGroupAlertFactory {
                   !newName.isEmpty else {
                 return
             }
+            Haptics.play(.tap)
             let recordID = record.recordID
             Task {
-                await CKContainer.tapsnap.updateGroup(recordID: recordID, name: newName)
+                let saved = await CKContainer.tapsnap.updateGroup(recordID: recordID, name: newName)
+                Haptics.confirm(saved)
             }
         }
         renameAction.isEnabled = false
@@ -33,7 +35,7 @@ enum RenameGroupAlertFactory {
             }, for: .editingChanged)
         }
 
-        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in Haptics.play(.cancel) })
         alert.addAction(renameAction)
         return alert
     }

@@ -97,6 +97,7 @@ final class MapViewOverlay: UIView {
     // MARK: - Actions
 
     @objc func toggleMapPreviewModeAction(sender: UIButton) {
+        Haptics.play(.selection)
         switch sender.accessibilityIdentifier {
         case "2d":
             Current.mapDimensionSubject.send(.two)
@@ -108,6 +109,7 @@ final class MapViewOverlay: UIView {
     }
 
     @objc func toggleAnnotationsGroupAction(sender: UIButton) {
+        Haptics.play(.selection)
         switch sender.accessibilityIdentifier {
         case "them":
             Current.mapAnnotationsSubject.send(.them)

@@ -67,10 +67,12 @@ final class MenuViewController: UIViewController {
     // MARK: - Actions
 
     @objc func closeMenuAction() {
+        Haptics.play(.cancel)
         dismiss(animated: true)
     }
 
     @objc func updateAvatar() {
+        Haptics.play(.tap)
         var configuration = PHPickerConfiguration(photoLibrary: .shared())
         configuration.selectionLimit = 1
         configuration.filter = .images
@@ -90,12 +92,17 @@ final class MenuViewController: UIViewController {
             textField.clearButtonMode = .whileEditing
             textField.autocapitalizationType = .words
         }
-        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in Haptics.play(.cancel) })
         alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default) { [weak self] _ in
             guard let name = alert.textFields?.first?.text,
-                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                Haptics.play(.warning)
+                return
+            }
+            Haptics.play(.tap)
             Task { [weak self] in
-                _ = await CKContainer.tapsnap.updateUser(name: name)
+                let saved = await CKContainer.tapsnap.updateUser(name: name)
+                Haptics.confirm(saved)
                 self?.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)
             }
         })
@@ -145,6 +152,7 @@ extension MenuViewController: PHPickerViewControllerDelegate {
 
                 UserDefaults.standard.set(pngData, forKey: Constant.currentUserAvatar)
                 let saved = await CKContainer.tapsnap.updateUser(image: outputFileURL)
+                Haptics.confirm(saved)
                 if saved {
                     self?.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)
                 }

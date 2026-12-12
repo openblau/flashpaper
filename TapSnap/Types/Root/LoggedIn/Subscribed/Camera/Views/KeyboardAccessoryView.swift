@@ -44,6 +44,7 @@ final class KeyboardAccessoryView: UIVisualEffectView {
     private lazy var musicPlayback: UIButton = {
         let b = UIButton(type: .custom)
         b.setImage(UIImage(systemName: "music.note"), for: .normal)
+        b.accessibilityLabel = L10n.titleMusicSync
         b.setBackgroundColor(color: .init(white: 1.0, alpha: 0.7), for: .selected)
         b.addTarget(self, action: #selector(musicPlaybackAction), for: .touchUpInside)
         b.keyboardAccessory()
@@ -78,18 +79,22 @@ final class KeyboardAccessoryView: UIVisualEffectView {
     // MARK: - Actions
 
     @objc private func pressKeyboardAction() {
+        Haptics.play(.selection)
         Current.editingSubject.value = .keyboard
     }
 
     @objc private func pressDrawingAction() {
+        Haptics.play(.selection)
         Current.editingSubject.value = .drawing
     }
 
     @objc private func musicPlaybackAction() {
+        Haptics.play(.selection)
         Current.editingSubject.value = .music
     }
 
     @objc private func pressDoneAction() {
+        Haptics.play(.tap)
         Current.editingSubject.value = .none
     }
 }

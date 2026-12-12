@@ -80,6 +80,7 @@ final class OnboardingViewController: UIViewController {
         valueError.text = message
         valueError.isHidden = message.isEmpty
         if !message.isEmpty, viewIfLoaded?.window != nil {
+            Haptics.play(.warning)
             UIAccessibility.post(notification: .announcement, argument: message)
         }
     }
@@ -178,6 +179,7 @@ final class OnboardingViewController: UIViewController {
         valueButton.configuration = config
         valueButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
+            Haptics.play(.tap)
             self.valueAction(self)
         }, for: .touchUpInside)
         valueButton.configurationUpdateHandler = { button in
@@ -190,6 +192,7 @@ final class OnboardingViewController: UIViewController {
         secondaryButton.configuration?.baseForegroundColor = OnboardingStyle.secondary
         secondaryButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
+            Haptics.play(.tap)
             self.secondaryAction?(self)
         }, for: .touchUpInside)
         for button in [valueButton, secondaryButton] {

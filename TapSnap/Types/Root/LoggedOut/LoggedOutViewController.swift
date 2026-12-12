@@ -46,6 +46,7 @@ final class LoggedOutViewController: UIViewController {
     }
 
     @objc func handleLogin() {
+        Haptics.play(.tap)
         var config = loginButton.configuration ?? .filled()
         config.showsActivityIndicator = true
         config.title = nil
@@ -62,8 +63,10 @@ final class LoggedOutViewController: UIViewController {
             }
             do {
                 _ = try await CKContainer.tapsnap.ensureCurrentUser()
+                Haptics.play(.success)
             } catch {
                 AppLogger.cloudKit.error("iCloud login check failed: \(error.localizedDescription, privacy: .public)")
+                Haptics.play(.error)
                 self.statusLabel.text = error.localizedDescription
             }
         }

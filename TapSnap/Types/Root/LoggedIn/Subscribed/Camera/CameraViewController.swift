@@ -161,7 +161,7 @@ final class CameraViewController: UIViewController {
         l.translatesAutoresizingMaskIntoConstraints = false
         l.font = UIFont.preferredFont(forTextStyle: .footnote)
         l.textColor = .white
-        l.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        l.backgroundColor = UIColor.systemRed.withAlphaComponent(0.88)
         l.textAlignment = .center
         l.numberOfLines = 2
         l.layer.cornerRadius = 14
@@ -276,17 +276,15 @@ final class CameraViewController: UIViewController {
         }
     }
 
-    func showStatusToast(_ message: String, isError: Bool = false) {
+    private func showSendError(_ message: String, feedback: Haptics.Cue = .error) {
+        Haptics.play(feedback)
         statusToastTask?.cancel()
         statusToastLabel.text = "  \(message)  "
-        statusToastLabel.backgroundColor = isError
-            ? UIColor.systemRed.withAlphaComponent(0.88)
-            : UIColor.black.withAlphaComponent(0.78)
         UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
             self.statusToastLabel.alpha = 1
         }
         statusToastTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(isError ? 4.0 : 2.2))
+            try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled, let self else { return }
             UIView.animate(withDuration: 0.25, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
                 self.statusToastLabel.alpha = 0
@@ -361,7 +359,7 @@ final class CameraViewController: UIViewController {
                 sendStateMachine.cancelActiveSend()
                 sendCancellable = false
             }
-            showStatusToast("No other members in \"\(groupName)\" yet", isError: true)
+            showSendError("No other members in \"\(groupName)\" yet", feedback: .warning)
 
         case let .missingRecipientKeys(groupName, _):
             cancelCountdownTask?.cancel()
@@ -369,7 +367,7 @@ final class CameraViewController: UIViewController {
                 sendStateMachine.cancelActiveSend()
                 sendCancellable = false
             }
-            showStatusToast("Waiting for friend's key in \"\(groupName)\" — open TapSnap on their phone", isError: true)
+            showSendError("Waiting for friend's key in \"\(groupName)\" — open TapSnap on their phone", feedback: .warning)
 
         case let .failed(message):
             cancelCountdownTask?.cancel()
@@ -377,42 +375,46 @@ final class CameraViewController: UIViewController {
                 sendStateMachine.cancelActiveSend()
                 sendCancellable = false
             }
-            showStatusToast("Send failed: \(message)", isError: true)
+            showSendError("Send failed: \(message)")
         }
     }
 
     private func uploadBatch(_ batch: OutgoingMessageBatch) async {
-        let result = await CKContainer.tapsnap.sendMessages(batch)
-        switch result {
-        case let .sent(count, groupName):
-            if count > 0 {
-                showStatusToast("Sent to \(groupName)")
-            }
+        if !batch.records.isEmpty { Haptics.play(.send) }
+        switch await CKContainer.tapsnap.sendMessages(batch) {
+        case let .sent(count, _):
+            guard count > 0 else { return }
+            Haptics.play(count == batch.records.count ? .success : .warning)
         case let .failed(message):
-            showStatusToast("Upload failed: \(message)", isError: true)
+            showSendError("Upload failed: \(message)")
         }
     }
 
     // MARK: - Actions
 
     @objc private func showPlaybackAction() {
+        Haptics.play(.tap)
         Current.presentViewContollersSubject.value = .playback
     }
 
     @objc private func showMenuAction() {
+        Haptics.play(.tap)
         Current.presentViewContollersSubject.value = .menu
         present(menuViewController, animated: true)
     }
 
     @objc private func clearEditingAction() {
+        Haptics.play(.cancel)
         Current.editingSubject.value = .clear
     }
 
     @objc private func searchContactsAction() {
+        Haptics.play(.tap)
         present(searchViewController, animated: true)
     }
 
     @objc private func showProximityPairingAction() {
+        Haptics.play(.tap)
         let pairing = ProximityPairingViewController()
         let nav = UINavigationController(rootViewController: pairing)
         nav.modalPresentationStyle = .pageSheet
@@ -570,6 +572,7 @@ extension CameraViewController: ViewBootstrappable {
                     self.sendCancellable = false
                 case .capturePhoto:
                     guard AVCaptureSession.photoOutput.connection(with: .video) != nil else {
+                        Haptics.play(.error)
                         AppLogger.avFoundation.notice("No video camera connection available for photo capture")
                         return
                     }
@@ -577,10 +580,12 @@ extension CameraViewController: ViewBootstrappable {
                     let settings = self.makePhotoSettings()
                     self.processedPhotoFileType = settings.processedFileType
                     AVCaptureSession.photoOutput.capturePhoto(with: settings, delegate: self)
+                    Haptics.play(.shutter)
                     self.previewView.flash()
                     self.startCancelCountdown(for: sendID)
                 case .captureVideoStart:
                     guard AVCaptureSession.movieFileOutput.connection(with: .video) != nil else {
+                        Haptics.play(.error)
                         AppLogger.avFoundation.notice("No video camera connection available for video recording")
                         return
                     }
@@ -618,19 +623,21 @@ extension CameraViewController: ViewBootstrappable {
                         to: URL.randomOutboxSaveURL(with: .mov),
                         recordingDelegate: self
                     )
+                    Haptics.play(.recordingStarted)
                 case .captureVideoEnd:
                     guard AVCaptureSession.movieFileOutput.isRecording else { return }
                     if Current.musicSyncSubject.value {
                         MPMusicPlayerController.systemMusicPlayer.stop()
                     }
                     AVCaptureSession.movieFileOutput.stopRecording()
+                    Haptics.play(.recordingStopped)
                     self.previewView.flash()
                     if let sendID = self.activeCaptureSendID {
                         self.startCancelCountdown(for: sendID)
                     }
                 case .cancelMediaStart:
                     self.cancelCountdownTask?.cancel()
-                    self.sendStateMachine.cancelActiveSend()
+                    if self.sendStateMachine.cancelActiveSend() { Haptics.play(.cancel) }
                     Current.outboxRecordsSubject.send(nil)
                     CKContainer.tapsnap.cleanUpEncryptedOutbox()
                     self.sendCancellable = false

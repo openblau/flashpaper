@@ -13,9 +13,11 @@ enum DeleteGroupAlertFactory {
                                       preferredStyle: .alert)
 
         let deleteAction = UIAlertAction(title: L10n.titleDelete, style: .destructive) { _ in
+            Haptics.play(.tap)
             let recordID = record.recordID
             Task {
-                await CKContainer.tapsnap.removeGroup(recordID: recordID)
+                let saved = await CKContainer.tapsnap.removeGroup(recordID: recordID)
+                Haptics.confirm(saved)
             }
         }
         deleteAction.isEnabled = false
@@ -29,7 +31,7 @@ enum DeleteGroupAlertFactory {
             }, for: .editingChanged)
         }
 
-        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in Haptics.play(.cancel) })
         alert.addAction(deleteAction)
         return alert
     }

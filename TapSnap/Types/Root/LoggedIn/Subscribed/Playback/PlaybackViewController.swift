@@ -56,12 +56,12 @@ final class PlaybackViewController: UIViewController {
     private lazy var currentSongView = CurrentSongView()
 
     private lazy var currentSongButton: UIBarButtonItem = {
-        UIBarButtonItem(customView: currentSongView)
+        let item = UIBarButtonItem(customView: currentSongView)
+        item.hidesSharedBackground = true
+        return item
     }()
 
-    private lazy var spacer: UIBarButtonItem = {
-        UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
-    }()
+    private var songWidth: NSLayoutConstraint?
 
     var isHearted: Bool = false {
         didSet {
@@ -153,7 +153,6 @@ final class PlaybackViewController: UIViewController {
             }
             applyPlaybackMetadata(playbackMetadata)
         case let .movie(url):
-            currentSongView.isHidden = true
             updateToolbar()
             looper = PlayerLooper(videoURL: url, loopCount: 0)
             Task { [weak self] in
@@ -191,6 +190,7 @@ final class PlaybackViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         looper?.updateFrame(playerView.bounds)
+        updateSongWidth()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -229,6 +229,7 @@ final class PlaybackViewController: UIViewController {
 
     @objc func dismissAction() {
         guard !cardStack.isAdvancing else { return }
+        Haptics.play(.cancel)
         removeViewedTap()
         Current.presentViewContollersSubject.send(.camera)
     }
@@ -250,6 +251,7 @@ final class PlaybackViewController: UIViewController {
 
     @objc func saveTapAction() {
         guard saveButton.isEnabled, !cardStack.isAdvancing else { return }
+        Haptics.play(.tap)
         saveButton.isEnabled = false
         Task {
             do {
@@ -259,6 +261,7 @@ final class PlaybackViewController: UIViewController {
                 }
                 saveButton.image = UIImage(systemName: "checkmark.circle.fill")?.withTintColor(.systemGreen, renderingMode: .alwaysOriginal)
                 saveButton.accessibilityLabel = "Saved to Photos"
+                Haptics.play(.success)
             } catch {
                 AppLogger.photoLibrary.error("Failed saving received tap to Photos: \(error.localizedDescription, privacy: .public)")
                 showSaveError(error.localizedDescription)
@@ -267,10 +270,11 @@ final class PlaybackViewController: UIViewController {
     }
 
     private func showSaveError(_ message: String) {
+        Haptics.play(.error)
         saveButton.isEnabled = true
         guard viewIfLoaded?.window != nil, !didDeleteAfterViewing, !cardStack.isAdvancing else { return }
         let alert = UIAlertController(title: "Couldn’t Save to Photos", message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in Haptics.play(.tap) })
         present(alert, animated: true)
     }
 
@@ -289,13 +293,30 @@ final class PlaybackViewController: UIViewController {
     }
 
     @objc func heartTapAction() {
+        Haptics.play(.selection)
         isHearted.toggle()
     }
 
+    private func updateSongWidth() {
+        guard let songWidth else { return }
+        // Leave room for both 48-point controls, the toolbar margins and a gap on either side.
+        let available = view.safeAreaLayoutGuide.layoutFrame.width - 2 * (48 + 28 + 10)
+        songWidth.constant = max(80, available)
+    }
+
     private func updateToolbar() {
-        toolbarItems = currentSongView.isHidden
-            ? [saveButton, spacer, heartButton]
-            : [saveButton, spacer, currentSongButton, spacer, heartButton]
+        guard let title = playbackMetadata?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !title.isEmpty else {
+            toolbarItems = [saveButton, .flexibleSpace(), heartButton]
+            return
+        }
+        currentSongView.configure(image: playbackMetadata?.coverArt, artist: playbackMetadata?.artist, title: title)
+        if songWidth == nil {
+            songWidth = currentSongView.widthAnchor.constraint(equalToConstant: 0)
+        }
+        updateSongWidth()
+        songWidth?.isActive = true
+        toolbarItems = [saveButton, .flexibleSpace(), currentSongButton, .flexibleSpace(), heartButton]
     }
 
     private func applyPlaybackMetadata(_ metadata: PlaybackMetadata?) {
@@ -305,15 +326,6 @@ final class PlaybackViewController: UIViewController {
             .filter { !$0.isEmpty && $0 != "-" }
             .joined(separator: " · ")
 
-        if let artist = metadata?.artist,
-           let songTitle = metadata?.title,
-           let songID = metadata?.songId {
-            let art = metadata?.coverArt ?? UIImage(systemName: "music.note") ?? UIImage()
-            currentSongView.isHidden = false
-            currentSongView.configure(image: art, artist: artist, title: songTitle, songID: songID)
-        } else {
-            currentSongView.isHidden = true
-        }
         updateToolbar()
 
         mapView.removeAnnotations(mapView.annotations.filter { !($0 is MKUserLocation) })
@@ -381,18 +393,18 @@ extension PlaybackViewController: ViewBootstrappable {
         backButton.accessibilityLabel = "Close taps"
         nextButton.accessibilityLabel = "Next tap"
         saveButton.accessibilityLabel = "Save to Photos"
+        heartButton.accessibilityLabel = "Favorite"
 
         cardStack.onAdvance = { [weak self] in self?.advanceToNextTap() }
         cardStack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(cardStack)
         card.addSubview(playerView)
         card.addSubview(mapViewContainer)
-        let safeArea = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            cardStack.topAnchor.constraint(equalTo: safeArea.topAnchor, constant: 6),
-            cardStack.bottomAnchor.constraint(equalTo: safeArea.bottomAnchor, constant: -18),
-            cardStack.leadingAnchor.constraint(equalTo: safeArea.leadingAnchor, constant: 12),
-            cardStack.trailingAnchor.constraint(equalTo: safeArea.trailingAnchor, constant: -12),
+            cardStack.topAnchor.constraint(equalTo: view.topAnchor),
+            cardStack.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            cardStack.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            cardStack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
             playerView.topAnchor.constraint(equalTo: card.topAnchor),
             playerView.heightAnchor.constraint(equalTo: card.heightAnchor, multiplier: 0.66),

@@ -7,6 +7,10 @@ struct PlaybackFlick {
     let translation: CGPoint
     let velocity: CGPoint
 
+    static func distanceThreshold(in size: CGSize) -> CGFloat {
+        min(200, min(size.width, size.height) * 0.42)
+    }
+
     func destination(in size: CGSize) -> CGPoint? {
         guard size.width > 0, size.height > 0 else { return nil }
         let distance = hypot(translation.x, translation.y)
@@ -14,7 +18,7 @@ struct PlaybackFlick {
 
         // Pulling back toward the center cancels even a long drag.
         let outwardSpeed = (translation.x * velocity.x + translation.y * velocity.y) / distance
-        let threshold = min(200, min(size.width, size.height) * 0.42)
+        let threshold = Self.distanceThreshold(in: size)
         let projectionTime = 0.2
         guard outwardSpeed > -250, distance + max(0, outwardSpeed) * projectionTime >= threshold else { return nil }
 
@@ -26,9 +30,46 @@ struct PlaybackFlick {
     }
 }
 
+struct PlaybackDragFeedback {
+    private var lastPulse: TimeInterval = -.infinity
+    private var lastStep = 0
+    private var crossedThreshold = false
+    private(set) var didMove = false
+
+    mutating func update(distance: CGFloat, in size: CGSize, now: TimeInterval) -> Haptics.Cue? {
+        let threshold = PlaybackFlick.distanceThreshold(in: size)
+        guard threshold > 0 else { return nil }
+        let progress = distance / threshold
+        // Require a deliberate pull back before rearming the threshold.
+        if crossedThreshold {
+            guard progress < 0.8 else { return nil }
+            crossedThreshold = false
+            lastPulse = now
+            return .selection
+        }
+        guard distance >= 8 else { return nil }
+        didMove = true
+        if progress >= 1 {
+            crossedThreshold = true
+            lastPulse = now
+            return .threshold
+        }
+
+        // Four increasingly firm steps, with no repeated pulses while held still.
+        let step = 1 + Int(progress * 4)
+        guard step > lastStep else { return nil }
+        lastStep = step
+        guard now - lastPulse >= 0.065 else { return nil }
+        lastPulse = now
+        return .drag(0.15 + CGFloat(step) * 0.1)
+    }
+}
+
 final class PlaybackCardStack: UIView, UIGestureRecognizerDelegate {
     var onAdvance: (() -> Void)?
+    var onFeedback: @MainActor (Haptics.Cue) -> Void = Haptics.play
     private(set) var isAdvancing = false
+    private var dragFeedback = PlaybackDragFeedback()
     private let front = UIView()
     private let back = UIView()
     private var returnAnimator: UIViewPropertyAnimator?
@@ -38,8 +79,6 @@ final class PlaybackCardStack: UIView, UIGestureRecognizerDelegate {
         for container in [back, front] {
             container.translatesAutoresizingMaskIntoConstraints = false
             container.clipsToBounds = true
-            container.layer.cornerCurve = .continuous
-            container.layer.cornerRadius = 28
             container.backgroundColor = .secondarySystemBackground
             addSubview(container)
             NSLayoutConstraint.activate([
@@ -78,13 +117,6 @@ final class PlaybackCardStack: UIView, UIGestureRecognizerDelegate {
         revealNext(progress: 0)
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        if front.transform.isIdentity, returnAnimator == nil, !isAdvancing {
-            revealNext(progress: 0)
-        }
-    }
-
     func gestureRecognizer(_: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         var view = touch.view
         while let current = view, current !== self {
@@ -120,6 +152,9 @@ final class PlaybackCardStack: UIView, UIGestureRecognizerDelegate {
         guard !isAdvancing else { return }
         front.transform = transform(for: translation)
         let distance = hypot(translation.x, translation.y)
+        if let cue = dragFeedback.update(distance: distance, in: bounds.size, now: CACurrentMediaTime()) {
+            onFeedback(cue)
+        }
         revealNext(progress: min(1, distance / max(1, bounds.width * 0.75)))
     }
 
@@ -132,6 +167,8 @@ final class PlaybackCardStack: UIView, UIGestureRecognizerDelegate {
             return
         }
 
+        let shouldSettle = dragFeedback.didMove
+        dragFeedback = PlaybackDragFeedback()
         let reduced = UIAccessibility.isReduceMotionEnabled
         let remaining = max(1, hypot(translation.x, translation.y))
         let speed = reduced ? 0 : -(translation.x * velocity.x + translation.y * velocity.y) / (remaining * remaining)
@@ -142,7 +179,13 @@ final class PlaybackCardStack: UIView, UIGestureRecognizerDelegate {
             self.front.transform = .identity
             self.revealNext(progress: 0)
         }
-        animator.addCompletion { [weak self] _ in self?.returnAnimator = nil }
+        animator.addCompletion { [weak self] position in
+            guard let self else { return }
+            self.returnAnimator = nil
+            if position == .end, shouldSettle, !self.isAdvancing {
+                self.onFeedback(.settle)
+            }
+        }
         returnAnimator = animator
         animator.startAnimation()
     }
@@ -154,6 +197,7 @@ final class PlaybackCardStack: UIView, UIGestureRecognizerDelegate {
     private func advance(toward destination: CGPoint, speed: CGFloat) {
         guard !isAdvancing else { return }
         isAdvancing = true
+        onFeedback(.flick)
         returnAnimator?.stopAnimation(true)
         returnAnimator = nil
         let reduced = UIAccessibility.isReduceMotionEnabled
@@ -179,10 +223,6 @@ final class PlaybackCardStack: UIView, UIGestureRecognizerDelegate {
     }
 
     private func revealNext(progress: CGFloat) {
-        let depth = UIAccessibility.isReduceMotionEnabled ? 0 : 1 - progress
-        let scale = 1 - 0.06 * depth
-        let y = (bounds.height * 0.03 + 10) * depth
-        back.transform = CGAffineTransform(translationX: 0, y: y).scaledBy(x: scale, y: scale)
         back.alpha = 0.58 + 0.42 * progress
     }
 }

@@ -7,6 +7,7 @@ extension MenuViewController: UITableViewDelegate {
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
 
+        Haptics.play(indexPath.section == 2 ? .selection : .tap)
         switch indexPath {
         case IndexPath(row: 0, section: 0):
             presentEditDisplayNameAlert()

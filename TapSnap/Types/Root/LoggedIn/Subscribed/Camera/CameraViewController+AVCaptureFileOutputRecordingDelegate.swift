@@ -110,6 +110,7 @@ extension CameraViewController: AVCaptureFileOutputRecordingDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard success else {
+                Haptics.play(.error)
                 Current.cleanupSubject.send(.cleanUp(outputFileURL))
                 return
             }

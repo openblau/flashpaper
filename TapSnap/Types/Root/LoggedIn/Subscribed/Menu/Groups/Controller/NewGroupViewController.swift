@@ -14,6 +14,7 @@ enum NewGroupAlertFactory {
                   !name.isEmpty else {
                 return
             }
+            Haptics.play(.tap)
             onCreate(name)
         }
         createAction.isEnabled = false
@@ -28,7 +29,7 @@ enum NewGroupAlertFactory {
             }, for: .editingChanged)
         }
 
-        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in Haptics.play(.cancel) })
         alert.addAction(createAction)
         return alert
     }

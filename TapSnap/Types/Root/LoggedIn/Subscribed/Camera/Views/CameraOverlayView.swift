@@ -27,7 +27,8 @@ final class CameraOverlayView: UIView {
     // Bottom right controls
     private lazy var musicButton: UIButton = {
         let b = UIButton(type: .custom)
-        b.setImage(UIImage(systemName: "metronome"), for: .normal)
+        b.setImage(UIImage(systemName: "music.note"), for: .normal)
+        b.accessibilityLabel = L10n.titleMusicSync
         b.floatButton()
         return b
     }()
@@ -161,6 +162,7 @@ final class CameraOverlayView: UIView {
     }
 
     private func openEditor(in state: EditState) {
+        Haptics.play(.tap)
         if annotationTextView.inputAccessoryView == nil {
             annotationTextView.inputAccessoryView = KeyboardAccessoryView()
         }
@@ -172,11 +174,13 @@ final class CameraOverlayView: UIView {
     }
 
     @objc private func togglePersistAction() {
+        Haptics.play(.selection)
         persistButton.isSelected.toggle()
         Current.lockMeidaBetweenSendSubject.send(persistButton.isSelected)
     }
 
     @objc private func toggleLocationAction() {
+        Haptics.play(.selection)
         let status = Current.locationManager.authorizationStatus
         switch status {
         case .notDetermined:
@@ -202,6 +206,7 @@ final class CameraOverlayView: UIView {
     @objc private func dismissKeyboardAction() {
         guard Current.editingSubject.value != .none else { return }
         annotationTextView.resignFirstResponder()
+        Haptics.play(.tap)
         Current.editingSubject.value = .none
     }
 

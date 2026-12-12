@@ -28,7 +28,7 @@ extension Data {
         if Current.musicSyncSubject.value,
            let nowPlaying = MPMusicPlayerController.systemMusicPlayer.nowPlayingItem {
             music = MusicMetadataSnapshot(
-                coverArtData: nowPlaying.artwork?.image(at: CGSize(width: 128, height: 128))?.pngData(),
+                coverArtData: nowPlaying.artwork?.image(at: CGSize(width: 128, height: 128))?.jpegData(compressionQuality: 0.75),
                 title: nowPlaying.title,
                 artist: nowPlaying.artist,
                 songId: String(nowPlaying.playbackStoreID)
@@ -62,7 +62,7 @@ extension Data {
         var metadata = copiedMetadata
         var exif = (metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]) ?? [:]
 
-        let exifProperties = EXIFProperties(
+        var exifProperties = EXIFProperties(
             address: address,
             group: name,
             author: author,
@@ -70,10 +70,17 @@ extension Data {
             avatarData: avatarData,
             songTitle: music?.title,
             songArtist: music?.artist,
-            songId: music?.songId
+            songId: music?.songId,
+            songCoverArt: music?.coverArtData
         )
 
-        if let exifCommentString = try? JSONEncoder().encode(exifProperties).base64EncodedString() {
+        // Leave room in the JPEG EXIF segment for the camera metadata and avatar.
+        var comment = try? JSONEncoder().encode(exifProperties).base64EncodedString()
+        if exifProperties.songCoverArt != nil, let length = comment?.utf8.count, length > 48_000 {
+            exifProperties.songCoverArt = nil
+            comment = try? JSONEncoder().encode(exifProperties).base64EncodedString()
+        }
+        if let exifCommentString = comment {
             exif[kCGImagePropertyExifUserComment as String] = exifCommentString
         }
 
@@ -121,6 +128,7 @@ extension Data {
         var title: String?
         var artist: String?
         var songId: String?
+        var coverArt: UIImage?
 
         if let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any] {
             if let exifCommentString = exif[kCGImagePropertyExifUserComment as String] as? String,
@@ -132,6 +140,7 @@ extension Data {
                 title = exifProperties.songTitle
                 artist = exifProperties.songArtist
                 songId = exifProperties.songId
+                coverArt = exifProperties.songCoverArt.flatMap { UIImage(data: $0) }
                 if let timestamp = exifProperties.timestamp, timestamp.isFinite, timestamp > 0 {
                     date = Date(timeIntervalSince1970: timestamp)
                 }
@@ -177,7 +186,7 @@ extension Data {
             date: date ?? Date(),
             location: location,
             address: address,
-            coverArt: nil,
+            coverArt: coverArt,
             title: title,
             artist: artist,
             songId: songId

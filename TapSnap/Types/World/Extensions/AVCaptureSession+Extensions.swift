@@ -229,11 +229,19 @@ nonisolated extension AVCaptureSession {
             guard let audioDevice = AVCaptureDevice.default(for: .audio) else { return }
             let audioDeviceInput = try AVCaptureDeviceInput(device: audioDevice)
 
-            try AVAudioSession.sharedInstance().setCategory(
+            let audioSession = AVAudioSession.sharedInstance()
+            try audioSession.setCategory(
                 .playAndRecord,
                 options: [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker]
             )
-            try AVAudioSession.sharedInstance().setActive(true)
+            // The camera uses the microphone even while waiting for a capture.
+            // A device that rejects feedback should still be able to record audio.
+            do {
+                try audioSession.setAllowHapticsAndSystemSoundsDuringRecording(true)
+            } catch {
+                AppLogger.avFoundation.notice("Recording haptics unavailable: \(error.localizedDescription, privacy: .public)")
+            }
+            try audioSession.setActive(true)
 
             if canAddInput(audioDeviceInput) {
                 addInput(audioDeviceInput)

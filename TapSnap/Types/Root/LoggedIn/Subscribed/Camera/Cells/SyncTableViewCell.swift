@@ -21,7 +21,7 @@ final class SyncTableViewCell: UITableViewCell {
 
     func configure(playbackTime: TimeInterval) {
         playSwitch.isOn = Current.musicSyncSubject.value
-        imageView?.image = UIImage(systemName: "metronome")
+        imageView?.image = UIImage(systemName: "music.note")
         imageView?.tintColor = .label
         textLabel?.text = L10n.titleMusicSync
 

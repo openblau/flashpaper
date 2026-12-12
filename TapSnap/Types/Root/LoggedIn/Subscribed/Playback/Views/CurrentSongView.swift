@@ -1,79 +1,58 @@
 // CurrentSongView.swift
-// Copyright (c) 2020 Tapsnap, LLC
+// Copyright (c) 2026 Tapsnap, LLC
 
 import UIKit
 
-class CurrentSongView: UIView {
-    private var songID: String?
-
-    lazy var artworkView: UIImageView = {
-        let v = UIImageView()
-        v.translatesAutoresizingMaskIntoConstraints = false
-        v.contentMode = .scaleAspectFit
-        return v
-    }()
-
-    lazy var titleLabel: UILabel = {
-        let l = UILabel()
-        l.translatesAutoresizingMaskIntoConstraints = false
-        l.textColor = .label
-        l.font = UIFont.preferredFont(forTextStyle: .headline)
-        return l
-    }()
-
-    lazy var artistLabel: UILabel = {
-        let l = UILabel()
-        l.translatesAutoresizingMaskIntoConstraints = false
-        l.textColor = .label
-        l.font = UIFont.preferredFont(forTextStyle: .subheadline)
-        return l
-    }()
-
-    lazy var currentSongStack: UIStackView = {
-        let v = UIStackView(arrangedSubviews: [titleLabel, artistLabel])
-        v.translatesAutoresizingMaskIntoConstraints = false
-        v.axis = .vertical
-
-        let h = UIStackView(arrangedSubviews: [artworkView, v])
-        h.translatesAutoresizingMaskIntoConstraints = false
-        h.spacing = UIStackView.spacingUseSystem
-        return h
-    }()
+final class CurrentSongView: UIVisualEffectView {
+    private let artworkView = UIImageView()
+    private let titleLabel = UILabel()
+    private let inset: CGFloat = 6
+    private let radius: CGFloat = 16
 
     init() {
-        super.init(frame: .zero)
+        super.init(effect: UIGlassEffect())
         translatesAutoresizingMaskIntoConstraints = false
-        bootstrap()
+        layer.cornerCurve = .continuous
+        layer.cornerRadius = radius
+        clipsToBounds = true
+        isAccessibilityElement = true
+        accessibilityTraits = .staticText
+
+        artworkView.translatesAutoresizingMaskIntoConstraints = false
+        artworkView.layer.cornerCurve = .continuous
+        artworkView.layer.cornerRadius = radius - inset
+        artworkView.clipsToBounds = true
+        artworkView.backgroundColor = UIColor.black.withAlphaComponent(0.22)
+        contentView.addSubview(artworkView)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .preferredFont(forTextStyle: .headline)
+        titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        contentView.addSubview(titleLabel)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 48),
+            artworkView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: inset),
+            artworkView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: inset),
+            artworkView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -inset),
+            artworkView.widthAnchor.constraint(equalTo: artworkView.heightAnchor),
+            titleLabel.leadingAnchor.constraint(equalTo: artworkView.trailingAnchor, constant: 10),
+            titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14),
+            titleLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+        ])
     }
 
+    @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(image: UIImage,
-                   artist: String,
-                   title: String,
-                   songID: String) {
-        self.songID = songID
-
+    func configure(image: UIImage?, artist: String?, title: String) {
+        artworkView.contentMode = image == nil ? .center : .scaleAspectFill
+        artworkView.image = image ?? UIImage(systemName: "music.note")?.withTintColor(.white, renderingMode: .alwaysOriginal)
         titleLabel.text = title
-        artistLabel.text = artist
-        artworkView.image = image
-    }
-}
-
-extension CurrentSongView: ViewBootstrappable {
-    func configureViews() {
-        artworkView.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        artworkView.heightAnchor.constraint(equalToConstant: 44).isActive = true
-
-        widthAnchor.constraint(greaterThanOrEqualToConstant: 128).isActive = true
-        heightAnchor.constraint(equalToConstant: 44).isActive = true
-
-        addSubview(currentSongStack)
-        currentSongStack.topAnchor.constraint(equalTo: topAnchor).isActive = true
-        currentSongStack.bottomAnchor.constraint(equalTo: bottomAnchor).isActive = true
-        currentSongStack.leadingAnchor.constraint(equalTo: leadingAnchor).isActive = true
-        currentSongStack.trailingAnchor.constraint(equalTo: trailingAnchor).isActive = true
+        accessibilityLabel = [title, artist].compactMap { $0 }.joined(separator: ", ")
     }
 }

@@ -84,6 +84,7 @@ final class DrawingToolsView: UIView {
 
     @objc private func selectColorAction(sender: UIButton) {
         guard colorButtons.indices.contains(sender.tag) else { return }
+        Haptics.play(.selection)
         selectedIndex = sender.tag
         Current.drawingColorSubject.send(palette[selectedIndex])
         positionSelectionRing(animated: true)

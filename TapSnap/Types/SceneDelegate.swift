@@ -22,6 +22,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                                                       secondary: .systemBlue)
         visualizerWindow.rootViewController = RootViewController()
         visualizerWindow.makeKeyAndVisible()
+        Haptics.install(in: visualizerWindow)
 
         sensorVisualizerWindow = visualizerWindow
         window = visualizerWindow

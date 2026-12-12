@@ -14,10 +14,12 @@ final class CloudSharingCoordinator: NSObject, UICloudSharingControllerDelegate 
     var onShareDidChange: (() -> Void)?
 
     func cloudSharingController(_: UICloudSharingController, failedToSaveShareWithError error: Error) {
+        Haptics.play(.error)
         AppLogger.cloudKit.error("Failed to save CloudKit share: \(error.localizedDescription, privacy: .public)")
     }
 
     func cloudSharingControllerDidSaveShare(_: UICloudSharingController) {
+        Haptics.play(.success)
         onShareDidChange?()
         Task {
             await CKContainer.tapsnap.fetchAllGroups()
@@ -25,6 +27,7 @@ final class CloudSharingCoordinator: NSObject, UICloudSharingControllerDelegate 
     }
 
     func cloudSharingControllerDidStopSharing(_: UICloudSharingController) {
+        Haptics.play(.success)
         onShareDidChange?()
         Task {
             await CKContainer.tapsnap.fetchAllGroups()

@@ -13,6 +13,7 @@
 		ED2222D72468DD6D0007D3EE /* Strings.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED2222D62468DD6D0007D3EE /* Strings.swift */; };
 		ED82F20E2468DF64005070F1 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1862468DF63005070F1 /* SceneDelegate.swift */; };
 		ED82F20F2468DF64005070E7 /* Constants.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1882468DF63005070E7 /* Constants.swift */; };
+		8C018F00B9DF4EF6979776F0 /* Haptics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74242C2232D74514BB8C275C /* Haptics.swift */; };
 		ED82F2102468DF64005070E7 /* KeyStoreError.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F18A2468DF63005070E7 /* KeyStoreError.swift */; };
 		ED82F2112468DF64005070E7 /* PublicKeyCryptography.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F18B2468DF63005070E7 /* PublicKeyCryptography.swift */; };
 		ED82F2122468DF64005070E7 /* GenericPasswordStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F18C2468DF63005070E7 /* GenericPasswordStore.swift */; };
@@ -144,6 +145,7 @@
 		AA1122334455667788990002 /* TapsnapTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = TapsnapTests.swift; sourceTree = "<group>"; };
 		AA1122334455667788990004 /* TapsnapTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = TapsnapTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		ED82F1882468DF63005070E7 /* Constants.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Constants.swift; sourceTree = "<group>"; };
+		74242C2232D74514BB8C275C /* Haptics.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Haptics.swift; sourceTree = "<group>"; };
 		ED82F18A2468DF63005070E7 /* KeyStoreError.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = KeyStoreError.swift; sourceTree = "<group>"; };
 		ED82F18B2468DF63005070E7 /* PublicKeyCryptography.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PublicKeyCryptography.swift; sourceTree = "<group>"; };
 		ED82F18C2468DF63005070E7 /* GenericPasswordStore.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = GenericPasswordStore.swift; sourceTree = "<group>"; };
@@ -360,6 +362,7 @@
 			isa = PBXGroup;
 			children = (
 				ED82F1882468DF63005070E7 /* Constants.swift */,
+				74242C2232D74514BB8C275C /* Haptics.swift */,
 				ED82F1892468DF63005070E7 /* Crypto */,
 				ED82F18E2468DF63005070E7 /* SensorVisuzlier */,
 				ED82F1912468DF63005070E7 /* CloudKit */,
@@ -922,6 +925,7 @@
 				ED82F22D2468DF64005070E7 /* UITableViewCell+Extensions.swift in Sources */,
 				ED82F2422468DF64005070E7 /* CameraViewController+UICollectionViewDelegate.swift in Sources */,
 				ED82F20F2468DF64005070E7 /* Constants.swift in Sources */,
+				8C018F00B9DF4EF6979776F0 /* Haptics.swift in Sources */,
 				EDBDACC1247DD6F500A3F4F1 /* GroupHeaderCollectionReusableView.swift in Sources */,
 				ED82F2142468DF64005070E7 /* SensorVisualizerWindow.swift in Sources */,
 				ED82F24B2468DF64005070E7 /* CameraOverlayView.swift in Sources */,

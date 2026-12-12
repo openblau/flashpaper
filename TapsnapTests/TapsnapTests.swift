@@ -174,7 +174,8 @@ struct TimestampAndMetadataTests {
 
         let captureDate = Date(timeIntervalSince1970: 1_797_085_413.25)
         let location = CLLocation(latitude: -33.8688, longitude: -151.2093) // South + West hemisphere test
-        let music = MusicMetadataSnapshot(coverArtData: nil, title: "Midnight City", artist: "M83", songId: "12345")
+        let cover = try #require(makeSolidImage(size: CGSize(width: 64, height: 64), color: .purple).pngData())
+        let music = MusicMetadataSnapshot(coverArtData: cover, title: "Midnight City", artist: "M83", songId: "12345")
 
         let withMetadata = try #require(
             encoded.updateMetadata(
@@ -199,6 +200,7 @@ struct TimestampAndMetadataTests {
         #expect(parsed.title == "Midnight City")
         #expect(parsed.artist == "M83")
         #expect(parsed.songId == "12345")
+        #expect(parsed.coverArt?.size == CGSize(width: 64, height: 64))
         #expect(parsed.thumbnail.size.width > 0)
 
         let parsedLocation = try #require(parsed.location)
@@ -562,6 +564,87 @@ struct CloudKitBootstrapAndOnboardingTests {
 struct PlaybackCardTests {
     private let size = CGSize(width: 370, height: 660)
 
+    @Test("Drag pulses increase with travel, stay quiet at rest and rearm after pulling back")
+    func dragFeedback() {
+        var feedback = PlaybackDragFeedback()
+        let threshold = PlaybackFlick.distanceThreshold(in: size)
+        var pulses: [CGFloat] = []
+        for step in 0 ..< 4 {
+            let distance = (CGFloat(step) + 0.5) * threshold / 4
+            let time = TimeInterval(step)
+            if case let .drag(strength) = feedback.update(distance: distance, in: size, now: time) {
+                pulses.append(strength)
+            }
+            let held = feedback.update(distance: distance, in: size, now: time + 0.5)
+            #expect(held == nil)
+        }
+        #expect(pulses.count == 4)
+        #expect(zip(pulses, pulses.dropFirst()).allSatisfy { $0 < $1 })
+        let cues = [1.01, 1.03, 0.99, 1.02, 0.6, 1.1].compactMap { (progress: CGFloat) in
+            feedback.update(distance: threshold * progress, in: size, now: 5)
+        }
+        #expect(cues == [.threshold, .selection, .threshold])
+    }
+
+    @Test("Fast movement skips intermediate pulses without delaying the threshold")
+    func rapidDragFeedback() {
+        var feedback = PlaybackDragFeedback()
+        let cues = [10, 65, 105, 140, 170].compactMap { distance in
+            feedback.update(distance: CGFloat(distance), in: size, now: 0)
+        }
+        #expect(cues == [.drag(0.25), .threshold])
+    }
+
+    @Test("Playback fills the screen behind the bars and reveals a full-size tap during a drag")
+    @MainActor
+    func fullBleedPlayback() throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("jpg")
+        let image = makeSolidImage(size: CGSize(width: 32, height: 48), color: .blue)
+        try #require(image.jpegData(compressionQuality: 1)).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let controller = PlaybackViewController(messageURL: url)
+        controller.additionalSafeAreaInsets = UIEdgeInsets(top: 110, left: 0, bottom: 90, right: 0)
+        controller.view.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        controller.view.layoutIfNeeded()
+        #expect(controller.toolbarItems?.contains { $0.customView is CurrentSongView } == false)
+        let stack = try #require(controller.view.subviews.compactMap { $0 as? PlaybackCardStack }.first)
+        let card = UIView()
+        let preview = UIView()
+        stack.show(card, over: preview)
+        #expect(card.convert(card.bounds, to: controller.view) == controller.view.bounds)
+        #expect(card.superview?.layer.cornerRadius == 0)
+        stack.track(CGPoint(x: -120, y: 30))
+        #expect(preview.convert(preview.bounds, to: controller.view) == controller.view.bounds)
+        #expect(preview.superview?.layer.cornerRadius == 0)
+    }
+
+    @Test("A title alone shows the song between Save and Heart, even on a narrow screen")
+    @MainActor
+    func songWithoutArtwork() throws {
+        let title = "A very long song title that needs to truncate"
+        let music = MusicMetadataSnapshot(coverArtData: nil, title: title, artist: nil, songId: nil)
+        let image = makeSolidImage(size: CGSize(width: 32, height: 48), color: .blue)
+        let photo = try #require(image.jpegData(compressionQuality: 1))
+        let data = try #require(photo.updateMetadata(group: nil, author: nil, address: nil,
+                                                     location: nil, date: Date(), music: music))
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("jpg")
+        try data.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let controller = PlaybackViewController(messageURL: url)
+        controller.view.frame = CGRect(x: 0, y: 0, width: 320, height: 568)
+        controller.view.layoutIfNeeded()
+        let items = try #require(controller.toolbarItems)
+        #expect(items.first?.accessibilityLabel == "Save to Photos")
+        #expect(items.last?.accessibilityLabel == "Favorite")
+        let song = try #require(items.compactMap { $0.customView as? CurrentSongView }.first)
+        #expect(song.accessibilityLabel == title)
+        let size = song.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+        #expect(size.width > 100 && size.width < 200)
+        #expect(size.height == 48)
+    }
+
     @Test("A short drag or a pull back toward the center keeps the current tap")
     func returnsToCenter() {
         let short = PlaybackFlick(translation: CGPoint(x: 65, y: 20), velocity: .zero)
@@ -594,6 +677,8 @@ struct PlaybackCardTests {
         stack.show(card, over: UIView())
         stack.layoutIfNeeded()
         var advances = 0
+        var cues = [Haptics.Cue]()
+        stack.onFeedback = { cues.append($0) }
         stack.onAdvance = { advances += 1 }
         stack.track(CGPoint(x: 210, y: 30))
         #expect(card.superview?.transform.tx == 210)
@@ -601,6 +686,7 @@ struct PlaybackCardTests {
         #expect(!stack.isAdvancing)
         #expect(card.superview?.transform == .identity)
         #expect(advances == 0)
+        #expect(!cues.contains(.flick))
 
         stack.track(CGPoint(x: -32, y: 0))
         stack.release(velocity: CGPoint(x: -1100, y: 0))
@@ -611,6 +697,7 @@ struct PlaybackCardTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(advances == 1)
+        #expect(cues.filter { $0 == .flick }.count == 1)
     }
 }
 

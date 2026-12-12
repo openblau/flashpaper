@@ -262,6 +262,7 @@ final class RootViewController: UIViewController {
         UserDefaults.standard.set(true, forKey: Constant.isOnboardingComplete)
         guard !isTransitioningPresentation else { return }
         if presentedViewController === onboarding {
+            Haptics.play(.success)
             isTransitioningPresentation = true
             onboarding.dismiss(animated: true) { [weak self] in
                 guard let self else { return }
