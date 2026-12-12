@@ -1,8 +1,8 @@
 // SearchContactsSection.swift
 // Copyright (c) 2020 Tapsnap, LLC
 
-import UIKit
+import Foundation
 
-enum SearchContactsSection: Int, CaseIterable {
+nonisolated enum SearchContactsSection: Int, CaseIterable, Hashable, Sendable {
     case friends
 }

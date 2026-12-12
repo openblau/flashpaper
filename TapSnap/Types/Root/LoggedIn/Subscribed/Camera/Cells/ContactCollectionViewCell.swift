@@ -18,10 +18,12 @@ final class ContactCollectionViewCell: UICollectionViewCell {
         let l = UILabel()
         l.translatesAutoresizingMaskIntoConstraints = false
         l.adjustsFontSizeToFitWidth = true
-        l.minimumScaleFactor = 0.4
+        l.minimumScaleFactor = 0.5
+        l.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        l.textColor = .white
         l.layer.shadowColor = UIColor.black.cgColor
         l.layer.shadowOffset = .zero
-        l.layer.shadowRadius = 1
+        l.layer.shadowRadius = 2
         l.layer.shadowOpacity = 1.0
         l.textAlignment = .center
         l.lineBreakMode = .byTruncatingTail
@@ -29,8 +31,7 @@ final class ContactCollectionViewCell: UICollectionViewCell {
     }()
 
     private var record: CKRecord?
-
-//    let zoom = UIPanGestureRecognizer(target: self, action: #selector(zoomCameraAction(_:)))
+    private var isRecordingFromCell = false
 
     // MARK: - Lifecycle
 
@@ -49,34 +50,27 @@ final class ContactCollectionViewCell: UICollectionViewCell {
         self.record = record
 
         if let avatarAsset = record[GroupKey.avatar] as? CKAsset,
-            let avatarURL = avatarAsset.fileURL,
-            let avatarData = try? Data(contentsOf: avatarURL),
-            let image = UIImage(data: avatarData) {
+           let avatarURL = avatarAsset.fileURL,
+           let avatarData = try? Data(contentsOf: avatarURL),
+           let image = UIImage(data: avatarData) {
+            contactImageView.contentMode = .scaleAspectFill
             contactImageView.image = image
         } else {
-            contactImageView.image = UIImage(systemName: "exclamationmark.triangle.fill")
+            contactImageView.contentMode = .center
+            contactImageView.image = UIImage(
+                systemName: "person.2.fill",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .regular)
+            )
         }
 
-        if let title = record[GroupKey.name] as? String {
-//            let userCount = record[GroupKey.userCount] as? Int ?? 1
-            let attributedString = NSMutableAttributedString()
-//            switch userCount {
-//            case 1 ... 50:
-//                let imageAttachment = NSTextAttachment()
-//                imageAttachment.image = UIImage(systemName: "\(userCount).circle.fill",
-//                                                withConfiguration: UIImage.SymbolConfiguration(scale: .small))?
-//                    .withTintColor(.label, renderingMode: .alwaysTemplate)
-//                attributedString.append(NSAttributedString(attachment: imageAttachment))
-//            default: break
-//            }
-            attributedString.append(NSAttributedString(string: "\(title)"))
-            contactTitleLabel.attributedText = attributedString
-        }
+        contactTitleLabel.text = record[GroupKey.name] as? String
     }
 
     override func prepareForReuse() {
         super.prepareForReuse()
         contactImageView.image = nil
+        contactTitleLabel.text = nil
+        isRecordingFromCell = false
     }
 
     // MARK: - Actions
@@ -84,30 +78,35 @@ final class ContactCollectionViewCell: UICollectionViewCell {
     @objc func handleVideoAction(_ recognizer: UILongPressGestureRecognizer) {
         switch recognizer.state {
         case .began:
+            guard let record else { return }
+            isRecordingFromCell = true
             Current.cloudKitSelectedGroupSubject.send(record)
             Current.mediaActionSubject.send(.captureVideoStart)
-        case .ended:
-            guard !(Current.mediaActionSubject.value == .captureVideoEnd) else { return }
+        case .ended, .cancelled, .failed:
+            guard isRecordingFromCell else { return }
+            isRecordingFromCell = false
+            guard Current.mediaActionSubject.value == .captureVideoStart else { return }
             Current.mediaActionSubject.send(.captureVideoEnd)
-        default: break
+        default:
+            break
         }
     }
 
     @objc func handlePhotoAction(_ recognizer: UITapGestureRecognizer) {
-        switch recognizer.state {
-        case .ended:
-            Current.cloudKitSelectedGroupSubject.send(record)
-            Current.mediaActionSubject.send(.capturePhoto)
-        default: break
+        guard recognizer.state == .ended,
+              let record,
+              Current.mediaActionSubject.value != .captureVideoStart else {
+            return
         }
+        Current.cloudKitSelectedGroupSubject.send(record)
+        Current.mediaActionSubject.send(.capturePhoto)
     }
 
     @objc private func zoomCameraAction(_ recognizer: UIPanGestureRecognizer) {
-        switch recognizer.state {
-        case .changed:
-            let velocity = recognizer.velocity(in: contentView)
+        guard isRecordingFromCell, recognizer.state == .changed else { return }
+        let velocity = recognizer.velocity(in: contentView)
+        if abs(velocity.y) > abs(velocity.x) {
             Current.zoomVeloictySubject.send(velocity)
-        default: break
         }
     }
 }
@@ -115,7 +114,7 @@ final class ContactCollectionViewCell: UICollectionViewCell {
 // MARK: - ViewBootstrappable
 
 extension ContactCollectionViewCell: ViewBootstrappable {
-    internal func configureViews() {
+    func configureViews() {
         contentView.addSubview(contactImageView)
         contactImageView.topAnchor.constraint(equalTo: contentView.topAnchor).isActive = true
         contactImageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor).isActive = true
@@ -123,14 +122,15 @@ extension ContactCollectionViewCell: ViewBootstrappable {
         contactImageView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor).isActive = true
 
         contentView.addSubview(contactTitleLabel)
-        contactTitleLabel.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        contactTitleLabel.heightAnchor.constraint(equalToConstant: 18).isActive = true
         contactTitleLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4).isActive = true
-        contactTitleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor).isActive = true
-        contactTitleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor).isActive = true
+        contactTitleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 4).isActive = true
+        contactTitleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -4).isActive = true
     }
 
     func configureGestureRecoginzers() {
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleVideoAction(_:)))
+        longPress.minimumPressDuration = 0.35
         longPress.delegate = self
         contentView.addGestureRecognizer(longPress)
 

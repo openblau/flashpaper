@@ -11,8 +11,7 @@
 		DD02C776E10CF87F7623060B /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = CBB92E046CD027936FF1AB84 /* LaunchScreen.storyboard */; };
 		ED2222D52468D8BC0007D3EE /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = ED2222D42468D8BC0007D3EE /* Localizable.strings */; };
 		ED2222D72468DD6D0007D3EE /* Strings.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED2222D62468DD6D0007D3EE /* Strings.swift */; };
-		ED28B8412420987700B9C7A3 /* CloudKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = ED28B8402420987700B9C7A3 /* CloudKit.framework */; };
-		ED82F20E2468DF64005070E7 /* AppDelegate+SKRequestDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1862468DF63005070E7 /* AppDelegate+SKRequestDelegate.swift */; };
+		ED82F20E2468DF64005070F1 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1862468DF63005070F1 /* SceneDelegate.swift */; };
 		ED82F20F2468DF64005070E7 /* Constants.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1882468DF63005070E7 /* Constants.swift */; };
 		ED82F2102468DF64005070E7 /* KeyStoreError.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F18A2468DF63005070E7 /* KeyStoreError.swift */; };
 		ED82F2112468DF64005070E7 /* PublicKeyCryptography.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F18B2468DF63005070E7 /* PublicKeyCryptography.swift */; };
@@ -25,10 +24,10 @@
 		ED82F2182468DF64005070E7 /* CKContainer+Groups.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1942468DF63005070E7 /* CKContainer+Groups.swift */; };
 		ED82F2192468DF64005070E7 /* CKContainer+Messages.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1952468DF63005070E7 /* CKContainer+Messages.swift */; };
 		ED82F21A2468DF64005070E7 /* CKContainer+PKI.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1962468DF63005070E7 /* CKContainer+PKI.swift */; };
+		951B93D76E414AA39BE6A6C7 /* PhotoLibraryAsset.swift in Sources */ = {isa = PBXBuildFile; fileRef = C47E663558EB4791860138B6 /* PhotoLibraryAsset.swift */; };
 		ED82F21B2468DF64005070E7 /* PlaybackMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1982468DF63005070E7 /* PlaybackMetadata.swift */; };
 		ED82F21C2468DF64005070E7 /* EXIFProperties.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1992468DF63005070E7 /* EXIFProperties.swift */; };
 		ED82F21D2468DF64005070E7 /* CloudKitKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F19A2468DF63005070E7 /* CloudKitKeys.swift */; };
-		ED82F21E2468DF64005070E7 /* SKPaymentTransactionState+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F19C2468DF63005070E7 /* SKPaymentTransactionState+Extensions.swift */; };
 		ED82F21F2468DF64005070E7 /* CAAnimationGroup+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F19D2468DF63005070E7 /* CAAnimationGroup+Extensions.swift */; };
 		ED82F2202468DF64005070E7 /* OSLog+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F19E2468DF63005070E7 /* OSLog+Extensions.swift */; };
 		ED82F2212468DF64005070E7 /* CKRecord+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F19F2468DF63005070E7 /* CKRecord+Extensions.swift */; };
@@ -39,7 +38,6 @@
 		ED82F2262468DF64005070E7 /* UIImage+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1A42468DF63005070E7 /* UIImage+Extensions.swift */; };
 		ED82F2272468DF64005070E7 /* AVAssetTrack+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1A52468DF63005070E7 /* AVAssetTrack+Extensions.swift */; };
 		ED82F2282468DF64005070E7 /* UINavigationBar+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1A62468DF63005070E7 /* UINavigationBar+Extensions.swift */; };
-		ED82F2292468DF64005070E7 /* CLLocationManager+Combine.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1A72468DF63005070E7 /* CLLocationManager+Combine.swift */; };
 		ED82F22B2468DF64005070E7 /* SensorVisualizerWindow+Touch.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1A92468DF63005070E7 /* SensorVisualizerWindow+Touch.swift */; };
 		ED82F22C2468DF64005070E7 /* EXIFData+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1AA2468DF63005070E7 /* EXIFData+Extensions.swift */; };
 		ED82F22D2468DF64005070E7 /* UITableViewCell+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1AB2468DF63005070E7 /* UITableViewCell+Extensions.swift */; };
@@ -49,6 +47,7 @@
 		ED82F2312468DF64005070E7 /* CKContainer+UICloudSharingControllerDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1AF2468DF63005070E7 /* CKContainer+UICloudSharingControllerDelegate.swift */; };
 		ED82F2322468DF64005070E7 /* EmptyDataView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B02468DF63005070E7 /* EmptyDataView.swift */; };
 		ED82F2332468DF64005070E7 /* Reachability.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B22468DF63005070E7 /* Reachability.swift */; };
+		BB2026000000000000000003 /* ProximityPairingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB2026000000000000000002 /* ProximityPairingSession.swift */; };
 		ED82F2342468DF64005070E7 /* Formatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B32468DF63005070E7 /* Formatter.swift */; };
 		ED82F2352468DF64005070E7 /* World.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B42468DF63005070E7 /* World.swift */; };
 		ED82F2362468DF64005070E7 /* ViewBootstrappable.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B62468DF63005070E7 /* ViewBootstrappable.swift */; };
@@ -59,6 +58,7 @@
 		ED82F23B2468DF64005070E7 /* RootViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BC2468DF64005070E7 /* RootViewController.swift */; };
 		ED82F23C2468DF64005070E7 /* LoggedOutViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BE2468DF64005070E7 /* LoggedOutViewController.swift */; };
 		ED82F23D2468DF64005070E7 /* OnboardingViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */; };
+		820DA54C317E84A300DDBD4B /* OnboardingPhotoStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = 820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */; };
 		ED82F23E2468DF64005070E7 /* LoggedInViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C12468DF64005070E7 /* LoggedInViewController.swift */; };
 		ED82F23F2468DF64005070E7 /* SubscriptionValueViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C32468DF64005070E7 /* SubscriptionValueViewController.swift */; };
 		ED82F2402468DF64005070E7 /* SubscriptionViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C42468DF64005070E7 /* SubscriptionViewController.swift */; };
@@ -92,10 +92,11 @@
 		ED82F25C2468DF64005070E7 /* SearchContactsTableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1E92468DF64005070E7 /* SearchContactsTableView.swift */; };
 		ED82F25D2468DF64005070E7 /* PlaybackViewController+MKMapViewDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1EB2468DF64005070E7 /* PlaybackViewController+MKMapViewDelegate.swift */; };
 		ED82F25E2468DF64005070E7 /* PlaybackViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1EC2468DF64005070E7 /* PlaybackViewController.swift */; };
+		AF76DDC069A94D1C8D04A2DF /* PlaybackCardStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4696002F8D0843F6AFA2C20B /* PlaybackCardStack.swift */; };
 		ED82F25F2468DF64005070E7 /* PlayerLooper.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1EE2468DF64005070E7 /* PlayerLooper.swift */; };
 		ED82F2602468DF64005070E7 /* CurrentSongView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1EF2468DF64005070E7 /* CurrentSongView.swift */; };
 		ED82F2612468DF64005070E7 /* MapViewOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1F02468DF64005070E7 /* MapViewOverlay.swift */; };
-		ED82F2622468DF64005070E7 /* SavedTapsViewController+UISearchResultsUpdating.swift.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1F32468DF64005070E7 /* SavedTapsViewController+UISearchResultsUpdating.swift.swift */; };
+		ED82F2622468DF64005070E7 /* SavedTapsViewController+UISearchResultsUpdating.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1F32468DF64005070E7 /* SavedTapsViewController+UISearchResultsUpdating.swift */; };
 		ED82F2632468DF64005070E7 /* SavedTapsViewController+UISearchBarDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1F42468DF64005070E7 /* SavedTapsViewController+UISearchBarDelegate.swift */; };
 		ED82F2642468DF64005070E7 /* SavedTapsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1F52468DF64005070E7 /* SavedTapsViewController.swift */; };
 		ED82F2652468DF64005070E7 /* SavedTapsViewController+UISearchControllerDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1F62468DF64005070E7 /* SavedTapsViewController+UISearchControllerDelegate.swift */; };
@@ -108,6 +109,7 @@
 		ED82F26C2468DF64005070E7 /* MyGroupsDiffableDataSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2012468DF64005070E7 /* MyGroupsDiffableDataSource.swift */; };
 		ED82F26D2468DF64005070E7 /* RenameGroupViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2032468DF64005070E7 /* RenameGroupViewController.swift */; };
 		ED82F26E2468DF64005070E7 /* NewGroupViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2042468DF64005070E7 /* NewGroupViewController.swift */; };
+		BB2026000000000000000005 /* ProximityPairingViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB2026000000000000000004 /* ProximityPairingViewController.swift */; };
 		ED82F26F2468DF64005070E7 /* DeleteGroupViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2052468DF64005070E7 /* DeleteGroupViewController.swift */; };
 		ED82F2702468DF64005070E7 /* MyGroupsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2062468DF64005070E7 /* MyGroupsViewController.swift */; };
 		ED82F2712468DF64005070E7 /* MyGorupsCollectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2082468DF64005070E7 /* MyGorupsCollectionView.swift */; };
@@ -117,7 +119,18 @@
 		ED82F2752468DF64005070E7 /* MenuViewController+UITableViewDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F20D2468DF64005070E7 /* MenuViewController+UITableViewDelegate.swift */; };
 		EDBDACC1247DD6F500A3F4F1 /* GroupHeaderCollectionReusableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDBDACC0247DD6F500A3F4F1 /* GroupHeaderCollectionReusableView.swift */; };
 		EDBDACC3247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDBDACC2247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift */; };
+		AA1122334455667788990001 /* TapsnapTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1122334455667788990002 /* TapsnapTests.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		AA1122334455667788990003 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = D0BD78D46161BCEF6F917A8C /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9495FDBD704DC879B6B218A9;
+			remoteInfo = Tapsnap;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
 		1C91A7E84958BFD9517292B6 /* Tapsnap.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Tapsnap.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -125,10 +138,11 @@
 		4D03047C2E3CD982E5D1E38E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		880AA06728253910B5D1F81A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		9E7383D01AD2CD3DC33CB3E2 /* Tapsnap.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Tapsnap.entitlements; sourceTree = "<group>"; };
-		ED2222D42468D8BC0007D3EE /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = Tapsnap/Resources/Localizable.strings; sourceTree = SOURCE_ROOT; };
-		ED2222D62468DD6D0007D3EE /* Strings.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; name = Strings.swift; path = Tapsnap/Generated/Strings.swift; sourceTree = SOURCE_ROOT; };
-		ED28B8402420987700B9C7A3 /* CloudKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CloudKit.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS13.2.sdk/System/Library/Frameworks/CloudKit.framework; sourceTree = DEVELOPER_DIR; };
-		ED82F1862468DF63005070E7 /* AppDelegate+SKRequestDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "AppDelegate+SKRequestDelegate.swift"; sourceTree = "<group>"; };
+		ED2222D42468D8BC0007D3EE /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = TapSnap/Resources/Localizable.strings; sourceTree = SOURCE_ROOT; };
+		ED2222D62468DD6D0007D3EE /* Strings.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; name = Strings.swift; path = TapSnap/Generated/Strings.swift; sourceTree = SOURCE_ROOT; };
+		ED82F1862468DF63005070F1 /* SceneDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
+		AA1122334455667788990002 /* TapsnapTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = TapsnapTests.swift; sourceTree = "<group>"; };
+		AA1122334455667788990004 /* TapsnapTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = TapsnapTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		ED82F1882468DF63005070E7 /* Constants.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Constants.swift; sourceTree = "<group>"; };
 		ED82F18A2468DF63005070E7 /* KeyStoreError.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = KeyStoreError.swift; sourceTree = "<group>"; };
 		ED82F18B2468DF63005070E7 /* PublicKeyCryptography.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PublicKeyCryptography.swift; sourceTree = "<group>"; };
@@ -141,10 +155,10 @@
 		ED82F1942468DF63005070E7 /* CKContainer+Groups.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CKContainer+Groups.swift"; sourceTree = "<group>"; };
 		ED82F1952468DF63005070E7 /* CKContainer+Messages.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CKContainer+Messages.swift"; sourceTree = "<group>"; };
 		ED82F1962468DF63005070E7 /* CKContainer+PKI.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CKContainer+PKI.swift"; sourceTree = "<group>"; };
+		C47E663558EB4791860138B6 /* PhotoLibraryAsset.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PhotoLibraryAsset.swift; sourceTree = "<group>"; };
 		ED82F1982468DF63005070E7 /* PlaybackMetadata.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PlaybackMetadata.swift; sourceTree = "<group>"; };
 		ED82F1992468DF63005070E7 /* EXIFProperties.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EXIFProperties.swift; sourceTree = "<group>"; };
 		ED82F19A2468DF63005070E7 /* CloudKitKeys.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CloudKitKeys.swift; sourceTree = "<group>"; };
-		ED82F19C2468DF63005070E7 /* SKPaymentTransactionState+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "SKPaymentTransactionState+Extensions.swift"; sourceTree = "<group>"; };
 		ED82F19D2468DF63005070E7 /* CAAnimationGroup+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CAAnimationGroup+Extensions.swift"; sourceTree = "<group>"; };
 		ED82F19E2468DF63005070E7 /* OSLog+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "OSLog+Extensions.swift"; sourceTree = "<group>"; };
 		ED82F19F2468DF63005070E7 /* CKRecord+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CKRecord+Extensions.swift"; sourceTree = "<group>"; };
@@ -155,7 +169,6 @@
 		ED82F1A42468DF63005070E7 /* UIImage+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "UIImage+Extensions.swift"; sourceTree = "<group>"; };
 		ED82F1A52468DF63005070E7 /* AVAssetTrack+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "AVAssetTrack+Extensions.swift"; sourceTree = "<group>"; };
 		ED82F1A62468DF63005070E7 /* UINavigationBar+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "UINavigationBar+Extensions.swift"; sourceTree = "<group>"; };
-		ED82F1A72468DF63005070E7 /* CLLocationManager+Combine.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CLLocationManager+Combine.swift"; sourceTree = "<group>"; };
 		ED82F1A92468DF63005070E7 /* SensorVisualizerWindow+Touch.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "SensorVisualizerWindow+Touch.swift"; sourceTree = "<group>"; };
 		ED82F1AA2468DF63005070E7 /* EXIFData+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "EXIFData+Extensions.swift"; sourceTree = "<group>"; };
 		ED82F1AB2468DF63005070E7 /* UITableViewCell+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "UITableViewCell+Extensions.swift"; sourceTree = "<group>"; };
@@ -165,6 +178,7 @@
 		ED82F1AF2468DF63005070E7 /* CKContainer+UICloudSharingControllerDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CKContainer+UICloudSharingControllerDelegate.swift"; sourceTree = "<group>"; };
 		ED82F1B02468DF63005070E7 /* EmptyDataView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EmptyDataView.swift; sourceTree = "<group>"; };
 		ED82F1B22468DF63005070E7 /* Reachability.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Reachability.swift; sourceTree = "<group>"; };
+		BB2026000000000000000002 /* ProximityPairingSession.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProximityPairingSession.swift; sourceTree = "<group>"; };
 		ED82F1B32468DF63005070E7 /* Formatter.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Formatter.swift; sourceTree = "<group>"; };
 		ED82F1B42468DF63005070E7 /* World.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = World.swift; sourceTree = "<group>"; };
 		ED82F1B62468DF63005070E7 /* ViewBootstrappable.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ViewBootstrappable.swift; sourceTree = "<group>"; };
@@ -175,6 +189,7 @@
 		ED82F1BC2468DF64005070E7 /* RootViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RootViewController.swift; sourceTree = "<group>"; };
 		ED82F1BE2468DF64005070E7 /* LoggedOutViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LoggedOutViewController.swift; sourceTree = "<group>"; };
 		ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnboardingViewController.swift; sourceTree = "<group>"; };
+		820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnboardingPhotoStack.swift; sourceTree = "<group>"; };
 		ED82F1C12468DF64005070E7 /* LoggedInViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LoggedInViewController.swift; sourceTree = "<group>"; };
 		ED82F1C32468DF64005070E7 /* SubscriptionValueViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SubscriptionValueViewController.swift; sourceTree = "<group>"; };
 		ED82F1C42468DF64005070E7 /* SubscriptionViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SubscriptionViewController.swift; sourceTree = "<group>"; };
@@ -208,10 +223,11 @@
 		ED82F1E92468DF64005070E7 /* SearchContactsTableView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SearchContactsTableView.swift; sourceTree = "<group>"; };
 		ED82F1EB2468DF64005070E7 /* PlaybackViewController+MKMapViewDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "PlaybackViewController+MKMapViewDelegate.swift"; sourceTree = "<group>"; };
 		ED82F1EC2468DF64005070E7 /* PlaybackViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PlaybackViewController.swift; sourceTree = "<group>"; };
+		4696002F8D0843F6AFA2C20B /* PlaybackCardStack.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PlaybackCardStack.swift; sourceTree = "<group>"; };
 		ED82F1EE2468DF64005070E7 /* PlayerLooper.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PlayerLooper.swift; sourceTree = "<group>"; };
 		ED82F1EF2468DF64005070E7 /* CurrentSongView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CurrentSongView.swift; sourceTree = "<group>"; };
 		ED82F1F02468DF64005070E7 /* MapViewOverlay.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MapViewOverlay.swift; sourceTree = "<group>"; };
-		ED82F1F32468DF64005070E7 /* SavedTapsViewController+UISearchResultsUpdating.swift.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "SavedTapsViewController+UISearchResultsUpdating.swift.swift"; sourceTree = "<group>"; };
+		ED82F1F32468DF64005070E7 /* SavedTapsViewController+UISearchResultsUpdating.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "SavedTapsViewController+UISearchResultsUpdating.swift"; sourceTree = "<group>"; };
 		ED82F1F42468DF64005070E7 /* SavedTapsViewController+UISearchBarDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "SavedTapsViewController+UISearchBarDelegate.swift"; sourceTree = "<group>"; };
 		ED82F1F52468DF64005070E7 /* SavedTapsViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SavedTapsViewController.swift; sourceTree = "<group>"; };
 		ED82F1F62468DF64005070E7 /* SavedTapsViewController+UISearchControllerDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "SavedTapsViewController+UISearchControllerDelegate.swift"; sourceTree = "<group>"; };
@@ -224,6 +240,7 @@
 		ED82F2012468DF64005070E7 /* MyGroupsDiffableDataSource.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MyGroupsDiffableDataSource.swift; sourceTree = "<group>"; };
 		ED82F2032468DF64005070E7 /* RenameGroupViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RenameGroupViewController.swift; sourceTree = "<group>"; };
 		ED82F2042468DF64005070E7 /* NewGroupViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = NewGroupViewController.swift; sourceTree = "<group>"; };
+		BB2026000000000000000004 /* ProximityPairingViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProximityPairingViewController.swift; sourceTree = "<group>"; };
 		ED82F2052468DF64005070E7 /* DeleteGroupViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DeleteGroupViewController.swift; sourceTree = "<group>"; };
 		ED82F2062468DF64005070E7 /* MyGroupsViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MyGroupsViewController.swift; sourceTree = "<group>"; };
 		ED82F2082468DF64005070E7 /* MyGorupsCollectionView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MyGorupsCollectionView.swift; sourceTree = "<group>"; };
@@ -240,14 +257,20 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				ED28B8412420987700B9C7A3 /* CloudKit.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA1122334455667788990005 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
-		5A6F49659D49014364C59390 /* Tapsnap */ = {
+		5A6F49659D49014364C59390 /* TapSnap */ = {
 			isa = PBXGroup;
 			children = (
 				ED2222D32468D8520007D3EE /* Resources */,
@@ -255,13 +278,22 @@
 				ED2222D12468D8420007D3EE /* Types */,
 				ED2222D02468D7FA0007D3EE /* Generated */,
 			);
-			path = Tapsnap;
+			path = TapSnap;
+			sourceTree = "<group>";
+		};
+		AA1122334455667788990006 /* TapsnapTests */ = {
+			isa = PBXGroup;
+			children = (
+				AA1122334455667788990002 /* TapsnapTests.swift */,
+			);
+			path = TapsnapTests;
 			sourceTree = "<group>";
 		};
 		6803BFD8A97340E540815774 = {
 			isa = PBXGroup;
 			children = (
-				5A6F49659D49014364C59390 /* Tapsnap */,
+				5A6F49659D49014364C59390 /* TapSnap */,
+				AA1122334455667788990006 /* TapsnapTests */,
 				832B0EE083BC0F4BCBBF460A /* Products */,
 				ED28B83F2420987700B9C7A3 /* Frameworks */,
 			);
@@ -271,6 +303,7 @@
 			isa = PBXGroup;
 			children = (
 				1C91A7E84958BFD9517292B6 /* Tapsnap.app */,
+				AA1122334455667788990004 /* TapsnapTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -287,9 +320,9 @@
 			isa = PBXGroup;
 			children = (
 				ED82F1B92468DF64005070E7 /* AppDelegate.swift */,
+				ED82F1862468DF63005070F1 /* SceneDelegate.swift */,
 				ED82F1B72468DF63005070E7 /* AppDelegate+CLLocationManagerDelegate.swift */,
 				ED82F1B82468DF64005070E7 /* AppDelegate+SKPaymentTransactionObserver.swift */,
-				ED82F1862468DF63005070E7 /* AppDelegate+SKRequestDelegate.swift */,
 				ED82F1BA2468DF64005070E7 /* AppDelegate+UNUserNotificationCenterDelegate.swift */,
 				ED82F1BB2468DF64005070E7 /* Root */,
 				ED82F1872468DF63005070E7 /* World */,
@@ -319,7 +352,6 @@
 		ED28B83F2420987700B9C7A3 /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
-				ED28B8402420987700B9C7A3 /* CloudKit.framework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -335,6 +367,7 @@
 				ED82F19B2468DF63005070E7 /* Extensions */,
 				ED82F1B02468DF63005070E7 /* EmptyDataView.swift */,
 				ED82F1B12468DF63005070E7 /* Reachability */,
+				BB2026000000000000000001 /* Pairing */,
 				ED82F1B32468DF63005070E7 /* Formatter.swift */,
 				ED82F1B42468DF63005070E7 /* World.swift */,
 				ED82F1B52468DF63005070E7 /* Protocols */,
@@ -377,6 +410,7 @@
 		ED82F1972468DF63005070E7 /* Models */ = {
 			isa = PBXGroup;
 			children = (
+				C47E663558EB4791860138B6 /* PhotoLibraryAsset.swift */,
 				ED82F1982468DF63005070E7 /* PlaybackMetadata.swift */,
 				ED82F1992468DF63005070E7 /* EXIFProperties.swift */,
 				ED82F19A2468DF63005070E7 /* CloudKitKeys.swift */,
@@ -387,7 +421,6 @@
 		ED82F19B2468DF63005070E7 /* Extensions */ = {
 			isa = PBXGroup;
 			children = (
-				ED82F19C2468DF63005070E7 /* SKPaymentTransactionState+Extensions.swift */,
 				ED82F19D2468DF63005070E7 /* CAAnimationGroup+Extensions.swift */,
 				ED82F19E2468DF63005070E7 /* OSLog+Extensions.swift */,
 				ED82F19F2468DF63005070E7 /* CKRecord+Extensions.swift */,
@@ -398,7 +431,6 @@
 				ED82F1A42468DF63005070E7 /* UIImage+Extensions.swift */,
 				ED82F1A52468DF63005070E7 /* AVAssetTrack+Extensions.swift */,
 				ED82F1A62468DF63005070E7 /* UINavigationBar+Extensions.swift */,
-				ED82F1A72468DF63005070E7 /* CLLocationManager+Combine.swift */,
 				ED82F1A92468DF63005070E7 /* SensorVisualizerWindow+Touch.swift */,
 				ED82F1AA2468DF63005070E7 /* EXIFData+Extensions.swift */,
 				ED82F1AB2468DF63005070E7 /* UITableViewCell+Extensions.swift */,
@@ -419,6 +451,14 @@
 			path = Reachability;
 			sourceTree = "<group>";
 		};
+		BB2026000000000000000001 /* Pairing */ = {
+			isa = PBXGroup;
+			children = (
+				BB2026000000000000000002 /* ProximityPairingSession.swift */,
+			);
+			path = Pairing;
+			sourceTree = "<group>";
+		};
 		ED82F1B52468DF63005070E7 /* Protocols */ = {
 			isa = PBXGroup;
 			children = (
@@ -433,6 +473,7 @@
 				ED82F1BC2468DF64005070E7 /* RootViewController.swift */,
 				ED82F1BD2468DF64005070E7 /* LoggedOut */,
 				ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */,
+				820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */,
 				ED82F1C02468DF64005070E7 /* LoggedIn */,
 			);
 			path = Root;
@@ -580,6 +621,7 @@
 		ED82F1ED2468DF64005070E7 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				4696002F8D0843F6AFA2C20B /* PlaybackCardStack.swift */,
 				ED82F1EE2468DF64005070E7 /* PlayerLooper.swift */,
 				ED82F1EF2468DF64005070E7 /* CurrentSongView.swift */,
 				ED82F1F02468DF64005070E7 /* MapViewOverlay.swift */,
@@ -605,7 +647,7 @@
 		ED82F1F22468DF64005070E7 /* Saved */ = {
 			isa = PBXGroup;
 			children = (
-				ED82F1F32468DF64005070E7 /* SavedTapsViewController+UISearchResultsUpdating.swift.swift */,
+				ED82F1F32468DF64005070E7 /* SavedTapsViewController+UISearchResultsUpdating.swift */,
 				ED82F1F42468DF64005070E7 /* SavedTapsViewController+UISearchBarDelegate.swift */,
 				ED82F1F52468DF64005070E7 /* SavedTapsViewController.swift */,
 				ED82F1F62468DF64005070E7 /* SavedTapsViewController+UISearchControllerDelegate.swift */,
@@ -658,6 +700,7 @@
 				ED82F2032468DF64005070E7 /* RenameGroupViewController.swift */,
 				ED82F2042468DF64005070E7 /* NewGroupViewController.swift */,
 				ED82F2052468DF64005070E7 /* DeleteGroupViewController.swift */,
+				BB2026000000000000000004 /* ProximityPairingViewController.swift */,
 			);
 			path = Controller;
 			sourceTree = "<group>";
@@ -708,16 +751,44 @@
 			productReference = 1C91A7E84958BFD9517292B6 /* Tapsnap.app */;
 			productType = "com.apple.product-type.application";
 		};
+		D714C02D509E7AC733447861 /* TapsnapTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA1122334455667788990007 /* Build configuration list for PBXNativeTarget "TapsnapTests" */;
+			buildPhases = (
+				AA1122334455667788990008 /* Sources */,
+				AA1122334455667788990005 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AA1122334455667788990009 /* PBXTargetDependency */,
+			);
+			name = TapsnapTests;
+			packageProductDependencies = (
+			);
+			productName = TapsnapTests;
+			productReference = AA1122334455667788990004 /* TapsnapTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
 		D0BD78D46161BCEF6F917A8C /* Project object */ = {
 			isa = PBXProject;
 			attributes = {
-				LastUpgradeCheck = 1020;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = {
+					9495FDBD704DC879B6B218A9 = {
+						ProvisioningStyle = Automatic;
+					};
+					D714C02D509E7AC733447861 = {
+						ProvisioningStyle = Automatic;
+						TestTargetID = 9495FDBD704DC879B6B218A9;
+					};
+				};
 			};
 			buildConfigurationList = 3F19EA590F165979C250B682 /* Build configuration list for PBXProject "Tapsnap" */;
-			compatibilityVersion = "Xcode 10.0";
+			compatibilityVersion = "Xcode 15.0";
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -731,6 +802,7 @@
 			projectRoot = "";
 			targets = (
 				9495FDBD704DC879B6B218A9 /* Tapsnap */,
+				D714C02D509E7AC733447861 /* TapsnapTests */,
 			);
 		};
 /* End PBXProject section */
@@ -761,6 +833,7 @@
 				ED82F23F2468DF64005070E7 /* SubscriptionValueViewController.swift in Sources */,
 				ED82F2522468DF64005070E7 /* RecordProgressView.swift in Sources */,
 				ED82F2742468DF64005070E7 /* MenuViewController.swift in Sources */,
+				951B93D76E414AA39BE6A6C7 /* PhotoLibraryAsset.swift in Sources */,
 				ED82F21B2468DF64005070E7 /* PlaybackMetadata.swift in Sources */,
 				ED82F26D2468DF64005070E7 /* RenameGroupViewController.swift in Sources */,
 				ED82F2442468DF64005070E7 /* ContactCollectionViewCell.swift in Sources */,
@@ -770,7 +843,7 @@
 				ED82F2372468DF64005070E7 /* AppDelegate+CLLocationManagerDelegate.swift in Sources */,
 				ED82F2582468DF64005070E7 /* SearchContactsValue.swift in Sources */,
 				ED82F2232468DF64005070E7 /* UILabel+Extension.swift in Sources */,
-				ED82F2622468DF64005070E7 /* SavedTapsViewController+UISearchResultsUpdating.swift.swift in Sources */,
+				ED82F2622468DF64005070E7 /* SavedTapsViewController+UISearchResultsUpdating.swift in Sources */,
 				ED82F2382468DF64005070E7 /* AppDelegate+SKPaymentTransactionObserver.swift in Sources */,
 				ED82F2662468DF64005070E7 /* MenuCellTableViewCell.swift in Sources */,
 				ED82F2402468DF64005070E7 /* SubscriptionViewController.swift in Sources */,
@@ -780,7 +853,7 @@
 				ED82F2312468DF64005070E7 /* CKContainer+UICloudSharingControllerDelegate.swift in Sources */,
 				ED82F2242468DF64005070E7 /* UIButton+Extension.swift in Sources */,
 				ED82F2212468DF64005070E7 /* CKRecord+Extensions.swift in Sources */,
-				ED82F20E2468DF64005070E7 /* AppDelegate+SKRequestDelegate.swift in Sources */,
+				ED82F20E2468DF64005070F1 /* SceneDelegate.swift in Sources */,
 				ED82F2252468DF64005070E7 /* MKPinAnnotationView+Extensions.swift in Sources */,
 				ED82F2752468DF64005070E7 /* MenuViewController+UITableViewDelegate.swift in Sources */,
 				ED82F2102468DF64005070E7 /* KeyStoreError.swift in Sources */,
@@ -811,9 +884,9 @@
 				ED82F2342468DF64005070E7 /* Formatter.swift in Sources */,
 				ED82F26C2468DF64005070E7 /* MyGroupsDiffableDataSource.swift in Sources */,
 				ED82F2182468DF64005070E7 /* CKContainer+Groups.swift in Sources */,
-				ED82F21E2468DF64005070E7 /* SKPaymentTransactionState+Extensions.swift in Sources */,
 				ED82F22F2468DF64005070E7 /* UNNotificationRequest+Extensions.swift in Sources */,
 				ED82F22C2468DF64005070E7 /* EXIFData+Extensions.swift in Sources */,
+				AF76DDC069A94D1C8D04A2DF /* PlaybackCardStack.swift in Sources */,
 				ED82F25F2468DF64005070E7 /* PlayerLooper.swift in Sources */,
 				ED82F26E2468DF64005070E7 /* NewGroupViewController.swift in Sources */,
 				ED82F2152468DF64005070E7 /* Aliases.swift in Sources */,
@@ -829,6 +902,7 @@
 				ED82F21F2468DF64005070E7 /* CAAnimationGroup+Extensions.swift in Sources */,
 				ED82F24C2468DF64005070E7 /* KeyboardAccessoryView.swift in Sources */,
 				ED82F23D2468DF64005070E7 /* OnboardingViewController.swift in Sources */,
+				820DA54C317E84A300DDBD4B /* OnboardingPhotoStack.swift in Sources */,
 				ED82F2542468DF64005070E7 /* SearchContactsViewController+UISearchControllerDelegate.swift in Sources */,
 				ED82F2492468DF64005070E7 /* CameraViewController.swift in Sources */,
 				ED82F23B2468DF64005070E7 /* RootViewController.swift in Sources */,
@@ -851,18 +925,35 @@
 				EDBDACC1247DD6F500A3F4F1 /* GroupHeaderCollectionReusableView.swift in Sources */,
 				ED82F2142468DF64005070E7 /* SensorVisualizerWindow.swift in Sources */,
 				ED82F24B2468DF64005070E7 /* CameraOverlayView.swift in Sources */,
-				ED82F2292468DF64005070E7 /* CLLocationManager+Combine.swift in Sources */,
 				ED82F2642468DF64005070E7 /* SavedTapsViewController.swift in Sources */,
 				ED82F24D2468DF64005070E7 /* CameraPreviewView.swift in Sources */,
 				ED82F25B2468DF64005070E7 /* SearchContactsViewControllerDiffableDataSource.swift in Sources */,
 				ED82F24E2468DF64005070E7 /* ContactsCollectionView.swift in Sources */,
 				ED82F2432468DF64005070E7 /* NowPlayingPreviewTableViewCell.swift in Sources */,
 				ED82F2332468DF64005070E7 /* Reachability.swift in Sources */,
+				BB2026000000000000000003 /* ProximityPairingSession.swift in Sources */,
+				BB2026000000000000000005 /* ProximityPairingViewController.swift in Sources */,
 				EDBDACC3247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AA1122334455667788990008 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1122334455667788990001 /* TapsnapTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AA1122334455667788990009 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9495FDBD704DC879B6B218A9 /* Tapsnap */;
+			targetProxy = AA1122334455667788990003 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin PBXVariantGroup section */
 		CBB92E046CD027936FF1AB84 /* LaunchScreen.storyboard */ = {
@@ -880,19 +971,23 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = Tapsnap/SupportingFiles/Tapsnap.entitlements;
-				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_ENTITLEMENTS = TapSnap/SupportingFiles/Tapsnap.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 18;
-				DEVELOPMENT_TEAM = 5WSA243UP9;
-				INFOPLIST_FILE = Tapsnap/SupportingFiles/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				DEVELOPMENT_TEAM = K78G42H4U2;
+				INFOPLIST_FILE = TapSnap/SupportingFiles/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = app.tapsnap.tap;
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.joeblau.tapsnap;
 				SDKROOT = iphoneos;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
@@ -903,7 +998,7 @@
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
-				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
 				CLANG_CXX_LIBRARY = "libc++";
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
@@ -930,10 +1025,9 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				DEVELOPMENT_TEAM = K78G42H4U2;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
-				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
 				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
@@ -941,9 +1035,12 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
-				SWIFT_VERSION = 5.0;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_VERSION = 6.0;
 				VALIDATE_PRODUCT = YES;
 			};
 			name = Release;
@@ -954,7 +1051,7 @@
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
-				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
 				CLANG_CXX_LIBRARY = "libc++";
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
@@ -981,10 +1078,9 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = dwarf;
-				DEVELOPMENT_TEAM = K78G42H4U2;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
-				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_OPTIMIZATION_LEVEL = 0;
@@ -998,12 +1094,15 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				MTL_ENABLE_DEBUG_INFO = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 			};
 			name = Debug;
 		};
@@ -1011,20 +1110,68 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = Tapsnap/SupportingFiles/Tapsnap.entitlements;
-				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_ENTITLEMENTS = TapSnap/SupportingFiles/Tapsnap.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 18;
-				DEVELOPMENT_TEAM = 5WSA243UP9;
-				INFOPLIST_FILE = Tapsnap/SupportingFiles/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 13.0;
+				DEVELOPMENT_TEAM = K78G42H4U2;
+				INFOPLIST_FILE = TapSnap/SupportingFiles/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = app.tapsnap.tap;
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.joeblau.tapsnap;
 				SDKROOT = iphoneos;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		AA112233445566778899000A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = K78G42H4U2;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.joeblau.tapsnap.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Tapsnap.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Tapsnap";
+			};
+			name = Debug;
+		};
+		AA112233445566778899000B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = K78G42H4U2;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.joeblau.tapsnap.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Tapsnap.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Tapsnap";
 			};
 			name = Release;
 		};
@@ -1047,7 +1194,16 @@
 				B9C2655109C111E376DE9EA2 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = "";
+			defaultConfigurationName = Release;
+		};
+		AA1122334455667788990007 /* Build configuration list for PBXNativeTarget "TapsnapTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA112233445566778899000A /* Debug */,
+				AA112233445566778899000B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
 	};

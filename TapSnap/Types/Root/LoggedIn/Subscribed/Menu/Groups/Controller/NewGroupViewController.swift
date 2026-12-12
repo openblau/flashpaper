@@ -3,38 +3,33 @@
 
 import UIKit
 
-protocol NewGroupViewControllerDelegate: AnyObject {
-    func createNewGroup(with name: String)
-}
+enum NewGroupAlertFactory {
+    static func makeAlert(onCreate: @escaping (String) -> Void) -> UIAlertController {
+        let alert = UIAlertController(title: L10n.titleNewGroup,
+                                      message: L10n.bodyNewGroup,
+                                      preferredStyle: .alert)
 
-class NewGroupViewController: UIAlertController {
-    weak var delegate: NewGroupViewControllerDelegate?
-    lazy var cancelAction = UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in
-        // NO op
-    }
-
-    lazy var createAction = UIAlertAction(title: L10n.titleCreate, style: .default) { _ in
-        guard let groupName = self.textFields?.first?.text else { return }
-        self.delegate?.createNewGroup(with: groupName)
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-
-        addTextField()
-        textFields?.first?.placeholder = L10n.titleGroupName
-        textFields?.first?.clearButtonMode = .whileEditing
-        textFields?.first?.delegate = self
-
+        let createAction = UIAlertAction(title: L10n.titleCreate, style: .default) { _ in
+            guard let name = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else {
+                return
+            }
+            onCreate(name)
+        }
         createAction.isEnabled = false
 
-        addAction(cancelAction)
-        addAction(createAction)
-    }
-}
+        alert.addTextField { textField in
+            textField.placeholder = L10n.titleGroupName
+            textField.clearButtonMode = .whileEditing
+            textField.autocapitalizationType = .words
+            textField.addAction(UIAction { _ in
+                let text = textField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                createAction.isEnabled = !text.isEmpty
+            }, for: .editingChanged)
+        }
 
-extension NewGroupViewController: UITextFieldDelegate {
-    func textFieldDidChangeSelection(_ textField: UITextField) {
-        actions.first(where: { $0.title == "Create" })?.isEnabled = !(textField.text?.isEmpty ?? false)
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(createAction)
+        return alert
     }
 }

@@ -6,5 +6,7 @@ import UIKit
 extension SearchContactsViewController: UISearchResultsUpdating {
     func searchBar(_: UISearchBar, selectedScopeButtonIndexDidChange _: Int) {}
 
-    func updateSearchResults(for _: UISearchController) {}
+    func updateSearchResults(for searchController: UISearchController) {
+        applyFilter(query: searchController.searchBar.text ?? "")
+    }
 }

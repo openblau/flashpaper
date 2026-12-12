@@ -107,7 +107,7 @@
                                             <constraint firstAttribute="height" constant="56" id="4Rd-sz-CgH"/>
                                             <constraint firstAttribute="width" constant="56" id="pI4-qf-RKM"/>
                                         </constraints>
-                                        <state key="normal" image="camera.rotate" catalog="system"/>
+                                        <state key="normal" image="arrow.trianglehead.2.clockwise.rotate.90.camera" catalog="system"/>
                                     </button>
                                 </subviews>
                             </stackView>
@@ -128,7 +128,7 @@
                         <barButtonItem image="magnifyingglass" catalog="system" id="UPL-bP-YP1"/>
                     </toolbarItems>
                     <navigationItem key="navigationItem" id="Ld3-pp-pFm">
-                        <barButtonItem key="leftBarButtonItem" title="Item" image="line.horizontal.3" catalog="system" id="ILa-6f-ZXG"/>
+                        <barButtonItem key="leftBarButtonItem" title="Item" image="line.3.horizontal" catalog="system" id="ILa-6f-ZXG"/>
                     </navigationItem>
                     <simulatedNavigationBarMetrics key="simulatedTopBarMetrics" barStyle="black" translucent="NO" prompted="NO"/>
                     <simulatedToolbarMetrics key="simulatedBottomBarMetrics" barStyle="black" translucent="NO"/>
@@ -161,9 +161,9 @@
         </scene>
     </scenes>
     <resources>
-        <image name="camera.rotate" catalog="system" width="64" height="48"/>
+        <image name="arrow.trianglehead.2.clockwise.rotate.90.camera" catalog="system" width="64" height="48"/>
         <image name="keyboard" catalog="system" width="64" height="34"/>
-        <image name="line.horizontal.3" catalog="system" width="64" height="32"/>
+        <image name="line.3.horizontal" catalog="system" width="64" height="32"/>
         <image name="location" catalog="system" width="64" height="56"/>
         <image name="lock.slash" catalog="system" width="62" height="64"/>
         <image name="magnifyingglass" catalog="system" width="64" height="56"/>

@@ -7,12 +7,14 @@ import Combine
 import Contacts
 import CoreLocation
 import MapKit
+import os
 import UIKit
 
 final class PlaybackViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
     private let mediaCapture: MediaCapture
-    private let playbackMetadata: PlaybackMetadata?
+    private var playbackMetadata: PlaybackMetadata?
+    private var photoImageData: Data?
     var senderImage: UIImage?
 
     private lazy var backButton: UIBarButtonItem = {
@@ -54,39 +56,45 @@ final class PlaybackViewController: UIViewController {
     private lazy var currentSongView = CurrentSongView()
 
     private lazy var currentSongButton: UIBarButtonItem = {
-        let bbi = UIBarButtonItem(customView: currentSongView)
-        return bbi
+        UIBarButtonItem(customView: currentSongView)
     }()
 
-    private lazy var spacer: UIBarButtonItem = { UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: self, action: nil) }()
+    private lazy var spacer: UIBarButtonItem = {
+        UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
+    }()
 
     var isHearted: Bool = false {
         didSet {
-            switch isHearted {
-            case true:
+            if isHearted {
                 heartButton.image = UIImage(systemName: "heart.fill")
                 heartButton.tintColor = .systemPink
-            case false:
+            } else {
                 heartButton.image = UIImage(systemName: "heart")
                 heartButton.tintColor = .label
             }
         }
     }
 
+    private let card = UIView()
+    private let cardStack = PlaybackCardStack()
+
     private lazy var playerView: UIImageView = {
         let v = UIImageView()
         v.translatesAutoresizingMaskIntoConstraints = false
         v.contentMode = .scaleAspectFill
+        v.clipsToBounds = true
+        v.backgroundColor = .black
         return v
     }()
 
-    private lazy var mapCamera: MKMapCamera = { MKMapCamera() }()
+    private lazy var mapCamera = MKMapCamera()
 
     private lazy var mapViewContainer: UIImageView = {
         let v = UIImageView()
         v.translatesAutoresizingMaskIntoConstraints = false
         v.isUserInteractionEnabled = true
         v.contentMode = .scaleAspectFill
+        v.clipsToBounds = true
         return v
     }()
 
@@ -105,37 +113,26 @@ final class PlaybackViewController: UIViewController {
         return v
     }()
 
-    private lazy var mapOverlayView: MapViewOverlay = { MapViewOverlay() }()
+    private lazy var mapOverlayView = MapViewOverlay()
 
     var looper: PlayerLooper?
+    private var didDeleteAfterViewing = false
 
     // MARK: - Lifecycle
 
     init(messageURL: URL) {
-        guard let data = try? Data(contentsOf: messageURL) else { fatalError("invalid data") }
-
-        switch UIImage(data: data) {
-        case .some:
-            mediaCapture = MediaCapture.photo(messageURL)
+        if let data = try? Data(contentsOf: messageURL), CKContainer.isImageData(data) {
+            mediaCapture = .photo(messageURL)
+            photoImageData = data
             playbackMetadata = data.playbackMetadata
-        case .none:
-            mediaCapture = MediaCapture.movie(messageURL)
-            playbackMetadata = AVAsset(url: messageURL).metadata.playbackMetadta
+        } else {
+            mediaCapture = .movie(messageURL)
+            playbackMetadata = nil
         }
 
         super.init(nibName: nil, bundle: nil)
-
-        if let coverArt = playbackMetadata?.coverArt,
-            let artist = playbackMetadata?.artist,
-            let title = playbackMetadata?.title,
-            let songID = playbackMetadata?.songId {
-            currentSongView.configure(image: coverArt,
-                                      artist: artist,
-                                      title: title,
-                                      songID: songID)
-        }
     }
-    
+
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
@@ -147,83 +144,232 @@ final class PlaybackViewController: UIViewController {
         navigationController?.navigationBar.layer.shadowRadius = 3
         navigationController?.navigationBar.layer.shadowOpacity = 1
 
-        title = playbackMetadata?.author
         view.backgroundColor = .systemBackground
-        view.floatView()
 
         switch mediaCapture {
         case let .photo(url):
-            guard let data = try? Data(contentsOf: url) else { return }
-            playerView.image = UIImage(data: data)
+            if let data = photoImageData ?? (try? Data(contentsOf: url)) {
+                playerView.image = UIImage(data: data)
+            }
+            applyPlaybackMetadata(playbackMetadata)
         case let .movie(url):
+            currentSongView.isHidden = true
+            updateToolbar()
             looper = PlayerLooper(videoURL: url, loopCount: 0)
+            Task { [weak self] in
+                let asset = AVURLAsset(url: url)
+                let fallbackDate = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
+                let items = (try? await asset.load(.metadata)) ?? []
+                let loaded = await items.loadPlaybackMetadata(fallbackDate: fallbackDate)
+                guard let self else { return }
+                self.playbackMetadata = loaded
+                self.applyPlaybackMetadata(loaded)
+                self.refreshMapCamera(for: Current.mapDimensionSubject.value)
+
+                // Show a still while the next video is behind the active card.
+                if self.navigationController?.topViewController !== self {
+                    let generator = AVAssetImageGenerator(asset: asset)
+                    generator.appliesPreferredTrackTransform = true
+                    generator.maximumSize = CGSize(width: 1024, height: 1024)
+                    if let frame = try? await generator.image(at: .zero) {
+                        self.playerView.image = UIImage(cgImage: frame.image)
+                    }
+                }
+            }
         }
-        toolbarItems = [saveButton, spacer, currentSongButton, spacer, heartButton]
-        populateMapAndMapOverlay()
+
         bootstrap()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        let next = navigationController?.viewControllers.dropLast().last as? PlaybackViewController
+        next?.loadViewIfNeeded()
+        cardStack.show(card, over: next?.card)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        looper?.updateFrame(playerView.bounds)
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        switch mediaCapture {
-        case .photo: break
-        case .movie: looper?.start(in: playerView.layer)
+        if case .movie = mediaCapture {
+            looper?.start(in: playerView.layer)
         }
+        refreshMapCamera(for: Current.mapDimensionSubject.value)
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
 
-        mapView.removeOverlays(mapView.overlays)
-        mapView.removeAnnotations(mapView.annotations)
-        switch mediaCapture {
-        case let .photo(url):
-            try? FileManager.default.removeItem(at: url)
-        case let .movie(url):
-            try? FileManager.default.removeItem(at: url)
-            looper?.stop()
-        }
+        looper?.stop()
 
-        cancellables.forEach { cancellable in
-            cancellable.cancel()
+        let isClosing = isBeingDismissed || isMovingFromParent || (navigationController?.isBeingDismissed ?? false)
+        if isClosing {
+            removeViewedTap()
+            mapView.removeOverlays(mapView.overlays)
+            mapView.removeAnnotations(mapView.annotations)
+            cancellables.forEach { $0.cancel() }
         }
+    }
+
+    private func removeViewedTap() {
+        guard !didDeleteAfterViewing else { return }
+        didDeleteAfterViewing = true
+        switch mediaCapture {
+        case let .photo(url), let .movie(url):
+            try? FileManager.default.removeItem(at: url)
+        }
+        CKContainer.tapsnap.loadInbox()
     }
 
     // MARK: - Actions
 
     @objc func dismissAction() {
+        guard !cardStack.isAdvancing else { return }
+        removeViewedTap()
         Current.presentViewContollersSubject.send(.camera)
     }
-
-    @objc func groupSettingsAction() {}
 
     @objc func nextAction() {
-        guard self == navigationController?.viewControllers.first else {
-            navigationController?.popViewController(animated: true)
-            return
-        }
-        Current.presentViewContollersSubject.send(.camera)
+        cardStack.advance()
     }
 
-    @objc func saveTapAction() {}
+    private func advanceToNextTap() {
+        guard let navigationController, navigationController.topViewController === self,
+              !navigationController.isBeingDismissed else { return }
+        if navigationController.viewControllers.count > 1 {
+            navigationController.popViewController(animated: false)
+        } else {
+            removeViewedTap()
+            Current.presentViewContollersSubject.send(.camera)
+        }
+    }
+
+    @objc func saveTapAction() {
+        guard saveButton.isEnabled, !cardStack.isAdvancing else { return }
+        saveButton.isEnabled = false
+        Task {
+            do {
+                guard try await saveToPhotos() else {
+                    showSaveError("Allow Tapsnap to add photos and videos in Settings, then try again.")
+                    return
+                }
+                saveButton.image = UIImage(systemName: "checkmark.circle.fill")?.withTintColor(.systemGreen, renderingMode: .alwaysOriginal)
+                saveButton.accessibilityLabel = "Saved to Photos"
+            } catch {
+                AppLogger.photoLibrary.error("Failed saving received tap to Photos: \(error.localizedDescription, privacy: .public)")
+                showSaveError(error.localizedDescription)
+            }
+        }
+    }
+
+    private func showSaveError(_ message: String) {
+        saveButton.isEnabled = true
+        guard viewIfLoaded?.window != nil, !didDeleteAfterViewing, !cardStack.isAdvancing else { return }
+        let alert = UIAlertController(title: "Couldn’t Save to Photos", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
+    }
+
+    private func saveToPhotos() async throws -> Bool {
+        switch mediaCapture {
+        case let .photo(url):
+            let data = try photoImageData ?? Data(contentsOf: url)
+            return try await PhotoLibraryAsset.photo(data).save()
+        case let .movie(url):
+            // Keep the video available to Photos if the user advances during the save.
+            let temporaryURL = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+            try FileManager.default.linkItem(at: url, to: temporaryURL)
+            defer { try? FileManager.default.removeItem(at: temporaryURL) }
+            return try await PhotoLibraryAsset.video(temporaryURL).save()
+        }
+    }
 
     @objc func heartTapAction() {
         isHearted.toggle()
     }
 
-    private func populateMapAndMapOverlay() {
-        senderImage = playbackMetadata?.thumbnail
-        title = playbackMetadata?.group
+    private func updateToolbar() {
+        toolbarItems = currentSongView.isHidden
+            ? [saveButton, spacer, heartButton]
+            : [saveButton, spacer, currentSongButton, spacer, heartButton]
+    }
 
-        if let theirCoordinate = playbackMetadata?.location?.coordinate {
+    private func applyPlaybackMetadata(_ metadata: PlaybackMetadata?) {
+        senderImage = metadata?.thumbnail
+
+        title = [metadata?.author, metadata?.group].compactMap { $0 }
+            .filter { !$0.isEmpty && $0 != "-" }
+            .joined(separator: " · ")
+
+        if let artist = metadata?.artist,
+           let songTitle = metadata?.title,
+           let songID = metadata?.songId {
+            let art = metadata?.coverArt ?? UIImage(systemName: "music.note") ?? UIImage()
+            currentSongView.isHidden = false
+            currentSongView.configure(image: art, artist: artist, title: songTitle, songID: songID)
+        } else {
+            currentSongView.isHidden = true
+        }
+        updateToolbar()
+
+        mapView.removeAnnotations(mapView.annotations.filter { !($0 is MKUserLocation) })
+        if let theirCoordinate = metadata?.location?.coordinate {
             let annotation = MKPointAnnotation()
-            let coordiante = theirCoordinate
-            annotation.coordinate = coordiante
-            annotation.title = playbackMetadata?.author
+            annotation.coordinate = theirCoordinate
+            annotation.title = metadata?.author
             mapView.addAnnotation(annotation)
         }
 
-        mapOverlayView.configure(playbackMetadata: playbackMetadata)
+        mapOverlayView.configure(playbackMetadata: metadata)
+    }
+
+    private func refreshMapCamera(for dimension: MapDimension) {
+        guard let coordinate = mapView.annotations
+            .first(where: { !($0 is MKUserLocation) })?
+            .coordinate ?? Current.currentLocationSubject.value?.coordinate else {
+            return
+        }
+
+        mapCamera.centerCoordinate = coordinate
+
+        switch dimension {
+        case .two:
+            mapView.mapType = .mutedStandard
+            mapCamera.pitch = 0
+            mapCamera.centerCoordinateDistance = 1000
+            mapCamera.heading = 0
+        case .three:
+            mapView.mapType = .satelliteFlyover
+            mapCamera.pitch = 45
+            mapCamera.centerCoordinateDistance = 1000
+            mapCamera.heading = 45
+        }
+
+        updateMapSnapshot()
+    }
+
+    private func updateMapSnapshot() {
+        UIView.animate(withDuration: 0.5, animations: {
+            self.mapView.camera = self.mapCamera
+        }) { [weak self] completed in
+            guard completed, let self else { return }
+            let size = self.mapView.frame.size
+            guard size.width > 0, size.height > 0 else { return }
+
+            let options = MKMapSnapshotter.Options()
+            options.camera = self.mapCamera
+            options.scale = max(1.0, self.traitCollection.displayScale)
+            options.size = size
+
+            let snapshotter = MKMapSnapshotter(options: options)
+            snapshotter.start { [weak self] snapshot, _ in
+                self?.mapViewContainer.image = snapshot?.image
+            }
+        }
     }
 }
 
@@ -232,17 +378,31 @@ extension PlaybackViewController: ViewBootstrappable {
         navigationItem.leftBarButtonItem = backButton
         navigationItem.rightBarButtonItem = nextButton
 
-        view.addSubview(playerView)
-        playerView.topAnchor.constraint(equalTo: view.topAnchor).isActive = true
-        playerView.heightAnchor.constraint(equalToConstant: UIScreen.main.bounds.height * 0.6).isActive = true
-        playerView.leadingAnchor.constraint(equalTo: view.leadingAnchor).isActive = true
-        playerView.trailingAnchor.constraint(equalTo: view.trailingAnchor).isActive = true
+        backButton.accessibilityLabel = "Close taps"
+        nextButton.accessibilityLabel = "Next tap"
+        saveButton.accessibilityLabel = "Save to Photos"
 
-        view.addSubview(mapViewContainer)
-        mapViewContainer.topAnchor.constraint(equalTo: playerView.bottomAnchor).isActive = true
-        mapViewContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor).isActive = true
-        mapViewContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor).isActive = true
-        mapViewContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor).isActive = true
+        cardStack.onAdvance = { [weak self] in self?.advanceToNextTap() }
+        cardStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(cardStack)
+        card.addSubview(playerView)
+        card.addSubview(mapViewContainer)
+        let safeArea = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            cardStack.topAnchor.constraint(equalTo: safeArea.topAnchor, constant: 6),
+            cardStack.bottomAnchor.constraint(equalTo: safeArea.bottomAnchor, constant: -18),
+            cardStack.leadingAnchor.constraint(equalTo: safeArea.leadingAnchor, constant: 12),
+            cardStack.trailingAnchor.constraint(equalTo: safeArea.trailingAnchor, constant: -12),
+
+            playerView.topAnchor.constraint(equalTo: card.topAnchor),
+            playerView.heightAnchor.constraint(equalTo: card.heightAnchor, multiplier: 0.66),
+            playerView.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            playerView.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            mapViewContainer.topAnchor.constraint(equalTo: playerView.bottomAnchor),
+            mapViewContainer.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            mapViewContainer.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            mapViewContainer.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+        ])
 
         mapViewContainer.addSubview(mapView)
         mapView.topAnchor.constraint(equalTo: mapViewContainer.topAnchor).isActive = true
@@ -257,64 +417,27 @@ extension PlaybackViewController: ViewBootstrappable {
         mapOverlayView.trailingAnchor.constraint(equalTo: mapViewContainer.trailingAnchor).isActive = true
     }
 
-    internal func configureStreams() {
-        Current.mapDimensionSubject.sink { dimension in
-
-            self.mapCamera.centerCoordinate = self.mapView
-                .annotations
-                .first(where: { !($0 is MKUserLocation) })?
-                .coordinate ?? CLLocation().coordinate
-
-            switch dimension {
-            case .two:
-                self.mapView.mapType = .mutedStandard
-
-                self.mapCamera.pitch = 0
-                self.mapCamera.altitude = 500
-                self.mapCamera.heading = 0
-
-            case .three:
-                self.mapView.mapType = .satelliteFlyover
-
-                self.mapCamera.pitch = 45
-                self.mapCamera.altitude = 500
-                self.mapCamera.heading = 45
+    func configureStreams() {
+        Current.mapDimensionSubject
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] dimension in
+                self?.refreshMapCamera(for: dimension)
             }
+            .store(in: &cancellables)
 
-            self.updateMapSnapshot()
-        }.store(in: &cancellables)
-
-        Current.mapAnnotationsSubject.sink { annotationsGroup in
-            switch annotationsGroup {
-            case .them:
-                self.mapView.mapType = .mutedStandard
-
-                self.mapCamera.pitch = 0
-                self.mapCamera.altitude = 500
-                self.mapCamera.heading = 0
-
-                self.updateMapSnapshot()
-            case .all:
-                self.mapView.showAnnotations(self.mapView.annotations, animated: false)
+        Current.mapAnnotationsSubject
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] annotationsGroup in
+                guard let self else { return }
+                switch annotationsGroup {
+                case .them:
+                    self.refreshMapCamera(for: .two)
+                case .all:
+                    if !self.mapView.annotations.isEmpty {
+                        self.mapView.showAnnotations(self.mapView.annotations, animated: true)
+                    }
+                }
             }
-        }.store(in: &cancellables)
-    }
-
-    private func updateMapSnapshot() {
-        UIView.animate(withDuration: 0.5, animations: {
-            self.mapView.camera = self.mapCamera
-        }) { completed in
-            guard completed else { return }
-
-            let options = MKMapSnapshotter.Options()
-            options.camera = self.mapCamera
-            options.scale = UIScreen.main.scale
-            options.size = self.mapView.frame.size
-
-            let snapshot = MKMapSnapshotter(options: options)
-            snapshot.start { snapshot, _ in
-                self.mapViewContainer.image = snapshot?.image
-            }
-        }
+            .store(in: &cancellables)
     }
 }

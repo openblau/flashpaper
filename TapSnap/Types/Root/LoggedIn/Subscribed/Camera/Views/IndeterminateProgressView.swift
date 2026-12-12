@@ -5,15 +5,16 @@ import UIKit
 
 public typealias IndeterminateCompletionHandler = () -> Void
 
-class IndeterminateProgressView: UIView {
-    open var isAnimating: Bool {
+final class IndeterminateProgressView: UIView {
+    var isAnimating: Bool {
         get {
             bit.layer.animation(forKey: bitAnimationKey) != nil
         }
         set {
-            switch newValue {
-            case true: startAnimating()
-            case false: stopAnimating(withExitTransition: false, completion: nil)
+            if newValue {
+                startAnimating()
+            } else {
+                stopAnimating(withExitTransition: false, completion: nil)
             }
         }
     }
@@ -26,18 +27,22 @@ class IndeterminateProgressView: UIView {
     }()
 
     private let bitAnimationKey = "bitAnimationKey"
-    private let bitAnimationduration: TimeInterval = 0.7
+    private let bitAnimationDuration: TimeInterval = 0.7
     private let bitExitTransitionKey = "bitExitTransitionKey"
     private let bitExitTransitionDuration: TimeInterval = 0.3
     private let bitExpandedWidth: CGFloat = 128
     private let bitHeight: CGFloat = 4
     private var bitContractedWidth: CGFloat { bitHeight }
-    private var leftScreenEdgePosition: CGFloat { bitContractedWidth / 2.0 }
-    private var rightScreenEdgePosition: CGFloat { UIScreen.main.bounds.width - bitContractedWidth / 2.0 }
+    private var trackWidth: CGFloat {
+        bounds.width > 0 ? bounds.width : (superview?.bounds.width ?? 390)
+    }
+    private var leftEdgePosition: CGFloat { bitContractedWidth / 2.0 }
+    private var rightEdgePosition: CGFloat { max(leftEdgePosition, trackWidth - bitContractedWidth / 2.0) }
 
     override init(frame _: CGRect) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        isUserInteractionEnabled = false
         bit.layer.bounds.size = CGSize(width: bitContractedWidth, height: bitHeight)
         bit.layer.opacity = 0
         resetBitPosition()
@@ -52,14 +57,15 @@ class IndeterminateProgressView: UIView {
         bit.layer.position.y = max(bitHeight / 2.0, bounds.size.height / 2.0)
     }
 
-    open func startAnimating() {
+    func startAnimating() {
         layoutIfNeeded()
+        resetBitPosition()
 
         CATransaction.begin()
 
         let moveLeftAndRight = CABasicAnimation(keyPath: "position.x")
-        moveLeftAndRight.fromValue = leftScreenEdgePosition
-        moveLeftAndRight.toValue = rightScreenEdgePosition
+        moveLeftAndRight.fromValue = leftEdgePosition
+        moveLeftAndRight.toValue = rightEdgePosition
         moveLeftAndRight.timingFunction = CAMediaTimingFunction(controlPoints: 0.65, 0, 0.35, 1)
 
         let expandAndContract = CAKeyframeAnimation(keyPath: "bounds.size.width")
@@ -71,7 +77,7 @@ class IndeterminateProgressView: UIView {
         ]
 
         let group = CAAnimationGroup()
-        group.duration = bitAnimationduration
+        group.duration = bitAnimationDuration
         group.autoreverses = true
         group.repeatCount = Float.infinity
         group.animations = [moveLeftAndRight, expandAndContract]
@@ -84,12 +90,12 @@ class IndeterminateProgressView: UIView {
         CATransaction.commit()
     }
 
-    open func stopAnimating(withExitTransition shouldTransition: Bool, completion: IndeterminateCompletionHandler?) {
-        switch shouldTransition {
-        case true:
+    func stopAnimating(withExitTransition shouldTransition: Bool, completion: IndeterminateCompletionHandler?) {
+        if shouldTransition {
             performExitTransition(withCompletion: completion)
-        case false:
+        } else {
             bit.layer.removeAnimation(forKey: bitAnimationKey)
+            bit.layer.opacity = 0
             completion?()
         }
     }
@@ -100,16 +106,18 @@ class IndeterminateProgressView: UIView {
             return
         }
 
+        let currentWidth = trackWidth
+
         CATransaction.begin()
         CATransaction.setCompletionBlock(completion)
 
         let moveToCenter = CABasicAnimation(keyPath: "position.x")
         moveToCenter.fromValue = presentationLayer.position.x
-        moveToCenter.toValue = Float(UIScreen.main.bounds.width / 2.0)
+        moveToCenter.toValue = Float(currentWidth / 2.0)
 
         let expandToFullWidth = CABasicAnimation(keyPath: "bounds.size.width")
         expandToFullWidth.fromValue = presentationLayer.bounds.size.width
-        expandToFullWidth.toValue = Float(UIScreen.main.bounds.width)
+        expandToFullWidth.toValue = Float(currentWidth)
 
         let fadeOut = CABasicAnimation(keyPath: "opacity")
         fadeOut.fromValue = 1

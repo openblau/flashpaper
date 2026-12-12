@@ -26,18 +26,6 @@ extension UIButton {
         layer.cornerRadius = 8
     }
 
-    func notification(diameter: CGFloat) {
-        translatesAutoresizingMaskIntoConstraints = false
-        titleEdgeInsets = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
-        titleLabel?.font = UIFont.systemFont(ofSize: 18, weight: .bold)
-        titleLabel?.adjustsFontSizeToFitWidth = true
-        backgroundColor = .systemRed
-        tintColor = .label
-        layer.cornerRadius = diameter / 2.0
-        layer.borderWidth = 2
-        layer.borderColor = UIColor.white.cgColor
-    }
-
     func segmentButton(position: SegmentPosition) {
         translatesAutoresizingMaskIntoConstraints = false
         backgroundColor = .secondarySystemBackground
@@ -54,19 +42,18 @@ extension UIButton {
         case .bottom:
             layer.cornerRadius = 8
             layer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
-        case .middle: break
+        case .middle:
+            break
         }
     }
 
-    func setBackgroundColor(color: UIColor, for: UIControl.State) {
-        clipsToBounds = true // add this to maintain corner radius
-        UIGraphicsBeginImageContext(CGSize(width: 1, height: 1))
-        if let context = UIGraphicsGetCurrentContext() {
-            context.setFillColor(color.cgColor)
+    func setBackgroundColor(color: UIColor, for state: UIControl.State) {
+        clipsToBounds = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1))
+        let colorImage = renderer.image { context in
+            color.setFill()
             context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
-            let colorImage = UIGraphicsGetImageFromCurrentImageContext()
-            UIGraphicsEndImageContext()
-            setBackgroundImage(colorImage, for: `for`)
         }
+        setBackgroundImage(colorImage, for: state)
     }
 }

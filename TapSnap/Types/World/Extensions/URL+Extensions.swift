@@ -3,71 +3,77 @@
 
 import Foundation
 
-extension URL {
+nonisolated extension URL {
     static var sealedURL: SealedURL {
-        (ephemeralPublicKeyURL: randomEncryptedOutboxSaveURL(with: .dat),
-         ciphertexURL: randomEncryptedOutboxSaveURL(with: .dat),
-         signatureURL: randomEncryptedOutboxSaveURL(with: .dat))
+        SealedURL(
+            ephemeralPublicKeyURL: randomEncryptedOutboxSaveURL(with: .dat),
+            ciphertextURL: randomEncryptedOutboxSaveURL(with: .dat),
+            signatureURL: randomEncryptedOutboxSaveURL(with: .dat)
+        )
     }
 
     static var randomURL: URL {
         FileManager.default
             .temporaryDirectory
-            .appendingPathComponent(NSUUID().uuidString)
+            .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("dat")
     }
 
     // MARK: - Inbox
 
-    static func randomInboxSaveURL(fileExtension: FileExtension) -> URL {
-        FileManager.default
-            .temporaryDirectory
-            .appendingPathComponent("inbox/")
-            .appendingPathComponent(dateUUID)
+    static func randomInboxSaveURL(fileExtension: FileExtension, date: Date = Date()) -> URL {
+        ensureDirectoryExists(inboxURL)
+        return inboxURL
+            .appendingPathComponent(sortableTimestampUUID(for: date))
             .appendingPathExtension(fileExtension.rawValue)
     }
 
     static var inboxURL: URL {
-        FileManager.default
-            .temporaryDirectory
-            .appendingPathComponent("inbox/")
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("inbox", isDirectory: true)
     }
 
     // MARK: - Encrypted Outbox
 
     static func randomEncryptedOutboxSaveURL(with fileExtension: FileExtension) -> URL {
-        FileManager.default
-            .temporaryDirectory
-            .appendingPathComponent("encrypted-outbox/")
-            .appendingPathComponent(dateUUID)
+        ensureDirectoryExists(encryptedOutboxURL)
+        return encryptedOutboxURL
+            .appendingPathComponent(sortableTimestampUUID(for: Date()))
             .appendingPathExtension(fileExtension.rawValue)
     }
 
     static var encryptedOutboxURL: URL {
         FileManager.default
             .temporaryDirectory
-            .appendingPathComponent("encrypted-outbox/")
+            .appendingPathComponent("encrypted-outbox", isDirectory: true)
     }
 
     // MARK: - Outbox
 
     static func randomOutboxSaveURL(with fileExtension: FileExtension) -> URL {
-        FileManager.default
-            .temporaryDirectory
-            .appendingPathComponent("outbox/")
-            .appendingPathComponent(dateUUID)
+        ensureDirectoryExists(outboxURL)
+        return outboxURL
+            .appendingPathComponent(sortableTimestampUUID(for: Date()))
             .appendingPathExtension(fileExtension.rawValue)
     }
 
     static var outboxURL: URL {
         FileManager.default
             .temporaryDirectory
-            .appendingPathComponent("outbox/")
+            .appendingPathComponent("outbox", isDirectory: true)
     }
 
     // MARK: - Private
 
-    private static var dateUUID: String {
-        "\(Date().timeIntervalSince1970)-\(NSUUID().uuidString)"
+    static func sortableTimestampUUID(for date: Date) -> String {
+        let timestamp = max(0, date.timeIntervalSince1970)
+        return String(format: "%017.6f-%@", timestamp, UUID().uuidString)
+    }
+
+    private static func ensureDirectoryExists(_ directory: URL) {
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
     }
 }

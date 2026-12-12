@@ -2,25 +2,86 @@
 // Copyright (c) 2020 Tapsnap, LLC
 
 import AVFoundation
-import os.log
+import os
+import Synchronization
 
-extension AVCaptureSession {
-    static var photoOutput: AVCapturePhotoOutput = {
-        let o = AVCapturePhotoOutput()
-        o.isHighResolutionCaptureEnabled = true
-        o.connection(with: .video)?.videoOrientation = .landscapeLeft
-        return o
-    }()
+nonisolated private final class CaptureDeviceBox: @unchecked Sendable {
+    var device: AVCaptureDevice?
+}
 
-    static var movieFileOutput: AVCaptureMovieFileOutput = {
-        let o = AVCaptureMovieFileOutput()
-        o.connection(with: .video)?.preferredVideoStabilizationMode = .auto
-        return o
-    }()
+/// Serializes all `AVCaptureSession` mutations and lifecycle operations on a single dedicated queue.
+nonisolated final class CameraSessionController: @unchecked Sendable {
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "app.tapsnap.camera.session")
 
-    private static var videoCaptureDevice: AVCaptureDevice?
+    func suspend() {
+        queue.suspend()
+    }
 
-    // MARK: - Public function
+    func resume() {
+        queue.resume()
+    }
+
+    func bootstrap() {
+        queue.async { [self] in
+            session.bootstrap()
+        }
+    }
+
+    func startRunningIfNeeded() {
+        queue.async { [self] in
+            guard !session.isRunning else { return }
+            session.startRunning()
+            session.initZoom()
+        }
+    }
+
+    func setCamera(to position: AVCaptureDevice.Position) {
+        queue.async { [self] in
+            session.setCamera(to: position)
+        }
+    }
+
+    func setCamera(to position: AVCaptureDevice.Position) async {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                session.setCamera(to: position)
+                continuation.resume()
+            }
+        }
+    }
+
+    func zoom(with velocity: Float) {
+        queue.async { [self] in
+            session.zoom(with: velocity)
+        }
+    }
+
+    func disableBackgroundAudio() {
+        queue.async { [self] in
+            session.disableBackgroundAudio()
+        }
+    }
+
+    func enableBackgroundAudio() {
+        queue.async { [self] in
+            session.enableBackgroundAudio()
+        }
+    }
+}
+
+nonisolated extension AVCaptureSession {
+    nonisolated(unsafe) static let photoOutput = AVCapturePhotoOutput()
+    nonisolated(unsafe) static let movieFileOutput = AVCaptureMovieFileOutput()
+
+    private static let videoCaptureDeviceBox = Mutex(CaptureDeviceBox())
+
+    private static var videoCaptureDevice: AVCaptureDevice? {
+        get { videoCaptureDeviceBox.withLock { $0.device } }
+        set { videoCaptureDeviceBox.withLock { $0.device = newValue } }
+    }
+
+    // MARK: - Public functions
 
     func bootstrap() {
         beginConfiguration()
@@ -32,36 +93,44 @@ extension AVCaptureSession {
         addMovieOutput()
 
         commitConfiguration()
+        configureOutputConnections()
     }
 
     func setCamera(to position: AVCaptureDevice.Position) {
         beginConfiguration()
 
-        currentVideoCaptureDevice.map { removeInput($0) }
+        if let current = currentVideoCaptureDevice {
+            removeInput(current)
+        }
 
         switch position {
-        case .front: addVideo(capture: frontVideoDevice())
-        default: addVideo(capture: backVideoDevice())
+        case .front:
+            addVideo(capture: frontVideoDevice())
+        default:
+            addVideo(capture: backVideoDevice())
         }
+
         commitConfiguration()
+        configureOutputConnections()
         initZoom()
     }
 
     func initZoom() {
-        guard let device = AVCaptureSession.videoCaptureDevice,
-            device == AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back) else { return }
+        Self.resetZoomToDefault()
+    }
+
+    static func resetZoomToDefault() {
+        guard let device = videoCaptureDevice,
+              device == AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back),
+              let switchOver = device.virtualDeviceSwitchOverVideoZoomFactors.first else {
+            return
+        }
         do {
-            defer {
-                device.unlockForConfiguration()
-            }
             try device.lockForConfiguration()
-            switch device {
-            case AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back):
-                device.videoZoomFactor = device.virtualDeviceSwitchOverVideoZoomFactors.first as! CGFloat
-            default: break
-            }
+            defer { device.unlockForConfiguration() }
+            device.videoZoomFactor = CGFloat(switchOver.doubleValue)
         } catch {
-            os_log("%@", log: .avFoundation, type: .error, error.localizedDescription)
+            AppLogger.avFoundation.error("Failed initializing camera zoom: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -69,11 +138,11 @@ extension AVCaptureSession {
         guard let device = AVCaptureSession.videoCaptureDevice else { return }
         do {
             try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
             let desiredZoomFactor = device.videoZoomFactor + CGFloat(atan2f(-velocity, 1337))
             device.videoZoomFactor = max(1.0, min(desiredZoomFactor, device.activeFormat.videoMaxZoomFactor))
-            device.unlockForConfiguration()
         } catch {
-            os_log("%@", log: .avFoundation, type: .error, error.localizedDescription)
+            AppLogger.avFoundation.error("Failed adjusting camera zoom: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -92,25 +161,23 @@ extension AVCaptureSession {
     // MARK: - Cameras
 
     private func addVideo(capture device: AVCaptureDevice?) {
-        device.map { currentDevice in
-            defer {
-                currentDevice.unlockForConfiguration()
+        guard let currentDevice = device else { return }
+        do {
+            try currentDevice.lockForConfiguration()
+            defer { currentDevice.unlockForConfiguration() }
+
+            if currentDevice.isFocusModeSupported(.continuousAutoFocus) {
+                currentDevice.focusMode = .continuousAutoFocus
             }
-            do {
-                try currentDevice.lockForConfiguration()
-                if currentDevice.isFocusModeSupported(.continuousAutoFocus) {
-                    currentDevice.focusMode = .continuousAutoFocus
-                }
-                if currentDevice.isGeometricDistortionCorrectionSupported {
-                    currentDevice.isGeometricDistortionCorrectionEnabled = true
-                }
-                if currentDevice.isLowLightBoostSupported {
-                    currentDevice.automaticallyEnablesLowLightBoostWhenAvailable = true
-                }
-                addVideoInput(videoDevice: currentDevice)
-            } catch {
-                os_log("%@", log: .avFoundation, type: .error, error.localizedDescription)
+            if currentDevice.isGeometricDistortionCorrectionSupported {
+                currentDevice.isGeometricDistortionCorrectionEnabled = true
             }
+            if currentDevice.isLowLightBoostSupported {
+                currentDevice.automaticallyEnablesLowLightBoostWhenAvailable = true
+            }
+            addVideoInput(videoDevice: currentDevice)
+        } catch {
+            AppLogger.avFoundation.error("Failed configuring capture device: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -121,24 +188,25 @@ extension AVCaptureSession {
         } else if let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) {
             AVCaptureSession.videoCaptureDevice = wide
             return wide
-        } else {
-            return nil
         }
+        return nil
     }
 
     private func backVideoDevice() -> AVCaptureDevice? {
         if let triple = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back) {
             AVCaptureSession.videoCaptureDevice = triple
             return triple
-        } else if let dual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back) {
+        } else if let dual = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) {
             AVCaptureSession.videoCaptureDevice = dual
             return dual
+        } else if let dualTele = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back) {
+            AVCaptureSession.videoCaptureDevice = dualTele
+            return dualTele
         } else if let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
             AVCaptureSession.videoCaptureDevice = wide
             return wide
-        } else {
-            return nil
         }
+        return nil
     }
 
     // MARK: - Add Input Devices
@@ -150,44 +218,71 @@ extension AVCaptureSession {
                 addInput(videoCaptureInput)
             }
         } catch {
-            os_log("%@", log: .avFoundation, type: .error, error.localizedDescription)
+            AppLogger.avFoundation.error("Failed adding video input: \(error.localizedDescription, privacy: .public)")
         }
     }
 
     private func addAudioInput() {
         automaticallyConfiguresApplicationAudioSession = false
+        guard currentAudioInputDevice == nil else { return }
         do {
             guard let audioDevice = AVCaptureDevice.default(for: .audio) else { return }
             let audioDeviceInput = try AVCaptureDeviceInput(device: audioDevice)
 
-            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, options: [.mixWithOthers, .allowBluetooth, .defaultToSpeaker])
+            try AVAudioSession.sharedInstance().setCategory(
+                .playAndRecord,
+                options: [.mixWithOthers, .allowBluetoothHFP, .defaultToSpeaker]
+            )
             try AVAudioSession.sharedInstance().setActive(true)
 
             if canAddInput(audioDeviceInput) {
                 addInput(audioDeviceInput)
             }
         } catch {
-            os_log("%@", log: .avFoundation, type: .error, error.localizedDescription)
+            AppLogger.avFoundation.error("Failed adding audio input: \(error.localizedDescription, privacy: .public)")
         }
     }
 
     // MARK: - Add Output Devices
 
     private func addPhotoOutput() {
-        switch canAddOutput(AVCaptureSession.photoOutput) {
-        case true:
+        guard !outputs.contains(AVCaptureSession.photoOutput) else { return }
+        if canAddOutput(AVCaptureSession.photoOutput) {
             addOutput(AVCaptureSession.photoOutput)
-        case false:
-            os_log("%@", log: .avFoundation, type: .error, "Could not add photo output to the session")
+        } else {
+            AppLogger.avFoundation.error("Could not add photo output to the session")
         }
     }
 
     private func addMovieOutput() {
-        switch canAddOutput(AVCaptureSession.movieFileOutput) {
-        case true:
+        guard !outputs.contains(AVCaptureSession.movieFileOutput) else { return }
+        if canAddOutput(AVCaptureSession.movieFileOutput) {
             addOutput(AVCaptureSession.movieFileOutput)
-        case false:
-            os_log("%@", log: .avFoundation, type: .error, "Could not add movie output to the session")
+        } else {
+            AppLogger.avFoundation.error("Could not add movie output to the session")
+        }
+    }
+
+    private func configureOutputConnections() {
+        if let device = AVCaptureSession.videoCaptureDevice,
+           let maxDimensions = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
+               Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height)
+           }) {
+            AVCaptureSession.photoOutput.maxPhotoDimensions = maxDimensions
+        }
+
+        if let photoConnection = AVCaptureSession.photoOutput.connection(with: .video),
+           photoConnection.isVideoRotationAngleSupported(90) {
+            photoConnection.videoRotationAngle = 90
+        }
+
+        if let movieConnection = AVCaptureSession.movieFileOutput.connection(with: .video) {
+            if movieConnection.isVideoStabilizationSupported {
+                movieConnection.preferredVideoStabilizationMode = .auto
+            }
+            if movieConnection.isVideoRotationAngleSupported(90) {
+                movieConnection.videoRotationAngle = 90
+            }
         }
     }
 
@@ -200,8 +295,8 @@ extension AVCaptureSession {
         do {
             try AVAudioSession.sharedInstance().setCategory(.ambient)
             try AVAudioSession.sharedInstance().setActive(false)
-        } catch let error as NSError {
-            os_log("%@", log: .avFoundation, type: .error, error.localizedDescription)
+        } catch {
+            AppLogger.avFoundation.error("Failed deactivating audio session: \(error.localizedDescription, privacy: .public)")
         }
     }
 

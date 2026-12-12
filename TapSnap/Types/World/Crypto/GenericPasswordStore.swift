@@ -5,17 +5,20 @@ import CryptoKit
 import Foundation
 import Security
 
-struct GenericPasswordStore {
-    /// Stores a CryptoKit key in the keychain as a generic password.
+nonisolated struct GenericPasswordStore: Sendable {
+    /// Stores or updates a CryptoKit key in the keychain as a generic password.
     func storeKey<T: GenericPasswordConvertible>(_ key: T, account: String) throws {
-        // Treat the key data as a generic password.
-        let query = [kSecClass: kSecClassGenericPassword,
-                     kSecAttrAccount: account,
-                     kSecAttrAccessible: kSecAttrAccessibleWhenUnlocked,
-                     kSecUseDataProtectionKeychain: true,
-                     kSecValueData: key.rawRepresentation] as [String: Any]
+        // Delete any existing entry first so storeKey is a clean upsert.
+        try deleteKey(account: account)
 
-        // Add the key data.
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecValueData as String: key.rawRepresentation,
+        ]
+
         let status = SecItemAdd(query as CFDictionary, nil)
         guard status == errSecSuccess else {
             throw KeyStoreError(L10n.errorKeystoreUnableToStore(status.message))
@@ -24,49 +27,46 @@ struct GenericPasswordStore {
 
     /// Reads a CryptoKit key from the keychain as a generic password.
     func readKey<T: GenericPasswordConvertible>(account: String) throws -> T? {
-        // Seek a generic password with the given account.
-        let query = [kSecClass: kSecClassGenericPassword,
-                     kSecAttrAccount: account,
-                     kSecUseDataProtectionKeychain: true,
-                     kSecReturnData: true] as [String: Any]
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecReturnData as String: true,
+        ]
 
-        // Find and cast the result as data.
         var item: CFTypeRef?
         switch SecItemCopyMatching(query as CFDictionary, &item) {
         case errSecSuccess:
             guard let data = item as? Data else { return nil }
-            return try T(rawRepresentation: data) // Convert back to a key.
-        case errSecItemNotFound: return nil
-
-        case let status: throw KeyStoreError(L10n.errorKeystoreKeychainReadFailed(status.message))
+            return try T(rawRepresentation: data)
+        case errSecItemNotFound:
+            return nil
+        case let status:
+            throw KeyStoreError(L10n.errorKeystoreKeychainReadFailed(status.message))
         }
     }
 
     /// Stores a key in the keychain and then reads it back.
-    func roundTrip<T: GenericPasswordConvertible>(_ key: T) throws -> T {
-        // An account name for the key in the keychain.
-        let account = "com.example.genericpassword.key"
-
-        // Start fresh.
+    func roundTrip<T: GenericPasswordConvertible>(_ key: T, account: String = "app.tapsnap.genericpassword.test") throws -> T {
         try deleteKey(account: account)
-
-        // Store and read it back.
         try storeKey(key, account: account)
-        guard let key: T = try readKey(account: account) else {
+        guard let storedKey: T = try readKey(account: account) else {
             throw KeyStoreError(L10n.errorKeystoreFailedToLocateStoredKey)
         }
-        return key
+        return storedKey
     }
 
     /// Removes any existing key with the given account.
     func deleteKey(account: String) throws {
-        let query = [kSecClass: kSecClassGenericPassword,
-                     kSecUseDataProtectionKeychain: true,
-                     kSecAttrAccount: account] as [String: Any]
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecAttrAccount as String: account,
+        ]
         switch SecItemDelete(query as CFDictionary) {
-        case errSecItemNotFound, errSecSuccess: break // Okay to ignore
+        case errSecItemNotFound, errSecSuccess:
+            break
         case let status:
-
             throw KeyStoreError(L10n.errorKeystoreUnexpectedDeletion(status.message))
         }
     }

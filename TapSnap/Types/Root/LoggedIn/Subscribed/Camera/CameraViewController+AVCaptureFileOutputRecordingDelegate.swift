@@ -3,179 +3,160 @@
 
 import AVFoundation
 import CloudKit
-import os.log
-import Photos
+import CoreImage
+import os
 import UIKit
 
-private let kMediaContentTimeValue: Int64 = 1
-private let kMediaContentTimeScale: Int32 = 30
-
-enum WatermarkError: Error {
+nonisolated enum WatermarkError: Error, LocalizedError, Sendable {
     case unknown
     case extractTrack
     case exportSession
+    case invalidWatermarkImage
+
+    var errorDescription: String? {
+        switch self {
+        case .unknown: return "Video export failed."
+        case .extractTrack: return "Could not extract video track."
+        case .exportSession: return "Could not initialize AVAssetExportSession."
+        case .invalidWatermarkImage: return "Watermark image has invalid dimensions or CGImage."
+        }
+    }
+}
+
+/// Pure iOS 26 Metal/CoreImage video watermarking helper using `AVVideoComposition(applyingFiltersTo:applier:)`
+/// while preserving audio (if present) and all QuickTime/iTunes metadata.
+nonisolated enum VideoWatermarkCompositor {
+    static func addWatermark(to movie: AVURLAsset,
+                             image: UIImage,
+                             metadata: [AVMetadataItem]? = nil) async throws -> URL {
+        guard let watermarkCGImage = image.cgImage, image.size.width > 0, image.size.height > 0 else {
+            throw WatermarkError.invalidWatermarkImage
+        }
+
+        let existingMetadata = try await movie.load(.metadata)
+        let videoTracks = try await movie.loadTracks(withMediaType: .video)
+        guard !videoTracks.isEmpty else {
+            throw WatermarkError.extractTrack
+        }
+
+        let videoComposition = try await AVVideoComposition(applyingFiltersTo: movie) { parameters in
+            let source = parameters.sourceImage
+            let renderSize = parameters.renderSize
+            let watermarkCI = CIImage(cgImage: watermarkCGImage)
+
+            guard watermarkCI.extent.width > 0, renderSize.width > 0, renderSize.height > 0 else {
+                return AVCIImageFilteringResult(resultImage: source)
+            }
+
+            let scale = renderSize.width / watermarkCI.extent.width
+            let scaledHeight = watermarkCI.extent.height * scale
+            let yOffset = (renderSize.height - scaledHeight) / 2.0
+
+            let positionedWatermark = watermarkCI
+                .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                .transformed(by: CGAffineTransform(translationX: 0, y: yOffset))
+
+            let composited = positionedWatermark
+                .composited(over: source)
+                .cropped(to: CGRect(origin: .zero, size: renderSize))
+
+            return AVCIImageFilteringResult(resultImage: composited)
+        }
+
+        let outputFileURL = URL.randomOutboxSaveURL(with: .mov)
+        let preferredPreset: String
+        #if targetEnvironment(simulator)
+        preferredPreset = AVAssetExportPresetHighestQuality
+        #else
+        let supportsHEVC = await AVAssetExportSession.compatibility(
+            ofExportPreset: AVAssetExportPresetHEVCHighestQuality,
+            with: movie,
+            outputFileType: .mov
+        )
+        preferredPreset = supportsHEVC ? AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHighestQuality
+        #endif
+
+        guard let exportSession = AVAssetExportSession(asset: movie, presetName: preferredPreset)
+            ?? AVAssetExportSession(asset: movie, presetName: AVAssetExportPresetHighestQuality) else {
+            throw WatermarkError.exportSession
+        }
+
+        exportSession.videoComposition = videoComposition
+
+        // Preserve original QuickTime / iTunes metadata so timestamps, GPS, author, group, and music survive watermarking.
+        let preservedMetadata = (metadata?.isEmpty == false) ? metadata! : existingMetadata
+        if !preservedMetadata.isEmpty {
+            exportSession.metadata = preservedMetadata
+        }
+
+        try await exportSession.export(to: outputFileURL, as: .mov)
+        return outputFileURL
+    }
 }
 
 extension CameraViewController: AVCaptureFileOutputRecordingDelegate {
-    func fileOutput(_: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from _: [AVCaptureConnection], error: Error?) {
-        switch Current.currentWatermarkSubject.value {
-        case let .some(watermark):
-            Current.cleanupSubject.send(.watermarked)
-            let urlAsset = AVURLAsset(url: outputFileURL)
-            addWatermark(movie: urlAsset, image: watermark) { result in
-                Current.cleanupSubject.send(.cleanUp(outputFileURL))
-                switch result {
-                case let .success(watermarURL):
-                    self.save(video: watermarURL)
-                case let .failure(error):
-                    print(error.localizedDescription)
-                    Current.cleanupSubject.send(.cleanUp(outputFileURL))
-                }
+    nonisolated func fileOutput(_: AVCaptureFileOutput,
+                                didFinishRecordingTo outputFileURL: URL,
+                                from _: [AVCaptureConnection],
+                                error: Error?) {
+        var success = true
+        if let nsError = error as NSError? {
+            success = (nsError.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool) ?? false
+            if !success {
+                AppLogger.avFoundation.error("Video recording failed: \(nsError.localizedDescription, privacy: .public)")
             }
-        case .none:
-            switch error {
-            case let .some(error):
-                os_log("%@", log: .avFoundation, type: .error, error.localizedDescription)
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard success else {
                 Current.cleanupSubject.send(.cleanUp(outputFileURL))
-            case .none:
-                save(video: outputFileURL)
+                return
+            }
+
+            let watermark = self.activeCaptureWatermark ?? Current.currentWatermarkSubject.value
+            let metadata = self.activeVideoMetadata
+
+            if let watermark {
+                Current.cleanupSubject.send(.watermarked)
+                let urlAsset = AVURLAsset(url: outputFileURL)
+                do {
+                    let watermarkedURL = try await VideoWatermarkCompositor.addWatermark(
+                        to: urlAsset,
+                        image: watermark,
+                        metadata: metadata
+                    )
+                    Current.cleanupSubject.send(.cleanUp(outputFileURL))
+                    await self.saveAndEnqueue(video: watermarkedURL)
+                } catch {
+                    AppLogger.avFoundation.error("Video watermarking failed: \(error.localizedDescription, privacy: .public)")
+                    // Fall back to sending the unwatermarked recording rather than silently dropping the user's video.
+                    await self.saveAndEnqueue(video: outputFileURL)
+                }
+            } else {
+                await self.saveAndEnqueue(video: outputFileURL)
             }
         }
     }
 
-    func save(video url: URL) {
-        guard let currentGroup = self.currentGroup else {
+    func saveAndEnqueue(video url: URL) async {
+        guard let group = activeCaptureGroup ?? currentGroup,
+              let sendID = activeCaptureSendID else {
             Current.cleanupSubject.send(.cleanUp(url))
             return
         }
-        CKContainer.default()
-            .createNewMessage(for: currentGroup, with: .movie(url)) { isSaved in
-                guard UserDefaults.standard.bool(forKey: Constant.settingAutoSave) else {
-                    Current.cleanupSubject.send(.cleanUp(url))
-                    return
-                }
 
-                guard isSaved else { return }
-                PHPhotoLibrary.requestAuthorization { status in
-                    switch status {
-                    case .authorized:
-                        PHPhotoLibrary.shared().performChanges({
-                            let options = PHAssetResourceCreationOptions()
-                            options.shouldMoveFile = true
-                            let creationRequest = PHAssetCreationRequest.forAsset()
-                            creationRequest.addResource(with: .video, fileURL: url, options: options)
-                        }, completionHandler: { _, error in
-                            switch error {
-                            case let .some(error):
-                                os_log("%@", log: .avFoundation, type: .error, error.localizedDescription)
-                            default: break
-                            }
-                            Current.cleanupSubject.send(.cleanUp(url))
-                        })
-                    default:
-                        Current.cleanupSubject.send(.cleanUp(url))
-                    }
-                }
+        let preparationResult = await CKContainer.tapsnap.prepareMessages(for: group, with: .movie(url))
+        handlePreparedMessages(preparationResult, for: sendID)
+
+        if case .ready = preparationResult, UserDefaults.standard.bool(forKey: Constant.settingAutoSave) {
+            do {
+                try await PhotoLibraryAsset.video(url).save()
+            } catch {
+                AppLogger.photoLibrary.error("Failed auto-saving video to Photos: \(error.localizedDescription, privacy: .public)")
             }
-    }
-
-    func addWatermark(movie: AVURLAsset,
-                      image: UIImage,
-                      completion: @escaping (Result<URL, Error>) -> Void) {
-        let finalComposition = AVMutableComposition()
-        let timeRange = CMTimeRangeMake(start: .zero, duration: movie.duration)
-
-        guard let clipVideoTrack = movie.tracks(withMediaType: .video).first,
-            let clipAudioTrack = movie.tracks(withMediaType: .audio).first else {
-            completion(Result.failure(WatermarkError.extractTrack))
-            return
         }
 
-        let compositionVideoTrack = finalComposition.addMutableTrack(withMediaType: .video,
-                                                                     preferredTrackID: kCMPersistentTrackID_Invalid)
-        do {
-            try compositionVideoTrack?.insertTimeRange(timeRange, of: clipVideoTrack, at: .zero)
-        } catch { completion(Result.failure(error)) }
-
-        let compositionAudioTrack = finalComposition.addMutableTrack(withMediaType: .audio,
-                                                                     preferredTrackID: kCMPersistentTrackID_Invalid)
-        do {
-            try compositionAudioTrack?.insertTimeRange(timeRange, of: clipAudioTrack, at: .zero)
-        } catch { completion(Result.failure(error)) }
-
-        compositionVideoTrack?.preferredTransform = clipVideoTrack.preferredTransform
-
-        let videoSize = compositionVideoTrack?.size ?? CGSize.zero
-
-        let overlayLayer = CALayer()
-        overlayLayer.frame = CGRect(origin: .zero, size: videoSize)
-        overlayLayer.masksToBounds = true
-
-        let widthRatio = videoSize.width / image.size.width
-        let watermarkSize = CGSize(width: videoSize.width,
-                                   height: image.size.height * widthRatio)
-
-        let yOffset = (videoSize.height - watermarkSize.height) / 2.0
-
-        let watermarkLayer = CALayer()
-        watermarkLayer.contents = image.cgImage
-        watermarkLayer.frame = CGRect(origin: CGPoint(x: 0, y: yOffset),
-                                      size: watermarkSize)
-        overlayLayer.addSublayer(watermarkLayer)
-
-        let parentLayer = CALayer()
-        let videoLayer = CALayer()
-        parentLayer.frame = CGRect(origin: .zero, size: videoSize)
-        videoLayer.frame = CGRect(origin: .zero, size: videoSize)
-
-        parentLayer.addSublayer(videoLayer)
-        parentLayer.addSublayer(overlayLayer)
-
-        let videoComposition = AVMutableVideoComposition()
-        videoComposition.frameDuration = CMTimeMake(value: kMediaContentTimeValue,
-                                                    timescale: kMediaContentTimeScale)
-        videoComposition.renderSize = videoSize
-        videoComposition.animationTool = AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: videoLayer,
-                                                                             in: parentLayer)
-
-        let instruction = AVMutableVideoCompositionInstruction()
-        instruction.timeRange = CMTimeRangeMake(start: .zero, duration: finalComposition.duration)
-
-        guard let videoTrack = finalComposition.tracks(withMediaType: .video).first else {
-            completion(Result.failure(WatermarkError.extractTrack))
-            return
-        }
-
-        let offset = CGPoint(x: videoSize.width, y: 0)
-        let angle = Double.pi / 2
-
-        let translation = CGAffineTransform(translationX: offset.x, y: offset.y)
-        let rotation = translation.rotated(by: CGFloat(angle))
-
-        let layerInstrution = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
-        layerInstrution.setTransform(rotation, at: .zero)
-        instruction.layerInstructions = [layerInstrution]
-        videoComposition.instructions = [instruction]
-
-        let outputFileURL = FileManager.default
-            .temporaryDirectory
-            .appendingPathComponent(NSUUID().uuidString)
-            .appendingPathExtension("mov")
-
-        guard let exportSession = AVAssetExportSession(asset: finalComposition,
-                                                       presetName: AVAssetExportPresetHEVCHighestQuality) else {
-            return
-        }
-        exportSession.videoComposition = videoComposition
-        exportSession.outputURL = outputFileURL
-        exportSession.outputFileType = .mov
-        exportSession.exportAsynchronously(completionHandler: {
-            switch exportSession.status {
-            case .completed:
-                completion(Result.success(outputFileURL))
-            default:
-                completion(Result.failure(WatermarkError.unknown))
-            }
-        })
+        Current.cleanupSubject.send(.cleanUp(url))
     }
 }

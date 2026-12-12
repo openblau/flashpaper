@@ -20,24 +20,24 @@ final class SyncTableViewCell: UITableViewCell {
     }
 
     func configure(playbackTime: TimeInterval) {
+        playSwitch.isOn = Current.musicSyncSubject.value
         imageView?.image = UIImage(systemName: "metronome")
         imageView?.tintColor = .label
         textLabel?.text = L10n.titleMusicSync
 
-        do {
+        if playbackTime.isFinite, playbackTime >= 0,
+           let formattedPlayback = Current.formatter.progress.string(from: playbackTime) {
             let attributedMetadataString = NSMutableAttributedString()
+            let imageAttachment = NSTextAttachment()
+            imageAttachment.image = UIImage(systemName: "play.fill",
+                                            withConfiguration: UIImage.SymbolConfiguration(scale: .small))?
+                .withTintColor(.white, renderingMode: .alwaysOriginal)
 
-            if let formatPlayback = Current.formatter.progress.string(from: playbackTime) {
-                let imageAttachment = NSTextAttachment()
-                imageAttachment.image = UIImage(systemName: "play.fill",
-                                                withConfiguration: UIImage.SymbolConfiguration(scale: .small))?
-                    .withTintColor(.white, renderingMode: .alwaysOriginal)
-
-                attributedMetadataString.append(NSAttributedString(attachment: imageAttachment))
-
-                attributedMetadataString.append(NSAttributedString(string: " \(formatPlayback)"))
-                detailTextLabel?.attributedText = attributedMetadataString
-            }
+            attributedMetadataString.append(NSAttributedString(attachment: imageAttachment))
+            attributedMetadataString.append(NSAttributedString(string: " \(formattedPlayback)"))
+            detailTextLabel?.attributedText = attributedMetadataString
+        } else {
+            detailTextLabel?.text = nil
         }
 
         accessoryView = playSwitch

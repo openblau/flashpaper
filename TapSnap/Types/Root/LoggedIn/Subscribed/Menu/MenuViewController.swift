@@ -2,7 +2,8 @@
 // Copyright (c) 2020 Tapsnap, LLC
 
 import CloudKit
-import os.log
+import os
+import PhotosUI
 import UIKit
 
 final class MenuViewController: UIViewController {
@@ -10,14 +11,11 @@ final class MenuViewController: UIViewController {
         SectionItem(menuItems: [
             MenuItem(systemName: "person.crop.square", titleText: L10n.titleProfile),
         ]),
-        //        SectionItem(menuItems: [
-        //            MenuItem(systemName: "clock", titleText: "Activity"),
-        //            MenuItem(systemName: "calendar", titleText: "Sent Today"),
-        //            MenuItem(systemName: "heart", titleText: "Saved"),
-        //        ]),
         SectionItem(menuItems: [
-            //            MenuItem(systemName: "paperplane", titleText: "Invite A Friend"),
             MenuItem(systemName: "person.2", titleText: L10n.titleMyGroups),
+            MenuItem(systemName: "iphone.gen3.radiowaves.left.and.right",
+                     titleText: "Tap to Pair",
+                     subtitleText: "Touch two iPhones together to share or join a group"),
         ]),
         SectionItem(menuItems: [
             MenuItem(systemName: "square.and.arrow.down", titleText: L10n.titleAutoSave, subtitleText: L10n.subtitleAutoAve),
@@ -46,12 +44,9 @@ final class MenuViewController: UIViewController {
     }()
 
     lazy var closeButton: UIBarButtonItem = {
-        let b = UIBarButtonItem(image: UIImage(systemName: "xmark"),
-                                landscapeImagePhone: UIImage(systemName: "xmark"),
-                                style: .done,
+        let b = UIBarButtonItem(barButtonSystemItem: .close,
                                 target: self,
                                 action: #selector(closeMenuAction))
-        b.tintColor = .white
         return b
     }()
 
@@ -64,23 +59,54 @@ final class MenuViewController: UIViewController {
         configureViews()
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .none)
+    }
+
     // MARK: - Actions
 
     @objc func closeMenuAction() {
-        dismiss(animated: true, completion: nil)
+        dismiss(animated: true)
     }
 
     @objc func updateAvatar() {
-        let imagePickerViewController = UIImagePickerController()
-        imagePickerViewController.delegate = self
-        present(imagePickerViewController, animated: true, completion: nil)
+        var configuration = PHPickerConfiguration(photoLibrary: .shared())
+        configuration.selectionLimit = 1
+        configuration.filter = .images
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    func presentEditDisplayNameAlert() {
+        let currentName = UserDefaults.standard.string(forKey: Constant.currentUserName) ?? ""
+        let alert = UIAlertController(title: L10n.titleProfile,
+                                      message: "Update the display name shown on your taps",
+                                      preferredStyle: .alert)
+        alert.addTextField { textField in
+            textField.text = currentName
+            textField.placeholder = "Your Name"
+            textField.clearButtonMode = .whileEditing
+            textField.autocapitalizationType = .words
+        }
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default) { [weak self] _ in
+            guard let name = alert.textFields?.first?.text,
+                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            Task { [weak self] in
+                _ = await CKContainer.tapsnap.updateUser(name: name)
+                self?.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)
+            }
+        })
+        present(alert, animated: true)
     }
 }
 
 // MARK: - ViewBootstrappable
 
 extension MenuViewController: ViewBootstrappable {
-    internal func configureViews() {
+    func configureViews() {
         view.addSubview(tableView)
         tableView.topAnchor.constraint(equalTo: view.topAnchor).isActive = true
         tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor).isActive = true
@@ -89,30 +115,40 @@ extension MenuViewController: ViewBootstrappable {
     }
 }
 
-extension MenuViewController: UIImagePickerControllerDelegate & UINavigationControllerDelegate {
-    func imagePickerController(_ imagePickerController: UIImagePickerController,
-                               didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-        guard let image = info[.originalImage] as? UIImage,
-            let smallImage = image.scale(to: 256.0) else { return }
-
-        let outputFileURL = URL.randomURL
-        do {
-            try smallImage.pngData()?.write(to: outputFileURL)
-        } catch {
-            os_log("%@", log: .avFoundation, type: .error, error.localizedDescription)
-            imagePickerController.dismiss(animated: true, completion: nil)
+extension MenuViewController: PHPickerViewControllerDelegate {
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        guard let itemProvider = results.first?.itemProvider,
+              itemProvider.canLoadObject(ofClass: UIImage.self) else {
             return
         }
 
-        CKContainer.default().updateUser(image: outputFileURL, completion: { [unowned self] saved in
-            DispatchQueue.main.async {
-                UserDefaults.standard.set(smallImage.pngData(), forKey: Constant.currentUserAvatar)
-                switch saved {
-                case true: self.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)
-                case false: break
-                }
-                imagePickerController.dismiss(animated: true, completion: nil)
+        itemProvider.loadObject(ofClass: UIImage.self) { [weak self] object, error in
+            if let error {
+                AppLogger.photoLibrary.error("Failed loading picked avatar image: \(error.localizedDescription, privacy: .public)")
+                return
             }
-        })
+            guard let image = object as? UIImage else { return }
+
+            Task { @MainActor [weak self] in
+                guard let smallImage = image.scale(to: 256.0),
+                      let pngData = smallImage.pngData() else {
+                    return
+                }
+                let outputFileURL = URL.randomURL
+                do {
+                    try pngData.write(to: outputFileURL, options: .atomic)
+                } catch {
+                    AppLogger.fileManager.error("Failed writing avatar temp file: \(error.localizedDescription, privacy: .public)")
+                    return
+                }
+
+                UserDefaults.standard.set(pngData, forKey: Constant.currentUserAvatar)
+                let saved = await CKContainer.tapsnap.updateUser(image: outputFileURL)
+                if saved {
+                    self?.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)
+                }
+            }
+        }
     }
 }

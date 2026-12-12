@@ -1,32 +1,32 @@
-//
-//  GroupHeaderCollectionReusableView.swift
-//  Tapsnap
-//
-//  Created by Joe Blau on 5/26/20.
-//
+// GroupHeaderCollectionReusableView.swift
+// Copyright (c) 2020 Tapsnap, LLC
 
 import UIKit
 
-class GroupHeaderCollectionReusableView: UICollectionReusableView {
-    
+final class GroupHeaderCollectionReusableView: UICollectionReusableView {
     lazy var textLabel: UILabel = {
         let l = UILabel()
         l.translatesAutoresizingMaskIntoConstraints = false
+        l.font = UIFont.preferredFont(forTextStyle: .headline)
+        l.textColor = .secondaryLabel
         return l
     }()
-    
+
     override init(frame: CGRect) {
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        
+        super.init(frame: frame)
         addSubview(textLabel)
+        NSLayoutConstraint.activate([
+            textLabel.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            textLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            textLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            textLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+        ])
     }
-    
-    required init?(coder: NSCoder) {
+
+    required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-    
-    
+
     func configure(text: String) {
         textLabel.text = text
     }

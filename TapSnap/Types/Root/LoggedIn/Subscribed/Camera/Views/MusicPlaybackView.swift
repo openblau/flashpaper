@@ -21,9 +21,10 @@ final class MusicPlaybackView: UIView {
     }()
 
     init(height: CGFloat) {
-        intrinsicHeight = height - 48.0
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
+        intrinsicHeight = max(200, height - 48.0)
+        super.init(frame: CGRect(x: 0, y: 0, width: 0, height: max(200, height - 48.0)))
+        autoresizingMask = .flexibleWidth
+        backgroundColor = .secondarySystemBackground
         bootstrap()
     }
 
@@ -32,15 +33,14 @@ final class MusicPlaybackView: UIView {
     }
 
     override var intrinsicContentSize: CGSize {
-        CGSize(width: UIWindow().screen.bounds.width,
-               height: intrinsicHeight)
+        CGSize(width: UIView.noIntrinsicMetric, height: intrinsicHeight)
     }
 }
 
 // MARK: - ViewBootstrappable
 
 extension MusicPlaybackView: ViewBootstrappable {
-    internal func configureViews() {
+    func configureViews() {
         addSubview(musicTableView)
 
         NSLayoutConstraint.activate([
@@ -75,18 +75,18 @@ extension MusicPlaybackView: UITableViewDataSource {
                 mediaCell.configure(image: nowPlaying.artwork?.image(at: CGSize(width: 256, height: 256)),
                                     title: nowPlaying.title,
                                     artist: nowPlaying.artist)
+            } else {
+                mediaCell.configure(image: UIImage(systemName: "music.note"),
+                                    title: "Not Playing",
+                                    artist: "Start a song in Apple Music to sync")
             }
             return mediaCell
-
-        default: break
+        default:
+            fatalError("Undefined section")
         }
-        fatalError("Undefined cell")
     }
 
     func tableView(_: UITableView, titleForFooterInSection section: Int) -> String? {
-        switch section {
-        case 0: return L10n.subtitleMusicPlayback
-        default: return nil
-        }
+        section == 0 ? L10n.subtitleMusicPlayback : nil
     }
 }

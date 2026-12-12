@@ -55,9 +55,9 @@ final class MapViewOverlay: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    public func configure(playbackMetadata: PlaybackMetadata?) {
+    func configure(playbackMetadata: PlaybackMetadata?) {
         let attributedMetadataString = NSMutableAttributedString()
-        if let formattedAddress = playbackMetadata?.address {
+        if let formattedAddress = playbackMetadata?.address, !formattedAddress.isEmpty {
             let imageAttachment = NSTextAttachment()
             imageAttachment.image = UIImage(systemName: "mappin.and.ellipse",
                                             withConfiguration: UIImage.SymbolConfiguration(scale: .small))?
@@ -68,9 +68,8 @@ final class MapViewOverlay: UIView {
         }
 
         if let myLocation = Current.currentLocationSubject.value,
-            let theirLocation = playbackMetadata?.location {
+           let theirLocation = playbackMetadata?.location {
             let distance = myLocation.distance(from: theirLocation)
-
             let formattedDistance = Current.formatter.distance.string(fromDistance: distance)
             let imageAttachment = NSTextAttachment()
             imageAttachment.image = UIImage(systemName: "map",
@@ -89,7 +88,7 @@ final class MapViewOverlay: UIView {
                 .withTintColor(.white, renderingMode: .alwaysOriginal)
 
             attributedMetadataString.append(NSAttributedString(attachment: imageAttachment))
-            attributedMetadataString.append(NSAttributedString(string: " \(formattedTimeAgo)\n"))
+            attributedMetadataString.append(NSAttributedString(string: " \(formattedTimeAgo)"))
         }
 
         timeDistanceLocation.attributedText = attributedMetadataString
@@ -99,21 +98,23 @@ final class MapViewOverlay: UIView {
 
     @objc func toggleMapPreviewModeAction(sender: UIButton) {
         switch sender.accessibilityIdentifier {
-        case let .some(identifier) where identifier == "2d":
+        case "2d":
             Current.mapDimensionSubject.send(.two)
-        case let .some(identifier) where identifier == "3d":
+        case "3d":
             Current.mapDimensionSubject.send(.three)
-        default: break
+        default:
+            break
         }
     }
 
     @objc func toggleAnnotationsGroupAction(sender: UIButton) {
         switch sender.accessibilityIdentifier {
-        case let .some(identifier) where identifier == "them":
+        case "them":
             Current.mapAnnotationsSubject.send(.them)
-        case let .some(identifier) where identifier == "all":
+        case "all":
             Current.mapAnnotationsSubject.send(.all)
-        default: break
+        default:
+            break
         }
     }
 }
@@ -145,31 +146,36 @@ extension MapViewOverlay: ViewBootstrappable {
     }
 
     func configureStreams() {
-        Current.mapDimensionSubject.sink(receiveValue: { dimension in
-            switch dimension {
-            case .two:
-                self.toggle3DButton.setImage(UIImage(systemName: "view.3d"), for: .normal)
-                self.toggle3DButton.accessibilityIdentifier = "3d"
-
-            case .three:
-                self.toggle3DButton.setImage(UIImage(systemName: "view.2d"), for: .normal)
-                self.toggle3DButton.accessibilityIdentifier = "2d"
+        Current.mapDimensionSubject
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] dimension in
+                guard let self else { return }
+                switch dimension {
+                case .two:
+                    self.toggle3DButton.setImage(UIImage(systemName: "view.3d"), for: .normal)
+                    self.toggle3DButton.accessibilityIdentifier = "3d"
+                case .three:
+                    self.toggle3DButton.setImage(UIImage(systemName: "view.2d"), for: .normal)
+                    self.toggle3DButton.accessibilityIdentifier = "2d"
+                }
             }
-        })
             .store(in: &cancellables)
 
-        Current.mapAnnotationsSubject.sink(receiveValue: { annotationsGroup in
-            switch annotationsGroup {
-            case .them:
-                self.toggle3DButton.isEnabled = true
-                self.toggleAnnotationsButton.setImage(UIImage(systemName: "person.2"), for: .normal)
-                self.toggleAnnotationsButton.accessibilityIdentifier = "all"
-            case .all:
-                self.toggle3DButton.isEnabled = false
-                self.toggleAnnotationsButton.setImage(UIImage(systemName: "person"), for: .normal)
-                self.toggleAnnotationsButton.accessibilityIdentifier = "them"
+        Current.mapAnnotationsSubject
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] annotationsGroup in
+                guard let self else { return }
+                switch annotationsGroup {
+                case .them:
+                    self.toggle3DButton.isEnabled = true
+                    self.toggleAnnotationsButton.setImage(UIImage(systemName: "person.2"), for: .normal)
+                    self.toggleAnnotationsButton.accessibilityIdentifier = "all"
+                case .all:
+                    self.toggle3DButton.isEnabled = false
+                    self.toggleAnnotationsButton.setImage(UIImage(systemName: "person"), for: .normal)
+                    self.toggleAnnotationsButton.accessibilityIdentifier = "them"
+                }
             }
-        })
             .store(in: &cancellables)
     }
 }

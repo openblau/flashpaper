@@ -5,10 +5,19 @@ import UIKit
 
 extension MenuViewController: UITableViewDelegate {
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+
         switch indexPath {
+        case IndexPath(row: 0, section: 0):
+            presentEditDisplayNameAlert()
         case IndexPath(row: 0, section: 1):
             let myGroups = MyGroupsViewController()
             navigationController?.pushViewController(myGroups, animated: true)
+        case IndexPath(row: 1, section: 1):
+            let pairing = ProximityPairingViewController()
+            let nav = UINavigationController(rootViewController: pairing)
+            nav.modalPresentationStyle = .pageSheet
+            present(nav, animated: true)
         case IndexPath(row: 0, section: 2):
             var autoSave = UserDefaults.standard.bool(forKey: Constant.settingAutoSave)
             autoSave.toggle()
@@ -24,11 +33,10 @@ extension MenuViewController: UITableViewDelegate {
             guard let settings = URL(string: UIApplication.openSettingsURLString) else { return }
             UIApplication.shared.open(settings)
         case IndexPath(row: 0, section: 4):
-            let alert = ResetKeysViewController(title: L10n.titleResetKeys,
-                                                message: L10n.bodyResetKeys,
-                                                preferredStyle: .alert)
-            present(alert, animated: true, completion: nil)
-        default: break
+            let alert = ResetKeysAlertFactory.makeAlert()
+            present(alert, animated: true)
+        default:
+            break
         }
     }
 }

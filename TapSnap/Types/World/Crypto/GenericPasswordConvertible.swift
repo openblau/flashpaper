@@ -4,8 +4,8 @@
 import CryptoKit
 import Foundation
 
-/// The interface needed for SecKey conversion.
-protocol GenericPasswordConvertible: CustomStringConvertible {
+/// The interface needed for Keychain generic password key conversion.
+nonisolated protocol GenericPasswordConvertible {
     /// Creates a key from a raw representation.
     init<D>(rawRepresentation data: D) throws where D: ContiguousBytes
 
@@ -13,17 +13,17 @@ protocol GenericPasswordConvertible: CustomStringConvertible {
     var rawRepresentation: Data { get }
 }
 
-extension GenericPasswordConvertible {
-    /// A string version of the key for visual inspection.
+nonisolated extension GenericPasswordConvertible {
+    /// A redacted string version of the key for diagnostics.
     /// IMPORTANT: Never log the actual key data.
-    public var description: String {
+    var keyByteDescription: String {
         rawRepresentation.withUnsafeBytes { bytes in
             L10n.keyByteCount(bytes.count)
         }
     }
 }
 
-// Declare that the Curve25519 keys are generic passord convertible.
+// Declare that Curve25519 keys are generic password convertible.
 extension Curve25519.KeyAgreement.PrivateKey: GenericPasswordConvertible {}
 extension Curve25519.KeyAgreement.PublicKey: GenericPasswordConvertible {}
 extension Curve25519.Signing.PrivateKey: GenericPasswordConvertible {}
@@ -31,42 +31,39 @@ extension Curve25519.Signing.PublicKey: GenericPasswordConvertible {}
 
 // Ensure that SymmetricKey is generic password convertible.
 extension SymmetricKey: GenericPasswordConvertible {
-    init<D>(rawRepresentation data: D) throws where D: ContiguousBytes {
+    nonisolated init<D>(rawRepresentation data: D) throws where D: ContiguousBytes {
         self.init(data: data)
     }
 
-    var rawRepresentation: Data {
-        dataRepresentation // Contiguous bytes repackaged as a Data instance.
+    nonisolated var rawRepresentation: Data {
+        dataRepresentation
     }
 }
 
 // Ensure that Secure Enclave keys are generic password convertible.
 extension SecureEnclave.P256.KeyAgreement.PrivateKey: GenericPasswordConvertible {
-    init<D>(rawRepresentation data: D) throws where D: ContiguousBytes {
+    nonisolated init<D>(rawRepresentation data: D) throws where D: ContiguousBytes {
         try self.init(dataRepresentation: data.dataRepresentation)
     }
 
-    var rawRepresentation: Data {
-        dataRepresentation // Contiguous bytes repackaged as a Data instance.
+    nonisolated var rawRepresentation: Data {
+        dataRepresentation
     }
 }
 
 extension SecureEnclave.P256.Signing.PrivateKey: GenericPasswordConvertible {
-    init<D>(rawRepresentation data: D) throws where D: ContiguousBytes {
+    nonisolated init<D>(rawRepresentation data: D) throws where D: ContiguousBytes {
         try self.init(dataRepresentation: data.dataRepresentation)
     }
 
-    var rawRepresentation: Data {
-        dataRepresentation // Contiguous bytes repackaged as a Data instance.
+    nonisolated var rawRepresentation: Data {
+        dataRepresentation
     }
 }
 
-extension ContiguousBytes {
-    /// A Data instance created safely from the contiguous bytes without making any copies.
+nonisolated extension ContiguousBytes {
+    /// Safely copies contiguous bytes into an owned `Data` value.
     var dataRepresentation: Data {
-        withUnsafeBytes { bytes in
-            let cfdata = CFDataCreateWithBytesNoCopy(nil, bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), bytes.count, kCFAllocatorNull)
-            return ((cfdata as NSData?) as Data?) ?? Data()
-        }
+        withUnsafeBytes { Data($0) }
     }
 }

@@ -4,153 +4,121 @@
 import CloudKit
 import Combine
 import CoreLocation
-import os.log
+import os
 import PencilKit
-import StoreKit
 import UIKit
 import UserNotifications
 
-@UIApplicationMain
-class AppDelegate: UIResponder, UIApplicationDelegate {
-    var window: UIWindow?
+@main
+final class AppDelegate: UIResponder, UIApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
-    lazy var sensorVisualizerWindow: SensorVisualizerWindow = {
-        SensorVisualizerWindow(frame: UIScreen.main.bounds,
-                               primary: .systemBlue,
-                               secondary: .systemBlue)
-    }()
+    private var storeKitListenerTask: Task<Void, Never>?
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         bootstrap()
 
-        do { // Bootstrap user
-            if let data = UserDefaults.standard.data(forKey: Constant.userAccount),
-                let record = try? CKRecord.unarchive(data: data) {
-                Current.cloudKitUserSubject.send(record)
-            }
+        // Restore cached user account
+        if let data = UserDefaults.standard.data(forKey: Constant.userAccount),
+           let record = try? CKRecord.unarchive(data: data) {
+            Current.cloudKitUserSubject.send(record)
         }
 
-        do { // StoreKit
-            SKPaymentQueue.default().add(self)
-        }
+        // StoreKit 2 transaction observer
+        if !ProcessInfo.processInfo.isRunningUnitTests {
+            storeKitListenerTask = startStoreKitTransactionListener()
 
-        do { // Notificaions
+            // Notifications
             UIApplication.shared.registerForRemoteNotifications()
             UNUserNotificationCenter.current().delegate = self
         }
 
-        
-        do { // CloudKit
-            try FileManager.default.createDirectory(at: URL.inboxURL, withIntermediateDirectories: true, attributes: nil)
-            try FileManager.default.createDirectory(at: URL.outboxURL, withIntermediateDirectories: true, attributes: nil)
-            try FileManager.default.createDirectory(at: URL.encryptedOutboxURL, withIntermediateDirectories: true, attributes: nil)
+        // Local media directories
+        do {
+            try FileManager.default.createDirectory(at: URL.inboxURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: URL.outboxURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: URL.encryptedOutboxURL, withIntermediateDirectories: true)
         } catch {
-            os_log("%@", log: .fileManager, type: .error, error.localizedDescription)
+            AppLogger.fileManager.error("Failed creating media directories: \(error.localizedDescription, privacy: .public)")
         }
 
-        do { // Delegates
-            Current.locationManager.delegate = self
+        // Location
+        Current.locationManager.delegate = self
+        let locationStatus = Current.locationManager.authorizationStatus
+        Current.currentLocationAuthorizationSubject.send(locationStatus)
+        if locationStatus == .authorizedWhenInUse || locationStatus == .authorizedAlways {
+            Current.locationManager.startMonitoringSignificantLocationChanges()
+            Current.locationManager.requestLocation()
         }
 
-        do { // Location
-            if CLLocationManager.authorizationStatus() == .authorizedWhenInUse {
-                Current.locationManager.startMonitoringSignificantLocationChanges()
-            }
-        }
-
-        do { // Global settings
-            UIView.appearance().overrideUserInterfaceStyle = .dark
-            UIView.appearance(whenContainedInInstancesOf: [PKCanvasView.self]).overrideUserInterfaceStyle = .light
-
-            UINavigationBar.appearance().setBackgroundImage(UIImage(), for: .default)
-            UINavigationBar.appearance().shadowImage = UIImage()
-            UINavigationBar.appearance().backgroundColor = .clear
-            UINavigationBar.appearance().isTranslucent = true
-            
-            UIBarButtonItem.appearance().tintColor = .label
-        }
-
-        window = sensorVisualizerWindow
-        window?.rootViewController = RootViewController()
-        window?.makeKeyAndVisible()
+        // Global appearance
+        UIView.appearance().overrideUserInterfaceStyle = .dark
+        UIView.appearance(whenContainedInInstancesOf: [PKCanvasView.self]).overrideUserInterfaceStyle = .light
+        UIBarButtonItem.appearance().tintColor = .label
 
         return true
     }
 
-    func applicationWillEnterForeground(_: UIApplication) {
-        if CLLocationManager.authorizationStatus() == .authorizedWhenInUse {
-            Current.locationManager.startMonitoringSignificantLocationChanges()
-        }
-        CKContainer.default().fetchAllGroups()
-        CKContainer.default().fetchUnreadMessages()
+    func application(_: UIApplication,
+                     configurationForConnecting connectingSceneSession: UISceneSession,
+                     options _: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+        config.delegateClass = SceneDelegate.self
+        return config
     }
 
     func application(_: UIApplication,
-                     didReceiveRemoteNotification _: [AnyHashable: Any],
-                     fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            CKContainer.default().fetchUnreadMessages { result in
-                completionHandler(result)
-            }
-        }
+                     didReceiveRemoteNotification _: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
+        await CKContainer.tapsnap.fetchAllGroups()
+        return await CKContainer.tapsnap.fetchUnreadMessages(silent: true)
     }
-
-    // MARK: - CloudKit
 
     func application(_: UIApplication,
                      userDidAcceptCloudKitShareWith cloudKitShareMetadata: CKShare.Metadata) {
-        let acceptShareOperation = CKAcceptSharesOperation(shareMetadatas: [cloudKitShareMetadata])
+        Task {
+            do {
+                let container = CKContainer(identifier: cloudKitShareMetadata.containerIdentifier)
+                _ = try await container.accept(cloudKitShareMetadata)
+                await CKContainer.tapsnap.fetchAllGroups()
+                await CKContainer.tapsnap.subscribeToInbox()
+                await CKContainer.tapsnap.fetchUnreadMessages()
+            } catch {
+                AppLogger.cloudKit.error("Failed accepting CloudKit share: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+}
 
-        acceptShareOperation.qualityOfService = .userInteractive
-        acceptShareOperation.perShareCompletionBlock = { _, _, error in
-            switch error {
-            case let .some(error): os_log("%@", log: .cloudKit, type: .error, error.localizedDescription)
-            case .none: break
-            }
-        }
-        acceptShareOperation.acceptSharesCompletionBlock = { error in
-            switch error {
-            case let .some(error): os_log("%@", log: .cloudKit, type: .error, error.localizedDescription)
-            case .none: break
-            }
-        }
-        CKContainer(identifier: cloudKitShareMetadata.containerIdentifier).add(acceptShareOperation)
+nonisolated extension ProcessInfo {
+    var isRunningUnitTests: Bool {
+        environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil
     }
 }
 
 extension AppDelegate: ViewBootstrappable {
     func configureStreams() {
-        Current.showTouchVisuzlierSubject
-            .receive(on: DispatchQueue.main)
-            .sink { showVisualizer in
-                self.sensorVisualizerWindow
-                    .visualizationWindow
-                    .isHidden = !showVisualizer
-            }.store(in: &cancellables)
-
         Current.inboxURLsSubject
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { inboxState in
-                switch inboxState {
-                case let .completedFetching(urls):
-                    switch urls {
-                    case let .some(urls): UIApplication.shared.applicationIconBadgeNumber = urls.count
-                    case .none: UIApplication.shared.applicationIconBadgeNumber = 0
+                guard case let .completedFetching(urls) = inboxState else { return }
+                let count = urls?.count ?? 0
+                Task {
+                    do {
+                        try await UNUserNotificationCenter.current().setBadgeCount(count)
+                    } catch {
+                        AppLogger.userNotification.error("Failed updating badge count: \(error.localizedDescription, privacy: .public)")
                     }
-                default: break
                 }
-            }.store(in: &cancellables)
+            }
+            .store(in: &cancellables)
 
         Current.reachability
             .reachabilitySubject
+            .receive(on: DispatchQueue.main)
             .sink { status in
-                switch status {
-                case .offline:
-                    UNUserNotificationCenter.current()
-                        .add(UNNotificationRequest.noConnectivity)
-                case .online, .unknown: break
-                }
-            }.store(in: &cancellables)
+                guard case .offline = status else { return }
+                UNUserNotificationCenter.current().add(UNNotificationRequest.noConnectivity)
+            }
+            .store(in: &cancellables)
     }
 }

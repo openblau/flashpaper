@@ -4,54 +4,78 @@
 import CryptoKit
 import Foundation
 
-struct PublicKeyCryptography {
-    let protocolSalt = "Working on the weekend as usual, way off in the deepend as usual".data(using: .utf8)!
+nonisolated struct PublicKeyCryptography: Sendable {
+    let protocolSalt = Data("Working on the weekend as usual, way off in the deepend as usual".utf8)
 
-    /// Generates an ephemeral key agreement key and performs key agreement to get the shared secret and derive the symmetric encryption key.
-    func encrypt(_ data: Data, to theirEncryptionKey: Curve25519.KeyAgreement.PublicKey, signedBy ourSigningKey: Curve25519.Signing.PrivateKey) throws ->
-        SealedMessage {
-            let ephemeralKey = Curve25519.KeyAgreement.PrivateKey()
-            let ephemeralPublicKey = ephemeralKey.publicKey.rawRepresentation
-
-            let sharedSecret = try ephemeralKey.sharedSecretFromKeyAgreement(with: theirEncryptionKey)
-
-            let symmetricKey = sharedSecret.hkdfDerivedSymmetricKey(using: SHA256.self,
-                                                                    salt: protocolSalt,
-                                                                    sharedInfo: ephemeralPublicKey +
-                                                                        theirEncryptionKey.rawRepresentation +
-                                                                        ourSigningKey.publicKey.rawRepresentation,
-                                                                    outputByteCount: 32)
-
-            let ciphertext = try ChaChaPoly.seal(data, using: symmetricKey).combined
-            let signature = try ourSigningKey.signature(for: ciphertext + ephemeralPublicKey + theirEncryptionKey.rawRepresentation)
-
-            return (ephemeralPublicKey, ciphertext, signature)
-        }
-
-    enum DecryptionErrors: Error {
+    enum DecryptionErrors: Error, Equatable, Sendable {
         case authenticationError
+        case invalidCiphertext
     }
 
-    /// Generates an ephemeral key agreement key and the performs key agreement to get the shared secret and derive the symmetric encryption key.
+    /// Generates an ephemeral key agreement key, derives a shared symmetric key via HKDF-SHA256,
+    /// seals the payload with ChaCha20-Poly1305, and signs the ciphertext + ephemeral key + recipient public key.
+    func encrypt(_ data: Data,
+                 to theirEncryptionKey: Curve25519.KeyAgreement.PublicKey,
+                 signedBy ourSigningKey: Curve25519.Signing.PrivateKey) throws -> SealedMessage {
+        let ephemeralKey = Curve25519.KeyAgreement.PrivateKey()
+        let ephemeralPublicKey = ephemeralKey.publicKey.rawRepresentation
+
+        let sharedSecret = try ephemeralKey.sharedSecretFromKeyAgreement(with: theirEncryptionKey)
+
+        let symmetricKey = sharedSecret.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: protocolSalt,
+            sharedInfo: ephemeralPublicKey +
+                theirEncryptionKey.rawRepresentation +
+                ourSigningKey.publicKey.rawRepresentation,
+            outputByteCount: 32
+        )
+
+        let ciphertext = try ChaChaPoly.seal(data, using: symmetricKey).combined
+        let signature = try ourSigningKey.signature(
+            for: ciphertext + ephemeralPublicKey + theirEncryptionKey.rawRepresentation
+        )
+
+        return SealedMessage(
+            ephemeralPublicKeyData: ephemeralPublicKey,
+            ciphertextData: ciphertext,
+            signatureData: signature
+        )
+    }
+
+    /// Verifies the sender's Ed25519 signature, derives the shared symmetric key using the ephemeral
+    /// public key and our private key agreement key, and opens the ChaCha20-Poly1305 sealed box.
     func decrypt(_ sealedMessage: SealedMessage,
                  using ourKeyEncryptionKey: Curve25519.KeyAgreement.PrivateKey,
                  from theirSigningKey: Curve25519.Signing.PublicKey) throws -> Data {
-        let data = sealedMessage.ciphertextData + sealedMessage.ephemeralPublicKeyData + ourKeyEncryptionKey.publicKey.rawRepresentation
-        guard theirSigningKey.isValidSignature(sealedMessage.signatureData, for: data) else {
+        let authenticatedData = sealedMessage.ciphertextData +
+            sealedMessage.ephemeralPublicKeyData +
+            ourKeyEncryptionKey.publicKey.rawRepresentation
+
+        guard theirSigningKey.isValidSignature(sealedMessage.signatureData, for: authenticatedData) else {
             throw DecryptionErrors.authenticationError
         }
 
-        let ephemeralKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: sealedMessage.ephemeralPublicKeyData)
+        let ephemeralKey = try Curve25519.KeyAgreement.PublicKey(
+            rawRepresentation: sealedMessage.ephemeralPublicKeyData
+        )
         let sharedSecret = try ourKeyEncryptionKey.sharedSecretFromKeyAgreement(with: ephemeralKey)
 
-        let symmetricKey = sharedSecret.hkdfDerivedSymmetricKey(using: SHA256.self,
-                                                                salt: protocolSalt,
-                                                                sharedInfo: ephemeralKey.rawRepresentation +
-                                                                    ourKeyEncryptionKey.publicKey.rawRepresentation +
-                                                                    theirSigningKey.rawRepresentation,
-                                                                outputByteCount: 32)
+        let symmetricKey = sharedSecret.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: protocolSalt,
+            sharedInfo: ephemeralKey.rawRepresentation +
+                ourKeyEncryptionKey.publicKey.rawRepresentation +
+                theirSigningKey.rawRepresentation,
+            outputByteCount: 32
+        )
 
-        let sealedBox = try! ChaChaPoly.SealedBox(combined: sealedMessage.ciphertextData)
+        let sealedBox: ChaChaPoly.SealedBox
+        do {
+            sealedBox = try ChaChaPoly.SealedBox(combined: sealedMessage.ciphertextData)
+        } catch {
+            throw DecryptionErrors.invalidCiphertext
+        }
 
         return try ChaChaPoly.open(sealedBox, using: symmetricKey)
     }

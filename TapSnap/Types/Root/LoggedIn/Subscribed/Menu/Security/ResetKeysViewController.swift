@@ -4,32 +4,33 @@
 import CloudKit
 import UIKit
 
-class ResetKeysViewController: UIAlertController {
-    private let kConfirmationText = "RESET KEYS"
-    var groupName: String?
-    lazy var cancelAction = UIAlertAction(title: L10n.titleCancel, style: .cancel, handler: nil)
-    lazy var resetAction = UIAlertAction(title: L10n.titleReset, style: .destructive) { _ in
-        CKContainer.default().bootstrapKeys(reset: true)
-        CKContainer.default().removeAllSubscriptions()
-    }
+enum ResetKeysAlertFactory {
+    private static let confirmationText = "RESET KEYS"
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
+    static func makeAlert() -> UIAlertController {
+        let alert = UIAlertController(title: L10n.titleResetKeys,
+                                      message: L10n.bodyResetKeys,
+                                      preferredStyle: .alert)
 
-        addTextField()
-        textFields?.first?.placeholder = kConfirmationText
-        textFields?.first?.clearButtonMode = .whileEditing
-        textFields?.first?.delegate = self
-
+        let resetAction = UIAlertAction(title: L10n.titleReset, style: .destructive) { _ in
+            Task {
+                await CKContainer.tapsnap.removeAllSubscriptions()
+                await CKContainer.tapsnap.bootstrapKeys(reset: true)
+            }
+        }
         resetAction.isEnabled = false
 
-        addAction(cancelAction)
-        addAction(resetAction)
-    }
-}
+        alert.addTextField { textField in
+            textField.placeholder = confirmationText
+            textField.clearButtonMode = .whileEditing
+            textField.autocapitalizationType = .allCharacters
+            textField.addAction(UIAction { _ in
+                resetAction.isEnabled = (textField.text == confirmationText)
+            }, for: .editingChanged)
+        }
 
-extension ResetKeysViewController: UITextFieldDelegate {
-    func textFieldDidChangeSelection(_ textField: UITextField) {
-        actions.first(where: { $0.title == "Reset" })?.isEnabled = textField.text == kConfirmationText
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(resetAction)
+        return alert
     }
 }

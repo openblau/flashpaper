@@ -18,6 +18,7 @@ final class RecordProgressView: UIView {
     override init(frame _: CGRect) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
+        isUserInteractionEnabled = false
         bootstrap()
     }
 
@@ -38,39 +39,49 @@ extension RecordProgressView: ViewBootstrappable {
         widthConstraint?.isActive = true
     }
 
-    internal func configureStreams() {
-        Current.mediaActionSubject.sink { action in
-            switch action {
-            case .captureVideoStart:
-                self.widthConstraint?.constant = UIScreen.main.bounds.width
-                UIView.animate(withDuration: 10.0,
-                               delay: 0.0,
-                               options: .curveLinear,
-                               animations: {
-                                   self.layoutIfNeeded()
-                               },
-                               completion: { _ in
-                                   guard !(Current.mediaActionSubject.value == .captureVideoEnd) else { return }
-                                   Current.mediaActionSubject.send(.captureVideoEnd)
-                                })
+    func configureStreams() {
+        Current.mediaActionSubject
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] action in
+                guard let self else { return }
+                switch action {
+                case .captureVideoStart:
+                    self.progressView.layer.removeAllAnimations()
+                    self.widthConstraint?.constant = 0
+                    self.layoutIfNeeded()
 
-                UIView.animate(withDuration: 1,
-                               delay: 0.0,
-                               options: [.repeat, .autoreverse],
-                               animations: {
-                                   self.progressView.backgroundColor = UIColor(displayP3Red: 0.500,
-                                                                               green: 0.134,
-                                                                               blue: 0.115,
-                                                                               alpha: 1.0)
-                               },
-                               completion: nil)
-            case .none, .captureVideoEnd:
-                self.progressView.layer.removeAllAnimations()
-                self.progressView.backgroundColor = .systemRed
-                self.widthConstraint?.constant = 0
-            default: break
+                    let targetWidth = self.bounds.width > 0 ? self.bounds.width : (self.superview?.bounds.width ?? 390)
+                    self.widthConstraint?.constant = targetWidth
+
+                    UIView.animate(withDuration: 10.0,
+                                   delay: 0.0,
+                                   options: .curveLinear,
+                                   animations: {
+                                       self.layoutIfNeeded()
+                                   },
+                                   completion: { finished in
+                                       guard finished, Current.mediaActionSubject.value == .captureVideoStart else { return }
+                                       Current.mediaActionSubject.send(.captureVideoEnd)
+                                   })
+
+                    UIView.animate(withDuration: 1.0,
+                                   delay: 0.0,
+                                   options: [.repeat, .autoreverse],
+                                   animations: {
+                                       self.progressView.backgroundColor = UIColor(displayP3Red: 0.500,
+                                                                                   green: 0.134,
+                                                                                   blue: 0.115,
+                                                                                   alpha: 1.0)
+                                   })
+                case .none, .captureVideoEnd, .cancelMediaStart:
+                    self.progressView.layer.removeAllAnimations()
+                    self.progressView.backgroundColor = .systemRed
+                    self.widthConstraint?.constant = 0
+                    self.layoutIfNeeded()
+                default:
+                    break
+                }
             }
-        }
-        .store(in: &cancellables)
+            .store(in: &cancellables)
     }
 }

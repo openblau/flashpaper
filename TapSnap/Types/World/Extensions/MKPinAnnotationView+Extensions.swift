@@ -2,8 +2,7 @@
 // Copyright (c) 2020 Tapsnap, LLC
 
 import MapKit
-import UIKit
 
-extension MKPinAnnotationView {
+extension MKMarkerAnnotationView {
     static var id: String { String(describing: self) }
 }

@@ -3,5 +3,14 @@
 
 import Foundation
 
-typealias SealedMessage = (ephemeralPublicKeyData: Data, ciphertextData: Data, signatureData: Data)
-typealias SealedURL = (ephemeralPublicKeyURL: URL, ciphertexURL: URL, signatureURL: URL)
+nonisolated struct SealedMessage: Sendable, Equatable {
+    let ephemeralPublicKeyData: Data
+    let ciphertextData: Data
+    let signatureData: Data
+}
+
+nonisolated struct SealedURL: Sendable, Equatable {
+    let ephemeralPublicKeyURL: URL
+    let ciphertextURL: URL
+    let signatureURL: URL
+}

@@ -2,23 +2,221 @@
 // Copyright (c) 2020 Tapsnap, LLC
 
 import CloudKit
-import Combine
-import CryptoKit
-import os.log
-import UIKit
+import os
 
-extension CKContainer {
+nonisolated enum CloudKitSyncError: Error, LocalizedError, Sendable {
+    case accountUnavailable(CKAccountStatus)
+    case missingUserRecordID
+    case missingShareReference
+    case missingShareURL
+    case missingSigningKeys
+    case missingEncryptionKey
+    case noRecipientsInGroup
+
+    var errorDescription: String? {
+        switch self {
+        case let .accountUnavailable(status):
+            switch status {
+            case .noAccount:
+                return "No iCloud account is signed in on this device. Sign in to iCloud in Settings, then try again."
+            case .restricted:
+                return "iCloud access is restricted on this device."
+            case .couldNotDetermine, .temporarilyUnavailable:
+                return "iCloud is temporarily unavailable. Please try again."
+            case .available:
+                return nil
+            @unknown default:
+                return "Unable to verify iCloud account status."
+            }
+        case .missingUserRecordID:
+            return "Unable to determine the current iCloud user record ID."
+        case .missingShareReference:
+            return "This group does not have an associated CloudKit share."
+        case .missingShareURL:
+            return "Could not generate an iCloud share link for this group."
+        case .missingSigningKeys:
+            return "Local signing keys are unavailable."
+        case .missingEncryptionKey:
+            return "Local encryption key is unavailable."
+        case .noRecipientsInGroup:
+            return "There are no other participants in this group yet."
+        }
+    }
+}
+
+nonisolated extension CKContainer {
+    static let tapsnapContainerIdentifier = "iCloud.com.joeblau.tapsnap"
+
+    static var tapsnap: CKContainer {
+        CKContainer(identifier: tapsnapContainerIdentifier)
+    }
+
+    static var privateKeyRecordID: CKRecord.ID {
+        CKRecord.ID(recordName: "tapsnap-private-key")
+    }
+
+    static func userAliasRecordID(for userRecordID: CKRecord.ID) -> CKRecord.ID {
+        CKRecord.ID(recordName: "tapsnap-user-\(userRecordID.recordName)")
+    }
+
+    static func publicKeyRecordID(for userRecordID: CKRecord.ID) -> CKRecord.ID {
+        CKRecord.ID(recordName: "tapsnap-public-key-\(userRecordID.recordName)")
+    }
+
+    /// Returns `true` when CloudKit reports a record type or queryable index has not been created yet
+    /// (common on a brand-new CloudKit Development container before records/indexes exist).
+    static func isMissingSchemaOrIndexError(_ error: Error) -> Bool {
+        guard let ckError = error as? CKError else { return false }
+        switch ckError.code {
+        case .unknownItem, .invalidArguments:
+            return true
+        default:
+            return false
+        }
+    }
+
     var sharedZoneID: CKRecordZone.ID {
-        CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKRecordZone.ID.default.ownerName)
+        CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+    }
+
+    func database(for group: CKRecord) -> CKDatabase {
+        group.isOwnedByCurrentUser ? privateCloudDatabase : sharedCloudDatabase
     }
 
     func no(error: Error?) -> Bool {
-        switch error {
-        case let .some(error):
-            os_log("%@", log: .cloudKit, type: .error, error.localizedDescription)
+        if let error {
+            AppLogger.cloudKit.error("\(error.localizedDescription, privacy: .public)")
             return false
-        case .none:
-            return true
         }
+        return true
+    }
+
+    func ensureSharedZoneExists() async throws {
+        do {
+            _ = try await privateCloudDatabase.recordZone(for: sharedZoneID)
+        } catch let ckError as CKError where ckError.code == .zoneNotFound || ckError.code == .userDeletedZone {
+            let sharedZone = CKRecordZone(zoneID: sharedZoneID)
+            _ = try await privateCloudDatabase.save(sharedZone)
+        }
+    }
+
+    func resolveUserRecordID() async throws -> CKRecord.ID {
+        if let cachedName = UserDefaults.standard.string(forKey: Constant.currentUserRecordName),
+           !cachedName.isEmpty {
+            return CKRecord.ID(recordName: cachedName)
+        }
+
+        let recordID = try await userRecordID()
+        UserDefaults.standard.set(recordID.recordName, forKey: Constant.currentUserRecordName)
+        return recordID
+    }
+
+    func currentUserReference() async throws -> CKRecord.Reference {
+        let recordID = try await resolveUserRecordID()
+        return CKRecord.Reference(recordID: recordID, action: .none)
+    }
+
+    /// Fetches a single record by deterministic ID without requiring any CloudKit queryable indexes.
+    /// Returns `nil` when the record does not exist yet (`.unknownItem`), and rethrows real failures.
+    func fetchRecordIfExists(for recordID: CKRecord.ID, in database: CKDatabase) async throws -> CKRecord? {
+        do {
+            return try await database.record(for: recordID)
+        } catch let ckError as CKError where ckError.code == .unknownItem {
+            return nil
+        }
+    }
+
+    /// Batch-fetches records by deterministic IDs without requiring any CloudKit queryable indexes.
+    func fetchRecordsIfPresent(for recordIDs: [CKRecord.ID], in database: CKDatabase) async throws -> [CKRecord.ID: CKRecord] {
+        guard !recordIDs.isEmpty else { return [:] }
+        var found = [CKRecord.ID: CKRecord]()
+        for chunk in recordIDs.chunked(into: 100) {
+            let results = try await database.records(for: chunk)
+            for (recordID, result) in results {
+                switch result {
+                case let .success(record):
+                    found[recordID] = record
+                case let .failure(error):
+                    if !Self.isMissingSchemaOrIndexError(error) {
+                        AppLogger.cloudKit.error("Failed fetching record \(recordID.recordName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    /// Fetches all records of `recordType` in a custom/shared zone via `recordZoneChanges`,
+    /// which requires no CloudKit queryable indexes on `recordName` or custom fields.
+    func fetchAllRecordsInZone(zoneID: CKRecordZone.ID,
+                               in database: CKDatabase,
+                               recordType: CKRecord.RecordType) async throws -> [CKRecord] {
+        var recordsByID = [CKRecord.ID: CKRecord]()
+        var token: CKServerChangeToken?
+
+        while true {
+            let page = try await database.recordZoneChanges(inZoneWith: zoneID, since: token)
+            for (_, modification) in page.modificationResultsByID {
+                switch modification {
+                case let .success(change):
+                    if change.record.recordType == recordType {
+                        recordsByID[change.record.recordID] = change.record
+                    }
+                case let .failure(error):
+                    AppLogger.cloudKit.error("Zone change fetch failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            for deletion in page.deletions {
+                recordsByID.removeValue(forKey: deletion.recordID)
+            }
+            token = page.changeToken
+            if !page.moreComing {
+                break
+            }
+        }
+
+        return Array(recordsByID.values)
+    }
+
+    func fetchAllRecords(matching query: CKQuery,
+                         in database: CKDatabase,
+                         zoneID: CKRecordZone.ID? = nil,
+                         desiredKeys: [CKRecord.FieldKey]? = nil) async throws -> [CKRecord] {
+        var collected = [CKRecord]()
+        let firstPage = try await database.records(
+            matching: query,
+            inZoneWith: zoneID,
+            desiredKeys: desiredKeys,
+            resultsLimit: CKQueryOperation.maximumResults
+        )
+
+        for (_, result) in firstPage.matchResults {
+            switch result {
+            case let .success(record):
+                collected.append(record)
+            case let .failure(error):
+                AppLogger.cloudKit.error("Record match failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        var cursor = firstPage.queryCursor
+        while let activeCursor = cursor {
+            let page = try await database.records(
+                continuingMatchFrom: activeCursor,
+                desiredKeys: desiredKeys,
+                resultsLimit: CKQueryOperation.maximumResults
+            )
+            for (_, result) in page.matchResults {
+                switch result {
+                case let .success(record):
+                    collected.append(record)
+                case let .failure(error):
+                    AppLogger.cloudKit.error("Record continuation match failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            cursor = page.queryCursor
+        }
+
+        return collected
     }
 }

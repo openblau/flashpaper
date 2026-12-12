@@ -24,14 +24,42 @@
 	<true/>
 	<key>NSAppleMusicUsageDescription</key>
 	<string>Tapsnap uses apple music to enhance your messages</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_tapsnap-pair._tcp</string>
+		<string>_tapsnap-pair._udp</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Tapsnap uses your cameras to capture amazing moments</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Tapsnap discovers nearby iPhones so you can tap two phones together to share or join a group</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Tapsnap uses your location to show your friends where you are</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Tapsnap recourds audio and music with your video taps</string>
+	<string>Tapsnap records audio and music with your video taps</string>
+	<key>NSNearbyInteractionUsageDescription</key>
+	<string>Tapsnap uses Nearby Interaction to detect when two iPhones are tapped together to join a group</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Tapsnap saves taps to your photo library when you tap save or enable Auto-Save</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Tapsnap will automatically save sent taps to your photo library</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
@@ -39,10 +67,6 @@
 	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
-	<key>UIRequiresFullScreen</key>
-	<true/>
-	<key>UIStatusBarStyle</key>
-	<string>UIStatusBarStyleLightContent</string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
@@ -50,8 +74,9 @@
 	<key>UISupportedInterfaceOrientations~ipad</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
-	<key>UIViewControllerBasedStatusBarAppearance</key>
-	<false/>
 </dict>
 </plist>

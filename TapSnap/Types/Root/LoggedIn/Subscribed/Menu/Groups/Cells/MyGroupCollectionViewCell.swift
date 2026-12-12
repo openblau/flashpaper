@@ -4,7 +4,7 @@
 import CloudKit
 import UIKit
 
-class MyGroupCollectionViewCell: UICollectionViewCell {
+final class MyGroupCollectionViewCell: UICollectionViewCell {
     public private(set) var record: CKRecord?
 
     private lazy var contactImageView: UIImageView = {
@@ -20,10 +20,12 @@ class MyGroupCollectionViewCell: UICollectionViewCell {
         let l = UILabel()
         l.translatesAutoresizingMaskIntoConstraints = false
         l.adjustsFontSizeToFitWidth = true
-        l.minimumScaleFactor = 0.4
+        l.minimumScaleFactor = 0.5
+        l.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
+        l.textColor = .white
         l.layer.shadowColor = UIColor.black.cgColor
         l.layer.shadowOffset = .zero
-        l.layer.shadowRadius = 1
+        l.layer.shadowRadius = 2
         l.layer.shadowOpacity = 1.0
         l.textAlignment = .center
         l.lineBreakMode = .byTruncatingTail
@@ -35,6 +37,7 @@ class MyGroupCollectionViewCell: UICollectionViewCell {
         translatesAutoresizingMaskIntoConstraints = false
         backgroundColor = .secondarySystemBackground
         layer.cornerRadius = 16
+        clipsToBounds = true
         bootstrap()
     }
 
@@ -42,38 +45,36 @@ class MyGroupCollectionViewCell: UICollectionViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        contactImageView.image = nil
+        contactTitleLabel.text = nil
+        record = nil
+    }
+
     func configure(record: CKRecord) {
         self.record = record
 
         if let avatarAsset = record[GroupKey.avatar] as? CKAsset,
-            let avatarURL = avatarAsset.fileURL,
-            let avatarData = try? Data(contentsOf: avatarURL),
-            let image = UIImage(data: avatarData) {
+           let avatarURL = avatarAsset.fileURL,
+           let avatarData = try? Data(contentsOf: avatarURL),
+           let image = UIImage(data: avatarData) {
+            contactImageView.contentMode = .scaleAspectFill
             contactImageView.image = image
         } else {
-            contactImageView.image = UIImage(systemName: "exclamationmark.triangle.fill")
+            contactImageView.contentMode = .center
+            contactImageView.image = UIImage(
+                systemName: "person.2.fill",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 40, weight: .regular)
+            )
         }
 
-        if let title = record[GroupKey.name] as? String {
-//            let userCount = record[GroupKey.userCount] as? Int ?? 1
-            let attributedString = NSMutableAttributedString()
-//            switch userCount {
-//            case 1 ... 50:
-//                let imageAttachment = NSTextAttachment()
-//                imageAttachment.image = UIImage(systemName: "\(userCount).circle.fill",
-//                                                withConfiguration: UIImage.SymbolConfiguration(scale: .large))?
-//                    .withTintColor(.label, renderingMode: .alwaysTemplate)
-//                attributedString.append(NSAttributedString(attachment: imageAttachment))
-//            default: break
-//            }
-            attributedString.append(NSAttributedString(string: "\(title)"))
-            contactTitleLabel.attributedText = attributedString
-        }
+        contactTitleLabel.text = record[GroupKey.name] as? String
     }
 }
 
 extension MyGroupCollectionViewCell: ViewBootstrappable {
-    internal func configureViews() {
+    func configureViews() {
         contentView.addSubview(contactImageView)
         contactImageView.topAnchor.constraint(equalTo: contentView.topAnchor).isActive = true
         contactImageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor).isActive = true
@@ -81,9 +82,9 @@ extension MyGroupCollectionViewCell: ViewBootstrappable {
         contactImageView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor).isActive = true
 
         contentView.addSubview(contactTitleLabel)
-        contactTitleLabel.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        contactTitleLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4).isActive = true
-        contactTitleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor).isActive = true
-        contactTitleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor).isActive = true
+        contactTitleLabel.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        contactTitleLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8).isActive = true
+        contactTitleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8).isActive = true
+        contactTitleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8).isActive = true
     }
 }

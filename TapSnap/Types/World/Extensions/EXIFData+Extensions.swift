@@ -2,259 +2,405 @@
 // Copyright (c) 2020 Tapsnap, LLC
 
 import AVFoundation
-import CloudKit
 import CoreLocation
+import ImageIO
 import MediaPlayer
 import UIKit
 
-// MARK: - Photo
+nonisolated struct MusicMetadataSnapshot: Sendable {
+    let coverArtData: Data?
+    let title: String?
+    let artist: String?
+    let songId: String?
+}
+
+// MARK: - Photo Metadata
 
 extension Data {
     func updateMetadata(group name: String?) -> Data? {
+        let includeLocation = Current.locationTaggingEnabledSubject.value
+        let location = includeLocation ? Current.currentLocationSubject.value : nil
+        let address = includeLocation ? Current.currentAddressSubject.value : nil
+        let author = UserDefaults.standard.string(forKey: Constant.currentUserName)
+        let avatarData = UserDefaults.standard.data(forKey: Constant.currentUserAvatar)
+
+        var music: MusicMetadataSnapshot?
+        if Current.musicSyncSubject.value,
+           let nowPlaying = MPMusicPlayerController.systemMusicPlayer.nowPlayingItem {
+            music = MusicMetadataSnapshot(
+                coverArtData: nowPlaying.artwork?.image(at: CGSize(width: 128, height: 128))?.pngData(),
+                title: nowPlaying.title,
+                artist: nowPlaying.artist,
+                songId: String(nowPlaying.playbackStoreID)
+            )
+        }
+
+        return updateMetadata(
+            group: name,
+            author: author,
+            address: address,
+            location: location,
+            date: Date(),
+            avatarData: avatarData,
+            music: music
+        )
+    }
+
+    nonisolated func updateMetadata(group name: String?,
+                                    author: String?,
+                                    address: String?,
+                                    location: CLLocation?,
+                                    date: Date,
+                                    avatarData: Data? = nil,
+                                    music: MusicMetadataSnapshot? = nil) -> Data? {
         guard let source = CGImageSourceCreateWithData(self as CFData, nil),
-            let ref = CGImageSourceGetType(source),
-            let copiedMetadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else { return nil }
+              let imageType = CGImageSourceGetType(source),
+              let copiedMetadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else {
+            return nil
+        }
 
         var metadata = copiedMetadata
+        var exif = (metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]) ?? [:]
 
-        do {
-            var exif = [String: Any]()
+        let exifProperties = EXIFProperties(
+            address: address,
+            group: name,
+            author: author,
+            timestamp: date.timeIntervalSince1970,
+            avatarData: avatarData,
+            songTitle: music?.title,
+            songArtist: music?.artist,
+            songId: music?.songId
+        )
 
-            var exifProperties = EXIRProperites()
-            exifProperties.group = name
-            exifProperties.address = Current.currentAddressSubject.value
-            exifProperties.author = UserDefaults.standard.string(forKey: Constant.currentUserName)
-
-            if let exifCommentString = try? JSONEncoder().encode(exifProperties).base64EncodedString() {
-                exif[kCGImagePropertyExifUserComment as String] = exifCommentString
-            }
-
-            exif[kCGImagePropertyExifDateTimeDigitized as String] = Current.formatter.dateTimeDigitized.string(from: Date())
-            metadata[kCGImagePropertyExifDictionary as String] = exif
+        if let exifCommentString = try? JSONEncoder().encode(exifProperties).base64EncodedString() {
+            exif[kCGImagePropertyExifUserComment as String] = exifCommentString
         }
 
-        if let currentLocation = Current.currentLocationSubject.value {
-            metadata[kCGImagePropertyGPSDictionary as String] = [kCGImagePropertyGPSLatitudeRef: currentLocation.coordinate.latitude < 0 ? "S" : "N",
-                                                                 kCGImagePropertyGPSLatitude: fabs(currentLocation.coordinate.latitude),
-                                                                 kCGImagePropertyGPSLongitudeRef: currentLocation.coordinate.longitude < 0 ? "W" : "E",
-                                                                 kCGImagePropertyGPSLongitude: fabs(currentLocation.coordinate.longitude),
-                                                                 kCGImagePropertyGPSAltitudeRef: currentLocation.altitude < 0 ? 1 : 0,
-                                                                 kCGImagePropertyGPSAltitude: fabs(currentLocation.altitude)]
+        let formattedDate = Formatter.exifDateString(from: date)
+        exif[kCGImagePropertyExifDateTimeDigitized as String] = formattedDate
+        exif[kCGImagePropertyExifDateTimeOriginal as String] = formattedDate
+        exif[kCGImagePropertyExifOffsetTimeDigitized as String] = "+00:00"
+        exif[kCGImagePropertyExifOffsetTimeOriginal as String] = "+00:00"
+        metadata[kCGImagePropertyExifDictionary as String] = exif
+
+        if let currentLocation = location {
+            metadata[kCGImagePropertyGPSDictionary as String] = [
+                kCGImagePropertyGPSLatitudeRef as String: currentLocation.coordinate.latitude < 0 ? "S" : "N",
+                kCGImagePropertyGPSLatitude as String: abs(currentLocation.coordinate.latitude),
+                kCGImagePropertyGPSLongitudeRef as String: currentLocation.coordinate.longitude < 0 ? "W" : "E",
+                kCGImagePropertyGPSLongitude as String: abs(currentLocation.coordinate.longitude),
+                kCGImagePropertyGPSAltitudeRef as String: currentLocation.altitude < 0 ? 1 : 0,
+                kCGImagePropertyGPSAltitude as String: abs(currentLocation.altitude),
+            ]
         }
 
-        let destinationData = NSMutableData(data: self)
-        guard let destination = CGImageDestinationCreateWithData(destinationData, ref, 1, nil) else {
+        let destinationData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(destinationData, imageType, 1, nil) else {
             return nil
         }
 
         CGImageDestinationAddImageFromSource(destination, source, 0, metadata as CFDictionary)
-        if !CGImageDestinationFinalize(destination) {
+        guard CGImageDestinationFinalize(destination) else {
             return nil
         }
         return destinationData as Data
     }
 
-    var playbackMetadata: PlaybackMetadata? {
+    nonisolated var playbackMetadata: PlaybackMetadata? {
         guard let source = CGImageSourceCreateWithData(self as CFData, nil),
-            let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else { return nil }
+              let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else {
+            return nil
+        }
 
         var group: String?
         var author: String?
         var address: String?
-        var date = Date()
+        var date: Date?
+        var avatar: UIImage?
+        var title: String?
+        var artist: String?
+        var songId: String?
+
         if let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any] {
             if let exifCommentString = exif[kCGImagePropertyExifUserComment as String] as? String,
-                let exifData = Data(base64Encoded: exifCommentString),
-                let exifProperties = try? JSONDecoder().decode(EXIRProperites.self, from: exifData) {
+               let exifData = Data(base64Encoded: exifCommentString),
+               let exifProperties = try? JSONDecoder().decode(EXIFProperties.self, from: exifData) {
                 group = exifProperties.group
                 author = exifProperties.author
                 address = exifProperties.address
+                title = exifProperties.songTitle
+                artist = exifProperties.songArtist
+                songId = exifProperties.songId
+                if let timestamp = exifProperties.timestamp, timestamp.isFinite, timestamp > 0 {
+                    date = Date(timeIntervalSince1970: timestamp)
+                }
+                if let avatarData = exifProperties.avatarData {
+                    avatar = UIImage(data: avatarData)
+                }
             }
 
-            if let dateTimeDigitized = exif[kCGImagePropertyExifDateTimeDigitized as String] as? String,
-                let creationDate = Current.formatter.dateTimeDigitized.date(from: dateTimeDigitized) {
-                date = creationDate
+            if date == nil,
+               let dateTimeDigitized = exif[kCGImagePropertyExifDateTimeDigitized as String] as? String,
+               let parsed = Formatter.dateFromEXIFString(dateTimeDigitized) {
+                date = parsed
+            }
+
+            if date == nil,
+               let dateTimeOriginal = exif[kCGImagePropertyExifDateTimeOriginal as String] as? String,
+               let parsed = Formatter.dateFromEXIFString(dateTimeOriginal) {
+                date = parsed
             }
         }
 
-        var avatar: UIImage?
-        if let aux = metadata[kCGImagePropertyExifAuxDictionary as String] as? [String: Any],
-            let avatarData = aux["avatar"] as? Data {
+        if avatar == nil,
+           let aux = metadata[kCGImagePropertyExifAuxDictionary as String] as? [String: Any],
+           let avatarData = aux["avatar"] as? Data {
             avatar = UIImage(data: avatarData)
         }
 
         var location: CLLocation?
         if let gps = metadata[kCGImagePropertyGPSDictionary as String] as? [String: Any],
-            let latitude = gps[kCGImagePropertyGPSLatitude as String] as? Double,
-            let latitudeRef = gps[kCGImagePropertyGPSLatitudeRef as String] as? String,
-            let longitude = gps[kCGImagePropertyGPSLongitude as String] as? Double,
-            let longitudeRef = gps[kCGImagePropertyGPSLongitudeRef as String] as? String {
-            let lat = latitudeRef == "S" ? latitude * -1 : latitude
-            let lon = longitudeRef == "W" ? longitude * -1 : longitude
-
+           let latitude = gps[kCGImagePropertyGPSLatitude as String] as? Double,
+           let latitudeRef = gps[kCGImagePropertyGPSLatitudeRef as String] as? String,
+           let longitude = gps[kCGImagePropertyGPSLongitude as String] as? Double,
+           let longitudeRef = gps[kCGImagePropertyGPSLongitudeRef as String] as? String {
+            let lat = latitudeRef == "S" ? -abs(latitude) : abs(latitude)
+            let lon = longitudeRef == "W" ? -abs(longitude) : abs(longitude)
             location = CLLocation(latitude: lat, longitude: lon)
         }
 
-        return PlaybackMetadata(group: group ?? "-",
-                                author: author ?? "-",
-                                thumbnail: avatar ?? UIImage(),
-                                date: date,
-                                location: location,
-                                address: address,
-                                coverArt: nil,
-                                title: nil,
-                                artist: nil,
-                                songId: nil)
+        return PlaybackMetadata(
+            group: group ?? "-",
+            author: author ?? "-",
+            thumbnail: avatar ?? UIImage(),
+            date: date ?? Date(),
+            location: location,
+            address: address,
+            coverArt: nil,
+            title: title,
+            artist: artist,
+            songId: songId
+        )
     }
 }
 
-// MARK: - Movie
+// MARK: - Movie Metadata
 
 extension Array where Element: AVMetadataItem {
-    var playbackMetadta: PlaybackMetadata? {
-        let group = AVMetadataItem.metadataItems(from: self, filteredByIdentifier: .quickTimeUserDataAlbum).first?.value as? String ?? "-"
-        let author = AVMetadataItem.metadataItems(from: self, filteredByIdentifier: .quickTimeUserDataArtist).first?.value as? String ?? "-"
-        let date: Date
-        switch AVMetadataItem.metadataItems(from: self, filteredByIdentifier: .quickTimeUserDataCreationDate).first?.value as? String {
-        case let .some(dateString):
-            date = Date(timeIntervalSince1970: TimeInterval(dateString) ?? TimeInterval())
-        case .none:
-            date = Date()
-        }
-        let location: CLLocation?
-        switch AVMetadataItem.metadataItems(from: self, filteredByIdentifier: .quickTimeUserDataLocationISO6709).first?.value as? String {
-        case let .some(locationString):
-            let stringSplit = locationString.split(separator: ",")
-            if stringSplit.count == 4,
-                let lat = Double(String(stringSplit[0])),
-                let lon = Double(String(stringSplit[1])) {
-                location = CLLocation(latitude: lat, longitude: lon)
-            } else {
-                location = nil
-            }
-        case .none:
-            location = nil
-        }
-
-        let address = AVMetadataItem.metadataItems(from: self, filteredByIdentifier: .quickTimeUserDataInformation).first?.value as? String
+    nonisolated func loadPlaybackMetadata(fallbackDate: Date = Date()) async -> PlaybackMetadata {
+        let group = await firstStringValue(for: [.quickTimeMetadataAlbum, .quickTimeUserDataAlbum, .commonIdentifierAlbumName]) ?? "-"
+        let author = await firstStringValue(for: [.quickTimeMetadataArtist, .quickTimeUserDataArtist, .commonIdentifierArtist]) ?? "-"
+        let date = await firstDateValue(for: [.quickTimeMetadataCreationDate, .quickTimeUserDataCreationDate, .commonIdentifierCreationDate]) ?? fallbackDate
+        let locationString = await firstStringValue(for: [.quickTimeMetadataLocationISO6709, .quickTimeUserDataLocationISO6709, .commonIdentifierLocation])
+        let location = locationString.flatMap { Self.parseISO6709Location($0) }
+        let address = await firstStringValue(for: [.quickTimeMetadataDescription, .quickTimeUserDataInformation, .commonIdentifierDescription])
 
         var coverArt: UIImage?
-        if let coverArtData = AVMetadataItem.metadataItems(from: self, filteredByIdentifier: .iTunesMetadataCoverArt).first?.value as? Data,
-            let coverArtImage = UIImage(data: coverArtData) {
-            coverArt = coverArtImage
+        if let coverArtData = await firstDataValue(for: [.iTunesMetadataCoverArt, .commonIdentifierArtwork]) {
+            coverArt = UIImage(data: coverArtData)
         }
 
-        let title = AVMetadataItem.metadataItems(from: self, filteredByIdentifier: .iTunesMetadataSongName).first?.value as? String
-        let artist = AVMetadataItem.metadataItems(from: self, filteredByIdentifier: .iTunesMetadataArtist).first?.value as? String
-        let songId = AVMetadataItem.metadataItems(from: self, filteredByIdentifier: .iTunesMetadataSongID).first?.value as? String
+        var thumbnail = UIImage()
+        if let avatarData = await firstDataValue(for: [.quickTimeMetadataArtwork, .id3MetadataAttachedPicture]),
+           let avatarImage = UIImage(data: avatarData) {
+            thumbnail = avatarImage
+        }
 
-        return PlaybackMetadata(group: group,
-                                author: author,
-                                thumbnail: UIImage(),
-                                date: date,
-                                location: location,
-                                address: address,
-                                coverArt: coverArt,
-                                title: title,
-                                artist: artist,
-                                songId: songId)
+        let title = await firstStringValue(for: [.iTunesMetadataSongName])
+        let artist = await firstStringValue(for: [.iTunesMetadataArtist])
+        let songId = await firstStringValue(for: [.iTunesMetadataSongID])
+
+        return PlaybackMetadata(
+            group: group,
+            author: author,
+            thumbnail: thumbnail,
+            date: date,
+            location: location,
+            address: address,
+            coverArt: coverArt,
+            title: title,
+            artist: artist,
+            songId: songId
+        )
     }
 
     static func movieMetadata(group name: String?) -> [AVMetadataItem] {
+        let includeLocation = Current.locationTaggingEnabledSubject.value
+        let location = includeLocation ? Current.currentLocationSubject.value : nil
+        let address = includeLocation ? Current.currentAddressSubject.value : nil
+        let author = UserDefaults.standard.string(forKey: Constant.currentUserName)
+        let avatarData = UserDefaults.standard.data(forKey: Constant.currentUserAvatar)
+
+        var music: MusicMetadataSnapshot?
+        if Current.musicSyncSubject.value,
+           let nowPlaying = MPMusicPlayerController.systemMusicPlayer.nowPlayingItem {
+            music = MusicMetadataSnapshot(
+                coverArtData: nowPlaying.artwork?.image(at: CGSize(width: 128, height: 128))?.pngData(),
+                title: nowPlaying.title,
+                artist: nowPlaying.artist,
+                songId: String(nowPlaying.playbackStoreID)
+            )
+        }
+
+        return movieMetadata(
+            group: name,
+            author: author,
+            address: address,
+            location: location,
+            date: Date(),
+            avatarData: avatarData,
+            music: music
+        )
+    }
+
+    nonisolated static func movieMetadata(group name: String?,
+                                          author: String?,
+                                          address: String?,
+                                          location: CLLocation?,
+                                          date: Date,
+                                          avatarData: Data? = nil,
+                                          music: MusicMetadataSnapshot? = nil) -> [AVMetadataItem] {
         var metadata = [AVMetadataItem]()
 
-        if let groupName = name {
-            let group = AVMutableMetadataItem()
-            group.keySpace = .quickTimeUserData
-            group.key = AVMetadataKey.quickTimeUserDataKeyAlbum as NSString
-            group.identifier = AVMetadataIdentifier.quickTimeUserDataAlbum
-            group.value = groupName as NSString
-            metadata.append(group)
+        if let groupName = name, !groupName.isEmpty {
+            metadata.append(makeItem(identifier: .quickTimeMetadataAlbum, value: groupName as NSString))
+            metadata.append(makeItem(identifier: .quickTimeUserDataAlbum, value: groupName as NSString))
         }
 
-        if let currentUsername = UserDefaults.standard.string(forKey: Constant.currentUserName) {
-            let username = AVMutableMetadataItem()
-            username.keySpace = .quickTimeUserData
-            username.key = AVMetadataKey.quickTimeUserDataKeyArtist as NSString
-            username.identifier = AVMetadataIdentifier.quickTimeUserDataArtist
-            username.value = currentUsername as NSString
-            metadata.append(username)
+        if let author, !author.isEmpty {
+            metadata.append(makeItem(identifier: .quickTimeMetadataArtist, value: author as NSString))
+            metadata.append(makeItem(identifier: .quickTimeUserDataArtist, value: author as NSString))
         }
 
-        if let currentAvatar = UserDefaults.standard.data(forKey: Constant.currentUserAvatar) {
-            let avatar = AVMutableMetadataItem()
-            avatar.keySpace = .quickTimeUserData
-            avatar.key = AVMetadataKey.id3MetadataKeyAttachedPicture as NSString
-            avatar.identifier = AVMetadataIdentifier.id3MetadataAttachedPicture
-            avatar.value = currentAvatar as NSData
-            metadata.append(avatar)
+        if let avatarData {
+            metadata.append(makeItem(identifier: .quickTimeMetadataArtwork, value: avatarData as NSData))
         }
 
-        let timestamp = AVMutableMetadataItem()
-        timestamp.keySpace = .quickTimeUserData
-        timestamp.key = AVMetadataKey.quickTimeUserDataKeyCreationDate as NSString
-        timestamp.identifier = AVMetadataIdentifier.quickTimeUserDataCreationDate
-        timestamp.value = String(format: "%f", Date().timeIntervalSince1970) as NSString
-        metadata.append(timestamp)
+        let isoDate = Formatter.iso8601String(from: date)
+        metadata.append(makeItem(identifier: .quickTimeMetadataCreationDate, value: isoDate as NSString))
+        metadata.append(makeItem(identifier: .quickTimeUserDataCreationDate, value: isoDate as NSString))
 
-        if let currentLocation = Current.currentLocationSubject.value {
-            let location = AVMutableMetadataItem()
-            location.keySpace = .quickTimeUserData
-            location.key = AVMetadataKey.quickTimeUserDataKeyLocationISO6709 as NSString
-            location.identifier = AVMetadataIdentifier.quickTimeUserDataLocationISO6709
-            location.value = String(format: "%+09.5f,%+010.5f,%+.0f,CRSWGS_84",
-                                    currentLocation.coordinate.latitude,
-                                    currentLocation.coordinate.longitude,
-                                    currentLocation.altitude) as NSString
-            metadata.append(location)
+        if let location {
+            let iso6709 = formatISO6709Location(location)
+            metadata.append(makeItem(identifier: .quickTimeMetadataLocationISO6709, value: iso6709 as NSString))
+            metadata.append(makeItem(identifier: .quickTimeUserDataLocationISO6709, value: iso6709 as NSString))
         }
 
-        if let currentAddress = Current.currentAddressSubject.value {
-            let address = AVMutableMetadataItem()
-            address.keySpace = .quickTimeUserData
-            address.key = AVMetadataKey.quickTimeUserDataKeyInformation as NSString
-            address.identifier = AVMetadataIdentifier.quickTimeUserDataInformation
-            address.value = currentAddress as NSString
-            metadata.append(address)
+        if let address, !address.isEmpty {
+            metadata.append(makeItem(identifier: .quickTimeMetadataDescription, value: address as NSString))
+            metadata.append(makeItem(identifier: .quickTimeUserDataInformation, value: address as NSString))
         }
 
-        if let nowPlaying = MPMusicPlayerController.systemMusicPlayer.nowPlayingItem,
-            Current.musicSyncSubject.value {
-            if let nowPlayingCoverArt = nowPlaying.artwork?.image(at: CGSize(width: 128, height: 128))?.pngData() {
-                let coverArt = AVMutableMetadataItem()
-                coverArt.keySpace = .iTunes
-                coverArt.key = AVMetadataKey.iTunesMetadataKeyCoverArt as NSString
-                coverArt.identifier = AVMetadataIdentifier.iTunesMetadataCoverArt
-                coverArt.value = nowPlayingCoverArt as NSData
-                metadata.append(coverArt)
+        if let music {
+            if let coverArtData = music.coverArtData {
+                metadata.append(makeItem(identifier: .iTunesMetadataCoverArt, value: coverArtData as NSData))
             }
-
-            if let nowPlayingTitle = nowPlaying.title as NSString? {
-                let title = AVMutableMetadataItem()
-                title.keySpace = .iTunes
-                title.key = AVMetadataKey.iTunesMetadataKeySongName as NSString
-                title.identifier = AVMetadataIdentifier.iTunesMetadataSongName
-                title.value = nowPlayingTitle
-                metadata.append(title)
+            if let title = music.title, !title.isEmpty {
+                metadata.append(makeItem(identifier: .iTunesMetadataSongName, value: title as NSString))
             }
-
-            if let nowPlayingArtist = nowPlaying.artist as NSString? {
-                let artist = AVMutableMetadataItem()
-                artist.keySpace = .iTunes
-                artist.key = AVMetadataKey.iTunesMetadataKeyArtist as NSString
-                artist.identifier = AVMetadataIdentifier.iTunesMetadataArtist
-                artist.value = nowPlayingArtist
-                metadata.append(artist)
+            if let artist = music.artist, !artist.isEmpty {
+                metadata.append(makeItem(identifier: .iTunesMetadataArtist, value: artist as NSString))
             }
-
-            let songId = AVMutableMetadataItem()
-            songId.keySpace = .iTunes
-            songId.key = AVMetadataKey.iTunesMetadataKeySongID as NSString
-            songId.identifier = AVMetadataIdentifier.iTunesMetadataSongID
-            songId.value = String(nowPlaying.playbackStoreID) as NSString
-            metadata.append(songId)
+            if let songId = music.songId, !songId.isEmpty {
+                metadata.append(makeItem(identifier: .iTunesMetadataSongID, value: songId as NSString))
+            }
         }
 
         return metadata
+    }
+
+    nonisolated static func formatISO6709Location(_ location: CLLocation) -> String {
+        String(
+            format: "%+09.5f%+010.5f%+.2f/",
+            location.coordinate.latitude,
+            location.coordinate.longitude,
+            location.altitude
+        )
+    }
+
+    /// Parses both standard ISO 6709 strings (`+37.77490-122.41940+010.00/`) and legacy comma-separated TapSnap strings.
+    nonisolated static func parseISO6709Location(_ string: String) -> CLLocation? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Legacy comma-separated format: "+37.77490,-122.41940,+10,CRSWGS_84"
+        if trimmed.contains(",") {
+            let parts = trimmed.split(separator: ",")
+            if parts.count >= 2,
+               let lat = Double(parts[0]),
+               let lon = Double(parts[1]) {
+                return CLLocation(latitude: lat, longitude: lon)
+            }
+        }
+
+        // Standard ISO 6709 format: "+37.77490-122.41940+010.00/" or "+37.7749-122.4194/"
+        let pattern = /([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?/
+        if let match = trimmed.firstMatch(of: pattern),
+           let lat = Double(match.1),
+           let lon = Double(match.2) {
+            if let altMatch = match.3, let alt = Double(altMatch) {
+                return CLLocation(
+                    coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+                    altitude: alt,
+                    horizontalAccuracy: 0,
+                    verticalAccuracy: 0,
+                    timestamp: Date()
+                )
+            }
+            return CLLocation(latitude: lat, longitude: lon)
+        }
+
+        return nil
+    }
+
+    // MARK: - Private Async Helpers
+
+    nonisolated private static func makeItem(identifier: AVMetadataIdentifier,
+                                             value: any NSCopying & NSObjectProtocol) -> AVMutableMetadataItem {
+        let item = AVMutableMetadataItem()
+        item.identifier = identifier
+        item.value = value
+        return item
+    }
+
+    nonisolated private func firstStringValue(for identifiers: [AVMetadataIdentifier]) async -> String? {
+        for identifier in identifiers {
+            let items = AVMetadataItem.metadataItems(from: self, filteredByIdentifier: identifier)
+            for item in items {
+                if let str = try? await item.load(.stringValue), !str.isEmpty {
+                    return str
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated private func firstDateValue(for identifiers: [AVMetadataIdentifier]) async -> Date? {
+        for identifier in identifiers {
+            let items = AVMetadataItem.metadataItems(from: self, filteredByIdentifier: identifier)
+            for item in items {
+                if let date = try? await item.load(.dateValue) {
+                    return date
+                }
+                if let str = try? await item.load(.stringValue),
+                   let parsed = Formatter.dateFromISO8601OrTimestamp(str) {
+                    return parsed
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated private func firstDataValue(for identifiers: [AVMetadataIdentifier]) async -> Data? {
+        for identifier in identifiers {
+            let items = AVMetadataItem.metadataItems(from: self, filteredByIdentifier: identifier)
+            for item in items {
+                if let data = try? await item.load(.dataValue), !data.isEmpty {
+                    return data
+                }
+            }
+        }
+        return nil
     }
 }

@@ -3,13 +3,51 @@
 
 import UIKit
 
-extension UINavigationBar {
-    open override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard let view = super.hitTest(point, with: event) else { return nil }
+/// A transparent navigation bar that lets touches on empty bar areas pass through to the camera/playback view behind it,
+/// while preserving taps on bar button items and custom title views (including iOS 26 glass bar button containers).
+final class PassthroughNavigationBar: UINavigationBar {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configureTransparentAppearance()
+    }
 
-        switch view.isKind(of: UIControl.self) {
-        case true: return super.hitTest(point, with: event)
-        case false: return nil
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureTransparentAppearance()
+    }
+
+    private func configureTransparentAppearance() {
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithTransparentBackground()
+        appearance.titleTextAttributes = [
+            .foregroundColor: UIColor.label,
+        ]
+        standardAppearance = appearance
+        scrollEdgeAppearance = appearance
+        compactAppearance = appearance
+        isTranslucent = true
+        backgroundColor = .clear
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard let hitView = super.hitTest(point, with: event) else { return nil }
+        if hitView === self { return nil }
+
+        // Allow taps on controls or views inside bar button / title containers, passing through empty background chrome.
+        var current: UIView? = hitView
+        while let view = current, view !== self {
+            if view is UIControl {
+                return hitView
+            }
+            if let gestured = view.gestureRecognizers, !gestured.isEmpty {
+                return hitView
+            }
+            let typeName = String(describing: type(of: view))
+            if typeName.contains("Button") || typeName.contains("BarButton") || typeName.contains("TitleView") {
+                return hitView
+            }
+            current = view.superview
         }
+        return nil
     }
 }

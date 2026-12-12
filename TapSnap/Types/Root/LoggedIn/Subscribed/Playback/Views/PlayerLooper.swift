@@ -2,79 +2,56 @@
 // Copyright (c) 2020 Tapsnap, LLC
 
 import AVFoundation
-import os.log
+import os
 import UIKit
 
-class PlayerLooper: NSObject {
-    // MARK: Types
-
-    private struct ObserverContexts {
-        static var isLooping = 0
-
-        static var isLoopingKey = "isLooping"
-
-        static var loopCount = 0
-
-        static var loopCountKey = "loopCount"
-
-        static var playerItemDurationKey = "duration"
-    }
-
-    // MARK: Properties
-
+final class PlayerLooper {
     private var player: AVQueuePlayer?
-
     private var playerLayer: AVPlayerLayer?
-
     private var playerLooper: AVPlayerLooper?
-
-    private var isObserving = false
-
-    private let numberOfTimesToPlay: Int
-
+    private var loadTask: Task<Void, Never>?
     private let videoURL: URL
 
-    // MARK: Looper
-
-    required init(videoURL: URL, loopCount: Int) {
+    init(videoURL: URL, loopCount _: Int = 0) {
         self.videoURL = videoURL
-        numberOfTimesToPlay = loopCount
-
-        super.init()
     }
 
     func start(in parentLayer: CALayer) {
-        player = AVQueuePlayer()
-        playerLayer = AVPlayerLayer(player: player)
+        stop()
 
-        guard let playerLayer = playerLayer else { fatalError("Error creating player layer") }
-        playerLayer.videoGravity = .resizeAspectFill
-        playerLayer.frame = parentLayer.bounds
-        parentLayer.addSublayer(playerLayer)
+        let queuePlayer = AVQueuePlayer()
+        let layer = AVPlayerLayer(player: queuePlayer)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = parentLayer.bounds
+        parentLayer.addSublayer(layer)
 
-        let playerItem = AVPlayerItem(url: videoURL)
-        playerItem.asset.loadValuesAsynchronously(forKeys: [ObserverContexts.playerItemDurationKey], completionHandler: { () -> Void in
-            DispatchQueue.main.async {
-                guard let player = self.player else { return }
+        player = queuePlayer
+        playerLayer = layer
 
-                var durationError: NSError?
-                let durationStatus = playerItem.asset.statusOfValue(forKey: ObserverContexts.playerItemDurationKey, error: &durationError)
-                guard durationStatus == .loaded else {
-                    let durationString = durationError?.description ?? String()
-                    fatalError("Failed to load duration property with error: \(durationString)")
-                }
+        let asset = AVURLAsset(url: videoURL)
+        let templateItem = AVPlayerItem(asset: asset)
 
-                self.playerLooper = AVPlayerLooper(player: player, templateItem: playerItem)
-                self.startObserving()
-                player.play()
+        loadTask = Task { [weak self] in
+            do {
+                _ = try await asset.load(.duration)
+                guard !Task.isCancelled, let self, let activePlayer = self.player else { return }
+                self.playerLooper = AVPlayerLooper(player: activePlayer, templateItem: templateItem)
+                activePlayer.play()
+            } catch {
+                AppLogger.avFoundation.error("Failed loading video duration for playback: \(error.localizedDescription, privacy: .public)")
             }
-        })
+        }
+    }
+
+    func updateFrame(_ frame: CGRect) {
+        playerLayer?.frame = frame
     }
 
     func stop() {
-        player?.pause()
-        stopObserving()
+        loadTask?.cancel()
+        loadTask = nil
 
+        player?.pause()
         playerLooper?.disableLooping()
         playerLooper = nil
 
@@ -82,45 +59,5 @@ class PlayerLooper: NSObject {
         playerLayer = nil
 
         player = nil
-    }
-
-    // MARK: Convenience
-
-    private func startObserving() {
-        guard let playerLooper = playerLooper, !isObserving else { return }
-
-        playerLooper.addObserver(self, forKeyPath: ObserverContexts.isLoopingKey, options: .new, context: &ObserverContexts.isLooping)
-        playerLooper.addObserver(self, forKeyPath: ObserverContexts.loopCountKey, options: .new, context: &ObserverContexts.loopCount)
-
-        isObserving = true
-    }
-
-    private func stopObserving() {
-        guard let playerLooper = playerLooper, isObserving else { return }
-
-        playerLooper.removeObserver(self, forKeyPath: ObserverContexts.isLoopingKey, context: &ObserverContexts.isLooping)
-        playerLooper.removeObserver(self, forKeyPath: ObserverContexts.loopCountKey, context: &ObserverContexts.loopCount)
-
-        isObserving = false
-    }
-
-    // MARK: KVO
-
-    override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
-        if context == &ObserverContexts.isLooping {
-            if let loopingStatus = change?[.newKey] as? Bool, !loopingStatus {
-                os_log("%@", log: .avFoundation, type: .error, "Looping ended due to an error")
-            }
-        } else if context == &ObserverContexts.loopCount {
-            guard let playerLooper = playerLooper else { return }
-
-            if numberOfTimesToPlay > 0, playerLooper.loopCount >= numberOfTimesToPlay - 1 {
-                os_log("%@", log: .avFoundation, type: .error, "Exceeded loop limit of \(numberOfTimesToPlay) and disabling looping")
-                stopObserving()
-                playerLooper.disableLooping()
-            }
-        } else {
-            super.observeValue(forKeyPath: keyPath, of: object, change: change, context: context)
-        }
     }
 }

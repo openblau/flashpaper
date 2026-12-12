@@ -13,7 +13,12 @@ final class KeyboardAccessoryView: UIVisualEffectView {
         accessoryStack.translatesAutoresizingMaskIntoConstraints = false
         accessoryStack.distribution = .fillEqually
         accessoryStack.isLayoutMarginsRelativeArrangement = true
-        accessoryStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: kAccessoryPadding, leading: kAccessoryPadding, bottom: kAccessoryPadding, trailing: kAccessoryPadding)
+        accessoryStack.directionalLayoutMargins = NSDirectionalEdgeInsets(
+            top: kAccessoryPadding,
+            leading: kAccessoryPadding,
+            bottom: kAccessoryPadding,
+            trailing: kAccessoryPadding
+        )
         accessoryStack.spacing = kAccessoryPadding
         return accessoryStack
     }()
@@ -57,7 +62,8 @@ final class KeyboardAccessoryView: UIVisualEffectView {
 
     init() {
         super.init(effect: UIBlurEffect(style: .systemMaterial))
-        translatesAutoresizingMaskIntoConstraints = false
+        frame = CGRect(x: 0, y: 0, width: 0, height: 48)
+        autoresizingMask = .flexibleWidth
         bootstrap()
     }
 
@@ -66,7 +72,7 @@ final class KeyboardAccessoryView: UIVisualEffectView {
     }
 
     override var intrinsicContentSize: CGSize {
-        CGSize(width: UIWindow().screen.bounds.width, height: 48)
+        CGSize(width: UIView.noIntrinsicMetric, height: 48)
     }
 
     // MARK: - Actions
@@ -89,17 +95,19 @@ final class KeyboardAccessoryView: UIVisualEffectView {
 }
 
 extension KeyboardAccessoryView: ViewBootstrappable {
-    internal func configureViews() {
+    func configureViews() {
         contentView.addSubview(accessoryStack)
-        accessoryStack.topAnchor.constraint(equalTo: topAnchor).isActive = true
-        accessoryStack.bottomAnchor.constraint(equalTo: bottomAnchor).isActive = true
-        accessoryStack.leadingAnchor.constraint(equalTo: leadingAnchor).isActive = true
-        accessoryStack.trailingAnchor.constraint(equalTo: trailingAnchor).isActive = true
+        accessoryStack.topAnchor.constraint(equalTo: contentView.topAnchor).isActive = true
+        accessoryStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor).isActive = true
+        accessoryStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor).isActive = true
+        accessoryStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor).isActive = true
     }
 
-    internal func configureStreams() {
+    func configureStreams() {
         Current.editingSubject
-            .sink { editState in
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] editState in
+                guard let self else { return }
                 switch editState {
                 case .keyboard:
                     self.currentSelected?.isSelected = false
@@ -111,7 +119,6 @@ extension KeyboardAccessoryView: ViewBootstrappable {
                     self.currentSelected = self.drawToolPicker
                 case .music:
                     self.currentSelected?.isSelected = false
-
                     self.musicPlayback.isSelected = true
                     self.currentSelected = self.musicPlayback
                 case .none, .clear:

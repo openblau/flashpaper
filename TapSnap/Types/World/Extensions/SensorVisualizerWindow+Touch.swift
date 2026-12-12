@@ -14,16 +14,29 @@ private protocol TouchVisualizable {
 extension SensorVisualizerWindow: TouchVisualizable {
     public override func sendEvent(_ event: UIEvent) {
         super.sendEvent(event)
-        event.allTouches?
-            .forEach { touch in
 
-                switch touch.phase {
-                case .began: create(touch: touch)
-                case .moved: move(touch: touch)
-                case .ended, .cancelled, .stationary, .regionEntered, .regionExited, .regionMoved: remove(touch: touch)
-                @unknown default: remove(touch: touch)
-                }
+        guard !visualizationWindow.isHidden else {
+            if !touchPointViews.isEmpty {
+                touchPointViews.values.forEach { $0.removeFromSuperview() }
+                touchPointViews.removeAll()
             }
+            return
+        }
+
+        event.allTouches?.forEach { touch in
+            switch touch.phase {
+            case .began:
+                create(touch: touch)
+            case .moved:
+                move(touch: touch)
+            case .stationary:
+                break
+            case .ended, .cancelled, .regionEntered, .regionExited, .regionMoved:
+                remove(touch: touch)
+            @unknown default:
+                remove(touch: touch)
+            }
+        }
     }
 
     fileprivate func create(touch: UITouch) {
@@ -43,13 +56,14 @@ extension SensorVisualizerWindow: TouchVisualizable {
     }
 
     fileprivate func remove(touch: UITouch) {
+        guard let touchView = touchPointViews[touch] else { return }
         CATransaction.begin()
-        CATransaction.setCompletionBlock {
-            self.touchPointViews
+        CATransaction.setCompletionBlock { [weak self] in
+            self?.touchPointViews
                 .removeValue(forKey: touch)?
                 .removeFromSuperview()
         }
-        touchPointViews[touch]?.layer.add(CAAnimationGroup.removeTouchAnimation, forKey: "removeTouch")
+        touchView.layer.add(CAAnimationGroup.removeTouchAnimation, forKey: "removeTouch")
         CATransaction.commit()
     }
 

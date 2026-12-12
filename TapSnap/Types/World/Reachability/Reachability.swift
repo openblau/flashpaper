@@ -3,71 +3,46 @@
 
 import Combine
 import Foundation
-import SystemConfiguration
+import Network
 
-enum ReachabilityType: Equatable {
+nonisolated enum ReachabilityType: Equatable, Sendable {
     case wwan
     case wifi
 }
 
-enum ReachabilityStatus: Equatable {
+nonisolated enum ReachabilityStatus: Equatable, Sendable {
     case offline
     case online(ReachabilityType)
     case unknown
 }
 
-extension Notification.Name {
-    fileprivate static let ReachabilityStatusChanged = Notification.Name("ReachabilityStatusChanged")
-}
-
-class Reachability {
-    private var reachabilityRef: SCNetworkReachability?
-    private var cancellables = Set<AnyCancellable>()
-    var reachabilitySubject = CurrentValueSubject<ReachabilityStatus, Never>(.unknown)
+final class Reachability {
+    private let monitor = NWPathMonitor()
+    private let monitorQueue = DispatchQueue(label: "app.tapsnap.reachability")
+    let reachabilitySubject = CurrentValueSubject<ReachabilityStatus, Never>(.unknown)
 
     init() {
-        NotificationCenter.default
-            .publisher(for: .ReachabilityStatusChanged)
-            .compactMap { $0.userInfo?["status"] as? ReachabilityStatus }
-            .removeDuplicates()
-            .sink { self.reachabilitySubject.send($0) }
-            .store(in: &cancellables)
+        monitor.pathUpdateHandler = { [weak self] path in
+            let status: ReachabilityStatus
+            if path.status == .satisfied {
+                if path.usesInterfaceType(.cellular) {
+                    status = .online(.wwan)
+                } else {
+                    status = .online(.wifi)
+                }
+            } else {
+                status = .offline
+            }
 
-        let host = "google.com"
-        var context = SCNetworkReachabilityContext(version: 0,
-                                                   info: nil,
-                                                   retain: nil,
-                                                   release: nil,
-                                                   copyDescription: nil)
-        guard let reachability = SCNetworkReachabilityCreateWithName(nil, host) else {
-            preconditionFailure("could not crate reachability with name")
+            Task { @MainActor [weak self] in
+                guard let self, self.reachabilitySubject.value != status else { return }
+                self.reachabilitySubject.send(status)
+            }
         }
-
-        SCNetworkReachabilitySetCallback(reachability, { _, flags, _ in
-
-            let status = ReachabilityStatus(reachabilityFlags: flags)
-            NotificationCenter.default.post(name: .ReachabilityStatusChanged,
-                                            object: nil,
-                                            userInfo: ["status": status])
-        }, &context)
-
-        SCNetworkReachabilityScheduleWithRunLoop(reachability, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        monitor.start(queue: monitorQueue)
     }
-}
 
-extension ReachabilityStatus {
-    fileprivate init(reachabilityFlags flags: SCNetworkReachabilityFlags) {
-        let connectionRequired = flags.contains(.connectionRequired)
-        let isReachable = flags.contains(.reachable)
-        let isWWAN = flags.contains(.isWWAN)
-
-        guard !connectionRequired, isReachable else {
-            self = .offline
-            return
-        }
-        switch isWWAN {
-        case true: self = .online(.wwan)
-        case false: self = .online(.wifi)
-        }
+    deinit {
+        monitor.cancel()
     }
 }

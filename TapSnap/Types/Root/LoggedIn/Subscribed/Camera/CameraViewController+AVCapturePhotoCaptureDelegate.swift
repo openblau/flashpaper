@@ -1,111 +1,119 @@
 // CameraViewController+AVCapturePhotoCaptureDelegate.swift
 // Copyright (c) 2020 Tapsnap, LLC
 
+import AVFoundation
 import CloudKit
-import os.log
-import Photos
+import CoreImage
+import os
 import UIKit
 
-extension CameraViewController: AVCapturePhotoCaptureDelegate {
-    func photoOutput(_: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
-        switch error {
-        case let .some(error): print("Error capturing photo: \(error)")
-        case .none:
-            guard let imageData = photo.fileDataRepresentation() else { return }
+/// Pure photo watermarking and metadata composition helper.
+nonisolated enum PhotoCompositor {
+    static func compositeWatermark(_ watermarkImage: UIImage, onto originalImage: UIImage) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
 
-            let imageWithMetadata = imageData.updateMetadata(group: currentGroup?[GroupKey.name] as? String) ?? imageData
+        let targetSize = CGSize(
+            width: originalImage.size.width * originalImage.scale,
+            height: originalImage.size.height * originalImage.scale
+        )
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
 
-            guard let originalImage = UIImage(data: imageWithMetadata),
-                let watermarkImage = Current.currentWatermarkSubject.value else {
-                photoData = imageWithMetadata
-                return
-            }
-            Current.cleanupSubject.send(.watermarked)
+        return renderer.image { _ in
+            originalImage.draw(in: CGRect(origin: .zero, size: targetSize))
 
-            UIGraphicsBeginImageContext(originalImage.size)
-            let area = CGRect(origin: .zero, size: originalImage.size)
-
-            originalImage.draw(in: area)
-
-            let widthRatio = originalImage.size.width / watermarkImage.size.width
-
-            let scaledWatermark = UIImage(cgImage: watermarkImage.cgImage!,
-                                          scale: watermarkImage.scale / widthRatio,
-                                          orientation: watermarkImage.imageOrientation)
-
-            let xOffset = abs(originalImage.size.height - scaledWatermark.size.height) / 2
-            let watermarkArea = CGRect(origin: CGPoint(x: 0, y: xOffset),
-                                       size: scaledWatermark.size)
-
-            scaledWatermark.draw(in: watermarkArea, blendMode: .normal, alpha: 1.0)
-
-            let layeredImage = UIGraphicsGetImageFromCurrentImageContext()
-            UIGraphicsEndImageContext()
-
-            let c = CIContext()
-            guard let layeredUIImage = layeredImage,
-                let finalCIImage = CIImage(image: layeredUIImage),
-                let colorSpace = c.workingColorSpace else { return }
-
-            photoData = c.heifRepresentation(of: finalCIImage,
-                                             format: .RGBA8,
-                                             colorSpace: colorSpace,
-                                             options: [:])
+            guard watermarkImage.size.width > 0 else { return }
+            let widthRatio = targetSize.width / watermarkImage.size.width
+            let watermarkSize = CGSize(
+                width: targetSize.width,
+                height: watermarkImage.size.height * widthRatio
+            )
+            let yOffset = (targetSize.height - watermarkSize.height) / 2.0
+            let watermarkRect = CGRect(origin: CGPoint(x: 0, y: yOffset), size: watermarkSize)
+            watermarkImage.draw(in: watermarkRect, blendMode: .normal, alpha: 1.0)
         }
     }
 
-    func photoOutput(_: AVCapturePhotoOutput, didFinishCaptureFor _: AVCaptureResolvedPhotoSettings, error: Error?) {
-        switch error {
-        case let .some(error): os_log("%@", log: .cloudKit, type: .error, error.localizedDescription); return
-        case .none: break
+    static func encodeImageData(from image: UIImage) -> Data? {
+        let context = CIContext()
+        if let ciImage = CIImage(image: image),
+           let colorSpace = context.workingColorSpace,
+           let heifData = context.heifRepresentation(
+               of: ciImage,
+               format: .RGBA8,
+               colorSpace: colorSpace,
+               options: [:]
+           ) {
+            return heifData
         }
+        return image.jpegData(compressionQuality: 0.92)
+    }
+}
 
-        guard let photoData = photoData else {
-            os_log("%@", log: .fileManager, type: .error, "No photo data resource")
+extension CameraViewController: AVCapturePhotoCaptureDelegate {
+    nonisolated func photoOutput(_: AVCapturePhotoOutput,
+                                 didFinishProcessingPhoto photo: AVCapturePhoto,
+                                 error: Error?) {
+        if let error {
+            AppLogger.avFoundation.error("Error capturing photo: \(error.localizedDescription, privacy: .public)")
             return
         }
 
-        let outputFileURL = URL.randomURL
-        do {
-            try photoData.write(to: outputFileURL)
-        } catch {
-            os_log("%@", log: .avFoundation, type: .error, error.localizedDescription)
-            return
-        }
+        guard let rawImageData = photo.fileDataRepresentation() else { return }
 
-        guard let currentGroup = self.currentGroup else {
-            Current.cleanupSubject.send(.cleanUp(outputFileURL))
-            return
-        }
-        CKContainer.default()
-            .createNewMessage(for: currentGroup, with: .photo(outputFileURL)) { isSaved in
-                guard UserDefaults.standard.bool(forKey: Constant.settingAutoSave) else {
-                    Current.cleanupSubject.send(.cleanUp(outputFileURL))
-                    return
-                }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let group = self.activeCaptureGroup ?? self.currentGroup
+            let groupName = group?[GroupKey.name] as? String
+            let watermark = self.activeCaptureWatermark ?? Current.currentWatermarkSubject.value
 
-                guard isSaved else { return }
-                PHPhotoLibrary.requestAuthorization { status in
-                    switch status {
-                    case .authorized:
-                        PHPhotoLibrary.shared().performChanges({
-                            let options = PHAssetResourceCreationOptions()
-                            let creationRequest = PHAssetCreationRequest.forAsset()
-                            options.uniformTypeIdentifier = self.photoSettings.processedFileType.map { $0.rawValue }
-                            creationRequest.addResource(with: .photo, data: photoData, options: options)
+            let baseData: Data
+            if let watermark, let originalImage = UIImage(data: rawImageData) {
+                Current.cleanupSubject.send(.watermarked)
+                let layeredImage = PhotoCompositor.compositeWatermark(watermark, onto: originalImage)
+                baseData = PhotoCompositor.encodeImageData(from: layeredImage) ?? rawImageData
+            } else {
+                baseData = rawImageData
+            }
 
-                        }, completionHandler: { _, error in
-                            switch error {
-                            case let .some(error):
-                                os_log("%@", log: .photoLibrary, type: .error, error.localizedDescription)
-                            default: break
-                            }
-                            Current.cleanupSubject.send(.cleanUp(outputFileURL))
-                        })
-                    default:
-                        Current.cleanupSubject.send(.cleanUp(outputFileURL))
-                    }
+            // Always apply EXIF + GPS + timestamp metadata AFTER watermarking so it is never stripped.
+            let finalPhotoData = baseData.updateMetadata(group: groupName) ?? baseData
+
+            let outputFileURL = URL.randomOutboxSaveURL(with: .heic)
+            do {
+                try finalPhotoData.write(to: outputFileURL, options: .atomic)
+            } catch {
+                AppLogger.fileManager.error("Failed writing captured photo: \(error.localizedDescription, privacy: .public)")
+                return
+            }
+
+            guard let targetGroup = group, let sendID = self.activeCaptureSendID else {
+                Current.cleanupSubject.send(.cleanUp(outputFileURL))
+                return
+            }
+
+            let uti = self.processedPhotoFileType?.rawValue
+            let preparationResult = await CKContainer.tapsnap.prepareMessages(for: targetGroup, with: .photo(outputFileURL))
+            self.handlePreparedMessages(preparationResult, for: sendID)
+
+            if case .ready = preparationResult, UserDefaults.standard.bool(forKey: Constant.settingAutoSave) {
+                do {
+                    try await PhotoLibraryAsset.photo(finalPhotoData, uniformTypeIdentifier: uti).save()
+                } catch {
+                    AppLogger.photoLibrary.error("Failed auto-saving photo to Photos: \(error.localizedDescription, privacy: .public)")
                 }
             }
+
+            Current.cleanupSubject.send(.cleanUp(outputFileURL))
+        }
+    }
+
+    nonisolated func photoOutput(_: AVCapturePhotoOutput,
+                                 didFinishCaptureFor _: AVCaptureResolvedPhotoSettings,
+                                 error: Error?) {
+        if let error {
+            AppLogger.avFoundation.error("Photo capture finished with error: \(error.localizedDescription, privacy: .public)")
+        }
     }
 }

@@ -3,7 +3,7 @@
 
 import CloudKit
 
-extension CKRecord {
+nonisolated extension CKRecord {
     subscript(key: UserAliasKey) -> Any? {
         get { self[key.rawValue] }
         set { self[key.rawValue] = newValue as? CKRecordValue }
@@ -24,6 +24,10 @@ extension CKRecord {
         set { self[key.rawValue] = newValue as? CKRecordValue }
     }
 
+    var isOwnedByCurrentUser: Bool {
+        recordID.zoneID.ownerName == CKCurrentUserDefaultName
+    }
+
     static func archive(record: CKRecord) throws -> Data {
         try NSKeyedArchiver.archivedData(withRootObject: record, requiringSecureCoding: true)
     }
@@ -33,11 +37,11 @@ extension CKRecord {
     }
 }
 
-extension CKRecord.RecordType {
-    static var message = "Message"
-    static var group = "Group"
-    static var userAlias = "UserAlias"
-    static var inbox = "Inbox"
-    static var privateKey = "PrivateKey"
-    static var publicKey = "PublicKey"
+nonisolated extension CKRecord.RecordType {
+    static let message = "Message"
+    static let group = "Group"
+    static let userAlias = "UserAlias"
+    static let inbox = "Inbox"
+    static let privateKey = "PrivateKey"
+    static let publicKey = "PublicKey"
 }

@@ -1,39 +1,21 @@
 // AppDelegate+SKPaymentTransactionObserver.swift
 // Copyright (c) 2020 Tapsnap, LLC
 
-import os.log
+import os
 import StoreKit
 
-extension AppDelegate: SKPaymentTransactionObserver {
-    func paymentQueue(_: SKPaymentQueue, updatedTransactions transactions: [SKPaymentTransaction]) {
-        transactions.forEach { transaction in
-            switch transaction.transactionState {
-            case .purchased, .restored:
-                validatePurchase(for: transaction)
-            case .failed: break // ask to rebuy
-            case .deferred,
-                 .purchasing:
-                os_log("%@", log: .storeKit, type: .error, "StoreKit Transaction \(transaction.transactionState)")
-            @unknown default:
-                fatalError("Unknown StoreKit Value")
+extension AppDelegate {
+    func startStoreKitTransactionListener() -> Task<Void, Never> {
+        Task {
+            for await verificationResult in Transaction.updates {
+                switch verificationResult {
+                case let .verified(transaction):
+                    await transaction.finish()
+                    AppLogger.storeKit.info("Finished verified transaction for product \(transaction.productID, privacy: .public)")
+                case let .unverified(_, verificationError):
+                    AppLogger.storeKit.error("Unverified StoreKit transaction: \(verificationError.localizedDescription, privacy: .public)")
+                }
             }
         }
-    }
-
-    private func validatePurchase(for _: SKPaymentTransaction) {
-        guard let url = Bundle.main.appStoreReceiptURL,
-            let _ = try? Data(contentsOf: url) else {
-            os_log("%@", log: .storeKit, type: .error, "No app store receipt")
-            return
-        }
-
-        // check bundle id
-        // check bundle version
-    }
-
-    private func refreshReceipts() {
-        let request = SKReceiptRefreshRequest()
-        request.delegate = self
-        request.start()
     }
 }

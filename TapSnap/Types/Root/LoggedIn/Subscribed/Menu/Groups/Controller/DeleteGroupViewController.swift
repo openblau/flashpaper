@@ -4,39 +4,33 @@
 import CloudKit
 import UIKit
 
-class DeleteGroupViewController: UIAlertController {
-    private let kConfirmationText = "CONFIRM"
+enum DeleteGroupAlertFactory {
+    private static let confirmationText = "CONFIRM"
 
-    var groupName: String?
-    lazy var cancelAction = UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in
-        // NO op
-    }
+    static func makeAlert(record: CKRecord) -> UIAlertController {
+        let alert = UIAlertController(title: L10n.titleDeleteGroup,
+                                      message: L10n.bodyDeleteGroup,
+                                      preferredStyle: .alert)
 
-    lazy var deleteAction = UIAlertAction(title: L10n.titleDelete, style: .destructive) { _ in
-        guard let record = Current.cloudKitSelectedGroupSubject.value else { return }
-        CKContainer.default().removeGroup(recordID: record.recordID) { _ in
-            CKContainer.default().fetchAllGroups()
+        let deleteAction = UIAlertAction(title: L10n.titleDelete, style: .destructive) { _ in
+            let recordID = record.recordID
+            Task {
+                await CKContainer.tapsnap.removeGroup(recordID: recordID)
+            }
         }
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-
-        addTextField()
-        textFields?.first?.placeholder = kConfirmationText
-        textFields?.first?.text = groupName
-        textFields?.first?.clearButtonMode = .whileEditing
-        textFields?.first?.delegate = self
-
         deleteAction.isEnabled = false
 
-        addAction(cancelAction)
-        addAction(deleteAction)
-    }
-}
+        alert.addTextField { textField in
+            textField.placeholder = confirmationText
+            textField.clearButtonMode = .whileEditing
+            textField.autocapitalizationType = .allCharacters
+            textField.addAction(UIAction { _ in
+                deleteAction.isEnabled = (textField.text == confirmationText)
+            }, for: .editingChanged)
+        }
 
-extension DeleteGroupViewController: UITextFieldDelegate {
-    func textFieldDidChangeSelection(_ textField: UITextField) {
-        actions.first(where: { $0.title == "Delete" })?.isEnabled = textField.text == kConfirmationText
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(deleteAction)
+        return alert
     }
 }

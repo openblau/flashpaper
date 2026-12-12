@@ -4,7 +4,7 @@
 import CoreLocation
 import UIKit
 
-struct PlaybackMetadata {
+nonisolated struct PlaybackMetadata: Sendable {
     var group: String
     var author: String
     var thumbnail: UIImage

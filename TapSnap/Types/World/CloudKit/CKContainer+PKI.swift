@@ -3,120 +3,190 @@
 
 import CloudKit
 import CryptoKit
-import os.log
+import ImageIO
+import os
 import UIKit
 
-extension CKContainer {
-    func bootstrapKeys(reset: Bool = false) {
-        do {
-            let pvEncryption: Curve25519.KeyAgreement.PrivateKey? = try GenericPasswordStore().readKey(account: Constant.privateEncryptionKey)
-            let pkEncryption: Curve25519.KeyAgreement.PublicKey? = try GenericPasswordStore().readKey(account: Constant.publicEncryptionKey)
-            let pvSigning: Curve25519.Signing.PrivateKey? = try GenericPasswordStore().readKey(account: Constant.privateSigningKey)
-            let pkSigning: Curve25519.Signing.PublicKey? = try GenericPasswordStore().readKey(account: Constant.publicSigningKey)
-            if pvEncryption == nil || pkEncryption == nil || pvSigning == nil || pkSigning == nil {
-                resetKeys()
-            }
-        } catch {
-            os_log("%@", log: .cryptoKit, type: .error, error.localizedDescription)
-        }
+nonisolated extension CKContainer {
+    /// Ensures the user's Curve25519 encryption and signing keypairs exist in Keychain and are synced with CloudKit.
+    /// - Parameter reset: When `true`, generates brand-new keypairs and replaces both private and public CloudKit key records.
+    func bootstrapKeys(reset: Bool = false) async {
+        let store = GenericPasswordStore()
 
-        guard reset else { return }
-        resetKeys()
+        do {
+            let status = try await accountStatus()
+            guard status == .available else { return }
+
+            let creatorReference = try await currentUserReference()
+
+            if reset {
+                try await generateAndPublishNewKeys(creatorReference: creatorReference, store: store)
+                await subscribeToInbox(forceRefresh: true)
+                return
+            }
+
+            // 1. Check local Keychain first.
+            let localPvEncryption: Curve25519.KeyAgreement.PrivateKey? = try? store.readKey(account: Constant.privateEncryptionKey)
+            let localPvSigning: Curve25519.Signing.PrivateKey? = try? store.readKey(account: Constant.privateSigningKey)
+
+            if let pvEncryption = localPvEncryption, let pvSigning = localPvSigning {
+                // Keep derived public keys cached in Keychain and ensure public CloudKit record is published.
+                try? store.storeKey(pvEncryption.publicKey, account: Constant.publicEncryptionKey)
+                try? store.storeKey(pvSigning.publicKey, account: Constant.publicSigningKey)
+                try await ensurePublicKeyPublished(
+                    encryption: pvEncryption.publicKey,
+                    signing: pvSigning.publicKey,
+                    creatorReference: creatorReference
+                )
+                return
+            }
+
+            // 2. Restore existing private keys from the user's private CloudKit database (supports multi-device iCloud sync).
+            var existingPrivateRecord = try await fetchRecordIfExists(for: Self.privateKeyRecordID, in: privateCloudDatabase)
+
+            if existingPrivateRecord == nil {
+                do {
+                    let privateQuery = CKQuery(recordType: .privateKey, predicate: NSPredicate(value: true))
+                    existingPrivateRecord = try await fetchAllRecords(matching: privateQuery, in: privateCloudDatabase)
+                        .sorted { ($0.modificationDate ?? .distantPast) > ($1.modificationDate ?? .distantPast) }
+                        .first
+                } catch where Self.isMissingSchemaOrIndexError(error) {
+                    AppLogger.cloudKit.notice("Skipping legacy PrivateKey query on fresh/unindexed schema: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+
+            if let latestPrivate = existingPrivateRecord,
+               let encData = latestPrivate[CryptoKey.encryption] as? Data,
+               let sigData = latestPrivate[CryptoKey.signing] as? Data,
+               let pvEncryption = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: encData),
+               let pvSigning = try? Curve25519.Signing.PrivateKey(rawRepresentation: sigData) {
+                try store.storeKey(pvEncryption, account: Constant.privateEncryptionKey)
+                try store.storeKey(pvEncryption.publicKey, account: Constant.publicEncryptionKey)
+                try store.storeKey(pvSigning, account: Constant.privateSigningKey)
+                try store.storeKey(pvSigning.publicKey, account: Constant.publicSigningKey)
+
+                try await ensurePublicKeyPublished(
+                    encryption: pvEncryption.publicKey,
+                    signing: pvSigning.publicKey,
+                    creatorReference: creatorReference
+                )
+                return
+            }
+
+            // 3. No keys exist anywhere yet; generate and publish a fresh set.
+            try await generateAndPublishNewKeys(creatorReference: creatorReference, store: store)
+        } catch {
+            AppLogger.cryptoKit.error("Failed bootstrapping PKI keys: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
+    /// Decrypts a sealed message using the local private encryption key and writes it to the local inbox directory.
+    /// - Returns: The local inbox file URL if decryption and saving succeeded, or `nil` otherwise.
     func decrypt(sealed message: SealedMessage,
-                 publicKey signing: Curve25519.Signing.PublicKey) {
-        guard let pvEncryption: Curve25519.KeyAgreement.PrivateKey = try? GenericPasswordStore().readKey(account: Constant.privateEncryptionKey) else {
-            bootstrapKeys()
-            return
+                 publicKey signing: Curve25519.Signing.PublicKey,
+                 creationDate: Date = Date()) async -> URL? {
+        let store = GenericPasswordStore()
+        var pvEncryption: Curve25519.KeyAgreement.PrivateKey? = try? store.readKey(account: Constant.privateEncryptionKey)
+
+        if pvEncryption == nil {
+            await bootstrapKeys(reset: false)
+            pvEncryption = try? store.readKey(account: Constant.privateEncryptionKey)
+        }
+
+        guard let privateKey = pvEncryption else {
+            AppLogger.cryptoKit.error("Missing private encryption key; cannot decrypt message")
+            return nil
         }
 
         do {
-            let decryptedMessage = try Current.pki.decrypt(message, using: pvEncryption, from: signing)
-
-            switch UIImage(data: decryptedMessage) {
-            case .some:
-                try decryptedMessage.write(to: URL.randomInboxSaveURL(fileExtension: .heic), options: .atomicWrite)
-            case .none:
-                try decryptedMessage.write(to: URL.randomInboxSaveURL(fileExtension: .mov), options: .atomicWrite)
-            }
+            let pki = PublicKeyCryptography()
+            let decryptedData = try pki.decrypt(message, using: privateKey, from: signing)
+            let fileExtension: FileExtension = Self.isImageData(decryptedData) ? .heic : .mov
+            let saveURL = URL.randomInboxSaveURL(fileExtension: fileExtension, date: creationDate)
+            try decryptedData.write(to: saveURL, options: .atomic)
+            return saveURL
         } catch {
-            os_log("%@", log: .cryptoKit, type: .error, error.localizedDescription)
+            AppLogger.cryptoKit.error("Failed decrypting sealed message: \(error.localizedDescription, privacy: .public)")
+            return nil
         }
+    }
+
+    static func isImageData(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return false
+        }
+        return CGImageSourceGetCount(source) > 0
     }
 
     // MARK: - Private
 
-    private func resetKeys() {
+    private func generateAndPublishNewKeys(creatorReference: CKRecord.Reference,
+                                           store: GenericPasswordStore) async throws {
         let pvEncryption = Curve25519.KeyAgreement.PrivateKey()
         let pkEncryption = pvEncryption.publicKey
 
         let pvSigning = Curve25519.Signing.PrivateKey()
         let pkSigning = pvSigning.publicKey
 
-        store(privateKey: pvEncryption, privateKey: pvSigning)
-        store(publicKey: pkEncryption, publicKey: pkSigning)
+        try await replacePrivateKeyRecords(encryption: pvEncryption, signing: pvSigning, creatorReference: creatorReference)
+        try await replacePublicKeyRecords(encryption: pkEncryption, signing: pkSigning, creatorReference: creatorReference)
+
+        try store.storeKey(pvEncryption, account: Constant.privateEncryptionKey)
+        try store.storeKey(pkEncryption, account: Constant.publicEncryptionKey)
+        try store.storeKey(pvSigning, account: Constant.privateSigningKey)
+        try store.storeKey(pkSigning, account: Constant.publicSigningKey)
     }
 
-    private func store(privateKey encryption: Curve25519.KeyAgreement.PrivateKey,
-                       privateKey signing: Curve25519.Signing.PrivateKey) {
-        guard let creatorReferenceData = UserDefaults.standard.data(forKey: Constant.creatorReference),
-            let creatorReference = try? NSKeyedUnarchiver.unarchiveTopLevelObjectWithData(creatorReferenceData) as? CKRecord.Reference else {
-            currentUser(); return
-        }
+    private func replacePrivateKeyRecords(encryption: Curve25519.KeyAgreement.PrivateKey,
+                                          signing: Curve25519.Signing.PrivateKey,
+                                          creatorReference: CKRecord.Reference) async throws {
+        let recordID = Self.privateKeyRecordID
+        let record = CKRecord(recordType: .privateKey, recordID: recordID)
+        record[CryptoKey.encryption] = encryption.rawRepresentation
+        record[CryptoKey.signing] = signing.rawRepresentation
+        record[CryptoKey.creator] = creatorReference
 
-        let query = CKQuery(recordType: .privateKey, predicate: NSPredicate(value: true))
-        privateCloudDatabase.perform(query, inZoneWith: nil) { [unowned self] records, error in
-            guard self.no(error: error) else { return }
-            try? GenericPasswordStore().deleteKey(account: Constant.privateEncryptionKey)
-            try? GenericPasswordStore().deleteKey(account: Constant.privateSigningKey)
-            records?.forEach { [unowned self] record in
-                self.privateCloudDatabase.delete(withRecordID: record.recordID) { _, error in
-                    guard self.no(error: error) else { return }
-                }
-            }
-
-            let record = CKRecord(recordType: .privateKey)
-            record[CryptoKey.encryption] = encryption.rawRepresentation
-            record[CryptoKey.signing] = signing.rawRepresentation
-            record[CryptoKey.creator] = creatorReference
-            self.privateCloudDatabase.save(record) { [unowned self] _, error in
-                guard self.no(error: error) else { return }
-                try? GenericPasswordStore().storeKey(encryption, account: Constant.privateEncryptionKey)
-                try? GenericPasswordStore().storeKey(signing, account: Constant.privateSigningKey)
-            }
+        let result = try await privateCloudDatabase.modifyRecords(
+            saving: [record],
+            deleting: [],
+            savePolicy: .allKeys,
+            atomically: false
+        )
+        if case let .failure(error) = result.saveResults[recordID] {
+            throw error
         }
     }
 
-    private func store(publicKey encryption: Curve25519.KeyAgreement.PublicKey,
-                       publicKey signing: Curve25519.Signing.PublicKey) {
-        guard let creatorPredicateData = UserDefaults.standard.data(forKey: Constant.creatorPredicate),
-            let creatorPredicate = try? NSKeyedUnarchiver.unarchiveTopLevelObjectWithData(creatorPredicateData) as? NSPredicate,
-            let creatorReferenceData = UserDefaults.standard.data(forKey: Constant.creatorReference),
-            let creatorReference = try? NSKeyedUnarchiver.unarchiveTopLevelObjectWithData(creatorReferenceData) as? CKRecord.Reference else {
-            currentUser(); return
+    private func replacePublicKeyRecords(encryption: Curve25519.KeyAgreement.PublicKey,
+                                         signing: Curve25519.Signing.PublicKey,
+                                         creatorReference: CKRecord.Reference) async throws {
+        let recordID = Self.publicKeyRecordID(for: creatorReference.recordID)
+        let record = CKRecord(recordType: .publicKey, recordID: recordID)
+        record[CryptoKey.encryption] = encryption.rawRepresentation
+        record[CryptoKey.signing] = signing.rawRepresentation
+        record[CryptoKey.creator] = creatorReference
+
+        let result = try await publicCloudDatabase.modifyRecords(
+            saving: [record],
+            deleting: [],
+            savePolicy: .allKeys,
+            atomically: false
+        )
+        if case let .failure(error) = result.saveResults[recordID] {
+            throw error
+        }
+    }
+
+    private func ensurePublicKeyPublished(encryption: Curve25519.KeyAgreement.PublicKey,
+                                          signing: Curve25519.Signing.PublicKey,
+                                          creatorReference: CKRecord.Reference) async throws {
+        let recordID = Self.publicKeyRecordID(for: creatorReference.recordID)
+        if let existing = try await fetchRecordIfExists(for: recordID, in: publicCloudDatabase),
+           (existing[CryptoKey.encryption] as? Data) == encryption.rawRepresentation,
+           (existing[CryptoKey.signing] as? Data) == signing.rawRepresentation {
+            return
         }
 
-        let query = CKQuery(recordType: .publicKey, predicate: creatorPredicate)
-        publicCloudDatabase.perform(query, inZoneWith: nil) { [unowned self] records, error in
-            guard self.no(error: error) else { return }
-            try? GenericPasswordStore().deleteKey(account: Constant.publicEncryptionKey)
-            try? GenericPasswordStore().deleteKey(account: Constant.publicSigningKey)
-            records?.forEach { [unowned self] record in
-                self.publicCloudDatabase.delete(withRecordID: record.recordID) { _, error in
-                    guard self.no(error: error) else { return }
-                }
-            }
-
-            let record = CKRecord(recordType: .publicKey)
-            record[CryptoKey.encryption] = encryption.rawRepresentation
-            record[CryptoKey.signing] = signing.rawRepresentation
-            record[CryptoKey.creator] = creatorReference
-            self.publicCloudDatabase.save(record) { [unowned self] _, error in
-                guard self.no(error: error) else { return }
-                try? GenericPasswordStore().storeKey(encryption, account: Constant.publicEncryptionKey)
-                try? GenericPasswordStore().storeKey(signing, account: Constant.publicSigningKey)
-            }
-        }
+        try await replacePublicKeyRecords(encryption: encryption, signing: signing, creatorReference: creatorReference)
     }
 }

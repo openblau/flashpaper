@@ -9,10 +9,8 @@ extension MenuViewController: UITableViewDataSource {
     }
 
     func tableView(_: UITableView, numberOfRowsInSection section: Int) -> Int {
-        switch section {
-        case 0 ..< menuSections.count: return menuSections[section].menuItems.count
-        default: return 0
-        }
+        guard menuSections.indices.contains(section) else { return 0 }
+        return menuSections[section].menuItems.count
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -22,17 +20,25 @@ extension MenuViewController: UITableViewDataSource {
                                                            for: indexPath) as? AvatarNameTableViewCell else {
                 fatalError("Could not create AvatarNameTableViewCell")
             }
+            cell.avatarView.removeTarget(self, action: #selector(updateAvatar), for: .touchUpInside)
             cell.avatarView.addTarget(self, action: #selector(updateAvatar), for: .touchUpInside)
+            cell.configure()
             return cell
         case IndexPath(row: 0, section: 2):
             let cell = tableView.dequeueReusableCell(withIdentifier: ToggleTableViewCell.id, for: indexPath)
             let menuItem = menuSections[indexPath.section].menuItems[indexPath.row]
-            (cell as? ToggleTableViewCell)?.configure(menuItem: menuItem, enabled: UserDefaults.standard.bool(forKey: Constant.settingAutoSave))
+            (cell as? ToggleTableViewCell)?.configure(
+                menuItem: menuItem,
+                enabled: UserDefaults.standard.bool(forKey: Constant.settingAutoSave)
+            )
             return cell
         case IndexPath(row: 1, section: 2):
             let cell = tableView.dequeueReusableCell(withIdentifier: ToggleTableViewCell.id, for: indexPath)
             let menuItem = menuSections[indexPath.section].menuItems[indexPath.row]
-            (cell as? ToggleTableViewCell)?.configure(menuItem: menuItem, enabled: UserDefaults.standard.bool(forKey: Constant.showVisualizer))
+            (cell as? ToggleTableViewCell)?.configure(
+                menuItem: menuItem,
+                enabled: UserDefaults.standard.bool(forKey: Constant.showVisualizer)
+            )
             return cell
         default:
             let cell = tableView.dequeueReusableCell(withIdentifier: MenuCellTableViewCell.id, for: indexPath)

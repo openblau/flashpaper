@@ -3,25 +3,44 @@
 
 import CloudKit
 import Combine
-import os.log
+import os
 import UIKit
 
-class MyGroupsViewController: UIViewController {
+final class MyGroupsViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
-    private var newGroupName: String?
-
-    lazy var newGroup: NewGroupViewController = {
-        let c = NewGroupViewController(title: L10n.titleNewGroup,
-                                       message: L10n.bodyNewGroup,
-                                       preferredStyle: .alert)
-        c.delegate = self
-        return c
-    }()
 
     private lazy var activityIndicatorView: UIActivityIndicatorView = {
         let v = UIActivityIndicatorView(style: .large)
         v.translatesAutoresizingMaskIntoConstraints = false
+        v.hidesWhenStopped = true
         return v
+    }()
+
+    private lazy var emptyLabel: UILabel = {
+        let l = UILabel()
+        l.translatesAutoresizingMaskIntoConstraints = false
+        l.text = "Tap + to create a group, or tap two iPhones together to join one."
+        l.textColor = .secondaryLabel
+        l.font = UIFont.preferredFont(forTextStyle: .body)
+        l.textAlignment = .center
+        l.numberOfLines = 0
+        l.isHidden = true
+        return l
+    }()
+
+    private lazy var emptyPairButton: UIButton = {
+        var config = UIButton.Configuration.filled()
+        config.title = "Tap to Pair Nearby"
+        config.image = UIImage(systemName: "iphone.gen3.radiowaves.left.and.right")
+        config.imagePadding = 8
+        config.cornerStyle = .capsule
+        config.baseBackgroundColor = .systemBlue
+        config.baseForegroundColor = .white
+        let b = UIButton(configuration: config)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        b.isHidden = true
+        b.addTarget(self, action: #selector(pairNearbyAction), for: .touchUpInside)
+        return b
     }()
 
     private lazy var myGroupsCollectionView: MyGorupsCollectionView = {
@@ -34,19 +53,50 @@ class MyGroupsViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         title = L10n.titleMyGroups
+        view.backgroundColor = .systemBackground
         activityIndicatorView.startAnimating()
-        navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(newGroupAction))
+        let addButton = UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(newGroupAction))
+        let pairButton = UIBarButtonItem(
+            image: UIImage(systemName: "iphone.gen3.radiowaves.left.and.right"),
+            style: .plain,
+            target: self,
+            action: #selector(pairNearbyAction)
+        )
+        pairButton.accessibilityLabel = "Tap to Pair"
+        navigationItem.rightBarButtonItems = [addButton, pairButton]
         bootstrap()
+        Task {
+            await CKContainer.tapsnap.fetchAllGroups()
+        }
     }
 
     // MARK: - Actions
 
     @objc func newGroupAction() {
-        present(newGroup, animated: true)
+        let alert = NewGroupAlertFactory.makeAlert { [weak self] groupName in
+            guard let self else { return }
+            Task {
+                await CKContainer.tapsnap.createNewGroup(with: groupName, from: self)
+            }
+        }
+        present(alert, animated: true)
+    }
+
+    @objc func pairNearbyAction() {
+        presentPairing(for: nil)
+    }
+
+    func presentPairing(for group: CKRecord?) {
+        let pairing = ProximityPairingViewController(initialGroup: group)
+        let nav = UINavigationController(rootViewController: pairing)
+        nav.modalPresentationStyle = .pageSheet
+        present(nav, animated: true)
     }
 
     @objc func refreshGroupsAction() {
-        CKContainer.default().fetchAllGroups()
+        Task {
+            await CKContainer.tapsnap.fetchAllGroups()
+        }
     }
 }
 
@@ -61,69 +111,52 @@ extension MyGroupsViewController: ViewBootstrappable {
         view.addSubview(activityIndicatorView)
         activityIndicatorView.centerXAnchor.constraint(equalTo: myGroupsCollectionView.centerXAnchor).isActive = true
         activityIndicatorView.centerYAnchor.constraint(equalTo: myGroupsCollectionView.centerYAnchor).isActive = true
+
+        view.addSubview(emptyLabel)
+        emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor).isActive = true
+        emptyLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -24).isActive = true
+        emptyLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 32).isActive = true
+        emptyLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -32).isActive = true
+
+        view.addSubview(emptyPairButton)
+        emptyPairButton.topAnchor.constraint(equalTo: emptyLabel.bottomAnchor, constant: 18).isActive = true
+        emptyPairButton.centerXAnchor.constraint(equalTo: view.centerXAnchor).isActive = true
+        emptyPairButton.heightAnchor.constraint(equalToConstant: 46).isActive = true
     }
 
     func configureStreams() {
         Current.cloudKitGroupsSubject
             .receive(on: DispatchQueue.main)
             .compactMap { $0 }
-            .sink(receiveValue: { [unowned self] groups in
+            .sink { [weak self] groups in
+                guard let self else { return }
                 self.activityIndicatorView.stopAnimating()
                 self.myGroupsCollectionView.refreshControl?.endRefreshing()
-                let myRecordID = Current.cloudKitUserSubject.value?.creatorUserRecordID
-                
+
                 let ownedItems = groups
-                    .filter({ record -> Bool in
-                        record.creatorUserRecordID == myRecordID
-                    })
-                    .compactMap { record -> GroupValue? in
-                    GroupValue(record: record)
-                }
-                
+                    .filter { $0.isOwnedByCurrentUser }
+                    .map { GroupValue(record: $0) }
+
                 let memberItems = groups
-                    .filter({ record -> Bool in
-                        record.creatorUserRecordID != myRecordID
-                    })
-                    .compactMap { record -> GroupValue? in
-                    GroupValue(record: record)
-                }
-                
+                    .filter { !$0.isOwnedByCurrentUser }
+                    .map { GroupValue(record: $0) }
+
+                let isEmpty = ownedItems.isEmpty && memberItems.isEmpty
+                self.emptyLabel.isHidden = !isEmpty
+                self.emptyPairButton.isHidden = !isEmpty
+
                 var snapshot = NSDiffableDataSourceSnapshot<GroupSection, GroupValue>()
-                
-                snapshot.appendSections([.ownedGroups])
                 if !ownedItems.isEmpty {
+                    snapshot.appendSections([.ownedGroups])
                     snapshot.appendItems(ownedItems, toSection: .ownedGroups)
                 }
-
-                snapshot.appendSections([.memberGroups])
                 if !memberItems.isEmpty {
+                    snapshot.appendSections([.memberGroups])
                     snapshot.appendItems(memberItems, toSection: .memberGroups)
                 }
-                
-                self.myGroupsCollectionView.diffableDataSource?.apply(snapshot)
 
-            })
+                self.myGroupsCollectionView.diffableDataSource?.apply(snapshot, animatingDifferences: true)
+            }
             .store(in: &cancellables)
-    }
-}
-
-extension MyGroupsViewController: NewGroupViewControllerDelegate {
-    func createNewGroup(with name: String) {
-        newGroupName = name
-        CKContainer.default().createNewGroup(with: name, from: self)
-    }
-}
-
-extension MyGroupsViewController: UICloudSharingControllerDelegate {
-    public func cloudSharingController(_: UICloudSharingController, failedToSaveShareWithError error: Error) {
-        os_log("%@", log: .cloudKit, type: .error, error.localizedDescription)
-    }
-
-    public func itemTitle(for _: UICloudSharingController) -> String? {
-        newGroupName ?? "-"
-    }
-
-    public func itemThumbnailData(for _: UICloudSharingController) -> Data? {
-        UIImage(systemName: "video.fill")?.pngData()
     }
 }

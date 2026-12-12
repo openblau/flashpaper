@@ -3,24 +3,36 @@
 
 import UIKit
 
-class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<GroupSection, GroupValue> {
+final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<GroupSection, GroupValue> {
     init(collectionView: UICollectionView) {
-        super.init(collectionView: collectionView) { (collectionView, indexPath, groupValue) -> UICollectionViewCell? in
+        super.init(collectionView: collectionView) { collectionView, indexPath, groupValue -> UICollectionViewCell? in
             guard let cell = collectionView.dequeueReusableCell(withReuseIdentifier: MyGroupCollectionViewCell.id,
                                                                 for: indexPath) as? MyGroupCollectionViewCell,
-                let record = groupValue.record else { return nil }
+                  let record = groupValue.record else {
+                return nil
+            }
             cell.configure(record: record)
             return cell
         }
-        
-        supplementaryViewProvider = { ( collectionView, kind, indexPath) -> UICollectionReusableView? in
-            let header = collectionView.dequeueReusableSupplementaryView(ofKind: UICollectionView.elementKindSectionHeader,
-                                                                         withReuseIdentifier: GroupHeaderCollectionReusableView.id,
-                                                                         for: indexPath) as? GroupHeaderCollectionReusableView
-            switch indexPath.section {
-            case GroupSection.ownedGroups.rawValue: header?.configure(text: L10n.ownedGroups)
-            case GroupSection.memberGroups.rawValue: header?.configure(text: L10n.memberGroups)
-            default: preconditionFailure("Unknown group")
+
+        supplementaryViewProvider = { [weak self] collectionView, kind, indexPath -> UICollectionReusableView? in
+            guard kind == UICollectionView.elementKindSectionHeader,
+                  let header = collectionView.dequeueReusableSupplementaryView(
+                      ofKind: kind,
+                      withReuseIdentifier: GroupHeaderCollectionReusableView.id,
+                      for: indexPath
+                  ) as? GroupHeaderCollectionReusableView else {
+                return nil
+            }
+
+            let section = self?.sectionIdentifier(for: indexPath.section)
+            switch section {
+            case .ownedGroups:
+                header.configure(text: L10n.ownedGroups)
+            case .memberGroups:
+                header.configure(text: L10n.memberGroups)
+            case .none:
+                header.configure(text: "")
             }
             return header
         }

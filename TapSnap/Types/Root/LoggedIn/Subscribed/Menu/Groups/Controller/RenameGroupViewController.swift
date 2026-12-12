@@ -4,36 +4,37 @@
 import CloudKit
 import UIKit
 
-class RenameGroupViewController: UIAlertController {
-    var groupName: String?
-    lazy var cancelAction = UIAlertAction(title: L10n.titleCancel, style: .cancel, handler: nil)
-    lazy var renameAction = UIAlertAction(title: L10n.titleRename, style: .default) { _ in
-        guard let record = Current.cloudKitSelectedGroupSubject.value,
-            let newGroupName = self.textFields?.first?.text else { return }
-        CKContainer.default().updateGroup(recordID: record.recordID, name: newGroupName) { _ in
-            CKContainer.default().fetchAllGroups()
+enum RenameGroupAlertFactory {
+    static func makeAlert(record: CKRecord, currentName: String) -> UIAlertController {
+        let alert = UIAlertController(title: L10n.titleRenameGroup,
+                                      message: nil,
+                                      preferredStyle: .alert)
+
+        let renameAction = UIAlertAction(title: L10n.titleRename, style: .default) { _ in
+            guard let newName = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !newName.isEmpty else {
+                return
+            }
+            let recordID = record.recordID
+            Task {
+                await CKContainer.tapsnap.updateGroup(recordID: recordID, name: newName)
+            }
         }
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-
-        addTextField()
-        textFields?.first?.placeholder = groupName
-        textFields?.first?.text = groupName
-        textFields?.first?.clearButtonMode = .whileEditing
-        textFields?.first?.delegate = self
-
         renameAction.isEnabled = false
 
-        addAction(cancelAction)
-        addAction(renameAction)
-    }
-}
+        alert.addTextField { textField in
+            textField.placeholder = currentName
+            textField.text = currentName
+            textField.clearButtonMode = .whileEditing
+            textField.autocapitalizationType = .words
+            textField.addAction(UIAction { _ in
+                let trimmed = textField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                renameAction.isEnabled = !trimmed.isEmpty && trimmed != currentName
+            }, for: .editingChanged)
+        }
 
-extension RenameGroupViewController: UITextFieldDelegate {
-    func textFieldDidChangeSelection(_ textField: UITextField) {
-        let isEnabled = !(textField.text == textField.placeholder || textField.text?.isEmpty ?? true)
-        actions.first(where: { $0.title == "Rename" })?.isEnabled = isEnabled
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(renameAction)
+        return alert
     }
 }

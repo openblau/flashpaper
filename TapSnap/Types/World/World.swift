@@ -10,7 +10,7 @@ import MapKit
 import PencilKit
 import UIKit
 
-enum EditState {
+nonisolated enum EditState: Equatable, Sendable {
     case none
     case keyboard
     case drawing
@@ -18,7 +18,7 @@ enum EditState {
     case clear
 }
 
-enum ShowViewController {
+nonisolated enum ShowViewController: Equatable, Sendable {
     case none
     case camera
     case playback
@@ -26,23 +26,23 @@ enum ShowViewController {
     case search
 }
 
-enum MapDimension {
+nonisolated enum MapDimension: Equatable, Sendable {
     case two
     case three
 }
 
-enum AnnotationGroup {
+nonisolated enum AnnotationGroup: Equatable, Sendable {
     case them
     case all
 }
 
-enum LeftNavBarItem {
+nonisolated enum LeftNavBarItem: Equatable, Sendable {
     case none
     case menu
     case clear
 }
 
-enum MediaAction {
+nonisolated enum MediaAction: Equatable, Sendable {
     case none
     case capturePhoto
     case captureVideoStart
@@ -51,88 +51,84 @@ enum MediaAction {
     case cancelMediaEnd
 }
 
-enum MediaCapture {
+nonisolated enum MediaCapture: Sendable {
     case photo(URL)
     case movie(URL)
 }
 
-enum FileExtension: String {
+nonisolated enum FileExtension: String, Sendable {
     case mov
     case heic
     case dat
 }
 
-enum CleanupAction {
+nonisolated enum CleanupAction: Sendable {
     case watermarked
     case cleanUp(URL)
 }
 
-enum InboxRequestState: Equatable {
+nonisolated enum InboxRequestState: Equatable, Sendable {
     case idle
     case fetching
     case completedFetching([URL]?)
+}
+
+nonisolated struct FriendContact: Hashable, Sendable {
+    let recordName: String
+    let displayName: String
 }
 
 struct World {
     let pki = PublicKeyCryptography()
 
     // Sensors
-    var locationManager: CLLocationManager = {
+    let locationManager: CLLocationManager = {
         let m = CLLocationManager()
         m.pausesLocationUpdatesAutomatically = true
         m.desiredAccuracy = kCLLocationAccuracyBest
         return m
     }()
 
-    var geocoding = CLGeocoder()
-
-    // Networking
-    var networkSession: URLSession = {
-        let configuraiton = URLSessionConfiguration.background(withIdentifier: "tapsnap_url_session_config")
-        configuraiton.allowsCellularAccess = true
-        configuraiton.requestCachePolicy = .returnCacheDataElseLoad
-        configuraiton.allowsExpensiveNetworkAccess = true
-
-        return URLSession(configuration: configuraiton)
-    }()
-
-    // Reachablity
+    // Reachability
     let reachability = Reachability()
 
-    // Constants
-    var formatter = Formatter()
+    // Formatters
+    let formatter = Formatter()
 
     // Reactive
-    var editingSubject = CurrentValueSubject<EditState, Never>(.none)
-    var activeCameraSubject = CurrentValueSubject<AVCaptureDevice.Position, Never>(.back)
-    var presentViewContollersSubject = CurrentValueSubject<ShowViewController, Never>(.none)
-    var mapDimensionSubject = CurrentValueSubject<MapDimension, Never>(.two)
-    var mapAnnotationsSubject = CurrentValueSubject<AnnotationGroup, Never>(.them)
-    var drawingColorSubject = CurrentValueSubject<UIColor, Never>(.white)
-    var topLeftNavBarSubject = CurrentValueSubject<LeftNavBarItem, Never>(.menu)
-    var mediaActionSubject = CurrentValueSubject<MediaAction, Never>(.none)
-    var zoomVeloictySubject = CurrentValueSubject<CGPoint, Never>(.zero)
-    var cleanupSubject = CurrentValueSubject<CleanupAction?, Never>(nil)
+    let editingSubject = CurrentValueSubject<EditState, Never>(.none)
+    let activeCameraSubject = CurrentValueSubject<AVCaptureDevice.Position, Never>(.back)
+    let presentViewContollersSubject = CurrentValueSubject<ShowViewController, Never>(.none)
+    let mapDimensionSubject = CurrentValueSubject<MapDimension, Never>(.two)
+    let mapAnnotationsSubject = CurrentValueSubject<AnnotationGroup, Never>(.them)
+    let drawingColorSubject = CurrentValueSubject<UIColor, Never>(.white)
+    let topLeftNavBarSubject = CurrentValueSubject<LeftNavBarItem, Never>(.menu)
+    let mediaActionSubject = CurrentValueSubject<MediaAction, Never>(.none)
+    let zoomVeloictySubject = CurrentValueSubject<CGPoint, Never>(.zero)
+    let cleanupSubject = CurrentValueSubject<CleanupAction?, Never>(nil)
 
-    var currentLocationSubject = CurrentValueSubject<CLLocation?, Never>(nil)
-    var currentAddressSubject = CurrentValueSubject<String?, Never>(nil)
-    var currentWatermarkSubject = CurrentValueSubject<UIImage?, Never>(nil)
+    let currentLocationSubject = CurrentValueSubject<CLLocation?, Never>(nil)
+    let currentAddressSubject = CurrentValueSubject<String?, Never>(nil)
+    let currentWatermarkSubject = CurrentValueSubject<UIImage?, Never>(nil)
 
-    var musicSyncSubject = CurrentValueSubject<Bool, Never>(false)
-    var lockMeidaBetweenSendSubject = CurrentValueSubject<Bool, Never>(false)
+    let musicSyncSubject = CurrentValueSubject<Bool, Never>(false)
+    let lockMeidaBetweenSendSubject = CurrentValueSubject<Bool, Never>(false)
+    let locationTaggingEnabledSubject = CurrentValueSubject<Bool, Never>(
+        UserDefaults.standard.object(forKey: Constant.locationTaggingEnabled) as? Bool ?? true
+    )
 
-    var inboxURLsSubject = CurrentValueSubject<InboxRequestState, Never>(.idle)
-    var outboxRecordsSubject = CurrentValueSubject<[CKRecord]?, Never>(nil)
+    let inboxURLsSubject = CurrentValueSubject<InboxRequestState, Never>(.idle)
+    let outboxRecordsSubject = CurrentValueSubject<[CKRecord]?, Never>(nil)
 
-    
-    var showTouchVisuzlierSubject = CurrentValueSubject<Bool, Never>(UserDefaults.standard.bool(forKey: Constant.showVisualizer))
+    let showTouchVisuzlierSubject = CurrentValueSubject<Bool, Never>(UserDefaults.standard.bool(forKey: Constant.showVisualizer))
 
-    var currentLocationAuthorizationSubject = CurrentValueSubject<CLAuthorizationStatus, Never>(.notDetermined)
+    let currentLocationAuthorizationSubject = CurrentValueSubject<CLAuthorizationStatus, Never>(.notDetermined)
+
     // CloudKit
-    var cloudKitUserSubject = CurrentValueSubject<CKRecord?, Never>(nil)
-    var cloudKitGroupsSubject = CurrentValueSubject<Set<CKRecord>?, Never>(nil)
-    var cloudKitFriendsSubject = CurrentValueSubject<[CKUserIdentity]?, Never>(nil)
-    var cloudKitSelectedGroupSubject = CurrentValueSubject<CKRecord?, Never>(nil)
+    let cloudKitUserSubject = CurrentValueSubject<CKRecord?, Never>(nil)
+    let cloudKitGroupsSubject = CurrentValueSubject<[CKRecord]?, Never>(nil)
+    let cloudKitFriendsSubject = CurrentValueSubject<[FriendContact]?, Never>(nil)
+    let cloudKitSelectedGroupSubject = CurrentValueSubject<CKRecord?, Never>(nil)
 }
 
-var Current = World()
+let Current = World()

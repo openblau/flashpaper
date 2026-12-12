@@ -2,30 +2,46 @@
 // Copyright (c) 2020 Tapsnap, LLC
 
 import CoreLocation
-import os.log
+import MapKit
+import os
 
 extension AppDelegate: CLLocationManagerDelegate {
-    func locationManager(_: CLLocationManager, didChangeAuthorization status: CLAuthorizationStatus) {
-        Current.currentLocationAuthorizationSubject.send(status)
-    }
-
-    func locationManager(_: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        Current.currentLocationSubject.send(locations.last)
-        guard let currentLocation = locations.last else { return }
-        Current.geocoding.reverseGeocodeLocation(currentLocation) { placemarks, error in
-            guard error == nil, let mark = placemarks?.first else { return }
-
-            if let subLocality = mark.subLocality, let subAdministrativeArea = mark.subAdministrativeArea {
-                let address = "\(subLocality), \(subAdministrativeArea)"
-                Current.currentAddressSubject.send(address)
-            } else if let city = mark.postalAddress?.city, let state = mark.postalAddress?.state {
-                let address = "\(city), \(state)"
-                Current.currentAddressSubject.send(address)
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        Task { @MainActor in
+            Current.currentLocationAuthorizationSubject.send(status)
+            if status == .authorizedWhenInUse || status == .authorizedAlways {
+                Current.locationManager.startMonitoringSignificantLocationChanges()
+                Current.locationManager.requestLocation()
             }
         }
     }
 
-    func locationManager(_: CLLocationManager, didFailWithError error: Error) {
-        os_log("%@", log: .coreLocation, type: .error, error.localizedDescription)
+    nonisolated func locationManager(_: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let currentLocation = locations.last else { return }
+        Task { @MainActor in
+            Current.currentLocationSubject.send(currentLocation)
+            await self.reverseGeocode(location: currentLocation)
+        }
+    }
+
+    nonisolated func locationManager(_: CLLocationManager, didFailWithError error: Error) {
+        AppLogger.coreLocation.error("Location update failed: \(error.localizedDescription, privacy: .public)")
+    }
+
+    private func reverseGeocode(location: CLLocation) async {
+        guard let request = MKReverseGeocodingRequest(location: location) else { return }
+        do {
+            let mapItems = try await request.mapItems
+            guard let item = mapItems.first else { return }
+            if let cityWithContext = item.addressRepresentations?.cityWithContext, !cityWithContext.isEmpty {
+                Current.currentAddressSubject.send(cityWithContext)
+            } else if let fullAddress = item.addressRepresentations?.fullAddress(includingRegion: false, singleLine: true),
+                      !fullAddress.isEmpty {
+                Current.currentAddressSubject.send(fullAddress)
+            }
+        } catch {
+            AppLogger.coreLocation.error("Reverse geocoding failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 }

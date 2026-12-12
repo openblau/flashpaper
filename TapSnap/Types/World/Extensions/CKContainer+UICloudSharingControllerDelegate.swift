@@ -2,19 +2,40 @@
 // Copyright (c) 2020 Tapsnap, LLC
 
 import CloudKit
-import os.log
+import os
 import UIKit
 
-extension CKContainer: UICloudSharingControllerDelegate {
-    public func cloudSharingController(_: UICloudSharingController, failedToSaveShareWithError error: Error) {
-        os_log("%@", log: .cloudKit, type: .error, error.localizedDescription)
+/// Retained delegate coordinator for `UICloudSharingController`, avoiding retroactive protocol conformance on `CKContainer`.
+final class CloudSharingCoordinator: NSObject, UICloudSharingControllerDelegate {
+    static let shared = CloudSharingCoordinator()
+
+    var currentTitle: String?
+    var currentThumbnailData: Data?
+    var onShareDidChange: (() -> Void)?
+
+    func cloudSharingController(_: UICloudSharingController, failedToSaveShareWithError error: Error) {
+        AppLogger.cloudKit.error("Failed to save CloudKit share: \(error.localizedDescription, privacy: .public)")
     }
 
-    public func itemTitle(for _: UICloudSharingController) -> String? {
-        L10n.titleJoinGroup
+    func cloudSharingControllerDidSaveShare(_: UICloudSharingController) {
+        onShareDidChange?()
+        Task {
+            await CKContainer.tapsnap.fetchAllGroups()
+        }
     }
 
-    public func itemThumbnailData(for _: UICloudSharingController) -> Data? {
-        UIImage(systemName: "video.fill")?.pngData()
+    func cloudSharingControllerDidStopSharing(_: UICloudSharingController) {
+        onShareDidChange?()
+        Task {
+            await CKContainer.tapsnap.fetchAllGroups()
+        }
+    }
+
+    func itemTitle(for _: UICloudSharingController) -> String? {
+        currentTitle ?? L10n.titleJoinGroup
+    }
+
+    func itemThumbnailData(for _: UICloudSharingController) -> Data? {
+        currentThumbnailData ?? UIImage(systemName: "video.fill")?.pngData()
     }
 }

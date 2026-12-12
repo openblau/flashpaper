@@ -7,6 +7,8 @@ final class NowPlayingPreviewTableViewCell: UITableViewCell {
     private lazy var artworkImageView: UIImageView = {
         let iv = UIImageView()
         iv.translatesAutoresizingMaskIntoConstraints = false
+        iv.contentMode = .scaleAspectFit
+        iv.tintColor = .secondaryLabel
         iv.layer.masksToBounds = true
         iv.layer.cornerRadius = 8
         return iv
@@ -21,13 +23,19 @@ final class NowPlayingPreviewTableViewCell: UITableViewCell {
     }()
 
     private lazy var artistLabel: UILabel = {
-        UILabel()
+        let l = UILabel()
+        l.translatesAutoresizingMaskIntoConstraints = false
+        l.numberOfLines = 0
+        l.font = UIFont.preferredFont(forTextStyle: .subheadline)
+        l.textColor = .secondaryLabel
+        return l
     }()
 
     private lazy var contentStackView: UIStackView = {
         let sv = UIStackView(arrangedSubviews: [titleLabel, artistLabel, UIView()])
         sv.translatesAutoresizingMaskIntoConstraints = false
         sv.axis = .vertical
+        sv.spacing = 4
         sv.distribution = .fill
         return sv
     }()
@@ -53,7 +61,7 @@ final class NowPlayingPreviewTableViewCell: UITableViewCell {
 // MARK: - ViewBootstrappable
 
 extension NowPlayingPreviewTableViewCell: ViewBootstrappable {
-    internal func configureViews() {
+    func configureViews() {
         contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 132).isActive = true
 
         contentView.addSubview(artworkImageView)

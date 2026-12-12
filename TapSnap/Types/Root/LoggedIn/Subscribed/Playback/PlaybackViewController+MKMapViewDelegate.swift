@@ -16,20 +16,18 @@ extension PlaybackViewController: MKMapViewDelegate {
         let renderer = MKPolylineRenderer(polyline: polyline)
         renderer.lineWidth = 3.0
         renderer.strokeColor = .systemYellow
-
         return renderer
     }
 
     func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
-        switch annotation is MKUserLocation {
-        case true:
-            return nil
-        case false:
-            let pin = MKPinAnnotationView()
-            pin.animatesDrop = true
-            pin.pinTintColor = .systemYellow
-            return mapView.dequeueReusableAnnotationView(withIdentifier: MKPinAnnotationView.id) ?? pin
-        }
+        guard !(annotation is MKUserLocation) else { return nil }
+
+        let marker = (mapView.dequeueReusableAnnotationView(withIdentifier: MKMarkerAnnotationView.id) as? MKMarkerAnnotationView)
+            ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: MKMarkerAnnotationView.id)
+        marker.annotation = annotation
+        marker.animatesWhenAdded = true
+        marker.markerTintColor = .systemYellow
+        return marker
     }
 
     func mapView(_ mapView: MKMapView, didUpdate _: MKUserLocation) {
@@ -41,9 +39,12 @@ extension PlaybackViewController: MKMapViewDelegate {
 
         guard let theirCoordinate = mapView.annotations
             .first(where: { !($0 is MKUserLocation) })?
-            .coordinate else { return }
+            .coordinate,
+            let myCoordinate = mapView.userLocation.location?.coordinate else {
+            return
+        }
 
-        var coordinates = [theirCoordinate, mapView.userLocation.coordinate]
+        var coordinates = [theirCoordinate, myCoordinate]
         let geodesicPolyline = MKGeodesicPolyline(coordinates: &coordinates, count: coordinates.count)
         mapView.addOverlay(geodesicPolyline)
     }

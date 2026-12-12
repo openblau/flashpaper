@@ -7,14 +7,16 @@ import UIKit
 
 final class SearchContactsViewController: UIViewController {
     private var cancellables = Set<AnyCancellable>()
+    var allFriends: [FriendContact] = []
 
-    private lazy var contactsTableView: SearchContactsTableView = {
+    lazy var contactsTableView: SearchContactsTableView = {
         SearchContactsTableView()
     }()
 
     private lazy var emptyView: EmptyDataView = {
         let v = EmptyDataView()
         v.alpha = 0.0
+        v.isHidden = true
         return v
     }()
 
@@ -37,31 +39,42 @@ final class SearchContactsViewController: UIViewController {
         navigationItem.searchController = searchController
         navigationItem.hidesSearchBarWhenScrolling = true
         bootstrap()
-        CKContainer.default().fetchAllFriendsWithApp()
+        Task {
+            await CKContainer.tapsnap.fetchAllFriendsWithApp()
+        }
+    }
+
+    func applyFilter(query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = trimmed.isEmpty
+            ? allFriends
+            : allFriends.filter { $0.displayName.localizedCaseInsensitiveContains(trimmed) }
+
+        isEmptyVisible = filtered.isEmpty
+
+        let items = filtered.map { SearchContactsValue(name: $0.displayName) }
+        var snapshot = NSDiffableDataSourceSnapshot<SearchContactsSection, SearchContactsValue>()
+        snapshot.appendSections([.friends])
+        snapshot.appendItems(items, toSection: .friends)
+        contactsTableView.diffableDataSource?.apply(snapshot, animatingDifferences: true)
     }
 
     private var isEmptyVisible: Bool = false {
         didSet {
             guard oldValue != isEmptyVisible else { return }
-            switch isEmptyVisible {
-            case true:
-                DispatchQueue.main.async {
-                    self.emptyView.isHidden = false
-                    self.emptyView.startAnimation()
-                    UIView.animate(withDuration: 0.3) {
-                        self.emptyView.alpha = 1.0
-                    }
+            if isEmptyVisible {
+                emptyView.isHidden = false
+                emptyView.startAnimation()
+                UIView.animate(withDuration: 0.3) {
+                    self.emptyView.alpha = 1.0
                 }
-            case false:
-                DispatchQueue.main.async {
-                    self.emptyView.stopAnimation()
-                    UIView.animate(withDuration: 0.3,
-                                   animations: {
-                                       self.emptyView.alpha = 0.0
-                    }) { complated in
-                        guard complated else { return }
-                        self.emptyView.isHidden = true
-                    }
+            } else {
+                emptyView.stopAnimation()
+                UIView.animate(withDuration: 0.3, animations: {
+                    self.emptyView.alpha = 0.0
+                }) { [weak self] completed in
+                    guard completed else { return }
+                    self?.emptyView.isHidden = true
                 }
             }
         }
@@ -82,24 +95,13 @@ extension SearchContactsViewController: ViewBootstrappable {
     }
 
     func configureStreams() {
-        Current.cloudKitFriendsSubject.sink { friends in
-            switch friends {
-            case let .some(friends):
-                self.isEmptyVisible = false
-                let items = friends.compactMap { identity -> SearchContactsValue? in
-                    guard let personName = identity.nameComponents else { return nil }
-
-                    let name = Current.formatter.personName.annotatedString(from: personName)
-                    return SearchContactsValue(name: name.string)
-                }
-
-                var snapshot = NSDiffableDataSourceSnapshot<SearchContactsSection, SearchContactsValue>()
-                snapshot.appendSections([.friends])
-                snapshot.appendItems(items, toSection: .friends)
-                self.contactsTableView.diffableDataSource?.apply(snapshot)
-
-            case .none: break
+        Current.cloudKitFriendsSubject
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] friends in
+                guard let self, let friends else { return }
+                self.allFriends = friends
+                self.applyFilter(query: self.searchController.searchBar.text ?? "")
             }
-        }.store(in: &cancellables)
+            .store(in: &cancellables)
     }
 }

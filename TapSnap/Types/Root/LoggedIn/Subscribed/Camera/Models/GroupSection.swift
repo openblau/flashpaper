@@ -3,7 +3,7 @@
 
 import Foundation
 
-enum GroupSection: Int, CaseIterable {
+nonisolated enum GroupSection: Int, CaseIterable, Hashable, Sendable {
     case ownedGroups
     case memberGroups
 }

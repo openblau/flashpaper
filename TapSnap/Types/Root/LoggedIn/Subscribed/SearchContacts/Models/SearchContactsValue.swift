@@ -3,11 +3,17 @@
 
 import UIKit
 
-struct SearchContactsValue: Hashable {
-    let image: UIImage = UIImage(systemName: "person.crop.circle.fill",
-                                 withConfiguration: UIImage.SymbolConfiguration(scale: .large))!
+nonisolated struct SearchContactsValue: Hashable, Sendable {
+    let image: UIImage
     let name: String
-    let identifier = UUID()
+    let identifier: UUID
+
+    init(name: String, identifier: UUID = UUID()) {
+        self.image = UIImage(systemName: "person.crop.circle.fill",
+                             withConfiguration: UIImage.SymbolConfiguration(scale: .large)) ?? UIImage()
+        self.name = name
+        self.identifier = identifier
+    }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(identifier)

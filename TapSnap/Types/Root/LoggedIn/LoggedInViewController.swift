@@ -3,7 +3,7 @@
 
 import CloudKit
 import CoreLocation
-import os.log
+import os
 import UIKit
 
 final class LoggedInViewController: UIViewController {
@@ -16,32 +16,32 @@ final class LoggedInViewController: UIViewController {
     }()
 
     private lazy var camera: UINavigationController = {
-        let nc = UINavigationController(rootViewController: CameraViewController())
+        let nc = UINavigationController(navigationBarClass: PassthroughNavigationBar.self, toolbarClass: nil)
+        nc.setViewControllers([CameraViewController()], animated: false)
         nc.modalPresentationStyle = .fullScreen
         nc.isToolbarHidden = false
         return nc
     }()
 
-    private lazy var subscription: UINavigationController = {
-        let nc = UINavigationController(rootViewController: SubscriptionViewController())
-        nc.modalPresentationStyle = .fullScreen
-        return nc
-    }()
-
     override func viewDidLoad() {
         super.viewDidLoad()
-        
-        DispatchQueue.main.async {
-            CKContainer.default().bootstrapKeys()
-            CKContainer.default().fetchAllGroups()
-            CKContainer.default().subscribeToInbox()
-            CKContainer.default().fetchUnreadMessages()
+        view.backgroundColor = .systemBackground
+        bootstrap()
+
+        Task {
+            // Ensure keys are synced/created first so incoming messages can be decrypted immediately.
+            await CKContainer.tapsnap.bootstrapKeys()
+            async let groups: Void = CKContainer.tapsnap.fetchAllGroups()
+            async let subscription: Void = CKContainer.tapsnap.subscribeToInbox()
+            _ = await (groups, subscription)
+            await CKContainer.tapsnap.fetchUnreadMessages()
         }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        present(camera, animated: false) {}
+        guard presentedViewController == nil else { return }
+        present(camera, animated: false)
     }
 }
 

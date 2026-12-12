@@ -2,123 +2,289 @@
 // Copyright (c) 2020 Tapsnap, LLC
 
 import CloudKit
-import Combine
+import os
 import UIKit
 
 extension CKContainer {
-    func currentUser() {
-        guard UserDefaults.standard.data(forKey: Constant.userAccount) == nil else { return }
-        fetchUserRecordID { [unowned self] recordID, error in
-            guard self.no(error: error), let recordID = recordID else { return }
-
-            let creatorReference = CKRecord.Reference(recordID: recordID, action: .none)
-            let creatorPredicate = NSPredicate(format: "creator == %@", creatorReference)
-            let recipientPredicate = NSPredicate(format: "recipient == %@", creatorReference)
-
-            let creatorReferenceData = try? NSKeyedArchiver.archivedData(withRootObject: creatorReference, requiringSecureCoding: true)
-            UserDefaults.standard.set(creatorReferenceData, forKey: Constant.creatorReference)
-
-            let creatorPredicateData = try? NSKeyedArchiver.archivedData(withRootObject: creatorPredicate, requiringSecureCoding: true)
-            UserDefaults.standard.set(creatorPredicateData, forKey: Constant.creatorPredicate)
-
-            let recipientPredicateData = try? NSKeyedArchiver.archivedData(withRootObject: recipientPredicate, requiringSecureCoding: true)
-            UserDefaults.standard.set(recipientPredicateData, forKey: Constant.recipientPredicate)
-            self.buildUser(with: recordID)
-        }
-    }
-
-    func updateUser(image url: URL, completion: @escaping (Bool) -> Void) {
-        guard let data = UserDefaults.standard.data(forKey: Constant.userAccount),
-            let userRecord = try? CKRecord.unarchive(data: data) else {
-            completion(false); return
+    /// Checks iCloud account status and ensures a `UserAlias` record exists for the signed-in user,
+    /// throwing the underlying CloudKit error if initialization fails.
+    @discardableResult
+    func ensureCurrentUser(preferredName: String? = nil) async throws -> CKRecord {
+        let status = try await accountStatus()
+        guard status == .available else {
+            AppLogger.cloudKit.notice("iCloud account unavailable: \(String(describing: status), privacy: .public)")
+            throw CloudKitSyncError.accountUnavailable(status)
         }
 
-        publicCloudDatabase.fetch(withRecordID: userRecord.recordID) { record, error in
-            guard self.no(error: error), let userRecord = record else { completion(false); return }
+        let recordID = try await resolveUserRecordID()
+        let creatorReference = CKRecord.Reference(recordID: recordID, action: .none)
 
-            userRecord[UserAliasKey.avatar] = CKAsset(fileURL: url)
-
-            self.publicCloudDatabase.save(userRecord) { record, error in
-                guard self.no(error: error),
-                    let record = record,
-                    let data = try? CKRecord.archive(record: record) else { completion(false); return }
-
-                UserDefaults.standard.set(data, forKey: Constant.userAccount)
-                Current.cloudKitUserSubject.send(record)
-
-                completion(true)
+        // If we already have a cached record matching this iCloud user, emit it immediately.
+        if let data = UserDefaults.standard.data(forKey: Constant.userAccount),
+           let cached = try? CKRecord.unarchive(data: data),
+           (cached[UserAliasKey.creator] as? CKRecord.Reference)?.recordID == recordID {
+            Current.cloudKitUserSubject.send(cached)
+            if let cachedName = cached[UserAliasKey.name] as? String, !cachedName.isEmpty {
+                UserDefaults.standard.set(cachedName, forKey: Constant.currentUserName)
             }
+            return cached
+        }
+
+        // 1. Direct lookup by deterministic record ID (requires no CloudKit queryable indexes).
+        let aliasRecordID = Self.userAliasRecordID(for: recordID)
+        if let existing = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase) {
+            cacheUserRecord(existing)
+            return existing
+        }
+
+        // 2. Fallback lookup for any legacy UserAlias created with a random record ID.
+        do {
+            let predicate = NSPredicate(format: "creator == %@", creatorReference)
+            let query = CKQuery(recordType: .userAlias, predicate: predicate)
+            let existingRecords = try await fetchAllRecords(matching: query, in: publicCloudDatabase)
+            if let existing = existingRecords
+                .sorted(by: { ($0.modificationDate ?? .distantPast) > ($1.modificationDate ?? .distantPast) })
+                .first {
+                cacheUserRecord(existing)
+                return existing
+            }
+        } catch where Self.isMissingSchemaOrIndexError(error) {
+            AppLogger.cloudKit.notice("Skipping legacy UserAlias query on fresh/unindexed schema: \(error.localizedDescription, privacy: .public)")
+        }
+
+        // 3. No UserAlias exists yet; create one with the deterministic record ID.
+        // In CloudKit Development, this also auto-creates the UserAlias record type on first launch.
+        let name = resolveInitialDisplayName(preferredName: preferredName)
+        let user = CKRecord(recordType: .userAlias, recordID: aliasRecordID)
+        user[UserAliasKey.name] = name
+        user[UserAliasKey.creator] = creatorReference
+
+        do {
+            let saved = try await publicCloudDatabase.save(user)
+            cacheUserRecord(saved)
+            return saved
+        } catch let ckError as CKError where ckError.code == .serverRecordChanged {
+            if let serverRecord = ckError.userInfo[CKRecordChangedErrorServerRecordKey] as? CKRecord {
+                cacheUserRecord(serverRecord)
+                return serverRecord
+            }
+            if let fetched = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase) {
+                cacheUserRecord(fetched)
+                return fetched
+            }
+            throw ckError
         }
     }
 
-    func fetchAllFriendsWithApp() {
-        discoverAllIdentities { [unowned self] identities, error in
-            guard self.no(error: error) else { return }
-            // TODO: Filter out current user
-            Current.cloudKitFriendsSubject.send(identities)
+    /// Checks iCloud account status and ensures a `UserAlias` record exists for the signed-in user.
+    @discardableResult
+    func currentUser(preferredName: String? = nil) async -> CKRecord? {
+        do {
+            return try await ensureCurrentUser(preferredName: preferredName)
+        } catch {
+            AppLogger.cloudKit.error("Failed loading current CloudKit user: \(error.localizedDescription, privacy: .public)")
+            return nil
         }
     }
 
-    func fetchUser(with recordID: CKRecord.ID, completion: @escaping (_ username: String, _ avatar: UIImage?) -> Void) {
-        publicCloudDatabase.fetch(withRecordID: recordID) { record, error in
-            guard self.no(error: error), let userRecord = record else { return }
+    func updateUser(name: String) async -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
 
-            let username = userRecord[UserAliasKey.name] as? String ?? "-"
+        UserDefaults.standard.set(trimmed, forKey: Constant.currentUserName)
+
+        guard let data = UserDefaults.standard.data(forKey: Constant.userAccount),
+              let cachedRecord = try? CKRecord.unarchive(data: data) else {
+            return false
+        }
+
+        do {
+            let userRecord = try await publicCloudDatabase.record(for: cachedRecord.recordID)
+            userRecord[UserAliasKey.name] = trimmed
+            let saved = try await publicCloudDatabase.save(userRecord)
+            cacheUserRecord(saved)
+            return true
+        } catch {
+            AppLogger.cloudKit.error("Failed updating user name: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    func updateUser(image url: URL) async -> Bool {
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        guard let data = UserDefaults.standard.data(forKey: Constant.userAccount),
+              let cachedRecord = try? CKRecord.unarchive(data: data) else {
+            return false
+        }
+
+        do {
+            let userRecord = try await publicCloudDatabase.record(for: cachedRecord.recordID)
+            userRecord[UserAliasKey.avatar] = CKAsset(fileURL: url)
+            let saved = try await publicCloudDatabase.save(userRecord)
+            cacheUserRecord(saved)
+            return true
+        } catch {
+            AppLogger.cloudKit.error("Failed updating user avatar: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    /// Populates friend contacts from participants across the user's joined groups (replacing deprecated `discoverAllIdentities`).
+    func fetchAllFriendsWithApp() async {
+        do {
+            let currentUserID = try await resolveUserRecordID()
+            let groups = Current.cloudKitGroupsSubject.value ?? []
+
+            var participantIDs = Set<CKRecord.ID>()
+            var fallbackNames = [CKRecord.ID: String]()
+
+            for group in groups {
+                guard let shareID = group.share?.recordID else { continue }
+                let db = database(for: group)
+                guard let share = try? await db.record(for: shareID) as? CKShare else { continue }
+
+                for participant in share.participants {
+                    guard participant != share.currentUserParticipant,
+                          let userID = participant.userIdentity.userRecordID,
+                          userID != currentUserID,
+                          userID.recordName != CKCurrentUserDefaultName else {
+                        continue
+                    }
+                    participantIDs.insert(userID)
+                    if let components = participant.userIdentity.nameComponents {
+                        let formatted = Current.formatter.personName.string(from: components)
+                        if !formatted.isEmpty {
+                            fallbackNames[userID] = formatted
+                        }
+                    }
+                }
+            }
+
+            guard !participantIDs.isEmpty else {
+                Current.cloudKitFriendsSubject.send([])
+                return
+            }
+
+            var aliasNames = [CKRecord.ID: String]()
+
+            // 1. Direct batch lookup by deterministic UserAlias record IDs (no queryable index needed).
+            let aliasIDMap = Dictionary(uniqueKeysWithValues: participantIDs.map {
+                (Self.userAliasRecordID(for: $0), $0)
+            })
+            let directAliases = (try? await fetchRecordsIfPresent(
+                for: Array(aliasIDMap.keys),
+                in: publicCloudDatabase
+            )) ?? [:]
+            for (aliasID, record) in directAliases {
+                if let userID = aliasIDMap[aliasID],
+                   let name = record[UserAliasKey.name] as? String, !name.isEmpty {
+                    aliasNames[userID] = name
+                }
+            }
+
+            // 2. Fallback query only for participants without a deterministic alias record.
+            let missingRefs = participantIDs
+                .filter { aliasNames[$0] == nil }
+                .map { CKRecord.Reference(recordID: $0, action: .none) }
+            if !missingRefs.isEmpty {
+                for chunk in missingRefs.chunked(into: 100) {
+                    let predicate = NSPredicate(format: "creator IN %@", chunk)
+                    let query = CKQuery(recordType: .userAlias, predicate: predicate)
+                    if let records = try? await fetchAllRecords(matching: query, in: publicCloudDatabase) {
+                        for record in records {
+                            if let creatorRef = record[UserAliasKey.creator] as? CKRecord.Reference,
+                               let name = record[UserAliasKey.name] as? String, !name.isEmpty {
+                                aliasNames[creatorRef.recordID] = name
+                            }
+                        }
+                    }
+                }
+            }
+
+            let friends = participantIDs.map { id in
+                let name = aliasNames[id] ?? fallbackNames[id] ?? "TapSnap Member"
+                return FriendContact(recordName: id.recordName, displayName: name)
+            }.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+
+            Current.cloudKitFriendsSubject.send(friends)
+        } catch {
+            AppLogger.cloudKit.error("Failed fetching friends from groups: \(error.localizedDescription, privacy: .public)")
+            Current.cloudKitFriendsSubject.send([])
+        }
+    }
+
+    func fetchUser(with recordID: CKRecord.ID) async -> (username: String, avatar: UIImage?)? {
+        do {
+            let userRecord = try await publicCloudDatabase.record(for: recordID)
+            let username = (userRecord[UserAliasKey.name] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "TapSnap User"
+
             var image: UIImage?
             if let avatarAsset = userRecord[UserAliasKey.avatar] as? CKAsset,
-                let avatarURL = avatarAsset.fileURL,
-                let imageData = try? Data(contentsOf: avatarURL) {
-                UserDefaults.standard.set(imageData, forKey: Constant.currentUserAvatar)
+               let avatarURL = avatarAsset.fileURL,
+               let imageData = try? Data(contentsOf: avatarURL) {
+                if isCurrentUserAlias(userRecord) {
+                    UserDefaults.standard.set(imageData, forKey: Constant.currentUserAvatar)
+                }
                 image = UIImage(data: imageData)
             }
 
-            if let data = try? CKRecord.archive(record: userRecord) {
-                UserDefaults.standard.set(data, forKey: Constant.userAccount)
-                Current.cloudKitUserSubject.send(userRecord)
+            if isCurrentUserAlias(userRecord) {
+                cacheUserRecord(userRecord)
             }
-            completion(username, image)
+
+            return (username, image)
+        } catch {
+            AppLogger.cloudKit.error("Failed fetching user record: \(error.localizedDescription, privacy: .public)")
+            return nil
         }
     }
 
     // MARK: - Private
 
-    private func buildUser(with recordID: CKRecord.ID) {
-        switch UserDefaults.standard.data(forKey: Constant.userAccount) {
-        case let .some(record):
-            guard let user = try? CKRecord.unarchive(data: record) else { return }
-            Current.cloudKitUserSubject.send(user)
-        case .none:
-            discoverUser(with: recordID)
+    private func isCurrentUserAlias(_ record: CKRecord) -> Bool {
+        if let cachedData = UserDefaults.standard.data(forKey: Constant.userAccount),
+           let cached = try? CKRecord.unarchive(data: cachedData) {
+            return cached.recordID == record.recordID
         }
+        return false
     }
 
-    private func discoverUser(with recordID: CKRecord.ID) {
-        discoverUserIdentity(withUserRecordID: recordID) { [unowned self] identity, error in
-            guard self.no(error: error), let identity = identity else { return }
-            self.createUser(from: identity)
-        }
-    }
-
-    private func createUser(from identity: CKUserIdentity) {
-        guard let components = identity.nameComponents,
-            let creatorReferenceData = UserDefaults.standard.data(forKey: Constant.creatorReference),
-            let creatorReference = try? NSKeyedUnarchiver.unarchiveTopLevelObjectWithData(creatorReferenceData) as? CKRecord.Reference else {
-            fatalError("No identity name components")
-        }
-
-        let name = Current.formatter.personName.string(from: components)
-        let user = CKRecord(recordType: .userAlias)
-        user[UserAliasKey.name] = name
-        user[UserAliasKey.creator] = creatorReference
-
-        publicCloudDatabase.save(user) { [unowned self] record, error in
-            guard self.no(error: error),
-                let record = record,
-                let data = try? CKRecord.archive(record: record) else { return }
-
+    private func cacheUserRecord(_ record: CKRecord) {
+        if let name = record[UserAliasKey.name] as? String, !name.isEmpty {
             UserDefaults.standard.set(name, forKey: Constant.currentUserName)
+        }
+        if let avatarAsset = record[UserAliasKey.avatar] as? CKAsset,
+           let avatarURL = avatarAsset.fileURL,
+           let imageData = try? Data(contentsOf: avatarURL) {
+            UserDefaults.standard.set(imageData, forKey: Constant.currentUserAvatar)
+        }
+        if let data = try? CKRecord.archive(record: record) {
             UserDefaults.standard.set(data, forKey: Constant.userAccount)
-            Current.cloudKitUserSubject.send(record)
+        }
+        Current.cloudKitUserSubject.send(record)
+    }
+
+    private func resolveInitialDisplayName(preferredName: String?) -> String {
+        if let preferredName = preferredName?.trimmingCharacters(in: .whitespacesAndNewlines), !preferredName.isEmpty {
+            return preferredName
+        }
+        if let stored = UserDefaults.standard.string(forKey: Constant.currentUserName), !stored.isEmpty {
+            return stored
+        }
+        let deviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !deviceName.isEmpty, deviceName != "iPhone", deviceName != "iPad" {
+            return deviceName
+        }
+        return "TapSnap User"
+    }
+}
+
+nonisolated extension Array {
+    func chunked(into size: Int) -> [[Element]] {
+        guard size > 0 else { return [self] }
+        return stride(from: 0, to: count, by: size).map {
+            Array(self[$0 ..< Swift.min($0 + size, count)])
         }
     }
 }

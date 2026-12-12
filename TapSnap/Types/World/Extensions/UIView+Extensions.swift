@@ -11,14 +11,14 @@ extension UIView {
     }
 
     var toImage: UIImage? {
-        UIGraphicsBeginImageContextWithOptions(bounds.size, isOpaque, 0.0)
-        defer { UIGraphicsEndImageContext() }
-        if let context = UIGraphicsGetCurrentContext() {
-            layer.render(in: context)
-            let image = UIGraphicsGetImageFromCurrentImageContext()
-            return image
+        guard bounds.size.width > 0, bounds.size.height > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = isOpaque
+        format.scale = traitCollection.displayScale > 0 ? traitCollection.displayScale : 2.0
+        let renderer = UIGraphicsImageRenderer(size: bounds.size, format: format)
+        return renderer.image { context in
+            layer.render(in: context.cgContext)
         }
-        return nil
     }
 
     static func buildTouchView(touchColor: UIColor, borderColor: UIColor) -> UIView {
@@ -28,23 +28,6 @@ extension UIView {
         view.layer.borderColor = borderColor.cgColor
         view.layer.cornerRadius = view.frame.height / 2
         view.layer.opacity = 1.0
-        return view
-    }
-
-    static func buildShakeView(rootView: UIView, shakeColor: UIColor) -> UIView {
-        let shakePath = UIBezierPath(rect: UIScreen.main.bounds.insetBy(dx: -100, dy: -100))
-        let maskPath = UIBezierPath(rect: UIScreen.main.bounds)
-        shakePath.append(maskPath)
-        shakePath.usesEvenOddFillRule = true
-
-        let layer = CAShapeLayer()
-        layer.path = shakePath.cgPath
-        layer.fillRule = CAShapeLayerFillRule.evenOdd
-        layer.fillColor = shakeColor.cgColor
-        layer.opacity = 0.4
-
-        let view = UIView(frame: rootView.bounds)
-        view.layer.addSublayer(layer)
         return view
     }
 }

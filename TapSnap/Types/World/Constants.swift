@@ -3,9 +3,10 @@
 
 import Foundation
 
-struct ConstantsKeys {
+nonisolated struct ConstantsKeys: Sendable {
     let currentUserName = "current_user_name"
     let currentUserAvatar = "current_user_avatar"
+    let currentUserRecordName = "current_user_cloudkit_record_name"
 
     let privateEncryptionKey = "private_encryption_key"
     let publicEncryptionKey = "public_encryption_key"
@@ -18,12 +19,15 @@ struct ConstantsKeys {
 
     let settingAutoSave = "automatically_save_sent_taps_to_camera_roll"
     let showVisualizer = "show_touch_visuzlier_during_gestures"
+    let locationTaggingEnabled = "location_tagging_enabled"
 
     let messagePublicSubscriptionCached = "message_public_subscription_cached"
+    let databaseSubscriptionsCached = "database_subscriptions_cached_v2"
+    let processedMessageRecordNames = "processed_message_record_names"
 
     let creatorReference = "cloudkit_creator_reference"
     let creatorPredicate = "cloudkit_creator_predicate"
     let recipientPredicate = "cloudkit_recipient_predicate"
 }
 
-var Constant = ConstantsKeys()
+nonisolated let Constant = ConstantsKeys()
