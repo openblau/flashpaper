@@ -1229,19 +1229,21 @@ struct PlaybackCardTests {
         #expect(root.descendant(CurrentSongView.self)?.isHidden == true)
         let layer = try frame("Show satellite map")
         let dimension = try frame("Show 3D map")
-        let zoom = try frame("Zoom out")
+        let plus = try frame("Zoom in")
+        let minus = try frame("Zoom out")
         let both = try frame("Show both locations")
         #expect(layer.midX == close.midX && dimension.midX == close.midX)
         #expect(heart.midX == CGFloat(width) - close.midX)
-        #expect(zoom.midX == heart.midX && both.midX == heart.midX)
-        #expect(layer.midY == zoom.midY && dimension.midY == both.midY)
+        #expect(plus.midX == heart.midX && minus.midX == heart.midX && both.midX == heart.midX)
+        #expect(layer.midY == plus.midY && plus.maxY == minus.minY)
+        #expect(minus.maxY < both.minY && both.maxY < heart.minY)
         #expect(layer.maxY < dimension.minY && dimension.maxY < save.minY)
-        for control in [layer, dimension, zoom, both, heart] {
+        for control in [layer, dimension, plus, minus, both, heart] {
             #expect(control.size == close.size)
         }
     }
 
-    @Test("Zoom cycles three steps to city scale and three steps back on the current card")
+    @Test("One glass control zooms three steps to city scale and allows reversing at any step")
     @MainActor
     func playbackMapZoom() throws {
         let url = URL.randomURL.appendingPathExtension("jpg")
@@ -1268,22 +1270,38 @@ struct PlaybackCardTests {
         controller.view.layoutIfNeeded()
         let overlay = try #require(controller.view.descendant(MapViewOverlay.self))
         let map = try #require(controller.view.descendant(MKMapView.self))
-        let zoom = try #require(overlay.descendant(UIButton.self, label: "Zoom out"))
+        let zoomIn = try #require(overlay.descendant(UIButton.self, label: "Zoom in"))
+        let zoomOut = try #require(overlay.descendant(UIButton.self, label: "Zoom out"))
+        #expect(zoomIn.configuration?.image == UIImage(systemName: "plus"))
+        #expect(zoomOut.configuration?.image == UIImage(systemName: "minus"))
+        let ancestors = sequence(first: zoomIn as UIView, next: { $0.superview })
+        let glass = try #require(ancestors.compactMap { $0 as? UIVisualEffectView }.first)
+        #expect(glass.effect is UIGlassEffect)
+        #expect(zoomOut.isDescendant(of: glass.contentView))
+        #expect(glass.bounds.size == CGSize(width: 48, height: 96))
         let layer = try #require(overlay.descendant(UIButton.self, label: "Show satellite map"))
         let tilt = try #require(overlay.descendant(UIButton.self, label: "Show 3D map"))
         let both = try #require(overlay.descendant(UIButton.self, label: "Show both locations"))
+        #expect(!zoomIn.isEnabled && zoomOut.isEnabled)
+        zoomIn.sendActions(for: .touchUpInside)
+        #expect(overlay.zoom.distance == 1000)
+        zoomOut.sendActions(for: .touchUpInside)
+        #expect(zoomIn.isEnabled && zoomOut.isEnabled)
+        zoomIn.sendActions(for: .touchUpInside)
         #expect(overlay.zoom.distance == 1000)
         for (index, distance) in [2500.0, 6000, 15000, 6000, 2500, 1000].enumerated() {
-            let movingOut = index < 3
-            #expect(zoom.accessibilityLabel == (movingOut ? "Zoom out" : "Zoom in"))
-            #expect(zoom.configuration?.image == UIImage(systemName: movingOut ? "minus.magnifyingglass" : "plus.magnifyingglass"))
+            let zoom = index < 3 ? zoomOut : zoomIn
+            #expect(zoom.isEnabled)
             zoom.sendActions(for: .touchUpInside)
             #expect(overlay.zoom.distance == distance)
             #expect(abs(map.camera.centerCoordinateDistance - distance) < distance * 0.05)
             #expect(abs(map.camera.centerCoordinate.latitude - sender.coordinate.latitude) < 0.001)
             #expect(abs(map.camera.centerCoordinate.longitude - sender.coordinate.longitude) < 0.001)
             if index == 2 {
-                #expect(zoom.accessibilityValue == "City")
+                #expect(zoomIn.accessibilityValue == "City")
+                #expect(zoomIn.isEnabled && !zoomOut.isEnabled)
+                zoomOut.sendActions(for: .touchUpInside)
+                #expect(overlay.zoom.distance == 15000)
                 let next = MapViewOverlay()
                 #expect(next.zoom.distance == 1000)
                 layer.sendActions(for: .touchUpInside)
@@ -1296,16 +1314,18 @@ struct PlaybackCardTests {
                 #expect(map.mapType == .mutedStandard)
                 #expect(tilt.accessibilityLabel == "Show 2D map")
                 both.sendActions(for: .touchUpInside)
-                #expect(!zoom.isEnabled && !tilt.isEnabled)
+                #expect(!zoomIn.isEnabled && !zoomOut.isEnabled && !tilt.isEnabled)
+                zoomIn.sendActions(for: .touchUpInside)
+                #expect(overlay.zoom.distance == distance)
                 #expect(both.accessibilityLabel == "Zoom to sender")
                 both.sendActions(for: .touchUpInside)
-                #expect(zoom.isEnabled && tilt.isEnabled)
+                #expect(zoomIn.isEnabled && !zoomOut.isEnabled && tilt.isEnabled)
                 tilt.sendActions(for: .touchUpInside)
                 #expect(overlay.zoom.distance == distance)
             }
         }
-        #expect(zoom.accessibilityLabel == "Zoom out")
-        #expect(zoom.accessibilityValue == "Street")
+        #expect(!zoomIn.isEnabled && zoomOut.isEnabled)
+        #expect(zoomOut.accessibilityValue == "Street")
     }
 
     @Test("Apple Music links use a positive catalog ID or an escaped title and artist search")
