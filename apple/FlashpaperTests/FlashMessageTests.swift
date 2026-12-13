@@ -1,0 +1,489 @@
+// FlashMessageTests.swift
+// Copyright (c) 2026 Flashpaper, LLC
+
+import AVFoundation
+import Combine
+import Messages
+import PencilKit
+import Synchronization
+import Testing
+import UIKit
+@testable import Flashpaper
+
+@MainActor
+@Suite("Flashpaper in Messages", .serialized)
+struct FlashMessageTests {
+    @Test func embeddedExtension() throws {
+        let plugins = try #require(Bundle.main.builtInPlugInsURL)
+        let messages = try #require(Bundle(url: plugins.appending(path: "FlashpaperMessages.appex")))
+        #expect(messages.bundleIdentifier == "com.joeblau.flashpaper.MessagesExtension")
+        for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+            let value = try #require(messages.infoDictionary?[key] as? String)
+            #expect(value == Bundle.main.infoDictionary?[key] as? String)
+        }
+        let entry = try #require(messages.infoDictionary?["NSExtension"] as? [String: String])
+        #expect(entry["NSExtensionPointIdentifier"] == "com.apple.message-payload-provider")
+        #expect(entry["NSExtensionPrincipalClass"] == "FlashpaperMessages.MessagesViewController")
+    }
+
+    @Test func interruptedPreviewRecoversWithoutReopeningMessages() throws {
+        let camera = FlashCamera()
+        camera.frame = CGRect(x: 0, y: 0, width: 404, height: 330)
+        let available = CurrentValueSubject<Bool, Never>(false)
+        camera.observePreview(available)
+        camera.layoutIfNeeded()
+        let shutter = try #require(camera.descendant(UIButton.self, label: "Take a photo"))
+        let resize = try #require(camera.descendant(UIButton.self, label: "Expand camera"))
+        #expect(shutter.isHidden && resize.isHidden)
+        #expect(camera.descendant(UIButton.self, label: "Choose Photo or Video") == nil)
+        available.send(true)
+        #expect(!shutter.isHidden && shutter.isEnabled)
+        #expect(camera.gestureRecognizers?.contains { $0 is UITapGestureRecognizer } == false)
+        let drag = try #require(camera.gestureRecognizers?.compactMap { $0 as? UIPanGestureRecognizer }.first)
+        #expect(drag.maximumNumberOfTouches == 1)
+        #expect(!drag.cancelsTouchesInView && !drag.delaysTouchesEnded)
+        let meter = try #require(camera.subviews.compactMap { $0 as? RecordingMeter }.first)
+        for height in [330, 820] {
+            camera.frame.size.height = CGFloat(height)
+            camera.layoutIfNeeded()
+            #expect(camera.subviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden } == [shutter, resize])
+            #expect(resize.bounds.size == CGSize(width: 48, height: 48))
+            #expect(resize.frame.maxX == camera.bounds.maxX - 12)
+            #expect(resize.frame.minY == meter.frame.maxY)
+            #expect(meter.frame.origin == .zero && meter.frame.width == camera.bounds.width)
+            #expect(!meter.isUserInteractionEnabled)
+            #expect(shutter.center.x == camera.bounds.midX)
+        }
+        available.send(false)
+        #expect(shutter.isHidden)
+        camera.stop()
+        available.send(true)
+        #expect(shutter.isHidden)
+    }
+
+    @Test func sizeControlFollowsMessagesAndNeverInsertsACapture() throws {
+        let host = MessageHost()
+        let camera = try host.openCamera()
+        camera.observePreview(Just(true))
+        #expect(host.presentationStyle == .expanded)
+        #expect(host.expansions == 1)
+        let button = try #require(camera.descendant(UIButton.self, label: "Collapse camera"))
+        #expect(button.currentImage != nil)
+        button.sendActions(for: .touchUpInside)
+        #expect(host.presentationStyle == .compact)
+        #expect(button.accessibilityLabel == "Expand camera")
+        #expect(button.currentImage != nil)
+        host.didBecomeActive(with: host.chat)
+        #expect(host.presentationStyle == .compact)
+        #expect(host.expansions == 1)
+        button.sendActions(for: .touchUpInside)
+        #expect(host.presentationStyle == .expanded)
+        #expect(button.accessibilityLabel == "Collapse camera")
+        #expect(host.chat.drafts.withLock { $0.isEmpty })
+    }
+
+    @Test func expandedCameraReopensWithoutResizingOtherPresentations() throws {
+        let host = MessageHost()
+        host.style = .expanded
+        _ = try host.openCamera()
+        #expect(host.expansions == 0)
+        host.willResignActive(with: host.chat)
+        host.didResignActive(with: host.chat)
+
+        host.style = .compact
+        _ = try host.openCamera()
+        #expect(host.expansions == 1)
+        host.willResignActive(with: host.chat)
+        host.didResignActive(with: host.chat)
+
+        host.style = .transcript
+        _ = try host.openCamera()
+        #expect(host.presentationStyle == .transcript)
+        #expect(host.expansions == 1)
+    }
+
+    @Test func reopeningCanChangeToCompactBeforeAppearance() throws {
+        let host = MessageHost()
+        host.style = .expanded
+        _ = try host.openCamera()
+        host.style = .compact
+        host.didTransition(to: .compact)
+        host.viewDidAppear(false)
+        #expect(host.expansions == 1)
+        host.requestPresentationStyle(.compact)
+        host.viewDidAppear(false)
+        #expect(host.presentationStyle == .compact)
+    }
+
+    @Test func toolsShareOneDraftAndClearWhenTheConversationChanges() throws {
+        let host = MessageHost()
+        let camera = try host.openCamera()
+        camera.frame = CGRect(x: 0, y: 0, width: 402, height: 810)
+        camera.layoutIfNeeded()
+        let editor = camera.editor
+        let text = try #require(editor.descendant(UIButton.self, label: "Text"))
+        text.sendActions(for: .touchUpInside)
+        let caption = try #require(editor.descendant(TextOverlayView.self))
+        #expect(caption.isEditable && caption.inputView == nil)
+        caption.text = "Only here"
+        editor.show(.drawing)
+        #expect(caption.inputView is DrawingToolsView)
+        let canvas = try #require(editor.descendant(PKCanvasView.self))
+        #expect(canvas.isDrawingEnabled)
+        editor.show(.music)
+        #expect(!canvas.isDrawingEnabled)
+        let music = try #require(caption.inputView as? FlashMusicPanel)
+        music.select("Song · Artist")
+        editor.show(.none)
+        #expect(!caption.isEditable && caption.inputView == nil)
+        #expect(editor.watermark != nil)
+        host.requestPresentationStyle(.compact)
+        #expect(editor.watermark != nil)
+        #expect(text.superview?.isHidden == true)
+        #expect(host.chat.drafts.withLock { $0.isEmpty })
+        host.chat = TestConversation()
+        host.willBecomeActive(with: host.chat)
+        #expect(editor.watermark == nil)
+        #expect(caption.text.isEmpty && music.selection == nil)
+    }
+
+    @Test(arguments: [CGSize(width: 402, height: 810), CGSize(width: 420, height: 850)])
+    func expandedShutterFillsTheInputArea(size: CGSize) throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = FlashCamera()
+        window.addSubview(camera)
+        defer { window.isHidden = true }
+        camera.frame.size = size
+        camera.setExpanded(true)
+        camera.observePreview(Just(true))
+        camera.layoutIfNeeded()
+        let card = try #require(camera.descendant(UIButton.self, label: "Take a photo"))
+        let preview = try #require(camera.layer.sublayers?.compactMap { $0 as? AVCaptureVideoPreviewLayer }.first)
+        let image = camera.editor.frame
+        #expect(preview.frame == image)
+        #expect(card.frame.minY == image.maxY && card.frame.maxY == size.height)
+        #expect(card.frame.height >= CameraEditorBar.panelHeight(in: size, measuredKeyboard: nil))
+        for x in [CGFloat(3), card.frame.midX, card.frame.maxX - 3] {
+            for y in [card.frame.minY + 3, card.frame.midY, card.frame.maxY - 3] {
+                #expect(camera.hitTest(CGPoint(x: x, y: y), with: nil) === card)
+            }
+        }
+        camera.editor.show(.drawing)
+        camera.layoutIfNeeded()
+        let canvas = try #require(camera.editor.descendant(PKCanvasView.self))
+        #expect(card.isHidden && canvas.isDrawingEnabled)
+        #expect(canvas.convert(canvas.bounds, to: camera) == image)
+        #expect(camera.editor.bar.frame.minY >= image.maxY)
+        camera.editor.show(.none)
+        camera.layoutIfNeeded()
+        #expect(!card.isHidden && camera.editor.frame == image)
+        camera.setExpanded(false)
+        camera.layoutIfNeeded()
+        #expect(card.bounds.size == CGSize(width: 58, height: 58))
+        #expect(preview.frame == camera.bounds)
+    }
+
+    @Test func songSitsAtOppositeEdgesOfEditedPhotosAndMovies() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = FlashCamera()
+        window.addSubview(camera)
+        defer { window.isHidden = true }
+        camera.frame = CGRect(x: 0, y: window.bounds.height - 810, width: 402, height: 810)
+        camera.setExpanded(true)
+        camera.observePreview(Just(true))
+        camera.layoutIfNeeded()
+        let editor = camera.editor
+        editor.show(.music)
+        let caption = try #require(editor.descendant(TextOverlayView.self))
+        let music = try #require(caption.inputView as? FlashMusicPanel)
+        music.select("Signal Fire · North")
+        camera.layoutIfNeeded()
+        let label = try #require(editor.subviews.compactMap { $0 as? UILabel }.first)
+        #expect(!label.bounds.isEmpty)
+        #expect(label.text?.contains("Signal Fire") == true)
+        editor.show(.none)
+        camera.layoutIfNeeded()
+        let screen = UIGraphicsImageRenderer(size: camera.bounds.size).image { camera.layer.render(in: $0.cgContext) }
+        Attachment.record(try #require(screen.pngData()), named: "ActionCard.png")
+        editor.recording = true
+        let preview = try #require(editor.subviews.compactMap { $0 as? UIImageView }.first)
+        #expect(preview.image === editor.videoWatermark)
+        editor.recording = false
+        #expect(preview.image === editor.watermark)
+        let source = makeSolidImage(size: CGSize(width: 180, height: 320), color: .black)
+        guard case let .photo(photo) = try await FlashMedia.photo(source).applying(editor.watermark) else {
+            Issue.record("Missing edited photo")
+            return
+        }
+        Attachment.record(try #require(photo.pngData()), named: "PhotoFrame.png")
+        let files = try FlashFiles()
+        try await writeSyntheticPortraitMovie(to: files.recording, metadata: [])
+        guard case let .video(edited) = try await FlashMedia.video(files).applying(editor.videoWatermark) else {
+            Issue.record("Missing edited video")
+            return
+        }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: edited.recording))
+        generator.appliesPreferredTrackTransform = true
+        let frame = try await generator.image(at: .zero).image
+        Attachment.record(try #require(UIImage(cgImage: frame).pngData()), named: "MovieFrame.png")
+        for (isVideo, image) in [(false, try #require(photo.cgImage)), (true, frame)] {
+            #expect(image.width == 180 && image.height == 188)
+            let context = try #require(CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                                bytesPerRow: image.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            let pixels = try #require(context.data?.assumingMemoryBound(to: UInt8.self))
+            var box = CGRect.null
+            for y in 0 ..< image.height {
+                for x in 0 ..< image.width where pixels[y * image.width + x] > 170 {
+                    box = box.union(CGRect(x: x, y: y, width: 1, height: 1))
+                }
+            }
+            try #require(!box.isNull)
+            #expect(abs(box.midX - CGFloat(image.width) / 2) < 3)
+            if isVideo { #expect(box.minY > CGFloat(image.height) * 0.8) }
+            else { #expect(box.maxY < CGFloat(image.height) * 0.2) }
+        }
+    }
+
+    @Test func editedMediaKeepsOrientationAndBurnsInOnlyTheOverlay() async throws {
+        let size = CGSize(width: 180, height: 320)
+        let overlay = makeSolidImage(size: size, color: .red)
+        let original = makeSolidImage(size: size, color: .blue)
+        guard case let .photo(photo) = try await FlashMedia.photo(original).applying(overlay) else {
+            Issue.record("Expected an edited photo")
+            return
+        }
+        #expect(photo.size == size)
+        let source = try FlashFiles()
+        try await writeSyntheticPortraitMovie(to: source.recording, metadata: [])
+        guard case let .video(files) = try await FlashMedia.video(source).applying(overlay) else {
+            Issue.record("Expected an edited movie")
+            return
+        }
+        #expect(files.recording != source.recording)
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: files.recording))
+        generator.appliesPreferredTrackTransform = true
+        let frame = try await generator.image(at: .zero).image
+        for image in [try #require(photo.cgImage), frame] {
+            #expect(image.width == 180 && image.height == 320)
+            let context = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let rgb = try #require(context.data?.assumingMemoryBound(to: UInt8.self))
+            #expect(rgb[0] > 200 && rgb[1] < 45 && rgb[2] < 45)
+        }
+    }
+
+    #if !targetEnvironment(simulator)
+    @Test("Messages shows its shutter when the camera starts and resumes",
+          .enabled(if: AVCaptureDevice.authorizationStatus(for: .video) == .authorized))
+    func cameraPreviewOnDevice() async throws {
+        let controller = CameraSessionController()
+        let camera = FlashCamera(camera: controller)
+        let shutter = try #require(camera.descendant(UIButton.self, label: "Take a photo"))
+        func waitForPreview(_ visible: Bool) async throws {
+            for _ in 0..<200 where shutter.isHidden == visible {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try #require(shutter.isHidden != visible)
+            #expect(controller.session.isRunning == visible)
+        }
+
+        // Exercise the real capture session without taking a photo or recording.
+        camera.start()
+        defer { camera.stop() }
+        try await waitForPreview(true)
+        controller.stopRunning()
+        try await waitForPreview(false)
+        controller.startRunningIfNeeded()
+        try await waitForPreview(true)
+
+        let inputs = controller.session.inputs.compactMap { $0 as? AVCaptureDeviceInput }
+        let device = try #require(inputs.first { $0.device.hasMediaType(.video) }?.device)
+        let baseline = device.videoZoomFactor
+        controller.handleZoomCommand(.verticalDrag(deltaY: -90))
+        for _ in 0..<100 where device.videoZoomFactor <= baseline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(device.videoZoomFactor > baseline)
+        controller.handleZoomCommand(.verticalDrag(deltaY: 90))
+        for _ in 0..<100 where abs(device.videoZoomFactor - baseline) > 0.05 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(abs(device.videoZoomFactor - baseline) <= 0.05)
+
+        controller.stopRunning()
+        try await waitForPreview(false)
+        for _ in 0..<160 {
+            if camera.descendant(UIButton.self, label: "Try Camera Again") != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let retry = try #require(camera.descendant(UIButton.self, label: "Try Camera Again"))
+        try #require(retry.isEnabled && !retry.isHidden)
+        retry.sendActions(for: .touchUpInside)
+        try await waitForPreview(true)
+    }
+    #endif
+
+    @Test func photoGoesStraightToDraftOnce() async throws {
+        let host = MessageHost()
+        let camera = try host.openCamera()
+        let photo = makeSolidImage(size: CGSize(width: 240, height: 320), color: .systemRed)
+        camera.onCapture?(.photo(photo))
+        camera.onCapture?(.photo(photo))
+        try await host.waitForDraft()
+        let drafts = host.chat.drafts.withLock { $0 }
+        try #require(drafts.count == 1)
+        #expect(drafts.first?.hasImage == true)
+        #expect(drafts.first?.file == nil)
+        #expect(host.expansions == 1)
+        #expect(host.view.descendant(FlashViewer.self) == nil)
+        #expect(host.view.descendant(UIButton.self, label: "Add to message") == nil)
+    }
+
+    @Test func videoDraftKeepsOriginalRecordingUntilDiscarded() async throws {
+        let host = MessageHost()
+        let camera = try host.openCamera()
+        var files: FlashFiles? = try FlashFiles()
+        let url = try #require(files?.recording)
+        try await writeSyntheticPortraitMovie(to: url, metadata: [])
+        camera.onCapture?(.video(try #require(files)))
+        files = nil
+        try await host.waitForDraft()
+        let drafts = host.chat.drafts.withLock { $0 }
+        try #require(drafts.count == 1)
+        let draft = try #require(drafts.first)
+        #expect(draft.file == url)
+        #expect(!draft.hasImage)
+        #expect(host.expansions == 1)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        let cancelled = MSMessage()
+        cancelled.url = draft.url
+        host.didCancelSending(cancelled, conversation: host.chat)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func changingConversationsCancelsPendingInsert() async throws {
+        let host = MessageHost()
+        let first = host.chat
+        let camera = try host.openCamera()
+        camera.onCapture?(.photo(makeSolidImage(size: CGSize(width: 240, height: 320), color: .systemRed)))
+        host.chat = TestConversation()
+        host.willBecomeActive(with: host.chat)
+        await Task.yield()
+        #expect(first.drafts.withLock { $0.isEmpty })
+        #expect(host.chat.drafts.withLock { $0.isEmpty })
+    }
+
+    @Test func photoRoundTrip() async throws {
+        let original = makeSolidImage(size: CGSize(width: 480, height: 640), color: .systemIndigo)
+        let media = try await FlashMedia.photoData(#require(original.jpegData(compressionQuality: 0.9)))
+        let id = UUID()
+        let message = FlashMessage.make(media, id: id)
+        #expect(message.shouldExpire)
+        #expect(message.session == nil)
+        #expect(FlashMessage.identifier(message) == id)
+        #expect(message.url?.absoluteString == "https://flashpaper.joeblau.com/#flash/1/\(id.uuidString)")
+        #expect(message.summaryText == "Photo flash")
+        let layout = try #require(message.layout as? MSMessageTemplateLayout)
+        let image = try #require(layout.image)
+        #expect(layout.mediaFileURL == nil)
+        #expect(image.size == original.size)
+        let reply = FlashViewer(image: image)
+        var startedReply = false
+        reply.onReply = { startedReply = true }
+        let back = try #require(reply.descendant(UIButton.self, label: "Flash back"))
+        back.sendActions(for: .touchUpInside)
+        #expect(startedReply)
+        #expect(FlashMessage.identifier(FlashMessage.make(media)) != id)
+    }
+
+    @Test func videoRoundTrip() async throws {
+        let files = try FlashFiles()
+        try await writeSyntheticPortraitMovie(to: files.recording, metadata: [])
+        let message = FlashMessage.make(.video(files))
+        #expect(message.shouldExpire && message.summaryText == "Video flash")
+        let layout = try #require(message.layout as? MSMessageTemplateLayout)
+        #expect(layout.image == nil)
+        let url = try #require(layout.mediaFileURL)
+        let received = await FlashViewer.video(at: url)
+        let panel = try #require(received)
+        #expect(panel.descendant(UIButton.self, label: "Play video") != nil)
+        #expect(panel.descendant(UIButton.self, label: "Flash back") != nil)
+    }
+
+    @Test func rejectsUnexpectedMediaAndDestinations() async throws {
+        let message = MSMessage()
+        for url in ["https://example.com/#flash/1/\(UUID())", "file:///private/video.mov",
+                    "https://flashpaper.joeblau.com/#flash/1/bad"] {
+            message.url = URL(string: url)
+            #expect(FlashMessage.identifier(message) == nil)
+        }
+        let remote = try #require(URL(string: "https://example.com/video.mp4"))
+        #expect(await FlashViewer.video(at: remote) == nil)
+        await #expect(throws: FlashMedia.Failure.unreadable) { try await FlashMedia.photoData(Data()) }
+    }
+
+    @Test func isolatedDraftFiles() throws {
+        var draft: FlashFiles? = try FlashFiles()
+        let original = try FlashFiles()
+        let url = try #require(draft?.recording)
+        let other = original.recording
+        try Data([1, 2, 3]).write(to: url)
+        try Data([4]).write(to: other)
+        draft = nil
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: other.path))
+    }
+}
+
+nonisolated private final class TestConversation: MSConversation {
+    private let local = UUID()
+    private let remote = UUID()
+    struct Draft: Sendable {
+        let hasImage: Bool
+        let file: URL?
+        let url: URL?
+    }
+
+    let drafts = Mutex<[Draft]>([])
+
+    override var localParticipantIdentifier: UUID { local }
+    override var remoteParticipantIdentifiers: [UUID] { [remote] }
+
+    override func insert(_ message: MSMessage, completionHandler: (@Sendable (Error?) -> Void)?) {
+        let layout = message.layout as? MSMessageTemplateLayout
+        let draft = Draft(hasImage: layout?.image != nil, file: layout?.mediaFileURL, url: message.url)
+        drafts.withLock { $0.append(draft) }
+        completionHandler?(nil)
+    }
+}
+
+private final class MessageHost: MessagesViewController {
+    var chat = TestConversation()
+    var dismissed = false
+    var expansions = 0
+    var style: MSMessagesAppPresentationStyle = .compact
+
+    override var presentationStyle: MSMessagesAppPresentationStyle { style }
+    override var activeConversation: MSConversation? { chat }
+    override func requestPresentationStyle(_ style: MSMessagesAppPresentationStyle) {
+        if style == .expanded { expansions += 1 }
+        self.style = style
+        didTransition(to: style)
+    }
+    override func dismiss() { dismissed = true }
+
+    func openCamera() throws -> FlashCamera {
+        willBecomeActive(with: chat)
+        didBecomeActive(with: chat)
+        return try #require(view.descendant(FlashCamera.self))
+    }
+
+    func waitForDraft() async throws {
+        for _ in 0..<100 where !dismissed { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(dismissed)
+    }
+}

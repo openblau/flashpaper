@@ -1,14 +1,70 @@
 # Flashpaper
 
+## Build the Apple app
+
+Open [apple/Flashpaper.xcodeproj](apple/Flashpaper.xcodeproj) and select the **Flashpaper** scheme. The app, Messages extension, tests, and Swift tool configuration live together in `apple/`. The deployment target is iOS 26. The [onboarding photo credits](apple/OnboardingPhotos.md) are alongside the project.
+
+From the repository root, build for the simulator with this command.
+
+```sh
+xcodebuild build -project apple/Flashpaper.xcodeproj -scheme Flashpaper \
+  -configuration Debug -destination 'generic/platform=iOS Simulator'
+```
+
+To run tests, choose a simulator from `xcrun simctl list devices available` and set `SIMULATOR_UDID` to its identifier.
+
+```sh
+xcodebuild test -project apple/Flashpaper.xcodeproj -scheme Flashpaper \
+  -destination "platform=iOS Simulator,id=$SIMULATOR_UDID"
+```
+
+After editing `apple/Flashpaper/Resources/Localizable.strings`, run `(cd apple && swiftgen config lint && swiftgen config run)`. Lint resolves the template from the working directory. The template preserves the `nonisolated` declarations used by CloudKit and Keychain.
+
+## Flashpaper in Messages
+
+Open an iMessage conversation and tap **+ → Flashpaper**. Flashpaper asks Messages to expand the camera automatically. Use the top-right arrows to collapse or expand it during that session.
+
+The expanded camera keeps the full drawing surface above the controls. Tap **Text**, **Music**, or **Draw**. Switch tools above the keyboard, then tap **Done** to bring back the capture card. Tap the trash button to clear the edits. Apple Music song details appear at the top of photos and at the bottom center of videos. Edited flashes match the camera crop. Videos keep the original microphone audio.
+
+Tap anywhere on the bottom card for a photo or hold to record up to ten seconds of video with sound. The compact camera has a circular shutter. In either size, slide up to zoom in or down to zoom out while holding the shutter. Release to finish. Flashpaper puts the capture straight into the message field and closes the camera.
+
+Tap the Messages send arrow to send the flash, or remove it from the draft to start over. Tap a received flash to open it, play a video, or choose **Flash back** to reply.
+
+The extension shares the capture through Messages. It requires no Flashpaper sign-in and does not post a copy to a Flashpaper group. The link in the message contains only a format version and a random identifier. Flashpaper requests [Messages expiration](https://developer.apple.com/documentation/messages/msmessage/shouldexpire). Participants can keep the message.
+
+The Flashpaper scheme embeds `com.joeblau.flashpaper.MessagesExtension` in the app. Both targets use the same signing team and version. The simulator tests use synthetic captures and a test conversation. On an iPhone, check that tapping the shutter and releasing a recording each create a single unsent draft. Check that the video plays with sound and that a received flash opens in the viewer.
+
+If the drawer stays blank after a local reinstall, save any draft, close Messages from the app switcher, then reopen the conversation and tap **+ → Flashpaper**. Messages can keep the old extension path after the app moves. A device log showing `PlugInKit Code=4` with a missing `FlashpaperMessages.appex` path means the launch failed before Flashpaper could show its controls.
+
 ## TestFlight build numbers
 
 Keep the app version (`MARKETING_VERSION`) unchanged until the owner explicitly requests a major, minor, or patch release. For each TestFlight build, increment only the number in the Git tag. The tag `build-19` produces **1.0.0 (19)** and `build-20` produces **1.0.0 (20)** while the app version is 1.0.0. Keep counting across version changes.
 
-Run `git fetch --tags origin` and then `./scripts/testflight.sh next-tag` to see the next number. This reads local tags and the project’s starting build number (18). Reserve a fresh number for each upload and check TestFlight if anyone has uploaded outside this process.
+Run `git fetch --tags origin` and then `./apple/scripts/testflight.sh next-tag` to see the next number. This reads local tags and the project’s starting build number (18). Reserve a fresh number for each upload and check TestFlight if anyone has uploaded outside this process.
 
-Run `./scripts/testflight.sh archive build-19` with the chosen tag to archive the current checkout. The script sets `CURRENT_PROJECT_VERSION` for that archive, verifies both numbers in the built app, and writes to `.build/testflight/`. It leaves Git tags, the Xcode project, and App Store Connect untouched.
+Run `./apple/scripts/testflight.sh archive build-19` with the chosen tag to archive the current checkout. The script sets `CURRENT_PROJECT_VERSION` for that archive, verifies both numbers in the app and its Messages extension, and writes to `.build/testflight/` at the repository root. It leaves Git tags, the Xcode project, and App Store Connect untouched. Existing jobs can keep using `./scripts/testflight.sh`, which forwards both commands to the Apple script.
 
 For CI, check out the tagged commit and pass the tag name to the archive command. Disable **Manage version and build number** (`manageAppVersionAndBuildNumber = false`) during export so Xcode preserves the tag number.
+
+## Camera controls by group
+
+Open **Menu → My Groups** and drag the handle on a row to move a group within or between camera pages. Each page holds eight groups. Flashpaper remembers the order for your account on this device and appends new groups at the end. Tap the pencil to edit a group you own or the info button to manage a group you joined.
+
+From top to bottom, the camera shows motion, weather and location on the left, and the lock, text, music and drawing tools on the right. Active icons turn yellow for motion, green for weather, mint for location and purple for the lock. With one group, tap the control directly. With multiple groups, choose a group in its menu. Tapping a group tile below the camera still captures and sends a flash.
+
+Each setting starts off for every group. Choices are local to this device and account. Granting iOS permission during onboarding does not select any recipients. The lock keeps the last text and drawing in memory for reuse with that group.
+
+The camera takes a snapshot of the destination’s settings when it captures a photo or starts a video. Only the selected activity label travels with the encrypted media, without motion history or confidence scores. The viewer can show **Cycling in San Francisco** above distance and time, or just **Cycling** when the sender leaves location off. An uncertain reading is omitted. These controls apply to Flashpaper groups. The Messages extension sends no activity or location tag.
+
+### Weather at capture
+
+Choose **Set Up Weather → Share Weather** during onboarding, or enable **Local Weather** in **Menu → Sensors**. The camera’s cloud and sun button toggles weather for the chosen group immediately. The icon turns green when weather sharing is on for at least one group. **Menu → Sensors** can pause map location, motion or weather for every group without clearing the group choices. Weather requires iOS location access even when map sharing is off.
+
+When weather is on, Flashpaper sends the approximate area (a grid cell about 11 km across) in photo EXIF and QuickTime metadata. The area can be recovered from a saved file. Only the separate map control includes a GPS pin and address. A group with weather enabled gets no weather tag if the camera lacks a recent location. The Messages extension never adds this tag.
+
+The viewer asks WeatherKit for the hour containing the capture time. Saved files contain the lookup area and time so they can be reopened without archiving Apple's weather data. Weather needs a network connection and coverage for that hour. The footer shows activity and place above the weather, distance and time. Missing details drop out. If only the time is available, it appears on its own. Open **Menu → Apple Weather → Data Sources** to see Apple's weather credits inside Flashpaper.
+
+For device builds, enable WeatherKit in both [App Services and Capabilities](https://developer.apple.com/help/account/services/weatherkit) for the main app ID. See [Apple's attribution requirements](https://developer.apple.com/weatherkit/) and [Attachment 8 of the program agreement](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/).
 
 ## Group video delivery
 

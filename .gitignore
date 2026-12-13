@@ -58,7 +58,7 @@ playground.xcworkspace
 # Add this line if you want to avoid checking in source code from Carthage dependencies.
 # Carthage/Checkouts
 
-Carthage/Build
+apple/Carthage/Build
 
 # Accio dependency management
 Dependencies/
@@ -70,10 +70,10 @@ Dependencies/
 # For more information about the recommended setup visit:
 # https://docs.fastlane.tools/best-practices/source-control/#source-control
 
-fastlane/report.xml
-fastlane/Preview.html
-fastlane/screenshots/**/*.png
-fastlane/test_output
+apple/fastlane/report.xml
+apple/fastlane/Preview.html
+apple/fastlane/screenshots/**/*.png
+apple/fastlane/test_output
 
 # Code Injection
 # After new code Injection tools there's a generated folder /iOSInjectionProject
@@ -92,11 +92,12 @@ iOSInjectionProject/
 ## compatibility with Xcode 3 and earlier (ignoring not required starting Xcode 4)
 
 ## Xcode Patch
-*.xcodeproj/*
-!*.xcodeproj/project.pbxproj
-!*.xcodeproj/xcshareddata/
-!*.xcworkspace/contents.xcworkspacedata
-/*.gcno
+apple/*.xcodeproj/*
+!apple/*.xcodeproj/project.pbxproj
+!apple/*.xcodeproj/xcshareddata/
+!apple/*.xcodeproj/project.xcworkspace/
+!apple/*.xcworkspace/contents.xcworkspacedata
+apple/*.gcno
 
 ### Xcode Patch ###
 **/xcshareddata/WorkspaceSettings.xcsettings

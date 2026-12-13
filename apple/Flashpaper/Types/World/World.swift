@@ -1,0 +1,123 @@
+// World.swift
+// Copyright (c) 2020 Flashpaper, LLC
+
+import AVFoundation
+import CloudKit
+import Combine
+import Contacts
+import CoreLocation
+import MapKit
+import UIKit
+
+nonisolated enum ShowViewController: Equatable, Sendable {
+    case none
+    case camera
+    case playback
+    case menu
+    case search
+}
+
+nonisolated enum MapDimension: Equatable, Sendable {
+    case two
+    case three
+}
+
+nonisolated enum AnnotationGroup: Equatable, Sendable {
+    case them
+    case all
+}
+
+nonisolated enum LeftNavBarItem: Equatable, Sendable {
+    case none
+    case menu
+    case clear
+}
+
+nonisolated enum MediaAction: Equatable, Sendable {
+    case none
+    case capturePhoto
+    case primeVideo(at: CMTime)
+    case captureVideoStart
+    case captureVideoEnd(at: CMTime)
+}
+
+nonisolated enum MediaCapture: Sendable {
+    case photo(URL)
+    case movie(URL)
+}
+
+nonisolated enum FileExtension: String, Sendable {
+    case mov
+    case heic
+    case dat
+}
+
+nonisolated enum InboxRequestState: Equatable, Sendable {
+    case idle
+    case fetching
+    case completedFetching([URL]?)
+}
+
+nonisolated struct FriendContact: Hashable, Sendable {
+    let recordName: String
+    let displayName: String
+}
+
+struct World {
+    let pki = PublicKeyCryptography()
+
+    // Sensors
+    let locationManager: CLLocationManager = {
+        let m = CLLocationManager()
+        m.pausesLocationUpdatesAutomatically = true
+        m.desiredAccuracy = kCLLocationAccuracyBest
+        return m
+    }()
+
+    // Reachability
+    let reachability = Reachability()
+
+    // Formatters
+    let formatter = Formatter()
+
+    // Reactive
+    let editingSubject = CurrentValueSubject<EditState, Never>(.none)
+    let activeCameraSubject = CurrentValueSubject<AVCaptureDevice.Position, Never>(.back)
+    let presentViewContollersSubject = CurrentValueSubject<ShowViewController, Never>(.none)
+    let mapSatelliteSubject = CurrentValueSubject<Bool, Never>(false)
+    let mapDimensionSubject = CurrentValueSubject<MapDimension, Never>(.two)
+    let mapAnnotationsSubject = CurrentValueSubject<AnnotationGroup, Never>(.them)
+    let topLeftNavBarSubject = CurrentValueSubject<LeftNavBarItem, Never>(.menu)
+    let mediaActionSubject = CurrentValueSubject<MediaAction, Never>(.none)
+    let zoomCommandSubject = PassthroughSubject<CameraZoomCommand, Never>()
+
+    let currentLocationSubject = CurrentValueSubject<CLLocation?, Never>(nil)
+    let currentAddressSubject = CurrentValueSubject<String?, Never>(nil)
+
+    let musicSyncSubject = CurrentValueSubject<Bool, Never>(false)
+    let inboxURLsSubject = CurrentValueSubject<InboxRequestState, Never>(.idle)
+    let outboxRecordsSubject = CurrentValueSubject<[CKRecord]?, Never>(nil)
+
+    let showTouchVisuzlierSubject = CurrentValueSubject<Bool, Never>(UserDefaults.standard.bool(forKey: Constant.showVisualizer))
+
+    let currentLocationAuthorizationSubject = CurrentValueSubject<CLAuthorizationStatus, Never>(.notDetermined)
+
+    // CloudKit
+    let cloudKitUserSubject = CurrentValueSubject<CKRecord?, Never>(nil)
+    let cloudKitGroupsSubject = CurrentValueSubject<[CKRecord]?, Never>(nil)
+    let groupPages = GroupPages()
+
+    var groupsByPage: AnyPublisher<(groups: [CKRecord]?, account: String?), Never> {
+        cloudKitGroupsSubject.combineLatest(cloudKitUserSubject, groupPages.changes)
+            .map { [groupPages] records, user, _ in
+                let account = user?.recordID.recordName
+                return (groups: records.map { groupPages.ordered($0, account: account) }, account: account)
+            }
+            .eraseToAnyPublisher()
+    }
+
+    let cloudKitFriendsSubject = CurrentValueSubject<[FriendContact]?, Never>(nil)
+    let cloudKitSelectedGroupSubject = CurrentValueSubject<CKRecord?, Never>(nil)
+}
+
+let Current = World()

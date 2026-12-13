@@ -1,0 +1,7 @@
+strings:
+  inputs: Flashpaper/Resources/Localizable.strings
+  filter: .+\.strings$
+  outputs:
+    # Both targets default to MainActor. CloudKit and Keychain also need these strings off the main actor.
+    - templatePath: scripts/strings.stencil
+      output: Flashpaper/Generated/Strings.swift

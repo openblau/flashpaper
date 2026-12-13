@@ -1,0 +1,192 @@
+// CaptureSensors.swift
+// Copyright (c) 2026 Flashpaper, LLC
+
+import CloudKit
+import CoreLocation
+import CoreMotion
+import CryptoKit
+import Foundation
+
+/// Stable wire values. An unrecognized value must not invalidate the rest of a flash.
+nonisolated enum FlashActivity: String, CaseIterable, Sendable {
+    case stationary, walking, running, cycling, automotive
+
+    var description: String {
+        switch self {
+        case .stationary: "Stationary"
+        case .walking: "Walking"
+        case .running: "Running"
+        case .cycling: "Cycling"
+        case .automotive: "In a vehicle"
+        }
+    }
+}
+
+/// Core Motion assigns one confidence to an entire update. A car at a light can
+/// also be stationary. A moving mode is more informative than that second flag.
+struct MotionEstimate {
+    private struct Reading {
+        let activity: FlashActivity
+        let confidence: CMMotionActivityConfidence
+    }
+
+    private var latest: Reading?
+    private var lastHigh: FlashActivity?
+    private var transition: ContinuousClock.Instant?
+
+    mutating func update(_ flags: Set<FlashActivity>, confidence: CMMotionActivityConfidence,
+                         at time: ContinuousClock.Instant = .now) {
+        let activity = [FlashActivity.automotive, .cycling, .running, .walking, .stationary]
+            .first { flags.contains($0) }
+        guard let activity else {
+            self = MotionEstimate()
+            return
+        }
+        latest = Reading(activity: activity, confidence: confidence)
+        if confidence == .high {
+            lastHigh = activity
+            transition = nil
+        } else if transition == nil {
+            transition = time
+        }
+    }
+
+    func best(at time: ContinuousClock.Instant = .now) -> FlashActivity? {
+        guard let latest else { return nil }
+        // Updates only arrive on changes. Keep a steady reading until it changes,
+        // and smooth brief confidence dips without reviving an old activity.
+        if let lastHigh, let transition, time - transition < .seconds(3) { return lastHigh }
+        return latest.confidence == .low ? nil : latest.activity
+    }
+}
+
+final class MotionSensor {
+    private let manager = CMMotionActivityManager()
+    private var generation: UUID?
+    private var estimate = MotionEstimate()
+
+    static var available: Bool { CMMotionActivityManager.isActivityAvailable() }
+    static var permission: CMAuthorizationStatus { CMMotionActivityManager.authorizationStatus() }
+
+    /// A bounded query gets a completion for either answer, even if the phone
+    /// never moves. No history is retained or used to tag photos.
+    static func requestAccess() async -> Bool {
+        guard available else { return false }
+        if permission == .notDetermined {
+            let manager = CMMotionActivityManager()
+            let now = Date()
+            await withCheckedContinuation { continuation in
+                manager.queryActivityStarting(from: now.addingTimeInterval(-1), to: now, to: .main) { [manager] _, _ in
+                    withExtendedLifetime(manager) { continuation.resume() }
+                }
+            }
+        }
+        return permission == .authorized
+    }
+
+    var current: FlashActivity? {
+        guard generation != nil, Self.permission == .authorized else { return nil }
+        return estimate.best()
+    }
+
+    func monitor(_ enabled: Bool) {
+        guard enabled, Self.available, Self.permission == .authorized else {
+            if generation != nil { manager.stopActivityUpdates() }
+            generation = nil
+            estimate = MotionEstimate()
+            return
+        }
+        guard generation == nil else { return }
+        let id = UUID()
+        generation = id
+        manager.startActivityUpdates(to: .main) { [weak self] event in
+            guard let self, self.generation == id else { return }
+            var flags = Set<FlashActivity>()
+            if let event {
+                if event.walking { flags.insert(.walking) }
+                if event.running { flags.insert(.running) }
+                if event.cycling { flags.insert(.cycling) }
+                if event.automotive { flags.insert(.automotive) }
+                if event.stationary { flags.insert(.stationary) }
+            }
+            self.estimate.update(flags, confidence: event?.confidence ?? .low)
+        }
+    }
+}
+
+/// These are local choices of the sender. Neither the permission state nor the
+/// list of enabled groups is written to a shared CloudKit record.
+struct GroupCapturePreferences {
+    enum Setting: Int, CaseIterable {
+        case location = 1, motion = 2, lock = 4, weather = 8
+
+        var menuTitle: String {
+            switch self {
+            case .location: "Share location with"
+            case .motion: "Share activity with"
+            case .lock: "Keep edits for"
+            case .weather: "Share local weather with"
+            }
+        }
+    }
+
+    let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+
+    static let sharingDidChange = Notification.Name("Flashpaper.sensorSharingDidChange")
+
+    private func sharingKey(_ setting: Setting) -> String {
+        "camera.sharing.\(setting.rawValue)"
+    }
+
+    var hasWeatherDecision: Bool { defaults.object(forKey: sharingKey(.weather)) != nil }
+
+    // Map and motion already require iOS authorization. Weather also needs
+    // explicit consent to send the approximate area independently of the map.
+    subscript(sharing setting: Setting) -> Bool {
+        get {
+            if setting == .lock { return true }
+            return defaults.object(forKey: sharingKey(setting)) as? Bool ?? (setting != .weather)
+        }
+        nonmutating set {
+            guard setting != .lock else { return }
+            defaults.set(newValue, forKey: sharingKey(setting))
+            NotificationCenter.default.post(name: Self.sharingDidChange, object: defaults)
+        }
+    }
+
+    static func key(account: String, group: CKRecord.ID) -> String {
+        let parts = [account, group.zoneID.ownerName, group.zoneID.zoneName, group.recordName]
+        let identity = parts.map { "\($0.utf8.count):\($0)" }.joined()
+        return "camera.group." + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
+    }
+
+    subscript(_ setting: Setting, _ key: String) -> Bool {
+        get { defaults.integer(forKey: key) & setting.rawValue != 0 }
+        nonmutating set {
+            let old = defaults.integer(forKey: key)
+            let next = newValue ? old | setting.rawValue : old & ~setting.rawValue
+            if next == 0 { defaults.removeObject(forKey: key) }
+            else { defaults.set(next, forKey: key) }
+        }
+    }
+
+    func snapshot(for key: String, location: CLLocation?, address: String?, activity: FlashActivity?) -> CaptureSensors {
+        let pin = self[sharing: .location] && self[.location, key] ? location : nil
+        let includeWeather = self[sharing: .weather] && self[.weather, key]
+        let area = includeWeather ? location.flatMap { WeatherArea(location: $0) } : nil
+        return CaptureSensors(location: pin, address: pin == nil ? nil : address,
+                              activity: self[sharing: .motion] && self[.motion, key] ? activity : nil,
+                              weatherArea: area, keepsEdits: self[.lock, key])
+    }
+}
+
+/// Frozen at shutter time, before photo processing or a later group's send.
+nonisolated struct CaptureSensors: Sendable {
+    var location: CLLocation?
+    var address: String?
+    var activity: FlashActivity?
+    var weatherArea: WeatherArea?
+    var keepsEdits = false
+}
