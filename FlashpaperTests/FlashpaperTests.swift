@@ -1235,8 +1235,9 @@ struct PlaybackCardTests {
         #expect(layer.midX == close.midX && dimension.midX == close.midX)
         #expect(heart.midX == CGFloat(width) - close.midX)
         #expect(plus.midX == heart.midX && minus.midX == heart.midX && both.midX == heart.midX)
-        #expect(layer.midY == plus.midY && plus.maxY == minus.minY)
-        #expect(minus.maxY < both.minY && both.maxY < heart.minY)
+        #expect(layer.midY == both.midY && dimension.midY == plus.midY)
+        #expect(both.maxY < plus.minY && plus.maxY == minus.minY)
+        #expect(minus.maxY < heart.minY)
         #expect(layer.maxY < dimension.minY && dimension.maxY < save.minY)
         for control in [layer, dimension, plus, minus, both, heart] {
             #expect(control.size == close.size)

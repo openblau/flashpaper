@@ -335,7 +335,7 @@ final class MapViewOverlay: UIView {
 extension MapViewOverlay: ViewBootstrappable {
     func configureViews() {
         let left = UIStackView(arrangedSubviews: [layerButton, tiltControl])
-        let right = UIStackView(arrangedSubviews: [makeZoomControl(), toggleAnnotationsButton])
+        let right = UIStackView(arrangedSubviews: [toggleAnnotationsButton, makeZoomControl()])
         for stack in [left, right] {
             stack.translatesAutoresizingMaskIntoConstraints = false
             stack.axis = .vertical
