@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		648A312D5CD34BF298CA100A /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A092D38996B34802AF8E4FCA /* PrivacyInfo.xcprivacy */; };
 		A82CDC252A3653C4519C16FA /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4D03047C2E3CD982E5D1E38E /* Assets.xcassets */; };
 		8E0976B91A9C440BA7DAF963 /* Flashpaper.icon in Resources */ = {isa = PBXBuildFile; fileRef = 6A0D09EDDFB9480DBB9467FA /* Flashpaper.icon */; };
 		DD02C776E10CF87F7623060B /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = CBB92E046CD027936FF1AB84 /* LaunchScreen.storyboard */; };
@@ -142,6 +143,7 @@
 		1E519411855163D974866C78 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		4D03047C2E3CD982E5D1E38E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		6A0D09EDDFB9480DBB9467FA /* Flashpaper.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = Flashpaper.icon; sourceTree = "<group>"; };
+		A092D38996B34802AF8E4FCA /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		880AA06728253910B5D1F81A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		9E7383D01AD2CD3DC33CB3E2 /* Flashpaper.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Flashpaper.entitlements; sourceTree = "<group>"; };
 		ED2222D42468D8BC0007D3EE /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = Flashpaper/Resources/Localizable.strings; sourceTree = SOURCE_ROOT; };
@@ -344,6 +346,7 @@
 		ED2222D22468D8450007D3EE /* SupportingFiles */ = {
 			isa = PBXGroup;
 			children = (
+				A092D38996B34802AF8E4FCA /* PrivacyInfo.xcprivacy */,
 				880AA06728253910B5D1F81A /* Info.plist */,
 				9E7383D01AD2CD3DC33CB3E2 /* Flashpaper.entitlements */,
 			);
@@ -827,6 +830,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				648A312D5CD34BF298CA100A /* PrivacyInfo.xcprivacy in Resources */,
 				A82CDC252A3653C4519C16FA /* Assets.xcassets in Resources */,
 				8E0976B91A9C440BA7DAF963 /* Flashpaper.icon in Resources */,
 				ED2222D52468D8BC0007D3EE /* Localizable.strings in Resources */,
