@@ -67,7 +67,7 @@ extension RecordProgressView: ViewBootstrappable {
                     self.pressedAt = time
                 case .captureVideoStart:
                     let now = CMClock.hostTimeClock.time
-                    let syncsMusic = Current.musicSyncSubject.value && MPMusicPlayerController.systemMusicPlayer.nowPlayingItem != nil
+                    let syncsMusic = MusicProvider.syncsAppleMusic && MPMusicPlayerController.systemMusicPlayer.nowPlayingItem != nil
                     let anchor = syncsMusic ? now : (self.pressedAt ?? now)
                     let deadline = anchor + MovieRecording.maximumDuration
                     let remaining = max(0, (deadline - now).seconds)

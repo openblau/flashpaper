@@ -32,6 +32,8 @@ extension MenuViewController: UITableViewDelegate {
             UserDefaults.standard.set(visualizer, forKey: Constant.showVisualizer)
             Current.showTouchVisuzlierSubject.send(visualizer)
             tableView.reloadRows(at: [indexPath], with: .automatic)
+        case IndexPath(row: 2, section: 2):
+            navigationController?.pushViewController(MusicSettingsViewController(), animated: true)
         case IndexPath(row: 0, section: 3):
             guard let settings = URL(string: UIApplication.openSettingsURLString) else { return }
             UIApplication.shared.open(settings)

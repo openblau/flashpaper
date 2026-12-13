@@ -747,9 +747,9 @@ extension CameraViewController: ViewBootstrappable {
                     let metadata = MovieMetadataSnapshot.capture(group: group?[GroupKey.name] as? String)
                     let url = URL.randomOutboxSaveURL(with: .mov)
                     let watermark = Current.currentWatermarkSubject.value ?? self.previewView.captureCurrentWatermarkImage()
-                    self.recording = (sendID, metadata.music != nil)
+                    self.recording = (sendID, metadata.syncsAppleMusic)
                     let musicStartHostTime: CMTime?
-                    if metadata.music != nil {
+                    if metadata.syncsAppleMusic {
                         // play() resumes the current queue. Anchor recording start right when music starts
                         // so preroll silence never desyncs video/mic from the overlaid song or creates a loop pause.
                         MPMusicPlayerController.systemMusicPlayer.play()
@@ -771,7 +771,7 @@ extension CameraViewController: ViewBootstrappable {
                                 self.recording = nil
                                 self.endBackgroundSend(sendID)
                                 self.contactsCollectionView.isScrollEnabled = true
-                                if metadata.music != nil { MPMusicPlayerController.systemMusicPlayer.pause() }
+                                if metadata.syncsAppleMusic { MPMusicPlayerController.systemMusicPlayer.pause() }
                                 Current.mediaActionSubject.send(.none)
                                 self.showSendError("Couldn’t record video.")
                             } else {

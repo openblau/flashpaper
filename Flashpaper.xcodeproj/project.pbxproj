@@ -31,6 +31,8 @@
 		ED82F21A2468DF64005070E7 /* CKContainer+PKI.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1962468DF63005070E7 /* CKContainer+PKI.swift */; };
 		951B93D76E414AA39BE6A6C7 /* PhotoLibraryAsset.swift in Sources */ = {isa = PBXBuildFile; fileRef = C47E663558EB4791860138B6 /* PhotoLibraryAsset.swift */; };
 		ED82F21B2468DF64005070E7 /* PlaybackMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1982468DF63005070E7 /* PlaybackMetadata.swift */; };
+		7A0E0673374EBB346A6EACBD /* SpotifyClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = F547F797F6CD248D2D40BFC2 /* SpotifyClient.swift */; };
+		AE1596778001DAF0F4EB6763 /* MusicProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = E74DA889E24AF9438F65A4DD /* MusicProvider.swift */; };
 		ED82F21C2468DF64005070E7 /* EXIFProperties.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1992468DF63005070E7 /* EXIFProperties.swift */; };
 		ED82F21D2468DF64005070E7 /* CloudKitKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F19A2468DF63005070E7 /* CloudKitKeys.swift */; };
 		ED82F21F2468DF64005070E7 /* CAAnimationGroup+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F19D2468DF63005070E7 /* CAAnimationGroup+Extensions.swift */; };
@@ -84,6 +86,7 @@
 		ED82F24F2468DF64005070E7 /* TextOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1D82468DF64005070E7 /* TextOverlayView.swift */; };
 		ED82F2502468DF64005070E7 /* IndeterminateProgressView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1D92468DF64005070E7 /* IndeterminateProgressView.swift */; };
 		ED82F2512468DF64005070E7 /* MusicPlaybackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1DA2468DF64005070E7 /* MusicPlaybackView.swift */; };
+		CAC6887F92A7CA65E05AA552 /* SpotifyMusicView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65B7088DDA3E989A9B1560EA /* SpotifyMusicView.swift */; };
 		ED82F2522468DF64005070E7 /* RecordProgressView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1DB2468DF64005070E7 /* RecordProgressView.swift */; };
 		ED82F2532468DF64005070E7 /* DrawingToolsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1DC2468DF64005070E7 /* DrawingToolsView.swift */; };
 		ED82F2542468DF64005070E7 /* SearchContactsViewController+UISearchControllerDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1DE2468DF64005070E7 /* SearchContactsViewController+UISearchControllerDelegate.swift */; };
@@ -120,6 +123,7 @@
 		ED82F2702468DF64005070E7 /* MyGroupsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2062468DF64005070E7 /* MyGroupsViewController.swift */; };
 		ED82F2712468DF64005070E7 /* MyGorupsCollectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2082468DF64005070E7 /* MyGorupsCollectionView.swift */; };
 		ED82F2722468DF64005070E7 /* MenuModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F20A2468DF64005070E7 /* MenuModels.swift */; };
+		8F2C52B64F2ED25133D5AEE5 /* MusicSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FB6524CEE84602DF8BDD962 /* MusicSettingsViewController.swift */; };
 		ED82F2732468DF64005070E7 /* MenuViewController+UITableViewDataSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F20B2468DF64005070E7 /* MenuViewController+UITableViewDataSource.swift */; };
 		ED82F2742468DF64005070E7 /* MenuViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F20C2468DF64005070E7 /* MenuViewController.swift */; };
 		ED82F2752468DF64005070E7 /* MenuViewController+UITableViewDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F20D2468DF64005070E7 /* MenuViewController+UITableViewDelegate.swift */; };
@@ -170,6 +174,8 @@
 		ED82F1962468DF63005070E7 /* CKContainer+PKI.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CKContainer+PKI.swift"; sourceTree = "<group>"; };
 		C47E663558EB4791860138B6 /* PhotoLibraryAsset.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PhotoLibraryAsset.swift; sourceTree = "<group>"; };
 		ED82F1982468DF63005070E7 /* PlaybackMetadata.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PlaybackMetadata.swift; sourceTree = "<group>"; };
+		F547F797F6CD248D2D40BFC2 /* SpotifyClient.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotifyClient.swift; sourceTree = "<group>"; };
+		E74DA889E24AF9438F65A4DD /* MusicProvider.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MusicProvider.swift; sourceTree = "<group>"; };
 		ED82F1992468DF63005070E7 /* EXIFProperties.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EXIFProperties.swift; sourceTree = "<group>"; };
 		ED82F19A2468DF63005070E7 /* CloudKitKeys.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CloudKitKeys.swift; sourceTree = "<group>"; };
 		ED82F19D2468DF63005070E7 /* CAAnimationGroup+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CAAnimationGroup+Extensions.swift"; sourceTree = "<group>"; };
@@ -223,6 +229,7 @@
 		ED82F1D82468DF64005070E7 /* TextOverlayView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = TextOverlayView.swift; sourceTree = "<group>"; };
 		ED82F1D92468DF64005070E7 /* IndeterminateProgressView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = IndeterminateProgressView.swift; sourceTree = "<group>"; };
 		ED82F1DA2468DF64005070E7 /* MusicPlaybackView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MusicPlaybackView.swift; sourceTree = "<group>"; };
+		65B7088DDA3E989A9B1560EA /* SpotifyMusicView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotifyMusicView.swift; sourceTree = "<group>"; };
 		ED82F1DB2468DF64005070E7 /* RecordProgressView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RecordProgressView.swift; sourceTree = "<group>"; };
 		ED82F1DC2468DF64005070E7 /* DrawingToolsView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DrawingToolsView.swift; sourceTree = "<group>"; };
 		ED82F1DE2468DF64005070E7 /* SearchContactsViewController+UISearchControllerDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "SearchContactsViewController+UISearchControllerDelegate.swift"; sourceTree = "<group>"; };
@@ -259,6 +266,7 @@
 		ED82F2062468DF64005070E7 /* MyGroupsViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MyGroupsViewController.swift; sourceTree = "<group>"; };
 		ED82F2082468DF64005070E7 /* MyGorupsCollectionView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MyGorupsCollectionView.swift; sourceTree = "<group>"; };
 		ED82F20A2468DF64005070E7 /* MenuModels.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MenuModels.swift; sourceTree = "<group>"; };
+		0FB6524CEE84602DF8BDD962 /* MusicSettingsViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MusicSettingsViewController.swift; sourceTree = "<group>"; };
 		ED82F20B2468DF64005070E7 /* MenuViewController+UITableViewDataSource.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "MenuViewController+UITableViewDataSource.swift"; sourceTree = "<group>"; };
 		ED82F20C2468DF64005070E7 /* MenuViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MenuViewController.swift; sourceTree = "<group>"; };
 		ED82F20D2468DF64005070E7 /* MenuViewController+UITableViewDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "MenuViewController+UITableViewDelegate.swift"; sourceTree = "<group>"; };
@@ -432,6 +440,8 @@
 			children = (
 				C47E663558EB4791860138B6 /* PhotoLibraryAsset.swift */,
 				ED82F1982468DF63005070E7 /* PlaybackMetadata.swift */,
+				F547F797F6CD248D2D40BFC2 /* SpotifyClient.swift */,
+				E74DA889E24AF9438F65A4DD /* MusicProvider.swift */,
 				ED82F1992468DF63005070E7 /* EXIFProperties.swift */,
 				ED82F19A2468DF63005070E7 /* CloudKitKeys.swift */,
 			);
@@ -581,6 +591,7 @@
 				ED82F1D82468DF64005070E7 /* TextOverlayView.swift */,
 				ED82F1D92468DF64005070E7 /* IndeterminateProgressView.swift */,
 				ED82F1DA2468DF64005070E7 /* MusicPlaybackView.swift */,
+				65B7088DDA3E989A9B1560EA /* SpotifyMusicView.swift */,
 				ED82F1DB2468DF64005070E7 /* RecordProgressView.swift */,
 				ED82F1DC2468DF64005070E7 /* DrawingToolsView.swift */,
 			);
@@ -739,6 +750,7 @@
 			isa = PBXGroup;
 			children = (
 				ED82F20A2468DF64005070E7 /* MenuModels.swift */,
+				0FB6524CEE84602DF8BDD962 /* MusicSettingsViewController.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -858,6 +870,8 @@
 				ED82F2742468DF64005070E7 /* MenuViewController.swift in Sources */,
 				951B93D76E414AA39BE6A6C7 /* PhotoLibraryAsset.swift in Sources */,
 				ED82F21B2468DF64005070E7 /* PlaybackMetadata.swift in Sources */,
+				7A0E0673374EBB346A6EACBD /* SpotifyClient.swift in Sources */,
+				AE1596778001DAF0F4EB6763 /* MusicProvider.swift in Sources */,
 				ED82F26D2468DF64005070E7 /* GroupEditorViewController.swift in Sources */,
 				ED82F2442468DF64005070E7 /* ContactCollectionViewCell.swift in Sources */,
 				ED82F2392468DF64005070E7 /* AppDelegate.swift in Sources */,
@@ -921,7 +935,9 @@
 				ED82F2692468DF64005070E7 /* ResetKeysViewController.swift in Sources */,
 				ED82F26B2468DF64005070E7 /* MyGroupsViewController+UICollectionViewDelegate.swift in Sources */,
 				ED82F2512468DF64005070E7 /* MusicPlaybackView.swift in Sources */,
+				CAC6887F92A7CA65E05AA552 /* SpotifyMusicView.swift in Sources */,
 				ED82F2722468DF64005070E7 /* MenuModels.swift in Sources */,
+				8F2C52B64F2ED25133D5AEE5 /* MusicSettingsViewController.swift in Sources */,
 				ED82F21D2468DF64005070E7 /* CloudKitKeys.swift in Sources */,
 				ED82F2322468DF64005070E7 /* EmptyDataView.swift in Sources */,
 				ED82F21F2468DF64005070E7 /* CAAnimationGroup+Extensions.swift in Sources */,
@@ -1012,6 +1028,7 @@
 				);
 				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.joeblau.flashpaper;
+				SPOTIFY_CLIENT_ID = 1ddea407fc434d8c9262d50c5aa12cde;
 				SDKROOT = iphoneos;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
@@ -1151,6 +1168,7 @@
 				);
 				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.joeblau.flashpaper;
+				SPOTIFY_CLIENT_ID = 1ddea407fc434d8c9262d50c5aa12cde;
 				SDKROOT = iphoneos;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;

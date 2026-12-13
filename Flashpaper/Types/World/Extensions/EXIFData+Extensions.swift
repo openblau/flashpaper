@@ -208,6 +208,11 @@ nonisolated struct MovieMetadataSnapshot: Sendable {
     let avatarData: Data?
     let music: MusicMetadataSnapshot?
 
+    var syncsAppleMusic: Bool {
+        guard let music else { return false }
+        return music.songId?.hasPrefix("spotify:") != true
+    }
+
     var items: [AVMetadataItem] {
         [AVMetadataItem].movieMetadata(group: group, author: author, address: address, location: location,
                                        date: date, avatarData: avatarData, music: music)
@@ -221,7 +226,9 @@ nonisolated struct MovieMetadataSnapshot: Sendable {
         let avatarData = UserDefaults.standard.data(forKey: Constant.currentUserAvatar)
 
         var music: MusicMetadataSnapshot?
-        if Current.musicSyncSubject.value,
+        if Current.musicSyncSubject.value, let track = MusicProvider.attachedSpotify {
+            music = track.metadata
+        } else if MusicProvider.syncsAppleMusic,
            let nowPlaying = MPMusicPlayerController.systemMusicPlayer.nowPlayingItem {
             music = MusicMetadataSnapshot(
                 coverArtData: nowPlaying.artwork?.image(at: CGSize(width: 128, height: 128))?.pngData(),
@@ -271,7 +278,12 @@ extension Array where Element: AVMetadataItem {
 
         let title = await firstStringValue(for: [.iTunesMetadataSongName])
         let artist = await firstStringValue(for: [.iTunesMetadataArtist])
-        let songId = await firstStringValue(for: [.iTunesMetadataSongID])
+        let contentID = await firstStringValue(for: [.quickTimeMetadataContentIdentifier])
+        let songId = if let contentID, contentID.hasPrefix("spotify:") {
+            contentID
+        } else {
+            await firstStringValue(for: [.iTunesMetadataSongID])
+        }
 
         return PlaybackMetadata(
             group: group,
@@ -336,7 +348,9 @@ extension Array where Element: AVMetadataItem {
                 metadata.append(makeItem(identifier: .iTunesMetadataArtist, value: artist as NSString))
             }
             if let songId = music.songId, !songId.isEmpty {
-                metadata.append(makeItem(identifier: .iTunesMetadataSongID, value: songId as NSString))
+                // Apple catalog IDs are numeric. Preserve a Spotify URI as UTF-8 QuickTime metadata.
+                let key: AVMetadataIdentifier = songId.hasPrefix("spotify:") ? .quickTimeMetadataContentIdentifier : .iTunesMetadataSongID
+                metadata.append(makeItem(identifier: key, value: songId as NSString))
             }
         }
 

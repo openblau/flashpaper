@@ -23,6 +23,7 @@ final class MenuViewController: UIViewController {
         SectionItem(menuItems: [
             MenuItem(systemName: "square.and.arrow.down", titleText: L10n.titleAutoSave, subtitleText: L10n.subtitleAutoAve),
             MenuItem(systemName: "hand.draw", titleText: L10n.titleVisualizer, subtitleText: L10n.subtitleVisualizer),
+            MenuItem(systemName: "music.note", titleText: "Music"),
         ]),
         SectionItem(menuItems: [
             MenuItem(systemName: "gear", titleText: L10n.titleSettings, subtitleText: L10n.subtitleSettings),
@@ -77,7 +78,7 @@ final class MenuViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        tableView.reloadRows(at: [IndexPath(row: 0, section: 0), IndexPath(row: 1, section: 4)], with: .none)
+        tableView.reloadRows(at: [IndexPath(row: 0, section: 0), IndexPath(row: 2, section: 2), IndexPath(row: 1, section: 4)], with: .none)
     }
 
     // MARK: - Actions

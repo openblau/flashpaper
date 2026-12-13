@@ -1,0 +1,274 @@
+// SpotifyClient.swift
+// Copyright (c) 2026 Flashpaper, LLC
+
+import AuthenticationServices
+import CryptoKit
+import UIKit
+
+nonisolated enum SpotifyError: LocalizedError {
+    case signIn, unavailable, restricted, noDevice, busy, invalidLink
+
+    var errorDescription: String? {
+        switch self {
+        case .signIn: "Connect Spotify in Menu → Music."
+        case .unavailable: "Couldn’t reach Spotify. Try again."
+        case .restricted: "Spotify didn’t allow this action. Check app access and Premium."
+        case .noDevice: "Start a song in Spotify first."
+        case .busy: "Spotify is busy. Try again in a moment."
+        case .invalidLink: "Copy a song link from Spotify and try again."
+        }
+    }
+}
+
+nonisolated struct SpotifyAuthorization {
+    static let scheme = "com.joeblau.flashpaper.spotify"
+    static let redirect = scheme + "://callback"
+    let clientID: String
+    let state = UUID().uuidString
+    let verifier = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
+
+    static func challenge(for verifier: String) -> String {
+        Data(SHA256.hash(data: Data(verifier.utf8))).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    var url: URL {
+        var parts = URLComponents(string: "https://accounts.spotify.com/authorize")!
+        parts.queryItems = [
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "redirect_uri", value: Self.redirect),
+            URLQueryItem(name: "scope", value: "user-read-playback-state user-modify-playback-state"),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "code_challenge", value: Self.challenge(for: verifier))
+        ]
+        return parts.url!
+    }
+
+    func code(from callback: URL) throws -> String {
+        guard var parts = URLComponents(url: callback, resolvingAgainstBaseURL: false) else { throw SpotifyError.signIn }
+        let items = parts.queryItems ?? []
+        parts.query = nil
+        let codes = items.filter { $0.name == "code" }
+        guard parts.string == Self.redirect, items.filter({ $0.name == "state" }).map(\.value) == [state],
+              !items.contains(where: { $0.name == "error" }), codes.count == 1,
+              let code = codes.first?.value, !code.isEmpty else { throw SpotifyError.signIn }
+        return code
+    }
+
+    static func tokenRequest(_ fields: [String: String]) -> URLRequest {
+        var request = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var body = URLComponents()
+        body.queryItems = fields.map { URLQueryItem(name: $0.key, value: $0.value) }
+        request.httpBody = body.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
+        return request
+    }
+}
+
+private nonisolated struct SpotifyRefreshToken: GenericPasswordConvertible {
+    let rawRepresentation: Data
+    init<D: ContiguousBytes>(rawRepresentation: D) {
+        self.rawRepresentation = rawRepresentation.withUnsafeBytes { Data($0) }
+    }
+    var value: String { String(decoding: rawRepresentation, as: UTF8.self) }
+}
+
+nonisolated struct SpotifyPlayback: Decodable {
+    struct Device: Decodable {
+        let is_private_session: Bool?
+        let is_restricted: Bool?
+    }
+    struct Item: Decodable {
+        struct Artist: Decodable { let name: String }
+        struct Album: Decodable {
+            struct Cover: Decodable { let url: URL }
+            let images: [Cover]
+        }
+        let id: String?
+        let name: String
+        let type: String
+        let duration_ms: Int
+        let artists: [Artist]?
+        let album: Album?
+    }
+    let device: Device?
+    let item: Item?
+    let progress_ms: Int?
+    let is_playing: Bool
+
+    var track: SpotifyTrack? {
+        guard device?.is_private_session != true, let item, item.type == "track",
+              let id = item.id.flatMap(SpotifyTrackID.init(_:)) else { return nil }
+        let images = item.album?.images ?? []
+        let artist = item.artists?.map(\.name).joined(separator: ", ")
+        return SpotifyTrack(id: id, title: item.name, artist: artist,
+                            artworkURL: images.dropFirst().first?.url ?? images.first?.url)
+    }
+}
+
+private final class SpotifyPresentation: NSObject, ASWebAuthenticationPresentationContextProviding {
+    let window: UIWindow
+    init(_ window: UIWindow) { self.window = window }
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { window }
+}
+
+final class SpotifyClient {
+    static let shared = SpotifyClient()
+
+    enum Command {
+        case play, pause, seek(Int)
+        var path: String {
+            switch self {
+            case .play: "play"
+            case .pause: "pause"
+            case let .seek(ms): "seek?position_ms=\(max(0, ms))"
+            }
+        }
+    }
+
+    private struct Token: Decodable {
+        let access_token: String
+        let expires_in: Int
+        let refresh_token: String?
+    }
+
+    private let session: URLSession
+    private let clientID: String
+    private let store = GenericPasswordStore()
+    private var key: String { "com.joeblau.flashpaper.spotify.refresh." + clientID }
+    private var refresh: String?
+    private var access: (token: String, expires: Date)?
+    private var login: ASWebAuthenticationSession?
+    private var generation = 0
+    private var retryAfter = Date.distantPast
+    var isConfigured: Bool { clientID.count == 32 && clientID.allSatisfy(\.isHexDigit) }
+    var isConnected: Bool { isConfigured && refresh != nil }
+
+    init(clientID: String = Bundle.main.object(forInfoDictionaryKey: "SpotifyClientID") as? String ?? "",
+         configuration: URLSessionConfiguration = .ephemeral) {
+        self.clientID = clientID
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 18
+        session = URLSession(configuration: configuration)
+        if isConfigured {
+            let stored: SpotifyRefreshToken? = try? store.readKey(account: key)
+            refresh = stored?.value
+        }
+    }
+
+    func connect(from window: UIWindow) async throws {
+        guard isConfigured, login == nil else { throw SpotifyError.signIn }
+        let auth = SpotifyAuthorization(clientID: clientID)
+        let current = generation
+        let presentation = SpotifyPresentation(window)
+        defer {
+            login = nil
+            withExtendedLifetime(presentation) {}
+        }
+        let callback: URL = try await withCheckedThrowingContinuation { continuation in
+            let web = ASWebAuthenticationSession(url: auth.url, callback: .customScheme(SpotifyAuthorization.scheme)) { url, error in
+                if let url { continuation.resume(returning: url) }
+                else { continuation.resume(throwing: error ?? SpotifyError.signIn) }
+            }
+            login = web
+            web.presentationContextProvider = presentation
+            if !web.start() { continuation.resume(throwing: SpotifyError.signIn) }
+        }
+        try await exchange(["grant_type": "authorization_code", "code": try auth.code(from: callback),
+                            "redirect_uri": SpotifyAuthorization.redirect, "code_verifier": auth.verifier],
+                           generation: current)
+    }
+
+    func disconnect() throws {
+        generation += 1
+        login?.cancel()
+        refresh = nil
+        access = nil
+        if MusicProvider.attachedSpotify != nil { MusicProvider.clearAttachment() }
+        try store.deleteKey(account: key)
+    }
+
+    private func exchange(_ fields: [String: String], generation: Int) async throws {
+        var fields = fields
+        fields["client_id"] = clientID
+        let (data, response) = try await session.data(for: SpotifyAuthorization.tokenRequest(fields))
+        guard self.generation == generation else { throw CancellationError() }
+        let status = (response as? HTTPURLResponse)?.statusCode
+        guard status == 200 else {
+            if status == 400, fields["grant_type"] == "refresh_token" { try disconnect() }
+            throw SpotifyError.signIn
+        }
+        let token = try JSONDecoder().decode(Token.self, from: data)
+        if let rotated = token.refresh_token {
+            try store.storeKey(SpotifyRefreshToken(rawRepresentation: Data(rotated.utf8)), account: key)
+            refresh = rotated
+        }
+        guard refresh != nil else { throw SpotifyError.signIn }
+        access = (token.access_token, Date().addingTimeInterval(TimeInterval(token.expires_in) - 60))
+    }
+
+    private func player(_ command: Command? = nil, retry: Bool = true) async throws -> Data? {
+        guard let refresh else { throw SpotifyError.signIn }
+        guard retryAfter <= Date() else { throw SpotifyError.busy }
+        let current = generation
+        if (access?.expires ?? .distantPast) <= Date() {
+            try await exchange(["grant_type": "refresh_token", "refresh_token": refresh], generation: current)
+        }
+        guard let access else { throw SpotifyError.signIn }
+        let suffix = command.map { "/" + $0.path } ?? ""
+        var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player" + suffix)!)
+        request.httpMethod = command == nil ? "GET" : "PUT"
+        request.setValue("Bearer " + access.token, forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        guard current == generation else { throw CancellationError() }
+        guard let http = response as? HTTPURLResponse else { throw SpotifyError.unavailable }
+        switch http.statusCode {
+        case 200...299: return data.isEmpty ? nil : data
+        case 401 where retry:
+            self.access = nil
+            return try await player(command, retry: false)
+        case 401: throw SpotifyError.signIn
+        case 403: throw SpotifyError.restricted
+        case 404: throw SpotifyError.noDevice
+        case 429:
+            retryAfter = Date().addingTimeInterval(TimeInterval(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 30)
+            throw SpotifyError.busy
+        default: throw SpotifyError.unavailable
+        }
+    }
+
+    func playback() async throws -> SpotifyPlayback? {
+        let data = try await player()
+        return try data.map { try JSONDecoder().decode(SpotifyPlayback.self, from: $0) }
+    }
+
+    func send(_ command: Command) async throws {
+        _ = try await player(command)
+    }
+
+    // Spotify's public oEmbed endpoint supports song links without account access.
+    func preview(_ id: SpotifyTrackID) async throws -> SpotifyTrack {
+        struct Preview: Decodable {
+            let title: String
+            let thumbnail_url: URL?
+        }
+        var url = URLComponents(string: "https://open.spotify.com/oembed")!
+        url.queryItems = [URLQueryItem(name: "url", value: id.url.absoluteString)]
+        let (data, response) = try await session.data(from: url.url!)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SpotifyError.invalidLink }
+        let result = try JSONDecoder().decode(Preview.self, from: data)
+        return SpotifyTrack(id: id, title: result.title, artist: nil, artworkURL: result.thumbnail_url)
+    }
+
+    func artwork(for track: SpotifyTrack) async -> UIImage? {
+        guard let url = track.artworkURL, url.scheme == "https", let host = url.host,
+              host.hasSuffix(".scdn.co") || host.hasSuffix(".spotifycdn.com"),
+              let (data, _) = try? await session.data(from: url), data.count < 4_000_000 else { return nil }
+        return UIImage(data: data)
+    }
+}

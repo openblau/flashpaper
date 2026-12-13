@@ -40,6 +40,18 @@ extension MenuViewController: UITableViewDataSource {
                 enabled: UserDefaults.standard.bool(forKey: Constant.showVisualizer)
             )
             return cell
+        case IndexPath(row: 2, section: 2):
+            let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
+            let provider = MusicProvider.current
+            var content = UIListContentConfiguration.subtitleCell()
+            content.image = provider.icon
+            content.imageProperties.maximumSize = CGSize(width: 30, height: 30)
+            content.imageProperties.cornerRadius = provider == .appleMusic ? 7 : 0
+            content.text = "Music"
+            content.secondaryText = MusicProvider.preference == .automatic ? "Automatic · " + provider.title : provider.title
+            cell.contentConfiguration = content
+            cell.accessoryType = .disclosureIndicator
+            return cell
         case IndexPath(row: 0, section: 4):
             let cell = tableView.dequeueReusableCell(withIdentifier: MenuCellTableViewCell.id, for: indexPath)
             let menuItem = menuSections[indexPath.section].menuItems[indexPath.row]

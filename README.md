@@ -33,3 +33,13 @@ Before TestFlight distribution, verify these fields in development and [deploy t
 The default tests use local synthetic data. To run `VideoCloudTests`, add `FLASHPAPER_CLOUDKIT_TESTS` to the test target's active compilation conditions on a development build with iCloud. The test uses two synthetic recipient keys in a temporary private zone and removes that zone afterward.
 
 To check **Continue with iCloud** on a signed development device, enable `FLASHPAPER_SIGN_IN_TESTS` for the test target. The test signs in with the device’s iCloud account, creates its Flashpaper development profile if needed, and reads the profile back from CloudKit.
+
+## Music providers
+
+Choose **Menu → Music** to use Automatic, Apple Music, or Spotify. Automatic keeps a selected song in place. Otherwise it checks for active Apple Music playback, then tries a connected Spotify account. When Spotify is the only installed player, the panel also supports sharing by link without signing in.
+
+In the Spotify panel, paste a song link or turn on **Share Song** for the current track. Flashpaper stores the canonical Spotify track URI, title, and available artist in the video metadata. Photos omit music. Recipients can open the song in Spotify. Spotify transport controls operate the connected player independently of recording. Flashpaper never copies a Spotify stream into a movie.
+
+The project uses the public `SPOTIFY_CLIENT_ID` build setting and `com.joeblau.flashpaper.spotify://callback`. The app uses authorization code with PKCE, stores the refresh token in Keychain, and requests `user-read-playback-state` and `user-modify-playback-state`. Keep client secrets out of the app. Disconnect from **Menu → Music** to remove the local token.
+
+For live playback testing, check [Spotify’s access tiers](https://developer.spotify.com/documentation/web-api/concepts/access-tiers). Personal access requires Premium for the app owner and allows up to five additional accounts in User Management. Product distribution of the Web API integration requires Business access. The public [song link preview](https://developer.spotify.com/documentation/embeds/tutorials/using-the-oembed-api) works without a connected account.

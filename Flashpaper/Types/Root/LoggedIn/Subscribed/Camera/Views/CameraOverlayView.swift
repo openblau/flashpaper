@@ -324,7 +324,18 @@ final class CameraOverlayView: UIView {
             canvasView.tool = drawingTools.pen
             annotationTextView.inputView = drawingTools
         case .music:
-            annotationTextView.inputView = MusicPlaybackView(keyboardHeight: height)
+            if MusicProvider.current == .spotify {
+                let panel = SpotifyMusicView(keyboardHeight: height)
+                panel.onNoTrack = { [weak self, weak panel] in
+                    guard let self, let panel, self.annotationTextView.inputView === panel,
+                          MusicProvider.preference == .automatic, MusicProvider.hasAppleTrack else { return }
+                    self.annotationTextView.inputView = MusicPlaybackView(keyboardHeight: height)
+                    self.annotationTextView.reloadInputViews()
+                }
+                annotationTextView.inputView = panel
+            } else {
+                annotationTextView.inputView = MusicPlaybackView(keyboardHeight: height)
+            }
         case .keyboard, .none:
             annotationTextView.inputView = nil
         }

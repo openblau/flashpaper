@@ -7,9 +7,12 @@ nonisolated struct PlaybackSong: Equatable, Sendable {
     let title: String
     let artist: String?
     let catalogID: UInt64?
+    let spotifyID: SpotifyTrackID?
 
     init?(title: String?, artist: String?, songID: String?) {
         guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
+        spotifyID = songID.flatMap(SpotifyTrackID.init(link:))
+        if songID?.hasPrefix("spotify:") == true && spotifyID == nil { return nil }
         self.title = title
         let artist = artist?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.artist = artist?.isEmpty == false ? artist : nil
@@ -19,6 +22,7 @@ nonisolated struct PlaybackSong: Equatable, Sendable {
     }
 
     var musicURL: URL? {
+        if let spotifyID { return spotifyID.url }
         if let catalogID { return URL(string: "https://music.apple.com/song/\(catalogID)") }
         var url = URLComponents(string: "https://music.apple.com/search")
         let query = [title, artist].compactMap { $0 }.joined(separator: " ")
@@ -99,13 +103,17 @@ final class CurrentSongView: UIButton {
     }
 
     func configure(image: UIImage?, song: PlaybackSong) {
-        artworkView.contentMode = image == nil ? .center : .scaleAspectFill
-        artworkView.image = image ?? UIImage(systemName: "music.note")?.withTintColor(.white, renderingMode: .alwaysOriginal)
+        let spotify = song.spotifyID != nil
+        artworkView.contentMode = spotify ? .scaleAspectFit : (image == nil ? .center : .scaleAspectFill)
+        artworkView.backgroundColor = spotify ? .clear : UIColor.black.withAlphaComponent(0.22)
+        artworkView.image = spotify ? MusicProvider.spotify.icon
+            : image ?? UIImage(systemName: "music.note")?.withTintColor(.white, renderingMode: .alwaysOriginal)
         nameLabel.text = song.title
         artistLabel.text = song.artist
         artistLabel.isHidden = song.artist == nil
         accessibilityLabel = [song.title, song.artist].compactMap { $0 }.joined(separator: ", ")
-        accessibilityHint = song.catalogID == nil ? "Searches Apple Music" : "Opens the song in Apple Music"
+        accessibilityHint = spotify ? "Opens the song in Spotify"
+            : (song.catalogID == nil ? "Searches Apple Music" : "Opens the song in Apple Music")
         isHidden = false
     }
 }

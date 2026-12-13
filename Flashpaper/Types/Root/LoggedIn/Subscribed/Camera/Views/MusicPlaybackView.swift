@@ -188,9 +188,12 @@ final class MusicPlaybackView: CameraInputPanel {
                        UIColor.systemIndigo.withAlphaComponent(0.66).cgColor]
         card.layer.addSublayer(tint)
 
-        let note = UIImageView(image: UIImage(systemName: "music.note", withConfiguration:
-            UIImage.SymbolConfiguration(textStyle: .title2, scale: .medium)))
-        note.tintColor = .white
+        let note = UIImageView(image: MusicProvider.appleMusic.icon)
+        note.layer.cornerRadius = 7
+        note.layer.cornerCurve = .continuous
+        note.clipsToBounds = true
+        note.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        note.heightAnchor.constraint(equalTo: note.widthAnchor).isActive = true
         note.contentMode = .scaleAspectFit
         note.setContentHuggingPriority(.required, for: .horizontal)
         let heading = UILabel()

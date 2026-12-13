@@ -1905,7 +1905,12 @@ struct CameraFlipAnimationTests {
         while canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
-        let music = try #require(text.inputView as? MusicPlaybackView)
+        let music = try #require(text.inputView as? CameraInputPanel)
+        if MusicProvider.current == .spotify {
+            #expect(music is SpotifyMusicView)
+        } else {
+            #expect(music is MusicPlaybackView)
+        }
         #expect(music.frame.height == panel.frame.height)
         #expect(music.cornerConfiguration == panel.cornerConfiguration)
         #expect(music.cornerConfiguration == .uniformEdges(topRadius: .fixed(34), bottomRadius: .containerConcentric(minimum: 34)))
@@ -2453,6 +2458,213 @@ struct CameraFlipAnimationTests {
         }
         #expect(centers == [36, 100, 226, 290, 354])
         #expect(overlay.captureWatermarkImage() == nil)
+    }
+}
+
+private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let status: Int
+        let body: String
+        if url.absoluteString == "https://accounts.spotify.com/api/token", request.httpMethod == "POST" {
+            status = 200
+            body = #"{"access_token":"mock","expires_in":3600,"refresh_token":"rotated"}"#
+        } else if url.host == "open.spotify.com", url.path == "/oembed" {
+            status = 200
+            body = #"{"title":"Preview"}"#
+        } else if url.host == "api.spotify.com", request.value(forHTTPHeaderField: "Authorization") == "Bearer mock" {
+            switch (request.httpMethod, url.path, url.query) {
+            case ("GET", "/v1/me/player", nil):
+                status = 200
+                body = """
+                {"device":{"is_private_session":false,"is_restricted":false},"is_playing":true,"progress_ms":10000,
+                "item":{"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
+                "artists":[{"name":"Artist"}],"album":{"images":[]}}}
+                """
+            case ("PUT", "/v1/me/player/play", nil), ("PUT", "/v1/me/player/pause", nil),
+                 ("PUT", "/v1/me/player/seek", "position_ms=5000"):
+                status = 204
+                body = ""
+            default:
+                status = 403
+                body = ""
+            }
+        } else {
+            status = 400
+            body = ""
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !body.isEmpty { client?.urlProtocol(self, didLoad: Data(body.utf8)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@Suite("Spotify and music provider selection", .serialized)
+@MainActor
+struct SpotifyTests {
+    private let id = "11dFghVXANMlKmJXsNCbNl"
+
+    @Test func providerSelectionRespectsOverridesAndPlayback() {
+        func choose(_ selection: MusicProvider, apple: Bool, spotify: Bool, installed: Bool = true) -> MusicProvider {
+            selection.resolve(applePlaying: apple, spotifyConnected: spotify,
+                              appleInstalled: installed, spotifyInstalled: true)
+        }
+        #expect(choose(.automatic, apple: true, spotify: true) == .appleMusic)
+        #expect(choose(.automatic, apple: false, spotify: true) == .spotify)
+        #expect(choose(.automatic, apple: false, spotify: false) == .appleMusic)
+        #expect(choose(.automatic, apple: false, spotify: false, installed: false) == .spotify)
+        #expect(choose(.appleMusic, apple: false, spotify: true) == .appleMusic)
+        #expect(choose(.spotify, apple: true, spotify: false) == .spotify)
+        #expect(MusicProvider.appleMusic.icon != nil && MusicProvider.spotify.icon != nil)
+        #expect(SpotifyClient.shared.isConfigured)
+    }
+
+    @Test func refreshAndRemoteControlsUseOnlyTheConnectedAccount() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SpotifyFixtureProtocol.self]
+        let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        let store = GenericPasswordStore()
+        try store.storeKey(SymmetricKey(data: Data("fixture".utf8)), account: key)
+        defer { try? store.deleteKey(account: key) }
+        let client = SpotifyClient(clientID: clientID, configuration: config)
+        #expect(client.isConnected)
+        let playback = try await client.playback()
+        #expect(playback?.track?.artist == "Artist")
+        #expect(playback?.track?.id.value == id)
+        let rotated: SymmetricKey? = try store.readKey(account: key)
+        #expect(rotated?.rawRepresentation == Data("rotated".utf8))
+        try await client.send(.pause)
+        try await client.send(.seek(5000))
+        try await client.send(.play)
+        await #expect(throws: SpotifyError.restricted) { try await client.send(.seek(7000)) }
+        try client.disconnect()
+        #expect(!client.isConnected)
+        let deleted: SymmetricKey? = try store.readKey(account: key)
+        #expect(deleted == nil)
+        await #expect(throws: SpotifyError.signIn) { try await client.send(.pause) }
+    }
+
+    @Test func pastedURLsAndTextShareOnlyTheCanonicalTrack() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SpotifyFixtureProtocol.self]
+        let client = SpotifyClient(clientID: "", configuration: config)
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        defer {
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment) }
+            Current.musicSyncSubject.send(originalSync)
+        }
+        let link = "https://open.spotify.com/track/\(id)?si=ignored"
+        for source in [NSItemProvider(object: link as NSString), NSItemProvider(object: URL(string: link)! as NSURL)] {
+            MusicProvider.clearAttachment()
+            let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
+            panel.paste(itemProviders: [source])
+            let deadline = ContinuousClock.now + .seconds(2)
+            while MusicProvider.attachedSpotify?.title != "Preview", ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let song = try #require(MusicProvider.attachedSpotify)
+            #expect(song.title == "Preview")
+            #expect(song.metadata.songId == "spotify:track:\(id)")
+            let toggle = try #require(panel.descendant(UISwitch.self, label: "Share Spotify song"))
+            #expect(toggle.isEnabled && toggle.isOn)
+            toggle.isOn = false
+            toggle.sendActions(for: .valueChanged)
+            #expect(MusicProvider.attachedSpotify == nil && !Current.musicSyncSubject.value)
+        }
+    }
+
+    @Test func onlySpotifyTrackLinksAreAccepted() throws {
+        let track = try #require(SpotifyTrackID(id))
+        for link in ["spotify:track:\(id)", "https://open.spotify.com/track/\(id)?si=ignored",
+                     "https://open.spotify.com/intl-es/track/\(id)"] {
+            #expect(SpotifyTrackID(link: link) == track)
+        }
+        for link in ["spotify:track:1", "spotify:track:\(id)/", "https://open.spotify.com/artist/\(id)",
+                     "https://open.spotify.com@evil.example/track/\(id)", "https://open.spotify.com.evil.example/track/\(id)"] {
+            #expect(SpotifyTrackID(link: link) == nil)
+        }
+        #expect(PlaybackSong(title: "Song", artist: nil, songID: "spotify:track:invalid") == nil)
+    }
+
+    @Test func spotifySignInVerifiesTheCallbackAndPKCE() throws {
+        let challenge = SpotifyAuthorization.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        #expect(challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+        let auth = SpotifyAuthorization(clientID: "public-client")
+        let redirect = SpotifyAuthorization.redirect
+        let valid = try #require(URL(string: "\(redirect)?state=\(auth.state)&code=valid"))
+        #expect(try auth.code(from: valid) == "valid")
+        for link in ["\(redirect)?state=invalid&code=valid", "\(redirect)?state=\(auth.state)&error=access_denied",
+                     "\(redirect)/different?state=\(auth.state)&code=valid"] {
+            let callback = try #require(URL(string: link))
+            #expect(throws: SpotifyError.self) { try auth.code(from: callback) }
+        }
+        let request = SpotifyAuthorization.tokenRequest(["code": "test+code&more"])
+        #expect(request.httpBody == Data("code=test%2Bcode%26more".utf8))
+    }
+
+    @Test func privateListeningAndNonMusicAreExcluded() throws {
+        func track(_ kind: String, hidden: Bool) throws -> SpotifyTrack? {
+            let response = """
+            {"device":{"is_private_session":\(hidden),"is_restricted":false},"is_playing":true,"progress_ms":5000,
+            "item":{"id":"\(id)","name":"Example","duration_ms":180000,"type":"\(kind)",
+            "artists":[{"name":"One"},{"name":"Two"}],"album":{"images":[]}}}
+            """
+            return try JSONDecoder().decode(SpotifyPlayback.self, from: Data(response.utf8)).track
+        }
+        #expect(try track("track", hidden: false)?.artist == "One, Two")
+        #expect(try track("track", hidden: true) == nil)
+        #expect(try track("episode", hidden: false) == nil)
+    }
+
+    @Test func songLinkSurvivesMovieExportWithoutStartingAppleMusic() async throws {
+        let track = SpotifyTrack(id: try #require(SpotifyTrackID(id)), title: "Example", artist: "Artist", artworkURL: nil)
+        let original = MusicProvider.preference
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let movie: MovieMetadataSnapshot
+        do {
+            defer {
+                MusicProvider.preference = original
+                if let attachment { MusicProvider.attach(attachment) }
+                Current.musicSyncSubject.send(originalSync)
+            }
+            MusicProvider.preference = .spotify
+            MusicProvider.attach(track)
+            movie = MovieMetadataSnapshot.capture(group: "Example")
+            #expect(movie.music?.clip == nil && !movie.syncsAppleMusic)
+            #expect(!MusicProvider.syncsAppleMusic)
+            MusicProvider.preference = .appleMusic
+            #expect(!Current.musicSyncSubject.value && MusicProvider.attachedSpotify == nil)
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try await writeSyntheticPortraitMovie(to: file, metadata: movie.items)
+        let items = try await AVURLAsset(url: file).load(.metadata)
+        let parsed = await items.loadPlaybackMetadata()
+        #expect(parsed.songId == track.id.uri)
+        #expect(parsed.title == track.title && parsed.artist == track.artist)
+        let song = try #require(PlaybackSong(title: parsed.title, artist: parsed.artist, songID: parsed.songId))
+        #expect(song.musicURL == track.id.url)
+    }
+
+    @Test func spotifyCardUsesKeyboardHeightAndExplicitSharing() throws {
+        let panel = SpotifyMusicView(keyboardHeight: 328, client: SpotifyClient(clientID: ""))
+        panel.frame.size.width = 375
+        panel.layoutIfNeeded()
+        #expect(panel.bounds.height == 328)
+        let toggle = try #require(panel.descendant(UISwitch.self, label: "Share Spotify song"))
+        #expect(!toggle.isOn && !toggle.isEnabled)
+        #expect(panel.descendant(UIPasteControl.self) != nil)
+        panel.pasteLink("https://wrong.example/track/\(id)")
+        #expect(!toggle.isOn)
     }
 }
 
