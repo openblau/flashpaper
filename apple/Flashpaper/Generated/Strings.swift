@@ -57,8 +57,20 @@ nonisolated internal enum L10n {
   internal static func keyByteCount(_ p1: Int) -> String {
     return L10n.tr("Localizable", "key_byte_count", p1)
   }
+  /// Share map location with groups?
+  internal static let locationPromptTitle = L10n.tr("Localizable", "location_prompt_title")
+  /// Share Location
+  internal static let locationShare = L10n.tr("Localizable", "location_share")
+  /// Groups you choose can see a map pin and address for where you took each photo or video.
+  internal static let locationSharingDetail = L10n.tr("Localizable", "location_sharing_detail")
   /// Member
   internal static let memberGroups = L10n.tr("Localizable", "member_groups")
+  /// Share motion activity with groups?
+  internal static let motionPromptTitle = L10n.tr("Localizable", "motion_prompt_title")
+  /// Share Activity
+  internal static let motionShare = L10n.tr("Localizable", "motion_share")
+  /// Groups you choose can see your activity, such as walking, running, or cycling, when you take a photo or video.
+  internal static let motionSharingDetail = L10n.tr("Localizable", "motion_sharing_detail")
   /// Allow Camera
   internal static let onboardingAllowCamera = L10n.tr("Localizable", "onboarding_allow_camera")
   /// Allow Location
@@ -111,6 +123,10 @@ nonisolated internal enum L10n {
   internal static let purchasing = L10n.tr("Localizable", "purchasing")
   /// Restored
   internal static let restored = L10n.tr("Localizable", "restored")
+  /// To finish, allow location access for Flashpaper in iOS Settings.
+  internal static let sensorLocationSettings = L10n.tr("Localizable", "sensor_location_settings")
+  /// To finish, allow Motion & Fitness access for Flashpaper in iOS Settings.
+  internal static let sensorMotionSettings = L10n.tr("Localizable", "sensor_motion_settings")
   /// Reset public and private keys
   internal static let subtilteResetKeys = L10n.tr("Localizable", "subtilte_reset_keys")
   /// Automatically save sent taps

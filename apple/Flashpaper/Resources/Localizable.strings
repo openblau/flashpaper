@@ -17,6 +17,12 @@
 "error_no_app_store_receipt" = "No App Store receipt.";
 "failed" = "Failed";
 "key_byte_count" = "Key representation contains %d bytes.";
+"location_prompt_title" = "Share map location with groups?";
+"location_share" = "Share Location";
+"location_sharing_detail" = "Groups you choose can see a map pin and address for where you took each photo or video.";
+"motion_prompt_title" = "Share motion activity with groups?";
+"motion_share" = "Share Activity";
+"motion_sharing_detail" = "Groups you choose can see your activity, such as walking, running, or cycling, when you take a photo or video.";
 "onboarding_allow_camera" = "Allow Camera";
 "onboarding_allow_location" = "Allow Location";
 "onboarding_allow_microphone" = "Allow Microphone";
@@ -40,6 +46,8 @@
 "purchased" = "Purchased";
 "purchasing" = "Purchasing";
 "restored" = "Restored";
+"sensor_location_settings" = "To finish, allow location access for Flashpaper in iOS Settings.";
+"sensor_motion_settings" = "To finish, allow Motion & Fitness access for Flashpaper in iOS Settings.";
 "subtilte_reset_keys" = "Reset public and private keys";
 "subtitle_auto_ave" = "Automatically save sent taps";
 "subtitle_music_playback" = "Play song from current position when video starts";

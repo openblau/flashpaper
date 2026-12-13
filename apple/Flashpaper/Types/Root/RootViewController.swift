@@ -203,14 +203,10 @@ final class RootViewController: UIViewController {
             secondaryButtonText: L10n.onboardingNotNow,
             valueAction: { [weak self] page in
                 guard let self, page.presentedViewController == nil else { return }
-                let alert = UIAlertController(title: L10n.weatherPromptTitle,
-                                              message: L10n.weatherSharingDetail, preferredStyle: .alert)
-                alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { [weak self] _ in
-                    self?.finishWeather(false)
-                })
-                alert.addAction(UIAlertAction(title: L10n.weatherShare, style: .default) { [weak self] _ in
-                    self?.requestWeatherAccess()
-                })
+                let alert = SensorSharingPrompt.weather.alert { [weak self] approved in
+                    if approved { self?.requestWeatherAccess() }
+                    else { self?.finishWeather(false) }
+                }
                 page.present(alert, animated: true)
             },
             secondaryAction: { [weak self] _ in self?.finishWeather(false) }

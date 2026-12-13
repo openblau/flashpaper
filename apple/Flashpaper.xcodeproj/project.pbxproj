@@ -93,6 +93,7 @@
 		BB49A6B6D4484303B39D0AB2 /* GroupSensorControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6124BF7C34F348858F7057B9 /* GroupSensorControls.swift */; };
 		ED82F24C2468DF64005070E7 /* CameraEditorBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1D52468DF64005070E7 /* CameraEditorBar.swift */; };
 		ED82F24D2468DF64005070E7 /* CameraPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1D62468DF64005070E7 /* CameraPreviewView.swift */; };
+		75BC46AF6BB1499982F4E6BD /* CaptureFlight.swift in Sources */ = {isa = PBXBuildFile; fileRef = E48C195E2717401B828CE883 /* CaptureFlight.swift */; };
 		ED82F24E2468DF64005070E7 /* ContactsCollectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1D72468DF64005070E7 /* ContactsCollectionView.swift */; };
 		ED82F24F2468DF64005070E7 /* TextOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1D82468DF64005070E7 /* TextOverlayView.swift */; };
 		ED82F2502468DF64005070E7 /* IndeterminateProgressView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1D92468DF64005070E7 /* IndeterminateProgressView.swift */; };
@@ -301,6 +302,7 @@
 		6124BF7C34F348858F7057B9 /* GroupSensorControls.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = GroupSensorControls.swift; sourceTree = "<group>"; };
 		ED82F1D52468DF64005070E7 /* CameraEditorBar.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CameraEditorBar.swift; sourceTree = "<group>"; };
 		ED82F1D62468DF64005070E7 /* CameraPreviewView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CameraPreviewView.swift; sourceTree = "<group>"; };
+		E48C195E2717401B828CE883 /* CaptureFlight.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CaptureFlight.swift; sourceTree = "<group>"; };
 		ED82F1D72468DF64005070E7 /* ContactsCollectionView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ContactsCollectionView.swift; sourceTree = "<group>"; };
 		ED82F1D82468DF64005070E7 /* TextOverlayView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = TextOverlayView.swift; sourceTree = "<group>"; };
 		ED82F1D92468DF64005070E7 /* IndeterminateProgressView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = IndeterminateProgressView.swift; sourceTree = "<group>"; };
@@ -702,6 +704,7 @@
 				6124BF7C34F348858F7057B9 /* GroupSensorControls.swift */,
 				ED82F1D52468DF64005070E7 /* CameraEditorBar.swift */,
 				ED82F1D62468DF64005070E7 /* CameraPreviewView.swift */,
+				E48C195E2717401B828CE883 /* CaptureFlight.swift */,
 				ED82F1D72468DF64005070E7 /* ContactsCollectionView.swift */,
 				ED82F1D82468DF64005070E7 /* TextOverlayView.swift */,
 				ED82F1D92468DF64005070E7 /* IndeterminateProgressView.swift */,
@@ -1151,6 +1154,7 @@
 				BB49A6B6D4484303B39D0AB2 /* GroupSensorControls.swift in Sources */,
 				ED82F2642468DF64005070E7 /* SavedTapsViewController.swift in Sources */,
 				ED82F24D2468DF64005070E7 /* CameraPreviewView.swift in Sources */,
+				75BC46AF6BB1499982F4E6BD /* CaptureFlight.swift in Sources */,
 				ED82F25B2468DF64005070E7 /* SearchContactsViewControllerDiffableDataSource.swift in Sources */,
 				ED82F24E2468DF64005070E7 /* ContactsCollectionView.swift in Sources */,
 				ED82F2332468DF64005070E7 /* Reachability.swift in Sources */,

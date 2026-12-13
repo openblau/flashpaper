@@ -58,7 +58,7 @@ The camera takes a snapshot of the destination’s settings when it captures a p
 
 ### Weather at capture
 
-Choose **Set Up Weather → Share Weather** during onboarding, or enable **Local Weather** in **Menu → Sensors**. The camera’s cloud and sun button toggles weather for the chosen group immediately. The icon turns green when weather sharing is on for at least one group. **Menu → Sensors** can pause map location, motion or weather for every group without clearing the group choices. Weather requires iOS location access even when map sharing is off.
+Choose **Set Up Weather → Share Weather** during onboarding, or turn on **Local Weather** in **Menu → Sensors** and confirm **Share Weather**. Flashpaper asks before sharing your approximate area even if iOS already allows location access. The camera’s cloud and sun button toggles weather for the chosen group immediately. The icon turns green when weather sharing is on for at least one group. **Menu → Sensors** can pause map location, motion or weather for every group without clearing the group choices. Weather requires iOS location access even when map sharing is off.
 
 When weather is on, Flashpaper sends the approximate area (a grid cell about 11 km across) in photo EXIF and QuickTime metadata. The area can be recovered from a saved file. Only the separate map control includes a GPS pin and address. A group with weather enabled gets no weather tag if the camera lacks a recent location. The Messages extension never adds this tag.
 

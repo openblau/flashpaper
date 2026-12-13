@@ -188,6 +188,7 @@ final class CameraViewController: UIViewController {
 
     // Photo & Video
     private let cameraSession = CameraSessionController()
+    let captureFlight = CaptureFlight()
     private var backgroundSends = [UUID: UIBackgroundTaskIdentifier]()
 
     isolated deinit {
@@ -346,6 +347,7 @@ final class CameraViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        captureFlight.cancel()
         previewView.setSensorsActive(false)
         guard playbackViewController == nil else { return }
         inboxSyncTask?.cancel()
@@ -363,6 +365,7 @@ final class CameraViewController: UIViewController {
             contactPageControl.currentPage = Int((grid.contentOffset.x / grid.bounds.width).rounded())
             return
         }
+        captureFlight.cancel()
         let x = CGFloat(contactPageControl.currentPage) * grid.bounds.width
         let animate = contactPageControl.interactionState != .continuous && !UIAccessibility.isReduceMotionEnabled
         grid.setContentOffset(CGPoint(x: x, y: grid.contentOffset.y), animated: animate)
@@ -454,6 +457,7 @@ final class CameraViewController: UIViewController {
     }
 
     private func finishSend(_ id: UUID) {
+        captureFlight.cancel(id)
         if let unsent = sendStateMachine.finish(id) {
             CKContainer.flashpaper.cleanUpAssetFiles(for: unsent.records)
         }
@@ -461,7 +465,13 @@ final class CameraViewController: UIViewController {
         endBackgroundSend(id)
     }
 
+    func animateCapture(_ still: CaptureStill, watermark: UIImage?, recipient: CKRecord.ID, sendID: UUID) {
+        captureFlight.show(still, watermark: watermark, to: recipient, for: sendID,
+                           from: previewView, in: contactsCollectionView)
+    }
+
     func startCancelCountdown(for sendID: UUID) {
+        captureFlight.begin(sendID)
         let window = CancelSendWindow(sendID: sendID)
         sendStateMachine.begin(window)
         updateSendProgress()
@@ -667,6 +677,10 @@ extension CameraViewController: ViewBootstrappable {
     }
 
     func configureStreams() {
+        NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
+            .sink { [weak self] _ in self?.captureFlight.cancel() }
+            .store(in: &cancellables)
+
         NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification, object: cameraSession.session)
             .merge(with: NotificationCenter.default.publisher(for: AVCaptureSession.runtimeErrorNotification, object: cameraSession.session))
             .receive(on: DispatchQueue.main)
@@ -754,6 +768,7 @@ extension CameraViewController: ViewBootstrappable {
                 self.zoomInOutPan.isEnabled = allowCameraZoom
                 self.zoomPinch.isEnabled = allowCameraZoom
                 self.editorBar.show(editState)
+                if editState != .none { self.captureFlight.cancel() }
                 self.contactsCollectionView.isHidden = editState != .none
                 self.updatePageControlVisibility()
             }
@@ -794,6 +809,7 @@ extension CameraViewController: ViewBootstrappable {
                     self.startCancelCountdown(for: sendID)
                 case .captureVideoStart:
                     guard self.recording == nil else { return }
+                    self.captureFlight.cancel()
                     let sendID = UUID()
                     self.contactsCollectionView.isScrollEnabled = false
 
@@ -814,7 +830,13 @@ extension CameraViewController: ViewBootstrappable {
                     } else {
                         musicStartHostTime = nil
                     }
-                    self.cameraSession.startRecording(url: url, metadata: { metadata.items }, startAtHostTime: musicStartHostTime) { [weak self] result in
+                    self.cameraSession.startRecording(
+                        url: url, metadata: { metadata.items }, startAtHostTime: musicStartHostTime,
+                        onLastFrame: { [weak self, recipient = group?.recordID] frame in
+                            guard let recipient else { return }
+                            self?.animateCapture(.video(frame), watermark: watermark, recipient: recipient, sendID: sendID)
+                        }
+                    ) { [weak self] result in
                         guard let self else { return }
                         switch result {
                         case let .success(movie):
@@ -877,6 +899,7 @@ extension CameraViewController: ViewBootstrappable {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] groups, _ in
                 guard let self else { return }
+                self.captureFlight.cancel()
                 self.contactPageControl.numberOfPages = self.contactsCollectionView.showGroups(groups ?? [])
                 self.updatePageControlVisibility()
             }

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Flashpaper, LLC
 
 import AVFoundation
+import CoreImage
 import CoreMedia
 import CoreVideo
 import os
@@ -595,11 +596,13 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
                audioSettings: [String: Any]?,
                startAt overrideStart: CMTime? = nil,
                metadata: [AVMetadataItem],
+               onLastFrame: MovieRecording.LastFrameHandler? = nil,
                completion: @escaping @MainActor @Sendable (Result<RecordedMovie, Error>) -> Void) {
         do {
             guard let videoSettings else { throw RecordingError.unavailable }
             nonisolated(unsafe) let movie = try MovieRecording(url: url, videoSettings: videoSettings,
-                                                               audioSettings: audioSettings, metadata: metadata)
+                                                               audioSettings: audioSettings, metadata: metadata,
+                                                               onLastFrame: onLastFrame)
             queue.async { [self] in
                 if drainID != nil { finishRecording() }
                 let buffered = preroll
@@ -756,6 +759,10 @@ private nonisolated final class MovieTrack: Sendable {
 
 /// A single upright portrait MOV, even when video frames arrive from different lenses or aspect ratios.
 nonisolated final class MovieRecording {
+    typealias LastFrameHandler = @MainActor @Sendable (CIImage) -> Void
+
+    private let onLastFrame: LastFrameHandler?
+    private var lastFrame: CVPixelBuffer?
     private let writer: AVAssetWriter
     private let video: MovieTrack
     private let audio: MovieTrack?
@@ -780,7 +787,9 @@ nonisolated final class MovieRecording {
     init(url: URL,
          videoSettings: [String: Any],
          audioSettings: [String: Any]?,
-         metadata: [AVMetadataItem]) throws {
+         metadata: [AVMetadataItem],
+         onLastFrame: LastFrameHandler? = nil) throws {
+        self.onLastFrame = onLastFrame
         let normalizedVideoSettings = CameraOrientationPolicy.portraitVideoSettings(from: videoSettings)
         guard let width = (normalizedVideoSettings[AVVideoWidthKey] as? NSNumber)?.intValue,
               let height = (normalizedVideoSettings[AVVideoHeightKey] as? NSNumber)?.intValue,
@@ -876,6 +885,8 @@ nonisolated final class MovieRecording {
                 segmentStart = time
             }
             try video.append(ready.shiftingEarlier(by: offset))
+            // Keep just the last accepted portrait buffer, without rendering on the sample queue.
+            if onLastFrame != nil { lastFrame = ready.imageBuffer }
 
             if skip == .zero, let previous = lastVideoTime {
                 let delta = time - previous
@@ -930,6 +941,7 @@ nonisolated final class MovieRecording {
     }
 
     func cancel() {
+        lastFrame = nil
         normalizer.invalidate()
         video.cancel()
         audio?.cancel()
@@ -959,6 +971,11 @@ nonisolated final class MovieRecording {
             cancel()
             completion(.failure(RecordingError.noAudio))
             return
+        }
+        if let onLastFrame, let buffer = lastFrame {
+            let frame = CIImage(cvPixelBuffer: buffer)
+            lastFrame = nil
+            Task { @MainActor in onLastFrame(frame) }
         }
         let finalSegments = recordedSegments
         // Never let microphone packets or the music mix extend the final image.

@@ -42,6 +42,70 @@ struct CaptureSensorTests {
         alert.dismiss(animated: false)
     }
 
+    @Test(arguments: [(1, CLAuthorizationStatus.authorizedWhenInUse), (2, .authorizedAlways),
+                      (1, .notDetermined), (1, .denied)])
+    func sharingSwitchesMatchCameraOrderAndAskForConsent(row: Int, status: CLAuthorizationStatus) throws {
+        let suite = "Flashpaper.SensorTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = GroupCapturePreferences(defaults: defaults)
+        prefs[sharing: .weather] = false
+        prefs[sharing: .location] = false
+        let settings = SensorSettingsViewController(preferences: prefs, locationStatus: { status },
+                                                    requestLocation: { Issue.record("Unexpected system prompt") })
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = settings
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let switches = try (0..<3).map { index in
+            let cell = settings.tableView(settings.tableView, cellForRowAt: IndexPath(row: index, section: 0))
+            return try #require(cell.accessoryView as? UISwitch)
+        }
+        #expect(switches.map(\.accessibilityLabel) == ["Motion Activity", "Local Weather", "Map Location"])
+        let toggle = switches[row]
+        toggle.isOn = true
+        UIView.performWithoutAnimation { toggle.sendActions(for: .valueChanged) }
+        let alert = try #require(settings.presentedViewController as? UIAlertController)
+        let prompt = row == 1 ? SensorSharingPrompt.weather : .location
+        #expect(alert.title == prompt.title)
+        #expect(alert.message == prompt.detail + (status == .denied ? "\n\n" + L10n.sensorLocationSettings : ""))
+        #expect(alert.actions.map(\.title) == [L10n.titleCancel, prompt.action])
+        #expect(!toggle.isOn && !prefs[sharing: .weather] && !prefs[sharing: .location])
+        alert.dismiss(animated: false)
+        if status == .authorizedWhenInUse || status == .authorizedAlways {
+            settings.requestAccess(for: row == 1 ? .weather : .location)
+            #expect(prefs[sharing: .weather] == (row == 1))
+            #expect(prefs[sharing: .location] == (row == 2))
+        }
+    }
+
+    @Test func weatherRequiresConsentAndLocationPermission() throws {
+        let suite = "Flashpaper.SensorTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = GroupCapturePreferences(defaults: defaults)
+        prefs[sharing: .weather] = false
+        var status = CLAuthorizationStatus.notDetermined
+        var requests = 0
+        let settings = SensorSettingsViewController(preferences: prefs, locationStatus: { status },
+                                                    requestLocation: { requests += 1 })
+        settings.loadViewIfNeeded()
+        settings.requestAccess(for: .weather)
+        #expect(requests == 1 && !prefs[sharing: .weather])
+        status = .denied
+        settings.refreshPermissions()
+        #expect(!prefs[sharing: .weather])
+        status = .authorizedAlways
+        settings.refreshPermissions()
+        #expect(!prefs[sharing: .weather])
+        status = .notDetermined
+        settings.requestAccess(for: .weather)
+        status = .authorizedWhenInUse
+        settings.refreshPermissions()
+        #expect(requests == 2 && prefs[sharing: .weather])
+    }
+
     @Test func weatherTogglesImmediatelyForEachGroupAfterApproval() throws {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -71,9 +135,9 @@ struct CaptureSensorTests {
         controls.configure(groups: [a, b], account: "test")
         let choices = try #require(button.menu?.children as? [UIAction])
         #expect(choices.map(\.state) == [.on, .on])
-        let settings = SensorSettingsViewController(preferences: prefs)
+        let settings = SensorSettingsViewController(preferences: prefs, locationStatus: { .authorizedWhenInUse })
         settings.loadViewIfNeeded()
-        let cell = settings.tableView(settings.tableView, cellForRowAt: IndexPath(row: 2, section: 0))
+        let cell = settings.tableView(settings.tableView, cellForRowAt: IndexPath(row: 1, section: 0))
         let toggle = try #require(cell.accessoryView as? UISwitch)
         toggle.isOn = false
         toggle.sendActions(for: .valueChanged)

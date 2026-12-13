@@ -373,6 +373,7 @@ nonisolated final class CameraSessionController: @unchecked Sendable {
     func startRecording(url: URL,
                         metadata: @escaping @Sendable () -> [AVMetadataItem] = { [] },
                         startAtHostTime: CMTime? = nil,
+                        onLastFrame: MovieRecording.LastFrameHandler? = nil,
                         completion: @escaping @MainActor @Sendable (Result<RecordedMovie, Error>) -> Void) {
         queue.async { [self] in
             // Reconnect after playback or a route change before opening the writer.
@@ -398,6 +399,7 @@ nonisolated final class CameraSessionController: @unchecked Sendable {
                 audioSettings: audioSettings,
                 startAt: overrideStart,
                 metadata: metadata(),
+                onLastFrame: onLastFrame,
                 completion: completion
             )
         }

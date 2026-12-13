@@ -29,6 +29,15 @@ final class ContactsCollectionView: UICollectionView {
         return (snapshot.numberOfItems + pageSize - 1) / pageSize
     }
 
+    func visibleCell(for recipient: CKRecord.ID) -> UICollectionViewCell? {
+        guard !isHidden, !isDragging, !isDecelerating,
+              let indexPath = indexPathsForVisibleItems.first(where: {
+                  groupsDataSource.itemIdentifier(for: $0)?.recordID == recipient
+              }),
+              let cell = cellForItem(at: indexPath), bounds.contains(cell.frame) else { return nil }
+        return cell
+    }
+
     // Fill each page left to right, then continue on the next row.
     private static func makeLayout() -> UICollectionViewLayout {
         let columns = GroupPages.columns

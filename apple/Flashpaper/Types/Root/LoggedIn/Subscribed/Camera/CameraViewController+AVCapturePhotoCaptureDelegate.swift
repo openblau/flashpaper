@@ -7,8 +7,20 @@ import CoreImage
 import os
 import UIKit
 
-/// Pure photo watermarking and metadata composition helper.
+/// Keep full-resolution compositing and disk work off the UI thread while the still flies.
 nonisolated enum PhotoCompositor {
+    @concurrent static func prepare(_ data: Data, watermark: UIImage?, group: String?,
+                                    sensors: CaptureSensors, at url: URL) async throws -> Data {
+        var base = data
+        if let watermark, let original = UIImage(data: data) {
+            base = encodeImageData(from: compositeWatermark(watermark, onto: original)) ?? data
+        }
+        // Add metadata after watermarking so the encoder cannot strip it.
+        let final = base.updateMetadata(group: group, sensors: sensors) ?? base
+        try final.write(to: url, options: .atomic)
+        return final
+    }
+
     static func compositeWatermark(_ watermarkImage: UIImage, onto originalImage: UIImage) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
@@ -88,21 +100,14 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
             }
             let groupName = targetGroup[GroupKey.name] as? String
             let watermark = capture.watermark
-
-            let baseData: Data
-            if let watermark, let originalImage = UIImage(data: rawImageData) {
-                let layeredImage = PhotoCompositor.compositeWatermark(watermark, onto: originalImage)
-                baseData = PhotoCompositor.encodeImageData(from: layeredImage) ?? rawImageData
-            } else {
-                baseData = rawImageData
-            }
-
-            // Always apply EXIF + GPS + timestamp metadata AFTER watermarking so it is never stripped.
-            let finalPhotoData = baseData.updateMetadata(group: groupName, sensors: capture.sensors) ?? baseData
+            self.animateCapture(.photo(rawImageData), watermark: watermark, recipient: targetGroup.recordID, sendID: sendID)
 
             let outputFileURL = URL.randomOutboxSaveURL(with: .heic)
+            let finalPhotoData: Data
             do {
-                try finalPhotoData.write(to: outputFileURL, options: .atomic)
+                finalPhotoData = try await PhotoCompositor.prepare(
+                    rawImageData, watermark: watermark, group: groupName, sensors: capture.sensors, at: outputFileURL
+                )
             } catch {
                 self.handlePreparedMessages(.failed("Couldn’t save photo."), for: sendID)
                 AppLogger.fileManager.error("Failed writing captured photo: \(error.localizedDescription, privacy: .public)")

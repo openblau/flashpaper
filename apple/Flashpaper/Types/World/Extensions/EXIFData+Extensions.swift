@@ -24,7 +24,7 @@ nonisolated struct MusicMetadataSnapshot: Sendable {
 // MARK: - Photo Metadata
 
 extension Data {
-    func updateMetadata(group name: String?, sensors: CaptureSensors) -> Data? {
+    nonisolated func updateMetadata(group name: String?, sensors: CaptureSensors) -> Data? {
         return updateMetadata(
             group: name,
             author: UserDefaults.standard.string(forKey: Constant.currentUserName),

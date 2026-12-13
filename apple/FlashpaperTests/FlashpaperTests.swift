@@ -173,6 +173,25 @@ struct TimestampAndMetadataTests {
         #expect(Formatter.dateFromISO8601OrTimestamp(input) == nil)
     }
 
+    @Test("The flight uses an upright thumbnail while the edited photo stays full size on disk")
+    func flightPhotoResolution() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("heic")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let pixels = try #require(makeSolidImage(size: CGSize(width: 1200, height: 900), color: .blue).cgImage)
+        let original = UIImage(cgImage: pixels, scale: 1, orientation: .right)
+        let data = try #require(original.jpegData(compressionQuality: 0.95))
+        let ink = makeSolidImage(size: CGSize(width: 300, height: 100), color: .yellow)
+        async let preview = CaptureStill.photo(data).thumbnail()
+        let photo = try await PhotoCompositor.prepare(data, watermark: ink, group: "Friends",
+                                                      sensors: CaptureSensors(activity: .cycling), at: url)
+        let thumbnail = await preview
+        #expect(thumbnail?.size == CGSize(width: 672, height: 896))
+        #expect(try Data(contentsOf: url) == photo)
+        #expect(UIImage(data: photo)?.size == CGSize(width: 900, height: 1200))
+        #expect(photo.playbackMetadata?.group == "Friends")
+        #expect(photo.playbackMetadata?.activity == .cycling)
+    }
+
     @Test func `photo watermark then metadata round-trip preserves EXIF, GPS, timestamp and avatar without music`() throws {
         let baseImage = makeSolidImage(size: CGSize(width: 240, height: 320), color: .systemBlue)
         let watermark = makeSolidImage(size: CGSize(width: 240, height: 80), color: .systemYellow)
@@ -1716,10 +1735,12 @@ struct MovieRecordingTests {
         #else
         let codec = AVVideoCodecType.hevc
         #endif
+        let lastFrame = Mutex<CIImage?>(nil)
         let movie = try MovieRecording(
             url: url,
             videoSettings: [AVVideoCodecKey: codec, AVVideoWidthKey: 1080, AVVideoHeightKey: 1920],
-            audioSettings: deviceAudioSettings, metadata: []
+            audioSettings: deviceAudioSettings, metadata: [],
+            onLastFrame: { frame in lastFrame.withLock { $0 = frame } }
         )
         let pcm = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true))
         let tone = testTone(frequency: 600, count: 1600)
@@ -1793,6 +1814,15 @@ struct MovieRecordingTests {
         #expect(zip(values, values.dropFirst()).allSatisfy { $0 < $1 })
         #expect(abs((values.first ?? 0) - 48) <= 4)
         #expect(abs((values.last ?? 0) - 198) <= 4)
+        // The flight uses frame 25, including the stabilizer drain but excluding frames after release.
+        let still = try #require(lastFrame.withLock { $0 })
+        let thumbnail = await CaptureStill.video(still).thumbnail()
+        #expect(thumbnail?.size == CGSize(width: 504, height: 896))
+        let buffer = try #require(still.pixelBuffer)
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let base = try #require(CVPixelBufferGetBaseAddressOfPlane(buffer, 0))
+        #expect(base.load(as: UInt8.self) == 198)
     }
 
     @Test("A lens switch cuts the missing frames from both tracks, including release during the switch",
@@ -2028,6 +2058,71 @@ struct CameraGroupGridTests {
         let group = try #require(grid.cellForItem(at: first) as? ContactCollectionViewCell)
         #expect(group.descendant(UILabel.self)?.text == "Test")
         #expect(group.frame.origin == .zero)
+    }
+
+    @Test("The capture lands on the original recipient on a later page, even for identical group names",
+          arguments: [true, false])
+    func captureFlight(reduceMotion: Bool) async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 800))
+        controller.view.addSubview(host)
+        host.layer.speed = 0.25
+        let preview = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 605))
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 605, width: 390, height: 195)
+        grid.contentInsetAdjustmentBehavior = .never
+        let groups = (0..<16).map { _ in CKRecord(recordType: .group) }
+        groups.forEach { $0[GroupKey.name] = "Team" }
+        _ = grid.showGroups(groups)
+        host.addSubview(grid)
+        host.addSubview(preview)
+        grid.layoutIfNeeded()
+        grid.contentOffset.x = grid.bounds.width
+        grid.layoutIfNeeded()
+        let recipient = groups[15].recordID
+        #expect(grid.visibleCell(for: groups[7].recordID) == nil)
+        let tile = try #require(grid.cellForItem(at: IndexPath(item: 15, section: 0)))
+        #expect(grid.visibleCell(for: recipient) === tile)
+        let destination = tile.convert(tile.bounds, to: host)
+
+        let flight = CaptureFlight()
+        let previous = UUID(), current = UUID()
+        let watermark = makeSolidImage(size: preview.bounds.size, color: .clear)
+        let photo = makeSolidImage(size: preview.bounds.size, color: .systemOrange)
+        let data = try #require(photo.jpegData(compressionQuality: 0.9))
+        flight.begin(previous)
+        flight.begin(current)
+        flight.show(.photo(data), watermark: nil, to: groups[8].recordID, for: previous,
+                    from: preview, in: grid, reduceMotion: reduceMotion)
+        flight.show(.photo(data), watermark: watermark, to: recipient, for: current,
+                    from: preview, in: grid, reduceMotion: reduceMotion)
+        for _ in 0..<100 where host.subviews.count == 2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        flight.cancel(previous)
+        #expect(host.subviews.count == 3)
+        let overlay = try #require(host.subviews.last)
+        #expect(!overlay.isUserInteractionEnabled)
+        #expect(overlay.frame == destination)
+        if reduceMotion {
+            #expect(overlay.transform == .identity)
+            #expect(overlay.subviews.isEmpty)
+        } else {
+            let card = try #require(overlay.subviews.first)
+            #expect(card.bounds == preview.bounds)
+            #expect(overlay.bounds.contains(card.frame))
+            #expect(card.center == CGPoint(x: overlay.bounds.midX, y: overlay.bounds.midY))
+            let image = try #require(card.subviews.first as? UIImageView)
+            #expect(image.image != nil)
+            #expect((image.subviews.first as? UIImageView)?.image === watermark)
+        }
+        flight.cancel(current)
+        #expect(host.subviews.count == 2)
     }
 
     @Test("Each camera page fits eight groups", arguments: [375, 402, 420])
