@@ -2334,6 +2334,99 @@ struct CameraFlipAnimationTests {
         #expect(abs(right - CGFloat(width - 8)) < 1)
     }
 
+    // Wait for the camera’s Combine subscriptions scheduled on the main queue.
+    @MainActor
+    private func flushCameraUpdates() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    @Test("Group page dots stay free of a toolbar bezel and follow taps and swipes")
+    @MainActor
+    func groupPageDots() async throws {
+        let previous = Current.cloudKitGroupsSubject.value
+        defer { Current.cloudKitGroupsSubject.send(previous) }
+        Current.cloudKitGroupsSubject.send([CKRecord(recordType: .group)])
+        let camera = CameraViewController()
+        camera.loadViewIfNeeded()
+        camera.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        camera.view.layoutIfNeeded()
+        let dots = camera.contactPageControl
+        let item = try #require(camera.toolbarItems?.first { $0.customView === dots })
+        let grid = try #require(camera.view.descendant(ContactsCollectionView.self))
+        await flushCameraUpdates()
+        #expect(dots.numberOfPages == 1)
+        #expect(!dots.isHidden)
+        #expect(dots.backgroundStyle == .automatic)
+        #expect(item.hidesSharedBackground)
+
+        Current.cloudKitGroupsSubject.send((0..<17).map { _ in CKRecord(recordType: .group) })
+        await flushCameraUpdates()
+        grid.layoutIfNeeded()
+        #expect(dots.numberOfPages == 3)
+        #expect(item.hidesSharedBackground)
+        dots.currentPage = 2
+        dots.sendActions(for: .valueChanged)
+        for _ in 0..<25 {
+            if abs(grid.contentOffset.x - grid.bounds.width * 2) < 1 { break }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        #expect(abs(grid.contentOffset.x - grid.bounds.width * 2) < 1)
+        grid.contentOffset.x = grid.bounds.width
+        camera.scrollViewDidEndDecelerating(grid)
+        #expect(dots.currentPage == 1)
+        grid.isScrollEnabled = false
+        dots.currentPage = 0
+        dots.sendActions(for: .valueChanged)
+        #expect(dots.currentPage == 1)
+        #expect(grid.contentOffset.x == grid.bounds.width)
+    }
+
+    @Test("Camera controls stay legible on white without shading the editor or the watermark")
+    @MainActor
+    func cameraControlContrast() async throws {
+        let previous = Current.editingSubject.value
+        defer { Current.editingSubject.send(previous) }
+        Current.editingSubject.send(.none)
+        let overlay = CameraOverlayView()
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.widthAnchor.constraint(equalTo: host.widthAnchor),
+            overlay.heightAnchor.constraint(equalTo: host.heightAnchor),
+            overlay.centerXAnchor.constraint(equalTo: host.centerXAnchor),
+            overlay.centerYAnchor.constraint(equalTo: host.centerYAnchor)
+        ])
+        host.layoutIfNeeded()
+        let lock = try #require(overlay.descendant(UIButton.self, label: "Keep edits between sends"))
+        let button = lock.convert(lock.bounds, to: overlay)
+        let center = CGPoint(x: button.midX, y: button.midY)
+        #expect(overlay.hitTest(center, with: nil) === lock)
+        #expect(overlay.captureWatermarkImage() == nil)
+
+        // Render a single white pixel in the gap between the two groups of icons.
+        func brightness(at y: CGFloat) throws -> UInt8 {
+            let pixel = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                                               bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            pixel.setFillColor(UIColor.white.cgColor)
+            pixel.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+            pixel.translateBy(x: -160, y: -y)
+            overlay.layer.render(in: pixel)
+            let data = try #require(pixel.data)
+            return data.load(as: UInt8.self)
+        }
+
+        let underButtons = try brightness(at: center.y)
+        #expect(underButtons > 150 && underButtons < 180)
+        #expect(try brightness(at: center.y - 40) > underButtons)
+        #expect(try brightness(at: center.y - 48) == 255)
+        Current.editingSubject.send(.drawing)
+        await flushCameraUpdates()
+        #expect(try brightness(at: center.y) == 255)
+    }
+
     @Test("Camera zoom presets stay accessible without a visible zoom control")
     @MainActor
     func zoomWithoutReadout() throws {

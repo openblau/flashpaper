@@ -356,6 +356,9 @@ final class RootViewController: UIViewController {
 
 extension RootViewController: ViewBootstrappable {
     func configureStreams() {
+        // Tests mount their own camera. A cached account would present a second camera
+        // that also responds to the test's editor and keyboard events.
+        guard !ProcessInfo.processInfo.isRunningUnitTests else { return }
         Current.currentLocationAuthorizationSubject
             .removeDuplicates()
             .receive(on: DispatchQueue.main)

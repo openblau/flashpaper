@@ -24,6 +24,14 @@ final class CameraOverlayView: UIView {
     }()
 
     // Camera controls
+    private let controlShade: CAGradientLayer = {
+        let shade = CAGradientLayer()
+        shade.colors = [CGFloat(0), 0.05, 0.35, 0.46].map { UIColor.black.withAlphaComponent($0).cgColor }
+        shade.locations = [0, 0.22, 0.57, 1]
+        shade.actions = ["bounds": NSNull(), "position": NSNull(), "hidden": NSNull()]
+        return shade
+    }()
+
     private lazy var editorButtons = CameraEditorTool.all.map { tool in
         let button = UIButton(type: .custom)
         button.floatButton()
@@ -139,6 +147,7 @@ final class CameraOverlayView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        controlShade.frame = bounds.divided(atDistance: 80, from: .maxYEdge).slice
         if annotationTextView.text.isEmpty, bounds.width > 0 {
             annotationTextViewWidth.constant = max(120, bounds.width - 32)
         }
@@ -289,6 +298,7 @@ final class CameraOverlayView: UIView {
         (annotationTextView.inputView as? MusicPlaybackView)?.finishPreview()
         updateGestureStack(for: state)
         recordingProgressView.isHidden = state != .none
+        controlShade.isHidden = state != .none
         settingsStack.isHidden = state != .none
         editorStack.isHidden = state != .none
         watermarkContainerView.isAccessibilityElement = state == .none
@@ -422,6 +432,7 @@ extension CameraOverlayView: ViewBootstrappable {
 
         CameraProgressLayout.install(recordingProgressView, in: self)
 
+        layer.addSublayer(controlShade)
         addSubview(settingsStack)
         addSubview(editorStack)
         NSLayoutConstraint.activate([

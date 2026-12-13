@@ -255,9 +255,20 @@ final class CameraViewController: UIViewController {
         CameraPreviewView(session: cameraSession.session)
     }()
 
-    let contactPageControl = UIPageControl()
+    let contactPageControl: UIPageControl = {
+        let control = UIPageControl()
+        control.isHidden = true
+        control.backgroundStyle = .automatic
+        return control
+    }()
     private let editorBar = CameraEditorBar(frame: .zero)
-    private lazy var pageItem = UIBarButtonItem(customView: contactPageControl)
+    private lazy var pageItem: UIBarButtonItem = {
+        contactPageControl.addTarget(self, action: #selector(changeGroupPage), for: .valueChanged)
+        let item = UIBarButtonItem(customView: contactPageControl)
+        // Let the page control provide its own glass while scrubbing, without a second toolbar bezel.
+        item.hidesSharedBackground = true
+        return item
+    }()
 
     private lazy var contactsCollectionView: ContactsCollectionView = {
         let cv = ContactsCollectionView()
@@ -320,9 +331,20 @@ final class CameraViewController: UIViewController {
     }
 
     private func updatePageControlVisibility() {
-        let hidden = contactsCollectionView.isHidden || contactPageControl.numberOfPages == 0
-        contactPageControl.isHidden = hidden
-        pageItem.hidesSharedBackground = hidden
+        contactPageControl.isHidden = contactsCollectionView.isHidden || contactPageControl.numberOfPages == 0
+    }
+
+    @objc private func changeGroupPage() {
+        let grid = contactsCollectionView
+        guard grid.bounds.width > 0, contactPageControl.numberOfPages > 1 else { return }
+        guard grid.isScrollEnabled else {
+            contactPageControl.currentPage = Int((grid.contentOffset.x / grid.bounds.width).rounded())
+            return
+        }
+        let x = CGFloat(contactPageControl.currentPage) * grid.bounds.width
+        let animate = contactPageControl.interactionState != .continuous && !UIAccessibility.isReduceMotionEnabled
+        grid.setContentOffset(CGPoint(x: x, y: grid.contentOffset.y), animated: animate)
+        Haptics.play(.selection)
     }
 
     private func startForegroundInboxSync() {
