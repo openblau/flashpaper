@@ -10,7 +10,7 @@ extension MenuViewController: UITableViewDelegate {
         Haptics.play(indexPath.section == 2 ? .selection : .tap)
         switch indexPath {
         case IndexPath(row: 0, section: 0):
-            presentEditDisplayNameAlert()
+            presentProfileEditor()
         case IndexPath(row: 1, section: 0):
             navigationController?.pushViewController(SavedTapsViewController(), animated: true)
         case IndexPath(row: 0, section: 1):

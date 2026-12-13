@@ -2,12 +2,17 @@
 // Copyright (c) 2026 Flashpaper, LLC
 
 import CloudKit
+import Contacts
+import ContactsUI
 import PhotosUI
 import UIKit
 
 /// A private draft until the person explicitly confirms what friends will see.
 final class ProfileSetupViewController: UIViewController {
+    enum Mode { case setup, edit }
+
     private let profile: CKRecord
+    private let mode: Mode
     private let onFinish: @MainActor () -> Void
     private let savedName: String?
     private let savedPhoto: UIImage?
@@ -22,6 +27,7 @@ final class ProfileSetupViewController: UIViewController {
     private let gradient = CAGradientLayer()
     private let status = UILabel()
     private let skipButton = UIButton(configuration: .plain())
+    private let contactButton = UIButton(configuration: .plain())
     let nameField = UITextField()
     let continueButton = UIButton(configuration: .prominentGlass())
 
@@ -31,8 +37,9 @@ final class ProfileSetupViewController: UIViewController {
         return missingName || (duringOnboarding && profile[UserAliasKey.avatar] == nil)
     }
 
-    init(profile: CKRecord, onFinish: @escaping @MainActor () -> Void = {}) {
+    init(profile: CKRecord, mode: Mode = .setup, onFinish: @escaping @MainActor () -> Void = {}) {
         self.profile = profile
+        self.mode = mode
         self.onFinish = onFinish
         savedName = ProfileName.usable(profile[UserAliasKey.name] as? String)
         if profile[UserAliasKey.avatar] != nil, Current.cloudKitUserSubject.value?.recordID == profile.recordID,
@@ -45,7 +52,7 @@ final class ProfileSetupViewController: UIViewController {
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .pageSheet
         isModalInPresentation = true
-        let compact = UISheetPresentationController.Detent.custom { min(512, $0.maximumDetentValue) }
+        let compact = UISheetPresentationController.Detent.custom { min(556, $0.maximumDetentValue) }
         if #available(iOS 26.1, *) {
             compact.backgroundEffect = UIBlurEffect(style: .systemThickMaterial)
         }
@@ -94,7 +101,15 @@ final class ProfileSetupViewController: UIViewController {
         nameField.addTarget(self, action: #selector(nameChanged), for: .editingChanged)
         nameField.addTarget(self, action: #selector(endEditing), for: .editingDidEndOnExit)
 
-        continueButton.configuration?.title = "Continue"
+        contactButton.configuration?.title = "Choose My Contact Card"
+        contactButton.configuration?.image = UIImage(systemName: "person.crop.rectangle")
+        contactButton.configuration?.imagePadding = 8
+        contactButton.configuration?.baseForegroundColor = .systemBlue
+        contactButton.configuration?.titleLineBreakMode = .byWordWrapping
+        contactButton.accessibilityHint = "Fills in the name and photo from a contact you select."
+        contactButton.addTarget(self, action: #selector(chooseContact), for: .touchUpInside)
+
+        continueButton.configuration?.title = mode == .setup ? "Continue" : "Save"
         continueButton.configuration?.buttonSize = .large
         continueButton.configuration?.cornerStyle = .capsule
         continueButton.configuration?.baseBackgroundColor = .systemBlue
@@ -104,7 +119,7 @@ final class ProfileSetupViewController: UIViewController {
             return attributes
         }
         continueButton.addTarget(self, action: #selector(save), for: .touchUpInside)
-        skipButton.configuration?.title = L10n.onboardingNotNow
+        skipButton.configuration?.title = mode == .setup ? L10n.onboardingNotNow : L10n.titleCancel
         skipButton.addTarget(self, action: #selector(skip), for: .touchUpInside)
 
         let scroll = UIScrollView()
@@ -112,13 +127,16 @@ final class ProfileSetupViewController: UIViewController {
         scroll.keyboardDismissMode = .interactive
         scroll.contentInsetAdjustmentBehavior = .never
         view.addSubview(scroll)
-        let stack = UIStackView(arrangedSubviews: [heading, detail, photo, photoLabel, nameField, status, continueButton, skipButton])
+        let stack = UIStackView(arrangedSubviews: [
+            heading, detail, photo, photoLabel, nameField, contactButton, status, continueButton, skipButton,
+        ])
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .vertical
         stack.spacing = 8
         stack.setCustomSpacing(22, after: detail)
         stack.setCustomSpacing(0, after: photo)
-        stack.setCustomSpacing(18, after: nameField)
+        stack.setCustomSpacing(4, after: nameField)
+        stack.setCustomSpacing(14, after: contactButton)
         scroll.addSubview(stack)
         let content = scroll.contentLayoutGuide
         NSLayoutConstraint.activate([
@@ -132,6 +150,7 @@ final class ProfileSetupViewController: UIViewController {
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
             stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -48),
             nameField.heightAnchor.constraint(greaterThanOrEqualToConstant: 54),
+            contactButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             continueButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 54),
             skipButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             photoLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
@@ -230,6 +249,7 @@ final class ProfileSetupViewController: UIViewController {
             initials.text = String(letters).localizedUppercase
         }
         nameField.isEnabled = !busy
+        contactButton.isEnabled = !busy
         photoButton.isEnabled = !busy
         photoLabel.isEnabled = !busy
         skipButton.isEnabled = !saving
@@ -287,7 +307,7 @@ final class ProfileSetupViewController: UIViewController {
                 finish()
             } else {
                 continueButton.configuration?.showsActivityIndicator = false
-                showError("Couldn’t save your profile. Try again or choose Not Now.")
+                showError("Couldn’t save your profile. Please try again.")
             }
         }
     }
@@ -305,6 +325,10 @@ final class ProfileSetupViewController: UIViewController {
     @objc private func skip() {
         guard !saving else { return }
         Haptics.play(.cancel)
+        if mode == .edit {
+            dismiss(animated: true)
+            return
+        }
         finish()
     }
 
@@ -313,6 +337,48 @@ final class ProfileSetupViewController: UIViewController {
         refresh()
         UserDefaults.standard.set(true, forKey: Constant.profileSetupKey(for: profile.recordID.recordName))
         dismiss(animated: true, completion: onFinish)
+    }
+}
+
+extension ProfileSetupViewController: CNContactPickerDelegate {
+    @objc private func chooseContact() {
+        guard !busy else { return }
+        Haptics.play(.tap)
+        endEditing()
+        let picker = CNContactPickerViewController()
+        picker.delegate = self
+        picker.predicateForSelectionOfContact = NSPredicate(value: true)
+        present(picker, animated: true)
+    }
+
+    func contactPicker(_: CNContactPickerViewController, didSelect contact: CNContact) {
+        guard !busy else { return }
+        // The picker can return a partial contact. Reading an unfetched key raises an exception.
+        var parts = PersonNameComponents()
+        if contact.isKeyAvailable(CNContactGivenNameKey) { parts.givenName = contact.givenName }
+        if contact.isKeyAvailable(CNContactMiddleNameKey) { parts.middleName = contact.middleName }
+        if contact.isKeyAvailable(CNContactFamilyNameKey) { parts.familyName = contact.familyName }
+        let name = ProfileName.usable(Current.formatter.personName.string(from: parts))
+            ?? (contact.isKeyAvailable(CNContactNicknameKey) ? ProfileName.usable(contact.nickname) : nil)
+
+        let fullImage = contact.isKeyAvailable(CNContactImageDataKey) ? contact.imageData : nil
+        let image = fullImage ?? (contact.isKeyAvailable(CNContactThumbnailImageDataKey) ? contact.thumbnailImageData : nil)
+        let photo = image.flatMap { UIImage(data: $0)?.profilePhotoData() }
+        guard name != nil || photo != nil else {
+            showError("This card has no name or photo. Choose another card or enter your name.")
+            return
+        }
+        if let name {
+            nameField.text = name
+            editedName = true
+        }
+        if let photo {
+            selectedPhoto = photo
+            updatePhoto()
+        }
+        status.isHidden = true
+        refresh()
+        Haptics.play(.selection)
     }
 }
 

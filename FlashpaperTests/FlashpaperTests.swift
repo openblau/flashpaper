@@ -3,6 +3,8 @@
 
 import AVFoundation
 import CloudKit
+import Contacts
+import ContactsUI
 import CoreImage
 import CoreLocation
 import CryptoKit
@@ -613,6 +615,51 @@ struct ProfileSetupTests {
         existing.applySuggestedName("Other")
         #expect(existing.nameField.text == "Avi")
         #expect(existing.continueButton.isEnabled)
+    }
+
+    @Test("Selecting a contact previews a name and a square photo without writing to the account")
+    func useContactCard() throws {
+        let profile = CKRecord(recordType: .userAlias)
+        profile[UserAliasKey.name] = ProfileName.placeholder
+        let setup = ProfileSetupViewController(profile: profile)
+        setup.loadViewIfNeeded()
+        let card = CNMutableContact()
+        card.givenName = "Jo"
+        card.familyName = "Lee"
+        card.imageData = makeSolidImage(size: CGSize(width: 240, height: 180), color: .systemIndigo).pngData()
+        setup.contactPicker(CNContactPickerViewController(), didSelect: card)
+        setup.applySuggestedName("Late suggestion")
+        #expect(setup.nameField.text?.contains("Jo") == true)
+        #expect(setup.nameField.text?.contains("Lee") == true)
+        #expect(setup.continueButton.isEnabled)
+        let avatar = try #require(setup.view.descendant(UIButton.self, label: "Change Photo"))
+        #expect(avatar.currentImage?.size == CGSize(width: 256, height: 256))
+        #expect(profile[UserAliasKey.name] as? String == ProfileName.placeholder)
+        #expect(profile[UserAliasKey.avatar] == nil)
+    }
+
+    @Test("Selecting a partial card preserves missing fields and leaves the profile editable in Settings")
+    func partialCard() throws {
+        let profile = CKRecord(recordType: .userAlias)
+        profile[UserAliasKey.name] = "My display name"
+        let editor = ProfileSetupViewController(profile: profile, mode: .edit)
+        editor.loadViewIfNeeded()
+        let picker = CNContactPickerViewController()
+        let photoOnly = CNMutableContact()
+        photoOnly.imageData = makeSolidImage(size: CGSize(width: 128, height: 128), color: .orange).pngData()
+        editor.contactPicker(picker, didSelect: photoOnly)
+        #expect(editor.nameField.text == "My display name")
+        let nameOnly = CNMutableContact()
+        nameOnly.nickname = "Mo"
+        editor.contactPicker(picker, didSelect: nameOnly)
+        #expect(editor.nameField.text == "Mo")
+        let empty = CNMutableContact()
+        empty.emailAddresses = [CNLabeledValue(label: CNLabelHome, value: "test@example.org" as NSString)]
+        editor.contactPicker(picker, didSelect: empty)
+        #expect(editor.nameField.text == "Mo")
+        #expect(editor.view.descendant(UIButton.self, label: "Change Photo")?.currentImage != nil)
+        #expect(editor.continueButton.configuration?.title == "Save")
+        #expect(profile[UserAliasKey.name] as? String == "My display name")
     }
 
     @Test("Blank, device and generic names are ignored")

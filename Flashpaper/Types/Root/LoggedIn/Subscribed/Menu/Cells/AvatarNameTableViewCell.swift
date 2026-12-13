@@ -29,7 +29,7 @@ final class AvatarNameTableViewCell: UITableViewCell {
         l.translatesAutoresizingMaskIntoConstraints = false
         l.font = UIFont.preferredFont(forTextStyle: .caption1)
         l.textColor = .secondaryLabel
-        l.text = "Tap avatar for photo · Tap row to edit name"
+        l.text = "Edit profile or use your contact card"
         return l
     }()
 

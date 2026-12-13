@@ -170,32 +170,12 @@ final class MenuViewController: UIViewController {
         present(picker, animated: true)
     }
 
-    func presentEditDisplayNameAlert() {
-        let currentName = UserDefaults.standard.string(forKey: Constant.currentUserName) ?? ""
-        let alert = UIAlertController(title: L10n.titleProfile,
-                                      message: "Update the display name shown on your taps",
-                                      preferredStyle: .alert)
-        alert.addTextField { textField in
-            textField.text = ProfileName.usable(currentName)
-            textField.textContentType = .name
-            textField.placeholder = "Your Name"
-            textField.clearButtonMode = .whileEditing
-            textField.autocapitalizationType = .words
+    func presentProfileEditor() {
+        guard let profile = Current.cloudKitUserSubject.value else { return }
+        let editor = ProfileSetupViewController(profile: profile, mode: .edit) { [weak self] in
+            self?.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)
         }
-        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in Haptics.play(.cancel) })
-        alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default) { [weak self] _ in
-            guard let name = ProfileName.usable(alert.textFields?.first?.text) else {
-                Haptics.play(.warning)
-                return
-            }
-            Haptics.play(.tap)
-            Task { [weak self] in
-                let saved = await CKContainer.flashpaper.updateUser(name: name)
-                Haptics.confirm(saved)
-                self?.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)
-            }
-        })
-        present(alert, animated: true)
+        present(editor, animated: true)
     }
 
     func presentFlushMessagesSheet(sourceView: UIView?) {
