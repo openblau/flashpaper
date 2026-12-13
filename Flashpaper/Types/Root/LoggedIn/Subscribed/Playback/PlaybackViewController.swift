@@ -392,9 +392,9 @@ final class PlaybackViewController: UIViewController {
         refreshMapCamera()
     }
 
-    private func refreshMapCamera() {
+    private func refreshMapCamera(animated requestedAnimation: Bool = true) {
         guard source == .inbox, let coordinate = playbackMetadata?.sharedLocation?.coordinate else { return }
-        let animated = mapView.window != nil && !UIAccessibility.isReduceMotionEnabled
+        let animated = requestedAnimation && mapView.window != nil && !UIAccessibility.isReduceMotionEnabled
         let mapType: MKMapType = Current.mapSatelliteSubject.value ? .hybridFlyover : .mutedStandard
         if mapView.mapType != mapType { mapView.mapType = mapType }
 
@@ -402,10 +402,19 @@ final class PlaybackViewController: UIViewController {
             mapView.showAnnotations(mapView.annotations, animated: animated)
             return
         }
-        let tilted = Current.mapDimensionSubject.value == .three
         let camera = MKMapCamera(lookingAtCenter: coordinate, fromDistance: mapOverlayView.zoom.distance,
-                                 pitch: tilted ? 45 : 0, heading: tilted ? 45 : 0)
+                                 pitch: mapOverlayView.pitch, heading: mapOverlayView.heading)
         mapView.setCamera(camera, animated: animated)
+        if !animated { reflectMapCamera() }
+    }
+
+    func mapView(_: MKMapView, regionDidChangeAnimated animated: Bool) {
+        if animated { reflectMapCamera() }
+    }
+
+    private func reflectMapCamera() {
+        let camera = mapView.camera
+        mapOverlayView.reflectCamera(distance: camera.centerCoordinateDistance, pitch: camera.pitch)
     }
 }
 
@@ -485,7 +494,7 @@ extension PlaybackViewController: ViewBootstrappable {
         mapView.leadingAnchor.constraint(equalTo: mapViewContainer.leadingAnchor).isActive = true
         mapView.trailingAnchor.constraint(equalTo: mapViewContainer.trailingAnchor).isActive = true
 
-        mapOverlayView.onChange = { [weak self] in self?.refreshMapCamera() }
+        mapOverlayView.onChange = { [weak self] animated in self?.refreshMapCamera(animated: animated) }
         mapViewContainer.addSubview(mapOverlayView)
         mapOverlayView.topAnchor.constraint(equalTo: mapViewContainer.topAnchor).isActive = true
         mapOverlayView.bottomAnchor.constraint(equalTo: mapViewContainer.bottomAnchor).isActive = true

@@ -1243,7 +1243,7 @@ struct PlaybackCardTests {
         }
     }
 
-    @Test("One glass control zooms three steps to city scale and allows reversing at any step")
+    @Test("Playback maps zoom in and out from street level and support live camera tilt")
     @MainActor
     func playbackMapZoom() throws {
         let url = URL.randomURL.appendingPathExtension("jpg")
@@ -1282,50 +1282,95 @@ struct PlaybackCardTests {
         let layer = try #require(overlay.descendant(UIButton.self, label: "Show satellite map"))
         let tilt = try #require(overlay.descendant(UIButton.self, label: "Show 3D map"))
         let both = try #require(overlay.descendant(UIButton.self, label: "Show both locations"))
-        #expect(!zoomIn.isEnabled && zoomOut.isEnabled)
-        zoomIn.sendActions(for: .touchUpInside)
-        #expect(overlay.zoom.distance == 1000)
-        zoomOut.sendActions(for: .touchUpInside)
         #expect(zoomIn.isEnabled && zoomOut.isEnabled)
-        zoomIn.sendActions(for: .touchUpInside)
         #expect(overlay.zoom.distance == 1000)
-        for (index, distance) in [2500.0, 6000, 15000, 6000, 2500, 1000].enumerated() {
-            let zoom = index < 3 ? zoomOut : zoomIn
-            #expect(zoom.isEnabled)
-            zoom.sendActions(for: .touchUpInside)
-            #expect(overlay.zoom.distance == distance)
-            #expect(abs(map.camera.centerCoordinateDistance - distance) < distance * 0.05)
-            #expect(abs(map.camera.centerCoordinate.latitude - sender.coordinate.latitude) < 0.001)
-            #expect(abs(map.camera.centerCoordinate.longitude - sender.coordinate.longitude) < 0.001)
-            if index == 2 {
-                #expect(zoomIn.accessibilityValue == "City")
-                #expect(zoomIn.isEnabled && !zoomOut.isEnabled)
-                zoomOut.sendActions(for: .touchUpInside)
-                #expect(overlay.zoom.distance == 15000)
-                let next = MapViewOverlay()
-                #expect(next.zoom.distance == 1000)
-                layer.sendActions(for: .touchUpInside)
-                #expect(map.mapType == .hybridFlyover)
-                #expect(layer.accessibilityLabel == "Show street map")
-                tilt.sendActions(for: .touchUpInside)
-                #expect(map.mapType == .hybridFlyover)
-                #expect(tilt.accessibilityLabel == "Show 2D map")
-                layer.sendActions(for: .touchUpInside)
-                #expect(map.mapType == .mutedStandard)
-                #expect(tilt.accessibilityLabel == "Show 2D map")
-                both.sendActions(for: .touchUpInside)
-                #expect(!zoomIn.isEnabled && !zoomOut.isEnabled && !tilt.isEnabled)
-                zoomIn.sendActions(for: .touchUpInside)
-                #expect(overlay.zoom.distance == distance)
-                #expect(both.accessibilityLabel == "Zoom to sender")
-                both.sendActions(for: .touchUpInside)
-                #expect(zoomIn.isEnabled && !zoomOut.isEnabled && tilt.isEnabled)
-                tilt.sendActions(for: .touchUpInside)
-                #expect(overlay.zoom.distance == distance)
-            }
+        let slider = try #require(overlay.descendant(UISlider.self, label: "Map angle"))
+        #expect(slider.isHidden)
+        tilt.sendActions(for: .touchUpInside)
+        controller.view.layoutIfNeeded()
+        #expect(!slider.isHidden && slider.isContinuous)
+        #expect(tilt.accessibilityLabel == "Show 2D map")
+        let track = slider.convert(slider.bounds, to: overlay)
+        let button = tilt.convert(tilt.bounds, to: overlay)
+        #expect(track.midX == button.midX && track.minY == button.maxY)
+        #expect(track.width >= 44 && track.height > track.width)
+        #expect(track.maxY < overlay.bounds.height - 56)
+        let hit = try #require(overlay.hitTest(CGPoint(x: track.midX, y: track.midY), with: nil))
+        #expect(hit === slider || hit.isDescendant(of: slider))
+        let heading = map.camera.heading
+        for angle: Float in [10, 25, 0, 30] {
+            slider.value = angle
+            slider.sendActions(for: .valueChanged)
+            #expect(abs(map.camera.pitch - CGFloat(angle)) < 1)
+            #expect(abs(map.camera.heading - heading) < 1)
+            #expect(abs(map.camera.centerCoordinateDistance - 1000) < 5)
+            #expect(slider.accessibilityValue == "\(Int(angle))°")
         }
-        #expect(!zoomIn.isEnabled && zoomOut.isEnabled)
+        tilt.sendActions(for: .touchUpInside)
+        #expect(slider.isHidden && map.camera.pitch == 0)
+        #expect(tilt.accessibilityLabel == "Show 3D map")
+
+        for direction in [zoomIn, zoomOut] {
+            let inward = direction === zoomIn
+            let reverse = inward ? zoomOut : zoomIn
+            var steps = 0
+            while direction.isEnabled && steps < 24 {
+                let before = map.camera.centerCoordinateDistance
+                direction.sendActions(for: .touchUpInside)
+                let after = map.camera.centerCoordinateDistance
+                #expect(inward ? after < before : after > before)
+                steps += 1
+                if !inward && steps == 3 {
+                    #expect(zoomIn.accessibilityValue == "City")
+                    #expect(overlay.zoom.distance == 15000 && zoomOut.isEnabled)
+                }
+                if direction.isEnabled {
+                    #expect(abs(map.camera.centerCoordinate.latitude - sender.coordinate.latitude) < 0.001)
+                    #expect(abs(map.camera.centerCoordinate.longitude - sender.coordinate.longitude) < 0.001)
+                }
+            }
+            #expect(!direction.isEnabled && reverse.isEnabled)
+            let limit = map.camera.centerCoordinateDistance
+            #expect(inward ? limit < 50 : limit > 10_000_000)
+            direction.sendActions(for: .touchUpInside)
+            #expect(map.camera.centerCoordinateDistance == limit)
+            for _ in 0 ..< steps {
+                reverse.sendActions(for: .touchUpInside)
+            }
+            #expect(overlay.zoom.distance == 1000)
+            #expect(zoomIn.isEnabled && zoomOut.isEnabled)
+        }
+        zoomOut.sendActions(for: .touchUpInside)
+        #expect(overlay.zoom.distance == 2500)
+        let next = MapViewOverlay()
+        #expect(next.zoom.distance == 1000)
+        layer.sendActions(for: .touchUpInside)
+        #expect(map.mapType == .hybridFlyover)
+        #expect(layer.accessibilityLabel == "Show street map")
+        tilt.sendActions(for: .touchUpInside)
+        #expect(map.mapType == .hybridFlyover)
+        #expect(tilt.accessibilityLabel == "Show 2D map")
+        #expect(abs(map.camera.pitch - 30) < 1)
+        layer.sendActions(for: .touchUpInside)
+        #expect(map.mapType == .mutedStandard)
+        #expect(tilt.accessibilityLabel == "Show 2D map")
+        both.sendActions(for: .touchUpInside)
+        #expect(!zoomIn.isEnabled && !zoomOut.isEnabled && !tilt.isEnabled && slider.isHidden)
+        zoomIn.sendActions(for: .touchUpInside)
+        #expect(overlay.zoom.distance == 2500)
+        #expect(both.accessibilityLabel == "Zoom to sender")
+        both.sendActions(for: .touchUpInside)
+        #expect(zoomIn.isEnabled && zoomOut.isEnabled && tilt.isEnabled && !slider.isHidden)
+        zoomIn.sendActions(for: .touchUpInside)
         #expect(zoomOut.accessibilityValue == "Street")
+        #expect(abs(map.camera.pitch - 30) < 1)
+        slider.value = 60
+        slider.sendActions(for: .valueChanged)
+        let streetAngle = map.camera.pitch
+        zoomOut.sendActions(for: .touchUpInside)
+        #expect(abs(CGFloat(slider.value) - map.camera.pitch) < 1)
+        zoomIn.sendActions(for: .touchUpInside)
+        #expect(abs(map.camera.pitch - streetAngle) < 1)
     }
 
     @Test("Apple Music links use a positive catalog ID or an escaped title and artist search")

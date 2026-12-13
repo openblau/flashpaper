@@ -89,12 +89,16 @@ final class PlaybackLocationView: UIVisualEffectView {
     }
 }
 
-/// Each tap starts close to its own sender, even if the previous card was at city scale.
+/// Each card starts at street level. MapKit clamps the outermost requests to
+/// its closest and widest views for this latitude and viewport.
 nonisolated struct PlaybackMapZoom {
     private static let levels: [(distance: CLLocationDistance, name: String)] = [
+        (1, "Closest"), (64, "Building"), (160, "Block"), (400, "Nearby"),
         (1_000, "Street"), (2_500, "Neighborhood"), (6_000, "District"), (15_000, "City"),
+        (40_000, "Metro area"), (100_000, "Surrounding cities"), (300_000, "Region"),
+        (1_000_000, "Country"), (3_000_000, "Continent"), (7_000_000, "Hemisphere"), (50_000_000, "World"),
     ]
-    private var step = 0
+    private var step = 4 // Street, 1 km
     var distance: CLLocationDistance { Self.levels[step].distance }
     var name: String { Self.levels[step].name }
     var canZoomIn: Bool { step > 0 }
@@ -107,10 +111,99 @@ nonisolated struct PlaybackMapZoom {
     }
 }
 
+private final class MapTiltControl: UIVisualEffectView {
+    private final class AngleSlider: UISlider {
+        override func trackRect(forBounds bounds: CGRect) -> CGRect {
+            let inset = bounds.width / 6
+            return CGRect(x: inset, y: bounds.midY - 1.25, width: bounds.width - 2 * inset, height: 2.5)
+        }
+    }
+
+    let button = PlaybackControls.button(symbol: "view.3d", label: "Show 3D map", configuration: .plain())
+    let slider: UISlider = AngleSlider()
+    private lazy var collapsed = heightAnchor.constraint(equalToConstant: PlaybackControls.size)
+    private var preferredAngle: Float = 45
+    var pitch: CGFloat { slider.isHidden ? 0 : CGFloat(slider.value) }
+
+    init() {
+        super.init(effect: UIGlassEffect(style: .regular))
+        let size = PlaybackControls.size
+        cornerConfiguration = .corners(radius: .fixed(size / 2))
+        button.configuration?.baseForegroundColor = .white
+        button.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 15, weight: .semibold)
+        contentView.addSubview(button)
+        contentView.addSubview(slider)
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.accessibilityLabel = "Map angle"
+        slider.semanticContentAttribute = .forceLeftToRight
+        // Dragging down lowers the viewpoint. Keep the same direction in RTL.
+        slider.transform = CGAffineTransform(rotationAngle: .pi / 2)
+        slider.minimumTrackTintColor = .white.withAlphaComponent(0.75)
+        slider.maximumTrackTintColor = slider.minimumTrackTintColor
+        let thumb = UIImage(systemName: "circle.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 10))
+        slider.setThumbImage(thumb?.withTintColor(.white, renderingMode: .alwaysOriginal), for: .normal)
+        slider.isHidden = true
+        resetRange()
+
+        let preferredHeight = heightAnchor.constraint(equalToConstant: size * 3)
+        preferredHeight.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            button.topAnchor.constraint(equalTo: topAnchor),
+            button.leadingAnchor.constraint(equalTo: leadingAnchor),
+            button.trailingAnchor.constraint(equalTo: trailingAnchor),
+            slider.centerXAnchor.constraint(equalTo: centerXAnchor),
+            slider.centerYAnchor.constraint(equalTo: centerYAnchor, constant: size / 2),
+            slider.heightAnchor.constraint(equalToConstant: size),
+            slider.widthAnchor.constraint(equalTo: heightAnchor, constant: -size),
+            collapsed, preferredHeight,
+        ])
+    }
+
+    required init?(coder _: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(enabled: Bool, tilted: Bool) {
+        button.isEnabled = enabled && slider.maximumValue > 0
+        let expanded = button.isEnabled && tilted
+        button.configuration?.image = UIImage(systemName: expanded ? "view.2d" : "view.3d")
+        button.accessibilityLabel = expanded ? "Show 2D map" : "Show 3D map"
+        if expanded, slider.isHidden, preferredAngle == 0 {
+            preferredAngle = 45
+            slider.value = preferredAngle
+            updateAccessibilityValue()
+        }
+        collapsed.isActive = !expanded
+        slider.isHidden = !expanded
+    }
+
+    func resetRange() {
+        slider.maximumValue = 60
+        slider.value = preferredAngle
+        updateAccessibilityValue()
+    }
+
+    func recordAngle() {
+        preferredAngle = slider.value
+        updateAccessibilityValue()
+    }
+
+    func limitAngle(to angle: CGFloat) {
+        slider.maximumValue = Float(angle)
+        updateAccessibilityValue()
+    }
+
+    private func updateAccessibilityValue() {
+        slider.accessibilityValue = "\(Int(slider.value.rounded()))°"
+    }
+}
+
 final class MapViewOverlay: UIView {
     private var cancellables = Set<AnyCancellable>()
     private(set) var zoom = PlaybackMapZoom()
-    var onChange: (() -> Void)?
+    var onChange: ((_ animated: Bool) -> Void)?
+    var pitch: CGFloat { tiltControl.pitch }
+    var heading: CLLocationDirection { tiltControl.slider.isHidden ? 0 : 45 }
 
     // A tiny fictional street grid, enlarged with nearest-neighbor sampling. Even the
     // first frame of a private tap contains no real map, labels, or position dot.
@@ -146,7 +239,7 @@ final class MapViewOverlay: UIView {
     }()
 
     private let layerButton = PlaybackControls.button(symbol: "globe.americas.fill", label: "Show satellite map")
-    private let toggle3DButton = PlaybackControls.button(symbol: "view.3d", label: "Show 3D map")
+    private let tiltControl = MapTiltControl()
     private let zoomInButton = PlaybackControls.button(symbol: "plus", label: "Zoom in", configuration: .plain())
     private let zoomOutButton = PlaybackControls.button(symbol: "minus", label: "Zoom out", configuration: .plain())
     private let toggleAnnotationsButton = PlaybackControls.button(symbol: "person.2.fill", label: "Show both locations")
@@ -171,6 +264,24 @@ final class MapViewOverlay: UIView {
         Current.mapDimensionSubject.send(Current.mapDimensionSubject.value == .two ? .three : .two)
     }
 
+    @objc private func angleChanged() {
+        guard !tiltControl.slider.isHidden else { return }
+        tiltControl.recordAngle()
+        onChange?(false)
+    }
+
+    @objc private func beginAdjustingAngle() {
+        Haptics.play(.selection)
+    }
+
+    // MapKit can lower the maximum pitch as the camera pulls away. Keep the
+    // user's angle for the next zoom level, but show the actual limit here.
+    func reflectCamera(distance: CLLocationDistance, pitch actual: CGFloat) {
+        guard abs(distance - zoom.distance) < zoom.distance * 0.05, actual + 0.5 < pitch else { return }
+        tiltControl.limitAngle(to: actual)
+        updateCameraControls()
+    }
+
     @objc private func toggleAnnotationsGroupAction() {
         Haptics.play(.selection)
         Current.mapAnnotationsSubject.send(Current.mapAnnotationsSubject.value == .them ? .all : .them)
@@ -180,15 +291,24 @@ final class MapViewOverlay: UIView {
         let inward = sender === zoomInButton
         guard sender.isEnabled, zoom.move(inward: inward) else { return }
         Haptics.play(.selection)
-        updateZoomButtons()
+        tiltControl.resetRange()
+        updateCameraControls()
         if !UIAccessibility.isReduceMotionEnabled {
             sender.imageView?.addSymbolEffect(inward ? .bounce.up : .bounce.down, options: .speed(1.5))
         }
-        onChange?()
+        onChange?(true)
     }
 
-    private func updateZoomButtons() {
+    private func updateCameraControls() {
         let focused = Current.mapAnnotationsSubject.value == .them
+        let wasHidden = tiltControl.slider.isHidden
+        tiltControl.configure(enabled: focused && zoom.canZoomIn && zoom.canZoomOut,
+                              tilted: Current.mapDimensionSubject.value == .three)
+        if wasHidden != tiltControl.slider.isHidden, window != nil, !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.24, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                self.layoutIfNeeded()
+            }
+        }
         zoomInButton.isEnabled = focused && zoom.canZoomIn
         zoomOutButton.isEnabled = focused && zoom.canZoomOut
         zoomInButton.accessibilityValue = focused ? zoom.name : nil
@@ -214,7 +334,7 @@ final class MapViewOverlay: UIView {
 
 extension MapViewOverlay: ViewBootstrappable {
     func configureViews() {
-        let left = UIStackView(arrangedSubviews: [layerButton, toggle3DButton])
+        let left = UIStackView(arrangedSubviews: [layerButton, tiltControl])
         let right = UIStackView(arrangedSubviews: [makeZoomControl(), toggleAnnotationsButton])
         for stack in [left, right] {
             stack.translatesAutoresizingMaskIntoConstraints = false
@@ -223,7 +343,11 @@ extension MapViewOverlay: ViewBootstrappable {
             addSubview(stack)
             stack.topAnchor.constraint(equalTo: topAnchor, constant: 14).isActive = true
         }
+        let aboveFooter = left.bottomAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.bottomAnchor,
+                                                       constant: -PlaybackControls.size - 14)
+        aboveFooter.priority = .init(999)
         NSLayoutConstraint.activate([
+            aboveFooter,
             left.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: PlaybackControls.margin),
             right.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -PlaybackControls.margin),
         ])
@@ -231,7 +355,9 @@ extension MapViewOverlay: ViewBootstrappable {
 
     func configureButtonTargets() {
         layerButton.addTarget(self, action: #selector(toggleLayer), for: .touchUpInside)
-        toggle3DButton.addTarget(self, action: #selector(toggleMapPreviewModeAction), for: .touchUpInside)
+        tiltControl.button.addTarget(self, action: #selector(toggleMapPreviewModeAction), for: .touchUpInside)
+        tiltControl.slider.addTarget(self, action: #selector(beginAdjustingAngle), for: .touchDown)
+        tiltControl.slider.addTarget(self, action: #selector(angleChanged), for: .valueChanged)
         zoomInButton.addTarget(self, action: #selector(stepZoom(_:)), for: .touchUpInside)
         zoomOutButton.addTarget(self, action: #selector(stepZoom(_:)), for: .touchUpInside)
         toggleAnnotationsButton.addTarget(self, action: #selector(toggleAnnotationsGroupAction), for: .touchUpInside)
@@ -239,19 +365,15 @@ extension MapViewOverlay: ViewBootstrappable {
 
     func configureStreams() {
         Current.mapDimensionSubject.combineLatest(Current.mapAnnotationsSubject, Current.mapSatelliteSubject)
-            .sink { [weak self] dimension, group, satellite in
+            .sink { [weak self] _, group, satellite in
                 guard let self else { return }
                 let focused = group == .them
-                let show3D = dimension == .two || !focused
                 layerButton.configuration?.image = UIImage(systemName: satellite ? "map.fill" : "globe.americas.fill")
                 layerButton.accessibilityLabel = satellite ? "Show street map" : "Show satellite map"
-                toggle3DButton.isEnabled = focused
-                toggle3DButton.configuration?.image = UIImage(systemName: show3D ? "view.3d" : "view.2d")
-                toggle3DButton.accessibilityLabel = show3D ? "Show 3D map" : "Show 2D map"
-                updateZoomButtons()
+                updateCameraControls()
                 toggleAnnotationsButton.configuration?.image = UIImage(systemName: focused ? "person.2.fill" : "person.fill")
                 toggleAnnotationsButton.accessibilityLabel = focused ? "Show both locations" : "Zoom to sender"
-                onChange?()
+                onChange?(true)
             }
             .store(in: &cancellables)
     }
