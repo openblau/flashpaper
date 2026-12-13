@@ -1,0 +1,171 @@
+// VideoEnvelope.swift
+// Copyright (c) 2026 Flashpaper, LLC
+
+import CloudKit
+import CryptoKit
+import Foundation
+
+/// One immutable video in the group's zone. Only the small key packets grow with the group.
+nonisolated struct VideoEnvelope: Sendable {
+    static let version = 1
+    static let routingKeys = [MessageKey.videoManifest, .manifestSignature, .videoReference].map(\.rawValue)
+    private static let domain = Data("Flashpaper/video-manifest/v1".utf8)
+    private static let wrapper = PublicKeyCryptography(protocolSalt: Data("Flashpaper/video-key/v1".utf8))
+
+    private struct KeyMaterial: Codable {
+        let key: Data
+        let receiptID: UUID
+        var receiptName: String { "receipt-" + receiptID.uuidString }
+    }
+
+    private struct Packet: Codable {
+        let wrapped: SealedMessage
+        let receiptHash: Data
+    }
+
+    private struct Manifest: Codable {
+        let version: Int
+        let group: String
+        let senderSigningKey: Data
+        let notification: String
+        let ciphertextHash: Data
+        let packets: [String: Packet]
+    }
+
+    private let manifest: Manifest
+    private let record: CKRecord
+    private let signer: Curve25519.Signing.PublicKey
+
+    private static func digest(_ data: Data) -> Data {
+        Data(SHA256.hash(data: data))
+    }
+
+    // Naming the record by the signed manifest prevents replacement with a shorter recipient list.
+    private static func recordName(for manifest: Data) -> String {
+        "video-" + digest(manifest).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func seal(_ movie: Data, in group: CKRecord,
+                     recipients: [String: Curve25519.KeyAgreement.PublicKey],
+                     signedBy sender: Curve25519.Signing.PrivateKey,
+                     notification: String) throws -> CKRecord {
+        guard !recipients.isEmpty else { throw CloudKitSyncError.noRecipientsInGroup }
+        guard !movie.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        let key = SymmetricKey(size: .bits256)
+        let ciphertext = try ChaChaPoly.seal(movie, using: key).combined
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let packets = try recipients.mapValues { recipient in
+            // The receipt name is a random capability, revealed only inside this recipient's packet.
+            let material = KeyMaterial(key: key.withUnsafeBytes { Data($0) }, receiptID: UUID())
+            let wrapped = try wrapper.encrypt(encoder.encode(material), to: recipient, signedBy: sender)
+            return Packet(wrapped: wrapped, receiptHash: digest(Data(material.receiptName.utf8)))
+        }
+        let manifest = Manifest(version: version, group: group.recordID.recordName,
+                                senderSigningKey: sender.publicKey.rawRepresentation,
+                                notification: notification, ciphertextHash: digest(ciphertext), packets: packets)
+        let bytes = try encoder.encode(manifest)
+        let id = CKRecord.ID(recordName: recordName(for: bytes), zoneID: group.recordID.zoneID)
+        let record = CKRecord(recordType: .videoEnvelope, recordID: id)
+        record.setParent(group)
+        record[MessageKey.videoManifest] = bytes
+        record[MessageKey.manifestSignature] = try sender.signature(for: domain + bytes)
+        let url = URL.randomEncryptedOutboxSaveURL(with: .dat)
+        try ciphertext.write(to: url, options: .atomic)
+        record[MessageKey.ciphertext] = CKAsset(fileURL: url)
+        return record
+    }
+
+    /// Verify the original recipient snapshot even when scanning headers without downloading assets.
+    init(_ record: CKRecord) throws {
+        guard record.recordType == .videoEnvelope,
+              let bytes = record[MessageKey.videoManifest] as? Data,
+              record.recordID.recordName == Self.recordName(for: bytes),
+              let signature = record[MessageKey.manifestSignature] as? Data else {
+            throw PublicKeyCryptography.DecryptionErrors.authenticationError
+        }
+        let manifest = try PropertyListDecoder().decode(Manifest.self, from: bytes)
+        let signer = try Curve25519.Signing.PublicKey(rawRepresentation: manifest.senderSigningKey)
+        guard manifest.version == Self.version,
+              manifest.group == record.parent?.recordID.recordName,
+              !manifest.packets.isEmpty,
+              Set(manifest.packets.values.map(\.receiptHash)).count == manifest.packets.count,
+              signer.isValidSignature(signature, for: Self.domain + bytes) else {
+            throw PublicKeyCryptography.DecryptionErrors.authenticationError
+        }
+        self.manifest = manifest
+        self.record = record
+        self.signer = signer
+    }
+
+    var notification: String { manifest.notification }
+
+    func processedID(for recipient: String) -> String {
+        "\(recipient)/\(record.recordID.recordName)"
+    }
+
+    /// A retry unwraps only the small packet. A new delivery must authenticate and atomically
+    /// persist the full movie before the receipt can leave the device.
+    func receive(for recipient: String, using privateKey: Curve25519.KeyAgreement.PrivateKey,
+                 processed: Set<String>, destination: URL? = nil) throws -> CKRecord {
+        guard let packet = manifest.packets[recipient] else {
+            throw PublicKeyCryptography.DecryptionErrors.authenticationError
+        }
+        let bytes = try Self.wrapper.decrypt(packet.wrapped, using: privateKey, from: signer)
+        let material = try PropertyListDecoder().decode(KeyMaterial.self, from: bytes)
+        guard material.key.count == 32, Self.digest(Data(material.receiptName.utf8)) == packet.receiptHash else {
+            throw PublicKeyCryptography.DecryptionErrors.authenticationError
+        }
+        if !processed.contains(processedID(for: recipient)) {
+            guard let url = (record[MessageKey.ciphertext] as? CKAsset)?.fileURL else {
+                throw PublicKeyCryptography.DecryptionErrors.invalidCiphertext
+            }
+            let ciphertext = try Data(contentsOf: url, options: .mappedIfSafe)
+            guard Self.digest(ciphertext) == manifest.ciphertextHash else {
+                throw PublicKeyCryptography.DecryptionErrors.authenticationError
+            }
+            let movie = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: ciphertext), using: SymmetricKey(data: material.key))
+            let output = destination ?? URL.randomInboxSaveURL(fileExtension: .mov, date: record.creationDate ?? Date())
+            try movie.write(to: output, options: .atomic)
+        }
+        let id = CKRecord.ID(recordName: material.receiptName, zoneID: record.recordID.zoneID)
+        let receipt = CKRecord(recordType: .videoReceipt, recordID: id)
+        receipt.setParent(record)
+        receipt[MessageKey.videoReference] = CKRecord.Reference(recordID: record.recordID, action: .deleteSelf)
+        return receipt
+    }
+
+    struct InboxPlan: Sendable {
+        var downloads = [CKRecord.ID]()
+        var receiptRetries = [CKRecord]()
+        var completed = [CKRecord.ID]()
+    }
+
+    /// Each device writes an independent, idempotent receipt. Delete only when a zone scan
+    /// contains every distinct proof for this specific video, including offline recipients.
+    static func plan(headers: [CKRecord], recipient: String, processed: Set<String>) -> InboxPlan {
+        var proofs = [CKRecord.ID: Set<Data>]()
+        for receipt in headers where receipt.recordType == .videoReceipt {
+            guard let video = receipt[MessageKey.videoReference] as? CKRecord.Reference,
+                  video.action == .deleteSelf, receipt.parent?.recordID == video.recordID,
+                  receipt.recordID.zoneID == video.recordID.zoneID else { continue }
+            proofs[video.recordID, default: []].insert(digest(Data(receipt.recordID.recordName.utf8)))
+        }
+        var plan = InboxPlan()
+        for record in headers where record.recordType == .videoEnvelope {
+            guard let envelope = try? VideoEnvelope(record) else { continue }
+            let packets = envelope.manifest.packets
+            let delivered = proofs[record.recordID] ?? []
+            if packets.values.allSatisfy({ delivered.contains($0.receiptHash) }) {
+                plan.completed.append(record.recordID)
+            } else if let packet = packets[recipient], !delivered.contains(packet.receiptHash) {
+                if processed.contains(envelope.processedID(for: recipient)) {
+                    plan.receiptRetries.append(record)
+                } else {
+                    plan.downloads.append(record.recordID)
+                }
+            }
+        }
+        return plan
+    }
+}

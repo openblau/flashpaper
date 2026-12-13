@@ -1,4 +1,4 @@
-# Tapsnap
+# Flashpaper
 
 ## Group video delivery
 
@@ -10,7 +10,7 @@ A recipient posts its receipt after authenticating the movie and writing it atom
 
 ### CloudKit rollout
 
-The following fields belong to the `iCloud.com.joeblau.tapsnap` container. Inbox scans use zone changes and require no new query indexes.
+The following fields belong to the `iCloud.com.joeblau.flashpaper` container. Inbox scans use zone changes and require no new query indexes.
 
 | Record | Fields | Database |
 | --- | --- | --- |
@@ -20,4 +20,6 @@ The following fields belong to the `iCloud.com.joeblau.tapsnap` container. Inbox
 
 Before TestFlight distribution, verify these fields in development and [deploy the schema to production](https://developer.apple.com/documentation/cloudkit/deploying-an-icloud-container-s-schema). Updated apps advertise support during key synchronization.
 
-The default tests use local synthetic data. To run `VideoCloudTests`, add `TAPSNAP_CLOUDKIT_TESTS` to the test target's active compilation conditions on a development build with iCloud. The test uses two synthetic recipient keys in a temporary private zone and removes that zone afterward.
+The default tests use local synthetic data. To run `VideoCloudTests`, add `FLASHPAPER_CLOUDKIT_TESTS` to the test target's active compilation conditions on a development build with iCloud. The test uses two synthetic recipient keys in a temporary private zone and removes that zone afterward.
+
+To check **Continue with iCloud** on a signed development device, enable `FLASHPAPER_SIGN_IN_TESTS` for the test target. The test signs in with the device’s iCloud account, creates its Flashpaper development profile if needed, and reads the profile back from CloudKit.

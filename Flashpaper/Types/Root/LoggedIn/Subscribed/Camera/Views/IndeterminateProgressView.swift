@@ -1,0 +1,138 @@
+// IndeterminateProgressView.swift
+// Copyright (c) 2020 Flashpaper, LLC
+
+import UIKit
+
+public typealias IndeterminateCompletionHandler = () -> Void
+
+final class IndeterminateProgressView: UIView {
+    var isAnimating: Bool {
+        get {
+            bit.layer.animation(forKey: bitAnimationKey) != nil
+        }
+        set {
+            if newValue {
+                startAnimating()
+            } else {
+                stopAnimating(withExitTransition: false, completion: nil)
+            }
+        }
+    }
+
+    private lazy var bit: UIView = {
+        let view = UIView()
+        view.backgroundColor = .systemBlue
+        self.addSubview(view)
+        return view
+    }()
+
+    private let bitAnimationKey = "bitAnimationKey"
+    private let bitAnimationDuration: TimeInterval = 0.7
+    private let bitExitTransitionKey = "bitExitTransitionKey"
+    private let bitExitTransitionDuration: TimeInterval = 0.3
+    private let bitExpandedWidth: CGFloat = 128
+    private let bitHeight: CGFloat = 4
+    private var bitContractedWidth: CGFloat { bitHeight }
+    private var trackWidth: CGFloat {
+        bounds.width > 0 ? bounds.width : (superview?.bounds.width ?? 390)
+    }
+    private var leftEdgePosition: CGFloat { bitContractedWidth / 2.0 }
+    private var rightEdgePosition: CGFloat { max(leftEdgePosition, trackWidth - bitContractedWidth / 2.0) }
+
+    override init(frame _: CGRect) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        isUserInteractionEnabled = false
+        bit.layer.bounds.size = CGSize(width: bitContractedWidth, height: bitHeight)
+        bit.layer.opacity = 0
+        resetBitPosition()
+    }
+
+    required init?(coder _: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func resetBitPosition() {
+        bit.layer.position.x = bitContractedWidth / 2.0
+        bit.layer.position.y = max(bitHeight / 2.0, bounds.size.height / 2.0)
+    }
+
+    func startAnimating() {
+        layoutIfNeeded()
+        resetBitPosition()
+
+        CATransaction.begin()
+
+        let moveLeftAndRight = CABasicAnimation(keyPath: "position.x")
+        moveLeftAndRight.fromValue = leftEdgePosition
+        moveLeftAndRight.toValue = rightEdgePosition
+        moveLeftAndRight.timingFunction = CAMediaTimingFunction(controlPoints: 0.65, 0, 0.35, 1)
+
+        let expandAndContract = CAKeyframeAnimation(keyPath: "bounds.size.width")
+        expandAndContract.values = [bitContractedWidth, bitExpandedWidth, bitContractedWidth]
+        expandAndContract.keyTimes = [0, 0.5, 1]
+        expandAndContract.timingFunctions = [
+            CAMediaTimingFunction(controlPoints: 0.8, 0, 0.7, 1),
+            CAMediaTimingFunction(controlPoints: 0.3, 0, 0.2, 1),
+        ]
+
+        let group = CAAnimationGroup()
+        group.duration = bitAnimationDuration
+        group.autoreverses = true
+        group.repeatCount = Float.infinity
+        group.animations = [moveLeftAndRight, expandAndContract]
+        group.isRemovedOnCompletion = false
+
+        bit.layer.opacity = 1
+        bit.layer.removeAnimation(forKey: bitExitTransitionKey)
+        bit.layer.add(group, forKey: bitAnimationKey)
+
+        CATransaction.commit()
+    }
+
+    func stopAnimating(withExitTransition shouldTransition: Bool, completion: IndeterminateCompletionHandler?) {
+        if shouldTransition {
+            performExitTransition(withCompletion: completion)
+        } else {
+            bit.layer.removeAnimation(forKey: bitAnimationKey)
+            bit.layer.removeAnimation(forKey: bitExitTransitionKey)
+            bit.layer.opacity = 0
+            completion?()
+        }
+    }
+
+    private func performExitTransition(withCompletion completion: IndeterminateCompletionHandler?) {
+        guard isAnimating, let presentationLayer = bit.layer.presentation() else {
+            stopAnimating(withExitTransition: false, completion: completion)
+            return
+        }
+
+        let currentWidth = trackWidth
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock(completion)
+
+        let moveToCenter = CABasicAnimation(keyPath: "position.x")
+        moveToCenter.fromValue = presentationLayer.position.x
+        moveToCenter.toValue = Float(currentWidth / 2.0)
+
+        let expandToFullWidth = CABasicAnimation(keyPath: "bounds.size.width")
+        expandToFullWidth.fromValue = presentationLayer.bounds.size.width
+        expandToFullWidth.toValue = Float(currentWidth)
+
+        let fadeOut = CABasicAnimation(keyPath: "opacity")
+        fadeOut.fromValue = 1
+        fadeOut.toValue = 0
+
+        let group = CAAnimationGroup()
+        group.duration = bitExitTransitionDuration
+        group.animations = [moveToCenter, expandToFullWidth, fadeOut]
+        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.1, 0.7, 0.25, 1)
+
+        bit.layer.removeAnimation(forKey: bitAnimationKey)
+        bit.layer.add(group, forKey: bitExitTransitionKey)
+        bit.layer.opacity = 0
+
+        CATransaction.commit()
+    }
+}

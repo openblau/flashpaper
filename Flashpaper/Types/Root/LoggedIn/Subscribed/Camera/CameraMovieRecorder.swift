@@ -1,0 +1,984 @@
+// CameraMovieRecorder.swift
+// Copyright (c) 2026 Flashpaper, LLC
+
+import AVFoundation
+import CoreMedia
+import CoreVideo
+import os
+import VideoToolbox
+
+/// Pure orientation & portrait-frame policy shared across capture connections and movie writing.
+nonisolated enum CameraOrientationPolicy {
+    /// Normalizes any angle in degrees into `{0, 90, 180, 270}`.
+    static func normalizedAngle(_ rawAngle: CGFloat) -> CGFloat {
+        guard rawAngle.isFinite else { return 0 }
+        let mod = (rawAngle.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360)
+        let snapped = (mod / 90).rounded() * 90
+        return snapped.truncatingRemainder(dividingBy: 360)
+    }
+
+    /// Picks the sensor dynamic aspect ratio (e.g., iPhone Air / iPhone 17 Pro square Center Stage front sensor)
+    /// so that AFTER rotating by `portraitRotationAngle`, frames match upright 9:16 portrait.
+    static func preferredDynamicAspectRatio(
+        supported: [AVCaptureDevice.AspectRatio],
+        portraitRotationAngle: CGFloat
+    ) -> AVCaptureDevice.AspectRatio? {
+        guard !supported.isEmpty else { return nil }
+        let angle = normalizedAngle(portraitRotationAngle)
+        let swapsAxes = (angle == 90 || angle == 270)
+        let preferences: [AVCaptureDevice.AspectRatio] = swapsAxes
+            ? [.ratio16x9, .ratio4x3, .ratio1x1]
+            : [.ratio9x16, .ratio3x4, .ratio1x1]
+        return preferences.first { supported.contains($0) } ?? supported.first
+    }
+
+    /// The writer has one square-pixel, 9:16 canvas for the whole clip. A square
+    /// or 4:3 first sensor must not dictate the aspect ratio of later cameras.
+    static func portraitVideoSettings(from settings: [String: Any]) -> [String: Any] {
+        var normalized = settings
+        if let width = (settings[AVVideoWidthKey] as? NSNumber)?.intValue,
+           let height = (settings[AVVideoHeightKey] as? NSNumber)?.intValue {
+            // Use the largest inscribed 9:16 rectangle with even encoder dimensions.
+            let units = min(min(width, height) / 18, max(width, height) / 32)
+            normalized[AVVideoWidthKey] = units * 18
+            normalized[AVVideoHeightKey] = units * 32
+
+            // Each recipient gets a separate encrypted copy. Budget for delivery
+            // in the original encode so unedited clips need no second pass.
+            if units == 60,
+               (settings[AVVideoCodecKey] as? AVVideoCodecType) == .hevc,
+               var compression = settings[AVVideoCompressionPropertiesKey] as? [String: Any],
+               let fps = compression[AVVideoExpectedSourceFrameRateKey] as? NSNumber, fps.doubleValue <= 30,
+               let rate = compression[AVVideoAverageBitRateKey] as? NSNumber, rate.intValue > 5_000_000 {
+                compression[AVVideoAverageBitRateKey] = 5_000_000
+                normalized[AVVideoCompressionPropertiesKey] = compression
+            }
+        }
+        normalized.removeValue(forKey: AVVideoCleanApertureKey)
+        normalized.removeValue(forKey: AVVideoPixelAspectRatioKey)
+        normalized[AVVideoScalingModeKey] = AVVideoScalingModeResizeAspectFill
+        return normalized
+    }
+
+    static func isPortraitFrame(width: Int, height: Int, residualAngle: CGFloat) -> Bool {
+        let angle = normalizedAngle(residualAngle)
+        return angle == 90 || angle == 270 ? height <= width : width <= height
+    }
+
+    /// Computes how many clockwise degrees (in `{0, 90, 180, 270}`) a delivered pixel buffer still needs
+    /// to rotate when the capture connection's current rotation differs from the target portrait angle.
+    static func residualRotationAngle(
+        expectedPortraitAngle: CGFloat,
+        connectionAngle: CGFloat
+    ) -> CGFloat {
+        normalizedAngle(expectedPortraitAngle - connectionAngle)
+    }
+
+    /// Standard high-fidelity AAC fallback used if `recommendedAudioSettingsForAssetWriter` is temporarily
+    /// unavailable while an audio connection is active.
+    static var fallbackAudioSettings: [String: Any] {
+        [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVNumberOfChannelsKey: 1,
+            AVSampleRateKey: 48_000,
+            AVEncoderBitRateKey: 128_000,
+        ]
+    }
+}
+
+/// Shared timeline alignment math for encoding, music overlay mixing, and gapless replay looping.
+nonisolated enum MovieTimelineAlignment {
+    /// Computes the exact overlapping range where BOTH video and audio (when present) are active,
+    /// eliminating frozen last frames and silent tails caused by AAC priming/padding or track skew.
+    static func alignedTimeRange(
+        videoRange: CMTimeRange,
+        audioRange: CMTimeRange?,
+        containerDuration: CMTime
+    ) -> CMTimeRange {
+        guard videoRange.isValid, !videoRange.isEmpty, videoRange.duration.isNumeric, videoRange.duration > .zero else {
+            return .invalid
+        }
+        var start = max(.zero, videoRange.start)
+        var end = (containerDuration.isNumeric && containerDuration > .zero)
+            ? min(videoRange.end, containerDuration)
+            : videoRange.end
+
+        if let audioRange, audioRange.isValid, !audioRange.isEmpty,
+           audioRange.duration.isNumeric, audioRange.duration > .zero {
+            let overlapStart = max(start, max(.zero, audioRange.start))
+            let overlapEnd = min(end, audioRange.end)
+            if overlapEnd > overlapStart {
+                start = overlapStart
+                end = overlapEnd
+            }
+        }
+
+        let duration = end - start
+        guard duration.isNumeric, duration > .zero else { return .invalid }
+        return CMTimeRange(start: start, duration: duration)
+    }
+
+    static func alignedTimeRange(for asset: AVAsset) async throws -> CMTimeRange {
+        let duration = try await asset.load(.duration)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        guard let videoTrack = videoTracks.first else { return .invalid }
+        let videoRange = try await videoTrack.load(.timeRange)
+        let audioRange: CMTimeRange?
+        if let audioTrack = try await asset.loadTracks(withMediaType: .audio).first {
+            audioRange = try await audioTrack.load(.timeRange)
+        } else {
+            audioRange = nil
+        }
+        return alignedTimeRange(videoRange: videoRange, audioRange: audioRange, containerDuration: duration)
+    }
+
+    /// Number of back-to-back in-memory repetitions spliced into a single `AVMutableComposition`
+    /// so playback loops continuously inside one decoder/audio renderer without per-loop teardown pauses.
+    static func seamlessRepeatCount(for clipDuration: CMTime, targetWindowSeconds: Double = 60) -> Int {
+        let seconds = clipDuration.seconds
+        guard seconds.isFinite, seconds > 0.05 else { return 1 }
+        return max(1, min(32, Int(ceil(targetWindowSeconds / seconds))))
+    }
+}
+
+/// Maps a continuous interval on the recorded movie timeline back to its elapsed source-clock offset
+/// so overlaid music stays beat-locked even when a camera flip removes a capture gap.
+nonisolated struct RecordedTimelineSegment: Equatable, Sendable {
+    /// Start time in the output movie (relative to `0`).
+    let outputStart: CMTime
+    /// Elapsed wall/capture offset from the start of recording (includes any prior cut gaps).
+    let sourceOffset: CMTime
+    /// Duration of this continuous segment.
+    let duration: CMTime
+}
+
+/// Result of a completed camera movie capture, carrying both the encoded file and its continuous segments.
+nonisolated struct RecordedMovie: Equatable, Sendable {
+    let url: URL
+    let segments: [RecordedTimelineSegment]
+}
+
+nonisolated enum RecordingAudioSettings {
+    /// Preserve the capture route's bitrate convention. AVAssetWriterInput raises
+    /// an Objective-C exception if given both total and per-channel bitrates.
+    static func highFidelityAudioSettings(from settings: [String: Any]) -> [String: Any] {
+        guard (settings[AVFormatIDKey] as? NSNumber)?.uint32Value == kAudioFormatMPEG4AAC else { return settings }
+        var upgraded = settings
+        if let perChannel = settings[AVEncoderBitRatePerChannelKey] as? NSNumber {
+            upgraded.removeValue(forKey: AVEncoderBitRateKey)
+            upgraded[AVEncoderBitRatePerChannelKey] = max(perChannel.intValue, 128_000)
+            return upgraded
+        }
+        let channels = max(1, (settings[AVNumberOfChannelsKey] as? NSNumber)?.intValue ?? 1)
+        let minimumBitRate = channels * 128_000
+        let existingBitRate = (settings[AVEncoderBitRateKey] as? NSNumber)?.intValue ?? 0
+        if existingBitRate < minimumBitRate {
+            upgraded[AVEncoderBitRateKey] = minimumBitRate
+        }
+        return upgraded
+    }
+}
+
+/// Hardware-accelerated frame normalizer using VideoToolbox (`VTPixelRotationSession` + `VTPixelTransferSession`)
+/// so every frame written to a recording matches the writer's exact portrait dimensions and pixel format,
+/// even across mid-recording camera flips between sensors with different aspect ratios or resolutions.
+nonisolated final class VideoFrameNormalizer {
+    let targetWidth: Int
+    let targetHeight: Int
+
+    private var canonicalPixelFormat: OSType?
+    private var transferSession: VTPixelTransferSession?
+    private var rotationSession: VTPixelRotationSession?
+    private var rotationAngleConfigured: CGFloat?
+    private var intermediatePool: CVPixelBufferPool?
+    private var intermediateSize: (width: Int, height: Int, format: OSType)?
+    private var outputPool: CVPixelBufferPool?
+    private var outputPoolFormat: OSType?
+
+    init(targetWidth: Int, targetHeight: Int) {
+        self.targetWidth = max(2, targetWidth)
+        self.targetHeight = max(2, targetHeight)
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    func invalidate() {
+        if let transferSession {
+            VTPixelTransferSessionInvalidate(transferSession)
+            self.transferSession = nil
+        }
+        if let rotationSession {
+            VTPixelRotationSessionInvalidate(rotationSession)
+            self.rotationSession = nil
+        }
+        rotationAngleConfigured = nil
+        intermediatePool = nil
+        intermediateSize = nil
+        outputPool = nil
+        outputPoolFormat = nil
+    }
+
+    /// Returns either the original sample buffer (zero-copy fast path) or a hardware-normalized
+    /// sample buffer matching `(targetWidth, targetHeight)` and `canonicalPixelFormat` with identical timing.
+    func normalize(_ sample: CMSampleBuffer, residualRotationDegrees: CGFloat = 0, copyPixels: Bool = false) -> CMSampleBuffer? {
+        guard let sourceBuffer = CMSampleBufferGetImageBuffer(sample) else { return nil }
+
+        let srcWidth = CVPixelBufferGetWidth(sourceBuffer)
+        let srcHeight = CVPixelBufferGetHeight(sourceBuffer)
+        guard CameraOrientationPolicy.isPortraitFrame(width: srcWidth, height: srcHeight,
+                                                      residualAngle: residualRotationDegrees) else { return nil }
+        let srcFormat = CVPixelBufferGetPixelFormatType(sourceBuffer)
+        let targetFormat = canonicalPixelFormat ?? srcFormat
+        canonicalPixelFormat = targetFormat
+
+        let rotation = CameraOrientationPolicy.normalizedAngle(residualRotationDegrees)
+
+        // Keep camera frames zero-copy. The real-time hardware encoder also
+        // requires IOSurface backing, even if the pixel dimensions already match.
+        if !copyPixels, rotation == 0, srcWidth == targetWidth, srcHeight == targetHeight,
+           srcFormat == targetFormat, CVPixelBufferGetIOSurface(sourceBuffer) != nil {
+            return sample
+        }
+
+        guard let normalizedBuffer = normalizePixelBuffer(
+            sourceBuffer,
+            sourceWidth: srcWidth,
+            sourceHeight: srcHeight,
+            sourceFormat: srcFormat,
+            targetFormat: targetFormat,
+            rotationDegrees: rotation, copyPixels: copyPixels
+        ) else { return nil }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMSampleBufferGetDuration(sample),
+            presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sample),
+            decodeTimeStamp: CMSampleBufferGetDecodeTimeStamp(sample)
+        )
+        var formatDescription: CMVideoFormatDescription?
+        let descStatus = CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: normalizedBuffer,
+            formatDescriptionOut: &formatDescription
+        )
+        guard descStatus == noErr, let formatDescription else { return nil }
+
+        var outputSample: CMSampleBuffer?
+        let createStatus = CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: normalizedBuffer,
+            formatDescription: formatDescription,
+            sampleTiming: &timing,
+            sampleBufferOut: &outputSample
+        )
+        guard createStatus == noErr, let outputSample else { return nil }
+        return outputSample
+    }
+
+    /// Exposed for deterministic unit testing of hardware rotation + aspect-fill crop directly on `CVPixelBuffer`.
+    func normalizePixelBuffer(
+        _ sourceBuffer: CVPixelBuffer,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        sourceFormat: OSType,
+        targetFormat: OSType,
+        rotationDegrees: CGFloat, copyPixels: Bool = false
+    ) -> CVPixelBuffer? {
+        let rotation = CameraOrientationPolicy.normalizedAngle(rotationDegrees)
+        var workingBuffer = sourceBuffer
+        var workingWidth = sourceWidth
+        var workingHeight = sourceHeight
+
+        if rotation != 0 {
+            let swapsAxes = (rotation == 90 || rotation == 270)
+            let rotatedWidth = swapsAxes ? sourceHeight : sourceWidth
+            let rotatedHeight = swapsAxes ? sourceWidth : sourceHeight
+
+            // If rotating directly produces our exact output size & format, rotate straight into outputPool.
+            let directToOutput = (rotatedWidth == targetWidth && rotatedHeight == targetHeight && sourceFormat == targetFormat)
+            let destination: CVPixelBuffer?
+            if directToOutput {
+                destination = dequeueOutputBuffer(format: targetFormat)
+            } else {
+                destination = dequeueIntermediateBuffer(width: rotatedWidth, height: rotatedHeight, format: sourceFormat)
+            }
+
+            guard let destination,
+                  let rotator = ensureRotationSession(angle: rotation) else {
+                return nil
+            }
+            let status = VTPixelRotationSessionRotateImage(rotator, sourceBuffer, destination)
+            guard status == noErr else { return nil }
+            propagateColorAttachments(from: sourceBuffer, to: destination)
+
+            if directToOutput {
+                return destination
+            }
+            workingBuffer = destination
+            workingWidth = rotatedWidth
+            workingHeight = rotatedHeight
+        }
+
+        if !copyPixels, workingWidth == targetWidth, workingHeight == targetHeight,
+           CVPixelBufferGetPixelFormatType(workingBuffer) == targetFormat,
+           CVPixelBufferGetIOSurface(workingBuffer) != nil {
+            return workingBuffer
+        }
+
+        guard let destination = dequeueOutputBuffer(format: targetFormat),
+              let transfer = ensureTransferSession() else {
+            return nil
+        }
+        let status = VTPixelTransferSessionTransferImage(transfer, from: workingBuffer, to: destination)
+        guard status == noErr else { return nil }
+        propagateColorAttachments(from: sourceBuffer, to: destination)
+        return destination
+    }
+
+    private func ensureRotationSession(angle: CGFloat) -> VTPixelRotationSession? {
+        if rotationSession == nil {
+            var session: VTPixelRotationSession?
+            guard VTPixelRotationSessionCreate(kCFAllocatorDefault, &session) == noErr, let session else {
+                return nil
+            }
+            rotationSession = session
+        }
+        guard let session = rotationSession else { return nil }
+        if rotationAngleConfigured != angle {
+            let constant: CFString = switch angle {
+            case 90: kVTRotation_CW90
+            case 180: kVTRotation_180
+            case 270: kVTRotation_CCW90
+            default: kVTRotation_0
+            }
+            guard VTSessionSetProperty(session, key: kVTPixelRotationPropertyKey_Rotation, value: constant) == noErr else {
+                return nil
+            }
+            rotationAngleConfigured = angle
+        }
+        return session
+    }
+
+    private func ensureTransferSession() -> VTPixelTransferSession? {
+        if let transferSession { return transferSession }
+        var session: VTPixelTransferSession?
+        guard VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &session) == noErr, let session else {
+            return nil
+        }
+        // Trim = hardware aspect-fill centered crop so switching between 4:3, 1:1, and 9:16 sensors never stretches.
+        guard VTSessionSetProperty(session, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Trim) == noErr else {
+            VTPixelTransferSessionInvalidate(session)
+            return nil
+        }
+        _ = VTSessionSetProperty(session, key: kVTPixelTransferPropertyKey_RealTime, value: kCFBooleanTrue)
+        transferSession = session
+        return session
+    }
+
+    private func dequeueOutputBuffer(format: OSType) -> CVPixelBuffer? {
+        if outputPool == nil || outputPoolFormat != format {
+            outputPool = makePool(width: targetWidth, height: targetHeight, format: format)
+            outputPoolFormat = format
+        }
+        guard let outputPool else { return nil }
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, outputPool, &buffer)
+        return status == kCVReturnSuccess ? buffer : nil
+    }
+
+    private func dequeueIntermediateBuffer(width: Int, height: Int, format: OSType) -> CVPixelBuffer? {
+        if intermediatePool == nil || intermediateSize?.width != width || intermediateSize?.height != height || intermediateSize?.format != format {
+            intermediatePool = makePool(width: width, height: height, format: format)
+            intermediateSize = (width, height, format)
+        }
+        guard let intermediatePool else { return nil }
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, intermediatePool, &buffer)
+        return status == kCVReturnSuccess ? buffer : nil
+    }
+
+    private func makePool(width: Int, height: Int, format: OSType) -> CVPixelBufferPool? {
+        let poolAttributes: [CFString: Any] = [
+            kCVPixelBufferPoolMinimumBufferCountKey: 4,
+        ]
+        let bufferAttributes: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: format,
+            kCVPixelBufferWidthKey: width,
+            kCVPixelBufferHeightKey: height,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any],
+        ]
+        var pool: CVPixelBufferPool?
+        let status = CVPixelBufferPoolCreate(
+            kCFAllocatorDefault,
+            poolAttributes as CFDictionary,
+            bufferAttributes as CFDictionary,
+            &pool
+        )
+        return status == kCVReturnSuccess ? pool : nil
+    }
+
+    private func propagateColorAttachments(from source: CVPixelBuffer, to destination: CVPixelBuffer) {
+        for key in [
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferYCbCrMatrixKey,
+        ] {
+            if let value = CVBufferCopyAttachment(source, key, nil) {
+                CVBufferSetAttachment(destination, key, value, .shouldPropagate)
+            }
+        }
+    }
+}
+
+/// Own the short interval while UIKit distinguishes a photo tap from a video hold.
+/// Never retain camera pool surfaces, record an idle preview, or create a file for a tap.
+nonisolated final class CapturePreroll {
+    let pressedAt: CMTime
+    private static let maxWindowSeconds: Double = 1.25
+    private static let maxVideoFrames = 60
+    private static let maxTotalFrames = 240
+    private var frames: [(sample: CMSampleBuffer, video: Bool)] = []
+    private var copier: VideoFrameNormalizer?
+    private var videoCount = 0
+
+    init(pressedAt: CMTime) {
+        self.pressedAt = pressedAt
+    }
+
+    func capture(_ sample: CMSampleBuffer, isVideo: Bool, rotation: CGFloat) {
+        let time = sample.presentationTimeStamp
+        guard time.isNumeric, time >= pressedAt, sample.dataReadiness == .ready else { return }
+
+        // Keep a rolling window up to live handoff instead of freezing early and leaving a startup hole.
+        let cutoffTime = time - CMTime(seconds: Self.maxWindowSeconds, preferredTimescale: 600)
+        while let oldest = frames.first,
+              oldest.sample.presentationTimeStamp < cutoffTime || frames.count >= Self.maxTotalFrames {
+            let removed = frames.removeFirst()
+            if removed.video { videoCount = max(0, videoCount - 1) }
+        }
+
+        if isVideo {
+            guard let image = sample.imageBuffer else { return }
+            while videoCount >= Self.maxVideoFrames, let firstVideoIndex = frames.firstIndex(where: \.video) {
+                frames.remove(at: firstVideoIndex)
+                videoCount = max(0, videoCount - 1)
+            }
+            if copier == nil {
+                let width = CVPixelBufferGetWidth(image)
+                let height = CVPixelBufferGetHeight(image)
+                copier = VideoFrameNormalizer(targetWidth: min(width, height), targetHeight: max(width, height))
+            }
+            if let frame = copier?.normalize(sample, residualRotationDegrees: rotation, copyPixels: true) {
+                frames.append((frame, true))
+                videoCount += 1
+            }
+        } else if let copy = try? sample.copyMicrophoneData() {
+            frames.append((copy, false))
+        }
+    }
+
+    func drain(into recording: MovieRecording, startingAt overrideStart: CMTime? = nil) throws {
+        let effectiveStart = overrideStart.map { max(pressedAt, $0) } ?? pressedAt
+        recording.begin(at: effectiveStart)
+        defer {
+            frames.removeAll()
+            videoCount = 0
+        }
+        for frame in frames {
+            try recording.append(frame.sample, isVideo: frame.video)
+        }
+    }
+}
+
+private nonisolated extension CMSampleBuffer {
+    func copyMicrophoneData() throws -> CMSampleBuffer {
+        var copy: CMBlockBuffer?
+        guard let dataBuffer, let formatDescription,
+              CMBlockBufferCreateContiguous(allocator: nil, sourceBuffer: dataBuffer, blockAllocator: nil,
+                                            customBlockSource: nil, offsetToData: 0, dataLength: dataBuffer.dataLength,
+                                            flags: kCMBlockBufferAlwaysCopyDataFlag, blockBufferOut: &copy) == noErr,
+              let copy else { throw RecordingError.noAudio }
+        return try CMSampleBuffer(dataBuffer: copy, dataReady: true, formatDescription: formatDescription,
+                                  numSamples: numSamples, sampleTimings: sampleTimingInfos(), sampleSizes: sampleSizes(),
+                                  makeDataReadyHandler: { _ in noErr })
+    }
+
+    func shiftingEarlier(by offset: CMTime) throws -> CMSampleBuffer {
+        guard offset > .zero else { return self }
+        var timings = try sampleTimingInfos()
+        for i in timings.indices {
+            timings[i].presentationTimeStamp = timings[i].presentationTimeStamp - offset
+            if timings[i].decodeTimeStamp.isNumeric {
+                timings[i].decodeTimeStamp = timings[i].decodeTimeStamp - offset
+            }
+        }
+        return try CMSampleBuffer(copying: self, withNewTiming: timings)
+    }
+}
+
+/// Both capture delegates and the recording lifecycle run on the same serial queue.
+nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
+    AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    let video = AVCaptureVideoDataOutput()
+    let audio = AVCaptureAudioDataOutput()
+    private let queue = DispatchQueue(label: "app.flashpaper.camera.samples", qos: .userInitiated)
+    private var preroll: CapturePreroll?
+    private var recording: MovieRecording?
+    private var drainID: UUID?
+    private var completion: (@MainActor @Sendable (Result<RecordedMovie, Error>) -> Void)?
+
+    // Bound on the sample queue, in order with the frames from each connection.
+    // Never interpret an old frame using the incoming camera's sensor orientation.
+    private var source: VideoSource?
+    private var firstFrame: AsyncStream<Void>.Continuation?
+
+    private struct VideoSource: Sendable {
+        let connection: ObjectIdentifier
+        let residualAngle: CGFloat
+    }
+
+    func suspendVideo() {
+        queue.async { [self] in
+            source = nil
+            firstFrame?.finish()
+            firstFrame = nil
+        }
+    }
+
+    func bindVideo(to input: AVCaptureDeviceInput, portraitAngle: CGFloat,
+                   firstFrame: AsyncStream<Void>.Continuation? = nil) {
+        guard let connection = video.connection(with: .video),
+              connection.inputPorts.contains(where: { $0.input === input }) else {
+            suspendVideo()
+            firstFrame?.finish()
+            return
+        }
+        let configured = VideoSource(
+            connection: ObjectIdentifier(connection),
+            residualAngle: CameraOrientationPolicy.residualRotationAngle(
+                expectedPortraitAngle: portraitAngle, connectionAngle: connection.videoRotationAngle
+            )
+        )
+        queue.async { [self] in
+            source = configured
+            self.firstFrame?.finish()
+            self.firstFrame = firstFrame
+        }
+    }
+
+    func attach(to session: AVCaptureSession) {
+        guard session.canAddOutput(video) else { return }
+        video.alwaysDiscardsLateVideoFrames = true
+        session.addOutput(video)
+        video.automaticallyConfiguresOutputBufferDimensions = false
+        video.deliversPreviewSizedOutputBuffers = false
+        video.setSampleBufferDelegate(self, queue: queue)
+        if session.canAddOutput(audio) {
+            session.addOutput(audio)
+            audio.setSampleBufferDelegate(self, queue: queue)
+        }
+    }
+
+    func prime(at time: CMTime) {
+        queue.async { [self] in preroll = CapturePreroll(pressedAt: time) }
+    }
+
+    func discardPreroll() {
+        queue.async { [self] in preroll = nil }
+    }
+
+    /// Set up the encoder on the session queue while the sample queue continues
+    /// collecting frames. Only the sample queue owns the movie after handoff.
+    func start(url: URL,
+               videoSettings: [String: Any]?,
+               audioSettings: [String: Any]?,
+               startAt overrideStart: CMTime? = nil,
+               metadata: MovieMetadataSnapshot,
+               completion: @escaping @MainActor @Sendable (Result<RecordedMovie, Error>) -> Void) {
+        do {
+            guard let videoSettings else { throw RecordingError.unavailable }
+            nonisolated(unsafe) let movie = try MovieRecording(url: url, videoSettings: videoSettings,
+                                                               audioSettings: audioSettings, metadata: metadata.items)
+            queue.async { [self] in
+                if drainID != nil { finishRecording() }
+                let buffered = preroll
+                preroll = nil
+                do {
+                    guard recording == nil, source != nil else { throw RecordingError.unavailable }
+                    if let buffered {
+                        try buffered.drain(into: movie, startingAt: overrideStart)
+                    } else if let overrideStart {
+                        movie.begin(at: overrideStart)
+                    }
+                    recording = movie
+                    self.completion = completion
+                } catch {
+                    movie.cancel()
+                    Task { @MainActor in completion(.failure(error)) }
+                }
+            }
+        } catch {
+            discardPreroll()
+            Task { @MainActor in completion(.failure(error)) }
+        }
+    }
+
+    func recommendedVideoSettings() -> [String: Any]? {
+        guard video.connection(with: .video) != nil else { return nil }
+        let codecs = video.availableVideoCodecTypesForAssetWriter(writingTo: .mov)
+        let hevc = codecs.contains(.hevc)
+            ? video.recommendedVideoSettings(forVideoCodecType: .hevc, assetWriterOutputFileType: .mov) : nil
+        guard var settings = hevc ?? video.recommendedVideoSettingsForAssetWriter(writingTo: .mov) else {
+            return nil
+        }
+        // Disable B-frame reordering and bound GOP length so looping playback starts & wraps with zero decoder flush pause.
+        var compression = (settings[AVVideoCompressionPropertiesKey] as? [String: Any]) ?? [:]
+        compression[AVVideoAllowFrameReorderingKey] = false
+        let existingKeyInterval = (compression[AVVideoMaxKeyFrameIntervalKey] as? NSNumber)?.intValue ?? 0
+        if existingKeyInterval == 0 || existingKeyInterval > 30 {
+            compression[AVVideoMaxKeyFrameIntervalKey] = 30
+        }
+        settings[AVVideoCompressionPropertiesKey] = compression
+        return settings
+    }
+
+    func recommendedAudioSettings() -> [String: Any]? {
+        guard audio.connection(with: .audio) != nil else { return nil }
+        return audio.recommendedAudioSettingsForAssetWriter(writingTo: .mov)
+            ?? CameraOrientationPolicy.fallbackAudioSettings
+    }
+
+    func stop(at time: CMTime) {
+        queue.async { [self] in
+            guard let recording, drainID == nil else { return }
+            recording.release(at: time)
+            let id = UUID()
+            drainID = id
+            if recording.hasReachedRelease {
+                finishRecording()
+                return
+            }
+            // Stabilization can deliver frames after finger-up. Bound the wait for an interrupted camera.
+            queue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+                guard let self, self.drainID == id else { return }
+                self.finishRecording()
+            }
+        }
+    }
+
+    private func finishRecording() {
+        guard let recording, let completion else { return }
+        self.recording = nil
+        self.completion = nil
+        drainID = nil
+        recording.finishMovie { result in
+            Task { @MainActor in completion(result) }
+        }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        let isVideo = output === video
+        var residualRotation: CGFloat = 0
+        if isVideo {
+            guard let source, source.connection == ObjectIdentifier(connection) else { return }
+            residualRotation = source.residualAngle
+            if let firstFrame, let image = sampleBuffer.imageBuffer,
+               CameraOrientationPolicy.isPortraitFrame(width: CVPixelBufferGetWidth(image),
+                                                       height: CVPixelBufferGetHeight(image),
+                                                       residualAngle: residualRotation) {
+                firstFrame.finish()
+                self.firstFrame = nil
+            }
+        }
+        preroll?.capture(sampleBuffer, isVideo: isVideo, rotation: residualRotation)
+        guard let recording else { return }
+        do {
+            try recording.append(sampleBuffer, isVideo: isVideo, residualRotationDegrees: residualRotation)
+            if drainID != nil, recording.hasReachedRelease { finishRecording() }
+        } catch {
+            recording.cancel()
+            drainID = nil
+            self.recording = nil
+            let callback = completion
+            completion = nil
+            Task { @MainActor in callback?(.failure(error)) }
+        }
+    }
+}
+
+nonisolated private enum RecordingError: Error {
+    case unavailable, noFrames, noAudio, writeFailed
+}
+
+/// Serialize each encoder input independently. The initial burst of buffered frames
+/// can exceed the encoder's immediate capacity. Never block the capture delegate
+/// or silently drop a frame when the encoder needs time to catch up.
+private nonisolated final class MovieTrack: Sendable {
+    private typealias Sample = CMReadySampleBuffer<CMSampleBuffer.DynamicContent>
+    private let samples: AsyncStream<Sample>.Continuation
+    private let consumer: Task<Void, Error>
+
+    init(_ receiver: sending AVAssetWriterInput.SampleBufferReceiver, capacity: Int) {
+        let (stream, continuation) = AsyncStream<Sample>.makeStream(bufferingPolicy: .bufferingOldest(capacity))
+        samples = continuation
+        consumer = Task(priority: .userInitiated) {
+            for await sample in stream {
+                try Task.checkCancellation()
+                try await receiver.append(sample)
+            }
+            try Task.checkCancellation()
+            receiver.finish()
+        }
+    }
+
+    func append(_ sample: CMSampleBuffer) throws {
+        // Capture and normalization both deliver ready, immutable buffers.
+        nonisolated(unsafe) let buffer = sample
+        guard case .enqueued = samples.yield(Sample(unsafeBuffer: buffer)) else {
+            throw RecordingError.writeFailed
+        }
+    }
+
+    func cancel() {
+        consumer.cancel()
+        samples.finish()
+    }
+
+    func finish() -> Task<Void, Error> {
+        samples.finish()
+        return consumer
+    }
+
+    deinit { samples.finish() }
+}
+
+/// A single upright portrait MOV, even when video frames arrive from different lenses or aspect ratios.
+nonisolated final class MovieRecording {
+    private let writer: AVAssetWriter
+    private let video: MovieTrack
+    private let audio: MovieTrack?
+    private let normalizer: VideoFrameNormalizer
+    static let maximumDuration = CMTime(seconds: 10, preferredTimescale: 600)
+    private var pressedAt: CMTime?
+    private var cutoff: CMTime?
+    private var observedVideo: CMTime?
+    private var observedAudio: CMTime?
+    private var sessionStart: CMTime?
+    private var lastVideoTime: CMTime?
+    private var lastVideoEnd: CMTime?
+    private var observedFrameDuration = CMTime(value: 1, timescale: 30)
+    private var segmentStart: CMTime?
+    private var segmentOutputStart: CMTime = .zero
+    private var completedSegments: [RecordedTimelineSegment] = []
+    private var removedTime = CMTime.zero
+    private var pendingAudio: [CMSampleBuffer] = []
+    private var lastAudioTime: CMTime?
+    let targetVideoSize: CGSize
+
+    init(url: URL,
+         videoSettings: [String: Any],
+         audioSettings: [String: Any]?,
+         metadata: [AVMetadataItem]) throws {
+        let normalizedVideoSettings = CameraOrientationPolicy.portraitVideoSettings(from: videoSettings)
+        guard let width = (normalizedVideoSettings[AVVideoWidthKey] as? NSNumber)?.intValue,
+              let height = (normalizedVideoSettings[AVVideoHeightKey] as? NSNumber)?.intValue,
+              width > 0, height > 0 else { throw RecordingError.unavailable }
+        targetVideoSize = CGSize(width: width, height: height)
+        normalizer = VideoFrameNormalizer(targetWidth: width, targetHeight: height)
+
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        self.writer = writer
+        writer.metadata = metadata
+
+        guard writer.canApply(outputSettings: normalizedVideoSettings, forMediaType: .video) else {
+            throw RecordingError.unavailable
+        }
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: normalizedVideoSettings)
+        videoInput.expectsMediaDataInRealTime = true
+        guard writer.canAdd(videoInput) else { throw RecordingError.unavailable }
+        let videoReceiver = writer.inputReceiver(for: videoInput)
+        let audioReceiver: AVAssetWriterInput.SampleBufferReceiver?
+        if let audioSettings {
+            let preferred = RecordingAudioSettings.highFidelityAudioSettings(from: audioSettings)
+            let candidates = [preferred, audioSettings, CameraOrientationPolicy.fallbackAudioSettings]
+            guard let supported = candidates.first(where: { writer.canApply(outputSettings: $0, forMediaType: .audio) }) else {
+                throw RecordingError.unavailable
+            }
+            let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: supported)
+            audioInput.expectsMediaDataInRealTime = true
+            guard writer.canAdd(audioInput) else { throw RecordingError.unavailable }
+            audioReceiver = writer.inputReceiver(for: audioInput)
+        } else {
+            audioReceiver = nil
+        }
+        try writer.start()
+        // Only start consumers once the writer can legally accept and finish its inputs.
+        video = MovieTrack(videoReceiver, capacity: 24)
+        if let audioReceiver {
+            audio = MovieTrack(audioReceiver, capacity: 128)
+        } else {
+            audio = nil
+        }
+    }
+
+    func begin(at time: CMTime) {
+        pressedAt = time
+        cutoff = time + Self.maximumDuration
+    }
+
+    func release(at time: CMTime) {
+        cutoff = min(time, cutoff ?? time)
+    }
+
+    var hasReachedRelease: Bool {
+        guard let cutoff, let observedVideo, observedVideo >= cutoff else { return false }
+        return audio == nil || (observedAudio.map { $0 >= cutoff } ?? false)
+    }
+
+    func append(_ sample: CMSampleBuffer, isVideo: Bool, residualRotationDegrees: CGFloat = 0) throws {
+        let time = sample.presentationTimeStamp
+        guard sample.dataReadiness == .ready, time.isNumeric else { return }
+        if isVideo {
+            observedVideo = time
+        } else {
+            observedAudio = time
+        }
+        if let cutoff, time >= cutoff { return }
+        if let pressedAt, time < pressedAt { return }
+
+        if isVideo {
+            guard lastVideoTime.map({ time > $0 }) ?? true,
+                  let ready = normalizer.normalize(sample, residualRotationDegrees: residualRotationDegrees) else { return }
+
+            // A camera handoff can leave a hole in the source timeline. Cut that interval
+            // out of both tracks instead of extending the previous frame across it.
+            let gap = lastVideoEnd.map { time - $0 } ?? .zero
+            let skip = gap.seconds > 0.08 ? gap : .zero
+            let offset = removedTime + skip
+            if sessionStart == nil {
+                writer.startSession(atSourceTime: time)
+                sessionStart = time
+                segmentStart = time
+                segmentOutputStart = .zero
+            } else if skip > .zero, let sessionStart, let currentSegStart = segmentStart, let prevEnd = lastVideoEnd {
+                // Close the finished continuous segment before advancing across the flip gap.
+                let segDuration = prevEnd - currentSegStart
+                if segDuration > .zero {
+                    completedSegments.append(RecordedTimelineSegment(
+                        outputStart: segmentOutputStart,
+                        sourceOffset: currentSegStart - sessionStart,
+                        duration: segDuration
+                    ))
+                    segmentOutputStart = segmentOutputStart + segDuration
+                }
+                segmentStart = time
+            }
+            try video.append(ready.shiftingEarlier(by: offset))
+
+            if skip == .zero, let previous = lastVideoTime {
+                let delta = time - previous
+                if delta.isNumeric, delta.seconds >= 0.008, delta.seconds <= 0.07 {
+                    observedFrameDuration = delta
+                }
+            }
+            removedTime = offset
+            lastVideoTime = time
+            let duration = sample.duration
+            let frameDuration = duration.isNumeric && duration > .zero && duration.seconds < 0.1
+                ? duration : observedFrameDuration
+            lastVideoEnd = time + frameDuration
+        } else if audio != nil {
+            // The microphone often leads stabilized video. Keep only a bounded
+            // amount of audio until we know which video interval it belongs to.
+            pendingAudio.append(sample)
+            while let first = pendingAudio.first, (time - first.presentationTimeStamp).seconds > 0.90 {
+                pendingAudio.removeFirst()
+            }
+        }
+        try flushAudio()
+    }
+
+    private func flushAudio() throws {
+        guard let audio, let segmentStart, let lastVideoEnd else { return }
+        let endBound = min(cutoff ?? lastVideoEnd, lastVideoEnd)
+        while let sample = pendingAudio.first, sample.presentationTimeStamp < endBound {
+            pendingAudio.removeFirst()
+            let time = sample.presentationTimeStamp
+            guard time >= segmentStart else { continue }
+            let outputTime = time - removedTime
+            guard lastAudioTime.map({ outputTime > $0 }) ?? true else { continue }
+            try audio.append(sample.shiftingEarlier(by: removedTime))
+            lastAudioTime = outputTime
+        }
+    }
+
+    /// Snapshot of all continuous output segments mapped back to elapsed recording time.
+    var recordedSegments: [RecordedTimelineSegment] {
+        guard let sessionStart, let segmentStart, let lastVideoEnd else { return completedSegments }
+        let clampedEnd = min(cutoff ?? lastVideoEnd, lastVideoEnd)
+        var all = completedSegments
+        if clampedEnd > segmentStart {
+            all.append(RecordedTimelineSegment(
+                outputStart: segmentOutputStart,
+                sourceOffset: segmentStart - sessionStart,
+                duration: clampedEnd - segmentStart
+            ))
+        }
+        return all
+    }
+
+    func cancel() {
+        normalizer.invalidate()
+        video.cancel()
+        audio?.cancel()
+        writer.cancelWriting()
+    }
+
+    func finish(_ completion: @escaping @Sendable (Result<URL, Error>) -> Void) {
+        finishMovie { result in
+            completion(result.map(\.url))
+        }
+    }
+
+    func finishMovie(_ completion: @escaping @Sendable (Result<RecordedMovie, Error>) -> Void) {
+        normalizer.invalidate()
+        guard let lastVideoEnd, let sessionStart else {
+            cancel()
+            completion(.failure(RecordingError.noFrames))
+            return
+        }
+        let end = min(cutoff ?? lastVideoEnd, lastVideoEnd) - removedTime
+        guard end > sessionStart else {
+            cancel()
+            completion(.failure(RecordingError.noFrames))
+            return
+        }
+        guard audio == nil || lastAudioTime != nil else {
+            cancel()
+            completion(.failure(RecordingError.noAudio))
+            return
+        }
+        let finalSegments = recordedSegments
+        // Never let microphone packets or the music mix extend the final image.
+        let picture = video.finish()
+        let sound = audio?.finish()
+        nonisolated(unsafe) let writer = self.writer
+        Task {
+            do {
+                try await picture.value
+                try await sound?.value
+                writer.endSession(atSourceTime: end)
+                await writer.finishWriting()
+                guard writer.status == .completed else { throw writer.error ?? RecordingError.writeFailed }
+                completion(.success(RecordedMovie(url: writer.outputURL, segments: finalSegments)))
+            } catch {
+                picture.cancel()
+                sound?.cancel()
+                if writer.status == .writing { writer.cancelWriting() }
+                completion(.failure(error))
+            }
+        }
+    }
+}

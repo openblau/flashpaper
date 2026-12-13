@@ -14,7 +14,7 @@
 --exponentcase lowercase
 --exponentgrouping disabled
 --fractiongrouping disabled
---header "{file}\nCopyright (c) {year} Tapsnap, LLC"
+--header "{file}\nCopyright (c) {year} Flashpaper, LLC"
 --hexgrouping 4,8
 --hexliteralcase uppercase
 --ifdef indent
