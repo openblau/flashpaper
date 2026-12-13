@@ -3,7 +3,6 @@
 
 import AVFoundation
 import CloudKit
-import Combine
 import Contacts
 import CoreLocation
 import MapKit
@@ -56,7 +55,6 @@ final class PlaybackViewController: UIViewController {
     enum Source { case inbox, gallery }
     private let source: Source
     private let savedTaps: SavedTapStore
-    var cancellables = Set<AnyCancellable>()
     private let mediaCapture: MediaCapture
     var messageURL: URL {
         switch mediaCapture {
@@ -109,7 +107,7 @@ final class PlaybackViewController: UIViewController {
         return v
     }()
 
-    private lazy var mapCamera = MKMapCamera()
+    private lazy var mapOverlayView = MapViewOverlay()
 
     private lazy var mapViewContainer: UIImageView = {
         let v = UIImageView()
@@ -186,7 +184,6 @@ final class PlaybackViewController: UIViewController {
                 guard let self else { return }
                 self.playbackMetadata = loaded
                 self.applyPlaybackMetadata(loaded)
-                self.refreshMapCamera(for: Current.mapDimensionSubject.value)
 
                 // Show the first frame immediately so neither the active card nor the next card flashes black.
                 if self.playerView.image == nil {
@@ -227,7 +224,7 @@ final class PlaybackViewController: UIViewController {
         if case .movie = mediaCapture {
             looper?.start(in: playerView.layer)
         }
-        refreshMapCamera(for: Current.mapDimensionSubject.value)
+        refreshMapCamera()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -242,7 +239,6 @@ final class PlaybackViewController: UIViewController {
                 mapView.removeOverlays(mapView.overlays)
                 mapView.removeAnnotations(mapView.annotations)
             }
-            cancellables.forEach { $0.cancel() }
         }
     }
 
@@ -393,27 +389,23 @@ final class PlaybackViewController: UIViewController {
         annotation.coordinate = location.coordinate
         annotation.title = metadata?.author
         mapView.addAnnotation(annotation)
+        refreshMapCamera()
     }
 
-    private func refreshMapCamera(for dimension: MapDimension) {
+    private func refreshMapCamera() {
         guard source == .inbox, let coordinate = playbackMetadata?.sharedLocation?.coordinate else { return }
+        let animated = mapView.window != nil && !UIAccessibility.isReduceMotionEnabled
+        let mapType: MKMapType = Current.mapSatelliteSubject.value ? .hybridFlyover : .mutedStandard
+        if mapView.mapType != mapType { mapView.mapType = mapType }
 
-        mapCamera.centerCoordinate = coordinate
-
-        switch dimension {
-        case .two:
-            mapView.mapType = .mutedStandard
-            mapCamera.pitch = 0
-            mapCamera.centerCoordinateDistance = 1000
-            mapCamera.heading = 0
-        case .three:
-            mapView.mapType = .satelliteFlyover
-            mapCamera.pitch = 45
-            mapCamera.centerCoordinateDistance = 1000
-            mapCamera.heading = 45
+        if Current.mapAnnotationsSubject.value == .all {
+            mapView.showAnnotations(mapView.annotations, animated: animated)
+            return
         }
-
-        mapView.setCamera(mapCamera, animated: mapView.window != nil && !UIAccessibility.isReduceMotionEnabled)
+        let tilted = Current.mapDimensionSubject.value == .three
+        let camera = MKMapCamera(lookingAtCenter: coordinate, fromDistance: mapOverlayView.zoom.distance,
+                                 pitch: tilted ? 45 : 0, heading: tilted ? 45 : 0)
+        mapView.setCamera(camera, animated: animated)
     }
 }
 
@@ -493,7 +485,7 @@ extension PlaybackViewController: ViewBootstrappable {
         mapView.leadingAnchor.constraint(equalTo: mapViewContainer.leadingAnchor).isActive = true
         mapView.trailingAnchor.constraint(equalTo: mapViewContainer.trailingAnchor).isActive = true
 
-        let mapOverlayView = MapViewOverlay()
+        mapOverlayView.onChange = { [weak self] in self?.refreshMapCamera() }
         mapViewContainer.addSubview(mapOverlayView)
         mapOverlayView.topAnchor.constraint(equalTo: mapViewContainer.topAnchor).isActive = true
         mapOverlayView.bottomAnchor.constraint(equalTo: mapViewContainer.bottomAnchor).isActive = true
@@ -530,31 +522,5 @@ extension PlaybackViewController: ViewBootstrappable {
             currentSongView.bottomAnchor.constraint(equalTo: songBottom, constant: -16),
             currentSongView.heightAnchor.constraint(equalToConstant: 60),
         ])
-    }
-
-    func configureStreams() {
-        guard source == .inbox else { return }
-        Current.mapDimensionSubject
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] dimension in
-                self?.refreshMapCamera(for: dimension)
-            }
-            .store(in: &cancellables)
-
-        Current.mapAnnotationsSubject
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] annotationsGroup in
-                guard let self, self.playbackMetadata?.sharedLocation != nil else { return }
-                switch annotationsGroup {
-                case .them:
-                    self.refreshMapCamera(for: Current.mapDimensionSubject.value)
-                case .all:
-                    self.mapView.mapType = .mutedStandard
-                    if !self.mapView.annotations.isEmpty {
-                        self.mapView.showAnnotations(self.mapView.annotations, animated: true)
-                    }
-                }
-            }
-            .store(in: &cancellables)
     }
 }

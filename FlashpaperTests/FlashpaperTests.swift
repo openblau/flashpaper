@@ -1227,11 +1227,85 @@ struct PlaybackCardTests {
         #expect(footer.midY == save.midY && footer.height == save.height)
         #expect(save.midX == close.midX)
         #expect(root.descendant(CurrentSongView.self)?.isHidden == true)
-        for label in ["Favorite", "Show 3D map", "Show both locations"] {
-            let other = try frame(label)
-            #expect(other.midX == CGFloat(width) - close.midX)
-            #expect(other.size == close.size)
+        let layer = try frame("Show satellite map")
+        let dimension = try frame("Show 3D map")
+        let zoom = try frame("Zoom out")
+        let both = try frame("Show both locations")
+        #expect(layer.midX == close.midX && dimension.midX == close.midX)
+        #expect(heart.midX == CGFloat(width) - close.midX)
+        #expect(zoom.midX == heart.midX && both.midX == heart.midX)
+        #expect(layer.midY == zoom.midY && dimension.midY == both.midY)
+        #expect(layer.maxY < dimension.minY && dimension.maxY < save.minY)
+        for control in [layer, dimension, zoom, both, heart] {
+            #expect(control.size == close.size)
         }
+    }
+
+    @Test("Zoom cycles three steps to city scale and three steps back on the current card")
+    @MainActor
+    func playbackMapZoom() throws {
+        let url = URL.randomURL.appendingPathExtension("jpg")
+        let image = makeSolidImage(size: CGSize(width: 32, height: 48), color: .blue)
+        let photo = try #require(image.jpegData(compressionQuality: 1))
+        let sender = CLLocation(latitude: 37.8, longitude: -122.45)
+        let shared = try #require(photo.updateMetadata(group: "Test", author: "Alex", address: "San Francisco",
+                                                      location: sender, date: .now))
+        try shared.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let oldTilt = Current.mapDimensionSubject.value
+        let oldGroup = Current.mapAnnotationsSubject.value
+        let oldLayer = Current.mapSatelliteSubject.value
+        defer {
+            Current.mapDimensionSubject.send(oldTilt)
+            Current.mapAnnotationsSubject.send(oldGroup)
+            Current.mapSatelliteSubject.send(oldLayer)
+        }
+        Current.mapDimensionSubject.send(.two)
+        Current.mapAnnotationsSubject.send(.them)
+        Current.mapSatelliteSubject.send(false)
+        let controller = PlaybackViewController(messageURL: url)
+        controller.view.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        controller.view.layoutIfNeeded()
+        let overlay = try #require(controller.view.descendant(MapViewOverlay.self))
+        let map = try #require(controller.view.descendant(MKMapView.self))
+        let zoom = try #require(overlay.descendant(UIButton.self, label: "Zoom out"))
+        let layer = try #require(overlay.descendant(UIButton.self, label: "Show satellite map"))
+        let tilt = try #require(overlay.descendant(UIButton.self, label: "Show 3D map"))
+        let both = try #require(overlay.descendant(UIButton.self, label: "Show both locations"))
+        #expect(overlay.zoom.distance == 1000)
+        for (index, distance) in [2500.0, 6000, 15000, 6000, 2500, 1000].enumerated() {
+            let movingOut = index < 3
+            #expect(zoom.accessibilityLabel == (movingOut ? "Zoom out" : "Zoom in"))
+            #expect(zoom.configuration?.image == UIImage(systemName: movingOut ? "minus.magnifyingglass" : "plus.magnifyingglass"))
+            zoom.sendActions(for: .touchUpInside)
+            #expect(overlay.zoom.distance == distance)
+            #expect(abs(map.camera.centerCoordinateDistance - distance) < distance * 0.05)
+            #expect(abs(map.camera.centerCoordinate.latitude - sender.coordinate.latitude) < 0.001)
+            #expect(abs(map.camera.centerCoordinate.longitude - sender.coordinate.longitude) < 0.001)
+            if index == 2 {
+                #expect(zoom.accessibilityValue == "City")
+                let next = MapViewOverlay()
+                #expect(next.zoom.distance == 1000)
+                layer.sendActions(for: .touchUpInside)
+                #expect(map.mapType == .hybridFlyover)
+                #expect(layer.accessibilityLabel == "Show street map")
+                tilt.sendActions(for: .touchUpInside)
+                #expect(map.mapType == .hybridFlyover)
+                #expect(tilt.accessibilityLabel == "Show 2D map")
+                layer.sendActions(for: .touchUpInside)
+                #expect(map.mapType == .mutedStandard)
+                #expect(tilt.accessibilityLabel == "Show 2D map")
+                both.sendActions(for: .touchUpInside)
+                #expect(!zoom.isEnabled && !tilt.isEnabled)
+                #expect(both.accessibilityLabel == "Zoom to sender")
+                both.sendActions(for: .touchUpInside)
+                #expect(zoom.isEnabled && tilt.isEnabled)
+                tilt.sendActions(for: .touchUpInside)
+                #expect(overlay.zoom.distance == distance)
+            }
+        }
+        #expect(zoom.accessibilityLabel == "Zoom out")
+        #expect(zoom.accessibilityValue == "Street")
     }
 
     @Test("Apple Music links use a positive catalog ID or an escaped title and artist search")

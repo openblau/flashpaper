@@ -89,8 +89,25 @@ final class PlaybackLocationView: UIVisualEffectView {
     }
 }
 
+/// Each tap starts close to its own sender, even if the previous card was at city scale.
+nonisolated struct PlaybackMapZoom {
+    private static let distances: [CLLocationDistance] = [1_000, 2_500, 6_000, 15_000]
+    private(set) var step = 0
+    private(set) var zoomingOut = true
+    var distance: CLLocationDistance { Self.distances[step] }
+
+    mutating func advance() {
+        step += zoomingOut ? 1 : -1
+        if step == 0 || step == Self.distances.count - 1 {
+            zoomingOut.toggle()
+        }
+    }
+}
+
 final class MapViewOverlay: UIView {
-    var cancellables = Set<AnyCancellable>()
+    private var cancellables = Set<AnyCancellable>()
+    private(set) var zoom = PlaybackMapZoom()
+    var onChange: (() -> Void)?
 
     // A tiny fictional street grid, enlarged with nearest-neighbor sampling. Even the
     // first frame of a private tap contains no real map, labels, or position dot.
@@ -125,16 +142,10 @@ final class MapViewOverlay: UIView {
         }
     }()
 
+    private let layerButton = PlaybackControls.button(symbol: "globe.americas.fill", label: "Show satellite map")
     private let toggle3DButton = PlaybackControls.button(symbol: "view.3d", label: "Show 3D map")
+    private let zoomButton = PlaybackControls.button(symbol: "minus.magnifyingglass", label: "Zoom out")
     private let toggleAnnotationsButton = PlaybackControls.button(symbol: "person.2.fill", label: "Show both locations")
-
-    private lazy var mapActionsStack: UIStackView = {
-        let sv = UIStackView(arrangedSubviews: [toggle3DButton, toggleAnnotationsButton])
-        sv.translatesAutoresizingMaskIntoConstraints = false
-        sv.axis = .vertical
-        sv.spacing = 10
-        return sv
-    }()
 
     init() {
         super.init(frame: .zero)
@@ -146,7 +157,10 @@ final class MapViewOverlay: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    // MARK: - Actions
+    @objc private func toggleLayer() {
+        Haptics.play(.selection)
+        Current.mapSatelliteSubject.send(!Current.mapSatelliteSubject.value)
+    }
 
     @objc private func toggleMapPreviewModeAction() {
         Haptics.play(.selection)
@@ -157,34 +171,64 @@ final class MapViewOverlay: UIView {
         Haptics.play(.selection)
         Current.mapAnnotationsSubject.send(Current.mapAnnotationsSubject.value == .them ? .all : .them)
     }
+
+    @objc private func stepZoom() {
+        Haptics.play(.selection)
+        zoom.advance()
+        updateZoomButton()
+        if !UIAccessibility.isReduceMotionEnabled {
+            zoomButton.imageView?.addSymbolEffect(zoom.zoomingOut ? .bounce.down : .bounce.up, options: .speed(1.5))
+        }
+        onChange?()
+    }
+
+    private func updateZoomButton() {
+        zoomButton.configuration?.image = UIImage(systemName: zoom.zoomingOut ? "minus.magnifyingglass" : "plus.magnifyingglass")
+        zoomButton.accessibilityLabel = zoom.zoomingOut ? "Zoom out" : "Zoom in"
+        zoomButton.accessibilityValue = ["Street", "Neighborhood", "District", "City"][zoom.step]
+    }
 }
 
 extension MapViewOverlay: ViewBootstrappable {
     func configureViews() {
-        addSubview(mapActionsStack)
+        let left = UIStackView(arrangedSubviews: [layerButton, toggle3DButton])
+        let right = UIStackView(arrangedSubviews: [zoomButton, toggleAnnotationsButton])
+        for stack in [left, right] {
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            stack.axis = .vertical
+            stack.spacing = 10
+            addSubview(stack)
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 14).isActive = true
+        }
         NSLayoutConstraint.activate([
-            mapActionsStack.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-            mapActionsStack.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -PlaybackControls.margin),
+            left.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: PlaybackControls.margin),
+            right.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -PlaybackControls.margin),
         ])
+        updateZoomButton()
     }
 
     func configureButtonTargets() {
+        layerButton.addTarget(self, action: #selector(toggleLayer), for: .touchUpInside)
         toggle3DButton.addTarget(self, action: #selector(toggleMapPreviewModeAction), for: .touchUpInside)
+        zoomButton.addTarget(self, action: #selector(stepZoom), for: .touchUpInside)
         toggleAnnotationsButton.addTarget(self, action: #selector(toggleAnnotationsGroupAction), for: .touchUpInside)
     }
 
     func configureStreams() {
-        Current.mapDimensionSubject.combineLatest(Current.mapAnnotationsSubject)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] dimension, group in
+        Current.mapDimensionSubject.combineLatest(Current.mapAnnotationsSubject, Current.mapSatelliteSubject)
+            .sink { [weak self] dimension, group, satellite in
                 guard let self else { return }
                 let focused = group == .them
                 let show3D = dimension == .two || !focused
-                self.toggle3DButton.isEnabled = focused
-                self.toggle3DButton.configuration?.image = UIImage(systemName: show3D ? "view.3d" : "view.2d")
-                self.toggle3DButton.accessibilityLabel = show3D ? "Show 3D map" : "Show 2D map"
-                self.toggleAnnotationsButton.configuration?.image = UIImage(systemName: focused ? "person.2.fill" : "person.fill")
-                self.toggleAnnotationsButton.accessibilityLabel = focused ? "Show both locations" : "Zoom to sender"
+                layerButton.configuration?.image = UIImage(systemName: satellite ? "map.fill" : "globe.americas.fill")
+                layerButton.accessibilityLabel = satellite ? "Show street map" : "Show satellite map"
+                toggle3DButton.isEnabled = focused
+                toggle3DButton.configuration?.image = UIImage(systemName: show3D ? "view.3d" : "view.2d")
+                toggle3DButton.accessibilityLabel = show3D ? "Show 3D map" : "Show 2D map"
+                zoomButton.isEnabled = focused
+                toggleAnnotationsButton.configuration?.image = UIImage(systemName: focused ? "person.2.fill" : "person.fill")
+                toggleAnnotationsButton.accessibilityLabel = focused ? "Show both locations" : "Zoom to sender"
+                onChange?()
             }
             .store(in: &cancellables)
     }

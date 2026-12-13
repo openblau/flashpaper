@@ -96,6 +96,7 @@ struct World {
     let editingSubject = CurrentValueSubject<EditState, Never>(.none)
     let activeCameraSubject = CurrentValueSubject<AVCaptureDevice.Position, Never>(.back)
     let presentViewContollersSubject = CurrentValueSubject<ShowViewController, Never>(.none)
+    let mapSatelliteSubject = CurrentValueSubject<Bool, Never>(false)
     let mapDimensionSubject = CurrentValueSubject<MapDimension, Never>(.two)
     let mapAnnotationsSubject = CurrentValueSubject<AnnotationGroup, Never>(.them)
     let topLeftNavBarSubject = CurrentValueSubject<LeftNavBarItem, Never>(.menu)
