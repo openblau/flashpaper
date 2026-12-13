@@ -2,14 +2,18 @@
 // Copyright (c) 2026 Flashpaper, LLC
 
 import AuthenticationServices
+import Combine
 import UIKit
 
 final class MusicSettingsViewController: UITableViewController {
-    private let client = SpotifyClient.shared
-    private var isConnecting = false
+    private let client: SpotifyClient
+    private var connectionObserver: AnyCancellable?
     private var status: String?
 
-    init() { super.init(style: .insetGrouped) }
+    init(client: SpotifyClient = .shared) {
+        self.client = client
+        super.init(style: .insetGrouped)
+    }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -19,12 +23,16 @@ final class MusicSettingsViewController: UITableViewController {
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 60
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "music")
+        connectionObserver = client.connectionChanged.sink { [weak self] in
+            self?.status = nil
+            self?.tableView.reloadData()
+        }
     }
 
     override func numberOfSections(in tableView: UITableView) -> Int { 2 }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        section == 0 ? MusicProvider.allCases.count : 1
+        section == 0 ? MusicProvider.allCases.count : (client.isConnected ? 2 : 1)
     }
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
@@ -60,24 +68,32 @@ final class MusicSettingsViewController: UITableViewController {
                 cell.accessoryType = .checkmark
                 cell.accessibilityTraits.insert(.selected)
             }
+        } else if client.isConnected, indexPath.row == 0 {
+            content.text = "Connected"
+            content.image = UIImage(systemName: "checkmark.circle.fill")
+            content.imageProperties.tintColor = .systemGreen
+            cell.accessibilityTraits = .staticText
         } else {
-            content.text = isConnecting ? "Connecting…" : (client.isConnected ? "Disconnect Spotify" : "Connect Spotify")
+            content.text = client.isConnected ? "Disconnect" : (client.isConnecting ? "Connecting…" : "Connect Spotify")
             content.textProperties.color = client.isConnected ? .systemRed : .tintColor
         }
         cell.contentConfiguration = content
-        cell.isUserInteractionEnabled = !isConnecting
+        cell.selectionStyle = cell.accessibilityTraits.contains(.staticText) ? .none : .default
+        cell.isUserInteractionEnabled = !client.isConnecting
         return cell
     }
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        guard !client.isConnecting else { return }
+        if indexPath.section == 1, client.isConnected, indexPath.row == 0 { return }
         Haptics.play(.selection)
         if indexPath.section == 0 {
             MusicProvider.preference = MusicProvider.allCases[indexPath.row]
             tableView.reloadData()
             return
         }
-        guard !isConnecting, let window = view.window else { return }
+        guard let window = view.window else { return }
         status = nil
         if client.isConnected {
             do {
@@ -87,21 +103,15 @@ final class MusicSettingsViewController: UITableViewController {
             tableView.reloadData()
             return
         }
-        isConnecting = true
-        tableView.reloadData()
         Task {
-            defer {
-                isConnecting = false
-                tableView.reloadData()
-            }
             do {
                 try await client.connect(from: window)
-                if !MusicProvider.spotifyInstalled { _ = try await client.playback() }
                 Haptics.play(.success)
             } catch ASWebAuthenticationSessionError.canceledLogin {
                 return
             } catch {
                 status = (error as? SpotifyError)?.errorDescription ?? "Couldn’t connect to Spotify. Try again."
+                tableView.reloadData()
                 Haptics.play(.error)
             }
         }

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Flashpaper, LLC
 
 import AuthenticationServices
+import Combine
 import CryptoKit
 import UIKit
 
@@ -10,7 +11,7 @@ nonisolated enum SpotifyError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .signIn: "Connect Spotify in Menu → Music."
+        case .signIn: "Spotify couldn’t verify your account. Try again."
         case .unavailable: "Couldn’t reach Spotify. Try again."
         case .restricted: "Spotify didn’t allow this action. Check app access and Premium."
         case .noDevice: "Start a song in Spotify first."
@@ -121,10 +122,10 @@ final class SpotifyClient {
     static let shared = SpotifyClient()
 
     enum Command {
-        case play, pause, seek(Int)
+        case play, pause, start(SpotifyTrackID), seek(Int)
         var path: String {
             switch self {
-            case .play: "play"
+            case .play, .start: "play"
             case .pause: "pause"
             case let .seek(ms): "seek?position_ms=\(max(0, ms))"
             }
@@ -147,6 +148,9 @@ final class SpotifyClient {
     let phoneLogin = SpotifyPhoneLogin()
     private var generation = 0
     private var retryAfter = Date.distantPast
+    // Account authorization is independent of whether there is an active player.
+    let connectionChanged = PassthroughSubject<Void, Never>()
+    private(set) var isConnecting = false
     var isConfigured: Bool { clientID.count == 32 && clientID.allSatisfy(\.isHexDigit) }
     var isConnected: Bool { isConfigured && refresh != nil }
 
@@ -158,15 +162,22 @@ final class SpotifyClient {
         session = URLSession(configuration: configuration)
         if isConfigured {
             let stored: SpotifyRefreshToken? = try? store.readKey(account: key)
-            refresh = stored?.value
+            if let value = stored?.value, !value.isEmpty { refresh = value }
         }
     }
 
-    func connect(from window: UIWindow) async throws {
-        guard isConfigured, login == nil else { throw SpotifyError.signIn }
+    func connect(from window: UIWindow, starting track: SpotifyTrackID? = nil) async throws {
+        guard !isConnected else { return }
+        guard isConfigured, !isConnecting else { throw SpotifyError.signIn }
+        isConnecting = true
+        connectionChanged.send()
+        defer {
+            isConnecting = false
+            connectionChanged.send()
+        }
         let current = generation
         if MusicProvider.spotifyInstalled {
-            let result = try await phoneLogin.authorize(clientID: clientID)
+            let result = try await phoneLogin.authorize(clientID: clientID, starting: track)
             guard current == generation else { throw CancellationError() }
             try saveRefreshToken(result.refresh)
             access = (result.access, result.expiration.addingTimeInterval(-60))
@@ -196,10 +207,11 @@ final class SpotifyClient {
         generation += 1
         login?.cancel()
         phoneLogin.cancel()
+        try store.deleteKey(account: key)
         refresh = nil
         access = nil
         if MusicProvider.attachedSpotify != nil { MusicProvider.clearAttachment() }
-        try store.deleteKey(account: key)
+        connectionChanged.send()
     }
 
     private func exchange(_ fields: [String: String], generation: Int) async throws {
@@ -209,7 +221,12 @@ final class SpotifyClient {
         guard self.generation == generation else { throw CancellationError() }
         let status = (response as? HTTPURLResponse)?.statusCode
         guard status == 200 else {
-            if status == 400, fields["grant_type"] == "refresh_token" { try disconnect() }
+            // Only a rejected grant invalidates the saved authorization.
+            if fields["grant_type"] == "refresh_token" {
+                let response = try? JSONDecoder().decode([String: String].self, from: data)
+                guard status == 400, response?["error"] == "invalid_grant" else { throw SpotifyError.unavailable }
+                try disconnect()
+            }
             throw SpotifyError.signIn
         }
         let token = try JSONDecoder().decode(Token.self, from: data)
@@ -246,6 +263,10 @@ final class SpotifyClient {
         var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player" + suffix)!)
         request.httpMethod = command == nil ? "GET" : "PUT"
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        if case let .start(id) = command {
+            request.httpBody = try JSONEncoder().encode(["uris": [id.uri]])
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         let (data, response) = try await session.data(for: request)
         guard current == generation else { throw CancellationError() }
         guard let http = response as? HTTPURLResponse else { throw SpotifyError.unavailable }

@@ -5,7 +5,7 @@ import SpotifyiOS
 import UIKit
 
 /// The Spotify app handles consent for the account the listener is using.
-/// Leaving playURI unset ensures that connecting never starts a song.
+/// Only an explicit Play tap supplies a track. Ordinary sign-in is silent.
 final class SpotifyPhoneLogin: NSObject, @preconcurrency SPTSessionManagerDelegate {
     struct Credentials {
         let refresh: String
@@ -17,9 +17,10 @@ final class SpotifyPhoneLogin: NSObject, @preconcurrency SPTSessionManagerDelega
     private var pending: CheckedContinuation<Credentials, Error>?
     private var timeout: Task<Void, Never>?
 
-    func authorize(clientID: String) async throws -> Credentials {
+    func authorize(clientID: String, starting track: SpotifyTrackID?) async throws -> Credentials {
         guard pending == nil else { throw SpotifyError.signIn }
         let configuration = SPTConfiguration(clientID: clientID, redirectURL: URL(string: SpotifyAuthorization.redirect)!)
+        configuration.playURI = track?.uri
         let manager = SPTSessionManager(configuration: configuration, delegate: self)
         self.manager = manager
         return try await withCheckedThrowingContinuation { continuation in
@@ -161,6 +162,7 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
         }
         switch command {
         case .play: player.resume(completion)
+        case let .start(id): player.play(id.uri, callback: completion)
         case .pause: player.pause(completion)
         case let .seek(ms): player.seek(toPosition: max(0, ms), callback: completion)
         }

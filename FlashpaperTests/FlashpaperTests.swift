@@ -2485,6 +2485,18 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
                 "item":{"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
                 "artists":[{"name":"Artist"}],"album":{"images":[]}}}
                 """
+            case ("PUT", "/v1/me/player/play", nil) where request.value(forHTTPHeaderField: "Content-Type") == "application/json":
+                var bytes = request.httpBody ?? Data()
+                if let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 512)
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count > 0 { bytes = Data(buffer.prefix(count)) }
+                }
+                let payload = try? JSONDecoder().decode([String: [String]].self, from: bytes)
+                status = payload?["uris"] == ["spotify:track:11dFghVXANMlKmJXsNCbNl"] ? 204 : 403
+                body = ""
             case ("PUT", "/v1/me/player/play", nil), ("PUT", "/v1/me/player/pause", nil),
                  ("PUT", "/v1/me/player/seek", "position_ms=5000"):
                 status = 204
@@ -2542,12 +2554,60 @@ struct SpotifyTests {
         try await client.send(.pause)
         try await client.send(.seek(5000))
         try await client.send(.play)
+        let selected = try #require(SpotifyTrackID(id))
+        try await client.send(.start(selected))
+        let different = try #require(SpotifyTrackID("4uLU6hMCjMI75M1A2tKUQC"))
+        await #expect(throws: SpotifyError.restricted) { try await client.send(.start(different)) }
+        #expect(client.isConnected)
         await #expect(throws: SpotifyError.restricted) { try await client.send(.seek(7000)) }
         try client.disconnect()
         #expect(!client.isConnected)
         let deleted: SymmetricKey? = try store.readKey(account: key)
         #expect(deleted == nil)
         await #expect(throws: SpotifyError.signIn) { try await client.send(.pause) }
+    }
+
+    @Test func restoredAccountStaysConnectedWithoutPlaybackAndUpdatesBothViewsOnDisconnect() throws {
+        let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        let store = GenericPasswordStore()
+        try store.storeKey(SymmetricKey(data: Data("saved".utf8)), account: key)
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let pasted = MusicProvider.pastedLink
+        defer {
+            try? store.deleteKey(account: key)
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            Current.musicSyncSubject.send(originalSync)
+        }
+        MusicProvider.clearAttachment()
+        let client = SpotifyClient(clientID: clientID)
+        let settings = MusicSettingsViewController(client: client)
+        settings.loadViewIfNeeded()
+        let status = IndexPath(row: 0, section: 1)
+        func accountText() -> String? {
+            let row = settings.tableView(settings.tableView, cellForRowAt: status)
+            return (row.contentConfiguration as? UIListContentConfiguration)?.text
+        }
+        #expect(accountText() == "Connected")
+        settings.tableView(settings.tableView, didSelectRowAt: status)
+        #expect(client.isConnected)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
+        panel.receive(.state(nil, canSeek: false))
+        let connected = try #require(panel.descendant(UILabel.self, label: "Spotify connected"))
+        #expect(!connected.isHidden)
+        #expect(panel.descendant(UIButton.self, label: "Connect Spotify") == nil)
+        let track = SpotifyTrack(id: try #require(SpotifyTrackID(id)), title: "National Treasures", artist: nil, artworkURL: nil)
+        MusicProvider.attach(track, pasted: true)
+        panel.receive(.state(nil, canSeek: false))
+        #expect(panel.descendant(UIButton.self, label: "Play in Spotify") != nil)
+        #expect(panel.descendant(UIButton.self, label: "Connect Spotify") == nil)
+        #expect(!connected.isHidden)
+        try client.disconnect()
+        #expect(connected.isHidden)
+        #expect(accountText() == "Connect Spotify")
+        #expect(panel.descendant(UIButton.self, label: "Connect Spotify") != nil)
     }
 
     @Test func pastedURLsAndTextShareOnlyTheCanonicalTrack() async throws {
