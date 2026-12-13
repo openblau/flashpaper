@@ -9,6 +9,7 @@ final class SavedTapCell: UICollectionViewCell {
     private let shade = CAGradientLayer()
     private let sender = UILabel()
     private let duration = UILabel()
+    private let selectionMark = UIImageView(image: UIImage(systemName: "checkmark"))
     private var loadTask: Task<Void, Never>?
 
     override init(frame: CGRect) {
@@ -36,7 +37,21 @@ final class SavedTapCell: UICollectionViewCell {
         labels.spacing = 3
         labels.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(labels)
+
+        selectionMark.isHidden = true
+        selectionMark.isAccessibilityElement = false
+        selectionMark.contentMode = .center
+        selectionMark.preferredSymbolConfiguration = .init(pointSize: 12, weight: .bold)
+        selectionMark.layer.cornerRadius = 12
+        selectionMark.layer.borderWidth = 1.5
+        selectionMark.layer.borderColor = UIColor.white.cgColor
+        selectionMark.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(selectionMark)
         NSLayoutConstraint.activate([
+            selectionMark.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
+            selectionMark.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+            selectionMark.widthAnchor.constraint(equalToConstant: 24),
+            selectionMark.heightAnchor.constraint(equalToConstant: 24),
             labels.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
             labels.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -10),
             labels.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -10),
@@ -48,6 +63,16 @@ final class SavedTapCell: UICollectionViewCell {
     override func layoutSubviews() {
         super.layoutSubviews()
         shade.frame = CGRect(x: 0, y: bounds.height * 0.52, width: bounds.width, height: bounds.height * 0.48)
+    }
+
+    override func updateConfiguration(using state: UICellConfigurationState) {
+        super.updateConfiguration(using: state)
+        let selected = state.isEditing && state.isSelected
+        selectionMark.isHidden = !state.isEditing
+        selectionMark.backgroundColor = selected ? .systemBlue : .black.withAlphaComponent(0.3)
+        selectionMark.tintColor = selected ? .white : .clear
+        imageView.alpha = selected ? 0.75 : 1
+        accessibilityTraits = selected ? [.button, .selected] : .button
     }
 
     override func prepareForReuse() {

@@ -40,6 +40,23 @@ nonisolated struct SavedTapStore: Sendable {
         try FileManager.default.removeItem(at: destination(for: source))
     }
 
+    /// Unlink only gallery copies. A missing item is already gone, and one
+    /// failed removal shouldn't prevent the rest of a selection from being deleted.
+    @concurrent
+    func remove(_ sources: [URL]) async throws {
+        var failure: Error?
+        for source in sources {
+            do {
+                try remove(source)
+            } catch CocoaError.fileNoSuchFile {
+                continue
+            } catch {
+                failure = failure ?? error
+            }
+        }
+        if let failure { throw failure }
+    }
+
     func items() throws -> [URL] {
         do {
             return try FileManager.default.contentsOfDirectory(at: directory,

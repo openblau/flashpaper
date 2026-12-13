@@ -972,6 +972,77 @@ struct PlaybackCardTests {
         #expect(try reopened.items().isEmpty)
     }
 
+    @Test("Edit selects only the open Saved Taps tab and Done clears the selection")
+    @MainActor
+    func savedGalleryEditing() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SavedTapStore(directory: root.appending(path: "gallery", directoryHint: .isDirectory))
+        let video = root.appending(component: "0001.mov")
+        try await writeSyntheticPortraitMovie(to: video, metadata: [])
+        try store.save(video)
+        let image = try #require(makeSolidImage(size: size, color: .systemMint).pngData())
+        let photos = ["0002.png", "0003.png"].map { root.appending(component: $0) }
+        for photo in photos {
+            try image.write(to: photo)
+            try store.save(photo)
+        }
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let gallery = SavedTapsViewController(store: store)
+        let nav = UINavigationController(rootViewController: gallery)
+        window.rootViewController = nav
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let grid = try #require(gallery.collectionView)
+        let types = try #require(gallery.navigationItem.titleView as? UISegmentedControl)
+        #expect(gallery.navigationItem.rightBarButtonItem === gallery.editButtonItem)
+        #expect(grid.numberOfItems(inSection: 0) == 1)
+        types.selectedSegmentIndex = 1
+        types.sendActions(for: .valueChanged)
+        #expect(grid.numberOfItems(inSection: 0) == 2)
+        let first = IndexPath(item: 0, section: 0)
+        #expect(gallery.collectionView(grid, contextMenuConfigurationForItemsAt: [first], point: .zero) != nil)
+        gallery.setEditing(true, animated: false)
+        #expect(grid.isEditing && grid.allowsMultipleSelectionDuringEditing)
+        #expect(gallery.navigationItem.titleView == nil && !nav.isToolbarHidden)
+        #expect(gallery.collectionView(grid, contextMenuConfigurationForItemsAt: [first], point: .zero) == nil)
+        let all = try #require(gallery.toolbarItems?.first)
+        let trash = try #require(gallery.toolbarItems?.last)
+        #expect(!trash.isEnabled)
+        grid.selectItem(at: first, animated: false, scrollPosition: [])
+        gallery.collectionView(grid, didSelectItemAt: first)
+        #expect(gallery.presentedViewController == nil && trash.isEnabled)
+        #expect(grid.indexPathsForSelectedItems == [first])
+        let action = try #require(all.action)
+        UIApplication.shared.sendAction(action, to: all.target, from: all, for: nil)
+        #expect(grid.indexPathsForSelectedItems?.count == 2 && all.title == "Deselect All")
+        UIApplication.shared.sendAction(action, to: all.target, from: all, for: nil)
+        #expect(grid.indexPathsForSelectedItems?.isEmpty == true && !trash.isEnabled)
+        UIApplication.shared.sendAction(action, to: all.target, from: all, for: nil)
+        gallery.setEditing(false, animated: false)
+        #expect(grid.indexPathsForSelectedItems?.isEmpty == true && nav.isToolbarHidden)
+        #expect(gallery.navigationItem.titleView === types)
+        #expect(try store.items().count == 3)
+
+        gallery.setEditing(true, animated: false)
+        await gallery.deleteTaps(photos)
+        #expect(!gallery.isEditing && nav.isToolbarHidden)
+        #expect(gallery.navigationItem.titleView == nil && grid.numberOfItems(inSection: 0) == 1)
+        #expect(store.contains(video))
+        for photo in photos {
+            #expect(!store.contains(photo))
+            #expect(try Data(contentsOf: photo) == image)
+        }
+        await gallery.deleteTaps([video])
+        #expect(try store.items().isEmpty)
+        #expect(gallery.contentUnavailableConfiguration != nil && gallery.navigationItem.rightBarButtonItem == nil)
+        #expect(FileManager.default.fileExists(atPath: video.path))
+    }
+
     @Test("Gallery playback moves in both directions without consuming saved taps")
     @MainActor
     func savedPages() async throws {
