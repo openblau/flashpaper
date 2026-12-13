@@ -1,6 +1,7 @@
 // MusicProvider.swift
 // Copyright (c) 2026 Flashpaper, LLC
 
+import AVFAudio
 import MediaPlayer
 import UIKit
 
@@ -35,14 +36,17 @@ enum MusicProvider: String, CaseIterable {
     // Freeze the choice the sender actually saw. Never switch to another app's
     // song between closing the music panel and pressing record.
     private(set) static var attachedSpotify: SpotifyTrack?
+    private(set) static var pastedLink = false
 
-    static func attach(_ track: SpotifyTrack) {
+    static func attach(_ track: SpotifyTrack, pasted: Bool = false) {
+        pastedLink = pasted
         attachedSpotify = track
         if !Current.musicSyncSubject.value { Current.musicSyncSubject.send(true) }
     }
 
     static func clearAttachment() {
         attachedSpotify = nil
+        pastedLink = false
         Current.musicSyncSubject.send(false)
     }
 
@@ -51,11 +55,17 @@ enum MusicProvider: String, CaseIterable {
     }
 
     func resolve(applePlaying: Bool, spotifyConnected: Bool,
-                 appleInstalled: Bool, spotifyInstalled: Bool) -> Self {
+                 appleInstalled: Bool, spotifyInstalled: Bool, otherAudioPlaying: Bool = false) -> Self {
         guard self == .automatic else { return self }
         if applePlaying { return .appleMusic }
-        if spotifyConnected || (spotifyInstalled && !appleInstalled) { return .spotify }
+        // Other audio is only a hint to offer the Spotify connection. Only
+        // Spotify can confirm the song, and sharing remains opt-in.
+        if spotifyConnected || (spotifyInstalled && (!appleInstalled || otherAudioPlaying)) { return .spotify }
         return .appleMusic
+    }
+
+    static var spotifyInstalled: Bool {
+        UIApplication.shared.canOpenURL(URL(string: "spotify://")!)
     }
 
     static var hasAppleTrack: Bool {
@@ -67,13 +77,11 @@ enum MusicProvider: String, CaseIterable {
         if Current.musicSyncSubject.value { return attachedSpotify == nil ? .appleMusic : .spotify }
         let applePlaying = MPMediaLibrary.authorizationStatus() == .authorized
             && MPMusicPlayerController.systemMusicPlayer.playbackState == .playing
-        func installed(_ scheme: String) -> Bool {
-            guard let url = URL(string: scheme + "://") else { return false }
-            return UIApplication.shared.canOpenURL(url)
-        }
         return preference.resolve(applePlaying: applePlaying,
                                   spotifyConnected: SpotifyClient.shared.isConnected,
-                                  appleInstalled: installed("music"), spotifyInstalled: installed("spotify"))
+                                  appleInstalled: UIApplication.shared.canOpenURL(URL(string: "music://")!),
+                                  spotifyInstalled: spotifyInstalled,
+                                  otherAudioPlaying: AVAudioSession.sharedInstance().isOtherAudioPlaying)
     }
 }
 

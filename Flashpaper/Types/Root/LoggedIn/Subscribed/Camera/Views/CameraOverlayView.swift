@@ -326,6 +326,11 @@ final class CameraOverlayView: UIView {
         case .music:
             if MusicProvider.current == .spotify {
                 let panel = SpotifyMusicView(keyboardHeight: height)
+                panel.resumeAfterLogin = { [weak self] in
+                    guard self?.window != nil, Current.editingSubject.value == .none,
+                          MusicProvider.preference != .appleMusic else { return }
+                    Current.editingSubject.send(.music)
+                }
                 panel.onNoTrack = { [weak self, weak panel] in
                     guard let self, let panel, self.annotationTextView.inputView === panel,
                           MusicProvider.preference == .automatic, MusicProvider.hasAppleTrack else { return }

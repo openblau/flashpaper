@@ -46,6 +46,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window?.endEditing(true)
     }
 
+    func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
+        for context in contexts where SpotifyPhoneLogin.isCallback(context.url) {
+            SpotifyClient.shared.phoneLogin.handle(context.url)
+        }
+    }
+
     func sceneWillEnterForeground(_: UIScene) {
         guard !ProcessInfo.processInfo.isRunningUnitTests else { return }
 

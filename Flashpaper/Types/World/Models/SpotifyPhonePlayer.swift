@@ -1,0 +1,168 @@
+// SpotifyPhonePlayer.swift
+// Copyright (c) 2026 Flashpaper, LLC
+
+import SpotifyiOS
+import UIKit
+
+/// The Spotify app handles consent for the account the listener is using.
+/// Leaving playURI unset ensures that connecting never starts a song.
+final class SpotifyPhoneLogin: NSObject, @preconcurrency SPTSessionManagerDelegate {
+    struct Credentials {
+        let refresh: String
+        let access: String
+        let expiration: Date
+    }
+
+    private var manager: SPTSessionManager?
+    private var pending: CheckedContinuation<Credentials, Error>?
+    private var timeout: Task<Void, Never>?
+
+    func authorize(clientID: String) async throws -> Credentials {
+        guard pending == nil else { throw SpotifyError.signIn }
+        let configuration = SPTConfiguration(clientID: clientID, redirectURL: URL(string: SpotifyAuthorization.redirect)!)
+        let manager = SPTSessionManager(configuration: configuration, delegate: self)
+        self.manager = manager
+        return try await withCheckedThrowingContinuation { continuation in
+            pending = continuation
+            timeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                self?.cancel()
+            }
+            manager.initiateSession(with: [.appRemoteControl, .userReadPlaybackState, .userModifyPlaybackState],
+                                    options: .clientOnly, campaign: nil)
+        }
+    }
+
+    func handle(_ url: URL) {
+        guard let manager, Self.isCallback(url) else { return }
+        _ = manager.application(UIApplication.shared, open: url, options: [:])
+    }
+
+    static func isCallback(_ url: URL) -> Bool {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        parts.query = nil
+        parts.fragment = nil
+        return parts.string == SpotifyAuthorization.redirect
+    }
+
+    func cancel() { finish(.failure(SpotifyError.signIn)) }
+
+    private func finish(_ result: Result<Credentials, Error>) {
+        timeout?.cancel()
+        timeout = nil
+        manager?.delegate = nil
+        manager = nil
+        let continuation = pending
+        pending = nil
+        continuation?.resume(with: result)
+    }
+
+    func sessionManager(manager: SPTSessionManager, didInitiate session: SPTSession) {
+        guard manager === self.manager else { return }
+        finish(.success(Credentials(refresh: session.refreshToken, access: session.accessToken, expiration: session.expirationDate)))
+    }
+
+    func sessionManager(manager: SPTSessionManager, didFailWith error: Error) {
+        guard manager === self.manager else { return }
+        finish(.failure(error))
+    }
+}
+
+/// A connection lives only while the music panel is visible. Spotify may be
+/// suspended when paused, in which case the account player is the fallback.
+final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, @preconcurrency SPTAppRemotePlayerStateDelegate {
+    enum Event {
+        case state(SpotifyPlayback?, canSeek: Bool)
+        case artwork(SpotifyTrackID, UIImage)
+        case unavailable
+        case restricted
+    }
+
+    private let remote: SPTAppRemote
+    private var listener: ((Event) -> Void)?
+    private var timeout: Task<Void, Never>?
+    private var currentID: SpotifyTrackID?
+
+    init(clientID: String, token: String) {
+        let config = SPTConfiguration(clientID: clientID, redirectURL: URL(string: SpotifyAuthorization.redirect)!)
+        remote = SPTAppRemote(configuration: config, logLevel: .none)
+        super.init()
+        remote.connectionParameters.accessToken = token
+    }
+
+    func start(_ listener: @escaping (Event) -> Void) {
+        self.listener = listener
+        remote.delegate = self
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            self?.fail()
+        }
+        remote.connect()
+    }
+
+    func stop() {
+        timeout?.cancel()
+        timeout = nil
+        listener = nil
+        remote.delegate = nil
+        remote.disconnect()
+    }
+
+    private func fail() {
+        let listener = self.listener
+        stop()
+        listener?(.unavailable)
+    }
+
+    func appRemoteDidEstablishConnection(_ appRemote: SPTAppRemote) {
+        guard let player = remote.playerAPI else { fail(); return }
+        player.delegate = self
+        player.subscribe { [weak self] _, error in
+            if error != nil { self?.fail() }
+        }
+        player.getPlayerState { [weak self] result, _ in
+            guard let self, self.timeout != nil, let state = result as? SPTAppRemotePlayerState else { return }
+            self.playerStateDidChange(state)
+        }
+    }
+
+    func appRemote(_ appRemote: SPTAppRemote, didFailConnectionAttemptWithError error: Error?) { fail() }
+    func appRemote(_ appRemote: SPTAppRemote, didDisconnectWithError error: Error?) { fail() }
+
+    func playerStateDidChange(_ state: SPTAppRemotePlayerState) {
+        guard let listener else { return }
+        timeout?.cancel()
+        timeout = nil
+        let track = state.track
+        guard !track.isAdvertisement, !track.isEpisode, !track.isPodcast,
+              let id = SpotifyTrackID(link: track.uri) else {
+            currentID = nil
+            listener(.state(nil, canSeek: false))
+            return
+        }
+        let playback = SpotifyPlayback(
+            device: .init(is_private_session: nil, is_restricted: false),
+            item: .init(id: id.value, name: track.name, type: "track", duration_ms: Int(clamping: track.duration),
+                        artists: [.init(name: track.artist.name)], album: nil),
+            progress_ms: state.playbackPosition, is_playing: !state.isPaused)
+        listener(.state(playback, canSeek: state.playbackRestrictions.canSeek))
+        guard id != currentID else { return }
+        currentID = id
+        remote.imageAPI?.fetchImage(forItem: track, with: CGSize(width: 320, height: 320)) { [weak self] image, _ in
+            guard let self, self.currentID == id, let image = image as? UIImage else { return }
+            self.listener?(.artwork(id, image))
+        }
+    }
+
+    func send(_ command: SpotifyClient.Command) {
+        guard let player = remote.playerAPI else { fail(); return }
+        let completion: SPTAppRemoteCallback = { [weak self] _, error in
+            if error != nil { self?.listener?(.restricted) }
+        }
+        switch command {
+        case .play: player.resume(completion)
+        case .pause: player.pause(completion)
+        case let .seek(ms): player.seek(toPosition: max(0, ms), callback: completion)
+        }
+    }
+}

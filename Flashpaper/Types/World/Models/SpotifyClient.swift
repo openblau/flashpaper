@@ -144,6 +144,7 @@ final class SpotifyClient {
     private var refresh: String?
     private var access: (token: String, expires: Date)?
     private var login: ASWebAuthenticationSession?
+    let phoneLogin = SpotifyPhoneLogin()
     private var generation = 0
     private var retryAfter = Date.distantPast
     var isConfigured: Bool { clientID.count == 32 && clientID.allSatisfy(\.isHexDigit) }
@@ -163,8 +164,15 @@ final class SpotifyClient {
 
     func connect(from window: UIWindow) async throws {
         guard isConfigured, login == nil else { throw SpotifyError.signIn }
-        let auth = SpotifyAuthorization(clientID: clientID)
         let current = generation
+        if MusicProvider.spotifyInstalled {
+            let result = try await phoneLogin.authorize(clientID: clientID)
+            guard current == generation else { throw CancellationError() }
+            try saveRefreshToken(result.refresh)
+            access = (result.access, result.expiration.addingTimeInterval(-60))
+            return
+        }
+        let auth = SpotifyAuthorization(clientID: clientID)
         let presentation = SpotifyPresentation(window)
         defer {
             login = nil
@@ -187,6 +195,7 @@ final class SpotifyClient {
     func disconnect() throws {
         generation += 1
         login?.cancel()
+        phoneLogin.cancel()
         refresh = nil
         access = nil
         if MusicProvider.attachedSpotify != nil { MusicProvider.clearAttachment() }
@@ -204,26 +213,39 @@ final class SpotifyClient {
             throw SpotifyError.signIn
         }
         let token = try JSONDecoder().decode(Token.self, from: data)
-        if let rotated = token.refresh_token {
-            try store.storeKey(SpotifyRefreshToken(rawRepresentation: Data(rotated.utf8)), account: key)
-            refresh = rotated
-        }
+        if let rotated = token.refresh_token { try saveRefreshToken(rotated) }
         guard refresh != nil else { throw SpotifyError.signIn }
         access = (token.access_token, Date().addingTimeInterval(TimeInterval(token.expires_in) - 60))
     }
 
-    private func player(_ command: Command? = nil, retry: Bool = true) async throws -> Data? {
+    private func saveRefreshToken(_ token: String) throws {
+        guard !token.isEmpty else { throw SpotifyError.signIn }
+        try store.storeKey(SpotifyRefreshToken(rawRepresentation: Data(token.utf8)), account: key)
+        refresh = token
+    }
+
+    private func accessToken() async throws -> String {
         guard let refresh else { throw SpotifyError.signIn }
-        guard retryAfter <= Date() else { throw SpotifyError.busy }
-        let current = generation
         if (access?.expires ?? .distantPast) <= Date() {
-            try await exchange(["grant_type": "refresh_token", "refresh_token": refresh], generation: current)
+            try await exchange(["grant_type": "refresh_token", "refresh_token": refresh], generation: generation)
         }
         guard let access else { throw SpotifyError.signIn }
+        return access.token
+    }
+
+    func phonePlayer() async throws -> SpotifyPhonePlayer? {
+        guard MusicProvider.spotifyInstalled else { return nil }
+        return try await SpotifyPhonePlayer(clientID: clientID, token: accessToken())
+    }
+
+    private func player(_ command: Command? = nil, retry: Bool = true) async throws -> Data? {
+        guard retryAfter <= Date() else { throw SpotifyError.busy }
+        let current = generation
+        let token = try await accessToken()
         let suffix = command.map { "/" + $0.path } ?? ""
         var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player" + suffix)!)
         request.httpMethod = command == nil ? "GET" : "PUT"
-        request.setValue("Bearer " + access.token, forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         let (data, response) = try await session.data(for: request)
         guard current == generation else { throw CancellationError() }
         guard let http = response as? HTTPURLResponse else { throw SpotifyError.unavailable }

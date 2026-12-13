@@ -2581,6 +2581,70 @@ struct SpotifyTests {
         }
     }
 
+    @Test func spotifyAuthorizationRoutesOnlyToTheRegisteredCallback() {
+        let callback = SpotifyAuthorization.redirect
+        #expect(SpotifyPhoneLogin.isCallback(URL(string: callback + "?code=example&state=example")!))
+        #expect(!SpotifyPhoneLogin.isCallback(URL(string: callback + ".invalid?code=example")!))
+        #expect(!SpotifyPhoneLogin.isCallback(URL(string: callback + "/other")!))
+        #expect(!SpotifyPhoneLogin.isCallback(URL(string: "https://example.com/callback")!))
+    }
+
+    @Test func automaticOffersSpotifyForOtherAudioOnlyWhenInstalled() {
+        for installed in [false, true] {
+            let choice = MusicProvider.automatic.resolve(applePlaying: false, spotifyConnected: false,
+                                                         appleInstalled: true, spotifyInstalled: installed,
+                                                         otherAudioPlaying: true)
+            #expect(choice == (installed ? MusicProvider.spotify : .appleMusic))
+        }
+        #expect(MusicProvider.automatic.resolve(applePlaying: true, spotifyConnected: true,
+                                               appleInstalled: true, spotifyInstalled: true, otherAudioPlaying: true) == .appleMusic)
+    }
+
+    @Test func nowPlayingUpdatesShowTransportAndKeepPastedLinksPinned() throws {
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let pasted = MusicProvider.pastedLink
+        defer {
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            Current.musicSyncSubject.send(originalSync)
+        }
+        MusicProvider.clearAttachment()
+        let client = SpotifyClient(clientID: UUID().uuidString.replacingOccurrences(of: "-", with: ""))
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
+        panel.frame.size.width = 375
+        panel.layoutIfNeeded()
+        #expect(panel.descendant(UIButton.self, label: "Connect Spotify") != nil)
+        func state(_ track: String, playing: Bool) -> SpotifyPlayback {
+            SpotifyPlayback(device: .init(is_private_session: false, is_restricted: false),
+                            item: .init(id: track, name: track, type: "track", duration_ms: 140000,
+                                        artists: [.init(name: "Singer")], album: nil),
+                            progress_ms: 34000, is_playing: playing)
+        }
+        let first = state(id, playing: true)
+        panel.receive(.state(first, canSeek: true))
+        let toggle = try #require(panel.descendant(UISwitch.self, label: "Share Spotify song"))
+        let slider = try #require(panel.descendant(UISlider.self, label: "Spotify song position"))
+        #expect(panel.descendant(UIButton.self, label: "Pause") != nil)
+        #expect(slider.value == 34 && slider.isEnabled)
+        #expect(toggle.isEnabled && !toggle.isOn)
+        #expect(MusicProvider.attachedSpotify == nil)
+        toggle.isOn = true
+        toggle.sendActions(for: .valueChanged)
+        #expect(MusicProvider.attachedSpotify?.id.value == id)
+        let next = state("4uLU6hMCjMI75M1A2tKUQC", playing: false)
+        panel.receive(.state(next, canSeek: false))
+        #expect(panel.descendant(UIButton.self, label: "Play") != nil)
+        #expect(!slider.isEnabled)
+        #expect(MusicProvider.attachedSpotify?.id == next.track?.id)
+        panel.receive(.state(nil, canSeek: false))
+        #expect(!toggle.isEnabled && MusicProvider.attachedSpotify == nil)
+        MusicProvider.attach(try #require(first.track), pasted: true)
+        panel.receive(.state(next, canSeek: true))
+        #expect(MusicProvider.attachedSpotify?.id.value == id)
+        #expect(slider.superview?.isHidden == true)
+    }
+
     @Test func onlySpotifyTrackLinksAreAccepted() throws {
         let track = try #require(SpotifyTrackID(id))
         for link in ["spotify:track:\(id)", "https://open.spotify.com/track/\(id)?si=ignored",

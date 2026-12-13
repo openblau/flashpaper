@@ -37,7 +37,7 @@ final class MusicSettingsViewController: UITableViewController {
         }
         let info = client.isConnected
             ? "Flashpaper can read your current track and control Spotify playback. Only songs you select are shared as links."
-            : "Connect for Now Playing and playback controls. You can also choose Spotify and paste a song link without signing in."
+            : "Connect to show what’s playing and control playback. On iPhone, Spotify asks for permission using the account in its app."
         return [status, info].compactMap { $0 }.joined(separator: "\n\n")
     }
 
@@ -96,7 +96,7 @@ final class MusicSettingsViewController: UITableViewController {
             }
             do {
                 try await client.connect(from: window)
-                _ = try await client.playback()
+                if !MusicProvider.spotifyInstalled { _ = try await client.playback() }
                 Haptics.play(.success)
             } catch ASWebAuthenticationSessionError.canceledLogin {
                 return

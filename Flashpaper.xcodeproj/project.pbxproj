@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		82914DBC07E0606276FBBD51 /* SpotifyiOS in Frameworks */ = {isa = PBXBuildFile; productRef = 48707DD18699501614F2728B /* SpotifyiOS */; };
+		A2414A613902A5A55C9D6488 /* SpotifyPhonePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */; };
 		648A312D5CD34BF298CA100A /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A092D38996B34802AF8E4FCA /* PrivacyInfo.xcprivacy */; };
 		A82CDC252A3653C4519C16FA /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4D03047C2E3CD982E5D1E38E /* Assets.xcassets */; };
 		8E0976B91A9C440BA7DAF963 /* Flashpaper.icon in Resources */ = {isa = PBXBuildFile; fileRef = 6A0D09EDDFB9480DBB9467FA /* Flashpaper.icon */; };
@@ -144,6 +146,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotifyPhonePlayer.swift; sourceTree = "<group>"; };
 		1C91A7E84958BFD9517292B6 /* Flashpaper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Flashpaper.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1E519411855163D974866C78 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		4D03047C2E3CD982E5D1E38E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -279,6 +282,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				82914DBC07E0606276FBBD51 /* SpotifyiOS in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -441,6 +445,7 @@
 				C47E663558EB4791860138B6 /* PhotoLibraryAsset.swift */,
 				ED82F1982468DF63005070E7 /* PlaybackMetadata.swift */,
 				F547F797F6CD248D2D40BFC2 /* SpotifyClient.swift */,
+				AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */,
 				E74DA889E24AF9438F65A4DD /* MusicProvider.swift */,
 				ED82F1992468DF63005070E7 /* EXIFProperties.swift */,
 				ED82F19A2468DF63005070E7 /* CloudKitKeys.swift */,
@@ -779,6 +784,7 @@
 			);
 			name = Flashpaper;
 			packageProductDependencies = (
+				48707DD18699501614F2728B /* SpotifyiOS */,
 			);
 			productName = Flashpaper;
 			productReference = 1C91A7E84958BFD9517292B6 /* Flashpaper.app */;
@@ -830,6 +836,7 @@
 			);
 			mainGroup = 6803BFD8A97340E540815774;
 			packageReferences = (
+				A411E11789F125049DED80B9 /* XCRemoteSwiftPackageReference "ios-sdk" */,
 			);
 			projectDirPath = "";
 			projectRoot = "";
@@ -871,6 +878,7 @@
 				951B93D76E414AA39BE6A6C7 /* PhotoLibraryAsset.swift in Sources */,
 				ED82F21B2468DF64005070E7 /* PlaybackMetadata.swift in Sources */,
 				7A0E0673374EBB346A6EACBD /* SpotifyClient.swift in Sources */,
+				A2414A613902A5A55C9D6488 /* SpotifyPhonePlayer.swift in Sources */,
 				AE1596778001DAF0F4EB6763 /* MusicProvider.swift in Sources */,
 				ED82F26D2468DF64005070E7 /* GroupEditorViewController.swift in Sources */,
 				ED82F2442468DF64005070E7 /* ContactCollectionViewCell.swift in Sources */,
@@ -1028,6 +1036,7 @@
 				);
 				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.joeblau.flashpaper;
+				OTHER_LDFLAGS = "$(inherited) -ObjC";
 				SPOTIFY_CLIENT_ID = 1ddea407fc434d8c9262d50c5aa12cde;
 				SDKROOT = iphoneos;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -1168,6 +1177,7 @@
 				);
 				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.joeblau.flashpaper;
+				OTHER_LDFLAGS = "$(inherited) -ObjC";
 				SPOTIFY_CLIENT_ID = 1ddea407fc434d8c9262d50c5aa12cde;
 				SDKROOT = iphoneos;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -1252,6 +1262,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		A411E11789F125049DED80B9 /* XCRemoteSwiftPackageReference "ios-sdk" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/spotify/ios-sdk.git";
+			requirement = {
+				kind = exactVersion;
+				version = 5.0.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		48707DD18699501614F2728B /* SpotifyiOS */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A411E11789F125049DED80B9 /* XCRemoteSwiftPackageReference "ios-sdk" */;
+			productName = SpotifyiOS;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = D0BD78D46161BCEF6F917A8C /* Project object */;
 }

@@ -8,6 +8,10 @@ import UniformTypeIdentifiers
 /// shares a link to the selected track and never starts or pauses Spotify.
 final class SpotifyMusicView: CameraInputPanel {
     var onNoTrack: (() -> Void)?
+    var resumeAfterLogin: (() -> Void)?
+    private var phone: SpotifyPhonePlayer?
+    private var linking = false
+    private let rewind = UIButton(configuration: .glass())
     private let client: SpotifyClient
     private let gradient = CAGradientLayer()
     private let artwork = UIImageView()
@@ -42,22 +46,61 @@ final class SpotifyMusicView: CameraInputPanel {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        NotificationCenter.default.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.removeObserver(self, name: UIApplication.didEnterBackgroundNotification, object: nil)
         if window == nil {
-            loading?.cancel()
-            imageLoad?.cancel()
-            clock?.invalidate()
-            clock = nil
-        } else if client.isConnected {
-            NotificationCenter.default.addObserver(self, selector: #selector(checkPlayback),
-                                                   name: UIApplication.didBecomeActiveNotification, object: nil)
+            stopObserving()
+        } else {
+            center.addObserver(self, selector: #selector(stopObserving), name: UIApplication.didEnterBackgroundNotification, object: nil)
+            center.addObserver(self, selector: #selector(checkPlayback), name: UIApplication.didBecomeActiveNotification, object: nil)
             checkPlayback()
         }
     }
 
+    @objc private func stopObserving() {
+        loading?.cancel()
+        imageLoad?.cancel()
+        clock?.invalidate()
+        clock = nil
+        phone?.stop()
+        phone = nil
+    }
+
     @objc private func checkPlayback() {
-        guard client.isConnected, !seek.isTracking else { return }
-        refresh()
+        guard client.isConnected, !linking, !seek.isTracking, phone == nil else { return }
+        loading?.cancel()
+        if track == nil { title.text = "Checking Spotify…" }
+        loading = Task { [weak self, client] in
+            do {
+                let player = try await client.phonePlayer()
+                guard let self, !Task.isCancelled else { return }
+                guard let player else { self.refresh(); return }
+                self.phone = player
+                player.start { [weak self] event in self?.receive(event) }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.display(MusicProvider.attachedSpotify)
+                self?.artist.text = (error as? SpotifyError)?.errorDescription ?? SpotifyError.unavailable.errorDescription
+            }
+        }
+    }
+
+    func receive(_ event: SpotifyPhonePlayer.Event) {
+        switch event {
+        case let .state(state, canSeek):
+            showNowPlaying(state, canSeek: canSeek)
+        case let .artwork(id, image):
+            guard track?.id == id else { return }
+            artwork.contentMode = .scaleAspectFit
+            artwork.image = image
+        case .unavailable:
+            phone = nil
+            refresh()
+        case .restricted:
+            Haptics.play(.warning)
+            artist.text = SpotifyError.restricted.errorDescription
+        }
     }
 
     override func layoutSubviews() {
@@ -119,7 +162,6 @@ final class SpotifyMusicView: CameraInputPanel {
             label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
 
-        let rewind = UIButton(configuration: .glass())
         rewind.configuration?.image = UIImage(systemName: "gobackward.5")
         rewind.accessibilityLabel = "Rewind 5 seconds"
         rewind.addTarget(self, action: #selector(rewindTrack), for: .touchUpInside)
@@ -152,11 +194,10 @@ final class SpotifyMusicView: CameraInputPanel {
         timeline.spacing = 10
         timeline.alignment = .center
 
-        openButton.addTarget(self, action: #selector(open), for: .touchUpInside)
+        openButton.addTarget(self, action: #selector(connectOrOpen), for: .touchUpInside)
         openButton.configuration?.image = UIImage(systemName: "arrow.up.right")
         openButton.configuration?.imagePlacement = .trailing
         openButton.configuration?.imagePadding = 6
-        openButton.configuration?.title = "Open Spotify"
         let pasteStyle = UIPasteControl.Configuration()
         pasteStyle.baseForegroundColor = .black
         pasteStyle.baseBackgroundColor = .white
@@ -200,6 +241,29 @@ final class SpotifyMusicView: CameraInputPanel {
         ])
     }
 
+    @objc private func connectOrOpen() {
+        guard !client.isConnected, client.isConfigured else { open(); return }
+        guard !linking, let window else { return }
+        Haptics.play(.tap)
+        linking = true
+        openButton.isEnabled = false
+        openButton.configuration?.title = "Connecting…"
+        // The Spotify app switch can dismiss our custom keyboard.
+        Task { [weak self, client, resumeAfterLogin] in
+            do {
+                try await client.connect(from: window)
+                guard let self, self.window != nil else { resumeAfterLogin?(); return }
+                linking = false
+                display(track)
+                checkPlayback()
+            } catch {
+                self?.linking = false
+                self?.display(self?.track)
+                self?.artist.text = "Couldn’t connect. Try again or paste a song link."
+            }
+        }
+    }
+
     @objc private func open() {
         Haptics.play(.tap)
         if let url = track?.id.url ?? URL(string: "https://open.spotify.com/") {
@@ -216,10 +280,14 @@ final class SpotifyMusicView: CameraInputPanel {
     @objc private func selectTrack() {
         Haptics.play(.selection)
         if toggle.isOn, let track {
-            MusicProvider.attach(track)
+            MusicProvider.attach(track, pasted: transport.isHidden)
         } else {
             MusicProvider.clearAttachment()
-            if transport.isHidden { checkPlayback() }
+            if transport.isHidden {
+                phone?.stop()
+                phone = nil
+                checkPlayback()
+            }
         }
     }
 
@@ -244,21 +312,25 @@ final class SpotifyMusicView: CameraInputPanel {
             Haptics.play(.warning)
             return
         }
-        loading?.cancel()
+        stopObserving()
         // Keep the canonical link even if the user immediately closes the panel
         // or the preview service is offline.
         let link = SpotifyTrack(id: id, title: "Spotify track", artist: nil, artworkURL: nil)
-        MusicProvider.attach(link)
+        MusicProvider.attach(link, pasted: true)
         display(link)
         Haptics.play(.selection)
         loading = Task { [weak self, client] in
             guard let song = try? await client.preview(id), !Task.isCancelled, let self else { return }
-            if MusicProvider.attachedSpotify?.id == id { MusicProvider.attach(song) }
+            if MusicProvider.attachedSpotify?.id == id { MusicProvider.attach(song, pasted: true) }
             self.display(song)
         }
     }
 
     private func refresh(_ command: SpotifyClient.Command? = nil) {
+        if let phone {
+            if let command { phone.send(command) }
+            return
+        }
         loading?.cancel()
         if track == nil { title.text = "Checking Spotify…" }
         loading = Task { [weak self, client] in
@@ -269,17 +341,7 @@ final class SpotifyMusicView: CameraInputPanel {
                 }
                 let state = try await client.playback()
                 guard !Task.isCancelled, let self else { return }
-                // Transport commands operate on the active device. Never show
-                // controls for a different song than the one attached.
-                if let attached = MusicProvider.attachedSpotify {
-                    if attached.id != state?.track?.id {
-                        self.display(attached)
-                        return
-                    }
-                    if let song = state?.track { MusicProvider.attach(song) }
-                }
-                self.display(state?.track, playback: state)
-                if state?.track == nil { self.onNoTrack?() }
+                self.showNowPlaying(state, canSeek: true)
             } catch {
                 guard !Task.isCancelled else { return }
                 if self?.track == nil { self?.display(nil) }
@@ -289,19 +351,50 @@ final class SpotifyMusicView: CameraInputPanel {
         }
     }
 
+    private func showNowPlaying(_ state: SpotifyPlayback?, canSeek: Bool) {
+        let song = state?.track
+        if let attached = MusicProvider.attachedSpotify {
+            // A pasted link stays pinned. Only an explicitly enabled Now Playing
+            // selection follows track changes while the panel is open.
+            if MusicProvider.pastedLink && attached.id != song?.id {
+                display(attached)
+                return
+            }
+            if let song {
+                MusicProvider.attach(song, pasted: MusicProvider.pastedLink)
+            } else {
+                MusicProvider.clearAttachment()
+            }
+        }
+        display(song, playback: state)
+        rewind.isEnabled = canSeek
+        seek.isEnabled = canSeek
+        if song == nil { onNoTrack?() }
+    }
+
     private func display(_ song: SpotifyTrack?, playback: SpotifyPlayback? = nil) {
         clock?.invalidate()
         clock = nil
-        imageLoad?.cancel()
+        let changed = track?.id != song?.id
+        if changed && seek.isTracking { seek.cancelTracking(with: nil) }
         track = song
         toggle.isEnabled = song != nil
         toggle.isOn = song != nil && MusicProvider.attachedSpotify?.id == song?.id
-        title.text = song?.title ?? "Add a song"
-        artist.text = song?.artist ?? (song == nil ? "Copy a song link in Spotify, then tap Paste." : "Spotify")
-        artwork.image = UIImage(systemName: "music.note", withConfiguration: UIImage.SymbolConfiguration(pointSize: 34))
-        artwork.contentMode = .center
-        artwork.backgroundColor = .white.withAlphaComponent(0.1)
-        if let song {
+        let connect = !client.isConnected && client.isConfigured
+        openButton.isEnabled = !linking
+        openButton.configuration?.title = connect ? "Connect Spotify" : "Open Spotify"
+        openButton.accessibilityLabel = openButton.configuration?.title
+        title.text = song?.title ?? (connect ? "Now Playing" : "Not Playing")
+        let hint = connect ? "Connect to see and control your current song." : "Play a song in Spotify or paste a song link."
+        artist.text = song?.artist ?? (song == nil ? hint : "Spotify")
+        if changed || artwork.image == nil {
+            imageLoad?.cancel()
+            artwork.image = UIImage(systemName: "music.note", withConfiguration: UIImage.SymbolConfiguration(pointSize: 34))
+            artwork.contentMode = .center
+            artwork.backgroundColor = .white.withAlphaComponent(0.1)
+        }
+        if let song, song.artworkURL != nil, changed || artwork.contentMode == .center {
+            imageLoad?.cancel()
             imageLoad = Task { [weak self, client] in
                 guard let image = await client.artwork(for: song), !Task.isCancelled else { return }
                 self?.artwork.contentMode = .scaleAspectFit
@@ -319,7 +412,7 @@ final class SpotifyMusicView: CameraInputPanel {
         seek.maximumValue = Float(item.duration_ms) / 1000
         position = Double(playback.progress_ms ?? 0) / 1000
         lastUpdate = .now
-        seek.value = Float(position)
+        if !seek.isTracking { seek.value = Float(position) }
         updateLabels()
         if playing {
             clock = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
