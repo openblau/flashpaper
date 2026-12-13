@@ -1,5 +1,15 @@
 # Flashpaper
 
+## TestFlight build numbers
+
+Keep the app version (`MARKETING_VERSION`) unchanged until the owner explicitly requests a major, minor, or patch release. For each TestFlight build, increment only the number in the Git tag. The tag `build-19` produces **1.0.0 (19)** and `build-20` produces **1.0.0 (20)** while the app version is 1.0.0. Keep counting across version changes.
+
+Run `git fetch --tags origin` and then `./scripts/testflight.sh next-tag` to see the next number. This reads local tags and the project’s starting build number (18). Reserve a fresh number for each upload and check TestFlight if anyone has uploaded outside this process.
+
+Run `./scripts/testflight.sh archive build-19` with the chosen tag to archive the current checkout. The script sets `CURRENT_PROJECT_VERSION` for that archive, verifies both numbers in the built app, and writes to `.build/testflight/`. It leaves Git tags, the Xcode project, and App Store Connect untouched.
+
+For CI, check out the tagged commit and pass the tag name to the archive command. Disable **Manage version and build number** (`manageAppVersionAndBuildNumber = false`) during export so Xcode preserves the tag number.
+
 ## Group video delivery
 
 A writable group uses one encrypted video when every recipient advertises version 1 of the envelope format. The sender takes a snapshot of accepted members, excludes itself, and requires one usable public key per recipient. Photos, read-only groups, and groups with older clients use individually encrypted messages.
