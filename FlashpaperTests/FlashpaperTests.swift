@@ -561,6 +561,90 @@ struct PendingSendStateMachineTests {
     }
 }
 
+@Suite("Profile setup")
+@MainActor
+struct ProfileSetupTests {
+    @Test("Only offer profile setup for missing details, once per account")
+    func whenToOfferSetup() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = CKRecord(recordType: .userAlias)
+        profile[UserAliasKey.name] = ProfileName.placeholder
+        #expect(ProfileSetupViewController.shouldPresent(for: profile, duringOnboarding: true, defaults: defaults))
+        #expect(ProfileSetupViewController.shouldPresent(for: profile, duringOnboarding: false, defaults: defaults))
+        defaults.set(true, forKey: Constant.profileSetupKey(for: profile.recordID.recordName))
+        #expect(!ProfileSetupViewController.shouldPresent(for: profile, duringOnboarding: false, defaults: defaults))
+
+        let other = CKRecord(recordType: .userAlias)
+        other[UserAliasKey.name] = "Ada"
+        #expect(ProfileSetupViewController.shouldPresent(for: other, duringOnboarding: true, defaults: defaults))
+        #expect(!ProfileSetupViewController.shouldPresent(for: other, duringOnboarding: false, defaults: defaults))
+        other[UserAliasKey.avatar] = CKAsset(fileURL: URL.randomURL)
+        #expect(!ProfileSetupViewController.shouldPresent(for: other, duringOnboarding: true, defaults: defaults))
+    }
+
+    @Test("Name suggestions stay private and never replace typed, cleared or saved names")
+    func suggestions() {
+        let profile = CKRecord(recordType: .userAlias)
+        profile[UserAliasKey.name] = ProfileName.placeholder
+        let setup = ProfileSetupViewController(profile: profile)
+        setup.loadViewIfNeeded()
+        #expect(!setup.nameField.isFirstResponder)
+        #expect(setup.nameField.textContentType == .name)
+        #expect(!setup.continueButton.isEnabled)
+        setup.applySuggestedName("  Kai Lee  ")
+        #expect(setup.nameField.text == "Kai Lee")
+        #expect(setup.continueButton.isEnabled)
+        #expect(profile[UserAliasKey.name] as? String == ProfileName.placeholder)
+        setup.nameField.text = "K"
+        setup.nameField.sendActions(for: .editingChanged)
+        setup.applySuggestedName("Other")
+        #expect(setup.nameField.text == "K")
+        setup.nameField.text = ""
+        setup.nameField.sendActions(for: .editingChanged)
+        setup.applySuggestedName("Other")
+        #expect(setup.nameField.text == "")
+        #expect(!setup.continueButton.isEnabled)
+
+        profile[UserAliasKey.name] = "Avi"
+        let existing = ProfileSetupViewController(profile: profile)
+        existing.loadViewIfNeeded()
+        existing.applySuggestedName("Other")
+        #expect(existing.nameField.text == "Avi")
+        #expect(existing.continueButton.isEnabled)
+    }
+
+    @Test("Blank, device and generic names are ignored")
+    func validName() {
+        for name in ["", "   \n", " iPhone", "iPad", "flashpaper USER "] {
+            #expect(ProfileName.usable(name) == nil)
+        }
+        #expect(ProfileName.usable("  Jo 🌍\n") == "Jo 🌍")
+    }
+
+    @Test("Profile photos use a centered, square thumbnail that fits in photo metadata")
+    func avatar() throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 100)).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 300, height: 100))
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 100, y: 0, width: 100, height: 100))
+        }
+        let data = try #require(image.profilePhotoData())
+        let decoded = try #require(UIImage(data: data)?.cgImage)
+        #expect(decoded.width == 256)
+        #expect(decoded.height == 256)
+        #expect(data.count <= 32_000)
+        let context = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(decoded, in: CGRect(x: 0, y: 0, width: 256, height: 256))
+        let pixel = try #require(context.data?.assumingMemoryBound(to: UInt8.self))
+        #expect(pixel[2] > 240)
+        #expect(pixel[0] < 15)
+    }
+}
+
 @Suite("CloudKit Fresh Container & Onboarding Tests")
 struct CloudKitBootstrapAndOnboardingTests {
     @Test("The installed app, CloudKit and nearby discovery use the Flashpaper identity")
@@ -595,6 +679,9 @@ struct CloudKitBootstrapAndOnboardingTests {
         let account = try await container.userRecordID()
         let saved = try await container.publicCloudDatabase.record(for: profile.recordID)
         #expect((saved[UserAliasKey.creator] as? CKRecord.Reference)?.recordID == account)
+        if let suggested = await container.suggestedProfileName(for: profile) {
+            #expect(ProfileName.usable(suggested) != nil)
+        }
     }
     #endif
 

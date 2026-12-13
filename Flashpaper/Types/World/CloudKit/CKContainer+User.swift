@@ -10,11 +10,11 @@ extension CKContainer {
     @discardableResult
     func signIn() async throws -> CKRecord {
         do {
-            return try await ensureCurrentUser()
+            return try await ensureCurrentUser(refresh: true)
         } catch let error as CKError {
             guard let delay = Self.signInRetryDelay(for: error) else { throw error }
             try await Task.sleep(for: .seconds(delay))
-            return try await ensureCurrentUser()
+            return try await ensureCurrentUser(refresh: true)
         }
     }
 
@@ -42,24 +42,29 @@ extension CKContainer {
     /// Checks iCloud account status and ensures a `UserAlias` record exists for the signed-in user,
     /// throwing the underlying CloudKit error if initialization fails.
     @discardableResult
-    func ensureCurrentUser(preferredName: String? = nil) async throws -> CKRecord {
+    func ensureCurrentUser(preferredName: String? = nil, refresh: Bool = false) async throws -> CKRecord {
         let status = try await accountStatus()
         guard status == .available else {
             AppLogger.cloudKit.notice("iCloud account unavailable: \(String(describing: status), privacy: .public)")
             throw CloudKitSyncError.accountUnavailable(status)
         }
 
-        let recordID = try await resolveUserRecordID()
+        let recordID: CKRecord.ID
+        if refresh {
+            recordID = try await userRecordID()
+            UserDefaults.standard.set(recordID.recordName, forKey: Constant.currentUserRecordName)
+        } else {
+            recordID = try await resolveUserRecordID()
+        }
         let creatorReference = CKRecord.Reference(recordID: recordID, action: .none)
 
         // If we already have a cached record matching this iCloud user, emit it immediately.
-        if let data = UserDefaults.standard.data(forKey: Constant.userAccount),
+        if !refresh, let data = UserDefaults.standard.data(forKey: Constant.userAccount),
            let cached = try? CKRecord.unarchive(data: data),
            (cached[UserAliasKey.creator] as? CKRecord.Reference)?.recordID == recordID {
             Current.cloudKitUserSubject.send(cached)
-            if let cachedName = cached[UserAliasKey.name] as? String, !cachedName.isEmpty {
-                UserDefaults.standard.set(cachedName, forKey: Constant.currentUserName)
-            }
+            let cachedName = ProfileName.usable(cached[UserAliasKey.name] as? String) ?? ProfileName.placeholder
+            UserDefaults.standard.set(cachedName, forKey: Constant.currentUserName)
             return cached
         }
 
@@ -87,7 +92,7 @@ extension CKContainer {
 
         // 3. No UserAlias exists yet; create one with the deterministic record ID.
         // In CloudKit Development, this also auto-creates the UserAlias record type on first launch.
-        let name = resolveInitialDisplayName(preferredName: preferredName)
+        let name = ProfileName.usable(preferredName) ?? ProfileName.placeholder
         let user = CKRecord(recordType: .userAlias, recordID: aliasRecordID)
         user[UserAliasKey.name] = name
         user[UserAliasKey.creator] = creatorReference
@@ -120,45 +125,40 @@ extension CKContainer {
         }
     }
 
-    func updateUser(name: String) async -> Bool {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-
-        UserDefaults.standard.set(trimmed, forKey: Constant.currentUserName)
-
-        guard let data = UserDefaults.standard.data(forKey: Constant.userAccount),
-              let cachedRecord = try? CKRecord.unarchive(data: data) else {
-            return false
-        }
-
-        do {
-            let userRecord = try await publicCloudDatabase.record(for: cachedRecord.recordID)
-            userRecord[UserAliasKey.name] = trimmed
-            let saved = try await publicCloudDatabase.save(userRecord)
-            cacheUserRecord(saved)
-            return true
-        } catch {
-            AppLogger.cloudKit.error("Failed updating user name: \(error.localizedDescription, privacy: .public)")
-            return false
-        }
+    /// A suggestion for the signed-in person only. Never publish this without confirmation.
+    func suggestedProfileName(for alias: CKRecord) async -> String? {
+        guard let creator = alias[UserAliasKey.creator] as? CKRecord.Reference,
+              let account = try? await userRecordID(), account == creator.recordID,
+              let participant = try? await shareParticipant(forUserRecordID: account),
+              participant.userIdentity.userRecordID == account,
+              let parts = participant.userIdentity.nameComponents else { return nil }
+        return ProfileName.usable(parts.nickname) ?? ProfileName.usable(Current.formatter.personName.string(from: parts))
     }
 
-    func updateUser(image url: URL) async -> Bool {
-        defer { try? FileManager.default.removeItem(at: url) }
+    /// Commit both fields together and change the outgoing tap metadata only after the save succeeds.
+    func updateUser(name: String? = nil, avatarData: Data? = nil, for profileID: CKRecord.ID? = nil) async -> Bool {
+        let displayName = ProfileName.usable(name)
+        guard name == nil || displayName != nil, displayName != nil || avatarData != nil,
+              let profile = Current.cloudKitUserSubject.value,
+              profileID == nil || profileID == profile.recordID,
+              let owner = profile[UserAliasKey.creator] as? CKRecord.Reference else { return false }
 
-        guard let data = UserDefaults.standard.data(forKey: Constant.userAccount),
-              let cachedRecord = try? CKRecord.unarchive(data: data) else {
-            return false
-        }
-
+        let file = URL.randomURL
+        defer { if avatarData != nil { try? FileManager.default.removeItem(at: file) } }
         do {
-            let userRecord = try await publicCloudDatabase.record(for: cachedRecord.recordID)
-            userRecord[UserAliasKey.avatar] = CKAsset(fileURL: url)
-            let saved = try await publicCloudDatabase.save(userRecord)
-            cacheUserRecord(saved)
+            guard try await userRecordID() == owner.recordID else { return false }
+            let record = try await publicCloudDatabase.record(for: profile.recordID)
+            if let displayName { record[UserAliasKey.name] = displayName }
+            if let avatarData {
+                try avatarData.write(to: file, options: .atomic)
+                record[UserAliasKey.avatar] = CKAsset(fileURL: file)
+            }
+            let saved = try await publicCloudDatabase.save(record)
+            guard Current.cloudKitUserSubject.value?.recordID == profile.recordID else { return false }
+            cacheUserRecord(saved, uploadedAvatar: avatarData)
             return true
         } catch {
-            AppLogger.cloudKit.error("Failed updating user avatar: \(error.localizedDescription, privacy: .public)")
+            AppLogger.cloudKit.error("Failed saving profile: \(error.localizedDescription, privacy: .private)")
             return false
         }
     }
@@ -250,15 +250,12 @@ extension CKContainer {
     func fetchUser(with recordID: CKRecord.ID) async -> (username: String, avatar: UIImage?)? {
         do {
             let userRecord = try await publicCloudDatabase.record(for: recordID)
-            let username = (userRecord[UserAliasKey.name] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Flashpaper User"
+            let username = ProfileName.usable(userRecord[UserAliasKey.name] as? String) ?? ProfileName.placeholder
 
             var image: UIImage?
             if let avatarAsset = userRecord[UserAliasKey.avatar] as? CKAsset,
                let avatarURL = avatarAsset.fileURL,
                let imageData = try? Data(contentsOf: avatarURL) {
-                if isCurrentUserAlias(userRecord) {
-                    UserDefaults.standard.set(imageData, forKey: Constant.currentUserAvatar)
-                }
                 image = UIImage(data: imageData)
             }
 
@@ -283,33 +280,33 @@ extension CKContainer {
         return false
     }
 
-    private func cacheUserRecord(_ record: CKRecord) {
-        if let name = record[UserAliasKey.name] as? String, !name.isEmpty {
-            UserDefaults.standard.set(name, forKey: Constant.currentUserName)
-        }
-        if let avatarAsset = record[UserAliasKey.avatar] as? CKAsset,
+    private func cacheUserRecord(_ record: CKRecord, uploadedAvatar: Data? = nil) {
+        let name = ProfileName.usable(record[UserAliasKey.name] as? String) ?? ProfileName.placeholder
+        UserDefaults.standard.set(name, forKey: Constant.currentUserName)
+        if let uploadedAvatar {
+            UserDefaults.standard.set(uploadedAvatar, forKey: Constant.currentUserAvatar)
+        } else if let avatarAsset = record[UserAliasKey.avatar] as? CKAsset,
            let avatarURL = avatarAsset.fileURL,
            let imageData = try? Data(contentsOf: avatarURL) {
             UserDefaults.standard.set(imageData, forKey: Constant.currentUserAvatar)
+        } else if record[UserAliasKey.avatar] == nil || !isCurrentUserAlias(record) {
+            UserDefaults.standard.removeObject(forKey: Constant.currentUserAvatar)
         }
         if let data = try? CKRecord.archive(record: record) {
             UserDefaults.standard.set(data, forKey: Constant.userAccount)
         }
         Current.cloudKitUserSubject.send(record)
     }
+}
 
-    private func resolveInitialDisplayName(preferredName: String?) -> String {
-        if let preferredName = preferredName?.trimmingCharacters(in: .whitespacesAndNewlines), !preferredName.isEmpty {
-            return preferredName
-        }
-        if let stored = UserDefaults.standard.string(forKey: Constant.currentUserName), !stored.isEmpty {
-            return stored
-        }
-        let deviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !deviceName.isEmpty, deviceName != "iPhone", deviceName != "iPad" {
-            return deviceName
-        }
-        return "Flashpaper User"
+nonisolated enum ProfileName {
+    static let placeholder = "Flashpaper User"
+
+    static func usable(_ name: String?) -> String? {
+        guard let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
+              ![placeholder, "iPhone", "iPad"].contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame })
+        else { return nil }
+        return trimmed
     }
 }
 

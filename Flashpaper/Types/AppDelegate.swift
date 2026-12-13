@@ -55,6 +55,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // First-run screens follow the device while the camera stays dark.
         let onboarding = UIView.appearance(whenContainedInInstancesOf: [OnboardingViewController.self])
         onboarding.overrideUserInterfaceStyle = .unspecified
+        UIView.appearance(whenContainedInInstancesOf: [ProfileSetupViewController.self]).overrideUserInterfaceStyle = .unspecified
         UIView.appearance(whenContainedInInstancesOf: [PKCanvasView.self]).overrideUserInterfaceStyle = .light
         UIBarButtonItem.appearance().tintColor = .label
 

@@ -63,6 +63,7 @@
 		ED82F23C2468DF64005070E7 /* LoggedOutViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BE2468DF64005070E7 /* LoggedOutViewController.swift */; };
 		ED82F23D2468DF64005070E7 /* OnboardingViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */; };
 		820DA54C317E84A300DDBD4B /* OnboardingPhotoStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = 820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */; };
+		E734D2756DD34E3182F7ACB1 /* ProfileSetupViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E734D2756DD34E3182F7ACB2 /* ProfileSetupViewController.swift */; };
 		ED82F23E2468DF64005070E7 /* LoggedInViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C12468DF64005070E7 /* LoggedInViewController.swift */; };
 		ED82F23F2468DF64005070E7 /* SubscriptionValueViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C32468DF64005070E7 /* SubscriptionValueViewController.swift */; };
 		ED82F2402468DF64005070E7 /* SubscriptionViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C42468DF64005070E7 /* SubscriptionViewController.swift */; };
@@ -199,6 +200,7 @@
 		ED82F1BE2468DF64005070E7 /* LoggedOutViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LoggedOutViewController.swift; sourceTree = "<group>"; };
 		ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnboardingViewController.swift; sourceTree = "<group>"; };
 		820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnboardingPhotoStack.swift; sourceTree = "<group>"; };
+		E734D2756DD34E3182F7ACB2 /* ProfileSetupViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileSetupViewController.swift; sourceTree = "<group>"; };
 		ED82F1C12468DF64005070E7 /* LoggedInViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LoggedInViewController.swift; sourceTree = "<group>"; };
 		ED82F1C32468DF64005070E7 /* SubscriptionValueViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SubscriptionValueViewController.swift; sourceTree = "<group>"; };
 		ED82F1C42468DF64005070E7 /* SubscriptionViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SubscriptionViewController.swift; sourceTree = "<group>"; };
@@ -487,6 +489,7 @@
 				ED82F1BD2468DF64005070E7 /* LoggedOut */,
 				ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */,
 				820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */,
+				E734D2756DD34E3182F7ACB2 /* ProfileSetupViewController.swift */,
 				ED82F1C02468DF64005070E7 /* LoggedIn */,
 			);
 			path = Root;
@@ -917,6 +920,7 @@
 				ED82F24C2468DF64005070E7 /* CameraEditorBar.swift in Sources */,
 				ED82F23D2468DF64005070E7 /* OnboardingViewController.swift in Sources */,
 				820DA54C317E84A300DDBD4B /* OnboardingPhotoStack.swift in Sources */,
+				E734D2756DD34E3182F7ACB1 /* ProfileSetupViewController.swift in Sources */,
 				ED82F2542468DF64005070E7 /* SearchContactsViewController+UISearchControllerDelegate.swift in Sources */,
 				ED82F2492468DF64005070E7 /* CameraViewController.swift in Sources */,
 				ED82F23B2468DF64005070E7 /* RootViewController.swift in Sources */,

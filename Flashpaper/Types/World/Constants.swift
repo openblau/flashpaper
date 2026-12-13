@@ -4,6 +4,8 @@
 import Foundation
 
 nonisolated struct ConstantsKeys: Sendable {
+    func profileSetupKey(for recordName: String) -> String { "profile_setup.\(recordName)" }
+
     let currentUserName = "current_user_name"
     let currentUserAvatar = "current_user_avatar"
     let currentUserRecordName = "current_user_cloudkit_record_name"

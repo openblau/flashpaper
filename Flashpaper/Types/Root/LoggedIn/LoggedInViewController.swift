@@ -42,7 +42,13 @@ final class LoggedInViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         guard presentedViewController == nil else { return }
-        present(camera, animated: false)
+        present(camera, animated: false) { [weak self] in
+            guard let self, !ProcessInfo.processInfo.isRunningUnitTests,
+                  let profile = Current.cloudKitUserSubject.value,
+                  ProfileSetupViewController.shouldPresent(for: profile, duringOnboarding: false),
+                  self.camera.presentedViewController == nil else { return }
+            self.camera.present(ProfileSetupViewController(profile: profile), animated: true)
+        }
     }
 }
 

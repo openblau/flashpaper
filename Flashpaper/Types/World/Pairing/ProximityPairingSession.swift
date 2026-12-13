@@ -302,8 +302,7 @@ final class ProximityPairingCoordinator: NSObject {
            !saved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return saved
         }
-        let device = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return device.isEmpty ? "Flashpaper User" : device
+        return ProfileName.placeholder
     }
 
     var currentConnectedPeerKey: String? {

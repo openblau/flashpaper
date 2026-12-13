@@ -176,15 +176,15 @@ final class MenuViewController: UIViewController {
                                       message: "Update the display name shown on your taps",
                                       preferredStyle: .alert)
         alert.addTextField { textField in
-            textField.text = currentName
+            textField.text = ProfileName.usable(currentName)
+            textField.textContentType = .name
             textField.placeholder = "Your Name"
             textField.clearButtonMode = .whileEditing
             textField.autocapitalizationType = .words
         }
         alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in Haptics.play(.cancel) })
         alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default) { [weak self] _ in
-            guard let name = alert.textFields?.first?.text,
-                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard let name = ProfileName.usable(alert.textFields?.first?.text) else {
                 Haptics.play(.warning)
                 return
             }
@@ -334,20 +334,8 @@ extension MenuViewController: PHPickerViewControllerDelegate {
             guard let image = object as? UIImage else { return }
 
             Task { @MainActor [weak self] in
-                guard let smallImage = image.scale(to: 256.0),
-                      let pngData = smallImage.pngData() else {
-                    return
-                }
-                let outputFileURL = URL.randomURL
-                do {
-                    try pngData.write(to: outputFileURL, options: .atomic)
-                } catch {
-                    AppLogger.fileManager.error("Failed writing avatar temp file: \(error.localizedDescription, privacy: .public)")
-                    return
-                }
-
-                UserDefaults.standard.set(pngData, forKey: Constant.currentUserAvatar)
-                let saved = await CKContainer.flashpaper.updateUser(image: outputFileURL)
+                guard let data = image.profilePhotoData() else { return }
+                let saved = await CKContainer.flashpaper.updateUser(avatarData: data)
                 Haptics.confirm(saved)
                 if saved {
                     self?.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)

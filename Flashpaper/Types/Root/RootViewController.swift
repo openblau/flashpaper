@@ -37,11 +37,18 @@ final class RootViewController: UIViewController {
                 guard let self else { return }
                 controller.show(error: nil)
                 controller.setLoading(true)
-                Task { @MainActor in
+                Task { @MainActor [self] in
                     defer { controller.setLoading(false) }
                     do {
-                        _ = try await CKContainer.flashpaper.signIn()
-                        await self.advance(after: .iCloud)
+                        let profile = try await CKContainer.flashpaper.signIn()
+                        if ProfileSetupViewController.shouldPresent(for: profile, duringOnboarding: true) {
+                            let setup = ProfileSetupViewController(profile: profile) { [weak self] in
+                                Task { await self?.advance(after: .iCloud) }
+                            }
+                            controller.present(setup, animated: true)
+                        } else {
+                            await self.advance(after: .iCloud)
+                        }
                     } catch {
                         AppLogger.cloudKit.error("iCloud onboarding failed: \(error.localizedDescription, privacy: .private)")
                         controller.show(error: CKContainer.signInMessage(for: error))
