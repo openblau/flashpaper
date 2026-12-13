@@ -1,6 +1,7 @@
 // TextOverlayView.swift
 // Copyright (c) 2020 Flashpaper, LLC
 
+import PencilKit
 import UIKit
 
 final class TextOverlayView: UITextView {
@@ -10,10 +11,14 @@ final class TextOverlayView: UITextView {
         textAlignment = .center
         backgroundColor = .clear
         autocorrectionType = .no
-        tintColor = .white
+        tintColor = .clear
         textColor = .white
         isOpaque = false
         isScrollEnabled = false
+        isEditable = false
+        isSelectable = false
+        pencilKitResponderState.activeToolPicker = nil
+        pencilKitResponderState.toolPickerVisibility = .inactive
         font = UIFont.systemFont(ofSize: 44, weight: .heavy)
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOffset = .zero
@@ -29,6 +34,10 @@ final class TextOverlayView: UITextView {
     // UIKit restore keyboard focus while the camera is just showing a draft.
     override var canBecomeFirstResponder: Bool {
         Current.editingSubject.value != .none && super.canBecomeFirstResponder
+    }
+
+    override var canBecomeFocused: Bool {
+        false
     }
 
     override func point(inside _: CGPoint, with _: UIEvent?) -> Bool {

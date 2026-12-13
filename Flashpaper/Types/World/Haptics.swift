@@ -7,6 +7,7 @@ import UIKit
 final class Haptics {
     enum Cue: Equatable {
         case tap, selection, cancel
+        case paperIgnition
         case shutter, recordingStarted, recordingEnding, recordingStopped, send
         case drag(CGFloat), threshold, flick, settle
         case success, warning, error
@@ -43,6 +44,8 @@ final class Haptics {
             current.selection.selectionChanged()
         case .cancel:
             current.soft.impactOccurred(intensity: 0.7)
+        case .paperIgnition:
+            current.medium.impactOccurred(intensity: 0.65)
         case .shutter:
             current.rigid.impactOccurred(intensity: 0.85)
         case .recordingStarted:

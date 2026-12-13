@@ -5,6 +5,7 @@ import AVFoundation
 import CloudKit
 import Contacts
 import ContactsUI
+import CoreHaptics
 import CoreImage
 import CoreLocation
 import CryptoKit
@@ -12,6 +13,7 @@ import Foundation
 import ImageIO
 import MapKit
 import MediaPlayer
+import Metal
 import PencilKit
 import Synchronization
 import Testing
@@ -1853,6 +1855,108 @@ struct CameraFlipAnimationTests {
         #expect(text.text == "Keep this caption")
     }
 
+    @Test("Camera launch never flashes keyboard, color panel, or bottom chrome, and backgrounding clears Draw synchronously")
+    @MainActor
+    func cameraLaunchAndBackgroundClearPanelsSynchronously() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let delegate = SceneDelegate()
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 420, height: 912)
+        delegate.window = window
+
+        let previousMode = Current.editingSubject.value
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        defer {
+            Current.editingSubject.send(previousMode)
+            Current.cloudKitGroupsSubject.send(previousGroups)
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+
+        // Simulate stale state and empty groups before CameraViewController mounts.
+        Current.cloudKitGroupsSubject.send(nil)
+        Current.editingSubject.send(.drawing)
+
+        let keyboardShowCount = Mutex(0)
+        let token = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillShowNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            keyboardShowCount.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        let camera = CameraViewController()
+        let nav = UINavigationController(navigationBarClass: PassthroughNavigationBar.self, toolbarClass: nil)
+        nav.setViewControllers([camera], animated: false)
+        nav.isToolbarHidden = false
+        window.rootViewController = nav
+        window.makeKeyAndVisible()
+        nav.view.layoutIfNeeded()
+        camera.view.layoutIfNeeded()
+
+        // Frame 0 (synchronously, before any async DispatchQueue.main turn):
+        let editorBar = try #require(camera.view.descendant(CameraEditorBar.self))
+        let contacts = try #require(camera.view.descendant(ContactsCollectionView.self))
+        let overlay = try #require(camera.view.descendant(CameraOverlayView.self))
+        let text = try #require(overlay.descendant(TextOverlayView.self))
+        let canvas = try #require(overlay.descendant(PKCanvasView.self))
+        let pageItem = try #require(camera.toolbarItems?.first { $0.customView === camera.contactPageControl })
+
+        #expect(Current.editingSubject.value == .none)
+        #expect(editorBar.isHidden)
+        #expect(!contacts.isHidden)
+        #expect(camera.contactPageControl.isHidden)
+        #expect(pageItem.hidesSharedBackground)
+        #expect(!text.isEditable)
+        #expect(!text.isSelectable)
+        #expect(!text.canBecomeFirstResponder)
+        #expect(!text.canBecomeFocused)
+        #expect(!text.isFirstResponder)
+        #expect(text.inputView == nil)
+        #expect(text.tintColor == .clear)
+        #expect(!canvas.isDrawingEnabled)
+        #expect(!canvas.isUserInteractionEnabled)
+        #expect(!canvas.canBecomeFirstResponder)
+        #expect(!canvas.canBecomeFocused)
+        #expect(canvas.pencilKitResponderState.activeToolPicker == nil)
+        #expect(canvas.pencilKitResponderState.toolPickerVisibility == .inactive)
+        #expect(text.pencilKitResponderState.toolPickerVisibility == .inactive)
+        #expect(overlay.pencilKitResponderState.toolPickerVisibility == .inactive)
+        #expect(camera.pencilKitResponderState.toolPickerVisibility == .inactive)
+
+        // Drain the main run loop and confirm nothing appears late during launch either.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(keyboardShowCount.withLock { $0 } == 0)
+        #expect(editorBar.isHidden)
+        #expect(text.inputView == nil)
+        #expect(!text.isFirstResponder)
+
+        // Open Draw (color panel), then background the scene: everything must tear down
+        // synchronously before sceneDidEnterBackground returns (before UIKit snapshots the scene).
+        let drawButton = try #require(overlay.descendant(UIButton.self, label: "Draw"))
+        drawButton.sendActions(for: .touchUpInside)
+        #expect(Current.editingSubject.value == .drawing)
+        #expect(!editorBar.isHidden)
+        #expect(contacts.isHidden)
+        #expect(text.inputView is DrawingToolsView)
+        #expect(canvas.isDrawingEnabled)
+        #expect(canvas.isUserInteractionEnabled)
+
+        delegate.sceneDidEnterBackground(scene)
+        // Assert synchronously — NO Task.yield() or sleep!
+        #expect(Current.editingSubject.value == .none)
+        #expect(editorBar.isHidden)
+        #expect(!contacts.isHidden)
+        #expect(text.inputView == nil)
+        #expect(!text.isFirstResponder)
+        #expect(!text.isEditable)
+        #expect(!text.canBecomeFirstResponder)
+        #expect(!canvas.isDrawingEnabled)
+        #expect(!canvas.isUserInteractionEnabled)
+    }
+
     @Test("Drawing keeps the caption and pen settings across Music, and clearing leaves Draw selected")
     @MainActor
     func drawingEditor() async throws {
@@ -3321,6 +3425,7 @@ struct CameraOrientationAndZoomTests {
             if checkMicrophone {
                 let audio = AVAudioSession.sharedInstance()
                 let output = try #require(controller.session.outputs.compactMap { $0 as? AVCaptureAudioDataOutput }.first)
+                #expect(audio.allowHapticsAndSystemSoundsDuringRecording)
                 #expect(audio.mode == .default)
                 #expect(audio.categoryOptions.contains(.mixWithOthers))
                 #expect(audio.category == .playAndRecord)
@@ -4147,5 +4252,92 @@ private func writeSyntheticPortraitMovie(to url: URL, metadata: [AVMetadataItem]
     await writer.finishWriting()
     if let error = writer.error {
         throw error
+    }
+}
+
+// MARK: - Flashpaper launch
+
+@Suite("Flashpaper launch")
+@MainActor
+struct FlashpaperLaunchTests {
+    @Test("The launch vibration runs through the fire and ends before the ember trail")
+    func haptics() async throws {
+        let pattern = try FlashpaperFeedback.pattern()
+        #expect(pattern.duration > 0.72 && pattern.duration < 0.85)
+        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
+        let feedback = FlashpaperFeedback()
+        defer { feedback.stop() }
+        await feedback.prepare()
+        feedback.update(at: 0.04)
+        try #require(feedback.state == .ready)
+        feedback.update(at: 0.09)
+        try #require(feedback.state == .playing)
+        try await Task.sleep(for: .milliseconds(450))
+        feedback.update(at: 0.54)
+        #expect(feedback.state == .playing)
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(feedback.state == .finished)
+    }
+
+    @Test("Skipping the burn cancels a pending vibration")
+    func skipBurn() async {
+        let feedback = FlashpaperFeedback()
+        feedback.stop()
+        await feedback.prepare()
+        feedback.update(at: 0.12)
+        #expect(feedback.state == .stopped)
+    }
+
+    @Test("The GPU starts on the launch texture, reveals from the top and leaves no opaque pixels")
+    func burnFrames() async throws {
+        let size = 160
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: size, height: size * 2, mipmapped: false
+        )
+        descriptor.storageMode = .shared
+        descriptor.usage = .renderTarget
+
+        for style in [UIUserInterfaceStyle.dark, .light] {
+            let traits = UITraitCollection(userInterfaceStyle: style)
+            let sheet = try #require(UIImage(named: "FlashpaperSheet", in: .main, compatibleWith: traits)?.cgImage)
+            let prepared = try await FlashpaperRenderer.prepare(paper: sheet)
+            let renderer = try #require(prepared)
+            let target = try #require(renderer.device.makeTexture(descriptor: descriptor))
+            func frame(at time: Float) async throws -> [SIMD4<UInt8>] {
+                let buffer = try #require(renderer.draw(to: target, time: time))
+                let completed: Bool = await withCheckedContinuation { continuation in
+                    buffer.addCompletedHandler { result in continuation.resume(returning: result.status == .completed) }
+                    buffer.commit()
+                }
+                try #require(completed)
+                var pixels = [SIMD4<UInt8>](repeating: .zero, count: size * size * 2)
+                pixels.withUnsafeMutableBytes { bytes in
+                    guard let base = bytes.baseAddress else { return }
+                    target.getBytes(base, bytesPerRow: size * 4, from: MTLRegionMake2D(0, 0, size, size * 2), mipmapLevel: 0)
+                }
+                return pixels
+            }
+
+            let start = try await frame(at: 0)
+            #expect(start.allSatisfy { $0.w == 255 })
+            #expect((start[size * size].y > 128) == (style == .light))
+            let mid = try await frame(at: 0.51)
+            #expect(mid.prefix(size * 40).filter { $0.w == 0 }.count > size * 36)
+            #expect(mid.suffix(size * 40).allSatisfy { $0.w == 255 })
+            #expect(mid.contains { $0.z > 235 && $0.x < 60 && $0.w > 220 })
+            let trail = try await frame(at: 1.05)
+            #expect(trail.contains { $0.z > 0 && $0.z > $0.x })
+            let end = try await frame(at: Float(FlashpaperRenderer.duration))
+            #expect(end.allSatisfy { $0 == .zero })
+        }
+    }
+
+    @Test("The crackle ends before the embers disappear")
+    func soundLength() throws {
+        let file = try #require(Bundle.main.url(forResource: "FlashBurn", withExtension: "wav"))
+        let audio = try AVAudioFile(forReading: file)
+        let length = Double(audio.length) / audio.fileFormat.sampleRate
+        #expect(length > 0.8 && length < FlashpaperRenderer.duration)
+        #expect(FlashpaperRenderer.duration < 2)
     }
 }

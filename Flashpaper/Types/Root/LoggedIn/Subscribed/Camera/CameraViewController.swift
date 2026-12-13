@@ -7,6 +7,7 @@ import Combine
 import CoreLocation
 import MediaPlayer
 import os
+import PencilKit
 import UIKit
 
 nonisolated struct CancelSendWindow: Equatable, Sendable {
@@ -291,6 +292,11 @@ final class CameraViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        pencilKitResponderState.activeToolPicker = nil
+        pencilKitResponderState.toolPickerVisibility = .inactive
+        if Current.editingSubject.value != .none {
+            Current.editingSubject.value = .none
+        }
 
         navigationItem.leftBarButtonItem = menuButton
         navigationItem.titleView = cancelSendButton
@@ -484,11 +490,17 @@ final class CameraViewController: UIViewController {
 
     @objc private func showPlaybackAction() {
         Haptics.play(.tap)
+        if Current.editingSubject.value != .none {
+            Current.editingSubject.send(.none)
+        }
         Current.presentViewContollersSubject.value = .playback
     }
 
     @objc private func showMenuAction() {
         Haptics.play(.tap)
+        if Current.editingSubject.value != .none {
+            Current.editingSubject.send(.none)
+        }
         Current.presentViewContollersSubject.value = .menu
         present(menuViewController, animated: true)
     }
@@ -695,7 +707,7 @@ extension CameraViewController: ViewBootstrappable {
             .store(in: &cancellables)
 
         Current.editingSubject
-            .receive(on: DispatchQueue.main)
+            .removeDuplicates()
             .sink { [weak self] editState in
                 guard let self else { return }
                 let allowCameraZoom = (editState == .none)

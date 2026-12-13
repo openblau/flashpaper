@@ -12,6 +12,8 @@
 		648A312D5CD34BF298CA100A /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A092D38996B34802AF8E4FCA /* PrivacyInfo.xcprivacy */; };
 		A82CDC252A3653C4519C16FA /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4D03047C2E3CD982E5D1E38E /* Assets.xcassets */; };
 		8E0976B91A9C440BA7DAF963 /* Flashpaper.icon in Resources */ = {isa = PBXBuildFile; fileRef = 6A0D09EDDFB9480DBB9467FA /* Flashpaper.icon */; };
+		A5D2D31AF5834E87A45C945C /* Fire.png in Resources */ = {isa = PBXBuildFile; fileRef = 0237DD5623AC401898E37B8B /* Fire.png */; };
+		514361ACE1A04C45B966E956 /* FlashBurn.wav in Resources */ = {isa = PBXBuildFile; fileRef = 89C5AA2F63854E2FBC13477B /* FlashBurn.wav */; };
 		DD02C776E10CF87F7623060B /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = CBB92E046CD027936FF1AB84 /* LaunchScreen.storyboard */; };
 		ED2222D52468D8BC0007D3EE /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = ED2222D42468D8BC0007D3EE /* Localizable.strings */; };
 		ED2222D72468DD6D0007D3EE /* Strings.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED2222D62468DD6D0007D3EE /* Strings.swift */; };
@@ -65,6 +67,8 @@
 		ED82F2392468DF64005070E7 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B92468DF64005070E7 /* AppDelegate.swift */; };
 		ED82F23A2468DF64005070E7 /* AppDelegate+UNUserNotificationCenterDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BA2468DF64005070E7 /* AppDelegate+UNUserNotificationCenterDelegate.swift */; };
 		ED82F23B2468DF64005070E7 /* RootViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BC2468DF64005070E7 /* RootViewController.swift */; };
+		3A0F8C3851E84787B32842AE /* Flashpaper.metal in Sources */ = {isa = PBXBuildFile; fileRef = B1748D94CF7F423986A1D001 /* Flashpaper.metal */; };
+		BD25400508B3409DA897BADF /* FlashpaperLaunchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A828B5DB4F2D4198A2F3598A /* FlashpaperLaunchView.swift */; };
 		ED82F23C2468DF64005070E7 /* LoggedOutViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BE2468DF64005070E7 /* LoggedOutViewController.swift */; };
 		ED82F23D2468DF64005070E7 /* OnboardingViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */; };
 		820DA54C317E84A300DDBD4B /* OnboardingPhotoStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = 820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */; };
@@ -151,6 +155,8 @@
 		1E519411855163D974866C78 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		4D03047C2E3CD982E5D1E38E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		6A0D09EDDFB9480DBB9467FA /* Flashpaper.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = Flashpaper.icon; sourceTree = "<group>"; };
+		0237DD5623AC401898E37B8B /* Fire.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "Flashpaper.icon/Assets/Fire.png"; sourceTree = "<group>"; };
+		89C5AA2F63854E2FBC13477B /* FlashBurn.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = "FlashBurn.wav"; sourceTree = "<group>"; };
 		A092D38996B34802AF8E4FCA /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		880AA06728253910B5D1F81A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		9E7383D01AD2CD3DC33CB3E2 /* Flashpaper.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Flashpaper.entitlements; sourceTree = "<group>"; };
@@ -209,6 +215,8 @@
 		ED82F1B92468DF64005070E7 /* AppDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		ED82F1BA2468DF64005070E7 /* AppDelegate+UNUserNotificationCenterDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "AppDelegate+UNUserNotificationCenterDelegate.swift"; sourceTree = "<group>"; };
 		ED82F1BC2468DF64005070E7 /* RootViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RootViewController.swift; sourceTree = "<group>"; };
+		B1748D94CF7F423986A1D001 /* Flashpaper.metal */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.metal; path = Flashpaper.metal; sourceTree = "<group>"; };
+		A828B5DB4F2D4198A2F3598A /* FlashpaperLaunchView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = FlashpaperLaunchView.swift; sourceTree = "<group>"; };
 		ED82F1BE2468DF64005070E7 /* LoggedOutViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LoggedOutViewController.swift; sourceTree = "<group>"; };
 		ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnboardingViewController.swift; sourceTree = "<group>"; };
 		820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnboardingPhotoStack.swift; sourceTree = "<group>"; };
@@ -372,6 +380,8 @@
 			children = (
 				4D03047C2E3CD982E5D1E38E /* Assets.xcassets */,
 				6A0D09EDDFB9480DBB9467FA /* Flashpaper.icon */,
+				0237DD5623AC401898E37B8B /* Fire.png */,
+				89C5AA2F63854E2FBC13477B /* FlashBurn.wav */,
 				CBB92E046CD027936FF1AB84 /* LaunchScreen.storyboard */,
 				ED2222D42468D8BC0007D3EE /* Localizable.strings */,
 			);
@@ -506,6 +516,8 @@
 			isa = PBXGroup;
 			children = (
 				ED82F1BC2468DF64005070E7 /* RootViewController.swift */,
+				B1748D94CF7F423986A1D001 /* Flashpaper.metal */,
+				A828B5DB4F2D4198A2F3598A /* FlashpaperLaunchView.swift */,
 				ED82F1BD2468DF64005070E7 /* LoggedOut */,
 				ED82F1BF2468DF64005070E7 /* OnboardingViewController.swift */,
 				820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */,
@@ -855,6 +867,8 @@
 				648A312D5CD34BF298CA100A /* PrivacyInfo.xcprivacy in Resources */,
 				A82CDC252A3653C4519C16FA /* Assets.xcassets in Resources */,
 				8E0976B91A9C440BA7DAF963 /* Flashpaper.icon in Resources */,
+				A5D2D31AF5834E87A45C945C /* Fire.png in Resources */,
+				514361ACE1A04C45B966E956 /* FlashBurn.wav in Resources */,
 				ED2222D52468D8BC0007D3EE /* Localizable.strings in Resources */,
 				DD02C776E10CF87F7623060B /* LaunchScreen.storyboard in Resources */,
 			);
@@ -956,6 +970,8 @@
 				ED82F2542468DF64005070E7 /* SearchContactsViewController+UISearchControllerDelegate.swift in Sources */,
 				ED82F2492468DF64005070E7 /* CameraViewController.swift in Sources */,
 				ED82F23B2468DF64005070E7 /* RootViewController.swift in Sources */,
+				3A0F8C3851E84787B32842AE /* Flashpaper.metal in Sources */,
+				BD25400508B3409DA897BADF /* FlashpaperLaunchView.swift in Sources */,
 				ED82F24F2468DF64005070E7 /* TextOverlayView.swift in Sources */,
 				ED82F2562468DF64005070E7 /* SearchContactsViewController.swift in Sources */,
 				ED82F2652468DF64005070E7 /* SavedTapStore.swift in Sources */,

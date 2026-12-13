@@ -7,6 +7,11 @@ import CoreLocation
 import PencilKit
 import UIKit
 
+private final class NonFocusingCanvasView: PKCanvasView {
+    override var canBecomeFirstResponder: Bool { false }
+    override var canBecomeFocused: Bool { false }
+}
+
 final class CameraOverlayView: UIView {
     var cancellables = Set<AnyCancellable>()
 
@@ -60,13 +65,15 @@ final class CameraOverlayView: UIView {
     }()
 
     private lazy var canvasView: PKCanvasView = {
-        let cv = PKCanvasView(frame: .zero)
+        let cv = NonFocusingCanvasView(frame: .zero)
         cv.translatesAutoresizingMaskIntoConstraints = false
         cv.isOpaque = false
         cv.backgroundColor = .clear
         cv.overrideUserInterfaceStyle = .light
         cv.drawingPolicy = .anyInput
+        cv.pencilKitResponderState.activeToolPicker = nil
         cv.pencilKitResponderState.toolPickerVisibility = .inactive
+        cv.isDrawingEnabled = false
         cv.isUserInteractionEnabled = false
         cv.isScrollEnabled = false
         cv.delegate = self
@@ -135,6 +142,8 @@ final class CameraOverlayView: UIView {
         super.init(frame: .zero)
         isOpaque = false
         translatesAutoresizingMaskIntoConstraints = false
+        pencilKitResponderState.activeToolPicker = nil
+        pencilKitResponderState.toolPickerVisibility = .inactive
         updateLocationButtonAppearance()
         updateLockButtonAppearance()
         updateEditorButtons()
@@ -303,18 +312,23 @@ final class CameraOverlayView: UIView {
         editorStack.isHidden = state != .none
         watermarkContainerView.isAccessibilityElement = state == .none
 
+        canvasView.isDrawingEnabled = state == .drawing
         canvasView.isUserInteractionEnabled = state == .drawing
         annotationTextView.tintColor = state == .keyboard ? .white : .clear
         guard state != .none else {
             Current.topLeftNavBarSubject.send(.menu)
             if annotationTextView.isFirstResponder { annotationTextView.resignFirstResponder() }
             annotationTextView.inputView = nil
+            annotationTextView.isEditable = false
+            annotationTextView.isSelectable = false
             updateEditorButtons()
             Current.currentWatermarkSubject.send(captureWatermarkImage())
             return
         }
 
         // Keep one responder so switching panels never dismisses the keyboard guide.
+        annotationTextView.isEditable = true
+        annotationTextView.isSelectable = true
         updateOverlay()
         let height = CameraEditorBar.panelHeight(in: window?.bounds.size ?? bounds.size,
                                                  measuredKeyboard: measuredKeyboard)
@@ -412,7 +426,7 @@ extension CameraOverlayView: ViewBootstrappable {
     }
 
     func configureViews() {
-        watermarkContainerView.isAccessibilityElement = true
+        watermarkContainerView.isAccessibilityElement = Current.editingSubject.value == .none
         watermarkContainerView.accessibilityLabel = "Camera preview"
         watermarkContainerView.accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: "Flip camera") { [weak self] _ in
@@ -493,7 +507,6 @@ extension CameraOverlayView: ViewBootstrappable {
 
         Current.editingSubject
             .removeDuplicates()
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] editState in
                 self?.applyEditState(editState)
             }

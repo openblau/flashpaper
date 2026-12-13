@@ -9,6 +9,7 @@ import UIKit
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
+    private weak var launchView: FlashpaperLaunchView?
     private var sensorVisualizerWindow: SensorVisualizerWindow?
     private var cancellables = Set<AnyCancellable>()
 
@@ -16,11 +17,20 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                willConnectTo _: UISceneSession,
                options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
+        if !ProcessInfo.processInfo.isRunningUnitTests, Current.editingSubject.value != .none {
+            Current.editingSubject.send(.none)
+        }
 
         let visualizerWindow = SensorVisualizerWindow(windowScene: windowScene,
                                                       primary: .systemBlue,
                                                       secondary: .systemBlue)
         visualizerWindow.rootViewController = RootViewController()
+        if !ProcessInfo.processInfo.isRunningUnitTests {
+            let launch = FlashpaperLaunchView(frame: visualizerWindow.bounds,
+                                              appearance: windowScene.traitCollection.userInterfaceStyle)
+            visualizerWindow.addSubview(launch)
+            launchView = launch
+        }
         visualizerWindow.makeKeyAndVisible()
         Haptics.install(in: visualizerWindow)
 
@@ -39,11 +49,21 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
     }
 
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        guard scene === window?.windowScene else { return }
+        launchView?.start()
+    }
+
     func sceneDidEnterBackground(_ scene: UIScene) {
+        launchView?.finish()
         guard scene === window?.windowScene, Current.editingSubject.value != .none else { return }
-        // Close the panel before the scene is restored. Keep the caption and ink.
-        Current.editingSubject.send(.none)
-        window?.endEditing(true)
+        // Close the panel immediately before UIKit snapshots the scene for app switching or relaunch.
+        UIView.performWithoutAnimation {
+            Current.editingSubject.send(.none)
+            window?.endEditing(true)
+            window?.layoutIfNeeded()
+        }
+        CATransaction.flush()
     }
 
     func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
