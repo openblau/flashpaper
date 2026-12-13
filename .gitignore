@@ -104,3 +104,6 @@ iOSInjectionProject/
 *.mov
 
 # End of https://www.gitignore.io/api/swift,xcode
+
+# macOS Finder metadata
+.DS_Store
