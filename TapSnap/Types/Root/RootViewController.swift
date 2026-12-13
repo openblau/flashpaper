@@ -11,6 +11,7 @@ import UserNotifications
 
 final class RootViewController: UIViewController {
     private var cancellables = Set<AnyCancellable>()
+    private var settingsReturn: AnyCancellable?
     private var didPresentOnboarding = false
     private var isTransitioningPresentation = false
 
@@ -71,7 +72,7 @@ final class RootViewController: UIViewController {
                 case .denied, .restricted:
                     controller.show(error: "Camera access is disabled. Enable Camera for TapSnap in Settings, then return here.")
                     controller.setButtonTitle(L10n.onboardingSettings)
-                    self.openAppSettings()
+                    self.openAppSettings(for: .camera)
                 case .notDetermined:
                     controller.setLoading(true)
                     Task { @MainActor in
@@ -111,7 +112,7 @@ final class RootViewController: UIViewController {
                 case .denied, .restricted:
                     controller.show(error: "Microphone access is disabled. Enable Microphone for TapSnap in Settings, then return here.")
                     controller.setButtonTitle(L10n.onboardingSettings)
-                    self.openAppSettings()
+                    self.openAppSettings(for: .microphone)
                 case .notDetermined:
                     controller.setLoading(true)
                     Task { @MainActor in
@@ -258,9 +259,10 @@ final class RootViewController: UIViewController {
     }
 
     private func completeOnboarding() {
-        onboardingLocation.setLoading(false)
-        UserDefaults.standard.set(true, forKey: Constant.isOnboardingComplete)
         guard !isTransitioningPresentation else { return }
+        settingsReturn = nil
+        (onboarding.topViewController as? OnboardingViewController)?.setLoading(false)
+        UserDefaults.standard.set(true, forKey: Constant.isOnboardingComplete)
         if presentedViewController === onboarding {
             Haptics.play(.success)
             isTransitioningPresentation = true
@@ -320,8 +322,25 @@ final class RootViewController: UIViewController {
         present(loggedOut, animated: true)
     }
 
-    private func openAppSettings() {
+    private func openAppSettings(for step: OnboardingStep) {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        let page = controller(for: step)
+        // Only recheck after an explicit trip to Settings, never after the system prompt.
+        if let scene = page.view.window?.windowScene {
+            settingsReturn = NotificationCenter.default.publisher(for: UIScene.didActivateNotification, object: scene)
+                .first()
+                .sink { [weak self, weak page] _ in
+                    Task { @MainActor in
+                        guard let self, let page, self.presentedViewController === self.onboarding,
+                              self.onboarding.topViewController === page, !self.isTransitioningPresentation,
+                              !(await self.needsPrompt(for: step)) else { return }
+                        page.show(error: nil)
+                        page.setLoading(true)
+                        defer { page.setLoading(false) }
+                        await self.advance(after: step)
+                    }
+                }
+        }
         UIApplication.shared.open(url)
     }
 }

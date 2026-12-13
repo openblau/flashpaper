@@ -623,35 +623,48 @@ struct CloudKitBootstrapAndOnboardingTests {
         vc.show(error: nil)
         #expect(vc.valueError.isHidden)
 
+        vc.setLoading(true)
         vc.setButtonTitle("Open Settings")
+        #expect(vc.valueButton.configuration?.title == nil)
+        vc.setLoading(false)
         #expect(vc.valueButton.configuration?.title == "Open Settings")
     }
 
-    @Test("Every onboarding step keeps the primary action in reach and only optional steps offer a skip")
+    @Test("Every onboarding step keeps the primary action in reach and only optional steps offer a skip",
+          arguments: [CGSize(width: 375, height: 647), CGSize(width: 390, height: 763),
+                      CGSize(width: 420, height: 816), CGSize(width: 768, height: 980)])
     @MainActor
-    func onboardingStepLayout() {
+    func onboardingStepLayout(size: CGSize) {
         let root = RootViewController()
         let steps = [root.onboardingICloud, root.onboardingCamera, root.onboardingMicrophone,
                      root.onboardingNotifications, root.onboardingLocation]
         var buttonPositions = Set<CGFloat>()
-        for page in steps {
+        for (index, page) in steps.enumerated() {
             page.traitOverrides.preferredContentSizeCategory = .large
-            page.view.frame = CGRect(x: 0, y: 0, width: 375, height: 647)
+            page.view.frame = CGRect(origin: .zero, size: size)
             page.view.layoutIfNeeded()
             let primary = page.valueButton.convert(page.valueButton.bounds, to: page.view)
             #expect(page.view.bounds.contains(primary))
-            #expect(primary.height >= 44)
+            #expect(primary.height >= 56)
+            #expect(primary.width <= 480)
             buttonPositions.insert(primary.midY)
+            #expect(page.progress.numberOfPages == steps.count)
+            #expect(page.progress.currentPage == index)
+            #expect(!page.progress.isUserInteractionEnabled)
+            #expect(page.progress.accessibilityLabel == L10n.onboardingProgress(index + 1, steps.count))
+            let progress = page.progress.convert(page.progress.bounds, to: page.view)
+            #expect(progress.maxY <= primary.minY)
 
             let optional = page === root.onboardingNotifications || page === root.onboardingLocation
             #expect(page.secondaryButton.isHidden == !optional)
             if optional {
                 let secondary = page.secondaryButton.convert(page.secondaryButton.bounds, to: page.view)
+                #expect(secondary.height >= 44)
                 #expect(secondary.minY >= primary.maxY)
                 #expect(page.view.bounds.contains(secondary))
             }
         }
-        #expect(buttonPositions.count == 1)
+        #expect(buttonPositions.count == 1, "Primary button centers \(buttonPositions)")
     }
 
     @Test("Large text and permission errors keep all actions reachable by scrolling")
