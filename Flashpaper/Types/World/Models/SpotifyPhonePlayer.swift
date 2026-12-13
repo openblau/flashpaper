@@ -156,6 +156,14 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
     func appRemote(_ appRemote: SPTAppRemote, didFailConnectionAttemptWithError error: Error?) { fail() }
     func appRemote(_ appRemote: SPTAppRemote, didDisconnectWithError error: Error?) { fail() }
 
+    func refreshState() {
+        remote.playerAPI?.getPlayerState { [weak self] result, error in
+            guard let self, listener != nil else { return }
+            guard error == nil, let state = result as? SPTAppRemotePlayerState else { fail(); return }
+            playerStateDidChange(state)
+        }
+    }
+
     func playerStateDidChange(_ state: SPTAppRemotePlayerState) {
         guard let listener else { return }
         timeout?.cancel()

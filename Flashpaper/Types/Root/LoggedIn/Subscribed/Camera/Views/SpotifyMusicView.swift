@@ -14,6 +14,10 @@ final class SpotifyMusicView: MusicCardPanel {
     private let connectedLabel = UILabel()
     private let client: SpotifyClient
     private let openButton = UIButton(configuration: .glass())
+    private let options = UIButton(configuration: .plain())
+    private var nextCheck: Task<Void, Never>?
+    private var latestPlayer: (state: SpotifyPlayback, canSeek: Bool)?
+    private var latestCover: UIImage?
     private let hint = UILabel()
     private var loading: Task<Void, Never>?
     private var webCommand: Task<Void, Error>?
@@ -61,6 +65,9 @@ final class SpotifyMusicView: MusicCardPanel {
     }
 
     @objc private func stopObserving() {
+        nextCheck?.cancel()
+        latestPlayer = nil
+        latestCover = nil
         if client.previewID == nil { loading?.cancel() }
         imageLoad?.cancel()
         clock?.invalidate()
@@ -72,6 +79,7 @@ final class SpotifyMusicView: MusicCardPanel {
 
     @objc private func checkPlayback() {
         guard client.isConnected, !client.isConnecting, !isScrubbing, phone == nil else { return }
+        nextCheck?.cancel()
         loading?.cancel()
         if track == nil { title.text = "Checking Spotify…" }
         loading = Task { [weak self, client] in
@@ -94,8 +102,8 @@ final class SpotifyMusicView: MusicCardPanel {
         case let .state(state, canSeek):
             showNowPlaying(state, canSeek: canSeek)
         case let .artwork(id, image):
-            guard track?.id == id else { return }
-            showArtwork(image)
+            if latestPlayer?.state.track?.id == id { latestCover = image }
+            if track?.id == id { showArtwork(image) }
         case .unavailable:
             phone = nil
             let command = pendingStart
@@ -122,16 +130,14 @@ final class SpotifyMusicView: MusicCardPanel {
         let account = UIStackView(arrangedSubviews: [heading, connectedLabel])
         account.axis = .vertical
         header.addArrangedSubview(account)
-        let style = UIPasteControl.Configuration()
-        style.baseForegroundColor = .white
-        style.baseBackgroundColor = UIColor.white.withAlphaComponent(0.12)
-        style.cornerStyle = .capsule
-        style.displayMode = .iconOnly
-        let paste = UIPasteControl(configuration: style)
-        paste.target = self
-        header.addArrangedSubview(paste)
-        paste.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        paste.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        options.configuration?.image = UIImage(systemName: "ellipsis")
+        options.configuration?.baseForegroundColor = .white
+        options.configuration?.contentInsets = .zero
+        options.accessibilityLabel = "Spotify options"
+        options.showsMenuAsPrimaryAction = true
+        header.addArrangedSubview(options)
+        options.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        options.heightAnchor.constraint(equalToConstant: 44).isActive = true
 
         cover.isUserInteractionEnabled = true
         cover.isAccessibilityElement = true
@@ -182,7 +188,46 @@ final class SpotifyMusicView: MusicCardPanel {
         return !client.isConnected && client.isConfigured ? .connect : .open
     }
 
+    private func updateOptions() {
+        let pinned = MusicProvider.pastedLink
+        var items: [UIMenuElement] = []
+        if pinned || client.isConnected {
+            let title = pinned ? "Use Now Playing" : "Refresh Now Playing"
+            items.append(UIAction(title: title, image: UIImage(systemName: "waveform")) { [weak self] _ in
+                self?.useNowPlaying()
+            })
+        }
+        // Access the pasteboard only when the user explicitly picks Paste.
+        items.append(UIAction(title: "Paste Song Link", image: UIImage(systemName: "doc.on.clipboard"),
+                              identifier: .paste) { [weak self] _ in
+            self?.paste(itemProviders: UIPasteboard.general.itemProviders)
+        })
+        options.menu = UIMenu(children: items)
+    }
+
+    func useNowPlaying() {
+        Haptics.play(.selection)
+        if MusicProvider.pastedLink { unpinSong(keepSharing: true) }
+        if let phone { phone.refreshState() }
+        else if window != nil { checkPlayback() }
+    }
+
+    private func unpinSong(keepSharing: Bool) {
+        lookup?.cancel()
+        lookup = nil
+        requestedCredits = nil
+        pendingStart = nil
+        if keepSharing, let song = latestPlayer?.state.track {
+            MusicProvider.attach(song)
+        } else {
+            MusicProvider.clearAttachment()
+        }
+        display(latestPlayer?.state.track, playback: latestPlayer?.state, canSeek: latestPlayer?.canSeek ?? false)
+        if let latestCover { showArtwork(latestCover) }
+    }
+
     private func updateAccount() {
+        updateOptions()
         connectedLabel.isHidden = !client.isConnected
         let action = action
         openButton.isEnabled = action != .connecting
@@ -228,13 +273,22 @@ final class SpotifyMusicView: MusicCardPanel {
         setSync(toggle.isOn, animated: true)
         if toggle.isOn, let track {
             MusicProvider.attach(track, pasted: playback == nil)
+        } else if MusicProvider.pastedLink {
+            unpinSong(keepSharing: false)
         } else {
             MusicProvider.clearAttachment()
         }
+        updateOptions()
     }
 
     override func paste(itemProviders: [NSItemProvider]) {
-        guard let provider = itemProviders.first else { return }
+        guard let provider = itemProviders.first(where: {
+            $0.canLoadObject(ofClass: NSURL.self) || $0.canLoadObject(ofClass: NSString.self)
+        }) else {
+            showError(SpotifyError.invalidLink)
+            Haptics.play(.warning)
+            return
+        }
         if provider.canLoadObject(ofClass: NSURL.self) {
             provider.loadObject(ofClass: NSURL.self) { [weak self] value, _ in
                 let link = (value as? URL)?.absoluteString ?? ""
@@ -259,6 +313,7 @@ final class SpotifyMusicView: MusicCardPanel {
         pendingStart = nil
         if let current = playback?.track, current.id == id {
             MusicProvider.attach(current, pasted: true)
+            updateOptions()
             setSync(true, animated: true)
             return
         }
@@ -299,7 +354,22 @@ final class SpotifyMusicView: MusicCardPanel {
         panel.display(song)
     }
 
+    // App Remote pushes changes. The Web API only returns a snapshot, so
+    // recheck while the keyboard is visible, even if playback was initially idle.
+    private func scheduleWebCheck() {
+        nextCheck?.cancel()
+        guard window != nil, client.isConnected, phone == nil else { return }
+        nextCheck = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            guard let self, window != nil, client.isConnected, phone == nil,
+                  UIApplication.shared.applicationState != .background else { return }
+            if isScrubbing { scheduleWebCheck() }
+            else { refresh() }
+        }
+    }
+
     private func refresh(_ command: SpotifyClient.Command? = nil) {
+        nextCheck?.cancel()
         if let phone {
             if case .start = command { pendingStart = command }
             if let command { phone.send(command) }
@@ -313,7 +383,6 @@ final class SpotifyMusicView: MusicCardPanel {
                 try await client.send(command)
             }
         }
-        if track == nil { title.text = "Checking Spotify…" }
         loading = Task { [weak self, client, webCommand] in
             do {
                 if command != nil {
@@ -324,6 +393,7 @@ final class SpotifyMusicView: MusicCardPanel {
                 guard !Task.isCancelled else { return }
                 if let self {
                     self.showNowPlaying(state, canSeek: true)
+                    self.scheduleWebCheck()
                 } else if command != nil, client.previewID == state?.track?.id {
                     client.observePreview(state)
                 }
@@ -345,6 +415,8 @@ final class SpotifyMusicView: MusicCardPanel {
 
     private func showNowPlaying(_ state: SpotifyPlayback?, canSeek: Bool) {
         let song = state?.track
+        if song?.id != latestPlayer?.state.track?.id { latestCover = nil }
+        latestPlayer = state.map { ($0, canSeek) }
         if case let .start(id, _) = pendingStart, song?.id == id { pendingStart = nil }
         if pendingStart == nil { client.observePreview(state) }
         if let attached = MusicProvider.attachedSpotify {
@@ -391,7 +463,7 @@ final class SpotifyMusicView: MusicCardPanel {
         updateAccount()
         let connect = action == .connect
         title.text = song?.title ?? (connect ? "Now Playing" : "Not Playing")
-        let help = connect ? "Connect to see and control your current song." : "Play a song in Spotify or paste a song link."
+        let help = connect ? "Connect to see and control your current song." : "Start a song in Spotify to see it here."
         artist.text = song == nil ? help : song?.artist
         labels.accessibilityLabel = [title.text, artist.text].compactMap { $0 }.joined(separator: ", ")
         if changed || cover.image == nil {

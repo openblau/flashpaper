@@ -2721,6 +2721,44 @@ struct SpotifyTests {
         #expect(!slider.isEnabled && slider.value == 0 && slider.maximumValue == 140)
     }
 
+    @Test func nowPlayingIsAutomaticAndCanReplaceAPinnedSong() throws {
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let pasted = MusicProvider.pastedLink
+        defer {
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            Current.musicSyncSubject.send(originalSync)
+        }
+        MusicProvider.clearAttachment()
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: SpotifyClient(clientID: ""))
+        let options = try #require(panel.descendant(UIButton.self, label: "Spotify options"))
+        let playing = SpotifyPlayback(device: .init(is_private_session: false, is_restricted: false),
+                                      item: .init(id: id, name: "Live song", type: "track", duration_ms: 120000,
+                                                  artists: [.init(name: "Live artist")], album: nil),
+                                      progress_ms: 21000, is_playing: true)
+        panel.receive(.state(playing, canSeek: true))
+        #expect(panel.title.text == "Live song" && panel.artist.text == "Live artist")
+        #expect(!panel.toggle.isOn && MusicProvider.attachedSpotify == nil)
+        let pinned = SpotifyTrack(id: try #require(SpotifyTrackID("4uLU6hMCjMI75M1A2tKUQC")),
+                                  title: "Pinned song", artist: "Other artist", artworkURL: nil)
+        MusicProvider.attach(pinned, pasted: true)
+        panel.receive(.state(playing, canSeek: false))
+        let cover = try #require(UIImage(systemName: "music.note"))
+        panel.receive(.artwork(try #require(SpotifyTrackID(id)), cover))
+        #expect(panel.title.text == "Pinned song")
+        let titles = options.menu?.children.map(\.title)
+        #expect(titles == ["Use Now Playing", "Paste Song Link"])
+        panel.useNowPlaying()
+        #expect(!MusicProvider.pastedLink && MusicProvider.attachedSpotify?.id.value == id)
+        #expect(panel.title.text == "Live song" && panel.artist.text == "Live artist")
+        #expect(panel.cover.image === cover)
+        #expect(!panel.scrubber.isEnabled && panel.scrubber.value == 21)
+        #expect(panel.toggle.isOn)
+        panel.receive(.state(nil, canSeek: false))
+        #expect(MusicProvider.attachedSpotify == nil && !panel.toggle.isOn)
+    }
+
     @Test func pastedSongHasCreditsAndPreviewsFromTheChosenPosition() async throws {
         let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let store = GenericPasswordStore()
@@ -2895,7 +2933,11 @@ struct SpotifyTests {
         #expect(panel.bounds.height == 328)
         let toggle = try #require(panel.descendant(UISwitch.self, label: L10n.titleMusicSync))
         #expect(!toggle.isOn && !toggle.isEnabled)
-        #expect(panel.descendant(UIPasteControl.self) != nil)
+        #expect(panel.descendant(UIPasteControl.self) == nil)
+        let options = try #require(panel.descendant(UIButton.self, label: "Spotify options"))
+        #expect(options.showsMenuAsPrimaryAction)
+        let paste = try #require(options.menu?.children.compactMap { $0 as? UIAction }.first)
+        #expect(paste.title == "Paste Song Link" && paste.identifier == .paste)
         panel.pasteLink("https://wrong.example/track/\(id)")
         #expect(!toggle.isOn)
     }
