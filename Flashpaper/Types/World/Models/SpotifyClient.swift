@@ -83,6 +83,7 @@ nonisolated struct SpotifyPlayback: Decodable {
     struct Device: Decodable {
         let is_private_session: Bool?
         let is_restricted: Bool?
+        var id: String? = nil
     }
     struct Item: Decodable {
         struct Artist: Decodable { let name: String }
@@ -96,20 +97,22 @@ nonisolated struct SpotifyPlayback: Decodable {
         let duration_ms: Int
         let artists: [Artist]?
         let album: Album?
+
+        var track: SpotifyTrack? {
+            guard type == "track", let id = id.flatMap(SpotifyTrackID.init(_:)) else { return nil }
+            let images = album?.images ?? []
+            let names = artists?.map(\.name).filter { !$0.isEmpty }.joined(separator: ", ")
+            return SpotifyTrack(id: id, title: name, artist: names?.isEmpty == false ? names : nil,
+                                artworkURL: images.dropFirst().first?.url ?? images.first?.url,
+                                durationMS: duration_ms > 0 ? duration_ms : nil)
+        }
     }
     let device: Device?
     let item: Item?
     let progress_ms: Int?
     let is_playing: Bool
 
-    var track: SpotifyTrack? {
-        guard device?.is_private_session != true, let item, item.type == "track",
-              let id = item.id.flatMap(SpotifyTrackID.init(_:)) else { return nil }
-        let images = item.album?.images ?? []
-        let artist = item.artists?.map(\.name).joined(separator: ", ")
-        return SpotifyTrack(id: id, title: item.name, artist: artist,
-                            artworkURL: images.dropFirst().first?.url ?? images.first?.url)
-    }
+    var track: SpotifyTrack? { device?.is_private_session == true ? nil : item?.track }
 }
 
 private final class SpotifyPresentation: NSObject, ASWebAuthenticationPresentationContextProviding {
@@ -122,7 +125,7 @@ final class SpotifyClient {
     static let shared = SpotifyClient()
 
     enum Command {
-        case play, pause, start(SpotifyTrackID), seek(Int)
+        case play, pause, start(SpotifyTrackID, positionMS: Int = 0), seek(Int)
         var path: String {
             switch self {
             case .play, .start: "play"
@@ -147,6 +150,11 @@ final class SpotifyClient {
     private var login: ASWebAuthenticationSession?
     let phoneLogin = SpotifyPhoneLogin()
     private var generation = 0
+    private(set) var previewID: SpotifyTrackID?
+    private var previewDevice: String?
+    private var previewPhone: SpotifyPhonePlayer?
+    private var pendingPause: Task<Void, Never>?
+    private var refreshing: Task<Void, Error>?
     private var retryAfter = Date.distantPast
     // Account authorization is independent of whether there is an active player.
     let connectionChanged = PassthroughSubject<Void, Never>()
@@ -204,6 +212,9 @@ final class SpotifyClient {
     }
 
     func disconnect() throws {
+        releasePreview()
+        refreshing?.cancel()
+        refreshing = nil
         generation += 1
         login?.cancel()
         phoneLogin.cancel()
@@ -244,27 +255,108 @@ final class SpotifyClient {
     private func accessToken() async throws -> String {
         guard let refresh else { throw SpotifyError.signIn }
         if (access?.expires ?? .distantPast) <= Date() {
-            try await exchange(["grant_type": "refresh_token", "refresh_token": refresh], generation: generation)
+            // The catalog and the player can request the same rotating token.
+            if let refreshing {
+                try await refreshing.value
+            } else {
+                let current = generation
+                let task = Task {
+                    try await exchange(["grant_type": "refresh_token", "refresh_token": refresh], generation: current)
+                }
+                refreshing = task
+                defer { if current == generation { refreshing = nil } }
+                try await task.value
+            }
         }
         guard let access else { throw SpotifyError.signIn }
         return access.token
     }
 
+    // Only a user-initiated preview belongs to Flashpaper. Observing Now
+    // Playing or sharing a link never gives the camera control of other audio.
+    func beginPreview(_ track: SpotifyTrackID, device: String?) {
+        releasePreview()
+        previewID = track
+        previewDevice = device
+    }
+
+    func releasePreview() {
+        pendingPause?.cancel()
+        pendingPause = nil
+        previewPhone?.stop()
+        previewPhone = nil
+        previewID = nil
+        previewDevice = nil
+    }
+
+    func observePreview(_ state: SpotifyPlayback?) {
+        guard let previewID else { return }
+        guard let state, state.is_playing, state.track?.id == previewID,
+              previewDevice == nil || state.device?.id == previewDevice else {
+            releasePreview()
+            return
+        }
+        previewDevice = state.device?.id
+    }
+
+    func detachPlayer(_ phone: SpotifyPhonePlayer) {
+        guard let previewID, phone.playingID == previewID else { phone.stop(); return }
+        previewPhone = phone
+        phone.watchPreview { [weak self, weak phone] in
+            guard let self, self.previewPhone === phone else { return }
+            self.releasePreview()
+        }
+    }
+
+    // The user can leave the keyboard and record while listening. Stop only
+    // the same preview on the same player, without blocking camera teardown.
+    func finishPreview() {
+        guard let id = previewID else { return }
+        let device = previewDevice
+        previewID = nil
+        previewDevice = nil
+        if let phone = previewPhone {
+            previewPhone = nil
+            phone.pauseAndDisconnect(ifPlaying: id)
+            return
+        }
+        pendingPause = Task { [weak self] in
+            guard let self, let state = try? await playback(), !Task.isCancelled,
+                  state.track?.id == id, state.is_playing, state.device?.is_restricted == false,
+                  state.device?.id == device else { return }
+            _ = try? await player(.pause, device: device)
+        }
+    }
+
     func phonePlayer() async throws -> SpotifyPhonePlayer? {
+        // A reopened panel gets a fresh snapshot and artwork subscription.
+        previewPhone?.stop()
+        previewPhone = nil
         guard MusicProvider.spotifyInstalled else { return nil }
         return try await SpotifyPhonePlayer(clientID: clientID, token: accessToken())
     }
 
-    private func player(_ command: Command? = nil, retry: Bool = true) async throws -> Data? {
+    private func player(_ command: Command? = nil, device: String? = nil) async throws -> Data? {
+        let suffix = command.map { "/" + $0.path } ?? ""
+        var url = URL(string: "https://api.spotify.com/v1/me/player" + suffix)!
+        if let device { url.append(queryItems: [URLQueryItem(name: "device_id", value: device)]) }
+        return try await request(url, command: command)
+    }
+
+    private func request(_ url: URL, command: Command? = nil, retry: Bool = true) async throws -> Data? {
         guard retryAfter <= Date() else { throw SpotifyError.busy }
         let current = generation
         let token = try await accessToken()
-        let suffix = command.map { "/" + $0.path } ?? ""
-        var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player" + suffix)!)
+        try Task.checkCancellation()
+        var request = URLRequest(url: url)
         request.httpMethod = command == nil ? "GET" : "PUT"
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        if case let .start(id) = command {
-            request.httpBody = try JSONEncoder().encode(["uris": [id.uri]])
+        if case let .start(id, position) = command {
+            struct Start: Encodable {
+                let uris: [String]
+                let position_ms: Int?
+            }
+            request.httpBody = try JSONEncoder().encode(Start(uris: [id.uri], position_ms: position > 0 ? position : nil))
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let (data, response) = try await session.data(for: request)
@@ -274,7 +366,7 @@ final class SpotifyClient {
         case 200...299: return data.isEmpty ? nil : data
         case 401 where retry:
             self.access = nil
-            return try await player(command, retry: false)
+            return try await self.request(url, command: command, retry: false)
         case 401: throw SpotifyError.signIn
         case 403: throw SpotifyError.restricted
         case 404: throw SpotifyError.noDevice
@@ -294,10 +386,16 @@ final class SpotifyClient {
         _ = try await player(command)
     }
 
-    // Spotify's public oEmbed endpoint supports song links without account access.
     func preview(_ id: SpotifyTrackID) async throws -> SpotifyTrack {
+        // The public link preview usually omits the artist and duration.
+        let catalog = URL(string: "https://api.spotify.com/v1/tracks/" + id.value)!
+        if isConnected, let data = try? await request(catalog),
+           let item = try? JSONDecoder().decode(SpotifyPlayback.Item.self, from: data),
+           let track = item.track, track.id == id { return track }
+        try Task.checkCancellation()
         struct Preview: Decodable {
             let title: String
+            let author_name: String?
             let thumbnail_url: URL?
         }
         var url = URLComponents(string: "https://open.spotify.com/oembed")!
@@ -305,7 +403,7 @@ final class SpotifyClient {
         let (data, response) = try await session.data(from: url.url!)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SpotifyError.invalidLink }
         let result = try JSONDecoder().decode(Preview.self, from: data)
-        return SpotifyTrack(id: id, title: result.title, artist: nil, artworkURL: result.thumbnail_url)
+        return SpotifyTrack(id: id, title: result.title, artist: result.author_name, artworkURL: result.thumbnail_url)
     }
 
     func artwork(for track: SpotifyTrack) async -> UIImage? {

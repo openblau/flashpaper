@@ -119,6 +119,7 @@ nonisolated struct SpotifyTrack: Sendable {
     let title: String
     let artist: String?
     let artworkURL: URL?
+    var durationMS: Int? = nil
 
     // The cover is for the local preview only. A recipient gets the track link,
     // never the sender's tokens, streaming audio, or a remote playback command.

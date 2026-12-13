@@ -69,8 +69,7 @@ final class SpotifyPhoneLogin: NSObject, @preconcurrency SPTSessionManagerDelega
     }
 }
 
-/// A connection lives only while the music panel is visible. Spotify may be
-/// suspended when paused, in which case the account player is the fallback.
+/// The music panel can hand off a playing preview when the keyboard closes.
 final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, @preconcurrency SPTAppRemotePlayerStateDelegate {
     enum Event {
         case state(SpotifyPlayback?, canSeek: Bool)
@@ -83,6 +82,10 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
     private var listener: ((Event) -> Void)?
     private var timeout: Task<Void, Never>?
     private var currentID: SpotifyTrackID?
+    private(set) var playingID: SpotifyTrackID?
+    var isConnected: Bool { remote.isConnected }
+    private var pendingSeek: (id: SpotifyTrackID, position: Int)?
+    private var queuedStart: SpotifyClient.Command?
 
     init(clientID: String, token: String) {
         let config = SPTConfiguration(clientID: clientID, redirectURL: URL(string: SpotifyAuthorization.redirect)!)
@@ -109,6 +112,25 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
         remote.disconnect()
     }
 
+    func watchPreview(onEnd: @escaping () -> Void) {
+        let id = playingID
+        listener = { [weak self] event in
+            if case .unavailable = event { onEnd() }
+            else if self?.playingID != id { onEnd() }
+        }
+    }
+
+    func pauseAndDisconnect(ifPlaying id: SpotifyTrackID) {
+        guard playingID == id, let player = remote.playerAPI else { stop(); return }
+        listener = nil
+        // Keep the socket alive until Spotify acknowledges the pause.
+        timeout = Task { [self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            stop()
+        }
+        player.pause { [weak self] _, _ in self?.stop() }
+    }
+
     private func fail() {
         let listener = self.listener
         stop()
@@ -125,6 +147,10 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
             guard let self, self.timeout != nil, let state = result as? SPTAppRemotePlayerState else { return }
             self.playerStateDidChange(state)
         }
+        if let queuedStart {
+            self.queuedStart = nil
+            send(queuedStart)
+        }
     }
 
     func appRemote(_ appRemote: SPTAppRemote, didFailConnectionAttemptWithError error: Error?) { fail() }
@@ -138,8 +164,16 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
         guard !track.isAdvertisement, !track.isEpisode, !track.isPodcast,
               let id = SpotifyTrackID(link: track.uri) else {
             currentID = nil
+            playingID = nil
             listener(.state(nil, canSeek: false))
             return
+        }
+        playingID = state.isPaused ? nil : id
+        // App Remote has separate play and seek commands. Wait for the target
+        // track so a late state from the previous song cannot seek that song.
+        if let pendingSeek, pendingSeek.id == id {
+            self.pendingSeek = nil
+            if state.playbackRestrictions.canSeek { send(.seek(pendingSeek.position)) }
         }
         let playback = SpotifyPlayback(
             device: .init(is_private_session: nil, is_restricted: false),
@@ -155,14 +189,35 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
         }
     }
 
+    // An installed Spotify app can still resolve pasted links when a
+    // developer account doesn't have access to the Web API catalog.
+    func fetchCredits(for id: SpotifyTrackID, completion: @escaping (String, String) -> Void) {
+        remote.contentAPI?.fetchContentItem(forURI: id.uri) { result, _ in
+            guard let item = result as? SPTAppRemoteContentItem, item.uri == id.uri,
+                  let title = item.title, !title.isEmpty,
+                  let artist = item.subtitle, !artist.isEmpty else { return }
+            completion(title, artist)
+        }
+    }
+
     func send(_ command: SpotifyClient.Command) {
+        if case .start = command, !remote.isConnected {
+            queuedStart = command
+            return
+        }
         guard let player = remote.playerAPI else { fail(); return }
+        pendingSeek = nil
         let completion: SPTAppRemoteCallback = { [weak self] _, error in
-            if error != nil { self?.listener?(.restricted) }
+            if error != nil {
+                self?.pendingSeek = nil
+                self?.listener?(.restricted)
+            }
         }
         switch command {
         case .play: player.resume(completion)
-        case let .start(id): player.play(id.uri, callback: completion)
+        case let .start(id, position):
+            if position > 0 { pendingSeek = (id, position) }
+            player.play(id.uri, callback: completion)
         case .pause: player.pause(completion)
         case let .seek(ms): player.seek(toPosition: max(0, ms), callback: completion)
         }

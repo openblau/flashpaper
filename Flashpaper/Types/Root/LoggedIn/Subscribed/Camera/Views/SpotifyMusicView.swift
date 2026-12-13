@@ -5,40 +5,32 @@ import Combine
 import UIKit
 import UniformTypeIdentifiers
 
-/// Spotify playback is controlled only by the transport buttons. The camera
-/// shares a link to the selected track and never starts or pauses Spotify.
-final class SpotifyMusicView: CameraInputPanel {
+/// Manual playback is independent of whether the song link is shared.
+final class SpotifyMusicView: MusicCardPanel {
     var onNoTrack: (() -> Void)?
     var resumeAfterLogin: (() -> Void)?
     private var phone: SpotifyPhonePlayer?
     private var connectionObserver: AnyCancellable?
     private let connectedLabel = UILabel()
-    private let rewind = UIButton(configuration: .glass())
     private let client: SpotifyClient
-    private let gradient = CAGradientLayer()
-    private let artwork = UIImageView()
-    private let title = UILabel()
-    private let artist = UILabel()
-    private let toggle = UISwitch()
-    private let transport = UIStackView()
-    private let play = UIButton(configuration: .glass())
-    private let seek = UISlider()
-    private let elapsed = UILabel()
-    private let remaining = UILabel()
-    private let timeline = UIStackView()
-    private let actions = UIStackView()
     private let openButton = UIButton(configuration: .glass())
+    private let hint = UILabel()
     private var loading: Task<Void, Never>?
+    private var webCommand: Task<Void, Error>?
+    private var lookup: Task<Void, Never>?
+    private var requestedCredits: SpotifyTrackID?
     private var imageLoad: Task<Void, Never>?
     private var clock: Timer?
     private var track: SpotifyTrack?
-    private var playing = false
+    private var playback: SpotifyPlayback?
+    private var isScrubbing = false
     private var position: TimeInterval = 0
     private var lastUpdate = ContinuousClock.now
+    private var pendingStart: SpotifyClient.Command?
 
     init(keyboardHeight: CGFloat, client: SpotifyClient = .shared) {
         self.client = client
-        super.init(frame: CGRect(x: 0, y: 0, width: 0, height: keyboardHeight))
+        super.init(keyboardHeight: keyboardHeight, provider: .spotify)
         pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [UTType.url.identifier, UTType.plainText.identifier])
         configure()
         display(MusicProvider.attachedSpotify)
@@ -69,16 +61,17 @@ final class SpotifyMusicView: CameraInputPanel {
     }
 
     @objc private func stopObserving() {
-        loading?.cancel()
+        if client.previewID == nil { loading?.cancel() }
         imageLoad?.cancel()
         clock?.invalidate()
         clock = nil
-        phone?.stop()
+        if let phone { client.detachPlayer(phone) }
         phone = nil
+        requestedCredits = nil
     }
 
     @objc private func checkPlayback() {
-        guard client.isConnected, !client.isConnecting, !seek.isTracking, phone == nil else { return }
+        guard client.isConnected, !client.isConnecting, !isScrubbing, phone == nil else { return }
         loading?.cancel()
         if track == nil { title.text = "Checking Spotify…" }
         loading = Task { [weak self, client] in
@@ -91,7 +84,7 @@ final class SpotifyMusicView: CameraInputPanel {
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.display(MusicProvider.attachedSpotify)
-                self?.artist.text = (error as? SpotifyError)?.errorDescription ?? SpotifyError.unavailable.errorDescription
+                self?.showError(error)
             }
         }
     }
@@ -102,175 +95,90 @@ final class SpotifyMusicView: CameraInputPanel {
             showNowPlaying(state, canSeek: canSeek)
         case let .artwork(id, image):
             guard track?.id == id else { return }
-            artwork.contentMode = .scaleAspectFit
-            artwork.image = image
+            showArtwork(image)
         case .unavailable:
             phone = nil
-            refresh()
+            let command = pendingStart
+            pendingStart = nil
+            refresh(command)
         case .restricted:
             Haptics.play(.warning)
-            artist.text = SpotifyError.restricted.errorDescription
+            pendingStart = nil
+            client.releasePreview()
+            showError(SpotifyError.restricted)
         }
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        gradient.frame = gradient.superlayer?.bounds ?? .zero
-    }
-
     private func configure() {
-        let card = UIView()
-        card.translatesAutoresizingMaskIntoConstraints = false
-        card.layer.cornerCurve = .continuous
-        card.layer.cornerRadius = 26
-        card.clipsToBounds = true
-        card.overrideUserInterfaceStyle = .dark
-        addSubview(card)
-        gradient.colors = [UIColor(red: 0.04, green: 0.31, blue: 0.24, alpha: 1).cgColor,
-                           UIColor(red: 0.03, green: 0.15, blue: 0.16, alpha: 1).cgColor,
-                           UIColor(red: 0.05, green: 0.08, blue: 0.12, alpha: 1).cgColor]
-        gradient.startPoint = .zero
-        gradient.endPoint = CGPoint(x: 1, y: 1)
-        card.layer.addSublayer(gradient)
-        let tap = UITapGestureRecognizer(target: self, action: #selector(toggleCard))
-        tap.delegate = self
-        card.addGestureRecognizer(tap)
-
-        let logo = UIImageView(image: MusicProvider.spotify.icon)
-        logo.contentMode = .scaleAspectFit
-        let heading = UILabel()
-        heading.text = "Share Song"
-        heading.font = .preferredFont(forTextStyle: .headline)
-        toggle.accessibilityLabel = "Share Spotify song"
+        overrideUserInterfaceStyle = .dark
+        toggle.accessibilityLabel = L10n.titleMusicSync
         toggle.accessibilityHint = "Attaches a Spotify link to videos."
         toggle.addTarget(self, action: #selector(selectTrack), for: .valueChanged)
         connectedLabel.text = "Connected"
-        connectedLabel.textColor = .systemGreen
+        connectedLabel.textColor = .white.withAlphaComponent(0.9)
         connectedLabel.font = .preferredFont(forTextStyle: .caption1)
         connectedLabel.adjustsFontForContentSizeCategory = true
         connectedLabel.accessibilityLabel = "Spotify connected"
         let account = UIStackView(arrangedSubviews: [heading, connectedLabel])
         account.axis = .vertical
-        account.spacing = 1
-        let header = UIStackView(arrangedSubviews: [logo, account, toggle])
-        header.spacing = 10
-        header.alignment = .center
+        header.addArrangedSubview(account)
+        let style = UIPasteControl.Configuration()
+        style.baseForegroundColor = .white
+        style.baseBackgroundColor = UIColor.white.withAlphaComponent(0.12)
+        style.cornerStyle = .capsule
+        style.displayMode = .iconOnly
+        let paste = UIPasteControl(configuration: style)
+        paste.target = self
+        header.addArrangedSubview(paste)
+        paste.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        paste.heightAnchor.constraint(equalToConstant: 44).isActive = true
 
-        artwork.contentMode = .scaleAspectFit
-        artwork.tintColor = .white
-        artwork.layer.cornerCurve = .continuous
-        artwork.layer.cornerRadius = 10
-        artwork.clipsToBounds = true
-        artwork.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        artwork.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let artButton = UIButton()
-        artButton.accessibilityLabel = "Open in Spotify"
-        artButton.addTarget(self, action: #selector(open), for: .touchUpInside)
-        artButton.addSubview(artwork)
-        artwork.frame = artButton.bounds
-        artwork.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        title.font = UIFontMetrics(forTextStyle: .title2).scaledFont(for: .systemFont(ofSize: 22, weight: .bold))
-        artist.font = .preferredFont(forTextStyle: .subheadline)
-        artist.textColor = .white.withAlphaComponent(0.8)
-        artist.numberOfLines = 2
-        for label in [heading, title, artist] {
-            label.adjustsFontForContentSizeCategory = true
-            label.adjustsFontSizeToFitWidth = true
-            label.minimumScaleFactor = 0.75
-            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        }
-
-        rewind.configuration?.image = UIImage(systemName: "gobackward.5")
-        rewind.accessibilityLabel = "Rewind 5 seconds"
+        cover.isUserInteractionEnabled = true
+        cover.isAccessibilityElement = true
+        cover.accessibilityLabel = "Open in Spotify"
+        cover.accessibilityTraits = .button
+        cover.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(open)))
         rewind.addTarget(self, action: #selector(rewindTrack), for: .touchUpInside)
-        play.addTarget(self, action: #selector(togglePlayback), for: .touchUpInside)
-        for button in [rewind, play] {
-            button.configuration?.cornerStyle = .capsule
-            button.configuration?.contentInsets = .zero
-            button.widthAnchor.constraint(equalToConstant: 44).isActive = true
-            button.heightAnchor.constraint(equalToConstant: 44).isActive = true
-            transport.addArrangedSubview(button)
-        }
-        transport.spacing = 10
-        let details = UIStackView(arrangedSubviews: [title, artist, transport])
-        details.axis = .vertical
-        details.alignment = .leading
-        details.spacing = 4
-        let song = UIStackView(arrangedSubviews: [artButton, details])
-        song.spacing = 16
-        song.alignment = .center
-
-        seek.tintColor = .white
-        seek.accessibilityLabel = "Spotify song position"
-        seek.addTarget(self, action: #selector(moveSlider), for: .valueChanged)
-        seek.addTarget(self, action: #selector(commitSlider), for: [.touchUpInside, .touchUpOutside])
-        for label in [elapsed, remaining] {
-            label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
-            label.setContentHuggingPriority(.required, for: .horizontal)
-        }
-        [elapsed, seek, remaining].forEach(timeline.addArrangedSubview)
-        timeline.spacing = 10
-        timeline.alignment = .center
+        playPause.addTarget(self, action: #selector(togglePlayback), for: .touchUpInside)
+        scrubber.accessibilityLabel = "Spotify song position"
+        scrubber.addTarget(self, action: #selector(beginScrub), for: .touchDown)
+        scrubber.addTarget(self, action: #selector(moveSlider), for: .valueChanged)
+        scrubber.addTarget(self, action: #selector(endScrub), for: [.touchUpInside, .touchUpOutside])
+        scrubber.addTarget(self, action: #selector(cancelScrub), for: .touchCancel)
 
         openButton.addTarget(self, action: #selector(performAction), for: .touchUpInside)
-        openButton.titleLabel?.adjustsFontSizeToFitWidth = true
-        openButton.titleLabel?.minimumScaleFactor = 0.75
         openButton.configuration?.imagePadding = 6
-        let pasteStyle = UIPasteControl.Configuration()
-        pasteStyle.baseForegroundColor = .black
-        pasteStyle.baseBackgroundColor = .white
-        pasteStyle.displayMode = .iconAndLabel
-        pasteStyle.cornerStyle = .capsule
-        let paste = UIPasteControl(configuration: pasteStyle)
-        paste.target = self
-        actions.spacing = 10
-        actions.addArrangedSubview(openButton)
-        actions.addArrangedSubview(paste)
-
-        let rows = UIStackView(arrangedSubviews: [header, song, actions, timeline])
-        rows.translatesAutoresizingMaskIntoConstraints = false
-        rows.axis = .vertical
-        rows.spacing = 6
-        card.addSubview(rows)
-        let guide = safeAreaLayoutGuide
-        let width = card.widthAnchor.constraint(equalTo: guide.widthAnchor, constant: -32)
-        let height = card.heightAnchor.constraint(equalTo: guide.heightAnchor, constant: -40)
-        let art = artButton.widthAnchor.constraint(equalTo: card.heightAnchor, multiplier: 0.4)
-        for constraint in [width, height, art] { constraint.priority = .init(999) }
-        for row in [actions, timeline] {
-            let size = row.heightAnchor.constraint(equalToConstant: 44)
-            size.priority = .defaultHigh
-            size.isActive = true
+        hint.textAlignment = .center
+        hint.textColor = .white.withAlphaComponent(0.85)
+        hint.font = .preferredFont(forTextStyle: .footnote)
+        hint.adjustsFontForContentSizeCategory = true
+        hint.numberOfLines = 2
+        for view in [openButton, hint] as [UIView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            timeline.superview?.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: timeline.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: timeline.trailingAnchor),
+                view.centerYAnchor.constraint(equalTo: timeline.centerYAnchor),
+                view.heightAnchor.constraint(equalToConstant: 44),
+            ])
         }
-        NSLayoutConstraint.activate([
-            width, height, art,
-            card.widthAnchor.constraint(lessThanOrEqualToConstant: 448),
-            card.heightAnchor.constraint(lessThanOrEqualToConstant: 278),
-            card.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
-            card.centerYAnchor.constraint(equalTo: guide.centerYAnchor),
-            rows.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
-            rows.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
-            rows.topAnchor.constraint(equalTo: card.topAnchor, constant: 18),
-            rows.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -16),
-            logo.widthAnchor.constraint(equalToConstant: 30),
-            logo.heightAnchor.constraint(equalTo: logo.widthAnchor),
-            artButton.heightAnchor.constraint(equalTo: artButton.widthAnchor),
-            artButton.widthAnchor.constraint(lessThanOrEqualTo: song.widthAnchor, multiplier: 0.36),
-        ])
+    }
+
+    private func showArtwork(_ image: UIImage) {
+        cover.contentMode = .scaleAspectFit
+        cover.image = image
+        backdrop.image = image
     }
 
     private enum Action: String {
         case connect = "Connect Spotify"
         case connecting = "Connecting…"
-        case play = "Play in Spotify"
         case open = "Open Spotify"
     }
 
     private var action: Action {
         if client.isConnecting { return .connecting }
-        if track != nil {
-            return client.isConnected || (client.isConfigured && MusicProvider.spotifyInstalled) ? .play : .open
-        }
         return !client.isConnected && client.isConfigured ? .connect : .open
     }
 
@@ -278,9 +186,10 @@ final class SpotifyMusicView: CameraInputPanel {
         connectedLabel.isHidden = !client.isConnected
         let action = action
         openButton.isEnabled = action != .connecting
+        playPause.isEnabled = action != .connecting
         openButton.configuration?.title = action.rawValue
-        openButton.configuration?.image = UIImage(systemName: action == .play ? "play.fill" : "arrow.up.right")
-        openButton.configuration?.imagePlacement = action == .play ? .leading : .trailing
+        openButton.configuration?.image = UIImage(systemName: "arrow.up.right")
+        openButton.configuration?.imagePlacement = .trailing
         openButton.accessibilityLabel = action.rawValue
     }
 
@@ -289,14 +198,6 @@ final class SpotifyMusicView: CameraInputPanel {
         case .connecting: return
         case .open: open()
         case .connect: authorize(starting: nil)
-        case .play:
-            guard let track else { return }
-            if client.isConnected {
-                Haptics.play(.tap)
-                refresh(.start(track.id))
-            } else {
-                authorize(starting: track.id)
-            }
         }
     }
 
@@ -307,10 +208,10 @@ final class SpotifyMusicView: CameraInputPanel {
         Task { [weak self, client, resumeAfterLogin] in
             do {
                 try await client.connect(from: window, starting: id)
+                if let id { client.beginPreview(id, device: nil) }
                 if self?.window == nil { resumeAfterLogin?() }
             } catch {
-                self?.artist.text = id == nil ? "Couldn’t connect. Try again or paste a song link."
-                    : "Tap the cover to open this song in Spotify."
+                self?.showError(SpotifyError.signIn)
             }
         }
     }
@@ -322,23 +223,13 @@ final class SpotifyMusicView: CameraInputPanel {
         }
     }
 
-    @objc private func toggleCard() {
-        guard toggle.isEnabled else { return }
-        toggle.setOn(!toggle.isOn, animated: !UIAccessibility.isReduceMotionEnabled)
-        selectTrack()
-    }
-
     @objc private func selectTrack() {
         Haptics.play(.selection)
+        setSync(toggle.isOn, animated: true)
         if toggle.isOn, let track {
-            MusicProvider.attach(track, pasted: transport.isHidden)
+            MusicProvider.attach(track, pasted: playback == nil)
         } else {
             MusicProvider.clearAttachment()
-            if transport.isHidden {
-                phone?.stop()
-                phone = nil
-                checkPlayback()
-            }
         }
     }
 
@@ -359,46 +250,87 @@ final class SpotifyMusicView: CameraInputPanel {
 
     func pasteLink(_ text: String) {
         guard let id = SpotifyTrackID(link: text) else {
-            artist.text = SpotifyError.invalidLink.errorDescription
+            showError(SpotifyError.invalidLink)
             Haptics.play(.warning)
             return
         }
-        // Retain the player so Play can start this exact track on the current device.
-        loading?.cancel()
+        lookup?.cancel()
+        requestedCredits = nil
+        pendingStart = nil
+        if let current = playback?.track, current.id == id {
+            MusicProvider.attach(current, pasted: true)
+            setSync(true, animated: true)
+            return
+        }
         // Keep the canonical link even if the user immediately closes the panel
         // or the preview service is offline.
         let link = SpotifyTrack(id: id, title: "Spotify track", artist: nil, artworkURL: nil)
         MusicProvider.attach(link, pasted: true)
         display(link)
         Haptics.play(.selection)
-        loading = Task { [weak self, client] in
-            guard let song = try? await client.preview(id), !Task.isCancelled, let self else { return }
-            guard self.transport.isHidden, self.track?.id == id else { return }
-            if MusicProvider.attachedSpotify?.id == id { MusicProvider.attach(song, pasted: true) }
-            self.display(song)
-            if self.window != nil { self.checkPlayback() }
+        // This lookup is independent of playback requests and keyboard lifetime.
+        // Closing the editor immediately must still enrich the selected link.
+        lookup = Task { [weak self, client] in
+            let song = try? await client.preview(id)
+            guard !Task.isCancelled else { return }
+            self?.lookup = nil
+            if let song { Self.updateSelection(with: song, panel: self) }
+            self?.loadMissingCredits()
         }
+    }
+
+    private func loadMissingCredits() {
+        guard lookup == nil, let track, track.artist == nil, let phone, phone.isConnected,
+              requestedCredits != track.id else { return }
+        requestedCredits = track.id
+        phone.fetchCredits(for: track.id) { [weak self] title, artist in
+            let credited = SpotifyTrack(id: track.id, title: title, artist: artist,
+                                        artworkURL: track.artworkURL, durationMS: track.durationMS)
+            Self.updateSelection(with: credited, panel: self)
+        }
+    }
+
+    private static func updateSelection(with song: SpotifyTrack, panel: SpotifyMusicView?) {
+        if let selected = MusicProvider.attachedSpotify, selected.id == song.id,
+           MusicProvider.pastedLink, selected.artist == nil {
+            MusicProvider.attach(song, pasted: true)
+        }
+        guard let panel, panel.track?.id == song.id, panel.playback == nil else { return }
+        panel.display(song)
     }
 
     private func refresh(_ command: SpotifyClient.Command? = nil) {
         if let phone {
+            if case .start = command { pendingStart = command }
             if let command { phone.send(command) }
             return
         }
+        // Cancel obsolete UI refreshes, never a seek immediately followed by Play.
         loading?.cancel()
+        if let command {
+            webCommand = Task { [client, webCommand] in
+                _ = try? await webCommand?.value
+                try await client.send(command)
+            }
+        }
         if track == nil { title.text = "Checking Spotify…" }
-        loading = Task { [weak self, client] in
+        loading = Task { [weak self, client, webCommand] in
             do {
-                if let command {
-                    try await client.send(command)
+                if command != nil {
+                    try await webCommand?.value
                     try await Task.sleep(for: .milliseconds(350))
                 }
                 let state = try await client.playback()
-                guard !Task.isCancelled, let self else { return }
-                self.showNowPlaying(state, canSeek: true)
+                guard !Task.isCancelled else { return }
+                if let self {
+                    self.showNowPlaying(state, canSeek: true)
+                } else if command != nil, client.previewID == state?.track?.id {
+                    client.observePreview(state)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
-                if case let .start(id) = command, self?.track?.id == id, self?.window != nil {
+                if command != nil { client.releasePreview() }
+                if case let .start(id, _) = command, self?.track?.id == id, self?.window != nil {
                     // Spotify Connect needs an active device. A suspended app
                     // can still open the exact song for manual playback.
                     self?.open()
@@ -406,18 +338,21 @@ final class SpotifyMusicView: CameraInputPanel {
                 }
                 if self?.track == nil { self?.display(nil) }
                 if command == nil, MusicProvider.attachedSpotify != nil { return }
-                self?.artist.text = (error as? SpotifyError)?.errorDescription ?? SpotifyError.unavailable.errorDescription
+                self?.showError(error)
             }
         }
     }
 
     private func showNowPlaying(_ state: SpotifyPlayback?, canSeek: Bool) {
         let song = state?.track
+        if case let .start(id, _) = pendingStart, song?.id == id { pendingStart = nil }
+        if pendingStart == nil { client.observePreview(state) }
         if let attached = MusicProvider.attachedSpotify {
             // A pasted link stays pinned. Only an explicitly enabled Now Playing
             // selection follows track changes while the panel is open.
             if MusicProvider.pastedLink && attached.id != song?.id {
                 display(attached)
+                loadMissingCredits()
                 return
             }
             if let song {
@@ -426,51 +361,74 @@ final class SpotifyMusicView: CameraInputPanel {
                 MusicProvider.clearAttachment()
             }
         }
-        display(song, playback: state)
-        rewind.isEnabled = canSeek
-        seek.isEnabled = canSeek
+        display(song, playback: state, canSeek: canSeek)
         if song == nil { onNoTrack?() }
     }
 
-    private func display(_ song: SpotifyTrack?, playback: SpotifyPlayback? = nil) {
+    private func showError(_ error: Error) {
+        let text = (error as? SpotifyError)?.errorDescription ?? SpotifyError.unavailable.errorDescription
+        if track == nil {
+            artist.text = text
+        } else {
+            timeline.isHidden = true
+            hint.isHidden = false
+            hint.text = text
+        }
+    }
+
+    private func display(_ song: SpotifyTrack?, playback: SpotifyPlayback? = nil, canSeek: Bool = true) {
         clock?.invalidate()
         clock = nil
         let changed = track?.id != song?.id
-        if changed && seek.isTracking { seek.cancelTracking(with: nil) }
+        if changed || !canSeek || (self.playback != nil && playback == nil) {
+            if isScrubbing { scrubber.cancelTracking(with: nil) }
+            isScrubbing = false
+        }
         track = song
+        self.playback = playback
         toggle.isEnabled = song != nil
-        toggle.isOn = song != nil && MusicProvider.attachedSpotify?.id == song?.id
+        setSync(song != nil && MusicProvider.attachedSpotify?.id == song?.id, animated: false)
         updateAccount()
         let connect = action == .connect
         title.text = song?.title ?? (connect ? "Now Playing" : "Not Playing")
-        let hint = connect ? "Connect to see and control your current song." : "Play a song in Spotify or paste a song link."
-        artist.text = song?.artist ?? (song == nil ? hint : "Start the song before recording.")
-        if changed || artwork.image == nil {
+        let help = connect ? "Connect to see and control your current song." : "Play a song in Spotify or paste a song link."
+        artist.text = song == nil ? help : song?.artist
+        labels.accessibilityLabel = [title.text, artist.text].compactMap { $0 }.joined(separator: ", ")
+        if changed || cover.image == nil {
             imageLoad?.cancel()
-            artwork.image = UIImage(systemName: "music.note", withConfiguration: UIImage.SymbolConfiguration(pointSize: 34))
-            artwork.contentMode = .center
-            artwork.backgroundColor = .white.withAlphaComponent(0.1)
+            backdrop.image = nil
+            cover.image = UIImage(systemName: "music.note", withConfiguration: UIImage.SymbolConfiguration(pointSize: 38))
+            cover.contentMode = .center
         }
-        if let song, song.artworkURL != nil, changed || artwork.contentMode == .center {
+        if let song, song.artworkURL != nil, cover.contentMode == .center {
             imageLoad?.cancel()
             imageLoad = Task { [weak self, client] in
-                guard let image = await client.artwork(for: song), !Task.isCancelled else { return }
-                self?.artwork.contentMode = .scaleAspectFit
-                self?.artwork.image = image
+                guard let image = await client.artwork(for: song), !Task.isCancelled,
+                      self?.track?.id == song.id else { return }
+                self?.showArtwork(image)
             }
         }
-        let live = song != nil && playback?.device?.is_restricted == false && (playback?.item?.duration_ms ?? 0) > 0
-        transport.isHidden = !live
-        timeline.isHidden = !live
-        actions.isHidden = live
-        guard live, let playback, let item = playback.item else { return }
-        playing = playback.is_playing
-        play.configuration?.image = UIImage(systemName: playing ? "pause.fill" : "play.fill")
-        play.accessibilityLabel = playing ? "Pause" : "Play"
-        seek.maximumValue = Float(item.duration_ms) / 1000
-        position = Double(playback.progress_ms ?? 0) / 1000
+
+        let live = playback?.device?.is_restricted == false && song != nil
+        let playing = live && playback?.is_playing == true
+        transport.isHidden = song == nil
+        openButton.isHidden = song != nil
+        setPlaying(playing)
+        playPause.accessibilityLabel = live ? (playing ? "Pause" : "Play") : "Play in Spotify"
+        let length = song?.durationMS ?? 0
+        let hasTime = length > 0 && length < 86_400_000
+        timeline.isHidden = !hasTime
+        hint.isHidden = song == nil || hasTime
+        hint.text = "Play the song to load its timeline."
+        let adjustable = hasTime && (live ? canSeek : playback == nil && client.isConnected)
+        rewind.isEnabled = adjustable
+        scrubber.isEnabled = adjustable
+        if changed { position = 0 }
+        guard hasTime else { return }
+        scrubber.maximumValue = Float(length) / 1000
+        if let ms = playback?.progress_ms { position = Double(max(0, min(ms, length))) / 1000 }
         lastUpdate = .now
-        if !seek.isTracking { seek.value = Float(position) }
+        if !isScrubbing { scrubber.value = Float(position) }
         updateLabels()
         if playing {
             clock = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -480,12 +438,12 @@ final class SpotifyMusicView: CameraInputPanel {
     }
 
     private func tick() {
-        guard !seek.isTracking else { return }
+        guard !isScrubbing else { return }
         let delta = lastUpdate.duration(to: .now).components
         let seconds = Double(delta.seconds) + Double(delta.attoseconds) / 1e18
-        seek.value = Float(position + (playing ? seconds : 0))
+        scrubber.value = Float(position + (playPause.isSelected ? seconds : 0))
         updateLabels()
-        if playing && seek.value >= seek.maximumValue {
+        if playPause.isSelected && scrubber.value >= scrubber.maximumValue {
             clock?.invalidate()
             clock = nil
             refresh()
@@ -493,38 +451,65 @@ final class SpotifyMusicView: CameraInputPanel {
     }
 
     private func updateLabels() {
-        elapsed.text = Duration.seconds(Double(seek.value)).formatted(.time(pattern: .minuteSecond))
-        remaining.text = Duration.seconds(Double(seek.maximumValue)).formatted(.time(pattern: .minuteSecond))
+        elapsed.text = Duration.seconds(scrubberPosition.rounded(.down)).formatted(.time(pattern: .minuteSecond))
+        duration.text = Duration.seconds(Double(scrubber.maximumValue.rounded(.down))).formatted(.time(pattern: .minuteSecond))
+        scrubber.accessibilityValue = [elapsed.text, duration.text].compactMap { $0 }.joined(separator: " of ")
     }
 
     @objc private func togglePlayback() {
+        guard let track else { return }
+        if playback == nil && !client.isConnected {
+            if client.isConfigured && MusicProvider.spotifyInstalled { authorize(starting: track.id) }
+            else { open() }
+            return
+        }
+        if playback?.device?.is_restricted == true { open(); return }
         Haptics.play(.tap)
-        refresh(playing ? .pause : .play)
+        if playPause.isSelected {
+            client.releasePreview()
+            refresh(.pause)
+        } else {
+            client.beginPreview(track.id, device: playback?.device?.id)
+            if playback == nil {
+                refresh(.start(track.id, positionMS: Int((position * 1000).rounded())))
+            } else {
+                refresh(.play)
+            }
+        }
     }
 
     @objc private func rewindTrack() {
-        seek.value = max(0, seek.value - 5)
+        scrubber.value = max(0, scrubber.value - 5)
         commitSlider()
     }
 
+    @objc private func beginScrub() { isScrubbing = true }
+
     @objc private func moveSlider() {
-        updateLabels()
-        if !seek.isTracking { commitSlider() }
+        if isScrubbing { updateLabels() } else { commitSlider() }
     }
 
-    @objc private func commitSlider() {
+    @objc private func endScrub() {
+        guard isScrubbing else { return }
+        isScrubbing = false
+        commitSlider()
+    }
+
+    @objc private func cancelScrub() {
+        isScrubbing = false
+        tick()
+    }
+
+    private func commitSlider() {
+        guard let track, scrubber.isEnabled, scrubberPosition.isFinite else { return }
         Haptics.play(.selection)
-        refresh(.seek(Int(seek.value * 1000)))
-    }
-}
-
-extension SpotifyMusicView: UIGestureRecognizerDelegate {
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        var view = touch.view
-        while let current = view, current !== gestureRecognizer.view {
-            if current is UIControl { return false }
-            view = current.superview
-        }
-        return true
+        position = min(scrubberPosition, max(0, Double(scrubber.maximumValue) - 0.001))
+        lastUpdate = .now
+        updateLabels()
+        // A pasted song may not be the current song. Stage its start position
+        // locally until Play so editing never moves another track's playhead.
+        guard let playback else { return }
+        if playback.is_playing { client.beginPreview(track.id, device: playback.device?.id) }
+        refresh(.seek(Int((position * 1000).rounded())))
     }
 }

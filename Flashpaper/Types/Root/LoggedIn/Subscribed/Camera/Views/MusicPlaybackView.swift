@@ -18,22 +18,8 @@ protocol MusicPlaybackControlling: AnyObject {
 
 extension MPMusicPlayerController: MusicPlaybackControlling {}
 
-final class MusicPlaybackView: CameraInputPanel {
+final class MusicPlaybackView: MusicCardPanel {
     private let player: any MusicPlaybackControlling
-    private let card = MusicSyncCard()
-    private let toggle = UISwitch()
-    private let backdrop = UIImageView()
-    private let tint = CAGradientLayer()
-    private let cover = UIImageView()
-    private let title = UILabel()
-    private let artist = UILabel()
-    private let elapsed = UILabel()
-    private let duration = UILabel()
-    private let playPause = UIButton(configuration: .glass())
-    private let rewind = UIButton(configuration: .glass())
-    private let transport = UIStackView()
-    private let scrubber = UISlider()
-    private let timeline = UIStackView()
     private var subscriptions = Set<AnyCancellable>()
     private var songDuration: TimeInterval?
     private var isScrubbing = false
@@ -41,8 +27,14 @@ final class MusicPlaybackView: CameraInputPanel {
 
     init(keyboardHeight: CGFloat, player: any MusicPlaybackControlling = MPMusicPlayerController.systemMusicPlayer) {
         self.player = player
-        super.init(frame: CGRect(x: 0, y: 0, width: 0, height: keyboardHeight))
-        configureCard()
+        super.init(keyboardHeight: keyboardHeight, provider: .appleMusic)
+        toggle.addTarget(self, action: #selector(changedSwitch), for: .valueChanged)
+        rewind.addTarget(self, action: #selector(rewindFiveSeconds), for: .touchUpInside)
+        playPause.addTarget(self, action: #selector(togglePlayback), for: .touchUpInside)
+        scrubber.addTarget(self, action: #selector(beginScrub), for: .touchDown)
+        scrubber.addTarget(self, action: #selector(movePlayhead), for: .valueChanged)
+        scrubber.addTarget(self, action: #selector(endScrub), for: [.touchUpInside, .touchUpOutside])
+        scrubber.addTarget(self, action: #selector(cancelScrub), for: .touchCancel)
         setSync(Current.musicSyncSubject.value, animated: false)
     }
 
@@ -99,13 +91,6 @@ final class MusicPlaybackView: CameraInputPanel {
         updateTime(player.currentPlaybackTime)
     }
 
-    private func setPlaying(_ playing: Bool) {
-        guard playPause.isSelected != playing || playPause.configuration?.image == nil else { return }
-        playPause.isSelected = playing
-        playPause.configuration?.image = UIImage(systemName: playing ? "pause.fill" : "play.fill")
-        playPause.accessibilityLabel = playing ? "Pause" : "Play"
-    }
-
     @objc private func togglePlayback() {
         Haptics.play(.tap)
         let playing = !playPause.isSelected
@@ -122,12 +107,6 @@ final class MusicPlaybackView: CameraInputPanel {
 
     @objc private func beginScrub() {
         isScrubbing = true
-    }
-
-    // UISlider converts through a normalized Float. Round to milliseconds so
-    // a whole-second cue such as 3.0 doesn't display as 0:02 after seeking.
-    private var scrubberPosition: TimeInterval {
-        (TimeInterval(scrubber.value) * 1000).rounded() / 1000
     }
 
     @objc private func movePlayhead() {
@@ -159,13 +138,109 @@ final class MusicPlaybackView: CameraInputPanel {
         Haptics.play(.selection)
     }
 
+    func configure(artwork: UIImage?, title: String?, artist: String?, position: TimeInterval, duration: TimeInterval?) {
+        backdrop.image = artwork
+        cover.contentMode = artwork == nil ? .center : .scaleAspectFill
+        cover.image = artwork ?? UIImage(systemName: "music.note", withConfiguration: UIImage.SymbolConfiguration(pointSize: 38))
+        self.title.text = title ?? "Not Playing"
+        self.artist.text = artist ?? (title == nil ? "Start a song in Apple Music to sync" : nil)
+        self.title.superview?.accessibilityLabel = [self.title.text, self.artist.text].compactMap { $0 }.joined(separator: ", ")
+        if isScrubbing {
+            scrubber.cancelTracking(with: nil)
+            isScrubbing = false
+        }
+        songDuration = duration.flatMap { $0.isFinite && $0 > 0 && $0 < Double(Int.max) ? $0 : nil }
+        transport.isHidden = title == nil && songDuration == nil
+        setPlaying(!transport.isHidden && player.playbackState == .playing)
+        if let songDuration {
+            scrubber.maximumValue = Float(songDuration)
+            self.duration.text = Duration.seconds(songDuration.rounded(.down)).formatted(.time(pattern: .minuteSecond))
+        }
+        updateTime(position)
+    }
+
+    private func updateTime(_ position: TimeInterval) {
+        let canSeek = songDuration != nil && position.isFinite && position >= 0
+        timeline.isHidden = !canSeek
+        rewind.isEnabled = canSeek
+        guard canSeek, let songDuration else { return }
+        let time = min(position, songDuration)
+        elapsed.text = Duration.seconds(time.rounded(.down)).formatted(.time(pattern: .minuteSecond))
+        scrubber.accessibilityValue = [elapsed.text, duration.text].compactMap { $0 }.joined(separator: " of ")
+        if !isScrubbing { scrubber.value = Float(time) }
+    }
+
+    @objc private func changedSwitch() {
+        Haptics.play(.selection)
+        setSync(toggle.isOn, animated: true)
+        Current.musicSyncSubject.send(toggle.isOn)
+    }
+}
+
+/// The two providers share the same keyboard layout and touch targets.
+/// Each provider owns its playback and sharing behavior.
+class MusicCardPanel: CameraInputPanel {
+    private let card = MusicSyncCard()
+    let toggle = UISwitch()
+    let backdrop = UIImageView()
+    private let tint = CAGradientLayer()
+    let cover = UIImageView()
+    let title = UILabel()
+    let artist = UILabel()
+    let elapsed = UILabel()
+    let duration = UILabel()
+    let playPause = UIButton(configuration: .glass())
+    let rewind = UIButton(configuration: .glass())
+    let transport = UIStackView()
+    let scrubber = UISlider()
+    let timeline = UIStackView()
+    let header = UIStackView()
+    let heading = UILabel()
+    let labels = UIStackView()
+
+    init(keyboardHeight: CGFloat, provider: MusicProvider) {
+        super.init(frame: CGRect(x: 0, y: 0, width: 0, height: keyboardHeight))
+        configureCard(provider: provider)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    // UISlider converts through a normalized Float. Round to milliseconds so
+    // a whole-second cue such as 3.0 doesn't display as 0:02 after seeking.
+    var scrubberPosition: TimeInterval {
+        (TimeInterval(scrubber.value) * 1000).rounded() / 1000
+    }
+
+    func setPlaying(_ playing: Bool) {
+        guard playPause.isSelected != playing || playPause.configuration?.image == nil else { return }
+        playPause.isSelected = playing
+        playPause.configuration?.image = UIImage(systemName: playing ? "pause.fill" : "play.fill")
+        playPause.accessibilityLabel = playing ? "Pause" : "Play"
+    }
+
+    @objc private func tappedCard() {
+        guard toggle.isEnabled else { return }
+        toggle.setOn(!toggle.isOn, animated: !UIAccessibility.isReduceMotionEnabled)
+        toggle.sendActions(for: .valueChanged)
+    }
+
+    func setSync(_ enabled: Bool, animated: Bool) {
+        let animate = animated && !UIAccessibility.isReduceMotionEnabled
+        if toggle.isOn != enabled { toggle.setOn(enabled, animated: animate) }
+        UIView.animate(withDuration: animate ? 0.22 : 0, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            self.tint.opacity = enabled ? 1 : 0.32
+            self.backdrop.alpha = enabled ? 1 : 0.35
+            self.timeline.alpha = enabled ? 1 : 0.65
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         backdrop.frame = card.bounds
         tint.frame = card.bounds
     }
 
-    private func configureCard() {
+    private func configureCard(provider: MusicProvider) {
         card.translatesAutoresizingMaskIntoConstraints = false
         card.clipsToBounds = true
         card.layer.cornerCurve = .continuous
@@ -183,12 +258,17 @@ final class MusicPlaybackView: CameraInputPanel {
         card.addSubview(blur)
         tint.startPoint = .zero
         tint.endPoint = CGPoint(x: 1, y: 1)
-        tint.colors = [UIColor.systemPink.withAlphaComponent(0.65).cgColor,
-                       UIColor(red: 0.34, green: 0.07, blue: 0.39, alpha: 0.53).cgColor,
-                       UIColor.systemIndigo.withAlphaComponent(0.66).cgColor]
+        let colors: [UIColor] = provider == .spotify
+            ? [UIColor(red: 0.03, green: 0.59, blue: 0.33, alpha: 0.74),
+               UIColor(red: 0.02, green: 0.28, blue: 0.27, alpha: 0.64),
+               UIColor(red: 0.10, green: 0.19, blue: 0.35, alpha: 0.78)]
+            : [.systemPink.withAlphaComponent(0.65),
+               UIColor(red: 0.34, green: 0.07, blue: 0.39, alpha: 0.53),
+               .systemIndigo.withAlphaComponent(0.66)]
+        tint.colors = colors.map(\.cgColor)
         card.layer.addSublayer(tint)
 
-        let note = UIImageView(image: MusicProvider.appleMusic.icon)
+        let note = UIImageView(image: provider.icon)
         note.layer.cornerRadius = 7
         note.layer.cornerCurve = .continuous
         note.clipsToBounds = true
@@ -196,15 +276,14 @@ final class MusicPlaybackView: CameraInputPanel {
         note.heightAnchor.constraint(equalTo: note.widthAnchor).isActive = true
         note.contentMode = .scaleAspectFit
         note.setContentHuggingPriority(.required, for: .horizontal)
-        let heading = UILabel()
         heading.text = L10n.titleMusicSync
         heading.font = .preferredFont(forTextStyle: .headline)
-        let header = UIStackView(arrangedSubviews: [note, heading])
+        header.addArrangedSubview(note)
+        header.addArrangedSubview(heading)
         header.spacing = 8
         header.alignment = .center
         toggle.accessibilityLabel = L10n.titleMusicSync
         toggle.accessibilityHint = L10n.subtitleMusicPlayback
-        toggle.addTarget(self, action: #selector(changedSwitch), for: .valueChanged)
         toggle.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(toggle)
 
@@ -228,15 +307,14 @@ final class MusicPlaybackView: CameraInputPanel {
             label.adjustsFontSizeToFitWidth = true
         }
         artist.textColor = .white.withAlphaComponent(0.85)
-        let labels = UIStackView(arrangedSubviews: [title, artist])
+        labels.addArrangedSubview(title)
+        labels.addArrangedSubview(artist)
         labels.axis = .vertical
         labels.isAccessibilityElement = true
         labels.spacing = 4
 
         rewind.configuration?.image = UIImage(systemName: "gobackward.5")
         rewind.accessibilityLabel = "Rewind 5 seconds"
-        rewind.addTarget(self, action: #selector(rewindFiveSeconds), for: .touchUpInside)
-        playPause.addTarget(self, action: #selector(togglePlayback), for: .touchUpInside)
         transport.spacing = 12
         for button in [rewind, playPause] {
             button.configuration?.cornerStyle = .capsule
@@ -264,10 +342,6 @@ final class MusicPlaybackView: CameraInputPanel {
         scrubber.minimumTrackTintColor = .white
         scrubber.maximumTrackTintColor = .white.withAlphaComponent(0.28)
         scrubber.accessibilityLabel = "Song position"
-        scrubber.addTarget(self, action: #selector(beginScrub), for: .touchDown)
-        scrubber.addTarget(self, action: #selector(movePlayhead), for: .valueChanged)
-        scrubber.addTarget(self, action: #selector(endScrub), for: [.touchUpInside, .touchUpOutside])
-        scrubber.addTarget(self, action: #selector(cancelScrub), for: .touchCancel)
         timeline.alignment = .center
         timeline.spacing = 10
         [elapsed, scrubber, duration].forEach(timeline.addArrangedSubview)
@@ -304,59 +378,6 @@ final class MusicPlaybackView: CameraInputPanel {
             scrubber.heightAnchor.constraint(equalToConstant: 44),
             timeline.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -6),
         ])
-    }
-
-    func configure(artwork: UIImage?, title: String?, artist: String?, position: TimeInterval, duration: TimeInterval?) {
-        backdrop.image = artwork
-        cover.contentMode = artwork == nil ? .center : .scaleAspectFill
-        cover.image = artwork ?? UIImage(systemName: "music.note", withConfiguration: UIImage.SymbolConfiguration(pointSize: 38))
-        self.title.text = title ?? "Not Playing"
-        self.artist.text = artist ?? (title == nil ? "Start a song in Apple Music to sync" : nil)
-        self.title.superview?.accessibilityLabel = [self.title.text, self.artist.text].compactMap { $0 }.joined(separator: ", ")
-        if isScrubbing {
-            scrubber.cancelTracking(with: nil)
-            isScrubbing = false
-        }
-        songDuration = duration.flatMap { $0.isFinite && $0 > 0 && $0 < Double(Int.max) ? $0 : nil }
-        transport.isHidden = title == nil && songDuration == nil
-        setPlaying(!transport.isHidden && player.playbackState == .playing)
-        if let songDuration {
-            scrubber.maximumValue = Float(songDuration)
-            self.duration.text = Duration.seconds(songDuration.rounded(.down)).formatted(.time(pattern: .minuteSecond))
-        }
-        updateTime(position)
-    }
-
-    private func updateTime(_ position: TimeInterval) {
-        let canSeek = songDuration != nil && position.isFinite && position >= 0
-        timeline.isHidden = !canSeek
-        rewind.isEnabled = canSeek
-        guard canSeek, let songDuration else { return }
-        let time = min(position, songDuration)
-        elapsed.text = Duration.seconds(time.rounded(.down)).formatted(.time(pattern: .minuteSecond))
-        scrubber.accessibilityValue = [elapsed.text, duration.text].compactMap { $0 }.joined(separator: " of ")
-        if !isScrubbing { scrubber.value = Float(time) }
-    }
-
-    @objc private func tappedCard() {
-        Haptics.play(.selection)
-        toggle.setOn(!toggle.isOn, animated: !UIAccessibility.isReduceMotionEnabled)
-        changedSwitch()
-    }
-
-    @objc private func changedSwitch() {
-        setSync(toggle.isOn, animated: true)
-        Current.musicSyncSubject.send(toggle.isOn)
-    }
-
-    private func setSync(_ enabled: Bool, animated: Bool) {
-        let animate = animated && !UIAccessibility.isReduceMotionEnabled
-        if toggle.isOn != enabled { toggle.setOn(enabled, animated: animate) }
-        UIView.animate(withDuration: animate ? 0.22 : 0, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-            self.tint.opacity = enabled ? 1 : 0.32
-            self.backdrop.alpha = enabled ? 1 : 0.35
-            self.timeline.alpha = enabled ? 1 : 0.65
-        }
     }
 }
 

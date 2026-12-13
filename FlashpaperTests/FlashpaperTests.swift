@@ -2462,6 +2462,7 @@ struct CameraFlipAnimationTests {
 }
 
 private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked Sendable {
+    static let commands = Mutex<[String]>([])
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -2478,10 +2479,16 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
             body = #"{"title":"Preview"}"#
         } else if url.host == "api.spotify.com", request.value(forHTTPHeaderField: "Authorization") == "Bearer mock" {
             switch (request.httpMethod, url.path, url.query) {
+            case ("GET", "/v1/tracks/11dFghVXANMlKmJXsNCbNl", nil):
+                status = 200
+                body = """
+                {"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
+                "artists":[{"name":"Singer"},{"name":"Guest"}],"album":{"images":[]}}
+                """
             case ("GET", "/v1/me/player", nil):
                 status = 200
                 body = """
-                {"device":{"is_private_session":false,"is_restricted":false},"is_playing":true,"progress_ms":10000,
+                {"device":{"id":"phone","is_private_session":false,"is_restricted":false},"is_playing":true,"progress_ms":10000,
                 "item":{"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
                 "artists":[{"name":"Artist"}],"album":{"images":[]}}}
                 """
@@ -2494,8 +2501,15 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
                     let count = stream.read(&buffer, maxLength: buffer.count)
                     if count > 0 { bytes = Data(buffer.prefix(count)) }
                 }
-                let payload = try? JSONDecoder().decode([String: [String]].self, from: bytes)
-                status = payload?["uris"] == ["spotify:track:11dFghVXANMlKmJXsNCbNl"] ? 204 : 403
+                let payload = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+                status = payload?["uris"] as? [String] == ["spotify:track:11dFghVXANMlKmJXsNCbNl"] ? 204 : 403
+                if let ms = payload?["position_ms"] as? Int {
+                    Self.commands.withLock { $0.append("start@\(ms)") }
+                }
+                body = ""
+            case ("PUT", "/v1/me/player/pause", "device_id=phone"):
+                Self.commands.withLock { $0.append("pause phone") }
+                status = 204
                 body = ""
             case ("PUT", "/v1/me/player/play", nil), ("PUT", "/v1/me/player/pause", nil),
                  ("PUT", "/v1/me/player/seek", "position_ms=5000"):
@@ -2633,7 +2647,7 @@ struct SpotifyTests {
             let song = try #require(MusicProvider.attachedSpotify)
             #expect(song.title == "Preview")
             #expect(song.metadata.songId == "spotify:track:\(id)")
-            let toggle = try #require(panel.descendant(UISwitch.self, label: "Share Spotify song"))
+            let toggle = try #require(panel.descendant(UISwitch.self, label: L10n.titleMusicSync))
             #expect(toggle.isEnabled && toggle.isOn)
             toggle.isOn = false
             toggle.sendActions(for: .valueChanged)
@@ -2683,7 +2697,7 @@ struct SpotifyTests {
         }
         let first = state(id, playing: true)
         panel.receive(.state(first, canSeek: true))
-        let toggle = try #require(panel.descendant(UISwitch.self, label: "Share Spotify song"))
+        let toggle = try #require(panel.descendant(UISwitch.self, label: L10n.titleMusicSync))
         let slider = try #require(panel.descendant(UISlider.self, label: "Spotify song position"))
         #expect(panel.descendant(UIButton.self, label: "Pause") != nil)
         #expect(slider.value == 34 && slider.isEnabled)
@@ -2702,7 +2716,102 @@ struct SpotifyTests {
         MusicProvider.attach(try #require(first.track), pasted: true)
         panel.receive(.state(next, canSeek: true))
         #expect(MusicProvider.attachedSpotify?.id.value == id)
-        #expect(slider.superview?.isHidden == true)
+        // The pinned track keeps its duration, but it cannot seek the other song.
+        #expect(slider.superview?.isHidden == false)
+        #expect(!slider.isEnabled && slider.value == 0 && slider.maximumValue == 140)
+    }
+
+    @Test func pastedSongHasCreditsAndPreviewsFromTheChosenPosition() async throws {
+        let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let store = GenericPasswordStore()
+        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        try store.storeKey(SymmetricKey(data: Data("fixture".utf8)), account: key)
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let pasted = MusicProvider.pastedLink
+        defer {
+            try? store.deleteKey(account: key)
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            Current.musicSyncSubject.send(originalSync)
+        }
+        MusicProvider.clearAttachment()
+        SpotifyFixtureProtocol.commands.withLock { $0.removeAll() }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SpotifyFixtureProtocol.self]
+        let client = SpotifyClient(clientID: clientID, configuration: config)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
+        panel.frame.size.width = 420
+        panel.pasteLink("spotify:track:" + id)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while MusicProvider.attachedSpotify?.artist == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let snapshot = MovieMetadataSnapshot.capture(group: "Test")
+        #expect(snapshot.music?.title == "Example")
+        #expect(snapshot.music?.artist == "Singer, Guest")
+        #expect(snapshot.music?.clip == nil)
+        #expect(panel.heading.text == L10n.titleMusicSync)
+        #expect(panel.artist.text == "Singer, Guest")
+        panel.layoutIfNeeded()
+        let apple = MusicPlaybackView(keyboardHeight: 347, player: PreviewPlayer())
+        apple.frame = panel.frame
+        apple.configure(artwork: nil, title: "Example", artist: "Singer, Guest", position: 0, duration: 180)
+        apple.layoutIfNeeded()
+        for (lhs, rhs) in [(panel.cover, apple.cover), (panel.playPause, apple.playPause),
+                           (panel.rewind, apple.rewind), (panel.scrubber, apple.scrubber)] as [(UIView, UIView)] {
+            let rect = lhs.convert(lhs.bounds, to: panel)
+            #expect(rect == rhs.convert(rhs.bounds, to: apple))
+            #expect(rect.height >= 44 && rect.width >= 44)
+        }
+        let slider = panel.scrubber
+        #expect(slider.isEnabled && slider.maximumValue == 180)
+        slider.value = 26
+        slider.sendActions(for: .valueChanged)
+        panel.rewind.sendActions(for: .touchUpInside)
+        #expect(slider.accessibilityValue == "0:21 of 3:00")
+        slider.sendActions(for: .touchDown)
+        slider.value = 44
+        slider.sendActions(for: .valueChanged)
+        slider.sendActions(for: .touchCancel)
+        #expect(slider.value == 21)
+        #expect(client.previewID == nil)
+        panel.playPause.sendActions(for: .touchUpInside)
+        while !panel.playPause.isSelected, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(client.previewID?.value == id)
+        #expect(panel.playPause.isSelected)
+        client.finishPreview()
+        client.finishPreview()
+        while SpotifyFixtureProtocol.commands.withLock({ $0.count }) < 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let commands = SpotifyFixtureProtocol.commands.withLock { $0 }
+        #expect(commands == ["start@21000", "pause phone"])
+        #expect(client.previewID == nil)
+    }
+
+    @Test func externalTrackChangesEndPreviewOwnershipAndCancelScrubs() throws {
+        let client = SpotifyClient(clientID: "")
+        let panel = SpotifyMusicView(keyboardHeight: 328, client: client)
+        let first = try #require(SpotifyTrackID(id))
+        func state(_ id: String) -> SpotifyPlayback {
+            SpotifyPlayback(device: .init(is_private_session: false, is_restricted: false),
+                            item: .init(id: id, name: "Title", type: "track", duration_ms: 72000,
+                                        artists: [.init(name: "Artist")], album: nil),
+                            progress_ms: 2300, is_playing: true)
+        }
+        panel.receive(.state(state(id), canSeek: true))
+        #expect(client.previewID == nil)
+        client.beginPreview(first, device: nil)
+        panel.scrubber.sendActions(for: .touchDown)
+        panel.scrubber.value = 40
+        panel.scrubber.sendActions(for: .valueChanged)
+        panel.receive(.state(state("4uLU6hMCjMI75M1A2tKUQC"), canSeek: true))
+        panel.scrubber.sendActions(for: .touchUpInside)
+        #expect(panel.scrubber.value == 2.3)
+        #expect(client.previewID == nil)
     }
 
     @Test func onlySpotifyTrackLinksAreAccepted() throws {
@@ -2784,7 +2893,7 @@ struct SpotifyTests {
         panel.frame.size.width = 375
         panel.layoutIfNeeded()
         #expect(panel.bounds.height == 328)
-        let toggle = try #require(panel.descendant(UISwitch.self, label: "Share Spotify song"))
+        let toggle = try #require(panel.descendant(UISwitch.self, label: L10n.titleMusicSync))
         #expect(!toggle.isOn && !toggle.isEnabled)
         #expect(panel.descendant(UIPasteControl.self) != nil)
         panel.pasteLink("https://wrong.example/track/\(id)")

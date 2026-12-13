@@ -772,6 +772,7 @@ extension CameraViewController: ViewBootstrappable {
                                 self.endBackgroundSend(sendID)
                                 self.contactsCollectionView.isScrollEnabled = true
                                 if metadata.syncsAppleMusic { MPMusicPlayerController.systemMusicPlayer.pause() }
+                                SpotifyClient.shared.finishPreview()
                                 Current.mediaActionSubject.send(.none)
                                 self.showSendError("Couldn’t record video.")
                             } else {
@@ -786,6 +787,7 @@ extension CameraViewController: ViewBootstrappable {
                     guard let recording = self.recording else { return }
                     self.recording = nil
                     self.cameraSession.stopRecording(at: releasedAt)
+                    SpotifyClient.shared.finishPreview()
                     if recording.syncMusic {
                         MPMusicPlayerController.systemMusicPlayer.pause()
                     }
