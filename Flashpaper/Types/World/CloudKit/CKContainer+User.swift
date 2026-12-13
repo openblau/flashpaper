@@ -199,44 +199,10 @@ extension CKContainer {
                 return
             }
 
-            var aliasNames = [CKRecord.ID: String]()
-
-            // 1. Direct batch lookup by deterministic UserAlias record IDs (no queryable index needed).
-            let aliasIDMap = Dictionary(uniqueKeysWithValues: participantIDs.map {
-                (Self.userAliasRecordID(for: $0), $0)
-            })
-            let directAliases = (try? await fetchRecordsIfPresent(
-                for: Array(aliasIDMap.keys),
-                in: publicCloudDatabase
-            )) ?? [:]
-            for (aliasID, record) in directAliases {
-                if let userID = aliasIDMap[aliasID],
-                   let name = record[UserAliasKey.name] as? String, !name.isEmpty {
-                    aliasNames[userID] = name
-                }
-            }
-
-            // 2. Fallback query only for participants without a deterministic alias record.
-            let missingRefs = participantIDs
-                .filter { aliasNames[$0] == nil }
-                .map { CKRecord.Reference(recordID: $0, action: .none) }
-            if !missingRefs.isEmpty {
-                for chunk in missingRefs.chunked(into: 100) {
-                    let predicate = NSPredicate(format: "creator IN %@", chunk)
-                    let query = CKQuery(recordType: .userAlias, predicate: predicate)
-                    if let records = try? await fetchAllRecords(matching: query, in: publicCloudDatabase) {
-                        for record in records {
-                            if let creatorRef = record[UserAliasKey.creator] as? CKRecord.Reference,
-                               let name = record[UserAliasKey.name] as? String, !name.isEmpty {
-                                aliasNames[creatorRef.recordID] = name
-                            }
-                        }
-                    }
-                }
-            }
-
+            let aliases = await userAliases(for: participantIDs)
             let friends = participantIDs.map { id in
-                let name = aliasNames[id] ?? fallbackNames[id] ?? "Flashpaper Member"
+                let name = ProfileName.usable(aliases[id]?[UserAliasKey.name] as? String)
+                    ?? fallbackNames[id] ?? "Flashpaper Member"
                 return FriendContact(recordName: id.recordName, displayName: name)
             }.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
 
@@ -245,6 +211,31 @@ extension CKContainer {
             AppLogger.cloudKit.error("Failed fetching friends from groups: \(error.localizedDescription, privacy: .public)")
             Current.cloudKitFriendsSubject.send([])
         }
+    }
+
+    /// Batch lookup shared by the group portrait grid and contact list, including legacy aliases.
+    func userAliases(for userIDs: Set<CKRecord.ID>) async -> [CKRecord.ID: CKRecord] {
+        guard !userIDs.isEmpty, !Task.isCancelled else { return [:] }
+        let ids = Dictionary(uniqueKeysWithValues: userIDs.map { (Self.userAliasRecordID(for: $0), $0) })
+        let direct = (try? await fetchRecordsIfPresent(for: Array(ids.keys), in: publicCloudDatabase)) ?? [:]
+        var aliases = [CKRecord.ID: CKRecord]()
+        for (id, record) in direct {
+            if let userID = ids[id] { aliases[userID] = record }
+        }
+
+        let missing = userIDs.subtracting(aliases.keys)
+        for chunk in Array(missing).chunked(into: 100) {
+            guard !Task.isCancelled else { break }
+            let refs = chunk.map { CKRecord.Reference(recordID: $0, action: .none) }
+            let query = CKQuery(recordType: .userAlias, predicate: NSPredicate(format: "creator IN %@", refs))
+            let records = (try? await fetchAllRecords(matching: query, in: publicCloudDatabase)) ?? []
+            for record in records {
+                guard let creator = record[UserAliasKey.creator] as? CKRecord.Reference,
+                      missing.contains(creator.recordID) else { continue }
+                aliases[creator.recordID] = record
+            }
+        }
+        return aliases
     }
 
     func fetchUser(with recordID: CKRecord.ID) async -> (username: String, avatar: UIImage?)? {

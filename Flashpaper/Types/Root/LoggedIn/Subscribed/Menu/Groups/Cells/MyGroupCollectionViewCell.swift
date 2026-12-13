@@ -22,8 +22,8 @@ final class MyGroupCollectionViewCell: UICollectionViewCell {
         return button
     }()
 
-    private lazy var contactImageView: UIImageView = {
-        let v = UIImageView()
+    private lazy var contactImageView: GroupAvatarView = {
+        let v = GroupAvatarView()
         v.translatesAutoresizingMaskIntoConstraints = false
         v.contentMode = .scaleAspectFill
         v.tintColor = .systemOrange
@@ -47,6 +47,10 @@ final class MyGroupCollectionViewCell: UICollectionViewCell {
         return l
     }()
 
+    private lazy var editTop = editButton.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8)
+    private lazy var editBottom = editButton.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
+    private lazy var nameTrailing = contactTitleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8)
+
     override init(frame _: CGRect) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -62,7 +66,7 @@ final class MyGroupCollectionViewCell: UICollectionViewCell {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        contactImageView.image = nil
+        contactImageView.reset()
         contactTitleLabel.text = nil
         record = nil
         onEdit = nil
@@ -71,20 +75,11 @@ final class MyGroupCollectionViewCell: UICollectionViewCell {
     func configure(record: CKRecord) {
         self.record = record
 
-        if let avatarAsset = record[GroupKey.avatar] as? CKAsset,
-           let avatarURL = avatarAsset.fileURL,
-           let avatarData = try? Data(contentsOf: avatarURL),
-           let image = UIImage(data: avatarData) {
-            contactImageView.contentMode = .scaleAspectFill
-            contactImageView.image = image
-        } else {
-            contactImageView.contentMode = .center
-            contactImageView.image = UIImage(
-                systemName: "person.2.fill",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 40, weight: .regular)
-            )
-        }
-
+        let members = contactImageView.configure(record: record, fallbackSize: 40)
+        // Keep the edit control off the top-right member's face.
+        (members ? editTop : editBottom).isActive = false
+        (members ? editBottom : editTop).isActive = true
+        nameTrailing.constant = members && record.isOwnedByCurrentUser ? -54 : -8
         contactTitleLabel.text = record[GroupKey.name] as? String
         editButton.isHidden = !record.isOwnedByCurrentUser
         editButton.accessibilityLabel = "Edit \(contactTitleLabel.text ?? L10n.titleGroupName)"
@@ -101,7 +96,7 @@ extension MyGroupCollectionViewCell: ViewBootstrappable {
 
         contentView.addSubview(editButton)
         NSLayoutConstraint.activate([
-            editButton.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
+            editTop,
             editButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
             editButton.widthAnchor.constraint(equalToConstant: 44),
             editButton.heightAnchor.constraint(equalTo: editButton.widthAnchor)
@@ -111,6 +106,6 @@ extension MyGroupCollectionViewCell: ViewBootstrappable {
         contactTitleLabel.heightAnchor.constraint(equalToConstant: 28).isActive = true
         contactTitleLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8).isActive = true
         contactTitleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8).isActive = true
-        contactTitleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8).isActive = true
+        nameTrailing.isActive = true
     }
 }

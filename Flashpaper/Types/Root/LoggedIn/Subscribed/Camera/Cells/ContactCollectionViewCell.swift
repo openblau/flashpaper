@@ -46,8 +46,8 @@ private final class VideoHoldGesture: UILongPressGestureRecognizer {
 }
 
 final class ContactCollectionViewCell: UICollectionViewCell {
-    private lazy var contactImageView: UIImageView = {
-        let v = UIImageView()
+    private lazy var contactImageView: GroupAvatarView = {
+        let v = GroupAvatarView()
         v.translatesAutoresizingMaskIntoConstraints = false
         v.contentMode = .scaleAspectFill
         v.tintColor = .systemOrange
@@ -91,20 +91,7 @@ final class ContactCollectionViewCell: UICollectionViewCell {
     func configure(record: CKRecord) {
         self.record = record
 
-        if let avatarAsset = record[GroupKey.avatar] as? CKAsset,
-           let avatarURL = avatarAsset.fileURL,
-           let avatarData = try? Data(contentsOf: avatarURL),
-           let image = UIImage(data: avatarData) {
-            contactImageView.contentMode = .scaleAspectFill
-            contactImageView.image = image
-        } else {
-            contactImageView.contentMode = .center
-            contactImageView.image = UIImage(
-                systemName: "person.2.fill",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .regular)
-            )
-        }
-
+        contactImageView.configure(record: record, fallbackSize: 28)
         contactTitleLabel.text = record[GroupKey.name] as? String
     }
 
@@ -112,7 +99,7 @@ final class ContactCollectionViewCell: UICollectionViewCell {
         super.prepareForReuse()
         endHold(at: CMClock.hostTimeClock.time)
         record = nil
-        contactImageView.image = nil
+        contactImageView.reset()
         contactTitleLabel.text = nil
     }
 

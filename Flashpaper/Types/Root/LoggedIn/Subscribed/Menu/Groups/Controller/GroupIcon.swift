@@ -33,6 +33,7 @@ struct GroupIcon: Codable, Equatable {
     enum Mark: Codable, Equatable {
         case symbol(String)
         case emoji(String)
+        case members
     }
 
     var mark: Mark = .symbol("person.2.fill")
@@ -46,12 +47,17 @@ struct GroupIcon: Codable, Equatable {
         return !scalars.contains("\u{FE0E}")
     }
 
-    func image() -> UIImage {
+    func image(members: [GroupMemberGrid.Portrait] = []) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
         let size = CGSize(width: 512, height: 512)
         return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            // Invitations and older clients get a generic icon. Keep faces out of the shared PNG.
+            if mark == .members {
+                GroupMemberGrid.draw(members, in: context)
+                return
+            }
             tint.color.setFill()
             context.fill(CGRect(origin: .zero, size: size))
             let shades = [UIColor.white.withAlphaComponent(0.16).cgColor, UIColor.clear.cgColor,
@@ -66,6 +72,7 @@ struct GroupIcon: Codable, Equatable {
                 CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2, width: size.width, height: size.height)
             }
             switch mark {
+            case .members: break
             case let .symbol(name):
                 let config = UIImage.SymbolConfiguration(pointSize: 180, weight: .semibold)
                 guard let symbol = UIImage(systemName: name, withConfiguration: config) else { return }
@@ -101,6 +108,7 @@ struct GroupIcon: Codable, Equatable {
               let json = Data(base64Encoded: String(description.dropFirst(prefix.count))),
               let icon = try? JSONDecoder().decode(Self.self, from: json) else { return nil }
         switch icon.mark {
+        case .members: break
         case let .symbol(name):
             guard symbols.contains(where: { $0.0 == name }) else { return nil }
         case let .emoji(value):

@@ -13,7 +13,8 @@ private final class GroupEmojiField: UITextField {
 }
 
 final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PHPickerViewControllerDelegate {
-    private let recordID: CKRecord.ID?
+    private let group: CKRecord?
+    private var recordID: CKRecord.ID? { group?.recordID }
     private let originalName: String
     private let originalIcon: GroupIcon?
     private let onCreated: ((CKRecord) -> Void)?
@@ -22,12 +23,15 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     private var changedPhoto = false
     private var selectedTint: GroupIcon.Tint = .blue
 
-    private let preview = UIImageView()
+    private let preview = GroupAvatarView()
     private let previewName = UILabel()
     private let nameField = UITextField()
     private let emojiField = GroupEmojiField()
     private let emojiButton = UIButton()
     private let photoButton = UIButton()
+    private let membersButton = UIButton()
+    private let membersHint = UILabel()
+    private let backgroundOptions = UIStackView()
     private var symbolButtons = [UIButton]()
     private var colorButtons = [UIButton]()
     private lazy var saveButton = UIBarButtonItem(title: recordID == nil ? L10n.titleCreate : "Save",
@@ -46,7 +50,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     }
 
     init(group: CKRecord? = nil, onCreated: ((CKRecord) -> Void)? = nil) {
-        recordID = group?.recordID
+        self.group = group
         originalName = group?[GroupKey.name] as? String ?? ""
         self.onCreated = onCreated
         if let url = (group?[GroupKey.avatar] as? CKAsset)?.fileURL, let data = try? Data(contentsOf: url) {
@@ -114,7 +118,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
             preview.bottomAnchor.constraint(equalTo: tile.bottomAnchor),
             preview.heightAnchor.constraint(equalToConstant: 136),
             preview.widthAnchor.constraint(equalTo: preview.heightAnchor),
-            previewName.bottomAnchor.constraint(equalTo: preview.bottomAnchor, constant: -13),
+            previewName.bottomAnchor.constraint(equalTo: preview.bottomAnchor, constant: -7),
             previewName.leadingAnchor.constraint(equalTo: preview.leadingAnchor, constant: 10),
             previewName.trailingAnchor.constraint(equalTo: preview.trailingAnchor, constant: -10)
         ])
@@ -154,9 +158,19 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
             self?.emojiField.becomeFirstResponder()
         }, for: .touchUpInside)
         photoButton.addAction(UIAction { [weak self] _ in self?.pickPhoto() }, for: .touchUpInside)
-        let sources = row([emojiButton, photoButton], spacing: 12)
+        membersButton.accessibilityLabel = "Members"
+        membersButton.accessibilityHint = "Show up to 16 other members using their profile photos or initials."
+        membersButton.addAction(UIAction { [weak self] _ in self?.choose(.members) }, for: .touchUpInside)
+        let sources = row([emojiButton, photoButton, membersButton], spacing: 8)
         stack.addArrangedSubview(sources)
-        stack.setCustomSpacing(28, after: sources)
+        membersHint.font = .preferredFont(forTextStyle: .footnote)
+        membersHint.adjustsFontForContentSizeCategory = true
+        membersHint.textColor = .secondaryLabel
+        membersHint.textAlignment = .center
+        membersHint.numberOfLines = 0
+        membersHint.text = "Each person sees the other members’ photos or initials."
+        stack.addArrangedSubview(membersHint)
+        stack.setCustomSpacing(24, after: membersHint)
 
         stack.addArrangedSubview(heading("Symbols"))
         for (symbol, label) in GroupIcon.symbols {
@@ -174,7 +188,9 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         stack.addArrangedSubview(secondRow)
         stack.setCustomSpacing(28, after: secondRow)
 
-        stack.addArrangedSubview(heading("Background"))
+        backgroundOptions.axis = .vertical
+        backgroundOptions.spacing = 14
+        backgroundOptions.addArrangedSubview(heading("Background"))
         for tint in GroupIcon.Tint.allCases {
             let button = UIButton()
             button.tintColor = tint.color
@@ -189,7 +205,8 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
             }, for: .touchUpInside)
             colorButtons.append(button)
         }
-        stack.addArrangedSubview(row(colorButtons, spacing: 0))
+        backgroundOptions.addArrangedSubview(row(colorButtons, spacing: 0))
+        stack.addArrangedSubview(backgroundOptions)
         refresh()
     }
 
@@ -217,23 +234,39 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
 
     private func refresh() {
         updateName()
-        preview.image = icon?.image() ?? photo
+        let showsMembers = icon?.mark == .members
+        membersHint.isHidden = !showsMembers
+        if showsMembers {
+            preview.showMembers(of: group)
+        } else {
+            preview.reset()
+            preview.image = icon?.image() ?? photo
+        }
+        backgroundOptions.isHidden = showsMembers || icon == nil
         for (button, symbol) in zip(symbolButtons, GroupIcon.symbols) {
             button.isSelected = icon?.mark == .symbol(symbol.0)
             button.backgroundColor = button.isSelected ? selectedTint.color : .secondarySystemGroupedBackground
             button.tintColor = button.isSelected ? .white : .label
         }
         for (button, tint) in zip(colorButtons, GroupIcon.Tint.allCases) {
-            button.isEnabled = icon != nil
+            button.isEnabled = !backgroundOptions.isHidden
             button.isSelected = icon?.tint == tint
         }
         func configure(_ button: UIButton, _ title: String, _ symbol: String, _ selected: Bool) {
             var config: UIButton.Configuration = selected ? .prominentGlass() : .glass()
             config.title = title
             config.image = UIImage(systemName: symbol)
-            config.imagePadding = 7
+            config.imagePlacement = .top
+            config.imagePadding = 5
+            config.cornerStyle = .large
+            config.contentInsets = .init(top: 10, leading: 4, bottom: 10, trailing: 4)
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var attributes = attributes
+                attributes.font = .preferredFont(forTextStyle: .subheadline)
+                return attributes
+            }
             config.baseForegroundColor = selected ? .white : .label
-            if selected { config.baseBackgroundColor = selectedTint.color }
+            if selected { config.baseBackgroundColor = button === membersButton ? .systemBlue : selectedTint.color }
             button.configuration = config
             button.isSelected = selected
         }
@@ -245,12 +278,13 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
             emojiButton.accessibilityValue = nil
         }
         configure(photoButton, "Photo", "photo", icon == nil)
+        configure(membersButton, "Members", "person.3.fill", showsMembers)
     }
 
     private func choose(_ mark: GroupIcon.Mark) {
         view.endEditing(true)
         Haptics.play(.selection)
-        icon = GroupIcon(mark: mark, tint: selectedTint)
+        icon = GroupIcon(mark: mark, tint: mark == .members ? .blue : selectedTint)
         changedPhoto = false
         if UIAccessibility.isReduceMotionEnabled {
             refresh()

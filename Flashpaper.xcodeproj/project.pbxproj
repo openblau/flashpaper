@@ -114,6 +114,7 @@
 		ED82F26C2468DF64005070E7 /* MyGroupsDiffableDataSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2012468DF64005070E7 /* MyGroupsDiffableDataSource.swift */; };
 		ED82F26D2468DF64005070E7 /* GroupEditorViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2032468DF64005070E7 /* GroupEditorViewController.swift */; };
 		ED82F26E2468DF64005070E7 /* GroupIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2042468DF64005070E7 /* GroupIcon.swift */; };
+		A2C9BB2A37E349B48E0FF13F /* GroupMemberGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2C9BB2A37E349B48E0FF140 /* GroupMemberGrid.swift */; };
 		BB2026000000000000000005 /* ProximityPairingViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB2026000000000000000004 /* ProximityPairingViewController.swift */; };
 		ED82F26F2468DF64005070E7 /* DeleteGroupViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2052468DF64005070E7 /* DeleteGroupViewController.swift */; };
 		ED82F2702468DF64005070E7 /* MyGroupsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F2062468DF64005070E7 /* MyGroupsViewController.swift */; };
@@ -252,6 +253,7 @@
 		ED82F2012468DF64005070E7 /* MyGroupsDiffableDataSource.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MyGroupsDiffableDataSource.swift; sourceTree = "<group>"; };
 		ED82F2032468DF64005070E7 /* GroupEditorViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = GroupEditorViewController.swift; sourceTree = "<group>"; };
 		ED82F2042468DF64005070E7 /* GroupIcon.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = GroupIcon.swift; sourceTree = "<group>"; };
+		A2C9BB2A37E349B48E0FF140 /* GroupMemberGrid.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = GroupMemberGrid.swift; sourceTree = "<group>"; };
 		BB2026000000000000000004 /* ProximityPairingViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProximityPairingViewController.swift; sourceTree = "<group>"; };
 		ED82F2052468DF64005070E7 /* DeleteGroupViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DeleteGroupViewController.swift; sourceTree = "<group>"; };
 		ED82F2062468DF64005070E7 /* MyGroupsViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MyGroupsViewController.swift; sourceTree = "<group>"; };
@@ -717,6 +719,7 @@
 			children = (
 				ED82F2032468DF64005070E7 /* GroupEditorViewController.swift */,
 				ED82F2042468DF64005070E7 /* GroupIcon.swift */,
+				A2C9BB2A37E349B48E0FF140 /* GroupMemberGrid.swift */,
 				ED82F2052468DF64005070E7 /* DeleteGroupViewController.swift */,
 				BB2026000000000000000004 /* ProximityPairingViewController.swift */,
 			);
@@ -909,6 +912,7 @@
 				AF76DDC069A94D1C8D04A2DF /* PlaybackCardStack.swift in Sources */,
 				ED82F25F2468DF64005070E7 /* PlayerLooper.swift in Sources */,
 				ED82F26E2468DF64005070E7 /* GroupIcon.swift in Sources */,
+				A2C9BB2A37E349B48E0FF13F /* GroupMemberGrid.swift in Sources */,
 				ED82F2152468DF64005070E7 /* Aliases.swift in Sources */,
 				ED82F2192468DF64005070E7 /* CKContainer+Messages.swift in Sources */,
 				D9C74C1B9CC043768FC7C9D0 /* VideoEnvelope.swift in Sources */,

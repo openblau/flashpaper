@@ -2458,6 +2458,115 @@ struct CameraFlipAnimationTests {
 
 @Suite("Group icons")
 struct GroupIconTests {
+    @Test func memberTilesFillRowsInOrderAndLeaveUnusedSlotsEmpty() throws {
+        let red = makeSolidImage(size: CGSize(width: 6, height: 4), color: .red)
+        let green = makeSolidImage(size: CGSize(width: 4, height: 6), color: .green)
+        let pixel = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let bytes = try #require(pixel.data).assumingMemoryBound(to: UInt8.self)
+        for (count, side) in [(1, 1), (2, 2), (3, 2), (4, 2), (5, 3), (6, 3), (9, 3), (10, 4), (16, 4)] {
+            #expect(GroupMemberGrid.columns(for: count) == side)
+            let people = (0..<count).map { GroupMemberGrid.Portrait(photo: $0.isMultiple(of: 2) ? red : green) }
+            let image = try #require(GroupIcon(mark: .members).image(members: people).cgImage)
+            let width = CGFloat(image.width) / CGFloat(side)
+            let height = side == 1 ? width : width * 0.77
+            for slot in 0..<(side * side) {
+                let center = CGRect(x: (CGFloat(slot % side) + 0.5) * width,
+                                    y: (CGFloat(slot / side) + 0.5) * height, width: 1, height: 1)
+                let sample = try #require(image.cropping(to: center))
+                pixel.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                if slot < count {
+                    #expect(bytes[slot % 2] > 220, "Missing portrait in slot \(slot) of \(count)")
+                } else {
+                    #expect(bytes[0] < 80 && bytes[1] < 80 && bytes[2] < 80)
+                }
+            }
+        }
+    }
+
+    @Test func memberGridSizesUseOnlyTheOtherPeopleInTheGroup() {
+        let members = (0..<18).map { index in
+            GroupMemberGrid.Member(id: CKRecord.ID(recordName: "person-\(index)"),
+                                   isOwner: index == 0, accepted: true, name: nil)
+        }
+        for (count, side) in [(1, 1), (2, 1), (3, 2), (5, 2), (6, 3), (10, 3), (11, 4), (16, 4), (17, 4), (18, 4)] {
+            let group = Array(members.prefix(count))
+            for viewer in group.compactMap(\.id) {
+                let visible = GroupMemberGrid.roster(group, excluding: viewer)
+                #expect(!visible.contains { $0.id == viewer })
+                #expect(visible.count == min(count - 1, 16))
+                #expect(GroupMemberGrid.columns(for: visible.count) == side)
+            }
+        }
+    }
+
+    @Test func memberRosterKeepsOwnerFirstAndSkipsPendingAndDuplicateParticipants() {
+        func member(_ name: String, owner: Bool = false, accepted: Bool = true) -> GroupMemberGrid.Member {
+            .init(id: CKRecord.ID(recordName: name), isOwner: owner, accepted: accepted, name: name)
+        }
+        let people = [member("b"), member("z", owner: true, accepted: false), member("a"),
+                      member("b"), member("invited", accepted: false), member(CKCurrentUserDefaultName)]
+        let viewer = CKRecord.ID(recordName: "b")
+        #expect(GroupMemberGrid.roster(people, excluding: viewer).map(\.name) == ["z", "a"])
+        let other = CKRecord.ID(recordName: "a")
+        #expect(GroupMemberGrid.roster(people.reversed(), excluding: other).map(\.name) == ["z", "b"])
+    }
+
+    @Test func memberPortraitUsesProfileAssetWithNameAndAnonymousFallbacks() throws {
+        let alias = CKRecord(recordType: .userAlias)
+        alias[UserAliasKey.name] = "Alex Lee"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let photo = makeSolidImage(size: CGSize(width: 8, height: 8), color: .red)
+        try #require(photo.pngData()).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        alias[UserAliasKey.avatar] = CKAsset(fileURL: url)
+        let portrait = GroupMemberGrid.Portrait(alias: alias, fallback: "Alex")
+        #expect(portrait.name == "Alex Lee")
+        #expect(portrait.photo?.size == photo.size)
+        alias[UserAliasKey.avatar] = nil
+        alias[UserAliasKey.name] = ProfileName.placeholder
+        let fallback = GroupMemberGrid.Portrait(alias: alias, fallback: "Alex")
+        #expect(fallback.name == "Alex" && fallback.photo == nil)
+        let anonymous = GroupMemberGrid.Portrait(alias: nil)
+        #expect(anonymous.name == nil && anonymous.photo == nil)
+    }
+
+    @Test @MainActor func membersModeReopensInEditorAndClearsReusedGroupTiles() throws {
+        let icon = GroupIcon(mark: .members)
+        let data = try icon.pngData()
+        #expect(GroupIcon.read(from: data) == icon)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try data.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Friends"
+        group[GroupKey.avatar] = CKAsset(fileURL: url)
+        let editor = GroupEditorViewController(group: group)
+        editor.loadViewIfNeeded()
+        let members = try #require(editor.view.descendant(UIButton.self, label: "Members"))
+        let symbol = try #require(editor.view.descendant(UIButton.self, label: "Friends"))
+        let tint = try #require(editor.view.descendant(UIButton.self, label: "Rose"))
+        #expect(members.isSelected && !tint.isEnabled)
+        symbol.sendActions(for: .touchUpInside)
+        #expect(symbol.isSelected && !members.isSelected && tint.isEnabled)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == true)
+        members.sendActions(for: .touchUpInside)
+        #expect(members.isSelected && !symbol.isSelected && !tint.isEnabled)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+
+        let camera = ContactCollectionViewCell(frame: .zero)
+        let menu = MyGroupCollectionViewCell(frame: .zero)
+        camera.configure(record: group)
+        menu.configure(record: group)
+        for cell: UICollectionViewCell in [camera, menu] {
+            let avatar = try #require(cell.descendant(GroupAvatarView.self))
+            #expect(avatar.image != nil)
+            cell.prepareForReuse()
+            #expect(avatar.image == nil)
+        }
+    }
+
     @Test func `the ten group symbols are available and editable after saving`() throws {
         #expect(GroupIcon.symbols.count == 10)
         #expect(Set(GroupIcon.symbols.map(\.0)).count == 10)
