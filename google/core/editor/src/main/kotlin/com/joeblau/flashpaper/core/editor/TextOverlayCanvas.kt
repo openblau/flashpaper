@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
@@ -42,6 +43,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
@@ -52,11 +54,15 @@ import androidx.compose.ui.platform.TextToolbar
 import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -81,6 +87,35 @@ private object SuppressingTextToolbar : TextToolbar {
     ) = Unit
 
     override fun hide() = Unit
+}
+
+/**
+ * Reconciles synchronous IME edits in [BasicTextField] with asynchronous [StateFlow] updates so
+ * fast or bilingual IME composition is never clobbered by stale echoes, while genuine external
+ * updates (Clear edits, Lock restore) synchronize immediately.
+ */
+internal class CaptionTextSyncBuffer(initialText: String) {
+    private var lastObservedExternal: String = initialText
+    private val pendingDispatched = ArrayDeque<String>()
+
+    fun recordLocalEdit(text: String) {
+        pendingDispatched.addLast(text)
+        if (pendingDispatched.size > 64) {
+            pendingDispatched.removeFirst()
+        }
+    }
+
+    fun reconcileExternal(externalText: String, currentLocalText: String): String? {
+        if (externalText == lastObservedExternal) return null
+        lastObservedExternal = externalText
+        val idx = pendingDispatched.lastIndexOf(externalText)
+        if (idx >= 0) {
+            repeat(idx + 1) { pendingDispatched.removeFirst() }
+            return null
+        }
+        pendingDispatched.clear()
+        return if (externalText != currentLocalText) externalText else null
+    }
 }
 
 /**
@@ -145,7 +180,7 @@ fun TextOverlayCanvas(
         Modifier
             .pointerInput(Unit) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     var zoom = 1f
                     var rotation = 0f
                     var pan = Offset.Zero
@@ -155,7 +190,7 @@ fun TextOverlayCanvas(
 
                     try {
                         do {
-                            val event = awaitPointerEvent()
+                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                             val canceled = event.changes.any { it.isConsumed }
                             if (canceled) break
 
@@ -261,6 +296,7 @@ fun TextOverlayCanvas(
                 scaleY = effectiveScale
                 rotationZ = effectiveRot
             }
+            .then(if (maxLines == Int.MAX_VALUE) Modifier.wrapContentHeight(unbounded = true) else Modifier)
             .widthIn(
                 min = TextOverlayState.MIN_BOX_WIDTH_DP.dp,
                 max = maxTextBoxWidthDp.dp,
@@ -271,6 +307,26 @@ fun TextOverlayCanvas(
         if (isEditingText) {
             val focusRequester = remember { FocusRequester() }
             val keyboardController = LocalSoftwareKeyboardController.current
+            val textMeasurer = rememberTextMeasurer()
+            val syncBuffer = remember { CaptionTextSyncBuffer(state.text) }
+            var textFieldValue by remember {
+                mutableStateOf(
+                    TextFieldValue(
+                        text = state.text,
+                        selection = TextRange(state.text.length),
+                    ),
+                )
+            }
+            val externalUpdate = syncBuffer.reconcileExternal(state.text, textFieldValue.text)
+            if (externalUpdate != null) {
+                textFieldValue = TextFieldValue(
+                    text = externalUpdate,
+                    selection = TextRange(externalUpdate.length),
+                )
+            }
+            val innerMaxWidthPx = with(density) {
+                ((maxTextBoxWidthDp - 16f).coerceAtLeast(1f)).dp.roundToPx()
+            }.coerceAtLeast(1)
 
             LaunchedEffect(Unit) {
                 focusRequester.requestFocus()
@@ -279,10 +335,23 @@ fun TextOverlayCanvas(
 
             CompositionLocalProvider(LocalTextToolbar provides SuppressingTextToolbar) {
                 BasicTextField(
-                    value = state.text,
+                    value = textFieldValue,
                     onValueChange = { proposed ->
-                        if (maxLines == Int.MAX_VALUE || proposed.count { it == '\n' } < maxLines) {
-                            onTextChanged(proposed)
+                        val textChanged = proposed.text != textFieldValue.text
+                        if (textChanged && maxLines != Int.MAX_VALUE && proposed.text.length > textFieldValue.text.length) {
+                            if (proposed.text.count { it == '\n' } >= maxLines) return@BasicTextField
+                            val probe = if (proposed.text.endsWith('\n')) "${proposed.text} " else proposed.text
+                            val measured = textMeasurer.measure(
+                                text = probe,
+                                style = captionTextStyle,
+                                constraints = Constraints(maxWidth = innerMaxWidthPx),
+                            )
+                            if (measured.lineCount > maxLines) return@BasicTextField
+                        }
+                        textFieldValue = proposed
+                        if (textChanged) {
+                            syncBuffer.recordLocalEdit(proposed.text)
+                            onTextChanged(proposed.text)
                         }
                     },
                     textStyle = captionTextStyle,
@@ -377,7 +446,7 @@ fun renderTextOntoCanvas(
         )
     }
 
-    val maxBoxWidthPx = (TextOverlayState.maxBoxWidthDp(safeRefWidth) * pxPerDp)
+    val maxBoxWidthPx = ((TextOverlayState.maxBoxWidthDp(safeRefWidth) - 16f).coerceAtLeast(1f) * pxPerDp)
         .roundToInt()
         .coerceIn(1, widthPx)
 

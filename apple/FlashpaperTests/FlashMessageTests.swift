@@ -11,7 +11,7 @@ import UIKit
 @testable import Flashpaper
 
 @MainActor
-@Suite("Flashpaper in Messages", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+@Suite("Flashpaper in Messages", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 struct FlashMessageTests {
     @Test func embeddedExtension() throws {
         let plugins = try #require(Bundle.main.builtInPlugInsURL)
@@ -145,6 +145,30 @@ struct FlashMessageTests {
         host.willBecomeActive(with: host.chat)
         #expect(editor.watermark == nil)
         #expect(caption.text.isEmpty && music.selection == nil)
+    }
+
+    @Test func captionAllowsFourWrappedLinesAndRejectsFifthNewline() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = FlashCamera()
+        window.addSubview(camera)
+        defer { window.isHidden = true }
+        camera.frame = CGRect(x: 0, y: 0, width: 402, height: 810)
+        camera.setExpanded(true)
+        camera.observePreview(Just(true))
+        camera.layoutIfNeeded()
+
+        let editor = camera.editor
+        editor.show(.keyboard)
+        camera.layoutIfNeeded()
+        let caption = try #require(editor.descendant(TextOverlayView.self))
+        caption.text = "Line 1\nLine 2\nLine 3"
+        let fourth = editor.textView(caption, shouldChangeTextIn: NSRange(location: (caption.text as NSString).length, length: 0), replacementText: "\n")
+        #expect(fourth)
+        caption.text = "Line 1\nLine 2\nLine 3\nLine 4"
+        let fifth = editor.textView(caption, shouldChangeTextIn: NSRange(location: (caption.text as NSString).length, length: 0), replacementText: "\n")
+        #expect(!fifth)
+        #expect(caption.contentOffset == .zero)
     }
 
     @Test(arguments: [CGSize(width: 402, height: 810), CGSize(width: 420, height: 850)])
@@ -483,7 +507,10 @@ private final class MessageHost: MessagesViewController {
     }
 
     func waitForDraft() async throws {
-        for _ in 0..<100 where !dismissed { try await Task.sleep(for: .milliseconds(10)) }
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !dismissed, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         try #require(dismissed)
     }
 }

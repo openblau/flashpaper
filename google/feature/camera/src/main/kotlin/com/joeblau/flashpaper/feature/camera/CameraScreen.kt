@@ -31,6 +31,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -52,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -65,6 +68,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -166,6 +170,7 @@ fun CameraScreen(
 
     var rootOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var previewRectInRoot by remember { mutableStateOf(FlightRect.ZERO) }
+    var gridHeightPx by remember { mutableIntStateOf(0) }
     // Plain non-snapshot HashMap so HorizontalPager scrolling never triggers per-frame
     // snapshot writes or CameraScreen recompositions.
     val tileRectsInRoot = remember { HashMap<String, FlightRect>() }
@@ -299,7 +304,8 @@ fun CameraScreen(
                 )
             }
 
-            // Bottom 4x2 paginated group shutter tile grid (hidden while editing)
+            // Bottom 4x2 paginated group shutter tile grid (hidden while editing,
+            // reserving its slot so the preview and caption never jump when toggling the keyboard)
             if (!uiState.editState.isEditing) {
                 val previewWidthPx = previewRectInRoot.width.roundToInt().coerceAtLeast(1080)
                 val previewHeightPx = previewRectInRoot.height.roundToInt().coerceAtLeast(1920)
@@ -358,7 +364,22 @@ fun CameraScreen(
                             onOpenMenu()
                         }
                     },
-                    modifier = Modifier.navigationBarsPadding(),
+                    modifier = Modifier
+                        .onSizeChanged { if (it.height > 0) gridHeightPx = it.height }
+                        .navigationBarsPadding(),
+                )
+            } else if (gridHeightPx > 0) {
+                Spacer(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(with(density) { gridHeightPx.toDp() }),
+                )
+            } else {
+                Spacer(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .aspectRatio(CameraTileGestureConfig.GRID_ASPECT_RATIO),
                 )
             }
         }

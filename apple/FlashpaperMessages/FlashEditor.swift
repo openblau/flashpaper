@@ -189,11 +189,12 @@ final class FlashEditor: UIView, UITextViewDelegate {
         guard mode == .keyboard, let font = textView.font, let range = Range(range, in: textView.text) else { return false }
         let proposed = textView.text.replacingCharacters(in: range, with: text)
         guard !text.isEmpty else { return true }
-        let box = (proposed as NSString).boundingRect(with: CGSize(width: max(1, caption.bounds.width - 10),
+        let measured = proposed.hasSuffix("\n") ? proposed + " " : proposed
+        let box = (measured as NSString).boundingRect(with: CGSize(width: max(1, caption.bounds.width - 10),
                                                                    height: .greatestFiniteMagnitude),
-                                                      options: .usesLineFragmentOrigin,
+                                                      options: [.usesLineFragmentOrigin, .usesFontLeading],
                                                       attributes: [.font: font], context: nil)
-        return box.height <= font.lineHeight * 4
+        return box.height <= font.lineHeight * 4.25
     }
 
     func reset() {

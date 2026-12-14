@@ -40,6 +40,13 @@ final class TextOverlayView: UITextView {
         false
     }
 
+    // Keep non-scrolling captions anchored at the origin so UIKit cannot
+    // nudge contentOffset and clip top lines before Auto Layout grows height.
+    override var contentOffset: CGPoint {
+        get { super.contentOffset }
+        set { super.contentOffset = isScrollEnabled ? newValue : .zero }
+    }
+
     override func point(inside _: CGPoint, with _: UIEvent?) -> Bool {
         false
     }

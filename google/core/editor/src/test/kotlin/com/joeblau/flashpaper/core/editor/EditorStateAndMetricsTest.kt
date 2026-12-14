@@ -573,4 +573,31 @@ class EditorStateAndMetricsTest {
         assertNull(renderTextToBitmap(TextOverlayState(text = "Hello"), 1080, 0))
         assertNull(renderWatermarkToBitmap(CameraEditState(), 1080, 1920))
     }
+
+    @Test
+    fun captionTextSyncBufferIgnoresDelayedEchoesAndAppliesExternalUpdates() {
+        val buffer = CaptionTextSyncBuffer(initialText = "I have")
+
+        // Fast typing ahead of asynchronous StateFlow delivery
+        buffer.recordLocalEdit("I have been")
+        buffer.recordLocalEdit("I have been slacking")
+        buffer.recordLocalEdit("I have been slacking on running")
+
+        // Stale intermediate echo from StateFlow must NOT revert local IME text
+        assertNull(buffer.reconcileExternal("I have been", currentLocalText = "I have been slacking on running"))
+        assertNull(buffer.reconcileExternal("I have been slacking on running", currentLocalText = "I have been slacking on running"))
+
+        // Duplicate identical external emission is a no-op
+        assertNull(buffer.reconcileExternal("I have been slacking on running", currentLocalText = "I have been slacking on running"))
+
+        // Genuine external mutation (Clear button -> "") must synchronize immediately
+        assertEquals("", buffer.reconcileExternal("", currentLocalText = "I have been slacking on running"))
+
+        // Backspace-and-retype cycle followed by external Clear must still synchronize
+        buffer.recordLocalEdit("a")
+        buffer.recordLocalEdit("")
+        buffer.recordLocalEdit("a")
+        assertNull(buffer.reconcileExternal("a", currentLocalText = "a"))
+        assertEquals("", buffer.reconcileExternal("", currentLocalText = "a"))
+    }
 }

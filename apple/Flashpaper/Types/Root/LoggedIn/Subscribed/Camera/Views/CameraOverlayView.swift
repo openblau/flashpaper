@@ -92,9 +92,30 @@ final class CameraOverlayView: UIView {
         return r
     }()
 
+    private final class PassThroughTransformView: UIView {
+        override func point(inside _: CGPoint, with _: UIEvent?) -> Bool {
+            false
+        }
+    }
+
+    private static let minTextScale: CGFloat = 0.4
+    private static let maxTextScale: CGFloat = 4.0
+
+    // Keep pinch/rotate/pan transforms off UITextView itself: UIKit sizes
+    // TextKit 2's textContainer from frame.size, which shrinks or skews when
+    // the text view has a non-identity transform.
+    private let annotationTransformContainer: UIView = {
+        let view = PassThroughTransformView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.clipsToBounds = false
+        return view
+    }()
     private let annotationTextView = TextOverlayView()
     private var annotationTextViewWidth: NSLayoutConstraint!
     private var annotationTextViewHeight: NSLayoutConstraint!
+    private var lastLayoutWidth: CGFloat = 0
     private let recordingProgressView = RecordProgressView()
     private var measuredKeyboard: CGSize?
 
@@ -138,15 +159,29 @@ final class CameraOverlayView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if annotationTextView.text.isEmpty, bounds.width > 0 {
-            annotationTextViewWidth.constant = max(120, bounds.width - 32)
+        guard bounds.width > 0, bounds.width != lastLayoutWidth else { return }
+        lastLayoutWidth = bounds.width
+        updateAnnotationTextSize()
+    }
+
+    private func updateAnnotationTextSize() {
+        let availableWidth = bounds.width > 0 ? bounds.width : 352
+        let maxWidth = max(160, availableWidth - 32)
+        if annotationTextView.text.isEmpty {
+            annotationTextViewWidth.constant = max(120, availableWidth - 32)
+            annotationTextViewHeight.constant = 60
+            return
         }
+        let fittingSize = annotationTextView.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
+        annotationTextViewWidth.constant = max(120, min(maxWidth, ceil(fittingSize.width) + 16))
+        annotationTextViewHeight.constant = max(60, ceil(fittingSize.height) + 8)
     }
 
     // MARK: - Watermark Snapshot
 
     func captureWatermarkImage() -> UIImage? {
         guard !isWatermarkClean() else { return nil }
+        updateAnnotationTextSize()
         watermarkContainerView.layoutIfNeeded()
         let bounds = watermarkContainerView.bounds
         guard !bounds.isEmpty else { return nil }
@@ -159,10 +194,12 @@ final class CameraOverlayView: UIView {
                 }
             }
             if !annotationTextView.text.isEmpty {
-                context.cgContext.translateBy(x: annotationTextView.center.x, y: annotationTextView.center.y)
-                context.cgContext.concatenate(annotationTextView.transform)
-                context.cgContext.translateBy(x: -annotationTextView.bounds.midX, y: -annotationTextView.bounds.midY)
-                annotationTextView.layer.render(in: context.cgContext)
+                context.cgContext.saveGState()
+                context.cgContext.translateBy(x: annotationTransformContainer.center.x, y: annotationTransformContainer.center.y)
+                context.cgContext.concatenate(annotationTransformContainer.transform)
+                context.cgContext.translateBy(x: -annotationTransformContainer.bounds.midX, y: -annotationTransformContainer.bounds.midY)
+                annotationTransformContainer.layer.render(in: context.cgContext)
+                context.cgContext.restoreGState()
             }
         }
     }
@@ -191,7 +228,11 @@ final class CameraOverlayView: UIView {
     @objc func zoomTextAction(_ gesture: UIPinchGestureRecognizer) {
         switch gesture.state {
         case .began, .changed:
-            annotationTextView.transform = annotationTextView.transform.scaledBy(x: gesture.scale, y: gesture.scale)
+            let currentScale = hypot(annotationTransformContainer.transform.a, annotationTransformContainer.transform.b)
+            guard currentScale > 0, gesture.scale > 0 else { return }
+            let targetScale = min(Self.maxTextScale, max(Self.minTextScale, currentScale * gesture.scale))
+            let factor = targetScale / currentScale
+            annotationTransformContainer.transform = annotationTransformContainer.transform.scaledBy(x: factor, y: factor)
             gesture.scale = 1.0
         default:
             break
@@ -201,7 +242,7 @@ final class CameraOverlayView: UIView {
     @objc func rotateTextAction(_ gesture: UIRotationGestureRecognizer) {
         switch gesture.state {
         case .began, .changed:
-            annotationTextView.transform = annotationTextView.transform.rotated(by: gesture.rotation)
+            annotationTransformContainer.transform = annotationTransformContainer.transform.rotated(by: gesture.rotation)
             gesture.rotation = 0
         default:
             break
@@ -211,9 +252,9 @@ final class CameraOverlayView: UIView {
     @objc func panTextAction(_ gesture: UIPanGestureRecognizer) {
         switch gesture.state {
         case .began, .changed:
-            let point = gesture.translation(in: annotationTextView)
-            annotationTextView.transform = annotationTextView.transform.translatedBy(x: point.x, y: point.y)
-            gesture.setTranslation(.zero, in: annotationTextView)
+            let point = gesture.translation(in: annotationTransformContainer)
+            annotationTransformContainer.transform = annotationTransformContainer.transform.translatedBy(x: point.x, y: point.y)
+            gesture.setTranslation(.zero, in: annotationTransformContainer)
         default:
             break
         }
@@ -329,7 +370,7 @@ final class CameraOverlayView: UIView {
     func prepareCapture(for group: CKRecord?) -> (sensors: CaptureSensors, watermark: UIImage?) {
         let (key, snapshot) = sensors.snapshot(for: group)
         if let owner = displayedKey, owner != key, let previous = retained[owner],
-           previous.text == annotationTextView.text, previous.transform == annotationTextView.transform,
+           previous.text == annotationTextView.text, previous.transform == annotationTransformContainer.transform,
            previous.drawing == canvasView.drawing {
             resetWatermark()
         }
@@ -337,14 +378,15 @@ final class CameraOverlayView: UIView {
         if let key, snapshot.keepsEdits {
             if isWatermarkClean(), let edits = retained[key] {
                 annotationTextView.text = edits.text
-                annotationTextView.transform = edits.transform
+                annotationTransformContainer.transform = edits.transform
                 annotationTextViewWidth.constant = edits.size.width
                 annotationTextViewHeight.constant = edits.size.height
+                updateAnnotationTextSize()
                 canvasView.drawing = edits.drawing
                 updateEditorButtons()
             }
             if !isWatermarkClean() {
-                retained[key] = Edits(text: annotationTextView.text, transform: annotationTextView.transform,
+                retained[key] = Edits(text: annotationTextView.text, transform: annotationTransformContainer.transform,
                                       size: CGSize(width: annotationTextViewWidth.constant, height: annotationTextViewHeight.constant),
                                       drawing: canvasView.drawing)
                 displayedKey = key
@@ -362,12 +404,9 @@ final class CameraOverlayView: UIView {
 
     private func resetWatermark() {
         cachedWatermark = nil
-        annotationTextView.transform = .identity
+        annotationTransformContainer.transform = .identity
         annotationTextView.text = ""
-        annotationTextViewHeight.constant = 60
-        if bounds.width > 0 {
-            annotationTextViewWidth.constant = max(120, bounds.width - 32)
-        }
+        updateAnnotationTextSize()
         canvasView.drawing = PKDrawing()
         canvasView.undoManager?.removeAllActions(withTarget: canvasView)
         updateEditorButtons()
@@ -419,13 +458,21 @@ extension CameraOverlayView: ViewBootstrappable {
         canvasView.leadingAnchor.constraint(equalTo: watermarkContainerView.leadingAnchor).isActive = true
         canvasView.trailingAnchor.constraint(equalTo: watermarkContainerView.trailingAnchor).isActive = true
 
-        watermarkContainerView.addSubview(annotationTextView)
-        annotationTextView.centerXAnchor.constraint(equalTo: watermarkContainerView.centerXAnchor).isActive = true
-        annotationTextView.centerYAnchor.constraint(equalTo: watermarkContainerView.centerYAnchor).isActive = true
-        annotationTextViewWidth = annotationTextView.widthAnchor.constraint(equalToConstant: 320)
+        watermarkContainerView.addSubview(annotationTransformContainer)
+        annotationTransformContainer.centerXAnchor.constraint(equalTo: watermarkContainerView.centerXAnchor).isActive = true
+        annotationTransformContainer.centerYAnchor.constraint(equalTo: watermarkContainerView.centerYAnchor).isActive = true
+        annotationTextViewWidth = annotationTransformContainer.widthAnchor.constraint(equalToConstant: 320)
         annotationTextViewWidth.isActive = true
-        annotationTextViewHeight = annotationTextView.heightAnchor.constraint(equalToConstant: 60)
+        annotationTextViewHeight = annotationTransformContainer.heightAnchor.constraint(equalToConstant: 60)
         annotationTextViewHeight.isActive = true
+
+        annotationTransformContainer.addSubview(annotationTextView)
+        NSLayoutConstraint.activate([
+            annotationTextView.topAnchor.constraint(equalTo: annotationTransformContainer.topAnchor),
+            annotationTextView.bottomAnchor.constraint(equalTo: annotationTransformContainer.bottomAnchor),
+            annotationTextView.leadingAnchor.constraint(equalTo: annotationTransformContainer.leadingAnchor),
+            annotationTextView.trailingAnchor.constraint(equalTo: annotationTransformContainer.trailingAnchor),
+        ])
 
         CameraProgressLayout.install(recordingProgressView, in: self)
 
@@ -497,10 +544,7 @@ extension CameraOverlayView: PKCanvasViewDelegate {
 
 extension CameraOverlayView: UITextViewDelegate {
     func textViewDidChange(_ textView: UITextView) {
-        let maxWidth = max(160, bounds.width - 32)
-        let fittingSize = textView.sizeThatFits(CGSize(width: maxWidth, height: .greatestFiniteMagnitude))
-        annotationTextViewWidth.constant = max(120, min(maxWidth, fittingSize.width + 16))
-        annotationTextViewHeight.constant = max(60, fittingSize.height + 8)
+        updateAnnotationTextSize()
         updateOverlay()
     }
 

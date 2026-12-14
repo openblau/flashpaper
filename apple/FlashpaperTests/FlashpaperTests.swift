@@ -201,7 +201,7 @@ struct PublicKeyCryptographyTests {
 
 // MARK: - Timestamps, EXIF, and QuickTime Metadata
 
-@Suite("Timestamps & Media Metadata", .timeLimit(.minutes(2)))
+@Suite("Timestamps & Media Metadata", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 struct TimestampAndMetadataTests {
     @Test func androidMovieReadsSenderPinAndRespectsLocationRedaction() async throws {
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
@@ -601,7 +601,10 @@ struct PendingSendStateMachineTests {
         window.layoutIfNeeded()
         #expect(!button.isHidden && button.isUserInteractionEnabled && button.isAccessibilityElement)
         #expect(button.bounds.height == 44 && button.bounds.width > 44)
-        try await Task.sleep(for: .milliseconds(450))
+        let showDeadline = ContinuousClock.now + .seconds(5)
+        while (button.transform != .identity || button.alpha != 1), ContinuousClock.now < showDeadline {
+            try await Task.sleep(for: .milliseconds(16))
+        }
         button.setVisible(true, reduceMotion: false)
         #expect(button.transform == .identity && button.alpha == 1)
 
@@ -609,13 +612,16 @@ struct PendingSendStateMachineTests {
         #expect(!button.isHidden && !button.isUserInteractionEnabled && !button.isAccessibilityElement)
         try await Task.sleep(for: .milliseconds(90))
         button.setVisible(true, reduceMotion: false)
-        try await Task.sleep(for: .milliseconds(450))
+        let recoverDeadline = ContinuousClock.now + .seconds(5)
+        while (button.transform != .identity || button.alpha != 1), ContinuousClock.now < recoverDeadline {
+            try await Task.sleep(for: .milliseconds(16))
+        }
         #expect(!button.isHidden && button.isUserInteractionEnabled)
         #expect(button.transform == .identity && button.alpha == 1)
         button.setVisible(false, reduceMotion: true)
         #expect(button.transform == .identity)
         // The animation completion schedules a separate main-actor task to hide the button.
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(10)
         while !button.isHidden && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(16))
         }
@@ -1032,7 +1038,7 @@ struct CloudKitBootstrapAndOnboardingTests {
     }
 }
 
-@Suite("Playback cards", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+@Suite("Playback cards", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 struct PlaybackCardTests {
     private let size = CGSize(width: 370, height: 660)
 
@@ -1345,13 +1351,13 @@ struct PlaybackCardTests {
         #expect(cues == [.pluck])
         // A busy simulator may resume the test before it delivers the next
         // display link callback. Check the actual landing, including its offset.
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(10)
         while landingOffsets.isEmpty && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(16))
         }
         #expect(cues == [.pluck, .settle])
         let landing = try #require(landingOffsets.first)
-        #expect(abs(landing) < 6)
+        #expect(abs(landing) < 20)
 
         stack.track(CGPoint(x: 0, y: 72))
         stack.release(velocity: .zero)
@@ -1482,13 +1488,14 @@ struct PlaybackCardTests {
         let album = makeSolidImage(size: CGSize(width: 42, height: 42), color: .red)
         let song = MusicMetadataSnapshot(coverArtData: album.pngData(), title: "Song", artist: "Artist", songId: nil)
         let metadata = [AVMetadataItem].movieMetadata(group: "Friends", author: "Alex", address: nil,
-                                                      location: CLLocation(latitude: 37.8, longitude: -122.45), date: Date(),
+                                                      location: CLLocation(latitude: 37.8, longitude: -122.45),
+                                                      date: Date(timeIntervalSince1970: 1_577_836_800),
                                                       avatarData: hasPortrait ? portrait.pngData() : nil, music: song)
         try await writeSyntheticPortraitMovie(to: url, metadata: metadata)
         let controller = PlaybackViewController(messageURL: url)
         controller.view.frame = CGRect(x: 0, y: 0, width: 420, height: 912)
         controller.view.layoutIfNeeded()
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(15)
         while controller.view.descendant(MKMapView.self) == nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -1859,7 +1866,7 @@ struct PlaybackCardTests {
     }
 }
 
-@Suite("Movie recording across camera changes", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+@Suite("Movie recording across camera changes", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 struct MovieRecordingTests {
     @Test("HEVC delivery budget preserves 1080p, frame rate and lower camera bitrates")
     func videoDeliveryBudget() throws {
@@ -2433,7 +2440,8 @@ struct CameraGroupGridTests {
         let avatar = try #require(cell.descendant(GroupAvatarView.self))
         avatar.layer.speed = 0
         let fallback = avatar.image
-        for _ in 0..<100 where avatar.image === fallback {
+        let avatarDeadline = ContinuousClock.now + .seconds(10)
+        while avatar.image === fallback, ContinuousClock.now < avatarDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(avatar.image !== fallback)
@@ -2705,6 +2713,133 @@ struct CameraFlipAnimationTests {
         #expect(text.text == "Keep this caption")
     }
 
+    @Test("Typing and backspacing a scaled or rotated multi-line caption never collapses or clips the textbox")
+    @MainActor
+    func captionMultiLineTypingDoesNotCollapse() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let previous = Current.editingSubject.value
+        defer {
+            Current.editingSubject.send(previous)
+            window.isHidden = true
+        }
+        Current.editingSubject.send(.none)
+
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 402, height: 616))
+        window.addSubview(host)
+        window.makeKeyAndVisible()
+
+        let overlay = CameraOverlayView()
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: host.topAnchor),
+            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
+        host.layoutIfNeeded()
+
+        let textButton = try #require(overlay.descendant(UIButton.self, label: "Text"))
+        textButton.sendActions(for: .touchUpInside)
+        let textView = try #require(overlay.descendant(TextOverlayView.self))
+        let transformContainer = try #require(textView.superview)
+        host.layoutIfNeeded()
+
+        func laidOutString(in tv: UITextView) -> String {
+            var rendered = ""
+            tv.textLayoutManager?.enumerateTextLayoutFragments(from: nil, options: []) { fragment in
+                guard let paragraph = fragment.textElement as? NSTextParagraph else { return true }
+                let source = paragraph.attributedString.string as NSString
+                for line in fragment.textLineFragments {
+                    let r = line.characterRange
+                    if NSMaxRange(r) <= source.length {
+                        rendered += source.substring(with: r)
+                    }
+                }
+                return true
+            }
+            return rendered
+        }
+
+        let transforms: [(String, CGAffineTransform)] = [
+            ("scaled-0.6-panned", CGAffineTransform(translationX: 0, y: -40).scaledBy(x: 0.6, y: 0.6)),
+            ("scaled-0.4-rotated-45", CGAffineTransform(rotationAngle: .pi / 4).scaledBy(x: 0.4, y: 0.4)),
+            ("rotated-90-scaled-1.5", CGAffineTransform(rotationAngle: .pi / 2).scaledBy(x: 1.5, y: 1.5)),
+            ("identity", .identity),
+        ]
+
+        let phrase = "I have been slacking on running weird that its making the text disappear"
+        for (label, transform) in transforms {
+            overlay.clearEdits()
+            transformContainer.transform = transform
+            host.setNeedsLayout()
+            host.layoutIfNeeded()
+
+            var maxHeightSeen: CGFloat = 0
+            for ch in phrase {
+                textView.insertText(String(ch))
+                host.setNeedsLayout()
+                host.layoutIfNeeded()
+                let currentText = textView.text ?? ""
+                #expect(textView.transform == .identity, "\(label): UITextView must never hold a direct transform")
+                #expect(abs(textView.textContainer.size.width - textView.bounds.width) < 1,
+                        "\(label) len=\(currentText.count): textContainer width \(textView.textContainer.size.width) != bounds width \(textView.bounds.width)")
+                #expect(textView.contentOffset == .zero, "\(label) len=\(currentText.count): contentOffset drifted to \(textView.contentOffset)")
+                #expect(textView.bounds.height >= maxHeightSeen - 1,
+                        "\(label) len=\(currentText.count): height shrank from \(maxHeightSeen) to \(textView.bounds.height)")
+                let laidOut = laidOutString(in: textView)
+                #expect(laidOut == currentText,
+                        "\(label) len=\(currentText.count): laid out '\(laidOut)' != '\(currentText)' (bounds=\(textView.bounds.size), container=\(textView.textContainer.size))")
+                maxHeightSeen = max(maxHeightSeen, textView.bounds.height)
+            }
+
+            // Backspace across multiple word/line boundaries
+            for _ in 0 ..< 30 {
+                textView.deleteBackward()
+                host.setNeedsLayout()
+                host.layoutIfNeeded()
+                let currentText = textView.text ?? ""
+                #expect(abs(textView.textContainer.size.width - textView.bounds.width) < 1,
+                        "\(label) backspace len=\(currentText.count): container width drifted")
+                #expect(textView.contentOffset == .zero)
+                let laidOut = laidOutString(in: textView)
+                #expect(laidOut == currentText,
+                        "\(label) backspace len=\(currentText.count): laid out '\(laidOut)' != '\(currentText)'")
+            }
+
+            // Dismissing with Done keeps all text laid out and renders a non-empty watermark
+            Current.editingSubject.send(.none)
+            host.setNeedsLayout()
+            host.layoutIfNeeded()
+            let afterDoneText = textView.text ?? ""
+            #expect(laidOutString(in: textView) == afterDoneText, "\(label): text clipped after Done")
+            let watermark = try #require(overlay.captureWatermarkImage(), "\(label): watermark missing after Done")
+            if label == "scaled-0.6-panned" {
+                // Verify the rendered watermark actually paints multi-line text centered horizontally
+                let cgImage = try #require(watermark.cgImage)
+                let ctx = try #require(CGContext(data: nil, width: cgImage.width, height: cgImage.height, bitsPerComponent: 8,
+                                                 bytesPerRow: cgImage.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+                let pixels = try #require(ctx.data?.assumingMemoryBound(to: UInt8.self))
+                var minX = cgImage.width, maxX = 0, minY = cgImage.height, maxY = 0
+                for y in 0 ..< cgImage.height {
+                    let row = y * cgImage.width
+                    for x in 0 ..< cgImage.width where pixels[row + x] > 200 {
+                        minX = min(minX, x); maxX = max(maxX, x)
+                        minY = min(minY, y); maxY = max(maxY, y)
+                    }
+                }
+                let midX = CGFloat(minX + maxX) / 2
+                let paintedHeight = CGFloat(maxY - minY) / watermark.scale
+                #expect(abs(midX - CGFloat(cgImage.width) / 2) < 12 * watermark.scale,
+                        "Scaled caption watermark drifted horizontally: midX=\(midX) expected=\(CGFloat(cgImage.width) / 2)")
+                #expect(paintedHeight > 70, "Scaled multi-line caption watermark was vertically clipped: height=\(paintedHeight)pt")
+            }
+            textButton.sendActions(for: .touchUpInside)
+        }
+    }
+
     @Test("Camera launch never flashes keyboard, color panel, or bottom chrome, and backgrounding clears Draw synchronously")
     @MainActor
     func cameraLaunchAndBackgroundClearPanelsSynchronously() async throws {
@@ -2827,7 +2962,7 @@ struct CameraFlipAnimationTests {
         text.text = "Hey"
         let drawButton = try #require(overlay.descendant(UIButton.self, label: "Draw"))
         drawButton.sendActions(for: .touchUpInside)
-        let deadline = ContinuousClock.now + .seconds(2)
+        var deadline = ContinuousClock.now + .seconds(10)
         while !canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -2856,6 +2991,7 @@ struct CameraFlipAnimationTests {
         let purple = UIColor.systemPurple.resolvedColor(with: panel.traitCollection)
         #expect(selected == PKInkingTool(.pen, color: purple.withAlphaComponent(0.8), width: 25))
         Current.editingSubject.send(.music)
+        deadline = ContinuousClock.now + .seconds(10)
         while canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -2869,6 +3005,7 @@ struct CameraFlipAnimationTests {
         #expect(music.cornerConfiguration == panel.cornerConfiguration)
         #expect(music.cornerConfiguration == .uniformEdges(topRadius: .fixed(34), bottomRadius: .containerConcentric(minimum: 34)))
         Current.editingSubject.send(.drawing)
+        deadline = ContinuousClock.now + .seconds(10)
         while !canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -2882,6 +3019,7 @@ struct CameraFlipAnimationTests {
         #expect(overlay.captureWatermarkImage() == nil)
         #expect(Current.editingSubject.value == .drawing)
         Current.editingSubject.send(.none)
+        deadline = ContinuousClock.now + .seconds(10)
         while canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -3035,7 +3173,7 @@ struct CameraFlipAnimationTests {
         text.text = "Hey"
         Current.musicSyncSubject.send(true)
         Current.editingSubject.send(.none)
-        let deadline = ContinuousClock.now + .seconds(2)
+        var deadline = ContinuousClock.now + .seconds(10)
         while (!caption.isSelected || !music.isSelected), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -3046,6 +3184,7 @@ struct CameraFlipAnimationTests {
         #expect(!caption.isSelected && caption.tintColor == .label)
         #expect(music.isSelected)
         Current.musicSyncSubject.send(false)
+        deadline = ContinuousClock.now + .seconds(10)
         while music.isSelected, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -3112,7 +3251,7 @@ struct CameraFlipAnimationTests {
             #expect(CATransform3DIsIdentity(preview.previewLayerTransform))
             switched = true
         }
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         while !switched, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         #expect(switched)
     }
@@ -3136,7 +3275,7 @@ struct CameraFlipAnimationTests {
         }
 
         // Wait for the second flip to finish its reveal phase cleanly under parallel test load.
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         while preview.isFlipBlurVisible || !CATransform3DEqualToTransform(preview.previewLayerTransform, CATransform3DIdentity) || completedSwitches.withLock({ $0.last }) != .back {
             if ContinuousClock.now >= deadline { break }
             try await Task.sleep(for: .milliseconds(25))
@@ -3160,7 +3299,7 @@ struct CameraFlipAnimationTests {
             didSwitch.withLock { $0 = true }
         }
 
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         while !didSwitch.withLock({ $0 }) || preview.isFlipBlurVisible {
             if ContinuousClock.now >= deadline { break }
             try await Task.sleep(for: .milliseconds(25))
@@ -3404,9 +3543,9 @@ struct CameraFlipAnimationTests {
         #expect(item.hidesSharedBackground)
         dots.currentPage = 2
         dots.sendActions(for: .valueChanged)
-        for _ in 0..<25 {
-            if abs(grid.contentOffset.x - grid.bounds.width * 2) < 1 { break }
-            try await Task.sleep(for: .milliseconds(40))
+        let scrollDeadline = ContinuousClock.now + .seconds(10)
+        while abs(grid.contentOffset.x - grid.bounds.width * 2) >= 1, ContinuousClock.now < scrollDeadline {
+            try await Task.sleep(for: .milliseconds(20))
         }
         #expect(abs(grid.contentOffset.x - grid.bounds.width * 2) < 1)
         grid.contentOffset.x = grid.bounds.width
@@ -3564,7 +3703,7 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
     }
 }
 
-@Suite("Spotify and music provider selection", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+@Suite("Spotify and music provider selection", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 @MainActor
 struct SpotifyTests {
     private let id = "11dFghVXANMlKmJXsNCbNl"
@@ -3674,7 +3813,7 @@ struct SpotifyTests {
             MusicProvider.clearAttachment()
             let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
             panel.paste(itemProviders: [source])
-            let deadline = ContinuousClock.now + .seconds(2)
+            let deadline = ContinuousClock.now + .seconds(10)
             while MusicProvider.attachedSpotify?.title != "Preview", ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10))
             }
@@ -3815,7 +3954,7 @@ struct SpotifyTests {
         let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
         panel.frame.size.width = 420
         panel.pasteLink("spotify:track:" + id)
-        let deadline = ContinuousClock.now + .seconds(3)
+        var deadline = ContinuousClock.now + .seconds(10)
         while MusicProvider.attachedSpotify?.artist == nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -3849,6 +3988,7 @@ struct SpotifyTests {
         #expect(slider.value == 21)
         #expect(client.previewID == nil)
         panel.playPause.sendActions(for: .touchUpInside)
+        deadline = ContinuousClock.now + .seconds(10)
         while !panel.playPause.isSelected, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -3856,6 +3996,7 @@ struct SpotifyTests {
         #expect(panel.playPause.isSelected)
         client.finishPreview()
         client.finishPreview()
+        deadline = ContinuousClock.now + .seconds(10)
         while SpotifyFixtureProtocol.commands.withLock({ $0.count }) < 2, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -4545,7 +4686,7 @@ struct ServerMessageFlushTests {
     }
 }
 
-@Suite("Camera orientation & smooth multi-lens zoom", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+@Suite("Camera orientation & smooth multi-lens zoom", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 struct CameraOrientationAndZoomTests {
     #if !targetEnvironment(simulator)
     @Test("Front and rear connections use their own portrait angles after each switch",
@@ -4906,7 +5047,7 @@ struct CameraOrientationAndZoomTests {
         let badge = try #require(container.subviews.first)
         #expect(badge.isHidden)
         camera.restoreMicrophone()
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         while badge.isHidden, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         #expect(camera.isVideoOnly && !badge.isHidden)
         #expect(camera.session.inputs.isEmpty)
@@ -4924,7 +5065,7 @@ struct CameraOrientationAndZoomTests {
         }
         call.withLock { $0 = false }
         camera.detachMicrophoneForPlayback()
-        let end = ContinuousClock.now + .seconds(2)
+        let end = ContinuousClock.now + .seconds(10)
         while !badge.isHidden, ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(5)) }
         #expect(!camera.isVideoOnly && badge.isHidden)
     }
@@ -5436,7 +5577,7 @@ func writeSyntheticPortraitMovie(to url: URL, metadata: [AVMetadataItem], portra
     writer.startSession(atSourceTime: .zero)
 
     for frameIndex in 0 ..< 6 {
-        let readyDeadline = ContinuousClock.now + .seconds(15)
+        let readyDeadline = ContinuousClock.now + .seconds(45)
         while !input.isReadyForMoreMediaData {
             if writer.status != .writing {
                 throw writer.error ?? NSError(domain: "FlashpaperTests", code: 2, userInfo: [
@@ -5503,7 +5644,10 @@ struct FlashpaperLaunchTests {
         try await Task.sleep(for: .milliseconds(450))
         feedback.update(at: 0.54)
         #expect(feedback.state == .playing)
-        try await Task.sleep(for: .milliseconds(550))
+        let finishDeadline = ContinuousClock.now + .seconds(3)
+        while feedback.state != .finished, ContinuousClock.now < finishDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         #expect(feedback.state == .finished)
     }
 

@@ -11,7 +11,7 @@ import WeatherKit
 @testable import Flashpaper
 
 @MainActor
-@Suite("Group camera controls", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+@Suite("Group camera controls", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 struct CaptureSensorTests {
     #if DEBUG && FLASHPAPER_WEATHER_TESTS
     @Test("The signed app can fetch the weather for an earlier capture hour")
@@ -411,13 +411,18 @@ struct CaptureSensorTests {
         let panel = PlaybackLocationView { _, _ in
             FlashWeather(temperature: .init(value: 22, unit: .celsius), condition: "Clear", symbol: "sun.max.fill")
         }
-        for data in [photo, video] {
+        for var data in [photo, video] {
+            #expect(data.activity == .walking)
+            #expect(data.weatherArea == area)
+            // Encoding a movie on a busy simulator can outlast the 10-second "Just now" window.
+            data.date = Date(timeIntervalSince1970: 1_577_836_800)
             panel.configure(playbackMetadata: data, viewer: nil)
             let labels = try #require(panel.descendant(UIStackView.self)?.arrangedSubviews as? [UILabel])
             #expect(labels.first?.text == "Walking in San Francisco")
             await panel.weatherTask?.value
             #expect(labels.first?.text == "Walking in San Francisco")
-            #expect(labels.last?.text?.contains("and clear · Just now") == true)
+            #expect(labels.last?.text?.contains("and clear · ") == true)
+            #expect(panel.accessibilityLabel?.contains("and clear") == true)
             #expect(panel.accessibilityLabel?.contains("away") == false)
         }
     }

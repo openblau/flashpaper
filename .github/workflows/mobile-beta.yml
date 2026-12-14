@@ -75,7 +75,7 @@ jobs:
           xcodebuild test -project apple/Flashpaper.xcodeproj -scheme Flashpaper \
             -destination "platform=iOS Simulator,id=$simulator" -configuration Debug \
             -enableCodeCoverage NO -parallel-testing-enabled NO \
-            -test-timeouts-enabled YES -default-test-execution-time-allowance 120
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 180
       - name: Verify release app and Messages extension
         run: ./apple/scripts/testflight.sh verify "$GITHUB_REF_NAME"
 
