@@ -1,0 +1,23 @@
+{
+  "name": "flashpaper-push-trigger",
+  "version": "1.0.0",
+  "description": "Private paired-device routing and group notifications for Flashpaper",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.3.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

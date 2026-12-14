@@ -5,7 +5,7 @@ import CloudKit
 import Combine
 import UIKit
 
-enum GroupMemberGrid {
+nonisolated enum GroupMemberGrid {
     static let capacity = 16
 
     struct Portrait {
@@ -32,7 +32,7 @@ enum GroupMemberGrid {
     }
 
     // The order of CloudKit participants can vary between devices and refreshes.
-    static func roster(_ participants: [Member], excluding viewer: CKRecord.ID) -> [Member] {
+    static func roster(_ participants: [Member], excluding viewer: CKRecord.ID, limit: Int = capacity) -> [Member] {
         var seen = Set<CKRecord.ID>()
         let members = participants.filter {
             ($0.isOwner || $0.accepted) && $0.id != viewer && $0.id?.recordName != CKCurrentUserDefaultName
@@ -43,10 +43,11 @@ enum GroupMemberGrid {
         return Array(members.filter { member in
             guard let id = member.id else { return true }
             return seen.insert(id).inserted
-        }.prefix(capacity))
+        }.prefix(limit))
     }
 
-    static func portraits(for group: CKRecord) async -> [Portrait]? {
+    @concurrent
+    static func portraits(for group: CKRecord, limit: Int = capacity) async -> [Portrait]? {
         guard let shareID = group.share?.recordID else { return [] }
         let container = CKContainer.flashpaper
         guard let viewer = try? await container.resolveUserRecordID(),
@@ -58,11 +59,11 @@ enum GroupMemberGrid {
             guard participant != share.currentUserParticipant,
                   !(group.isOwnedByCurrentUser && participant.role == .owner) else { return nil }
             let identity = participant.userIdentity
-            let name = identity.nameComponents.map { Current.formatter.personName.string(from: $0) }
+            let name = identity.nameComponents?.formatted()
             return Member(id: identity.userRecordID, isOwner: participant.role == .owner,
                           accepted: participant.acceptanceStatus == .accepted, name: name)
         }
-        let people = roster(participants, excluding: viewer)
+        let people = roster(participants, excluding: viewer, limit: limit)
         let aliases = await container.userAliases(for: Set(people.compactMap(\.id)))
         guard !Task.isCancelled else { return nil }
         return people.map { member in
@@ -138,7 +139,7 @@ enum GroupMemberGrid {
 
 // Share a single roster fetch across the camera, My Groups and the editor.
 private final class GroupMemberImage {
-    struct Images {
+    nonisolated struct Images: Sendable {
         let tile: UIImage
         let thumbnail: UIImage
 
@@ -146,6 +147,13 @@ private final class GroupMemberImage {
             let icon = GroupIcon(mark: .members)
             tile = icon.image(members: people)
             thumbnail = icon.image(members: people, thumbnail: true)
+        }
+
+        @concurrent
+        static func load(for group: CKRecord) async -> Images? {
+            guard let people = await GroupMemberGrid.portraits(for: group),
+                  !Task.isCancelled else { return nil }
+            return Images(people)
         }
     }
 
@@ -175,9 +183,9 @@ private final class GroupMemberImage {
                     return
                 }
                 self.load = Task { [weak self] in
-                    guard let people = await GroupMemberGrid.portraits(for: latest),
+                    guard let images = await Images.load(for: latest),
                           !Task.isCancelled else { return }
-                    self?.images = Images(people)
+                    self?.images = images
                 }
             }
     }
@@ -185,15 +193,37 @@ private final class GroupMemberImage {
     deinit { load?.cancel() }
 }
 
+extension CALayer {
+    func addGroupReveal() {
+        let fade = CATransition()
+        fade.type = .fade
+        fade.duration = UIAccessibility.isReduceMotionEnabled ? 0.12 : 0.24
+        fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+        add(fade, forKey: kCATransition)
+    }
+}
+
 final class GroupAvatarView: UIImageView {
     var isThumbnail = false
+    var animatesUpdates = false
     private var source: GroupMemberImage?
     private var subscription: AnyCancellable?
+    private var avatarTask: Task<Void, Never>?
 
     func reset() {
+        layer.removeAnimation(forKey: kCATransition)
+        avatarTask?.cancel()
+        avatarTask = nil
         subscription = nil
         source = nil
         image = nil
+    }
+
+    private func display(_ next: UIImage) {
+        if animatesUpdates, window != nil, image != nil, image !== next {
+            layer.addGroupReveal()
+        }
+        image = next
     }
 
     func showMembers(of group: CKRecord?) {
@@ -208,34 +238,40 @@ final class GroupAvatarView: UIImageView {
         source = live
         subscription = live.$images.sink { [weak self] images in
             guard let self else { return }
-            image = isThumbnail ? images.thumbnail : images.tile
+            display(isThumbnail ? images.thumbnail : images.tile)
         }
     }
 
-    @discardableResult
-    func configure(record: CKRecord, fallbackSize: CGFloat) -> Bool {
-        if let url = (record[GroupKey.avatar] as? CKAsset)?.fileURL, let data = try? Data(contentsOf: url) {
-            contentMode = .scaleAspectFill
-            if let icon = GroupIcon.read(from: data) {
-                if icon.mark == .members {
-                    showMembers(of: record)
-                    return true
-                }
-                if isThumbnail {
-                    reset()
-                    image = icon.image(thumbnail: true)
-                    return false
-                }
-            }
-            if let photo = UIImage(data: data) {
-                reset()
-                image = photo
-                return false
-            }
-        }
+    func configure(record: CKRecord, fallbackSize: CGFloat) {
         reset()
         contentMode = .center
         image = UIImage(systemName: "person.2.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: fallbackSize))
-        return false
+        guard let asset = record[GroupKey.avatar] as? CKAsset else { return }
+        avatarTask = Task { [weak self, isThumbnail] in
+            guard let avatar = await Self.readAvatar(asset, thumbnail: isThumbnail),
+                  !Task.isCancelled, let self else { return }
+            switch avatar {
+            case .members: self.showMembers(of: record)
+            case let .photo(photo):
+                self.contentMode = .scaleAspectFill
+                self.display(photo)
+            }
+        }
+    }
+
+    nonisolated private enum Avatar: Sendable {
+        case members
+        case photo(UIImage)
+    }
+
+    @concurrent
+    private static func readAvatar(_ asset: CKAsset, thumbnail: Bool) async -> Avatar? {
+        guard !Task.isCancelled, let url = asset.fileURL, let data = try? Data(contentsOf: url) else { return nil }
+        if let icon = GroupIcon.read(from: data) {
+            if icon.mark == .members { return .members }
+            if thumbnail { return .photo(icon.image(thumbnail: true)) }
+        }
+        guard let photo = UIImage(data: data) else { return nil }
+        return .photo(photo.preparingForDisplay() ?? photo)
     }
 }

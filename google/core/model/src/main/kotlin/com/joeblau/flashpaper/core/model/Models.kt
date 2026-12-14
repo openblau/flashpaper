@@ -1,0 +1,476 @@
+package com.joeblau.flashpaper.core.model
+
+import kotlinx.serialization.Serializable
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/** A membership is scoped to one local identity and one verified counterpart. */
+@Serializable
+data class PhoneMembership(
+    val group: String,
+    val title: String,
+    val peer: String,
+    val owned: Boolean,
+    val generation: Long,
+    val state: State,
+) {
+    enum class State { INVITED, JOINING, MEMBER, CLOSED }
+
+    fun expired(now: Long) = state != State.MEMBER && generation + 86_400_000L < now
+}
+
+@Serializable
+data class FlashUser(
+    val uid: String,
+    val displayName: String,
+    val email: String? = null,
+    val avatarUrl: String? = null,
+    val localAvatarPath: String? = null,
+    val updatedAtEpochMs: Long = 0L,
+)
+
+@Serializable
+enum class GroupIconTint(val rawValue: String, val argbHex: Long) {
+    BLUE("blue", 0xFF007AFF),
+    GREEN("green", 0xFF34C759),
+    INDIGO("indigo", 0xFF5856D6),
+    ORANGE("orange", 0xFFFF9500),
+    PINK("pink", 0xFFFF2D55),
+    PURPLE("purple", 0xFFAF52DE),
+    TEAL("teal", 0xFF30B0C7),
+    ;
+
+    companion object {
+        fun fromRaw(raw: String): GroupIconTint =
+            entries.firstOrNull { it.rawValue == raw } ?: BLUE
+    }
+}
+
+@Serializable
+sealed interface GroupIconMark {
+    @Serializable
+    data class Symbol(val symbolId: String) : GroupIconMark
+
+    @Serializable
+    data class Emoji(val emoji: String) : GroupIconMark
+
+    @Serializable
+    data object Members : GroupIconMark
+
+    @Serializable
+    data object CustomPhoto : GroupIconMark
+}
+
+@Serializable
+data class GroupIconSpec(
+    val mark: GroupIconMark = GroupIconMark.Symbol("person.2.fill"),
+    val tint: GroupIconTint = GroupIconTint.BLUE,
+) {
+    companion object {
+        val CURATED_SYMBOLS: List<String> = listOf(
+            "person.2.fill",
+            "heart.fill",
+            "star.fill",
+            "flame.fill",
+            "bolt.fill",
+            "house.fill",
+            "airplane",
+            "music.note",
+            "gamecontroller.fill",
+            "cup.and.saucer.fill",
+        )
+    }
+}
+
+@Serializable
+data class GroupMember(
+    val uid: String,
+    val displayName: String,
+    val avatarUrl: String? = null,
+    val isOwner: Boolean = false,
+    val isAccepted: Boolean = true,
+)
+
+@Serializable
+data class FlashGroup(
+    val id: String,
+    val name: String,
+    val ownerUid: String,
+    val isOwned: Boolean,
+    val isReadOnly: Boolean = false,
+    val iconUrl: String? = null,
+    val iconSpec: GroupIconSpec = GroupIconSpec(),
+    val members: List<GroupMember> = emptyList(),
+    val shareUrl: String? = null,
+    val createdAtEpochMs: Long = 0L,
+    val updatedAtEpochMs: Long = 0L,
+) {
+    val otherMembers: List<GroupMember>
+        get() = members.filter { it.isAccepted }
+}
+
+/**
+ * 1:1 mirror of apple/Flashpaper/Types/Root/LoggedIn/Subscribed/Camera/Models/GroupPages.swift.
+ * Organizes groups into 8-slot pages (4 columns x 2 rows) preserving per-account ordering.
+ */
+object GroupPages {
+    const val COLUMNS = Constants.GROUP_GRID_COLUMNS
+    const val ROWS = Constants.GROUP_GRID_ROWS
+    const val CAPACITY = Constants.GROUP_PAGE_CAPACITY
+
+    fun orderGroups(groups: List<FlashGroup>, savedOrderIds: List<String>): List<FlashGroup> {
+        if (savedOrderIds.isEmpty()) return groups
+        val byId = groups.associateBy { it.id }
+        val ordered = mutableListOf<FlashGroup>()
+        val seen = HashSet<String>(groups.size)
+        for (id in savedOrderIds) {
+            byId[id]?.let {
+                if (seen.add(id)) ordered.add(it)
+            }
+        }
+        for (group in groups) {
+            if (seen.add(group.id)) ordered.add(group)
+        }
+        return ordered
+    }
+
+    fun paginate(groups: List<FlashGroup>, savedOrderIds: List<String> = emptyList()): List<List<FlashGroup>> {
+        val ordered = orderGroups(groups, savedOrderIds)
+        if (ordered.isEmpty()) return emptyList()
+        return ordered.chunked(CAPACITY)
+    }
+
+    fun move(orderIds: List<String>, fromIndex: Int, toIndex: Int): List<String> {
+        if (fromIndex == toIndex) return orderIds
+        if (fromIndex !in orderIds.indices || toIndex !in orderIds.indices) return orderIds
+        val mutable = orderIds.toMutableList()
+        val moved = mutable.removeAt(fromIndex)
+        mutable.add(toIndex, moved)
+        return mutable
+    }
+}
+
+@Serializable
+enum class CaptureMediaType {
+    PHOTO,
+    VIDEO,
+}
+
+@Serializable
+enum class CaptureActivity(val label: String) {
+    WALKING("Walking"),
+    RUNNING("Running"),
+    CYCLING("Cycling"),
+    AUTOMOTIVE("Driving"),
+    STATIONARY("Stationary"),
+    ;
+
+    companion object {
+        fun fromLabel(label: String?): CaptureActivity? =
+            entries.firstOrNull { it.label.equals(label, ignoreCase = true) }
+    }
+}
+
+@Serializable
+enum class SensorSetting(val bitMask: Int) {
+    MOTION(1 shl 0),
+    WEATHER(1 shl 1),
+    LOCATION(1 shl 2),
+    LOCK(1 shl 3),
+}
+
+/**
+ * Coarse ~11km (0.1 degree) grid cell mirroring Apple's WeatherArea.
+ * Ensures weather lookup never leaks exact GPS coordinates.
+ */
+@Serializable
+data class WeatherArea(
+    val latitudeCell: Double,
+    val longitudeCell: Double,
+) {
+    fun cacheKey(hourEpochSeconds: Long): String {
+        val roundedHour = (hourEpochSeconds / 3600L) * 3600L
+        return "${"%.1f".format(latitudeCell)},${"%.1f".format(longitudeCell)}@$roundedHour"
+    }
+
+    companion object {
+        const val GRID_STEP_DEGREES = 0.1
+
+        fun fromCoordinates(latitude: Double, longitude: Double): WeatherArea? {
+            if (!latitude.isFinite() || !longitude.isFinite()) return null
+            if (latitude < -90.0 || latitude > 90.0 || longitude < -180.0 || longitude > 180.0) return null
+            val lat = (latitude / GRID_STEP_DEGREES).roundToInt() * GRID_STEP_DEGREES
+            val lon = (longitude / GRID_STEP_DEGREES).roundToInt() * GRID_STEP_DEGREES
+            return WeatherArea(
+                latitudeCell = (lat * 10.0).roundToInt() / 10.0,
+                longitudeCell = (lon * 10.0).roundToInt() / 10.0,
+            )
+        }
+    }
+}
+
+@Serializable
+data class FlashWeather(
+    val temperatureCelsius: Double,
+    val conditionSymbol: String,
+    val conditionDescription: String,
+    val isDaylight: Boolean = true,
+    val fetchedAtEpochMs: Long = 0L,
+) {
+    fun formattedTemperature(useFahrenheit: Boolean): String {
+        val value = if (useFahrenheit) (temperatureCelsius * 9.0 / 5.0) + 32.0 else temperatureCelsius
+        return "${value.roundToInt()}°"
+    }
+}
+
+@Serializable
+enum class MusicProviderType(val rawValue: String) {
+    AUTOMATIC("automatic"),
+    YOUTUBE_MUSIC("youtube_music"),
+    SPOTIFY("spotify"),
+    ;
+
+    companion object {
+        fun fromRaw(raw: String?): MusicProviderType =
+            entries.firstOrNull { it.rawValue == raw } ?: AUTOMATIC
+    }
+}
+
+@Serializable
+data class MusicTrack(
+    val title: String,
+    val artist: String = "",
+    val album: String? = null,
+    val artworkUrl: String? = null,
+    val externalUrl: String? = null,
+    val provider: MusicProviderType = MusicProviderType.YOUTUBE_MUSIC,
+    val durationMs: Long = 0L,
+    val positionMs: Long = 0L,
+    val isPinnedLink: Boolean = false,
+) {
+    val displaySubtitle: String
+        get() = artist.ifBlank { album.orEmpty() }
+}
+
+@Serializable
+data class MusicPlaybackState(
+    val activeProvider: MusicProviderType = MusicProviderType.YOUTUBE_MUSIC,
+    val track: MusicTrack? = null,
+    val isPlaying: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val canSeek: Boolean = true,
+    val syncEnabled: Boolean = false,
+    val spotifyConnected: Boolean = false,
+    val spotifyInstalled: Boolean = false,
+    val youtubeMusicInstalled: Boolean = false,
+    val previewStartedByFlashpaper: Boolean = false,
+)
+
+@Serializable
+data class CaptureSensorSnapshot(
+    val activity: CaptureActivity? = null,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val placeName: String? = null,
+    val weatherArea: WeatherArea? = null,
+    val capturedAtEpochMs: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class PlaybackMetadata(
+    val senderName: String? = null,
+    val senderUid: String? = null,
+    val groupId: String? = null,
+    val groupName: String? = null,
+    val capturedAtEpochMs: Long = System.currentTimeMillis(),
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val placeName: String? = null,
+    val activity: CaptureActivity? = null,
+    val weatherArea: WeatherArea? = null,
+    val musicTitle: String? = null,
+    val musicArtist: String? = null,
+    val musicUrl: String? = null,
+    val musicArtworkUrl: String? = null,
+    val musicProvider: MusicProviderType? = null,
+    // Read from the media itself. Do not copy portrait bytes into persisted tap indexes.
+    @kotlinx.serialization.Transient val avatarData: String? = null,
+) {
+    val hasExactLocation: Boolean
+        get() = latitude != null && longitude != null
+
+    val hasMusic: Boolean
+        get() = !musicTitle.isNullOrBlank()
+}
+
+@Serializable
+data class InboxTap(
+    val id: String,
+    val filePath: String,
+    val mediaType: CaptureMediaType,
+    val groupId: String? = null,
+    val senderUid: String? = null,
+    val receivedAtEpochMs: Long = System.currentTimeMillis(),
+    val metadata: PlaybackMetadata = PlaybackMetadata(),
+)
+
+@Serializable
+data class SavedTap(
+    val id: String,
+    val filePath: String,
+    val mediaType: CaptureMediaType,
+    val senderName: String? = null,
+    val durationSeconds: Double? = null,
+    val savedAtEpochMs: Long = 0L,
+)
+
+@Serializable
+sealed interface AuthState {
+    @Serializable data object Loading : AuthState
+    @Serializable data object SignedOut : AuthState
+    @Serializable data class SignedIn(val user: FlashUser, val needsProfileSetup: Boolean) : AuthState
+}
+
+@Serializable
+enum class SubscriptionStatus {
+    UNKNOWN,
+    ACTIVE,
+    EXPIRED,
+    PURCHASING,
+    DEFERRED,
+    FAILED,
+}
+
+@Serializable
+data class SubscriptionState(
+    val status: SubscriptionStatus = SubscriptionStatus.ACTIVE,
+    val productId: String? = null,
+    val formattedPrice: String = "$4.99/year",
+    val expiryEpochMs: Long? = null,
+)
+
+@Serializable
+enum class CameraEditorTool {
+    NONE,
+    TEXT,
+    MUSIC,
+    DRAW,
+}
+
+@Serializable
+data class PendingSend(
+    val id: String,
+    val group: FlashGroup,
+    val mediaType: CaptureMediaType,
+    val localFilePath: String,
+    val remainingMs: Long,
+    val totalMs: Long = Constants.CANCEL_SEND_DURATION_MS,
+)
+
+@Serializable
+data class GlobalSensorPauses(
+    val motionPaused: Boolean = false,
+    val weatherPaused: Boolean = false,
+    val locationPaused: Boolean = false,
+    val hasMotionConsent: Boolean = false,
+    val hasWeatherConsent: Boolean = false,
+    val hasLocationConsent: Boolean = false,
+)
+
+object Formatters {
+    fun formatVideoDuration(seconds: Double): String {
+        val totalSeconds = ceil(seconds.coerceAtLeast(0.0)).toLong()
+        val mins = totalSeconds / 60L
+        val secs = totalSeconds % 60L
+        return "$mins:${secs.toString().padStart(2, '0')}"
+    }
+
+    fun formatRelativeTime(capturedAtEpochMs: Long, nowEpochMs: Long = System.currentTimeMillis()): String {
+        val diffSec = ((nowEpochMs - capturedAtEpochMs) / 1000L).coerceAtLeast(0L)
+        return when {
+            diffSec < 60L -> "Just now"
+            diffSec < 3600L -> "${diffSec / 60L}m ago"
+            diffSec < 86400L -> "${diffSec / 3600L}h ago"
+            else -> "${diffSec / 86400L}d ago"
+        }
+    }
+
+    fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val r = 6_371_000.0
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a = sin(dLat / 2) * sin(dLat / 2) +
+            cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+            sin(dLon / 2) * sin(dLon / 2)
+        return 2 * r * atan2(sqrt(a), sqrt(1 - a))
+    }
+
+    fun formatDistance(meters: Double, useImperial: Boolean = true): String {
+        if (!meters.isFinite() || meters < 0.0) return ""
+        return if (useImperial) {
+            val feet = meters * 3.28084
+            val miles = meters / 1609.344
+            when {
+                feet < 500.0 -> "${(feet / 10.0).roundToInt() * 10} ft"
+                miles < 10.0 -> "${"%.1f".format(miles)} mi"
+                else -> "${miles.roundToInt()} mi"
+            }
+        } else {
+            when {
+                meters < 1000.0 -> "${(meters / 10.0).roundToInt() * 10} m"
+                meters < 10_000.0 -> "${"%.1f".format(meters / 1000.0)} km"
+                else -> "${(meters / 1000.0).roundToInt()} km"
+            }
+        }
+    }
+
+    fun formatPlaybackFooterLines(
+        activity: CaptureActivity?,
+        placeName: String?,
+        weather: FlashWeather?,
+        distanceMeters: Double?,
+        capturedAtEpochMs: Long,
+        useFahrenheit: Boolean = true,
+        useImperialDistance: Boolean = true,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): Pair<String?, String> {
+        val cleanPlace = placeName?.trim()?.takeIf { it.isNotEmpty() }
+        val topLine = when {
+            activity != null && cleanPlace != null -> "${activity.label} in $cleanPlace"
+            activity != null -> activity.label
+            cleanPlace != null -> cleanPlace
+            else -> null
+        }
+
+        val bottomParts = buildList {
+            if (weather != null) {
+                add("${weather.formattedTemperature(useFahrenheit)} ${weather.conditionDescription}".trim())
+            }
+            if (distanceMeters != null && distanceMeters.isFinite() && distanceMeters >= 0.0) {
+                val dist = formatDistance(distanceMeters, useImperialDistance)
+                if (dist.isNotEmpty()) add(dist)
+            }
+            add(formatRelativeTime(capturedAtEpochMs, nowEpochMs))
+        }
+        return topLine to bottomParts.joinToString(" · ")
+    }
+
+    fun clampZoom(value: Float, minZoom: Float, maxZoom: Float): Float =
+        value.coerceIn(minZoom, maxZoom)
+
+    fun calculateGridMetrics(availableWidthDp: Float, outerPaddingDp: Float = 12f, spacingDp: Float = 6f, minColumns: Int = 3, idealCellWidthDp: Float = 150f): Pair<Int, Float> {
+        val columns = maxOf(minColumns, floor((availableWidthDp / idealCellWidthDp).toDouble()).toInt())
+        val usable = (availableWidthDp - (outerPaddingDp * 2f) - (columns - 1) * spacingDp).coerceAtLeast(1f)
+        val side = floor((usable / columns).toDouble()).toFloat()
+        return columns to side
+    }
+
+    fun isRoughlyEqual(a: Double, b: Double, eps: Double = 1e-6): Boolean = abs(a - b) <= eps
+}

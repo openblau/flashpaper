@@ -105,13 +105,33 @@ struct World {
     // CloudKit
     let cloudKitUserSubject = CurrentValueSubject<CKRecord?, Never>(nil)
     let cloudKitGroupsSubject = CurrentValueSubject<[CKRecord]?, Never>(nil)
+    // The camera can appear while key sync is still preparing the first group read.
+    let loadingInitialGroups = CurrentValueSubject<Bool, Never>(true)
     let groupPages = GroupPages()
+
+    @MainActor var cameraGroupsByPage: AnyPublisher<(groups: [CKRecord]?, account: String?), Never> {
+        groupsByPage.combineLatest(PeerPush.shared.groupChanges.prepend(()))
+            .receive(on: DispatchQueue.main)
+            .map { snapshot, _ in
+                let joined = PeerPush.shared.memberships().filter { !$0.owned && $0.state == .member }
+                let native = snapshot.groups
+                let combined = joined.isEmpty ? native : (native ?? []) + joined.map { $0.displayRecord }
+                return (groups: combined, account: snapshot.account)
+            }
+            .eraseToAnyPublisher()
+    }
 
     var groupsByPage: AnyPublisher<(groups: [CKRecord]?, account: String?), Never> {
         cloudKitGroupsSubject.combineLatest(cloudKitUserSubject, groupPages.changes)
             .map { [groupPages] records, user, _ in
                 let account = user?.recordID.recordName
                 return (groups: records.map { groupPages.ordered($0, account: account) }, account: account)
+            }
+            // An unchanged iCloud snapshot should not interrupt a camera gesture or
+            // an in-progress reorder. Keep nil (loading) distinct from an empty page.
+            .removeDuplicates { previous, next in
+                previous.account == next.account &&
+                    previous.groups?.map(GroupValue.init) == next.groups?.map(GroupValue.init)
             }
             .eraseToAnyPublisher()
     }

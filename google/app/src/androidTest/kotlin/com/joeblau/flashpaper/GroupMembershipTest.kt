@@ -1,0 +1,161 @@
+package com.joeblau.flashpaper
+
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import com.joeblau.flashpaper.core.design.FlashpaperTheme
+import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.GroupIconSpec
+import com.joeblau.flashpaper.core.model.GroupMember
+import com.joeblau.flashpaper.core.model.GroupRepository
+import com.joeblau.flashpaper.core.model.PairedContacts
+import com.joeblau.flashpaper.core.model.PeerNotifications
+import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.PhoneMembership.State
+import com.joeblau.flashpaper.feature.groups.MyGroupsScreen
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+
+class GroupMembershipTest {
+    @get:Rule val compose = createComposeRule()
+
+    private val groups = TestGroups()
+    private val phones = TestPhones()
+
+    private fun openGroups() {
+        compose.setContent {
+            FlashpaperTheme {
+                MyGroupsScreen(groupRepository = groups, currentUserUid = "me", peerNotifications = phones)
+            }
+        }
+        compose.onNodeWithText("Manage Members").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Paired Phones").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Tap to Pair").assertIsDisplayed()
+        compose.onNodeWithContentDescription("New Group").assertIsDisplayed()
+    }
+
+    @Test
+    fun ownerCanInviteAndRemoveInOneGroupWithoutAffectingAnother() {
+        openGroups()
+        compose.onNodeWithText("Alpha").performClick()
+        compose.onNodeWithText("Owner · 3 members").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Options for Owner").assertDoesNotExist()
+        compose.onNodeWithText("June").assertDoesNotExist()
+        compose.onNodeWithText("Invite a Paired Phone").performClick()
+        compose.onNodeWithText("Invite to Alpha").assertIsDisplayed()
+        compose.onNodeWithText("June").assertIsDisplayed()
+        compose.onNodeWithText("Invite").performClick()
+        compose.onNodeWithText("Invited").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithContentDescription("Options for Sam").performScrollTo().performClick()
+        compose.onNodeWithText("Remove Member").performClick()
+        compose.onNodeWithText("Remove Sam from Alpha?").assertIsDisplayed()
+        compose.onNodeWithText("Remove Member").performClick()
+        compose.onNodeWithText("Sam").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Options for Kim").performScrollTo().performClick()
+        compose.onNodeWithText("Remove Member").performClick()
+        compose.onNodeWithText("Remove Kim from Alpha?").assertIsDisplayed()
+        compose.onNodeWithText("Remove Member").performClick()
+        compose.onNodeWithText("Kim").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(listOf("me"), groups.groups.value.first().members.map { it.uid })
+            assertEquals(listOf("me", "kim"), groups.groups.value.last().members.map { it.uid })
+            assertEquals(listOf("other" to "sam", "other" to "june", "alpha" to "june"),
+                phones.rows.map { it.group to it.peer })
+        }
+    }
+
+    @Test
+    fun cancelingAnInvitationKeepsThatPhonesOtherMembership() {
+        phones.rows = phones.rows + PhoneMembership("alpha", "Alpha", "june", true, 4, State.INVITED)
+        openGroups()
+        compose.onNodeWithText("Alpha").performClick()
+        compose.onNodeWithContentDescription("Options for June").performScrollTo().performClick()
+        compose.onNodeWithText("Resend Invitation").assertIsDisplayed()
+        compose.onNodeWithText("Cancel Invitation").performClick()
+        compose.onNodeWithText("Cancel the invitation for June to join Alpha?").assertIsDisplayed()
+        compose.onNodeWithText("Cancel Invitation").performClick()
+        compose.onNodeWithText("Invited").assertDoesNotExist()
+        compose.runOnIdle { assertEquals("other", phones.rows.single { it.peer == "june" }.group) }
+    }
+
+    @Test
+    fun joinedGroupOpensOnlyItsOwnMembership() {
+        phones.rows = listOf(
+            PhoneMembership("same-id", "Road trip", "sam", false, 1, State.MEMBER),
+            PhoneMembership("same-id", "Book club", "june", false, 2, State.MEMBER),
+        )
+        openGroups()
+        compose.onAllNodesWithText("Manage")[1].performClick()
+        compose.onNodeWithText("Owner · June").assertIsDisplayed()
+        compose.onNodeWithText("Owner · Sam").assertDoesNotExist()
+        compose.onNodeWithText("Invite a Paired Phone").assertDoesNotExist()
+        compose.onNodeWithText("Leave Group").performClick()
+        compose.onNode(hasText("Leave Group") and hasAnyAncestor(hasAnyDescendant(hasText("Leave Group?"))))
+            .performClick()
+        compose.runOnIdle { assertEquals("sam", phones.rows.single().peer) }
+    }
+
+    private class TestGroups : GroupRepository {
+        private val members = listOf(GroupMember("me", "Owner", isOwner = true), GroupMember("kim", "Kim"))
+        override val groups = MutableStateFlow(listOf(
+            FlashGroup("alpha", "Alpha", "me", isOwned = true, members = members),
+            FlashGroup("other", "Other", "me", isOwned = true, members = members),
+        ))
+        override val groupOrderIds = MutableStateFlow(emptyList<String>())
+        override val orderedPages = groups.map { listOf(it) }
+        override suspend fun fetchAllGroups() = Result.success(groups.value)
+        override suspend fun removeMember(groupId: String, memberUid: String): Result<Unit> {
+            groups.value = groups.value.map { group ->
+                if (group.id == groupId) group.copy(members = group.members.filterNot { it.uid == memberUid }) else group
+            }
+            return Result.success(Unit)
+        }
+        override suspend fun createGroup(name: String, iconSpec: GroupIconSpec, iconPngBytes: ByteArray?) = error("create")
+        override suspend fun updateGroup(groupId: String, name: String, iconSpec: GroupIconSpec, iconPngBytes: ByteArray?) = error("update")
+        override suspend fun deleteGroup(groupId: String) = error("delete")
+        override suspend fun leaveGroup(groupId: String) = error("leave")
+        override suspend fun saveGroupOrder(orderIds: List<String>) = error("order")
+        override suspend fun ensureShareUrl(groupId: String) = error("link")
+        override suspend fun acceptInvitation(inviteUrl: String) = error("accept")
+        override suspend fun enqueuePendingInvite(inviteUrl: String) = error("enqueue")
+        override suspend fun processPendingInvites() = error("process")
+    }
+
+    private class TestPhones : PeerNotifications {
+        override val groupChanges = MutableStateFlow(0L)
+        var rows = listOf(
+            PhoneMembership("alpha", "Alpha", "sam", true, 1, State.MEMBER),
+            PhoneMembership("other", "Other", "sam", true, 2, State.MEMBER),
+            PhoneMembership("other", "Other", "june", true, 3, State.MEMBER),
+        )
+        override suspend fun contacts() = PairedContacts(mapOf("sam" to "Sam", "june" to "June"))
+        override suspend fun memberships() = rows
+        override suspend fun invitePhone(group: FlashGroup, peer: String) {
+            rows = rows + PhoneMembership(group.id, group.name, peer, true, 4, State.INVITED)
+            groupChanges.value++
+        }
+        override suspend fun endMembership(membership: PhoneMembership) {
+            rows = rows - membership
+            groupChanges.value++
+        }
+        override suspend fun refresh() = Unit
+        override suspend fun tapGroup(membership: PhoneMembership) = error("tap")
+        override suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray) = error("offer")
+        override suspend fun receiveOffer(bytes: ByteArray, peer: ByteArray) = error("receive")
+        override suspend fun joinGroup(membership: PhoneMembership) = error("join")
+        override suspend fun saveList(name: String, selection: Set<String>) = error("list")
+        override suspend fun renamePhone(id: String, name: String) = error("rename")
+        override suspend fun unpair(id: String) = error("unpair")
+        override suspend fun sendTap(peer: ByteArray) = error("send")
+    }
+}

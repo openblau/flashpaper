@@ -1,0 +1,62 @@
+# Paired notifications
+
+Flashpaper sends user-initiated taps through Firebase Cloud Messaging on Android and iOS. The app registers a separate route for each verified pairing. The recipient verifies each encrypted packet before applying a change. Allow notifications on both devices. In Android’s **My Groups**, open a group to see its members and invitations. Removing someone from one group leaves the phone pairing and their other groups intact.
+
+## What gets stored
+
+- Each app stores the verified phone public keys, labels, selected lists, refresh timestamps and up to 256 recent notice IDs per route on the device. These are scoped to the local encryption identity. Private keys stay in the existing key store.
+- Only paired phones can derive the directional addresses from the Nearby-verified X25519 keys. HKDF-SHA256 uses the intended recipient's public key as salt and separate labels for addressing and encryption. Each tap is encrypted separately with ChaCha20-Poly1305, a fresh nonce and an ID. The notice expires after 24 hours. Its schema contains a version, kind, ID and timestamp.
+- The HTTPS function stores the private FCM token, a hash of the update credential, an expiry and rate counters under a hashed route in Firestore. The same device token can appear on several routes. The separate quota collection uses a hash of a signed-in Google user ID or Apple App Check token. Firebase processes requests and delivery metadata. Neither collection stores a group roster, message history, media or a copy of the encrypted packet.
+- The app refreshes registrations on token changes, after pairing and at most daily during ordinary use. An unpair removes the key locally and requests remote revocation. Offline revocations may leave an unused registration until expiration. The service refuses expired routes immediately. Firestore removes expired documents asynchronously.
+- Android continues to use its existing Android group services, including Firestore membership and delivery headers. iOS continues to receive CloudKit notifications. A saved notification list grants no access to camera groups, cloud accounts or media.
+
+## Joining groups with paired phones
+
+Open **My Groups → Tap to Pair**. The owner selects **Share Group** and a group. The recipient selects **Join Group**. Confirm a matching verification code on both phones. Nearby carries the public keys and the selected invitation. The recipient sees the group name and can accept immediately or choose **Join** in My Groups. To invite a previously paired phone on Android, open the group and choose **Invite a Paired Phone**. The menu beside a pending invitation lets the owner resend or cancel it. Each joined group has its own **Manage** action. The owner records acceptance and returns confirmation over FCM. Only confirmed members appear on the camera grid.
+
+Each phone keeps memberships under its current encryption identity. An entry includes the owner or member role, the native group UUID, the paired phone’s public key, the title at invitation time, the invitation generation and status. This permits multiple phones per group and multiple groups between a pair. No CloudKit share URL, Google invitation token or cloud account ID travels with a membership. Unpairing clears the local relationship. Device loss or a key reset can require pairing and joining again.
+
+Group signals use the same directional authenticated encryption and existing relay as taps. The plaintext begins with `FPG1`, a one-byte action, seconds since the epoch (8 bytes), packet and group UUIDs (16 bytes each), and an invitation generation (8 bytes, owner clock in milliseconds). Only invitations carry a title, limited to 110 UTF-8 bytes. Integers use network byte order. The sender key comes from the verified channel. Each join or confirmation must match the role, peer, group and generation. Retrying a join repeats the owner acknowledgement. Incoming invitations expire after 24 hours.
+
+The relay accepts a separate `group` action for membership changes, with the same authorization, packet limits and quotas as ordinary taps. On Apple devices, the relay sends a fixed alert and includes the encrypted update. The app checks the payload on receipt, on notification opening and when returning to the foreground, deduplicating by packet ID. Android receives a data message and the app posts the local notification. Ordinary taps and group taps use the original `notify` action.
+
+Members send group taps to the owner, who forwards a separately encrypted notification to each other confirmed phone in that group. The owner's phone must be reachable. Invitations, confirmations and removals can be delayed or dropped by the push provider. A local removal stops that phone from accepting further group taps for the old membership, even if the other phone still shows it. If necessary, remove a stale member on the owner’s phone and invite again. Native camera invitations and access to camera files remain separate.
+
+## Photo and video delivery
+
+Each active phone opens an authenticated WebSocket per confirmed peer. The Worker verifies the receiver's route credential and app identity with the existing push function. A Durable Object connects the two registered routes, forwards binary frames and drops them when the other phone is absent. The relay has no file store. It can observe connection times, sizes and route identifiers. A group update via FCM prompts the recipient to open the app.
+
+Keep Flashpaper open for transfer. The sender stores 128 KiB chunks encrypted with directional ChaCha20-Poly1305 keys derived using the separate `media` HKDF label. The authenticated header binds the media type, group UUID, invitation generation, direction, transfer UUID, time, size and byte offset. The receiver checks membership, assembles the file in private temporary storage and moves it into its local inbox. A final acknowledgment retires the local send queue entry. Interrupted transfers restart from the beginning. The apps reject files over 64 MiB or older than 24 hours and prune expired queues on refresh.
+
+An owner sends separately to each paired member. Incoming member media is decrypted by the owner's phone and re-encrypted for the remaining paired members. Each hop requires overlapping online time. There is no group roster on the relay. Native iCloud share participants and Android link recipients must join through pairing to participate in this path. An owner can send directly to both native and paired recipients.
+
+Run `npm ci` and `npm test` in `relay/` to check the Worker. The deployment uses `cf deploy` with `cloudflare.config.ts`. Both apps must point to the same Worker URL and Firebase project.
+
+## Provider configuration
+
+Use Firebase project `flashpaper-app` in both apps. The Apple bundle ID is `com.joeblau.flashpaper`. The Xcode target uses Firebase Messaging and App Check with the Firebase Firestore package trait disabled to avoid a conflict with Nearby's SSL dependency. The Apple app uses App Attest in the production attestation environment, including on signed development devices. APNs sandbox and production credentials are configured separately from App Attest.
+
+In [Firebase Cloud Messaging settings](https://console.firebase.google.com/project/flashpaper-app/settings/cloudmessaging), select the Apple app. Configure a valid APNs key for the development build and for production before TestFlight. Use the Apple team matching the signing profile. Keep the private key outside the source tree. The project uses explicit APNs token mapping. The FCM Admin SDK sends to registration tokens, so migration to Firebase installation ID targeting must be coordinated across the clients and the server.
+
+The HTTPS function validates Apple App Check tokens against the registered iOS app ID and Google sign-in ID tokens against the Firebase project. Its public HTTPS invocation setting permits the mobile apps to reach this check. Firestore clients must have no access to `pushRoutes` or `pushLimits`. Keep the default deny in `firestore.rules`. The runtime service account needs Firestore data access and Firebase Messaging send permission.
+
+## Deploy and verify
+
+In `google/cloud/functions`, run the following with access to the Firebase project.
+
+```sh
+npm ci
+npm test
+cd ..
+firebase deploy --project flashpaper-app --only functions:peerPush
+```
+
+The deployed function runs in `us-central1`. Use the Firestore TTL field `expiresAt` on both `pushRoutes` and `pushLimits`. The expiration windows are 30 days and one hour respectively. The function allows 90 authenticated requests per caller per minute and 12 sends per route per minute. Apple App Check identifies an app instance for a limited time, so a token refresh can reset the caller counter. Monitor function, Firestore and logging usage separately from FCM.
+
+1. Run the Android cloud, pairing and groups unit tests and the Swift `ProximityPairingTests`. Both suites use the same independent cryptographic fixture.
+2. Pair two authorized test phones. Check both route registrations, then send one tap from each phone using the bell. Repeat with the recipient in the background. Confirm the receiving phone actually decrypted the tap. HTTP 204 only means that the provider accepted it.
+3. Create two temporary groups, one per platform. Invite each phone to the other group. Verify both invitations appear, join both, then check the owners and recipients see confirmed membership. Leave one and verify the other membership still works. Remove the other member and check that delayed confirmations cannot restore access.
+4. A missing route returns HTTP 404. Open Flashpaper on the recipient and verify registration. HTTP 429 indicates rate limiting. HTTP 502 with `messaging/third-party-auth-error` means the Apple provider credential needs attention. Inspect provider error codes without logging request bodies or device tokens.
+5. Verify that unpairing prevents subsequent notifications. A failed multi-recipient send should leave only failed recipients selected.
+
+These are best-effort notifications. iOS can delay or discard background pushes, especially when the user has force-quit the app. The sender’s local queue retains undelivered media between sessions.

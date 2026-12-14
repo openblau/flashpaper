@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>FirebaseAppDelegateProxyEnabled</key>
+	<false/>
+	<key>FirebaseMessagingAutoInitEnabled</key>
+	<false/>
+	<key>FIREBASE_ANALYTICS_COLLECTION_ENABLED</key>
+	<false/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -46,15 +52,18 @@
 	<true/>
 	<key>NSAppleMusicUsageDescription</key>
 	<string>Flashpaper shows what’s playing so you can add the song title and artist to a flash or sync music with a video.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Flashpaper uses Bluetooth to find and pair with an Android phone when you choose Android in Tap to Pair.</string>
 	<key>NSBonjourServices</key>
 	<array>
+		<string>_DDFA310ED6D0._tcp</string>
 		<string>_flashpaper-pair._tcp</string>
 		<string>_flashpaper-pair._udp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Flashpaper uses your cameras to capture amazing moments</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Flashpaper discovers nearby iPhones so you can tap two phones together to share or join a group</string>
+	<string>Flashpaper discovers nearby phones so you can pair with Android or share a group with another iPhone.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Use your location to add local weather or a map to photos and videos. You choose which groups receive your approximate area for weather or your location for the map.</string>
 	<key>NSMotionUsageDescription</key>

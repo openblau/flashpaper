@@ -52,8 +52,8 @@ final class SavedTapsViewController: UICollectionViewController {
     private func reloadTaps() {
         do {
             let all = try store.items()
-            videos = all.filter { $0.pathExtension.lowercased() == "mov" }
-            photos = all.filter { $0.pathExtension.lowercased() != "mov" }
+            videos = all.filter { ["mov", "mp4"].contains($0.pathExtension.lowercased()) }
+            photos = all.filter { !["mov", "mp4"].contains($0.pathExtension.lowercased()) }
             if videos.isEmpty || photos.isEmpty {
                 types.selectedSegmentIndex = videos.isEmpty && !photos.isEmpty ? 1 : 0
             }

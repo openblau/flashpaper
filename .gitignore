@@ -108,3 +108,32 @@ apple/*.gcno
 
 # macOS Finder metadata
 .DS_Store
+
+### Android / Google Cloud ###
+google/.gradle/
+google/local.properties
+google/**/build/
+google/.idea/
+google/*.iml
+google/**/*.iml
+google/captures/
+google/.cxx/
+google/cloud/functions/node_modules/
+google/cloud/functions/dist/
+google/cloud/terraform/.terraform/
+google/cloud/terraform/*.tfstate*
+google/app/google-services.json
+apple/Flashpaper/SupportingFiles/GoogleService-Info.plist
+# Store credentials and Firebase Admin keys must stay outside the app.
+*.p8
+*.p12
+*.jks
+*.keystore
+*.mobileprovision
+play-service-account*.json
+*-firebase-adminsdk-*.json
+
+relay/node_modules/
+relay/.cloudflare/
+relay/.env*
+relay/dist/

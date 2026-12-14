@@ -2,6 +2,7 @@
 // Copyright (c) 2020 Flashpaper, LLC
 
 import AVFoundation
+import CallKit
 import os
 import Synchronization
 import UIKit
@@ -269,7 +270,7 @@ private final class CameraRotationBridge {
 
 /// Session configuration, lens switching, orientation syncing, and smooth zoom are coordinated safely
 /// across the serial capture queue and the `@MainActor` rotation bridge.
-nonisolated final class CameraSessionController: @unchecked Sendable {
+nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
     let photoOutput = AVCapturePhotoOutput()
     private let recorder = CameraMovieRecorder()
@@ -277,6 +278,14 @@ nonisolated final class CameraSessionController: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.flashpaper.camera.session", qos: .userInitiated)
     private let requestedPosition = Mutex<AVCaptureDevice.Position>(.back)
     private let rotationBridge: CameraRotationBridge
+    private let calls = CXCallObserver()
+    private let hasActiveCall: @Sendable (CXCallObserver) -> Bool
+    private var wantsRunning = false
+    private var wantsMicrophone = false
+    private var silentRecording: URL?
+    private let videoOnly = Mutex(false)
+    var isVideoOnly: Bool { videoOnly.withLock { $0 } }
+    @MainActor var onVideoOnlyChange: ((Bool) -> Void)?
 
     private struct PendingZoomDelta {
         var verticalDelta: CGFloat = 0
@@ -291,8 +300,15 @@ nonisolated final class CameraSessionController: @unchecked Sendable {
     private var activeZoomProfile: CameraZoomProfile = .identity
 
     @MainActor
-    init() {
+    init(hasActiveCall: @escaping @Sendable (CXCallObserver) -> Bool = { $0.calls.contains { !$0.hasEnded } }) {
+        self.hasActiveCall = hasActiveCall
         rotationBridge = CameraRotationBridge()
+        super.init()
+        calls.setDelegate(self, queue: queue)
+        NotificationCenter.default.addObserver(self, selector: #selector(captureInterrupted),
+                                               name: AVCaptureSession.wasInterruptedNotification, object: session)
+        NotificationCenter.default.addObserver(self, selector: #selector(audioInterrupted),
+                                               name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
     }
 
     func suspend() { queue.suspend() }
@@ -310,25 +326,20 @@ nonisolated final class CameraSessionController: @unchecked Sendable {
 
     func bootstrap(includeMicrophone: Bool = true) {
         queue.async { [self] in
+            wantsMicrophone = includeMicrophone
+            session.automaticallyConfiguresApplicationAudioSession = false
+            session.configuresApplicationAudioSessionToMixWithOthers = true
             session.beginConfiguration()
             if session.canSetSessionPreset(.hd1920x1080) {
                 session.sessionPreset = .hd1920x1080
             }
-            if let input = prepareInput(.back) ?? prepareInput(.front), session.canAddInput(input) {
-                session.addInput(input)
-                current = input
-                if #available(iOS 27.0, *) {
-                    let rotation = AVCaptureDevice.RotationCoordinator(device: input.device, previewLayer: nil)
-                    activePortraitAngle = CameraOrientationPolicy.normalizedAngle(
-                        rotation.videoRotationAngleRelative(toDeviceOrientation: .portrait)
-                    )
-                }
-            }
-            if includeMicrophone { session.addAudioInput() }
+            installVideoInput(preferred: .back)
+            configureAudio()
             if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
             recorder.attach(to: session)
             configureConnections(for: current?.device, captureAngle: activePortraitAngle)
             session.commitConfiguration()
+            if isVideoOnly { CameraAudio.activatePlayback() }
 
             if let current {
                 configureActiveInput(current)
@@ -340,11 +351,35 @@ nonisolated final class CameraSessionController: @unchecked Sendable {
 
     func stopRunning() {
         // An interrupted start can resume automatically even while isRunning is false.
-        queue.async { [self] in session.stopRunning() }
+        queue.async { [self] in
+            wantsRunning = false
+            session.stopRunning()
+        }
     }
 
-    func startRunningIfNeeded() {
+    func startRunningIfNeeded(repairPreview: Bool = false) {
         queue.async { [self] in
+            wantsRunning = true
+            if hasCall != isVideoOnly { refreshAudio() }
+            if repairPreview {
+                guard !session.isInterrupted else { return }
+                // A running session can still have a stale camera connection after
+                // switching apps. Reconnect only video, preserving the mic and outputs.
+                let position = current?.device.position ?? requestedPosition.withLock { $0 }
+                if session.isRunning { session.stopRunning() }
+                recorder.suspendVideo()
+                session.beginConfiguration()
+                if let current, session.inputs.contains(current) { session.removeInput(current) }
+                current = nil
+                inputs.removeAll()
+                installVideoInput(preferred: position)
+                configureConnections(for: current?.device, captureAngle: activePortraitAngle)
+                session.commitConfiguration()
+                if let current {
+                    configureActiveInput(current)
+                    refreshZoomProfile(for: current.device)
+                }
+            }
             guard !session.isRunning else { return }
             session.startRunning()
             resetZoom(animated: false)
@@ -376,17 +411,24 @@ nonisolated final class CameraSessionController: @unchecked Sendable {
                         onLastFrame: MovieRecording.LastFrameHandler? = nil,
                         completion: @escaping @MainActor @Sendable (Result<RecordedMovie, Error>) -> Void) {
         queue.async { [self] in
-            // Reconnect after playback or a route change before opening the writer.
-            if recorder.recommendedAudioSettings() == nil {
-                session.beginConfiguration()
-                session.addAudioInput()
-                session.commitConfiguration()
+            // A new call takes precedence. If the camera already says "Mic off",
+            // wait until the movie finishes before trying to reclaim the microphone.
+            if !isVideoOnly && (hasCall || recorder.recommendedAudioSettings() == nil) {
+                refreshAudio()
             }
-            guard let audioSettings = recorder.recommendedAudioSettings() else {
+            guard !session.isInterrupted else {
+                recorder.discardPreroll()
+                Task { @MainActor in completion(.failure(RecordingError.unavailable)) }
+                return
+            }
+            let silent = isVideoOnly
+            let audioSettings = silent ? nil : recorder.recommendedAudioSettings()
+            guard silent || audioSettings != nil else {
                 recorder.discardPreroll()
                 Task { @MainActor in completion(.failure(RecordingError.noAudio)) }
                 return
             }
+            if silent { silentRecording = url }
             var videoSettings = recorder.recommendedVideoSettings()
             if session.sessionPreset == .hd1920x1080 {
                 videoSettings?[AVVideoWidthKey] = 1080
@@ -399,9 +441,19 @@ nonisolated final class CameraSessionController: @unchecked Sendable {
                 audioSettings: audioSettings,
                 startAt: overrideStart,
                 metadata: metadata(),
-                onLastFrame: onLastFrame,
-                completion: completion
-            )
+                onLastFrame: onLastFrame
+            ) { [weak self] result in
+                if silent { self?.finishedSilentRecording(url) }
+                completion(result)
+            }
+        }
+    }
+
+    private func finishedSilentRecording(_ url: URL) {
+        queue.async { [self] in
+            guard silentRecording == url else { return }
+            silentRecording = nil
+            if wantsRunning && !hasCall { refreshAudio() }
         }
     }
 
@@ -483,6 +535,22 @@ nonisolated final class CameraSessionController: @unchecked Sendable {
     }
 
     // MARK: - Device & Connection Configuration
+
+    private func installVideoInput(preferred: AVCaptureDevice.Position) {
+        let alternative: AVCaptureDevice.Position = preferred == .front ? .back : .front
+        for position in [preferred, alternative] {
+            guard let input = prepareInput(position), session.canAddInput(input) else { continue }
+            session.addInput(input)
+            current = input
+            if #available(iOS 27.0, *) {
+                let rotation = AVCaptureDevice.RotationCoordinator(device: input.device, previewLayer: nil)
+                activePortraitAngle = CameraOrientationPolicy.normalizedAngle(
+                    rotation.videoRotationAngleRelative(toDeviceOrientation: .portrait)
+                )
+            }
+            return
+        }
+    }
 
     private func prepareInput(_ position: AVCaptureDevice.Position) -> AVCaptureDeviceInput? {
         if let cached = inputs[position] { return cached }
@@ -703,58 +771,143 @@ nonisolated final class CameraSessionController: @unchecked Sendable {
 
     // MARK: - Audio Session Lifecycle
 
-    /// Keep the same speaker and mixing route for recording and playback.
-    /// Only detach the capture input while the user watches their inbox.
+    // CallKit's initial lookup can block. Read it only on the session queue.
+    private var hasCall: Bool { hasActiveCall(calls) }
+
+    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        guard wantsRunning, hasCall != isVideoOnly else { return }
+        refreshAudio()
+    }
+
+    @objc private func captureInterrupted(_ note: Notification) {
+        guard let reason = note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber,
+              reason.intValue == AVCaptureSession.InterruptionReason.audioDeviceInUseByAnotherClient.rawValue else { return }
+        queue.async { [weak self] in
+            guard let self, wantsRunning, session.currentAudioInputDevice != nil else { return }
+            refreshAudio(microphoneBusy: true)
+        }
+    }
+
+    @objc private func audioInterrupted(_ note: Notification) {
+        guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              type == AVAudioSession.InterruptionType.ended.rawValue else { return }
+        queue.async { [weak self] in
+            guard let self, wantsRunning, isVideoOnly, !hasCall else { return }
+            refreshAudio()
+        }
+    }
+
+    private func refreshAudio(microphoneBusy: Bool = false) {
+        // A call ending must never open the microphone halfway through a silent clip.
+        guard silentRecording == nil else { return }
+        let restart = wantsRunning && session.isInterrupted && session.currentAudioInputDevice != nil &&
+            (microphoneBusy || hasCall)
+        if restart { session.stopRunning() }
+        session.beginConfiguration()
+        configureAudio(microphoneBusy: microphoneBusy)
+        session.commitConfiguration()
+        if isVideoOnly { CameraAudio.activatePlayback() }
+        if restart { session.startRunning() }
+    }
+
+    private func configureAudio(microphoneBusy: Bool = false) {
+        var silent = microphoneBusy || hasCall
+        if wantsMicrophone && !silent {
+            do {
+                try session.addAudioInput()
+            } catch {
+                silent = CameraAudio.isPriorityConflict(error)
+                if !silent {
+                    AppLogger.avFoundation.error("Failed adding audio input: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
+        if (silent || !wantsMicrophone), let input = session.currentAudioInputDevice {
+            session.removeInput(input)
+        }
+        if silent != isVideoOnly {
+            videoOnly.withLock { $0 = silent }
+            Task { @MainActor [weak self] in self?.onVideoOnlyChange?(silent) }
+        }
+    }
+
     func detachMicrophoneForPlayback() {
         queue.async { [self] in
-            guard let input = session.currentAudioInputDevice else { return }
-            session.beginConfiguration()
-            session.removeInput(input)
-            session.commitConfiguration()
+            wantsMicrophone = false
+            refreshAudio()
         }
     }
 
     func restoreMicrophone() {
         queue.async { [self] in
-            session.beginConfiguration()
-            session.addAudioInput()
-            session.commitConfiguration()
+            wantsMicrophone = true
+            refreshAudio()
+        }
+    }
+}
+
+nonisolated enum CameraAudio {
+    static func isPriorityConflict(_ error: Error) -> Bool {
+        let failure = error as NSError
+        guard failure.domain == NSOSStatusErrorDomain else { return false }
+        return failure.code == AVAudioSession.ErrorCode.insufficientPriority.rawValue ||
+            failure.code == AVAudioSession.ErrorCode.cannotInterruptOthers.rawValue
+    }
+
+    /// The gallery and Messages viewer can open without a running camera.
+    /// Reuse a working mixed camera route, otherwise request output only.
+    @concurrent static func preparePlayback() async -> Bool {
+        let audio = AVAudioSession.sharedInstance()
+        if audio.category == .playAndRecord, audio.categoryOptions.contains(.mixWithOthers) {
+            do {
+                try audio.setActive(true)
+                return true
+            } catch {
+                guard isPriorityConflict(error) else { return false }
+            }
+        }
+        guard !Task.isCancelled else { return false }
+        return activatePlayback()
+    }
+
+    /// Leave routing to the call. In particular, never force its audio onto the speaker.
+    @discardableResult
+    static func activatePlayback() -> Bool {
+        let audio = AVAudioSession.sharedInstance()
+        do {
+            try audio.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try audio.setActive(true)
+            return true
+        } catch {
+            AppLogger.avFoundation.notice("Playback audio unavailable: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 }
 
 nonisolated private extension AVCaptureSession {
-    func addAudioInput() {
-        automaticallyConfiguresApplicationAudioSession = false
-        configuresApplicationAudioSessionToMixWithOthers = true
+    func addAudioInput() throws {
+        let audioSession = AVAudioSession.sharedInstance()
+        // Music Sync needs full speaker output and the route's normal mic gain.
+        try audioSession.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+        )
         do {
-            let audioSession = AVAudioSession.sharedInstance()
-            // Music Sync needs full speaker output and the route's normal mic gain.
-            try audioSession.setCategory(
-                .playAndRecord,
-                mode: .default,
-                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
-            )
-            // Keep haptic feedback available while waiting for a capture or flipping lenses.
-            do {
-                try audioSession.setAllowHapticsAndSystemSoundsDuringRecording(true)
-            } catch {
-                AppLogger.avFoundation.notice("Recording haptics unavailable: \(error.localizedDescription, privacy: .public)")
-            }
-            try audioSession.setActive(true)
-
-            guard currentAudioInputDevice == nil else { return }
-            guard let audioDevice = AVCaptureDevice.default(for: .audio) else { return }
-            let audioDeviceInput = try AVCaptureDeviceInput(device: audioDevice)
-            if audioDeviceInput.isMultichannelAudioModeSupported(.none) {
-                audioDeviceInput.multichannelAudioMode = .none
-            }
-            if canAddInput(audioDeviceInput) {
-                addInput(audioDeviceInput)
-            }
+            try audioSession.setAllowHapticsAndSystemSoundsDuringRecording(true)
         } catch {
-            AppLogger.avFoundation.error("Failed adding audio input: \(error.localizedDescription, privacy: .public)")
+            AppLogger.avFoundation.notice("Recording haptics unavailable: \(error.localizedDescription, privacy: .public)")
         }
+        try audioSession.setActive(true)
+
+        guard currentAudioInputDevice == nil else { return }
+        guard let audioDevice = AVCaptureDevice.default(for: .audio) else { return }
+        let audioDeviceInput = try AVCaptureDeviceInput(device: audioDevice)
+        if audioDeviceInput.isMultichannelAudioModeSupported(.none) {
+            audioDeviceInput.multichannelAudioMode = .none
+        }
+        if canAddInput(audioDeviceInput) { addInput(audioDeviceInput) }
     }
 
     var currentAudioInputDevice: AVCaptureDeviceInput? {

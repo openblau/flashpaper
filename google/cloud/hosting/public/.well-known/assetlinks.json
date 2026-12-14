@@ -1,0 +1,26 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.joeblau.flashpaper",
+      "sha256_cert_fingerprints": [
+        "C7:CF:67:12:F4:E8:3E:C1:55:2A:3E:39:1C:83:32:B2:F3:96:0E:56:D1:B3:9F:D3:F2:7D:00:49:00:B3:1A:F5"
+      ]
+    }
+  },
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.joeblau.flashpaper.debug",
+      "sha256_cert_fingerprints": [
+        "C7:CF:67:12:F4:E8:3E:C1:55:2A:3E:39:1C:83:32:B2:F3:96:0E:56:D1:B3:9F:D3:F2:7D:00:49:00:B3:1A:F5"
+      ]
+    }
+  }
+]

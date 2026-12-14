@@ -5,12 +5,12 @@ import CloudKit
 import Combine
 import UIKit
 
-/// Dedicated Tap-to-Pair modal for joining or sharing Flashpaper groups by bringing two iPhones top-to-top.
+/// Use the same verified Nearby link for every combination of phones.
 final class ProximityPairingViewController: UIViewController {
-    private let coordinator = ProximityPairingCoordinator()
     private var cancellables = Set<AnyCancellable>()
 
-    private let initialRole: PairingRole
+    private var phonePairing: PhonePairingSession?
+    private let fixedGroupID: CKRecord.ID?
     private var selectedGroup: CKRecord?
     private var availableGroups: [CKRecord] = []
 
@@ -31,7 +31,7 @@ final class ProximityPairingViewController: UIViewController {
     private lazy var modeControl: UISegmentedControl = {
         let sc = UISegmentedControl(items: ["Join Group", "Share Group"])
         sc.translatesAutoresizingMaskIntoConstraints = false
-        sc.selectedSegmentIndex = (initialRole == .host) ? 1 : 0
+        sc.selectedSegmentIndex = fixedGroupID == nil ? 0 : 1
         sc.addTarget(self, action: #selector(modeChangedAction), for: .valueChanged)
         return sc
     }()
@@ -41,7 +41,7 @@ final class ProximityPairingViewController: UIViewController {
         sv.translatesAutoresizingMaskIntoConstraints = false
         sv.showsHorizontalScrollIndicator = false
         sv.alwaysBounceHorizontal = true
-        sv.isHidden = (initialRole != .host)
+        sv.isHidden = true
         return sv
     }()
 
@@ -162,7 +162,8 @@ final class ProximityPairingViewController: UIViewController {
 
     private enum PrimaryButtonMode {
         case none
-        case sendInviteNow
+        case join
+        case confirmPhone
         case createGroup
         case retry
         case done
@@ -174,7 +175,7 @@ final class ProximityPairingViewController: UIViewController {
 
     init(initialGroup: CKRecord? = nil) {
         selectedGroup = initialGroup
-        initialRole = (initialGroup != nil) ? .host : .join
+        fixedGroupID = initialGroup?.recordID
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -218,58 +219,55 @@ final class ProximityPairingViewController: UIViewController {
         super.viewWillDisappear(animated)
         if isBeingDismissed || navigationController?.isBeingDismissed == true {
             stopIdlePulse()
-            coordinator.stop()
+            phonePairing?.stop()
         }
-    }
-
-    deinit {
-        // Coordinator cleans up on viewWillDisappear; MainActor-isolated stop handled there.
     }
 
     // MARK: - Mode Management
 
     private func startActiveMode() {
         lastHapticZone = 0
-        if modeControl.selectedSegmentIndex == 1 {
-            groupSelectorScrollView.isHidden = false
-            if let group = selectedGroup ?? availableGroups.first {
-                selectedGroup = group
-                rebuildGroupPills()
-                coordinator.startHosting(group: group)
-            } else {
-                coordinator.stop()
-                applyEmptyHostState()
-            }
-        } else {
-            groupSelectorScrollView.isHidden = true
-            coordinator.startJoining()
-        }
+        phonePairing?.stop()
+        phonePairing = nil
+        let sharing = modeControl.selectedSegmentIndex == 1
+        groupSelectorScrollView.isHidden = !sharing || fixedGroupID != nil
+        let id = selectedGroup.flatMap { UUID(uuidString: $0.recordID.recordName) }
+        if sharing && id == nil { applyEmptyHostState(); return }
+        let session = PhonePairingSession(group: sharing ? id : nil) { [weak self] state in self?.renderPhone(state) }
+        phonePairing = session
+        session.start()
     }
 
     private func applyEmptyHostState() {
         updateAccentColor(.systemBlue)
         centerIconView.image = UIImage(systemName: "person.2.badge.plus")
+        if fixedGroupID != nil {
+            statusTitleLabel.text = "Group Unavailable"
+            statusSubtitleLabel.text = "Return to My Groups and try again."
+            distancePillLabel.isHidden = true
+            spinnerView.stopAnimating()
+            configureActionButton(mode: .done, title: "Done")
+            return
+        }
         statusTitleLabel.text = "Create a Group to Share"
-        statusSubtitleLabel.text = "You don't have any groups yet. Create one now and tap two iPhones together to invite friends."
+        statusSubtitleLabel.text = "You don't have any groups yet. Create one to invite a nearby phone."
         distancePillLabel.isHidden = true
         spinnerView.stopAnimating()
         configureActionButton(mode: .createGroup, title: "Create Group")
     }
 
     private func syncAvailableGroups(_ groups: [CKRecord]) {
-        availableGroups = groups
-        if let selected = selectedGroup,
-           let refreshed = groups.first(where: { $0.recordID == selected.recordID }) {
-            selectedGroup = refreshed
-        } else if selectedGroup == nil {
-            selectedGroup = groups.first
+        availableGroups = GroupInvitation.ownedGroups(groups, restrictedTo: fixedGroupID)
+        let previous = selectedGroup?.recordID
+        selectedGroup = availableGroups.first { $0.recordID == previous } ?? availableGroups.first
+        if fixedGroupID == nil {
+            rebuildGroupPills()
+        } else {
+            title = selectedGroup.map { GroupInvitation.name(of: $0) } ?? "Tap to Pair"
+            modeControl.isHidden = true
         }
-        rebuildGroupPills()
-
-        if modeControl.selectedSegmentIndex == 1,
-           case .idle = coordinator.stateSubject.value,
-           let group = selectedGroup {
-            coordinator.startHosting(group: group)
+        if modeControl.selectedSegmentIndex == 1, view.window != nil, previous != selectedGroup?.recordID {
+            startActiveMode()
         }
     }
 
@@ -313,7 +311,7 @@ final class ProximityPairingViewController: UIViewController {
     @objc private func closeAction() {
         Haptics.play(.cancel)
         stopIdlePulse()
-        coordinator.stop()
+        phonePairing?.stop()
         dismiss(animated: true)
     }
 
@@ -325,11 +323,11 @@ final class ProximityPairingViewController: UIViewController {
     @objc private func groupPillTapped(_ sender: UIButton) {
         guard availableGroups.indices.contains(sender.tag) else { return }
         let group = availableGroups[sender.tag]
-        guard group.recordID != selectedGroup?.recordID || coordinator.role != .host else { return }
+        guard group.recordID != selectedGroup?.recordID else { return }
         Haptics.play(.selection)
         selectedGroup = group
         rebuildGroupPills()
-        coordinator.startHosting(group: group)
+        startActiveMode()
     }
 
     @objc private func createNewGroupForPairingAction() {
@@ -340,7 +338,7 @@ final class ProximityPairingViewController: UIViewController {
             self.modeControl.selectedSegmentIndex = 1
             self.groupSelectorScrollView.isHidden = false
             self.syncAvailableGroups(Current.cloudKitGroupsSubject.value ?? [group])
-            self.coordinator.startHosting(group: group)
+            self.startActiveMode()
         }
         present(UINavigationController(rootViewController: editor), animated: true)
     }
@@ -349,8 +347,23 @@ final class ProximityPairingViewController: UIViewController {
         switch buttonMode {
         case .none:
             break
-        case .sendInviteNow:
-            coordinator.sendInviteManually()
+        case .confirmPhone:
+            phonePairing?.confirm()
+        case .join:
+            guard let session = phonePairing, let offer = session.offer,
+                  let row = PeerPush.shared.memberships().first(where: { $0.id == offer.id && $0.generation == offer.generation }) else { return }
+            configureActionButton(mode: .none, title: nil)
+            Task { [weak self] in
+                do {
+                    try await PeerPush.shared.joinGroup(row)
+                    guard self?.phonePairing === session else { return }
+                    self?.showOffer()
+                } catch {
+                    guard self?.phonePairing === session else { return }
+                    self?.statusSubtitleLabel.text = "Open Flashpaper on both phones and retry."
+                    self?.configureActionButton(mode: .join, title: "Retry Join")
+                }
+            }
         case .createGroup:
             createNewGroupForPairingAction()
         case .retry:
@@ -363,163 +376,61 @@ final class ProximityPairingViewController: UIViewController {
 
     // MARK: - Rendering State & Proximity Feedback
 
-    func render(state: PairingState) {
+    func renderPhone(_ state: PhonePairingSession.State) {
+        distancePillLabel.isHidden = true
+        pairedSummaryLabel.isHidden = true
+        spinnerView.stopAnimating()
+        stopIdlePulse()
+        updateProximityVisuals(closeness: 0)
+        updateAccentColor(.systemBlue)
+        centerIconView.image = UIImage(systemName: "iphone.gen3.radiowaves.left.and.right")
+        configureActionButton(mode: .none, title: nil)
         switch state {
-        case .idle:
-            if modeControl.selectedSegmentIndex == 1 && availableGroups.isEmpty {
-                applyEmptyHostState()
-            }
-
-        case let .preparingShare(groupName):
-            updateAccentColor(.systemBlue)
-            centerIconView.image = UIImage(systemName: "icloud.and.arrow.up")
-            statusTitleLabel.text = "Preparing \(groupName)..."
-            statusSubtitleLabel.text = "Setting up iCloud share link for nearby pairing."
-            distancePillLabel.isHidden = true
-            spinnerView.startAnimating()
-            configureActionButton(mode: .none, title: nil)
-            updateProximityVisuals(closeness: 0)
-
-        case let .searching(role, groupName):
-            updateAccentColor(.systemBlue)
-            centerIconView.image = UIImage(systemName: "iphone.gen3.radiowaves.left.and.right")
-            distancePillLabel.isHidden = true
-            spinnerView.stopAnimating()
-            configureActionButton(mode: .none, title: nil)
-            updateProximityVisuals(closeness: 0)
+        case .searching:
+            let share = modeControl.selectedSegmentIndex == 1
+            statusTitleLabel.text = share ? "Sharing Group" : "Looking for a Group"
+            statusSubtitleLabel.text = share
+                ? "Choose Join Group on the other phone. Keep both phones nearby."
+                : "Choose Share Group on the other phone. Keep both phones nearby."
             startIdlePulseIfAllowed()
-
-            switch role {
-            case .join:
-                statusTitleLabel.text = "Hold Near a Friend's iPhone"
-                statusSubtitleLabel.text = "Have your friend open Tap to Pair in Share Group mode, then touch the tops of both iPhones together."
-            case .host:
-                let title = groupName ?? "Group"
-                statusTitleLabel.text = "Sharing \"\(title)\""
-                statusSubtitleLabel.text = "Have your friend open Tap to Pair, then touch the tops of both iPhones together."
-            }
-
-        case let .peerDiscovered(role, peerName, groupName):
-            updateAccentColor(.systemBlue)
-            centerIconView.image = UIImage(systemName: "iphone.gen3.radiowaves.left.and.right")
+        case let .verify(code):
+            statusTitleLabel.text = code
+            statusSubtitleLabel.text = "Check that the codes match on both phones before you pair. Close if they differ."
+            configureActionButton(mode: .confirmPhone, title: "Codes Match")
+        case .exchanging:
+            statusTitleLabel.text = "Pairing phones"
+            statusSubtitleLabel.text = "Confirm the code on the other phone to exchange public keys."
             spinnerView.startAnimating()
-            distancePillLabel.isHidden = true
-            configureActionButton(mode: .none, title: nil)
-            if role == .join, let groupName, !groupName.isEmpty {
-                statusTitleLabel.text = "Connecting to \(peerName)..."
-                statusSubtitleLabel.text = "Found \"\(groupName)\". Bring the tops of both iPhones closer."
-            } else {
-                statusTitleLabel.text = "Connecting to \(peerName)..."
-                statusSubtitleLabel.text = "Hold both iPhones close together."
-            }
-
-        case let .connected(role, peer, groupName):
-            updateAccentColor(.systemBlue)
-            centerIconView.image = UIImage(systemName: "iphone.gen3.radiowaves.left.and.right")
-            spinnerView.stopAnimating()
-            updateProximityVisuals(closeness: peer.closeness)
-            triggerProximityHapticsIfNeeded(closeness: peer.closeness)
-
-            if peer.uwbAvailable {
-                if let meters = peer.distanceMeters {
-                    let cm = max(1, Int((meters * 100).rounded()))
-                    distancePillLabel.text = "  \(cm) cm — bring tops together  "
-                    distancePillLabel.isHidden = false
-                } else {
-                    distancePillLabel.text = "  Connected — tap tops together  "
-                    distancePillLabel.isHidden = false
-                }
-            } else {
-                distancePillLabel.text = "  Connected nearby  "
-                distancePillLabel.isHidden = false
-            }
-
-            switch role {
-            case .host:
-                let groupTitle = groupName ?? "Group"
-                statusTitleLabel.text = "Connected to \(peer.displayName)"
-                statusSubtitleLabel.text = peer.uwbAvailable
-                    ? "Touch the tops of both iPhones together to add \(peer.displayName) to \"\(groupTitle)\"."
-                    : "Tap below to send the \"\(groupTitle)\" invite to \(peer.displayName)."
-                configureActionButton(mode: .sendInviteNow, title: "Send Invite Now")
-            case .join:
-                let groupTitle = groupName ?? "their group"
-                statusTitleLabel.text = "Connected to \(peer.displayName)"
-                statusSubtitleLabel.text = peer.uwbAvailable
-                    ? "Touch the tops of both iPhones together to join \"\(groupTitle)\"."
-                    : "Waiting for \(peer.displayName) to send the invite to \"\(groupTitle)\"."
-                configureActionButton(mode: .none, title: nil)
-            }
-
-        case let .sendingInvite(peerName, groupName):
-            stopIdlePulse()
-            Haptics.play(.send)
-            updateAccentColor(.systemGreen)
-            centerIconView.image = UIImage(systemName: "paperplane.circle.fill")
-            statusTitleLabel.text = "Invited \(peerName)"
-            statusSubtitleLabel.text = "Sending \"\(groupName)\" over encrypted local pairing..."
-            distancePillLabel.isHidden = true
-            spinnerView.startAnimating()
-            configureActionButton(mode: .none, title: nil)
-            updateProximityVisuals(closeness: 1.0)
-
-        case let .acceptingInvite(groupName, hostName):
-            stopIdlePulse()
-            Haptics.play(.tap)
-            updateAccentColor(.systemGreen)
-            centerIconView.image = UIImage(systemName: "icloud.and.arrow.down.fill")
-            statusTitleLabel.text = "Joining \"\(groupName)\"..."
-            statusSubtitleLabel.text = "Accepting iCloud group invite from \(hostName)."
-            distancePillLabel.isHidden = true
-            spinnerView.startAnimating()
-            configureActionButton(mode: .none, title: nil)
-            updateProximityVisuals(closeness: 1.0)
-
-        case let .joined(groupName, hostName, alreadyMember):
-            stopIdlePulse()
+        case .paired:
             Haptics.play(.success)
             updateAccentColor(.systemGreen)
             centerIconView.image = UIImage(systemName: "checkmark.circle.fill")
-            statusTitleLabel.text = alreadyMember ? "Already in \"\(groupName)\"" : "Joined \"\(groupName)\"!"
-            statusSubtitleLabel.text = alreadyMember
-                ? "You're already a member of this group with \(hostName)."
-                : "You're now paired with \(hostName) and ready to send encrypted taps."
-            distancePillLabel.isHidden = true
-            spinnerView.stopAnimating()
-            configureActionButton(mode: .done, title: "Done")
-            updateProximityVisuals(closeness: 1.0)
-
-        case let .error(message):
-            stopIdlePulse()
-            Haptics.play(.error)
+            if modeControl.selectedSegmentIndex == 1 {
+                statusTitleLabel.text = "Invitation Sent"
+                statusSubtitleLabel.text = "The other person can join now or from My Groups."
+                configureActionButton(mode: .done, title: "Done")
+            } else { showOffer() }
+        case let .failed(message):
             updateAccentColor(.systemOrange)
             centerIconView.image = UIImage(systemName: "exclamationmark.triangle.fill")
             statusTitleLabel.text = "Pairing Interrupted"
             statusSubtitleLabel.text = message
-            distancePillLabel.isHidden = true
-            spinnerView.stopAnimating()
             configureActionButton(mode: .retry, title: "Try Again")
-            updateProximityVisuals(closeness: 0)
         }
     }
 
-    private func renderPairedMembers(_ members: [PairedMemberEvent]) {
-        guard !members.isEmpty else {
-            pairedSummaryLabel.isHidden = true
+    private func showOffer() {
+        guard let offer = phonePairing?.offer else { return }
+        guard let row = PeerPush.shared.memberships().first(where: { $0.id == offer.id && $0.generation == offer.generation }) else {
+            statusTitleLabel.text = "Invitation Unavailable"
+            configureActionButton(mode: .done, title: "Done")
             return
         }
-        let lines = members.prefix(4).map { event -> String in
-            switch event.outcome {
-            case .joined:
-                return "✓ \(event.displayName) joined"
-            case .alreadyMember:
-                return "✓ \(event.displayName) is already in this group"
-            case let .failed(reason):
-                return "✕ \(event.displayName): \(reason)"
-            }
-        }
-        pairedSummaryLabel.text = lines.joined(separator: "\n")
-        pairedSummaryLabel.isHidden = false
+        let joined = row.state == .member
+        statusTitleLabel.text = row.title
+        statusSubtitleLabel.text = joined ? "You’re in this group." :
+            (row.state == .joining ? "Waiting for the owner’s phone to confirm." : "Join to send and receive photos and videos.")
+        configureActionButton(mode: joined ? .done : .join, title: joined ? "Done" : (row.state == .joining ? "Retry Join" : "Join Group"))
     }
 
     private func configureActionButton(mode: PrimaryButtonMode, title: String?) {
@@ -705,26 +616,8 @@ extension ProximityPairingViewController: ViewBootstrappable {
     }
 
     func configureStreams() {
-        coordinator.stateSubject
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] state in
-                self?.render(state: state)
-            }
-            .store(in: &cancellables)
-
-        coordinator.pairedMembersSubject
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] members in
-                guard let self else { return }
-                self.renderPairedMembers(members)
-                switch members.first?.outcome {
-                case .joined, .alreadyMember: Haptics.play(.success)
-                case .failed: Haptics.play(.error)
-                case nil: break
-                }
-            }
+        PeerPush.shared.groupChanges.receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.showOffer() }
             .store(in: &cancellables)
 
         Current.cloudKitGroupsSubject

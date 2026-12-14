@@ -102,9 +102,16 @@ final class MenuViewController: UIViewController {
         }
     }
 
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
         inviteTask?.cancel()
+        finishInvite()
+    }
+
+    private func finishInvite() {
+        inviteTask = nil
+        inviteButton.isEnabled = true
+        inviteButton.title = "Invite"
     }
 
     @objc func closeMenuAction() {
@@ -121,12 +128,9 @@ final class MenuViewController: UIViewController {
         guard inviteTask == nil else { return }
         Haptics.play(.tap)
         inviteTask = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             self.inviteButton.isEnabled = false
-            defer {
-                self.inviteButton.isEnabled = true
-                self.inviteTask = nil
-            }
+            defer { if !Task.isCancelled { self.finishInvite() } }
             if let selected {
                 await self.prepareInvitation(to: selected)
                 return
@@ -134,7 +138,7 @@ final class MenuViewController: UIViewController {
             if Current.cloudKitGroupsSubject.value == nil {
                 await CKContainer.flashpaper.fetchAllGroups()
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.canPresentGroupShare else { return }
             let groups = GroupInvitation.ownedGroups(Current.cloudKitGroupsSubject.value ?? [])
             if groups.count > 1 {
                 self.chooseInviteGroup(groups)
@@ -160,13 +164,12 @@ final class MenuViewController: UIViewController {
 
     private func prepareInvitation(to group: CKRecord) async {
         inviteButton.title = "Preparing…"
-        defer { inviteButton.title = "Invite" }
         do {
             let url = try await CKContainer.flashpaper.invitationURL(for: group)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, canPresentGroupShare else { return }
             shareInvitation(GroupInvitation(group: (GroupInvitation.name(of: group), url)))
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, canPresentGroupShare else { return }
             Haptics.play(.error)
             let alert = UIAlertController(title: "Couldn’t create invite", message: error.localizedDescription, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default))

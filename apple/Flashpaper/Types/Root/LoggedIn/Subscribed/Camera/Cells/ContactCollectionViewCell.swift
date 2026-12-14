@@ -48,6 +48,7 @@ private final class VideoHoldGesture: UILongPressGestureRecognizer {
 final class ContactCollectionViewCell: UICollectionViewCell {
     private lazy var contactImageView: GroupAvatarView = {
         let v = GroupAvatarView()
+        v.animatesUpdates = true
         v.translatesAutoresizingMaskIntoConstraints = false
         v.contentMode = .scaleAspectFill
         v.tintColor = .systemOrange

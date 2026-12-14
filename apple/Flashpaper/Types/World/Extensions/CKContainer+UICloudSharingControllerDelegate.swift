@@ -5,6 +5,20 @@ import CloudKit
 import os
 import UIKit
 
+extension UIViewController {
+    /// CloudKit may finish after the user has closed the menu, opened another
+    /// sheet, or followed a link into another app.
+    var canPresentGroupShare: Bool {
+        // A sheet transition can temporarily leave a visible scene inactive.
+        guard let window = viewIfLoaded?.window, !window.isHidden,
+              let state = window.windowScene?.activationState,
+              state == .foregroundActive || state == .foregroundInactive,
+              presentedViewController == nil, !isBeingDismissed, !isMovingFromParent else { return false }
+        guard let navigationController else { return true }
+        return navigationController.visibleViewController === self && !navigationController.isBeingDismissed
+    }
+}
+
 /// Retained delegate coordinator for `UICloudSharingController`, avoiding retroactive protocol conformance on `CKContainer`.
 final class CloudSharingCoordinator: NSObject, UICloudSharingControllerDelegate {
     static let shared = CloudSharingCoordinator()
@@ -22,7 +36,7 @@ final class CloudSharingCoordinator: NSObject, UICloudSharingControllerDelegate 
         Haptics.play(.success)
         onShareDidChange?()
         Task {
-            await CKContainer.flashpaper.fetchAllGroups()
+            await CKContainer.flashpaper.fetchAllGroups(afterChange: true)
         }
     }
 
@@ -30,7 +44,7 @@ final class CloudSharingCoordinator: NSObject, UICloudSharingControllerDelegate 
         Haptics.play(.success)
         onShareDidChange?()
         Task {
-            await CKContainer.flashpaper.fetchAllGroups()
+            await CKContainer.flashpaper.fetchAllGroups(afterChange: true)
         }
     }
 

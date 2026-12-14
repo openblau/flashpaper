@@ -4,6 +4,33 @@
 import CloudKit
 import os
 
+/// Foregrounding, a push and accepting a share can coincide. Join the current
+/// read and batch changes that arrived during it into one more pass.
+@MainActor
+final class RefreshCoordinator {
+    private var active: Task<Void, Never>?
+    private var pending: (@MainActor () async -> Void)?
+    var hasPendingRefresh: Bool { pending != nil }
+
+    func request(afterChange: Bool = false,
+                 work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        if let active {
+            if afterChange { pending = work }
+            return active
+        }
+        let task = Task {
+            defer { active = nil }
+            await work()
+            while let next = pending {
+                pending = nil
+                await next()
+            }
+        }
+        active = task
+        return task
+    }
+}
+
 nonisolated enum CloudKitSyncError: Error, LocalizedError, Sendable {
     case accountUnavailable(CKAccountStatus)
     case missingUserRecordID
@@ -157,6 +184,7 @@ nonisolated extension CKContainer {
         var token: CKServerChangeToken?
 
         while true {
+            try Task.checkCancellation()
             let page = try await database.recordZoneChanges(inZoneWith: zoneID, since: token, desiredKeys: desiredKeys)
             for (_, modification) in page.modificationResultsByID {
                 switch modification {
@@ -165,6 +193,8 @@ nonisolated extension CKContainer {
                         recordsByID[change.record.recordID] = change.record
                     }
                 case let .failure(error):
+                    // A partial group list must not evict working camera tiles.
+                    if recordType == .group { throw error }
                     AppLogger.cloudKit.error("Zone change fetch failed: \(error.localizedDescription, privacy: .public)")
                 }
             }

@@ -4,10 +4,12 @@
 import CloudKit
 import Combine
 import os
+import SwiftUI
 import UIKit
 
 final class MyGroupsViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
+    var sharingTask: Task<Void, Never>?
 
     private lazy var activityIndicatorView: UIActivityIndicatorView = {
         let v = UIActivityIndicatorView(style: .large)
@@ -19,7 +21,6 @@ final class MyGroupsViewController: UIViewController {
     private lazy var emptyLabel: UILabel = {
         let l = UILabel()
         l.translatesAutoresizingMaskIntoConstraints = false
-        l.text = "Tap + to create a group, or tap two iPhones together to join one."
         l.textColor = .secondaryLabel
         l.font = UIFont.preferredFont(forTextStyle: .body)
         l.textAlignment = .center
@@ -43,6 +44,27 @@ final class MyGroupsViewController: UIViewController {
         return b
     }()
 
+    func showMembers(_ selection: GroupMemberSelection) {
+        let members = PhoneGroupsView(selection: selection) { [weak self] group in
+            guard let sheet = self?.presentedViewController as? UIHostingController<PhoneGroupsView>,
+                  sheet.canPresentGroupShare else { return }
+            await CKContainer.flashpaper.manage(group: group, sender: sheet)
+        }
+        present(UIHostingController(rootView: members), animated: true)
+    }
+
+    func openInvitation(_ row: PhoneMembership) {
+        guard !row.owned, row.state == .invited || row.state == .joining else { return }
+        Task { [weak self] in
+            do { try await PeerPush.shared.joinGroup(row) }
+            catch {
+                let alert = UIAlertController(title: "Couldn’t join group", message: "Check your connection and retry in My Groups.", preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .default))
+                self?.present(alert, animated: true)
+            }
+        }
+    }
+
     private lazy var myGroupsCollectionView: MyGroupsCollectionView = {
         let v = MyGroupsCollectionView()
         v.delegate = self
@@ -65,9 +87,13 @@ final class MyGroupsViewController: UIViewController {
         pairButton.accessibilityLabel = "Tap to Pair"
         navigationItem.rightBarButtonItems = [addButton, pairButton]
         bootstrap()
-        Task {
-            await CKContainer.flashpaper.fetchAllGroups()
-        }
+        refreshGroupsAction()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        sharingTask?.cancel()
+        sharingTask = nil
     }
 
     // MARK: - Actions
@@ -96,8 +122,16 @@ final class MyGroupsViewController: UIViewController {
     }
 
     @objc func refreshGroupsAction() {
-        Task {
+        Task { [weak self] in
             await CKContainer.flashpaper.fetchAllGroups()
+            // Account and network errors can finish without publishing a snapshot.
+            guard let self else { return }
+            activityIndicatorView.stopAnimating()
+            myGroupsCollectionView.refreshControl?.endRefreshing()
+            if Current.cloudKitGroupsSubject.value == nil && myGroupsCollectionView.groupsDataSource.snapshot().numberOfItems == 0 {
+                emptyLabel.text = "Couldn’t load your groups. Pull down to retry."
+                emptyLabel.isHidden = false
+            }
         }
     }
 }
@@ -105,7 +139,7 @@ final class MyGroupsViewController: UIViewController {
 extension MyGroupsViewController: ViewBootstrappable {
     func configureViews() {
         view.addSubview(myGroupsCollectionView)
-        myGroupsCollectionView.topAnchor.constraint(equalTo: view.topAnchor).isActive = true
+        myGroupsCollectionView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor).isActive = true
         myGroupsCollectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor).isActive = true
         myGroupsCollectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor).isActive = true
         myGroupsCollectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor).isActive = true
@@ -127,18 +161,26 @@ extension MyGroupsViewController: ViewBootstrappable {
     }
 
     func configureStreams() {
-        Current.groupsByPage
-            .receive(on: DispatchQueue.main)
-            .compactMap { $0.groups }
-            .sink { [weak self] groups in
+        Current.cameraGroupsByPage
+            .sink { [weak self] snapshot in
                 guard let self else { return }
+                let pending = PeerPush.shared.memberships().filter { !$0.owned && $0.state != .member }
+                guard snapshot.groups != nil || !pending.isEmpty else { return }
+                let groups = snapshot.groups ?? []
                 self.activityIndicatorView.stopAnimating()
-                self.myGroupsCollectionView.refreshControl?.endRefreshing()
-
-                self.emptyLabel.isHidden = !groups.isEmpty
-                self.emptyPairButton.isHidden = !groups.isEmpty
                 let list = self.myGroupsCollectionView
-                list.groupsDataSource.apply(GroupPages.snapshot(groups), animatingDifferences: list.window != nil)
+                list.refreshControl?.endRefreshing()
+                self.emptyLabel.text = "Tap + to create a group or use Tap to Pair to join one."
+                self.emptyLabel.isHidden = !groups.isEmpty || !pending.isEmpty
+                self.emptyPairButton.isHidden = self.emptyLabel.isHidden
+                var pages = GroupPages.snapshot(groups)
+                if !pending.isEmpty {
+                    if let first = pages.sectionIdentifiers.first { pages.insertSections([-1], beforeSection: first) }
+                    else { pages.appendSections([-1]) }
+                    pages.appendItems(pending.map { GroupValue(record: $0.displayRecord) }, toSection: -1)
+                }
+                pages.reconfigureItems(pages.itemIdentifiers.filter { $0.record?.recordType == "PhoneGroup" })
+                list.groupsDataSource.apply(pages, animatingDifferences: list.window != nil)
             }
             .store(in: &cancellables)
     }

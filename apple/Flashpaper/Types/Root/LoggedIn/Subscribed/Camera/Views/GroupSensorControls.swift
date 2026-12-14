@@ -29,7 +29,7 @@ final class GroupSensorControls {
         let name: String
     }
 
-    private let preferences: GroupCapturePreferences
+    private var preferences: GroupCapturePreferences
     private let motion = MotionSensor()
     private var targets: [Target] = []
     private var cancellables = Set<AnyCancellable>()
@@ -67,7 +67,7 @@ final class GroupSensorControls {
                 toggle(setting, target: targets.first)
             }, for: .touchUpInside)
         }
-        Current.groupsByPage
+        Current.cameraGroupsByPage
             .sink { [weak self] groups, account in
                 self?.configure(groups: groups ?? [], account: account)
             }.store(in: &cancellables)
@@ -98,6 +98,7 @@ final class GroupSensorControls {
     }
 
     func configure(groups: [CKRecord], account: String?) {
+        preferences.account = account
         targets = groups.compactMap { group in
             guard let account else { return nil }
             return Target(id: group.recordID,

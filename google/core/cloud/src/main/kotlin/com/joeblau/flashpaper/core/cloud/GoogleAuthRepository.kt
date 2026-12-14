@@ -1,0 +1,541 @@
+package com.joeblau.flashpaper.core.cloud
+
+import android.content.Context
+import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.SetOptions
+import com.joeblau.flashpaper.core.model.AuthRepository
+import com.joeblau.flashpaper.core.model.AuthState
+import com.joeblau.flashpaper.core.model.FlashUser
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import java.io.IOException
+import kotlin.math.roundToLong
+
+/**
+ * Google Sign-In + Firebase Auth + DataStore session persistence implementation of [AuthRepository].
+ *
+ * Works seamlessly both when Firebase / Google Cloud (`google-services.json`) is configured
+ * AND in local/demo/emulator/JVM mode when Firebase is absent.
+ */
+class GoogleAuthRepository(
+    private val dataStore: DataStore<Preferences>,
+    private val context: Context? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
+    private val httpClientProvider: (() -> OkHttpClient)? = null,
+) : AuthRepository {
+
+    constructor(
+        context: Context,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        clockMs: () -> Long = { System.currentTimeMillis() },
+        scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
+    ) : this(
+        dataStore = FlashpaperCloudDataStore.get(context),
+        context = context.applicationContext,
+        ioDispatcher = ioDispatcher,
+        clockMs = clockMs,
+        scope = scope,
+    )
+
+    private val _authState = MutableStateFlow<AuthState>(AuthState.Loading)
+    override val authState: StateFlow<AuthState> = _authState.asStateFlow()
+
+    private val stateMutex = Mutex()
+
+    @Volatile
+    private var suggestedNameCache: String? = null
+
+    @Volatile
+    private var demoSessionFlag: Boolean = false
+
+    init {
+        scope.launch {
+            restorePersistedSessionIfLoading()
+        }
+    }
+
+    val driveAccess: DriveAccess by lazy {
+        DriveAccess(requireNotNull(context), httpClientProvider = httpClientProvider)
+    }
+    internal val drive: PersonalDrive get() = driveAccess.files
+
+    val isFirebaseAvailable: Boolean
+        get() = FirebaseRuntime.isConfigured(context)
+
+    fun isDemoSession(): Boolean = demoSessionFlag || !isFirebaseAvailable
+
+    fun currentUserOrNull(): FlashUser? = (_authState.value as? AuthState.SignedIn)?.user
+
+    fun currentUidOrNull(): String? = currentUserOrNull()?.uid
+
+    /**
+     * Private local name suggestion derived from Google ID credential metadata.
+     * Mirrors Apple's `suggestedProfileName(for:)` — never published to Firestore until
+     * the user confirms their display name in Profile Setup.
+     */
+    fun suggestedProfileName(): String? = ProfileName.usable(suggestedNameCache)
+
+    /**
+     * Interactive Google Sign-In flow via Android Credential Manager (`GetGoogleIdOption`),
+     * delegating the returned ID token to [signInWithGoogle].
+     */
+    suspend fun signInWithCredentialManager(
+        activityContext: Context,
+        serverClientId: String,
+        filterByAuthorizedAccounts: Boolean = false,
+        autoSelectEnabled: Boolean = false,
+    ): Result<FlashUser> {
+        val trimmedClientId = serverClientId.trim()
+        if (trimmedClientId.isEmpty()) {
+            return Result.failure(
+                CloudSyncError.ValidationError("Google Sign-In server client ID is not configured."),
+            )
+        }
+        return runCatching {
+            val googleIdOption = GetGoogleIdOption.Builder()
+                .setFilterByAuthorizedAccounts(filterByAuthorizedAccounts)
+                .setServerClientId(trimmedClientId)
+                .setAutoSelectEnabled(autoSelectEnabled)
+                .build()
+
+            val request = GetCredentialRequest.Builder()
+                .addCredentialOption(googleIdOption)
+                .build()
+
+            val credentialManager = CredentialManager.create(activityContext)
+            val response = credentialManager.getCredential(
+                context = activityContext,
+                request = request,
+            )
+
+            val credential = response.credential
+            if (credential !is CustomCredential ||
+                credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+            ) {
+                throw CloudSyncError.AccountUnavailable("Unsupported sign-in credential type.")
+            }
+
+            val googleCredential = GoogleIdTokenCredential.createFrom(credential.data)
+            signInWithGoogle(
+                idToken = googleCredential.idToken,
+                displayName = googleCredential.displayName,
+                email = googleCredential.id,
+                photoUrl = googleCredential.profilePictureUri?.toString(),
+            ).getOrThrow()
+        }
+    }
+
+    /**
+     * Authenticates with Google ID token (Firebase Auth when configured, local persisted fallback
+     * when `google-services.json` is absent) and provisions the user's profile record with a single
+     * short retry backoff (`0..5s`) matching Apple's `CKContainer.signIn()`.
+     */
+    override suspend fun signInWithGoogle(
+        idToken: String,
+        displayName: String?,
+        email: String?,
+        photoUrl: String?,
+    ): Result<FlashUser> = withContext(ioDispatcher) {
+        if (idToken.isBlank()) {
+            return@withContext Result.failure(
+                CloudSyncError.AccountUnavailable("Sign in to your Google Account, then try again."),
+            )
+        }
+        suggestedNameCache = ProfileName.usable(displayName)
+
+        stateMutex.withLock {
+            runCatching {
+                try {
+                    performGoogleSignInAttempt(idToken, displayName, email, photoUrl)
+                } catch (error: Throwable) {
+                    val retrySeconds = (error as? CloudSyncError.NetworkError)
+                        ?.retryAfterSeconds
+                        ?.let(CloudSyncError::signInRetryDelaySeconds)
+                    if (retrySeconds != null) {
+                        delay((retrySeconds * 1000.0).roundToLong())
+                        performGoogleSignInAttempt(idToken, displayName, email, photoUrl)
+                    } else {
+                        throw error
+                    }
+                }
+            }
+        }
+    }
+
+    override suspend fun signInDemoOffline(displayName: String): Result<FlashUser> =
+        withContext(ioDispatcher) {
+            stateMutex.withLock {
+                runCatching {
+                    val now = clockMs()
+                    val usableName = ProfileName.usable(displayName)
+                    val resolvedName = usableName ?: ProfileName.PLACEHOLDER
+                    val prefs = safeReadPreferences()
+                    val existingUid = prefs[KEY_DEMO_UID]?.takeIf { it.isNotBlank() } ?: DEFAULT_DEMO_UID
+                    val existingAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH]
+                    val setupAlreadyDone = prefs[profileSetupKey(existingUid)] ?: false
+                    val needsSetup = usableName == null && !setupAlreadyDone
+
+                    val user = FlashUser(
+                        uid = existingUid,
+                        displayName = resolvedName,
+                        email = prefs[KEY_EMAIL] ?: "demo@flashpaper.app",
+                        avatarUrl = prefs[KEY_AVATAR_URL],
+                        localAvatarPath = existingAvatarPath,
+                        updatedAtEpochMs = now,
+                    )
+
+                    demoSessionFlag = true
+                    persistSession(
+                        user = user,
+                        needsProfileSetup = needsSetup,
+                        isDemo = true,
+                        markSetupDone = !needsSetup,
+                    )
+                    _authState.value = AuthState.SignedIn(user = user, needsProfileSetup = needsSetup)
+                    user
+                }
+            }
+        }
+
+    override suspend fun refreshSession(): AuthState = withContext(ioDispatcher) {
+        stateMutex.withLock {
+            val prefs = safeReadPreferences()
+            val cachedUid = prefs[KEY_UID]
+            val isDemo = prefs[KEY_IS_DEMO] ?: false
+
+            if (isFirebaseAvailable && !isDemo) {
+                val firebaseUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+                if (firebaseUser == null) {
+                    if (cachedUid.isNullOrBlank()) {
+                        _authState.value = AuthState.SignedOut
+                        return@withLock AuthState.SignedOut
+                    }
+                } else {
+                    val refreshed = runCatching {
+                        provisionOrLoadFirestoreUser(
+                            uid = firebaseUser.uid,
+                            fallbackEmail = firebaseUser.email,
+                            fallbackPhotoUrl = firebaseUser.photoUrl?.toString(),
+                            existingLocalAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH],
+                        )
+                    }.getOrNull()
+                    if (refreshed != null) {
+                        val (user, hasCloudName) = refreshed
+                        val setupDone = hasCloudName || (prefs[profileSetupKey(user.uid)] ?: false)
+                        val needsSetup = !setupDone || ProfileName.usable(user.displayName) == null
+                        demoSessionFlag = false
+                        persistSession(
+                            user = user,
+                            needsProfileSetup = needsSetup,
+                            isDemo = false,
+                            markSetupDone = !needsSetup,
+                        )
+                        val state = AuthState.SignedIn(user = user, needsProfileSetup = needsSetup)
+                        _authState.value = state
+                        return@withLock state
+                    }
+                }
+            }
+
+            restorePersistedSessionLocked()
+        }
+    }
+
+    override suspend fun signOut() {
+        withContext(ioDispatcher) {
+            stateMutex.withLock {
+                if (isFirebaseAvailable) {
+                    runCatching { FirebaseAuth.getInstance().signOut() }
+                }
+                if (isFirebaseAvailable && !demoSessionFlag && context != null) {
+                    runCatching {
+                        kotlinx.coroutines.withTimeoutOrNull(2_000L) {
+                            CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+                        }
+                    }
+                }
+                demoSessionFlag = false
+                suggestedNameCache = null
+                dataStore.edit { prefs ->
+                    prefs.remove(KEY_UID)
+                    prefs.remove(KEY_DISPLAY_NAME)
+                    prefs.remove(KEY_EMAIL)
+                    prefs.remove(KEY_AVATAR_URL)
+                    prefs.remove(KEY_LOCAL_AVATAR_PATH)
+                    prefs.remove(KEY_UPDATED_AT_MS)
+                    prefs.remove(KEY_NEEDS_PROFILE_SETUP)
+                    prefs.remove(KEY_IS_DEMO)
+                }
+                _authState.value = AuthState.SignedOut
+            }
+        }
+    }
+
+    /**
+     * Called by [CloudUserRepository] after an atomic profile update succeeds so [authState]
+     * and persisted DataStore session stay 100% consistent.
+     */
+    suspend fun updateCachedUser(
+        user: FlashUser,
+        markProfileSetupComplete: Boolean = ProfileName.usable(user.displayName) != null,
+    ) {
+        withContext(ioDispatcher) {
+            stateMutex.withLock {
+                val currentNeedsSetup = (_authState.value as? AuthState.SignedIn)?.needsProfileSetup ?: false
+                val nextNeedsSetup = if (markProfileSetupComplete) false else currentNeedsSetup
+                persistSession(
+                    user = user,
+                    needsProfileSetup = nextNeedsSetup,
+                    isDemo = isDemoSession(),
+                    markSetupDone = markProfileSetupComplete,
+                )
+                _authState.value = AuthState.SignedIn(user = user, needsProfileSetup = nextNeedsSetup)
+            }
+        }
+    }
+
+    /**
+     * Returns the current Firebase Auth ID token when signed into Firebase, or `null` offline.
+     */
+    suspend fun currentFirebaseIdToken(forceRefresh: Boolean = false): String? {
+        if (!isFirebaseAvailable || demoSessionFlag) return null
+        return runCatching {
+            FirebaseAuth.getInstance().currentUser?.getIdToken(forceRefresh)?.await()?.token
+        }.getOrNull()
+    }
+
+    private suspend fun performGoogleSignInAttempt(
+        idToken: String,
+        displayName: String?,
+        email: String?,
+        photoUrl: String?,
+    ): FlashUser {
+        val prefs = safeReadPreferences()
+        if (isFirebaseAvailable) {
+            val auth = FirebaseAuth.getInstance()
+            val credential = GoogleAuthProvider.getCredential(idToken, null)
+            val result = auth.signInWithCredential(credential).await()
+            val firebaseUser = result.user ?: throw CloudSyncError.MissingUserRecordId()
+            val (user, hasCloudName) = provisionOrLoadFirestoreUser(
+                uid = firebaseUser.uid,
+                fallbackEmail = firebaseUser.email ?: email,
+                fallbackPhotoUrl = photoUrl ?: firebaseUser.photoUrl?.toString(),
+                existingLocalAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH],
+            )
+            val setupAlreadyDone = hasCloudName || (prefs[profileSetupKey(user.uid)] ?: false)
+            val needsSetup = !setupAlreadyDone || ProfileName.usable(user.displayName) == null
+            demoSessionFlag = false
+            persistSession(
+                user = user,
+                needsProfileSetup = needsSetup,
+                isDemo = false,
+                markSetupDone = !needsSetup,
+            )
+            _authState.value = AuthState.SignedIn(user = user, needsProfileSetup = needsSetup)
+            return user
+        }
+
+        // Offline / unconfigured Firebase fallback so Google Sign-In callbacks still persist cleanly.
+        val deterministicUid = buildLocalUid(email, idToken)
+        val usableName = ProfileName.usable(displayName)
+        val setupAlreadyDone = prefs[profileSetupKey(deterministicUid)] ?: false
+        val needsSetup = !setupAlreadyDone && usableName == null
+        val user = FlashUser(
+            uid = deterministicUid,
+            displayName = usableName ?: ProfileName.PLACEHOLDER,
+            email = email,
+            avatarUrl = photoUrl,
+            localAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH],
+            updatedAtEpochMs = clockMs(),
+        )
+        demoSessionFlag = true
+        persistSession(
+            user = user,
+            needsProfileSetup = needsSetup,
+            isDemo = true,
+            markSetupDone = !needsSetup,
+        )
+        _authState.value = AuthState.SignedIn(user = user, needsProfileSetup = needsSetup)
+        return user
+    }
+
+    private suspend fun provisionOrLoadFirestoreUser(
+        uid: String,
+        fallbackEmail: String?,
+        fallbackPhotoUrl: String?,
+        existingLocalAvatarPath: String?,
+    ): Pair<FlashUser, Boolean> {
+        val db = FirebaseFirestore.getInstance()
+        val docRef = db.collection(CloudSchema.COLLECTION_USERS).document(uid)
+        val snapshot = docRef.get().await()
+        val now = clockMs()
+
+        if (snapshot.exists()) {
+            val remoteName = ProfileName.usable(snapshot.getString(CloudSchema.UserAliasKey.NAME.rawValue))
+            val remoteAvatar = snapshot.getString(CloudSchema.UserAliasKey.AVATAR.rawValue)
+                ?: snapshot.getString("avatarUrl")
+                ?: fallbackPhotoUrl
+            val remoteEmail = fallbackEmail ?: snapshot.getString("email")
+            val updatedAt = snapshot.getLong("updatedAtEpochMs") ?: now
+            val user = FlashUser(
+                uid = uid,
+                displayName = remoteName ?: ProfileName.PLACEHOLDER,
+                email = remoteEmail,
+                avatarUrl = remoteAvatar,
+                localAvatarPath = existingLocalAvatarPath,
+                updatedAtEpochMs = updatedAt,
+            )
+            return user to (remoteName != null)
+        }
+
+        // New account: store placeholder name until user confirms in Profile Setup (Apple privacy rule).
+        val newUser = FlashUser(
+            uid = uid,
+            displayName = ProfileName.PLACEHOLDER,
+            email = fallbackEmail,
+            avatarUrl = fallbackPhotoUrl,
+            localAvatarPath = existingLocalAvatarPath,
+            updatedAtEpochMs = now,
+        )
+        val payload = hashMapOf<String, Any?>(
+            "uid" to uid,
+            CloudSchema.UserAliasKey.NAME.rawValue to ProfileName.PLACEHOLDER,
+            CloudSchema.UserAliasKey.CREATOR.rawValue to uid,
+            CloudSchema.UserAliasKey.AVATAR.rawValue to fallbackPhotoUrl,
+            "updatedAtEpochMs" to now,
+        )
+        docRef.set(payload, SetOptions.merge()).await()
+        return newUser to false
+    }
+
+    private suspend fun restorePersistedSessionIfLoading(): AuthState = stateMutex.withLock {
+        if (_authState.value !is AuthState.Loading) {
+            return@withLock _authState.value
+        }
+        restorePersistedSessionLocked()
+    }
+
+    private suspend fun restorePersistedSessionLocked(): AuthState {
+        val prefs = safeReadPreferences()
+        val uid = prefs[KEY_UID]
+        if (uid.isNullOrBlank()) {
+            _authState.value = AuthState.SignedOut
+            return AuthState.SignedOut
+        }
+        val isDemo = prefs[KEY_IS_DEMO] ?: !isFirebaseAvailable
+        demoSessionFlag = isDemo
+        val name = prefs[KEY_DISPLAY_NAME] ?: ProfileName.PLACEHOLDER
+        val setupDone = prefs[profileSetupKey(uid)] ?: false
+        val needsSetup = prefs[KEY_NEEDS_PROFILE_SETUP] ?: (!setupDone || ProfileName.usable(name) == null)
+        val user = FlashUser(
+            uid = uid,
+            displayName = name,
+            email = prefs[KEY_EMAIL],
+            avatarUrl = prefs[KEY_AVATAR_URL],
+            localAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH],
+            updatedAtEpochMs = prefs[KEY_UPDATED_AT_MS] ?: 0L,
+        )
+        val state = AuthState.SignedIn(user = user, needsProfileSetup = needsSetup)
+        _authState.value = state
+        return state
+    }
+
+    private suspend fun persistSession(
+        user: FlashUser,
+        needsProfileSetup: Boolean,
+        isDemo: Boolean,
+        markSetupDone: Boolean,
+    ) {
+        dataStore.edit { prefs ->
+            prefs[KEY_UID] = user.uid
+            prefs[KEY_DISPLAY_NAME] = user.displayName
+            prefs[KEY_UPDATED_AT_MS] = user.updatedAtEpochMs
+            prefs[KEY_NEEDS_PROFILE_SETUP] = needsProfileSetup
+            prefs[KEY_IS_DEMO] = isDemo
+            if (isDemo) {
+                prefs[KEY_DEMO_UID] = user.uid
+            }
+            val email = user.email
+            if (email != null) {
+                prefs[KEY_EMAIL] = email
+            } else {
+                prefs.remove(KEY_EMAIL)
+            }
+            val avatarUrl = user.avatarUrl
+            if (avatarUrl != null) {
+                prefs[KEY_AVATAR_URL] = avatarUrl
+            } else {
+                prefs.remove(KEY_AVATAR_URL)
+            }
+            val localAvatarPath = user.localAvatarPath
+            if (localAvatarPath != null) {
+                prefs[KEY_LOCAL_AVATAR_PATH] = localAvatarPath
+            } else {
+                prefs.remove(KEY_LOCAL_AVATAR_PATH)
+            }
+            if (markSetupDone) {
+                prefs[profileSetupKey(user.uid)] = true
+            }
+        }
+    }
+
+    private suspend fun safeReadPreferences(): Preferences = dataStore.data
+        .catch { error ->
+            if (error is IOException) emit(emptyPreferences()) else throw error
+        }
+        .first()
+
+    companion object {
+        const val DEFAULT_DEMO_UID: String = "demo-local-user"
+
+        private val KEY_UID = stringPreferencesKey("current_user_cloudkit_record_name")
+        private val KEY_DISPLAY_NAME = stringPreferencesKey("current_user_name")
+        private val KEY_EMAIL = stringPreferencesKey("current_user_email")
+        private val KEY_AVATAR_URL = stringPreferencesKey("current_user_avatar_url")
+        private val KEY_LOCAL_AVATAR_PATH = stringPreferencesKey("current_user_local_avatar_path")
+        private val KEY_UPDATED_AT_MS = longPreferencesKey("current_user_updated_at_ms")
+        private val KEY_NEEDS_PROFILE_SETUP = booleanPreferencesKey("current_user_needs_profile_setup")
+        private val KEY_IS_DEMO = booleanPreferencesKey("current_user_is_demo")
+        private val KEY_DEMO_UID = stringPreferencesKey("demo_local_user_uid")
+
+        fun profileSetupKey(uid: String): Preferences.Key<Boolean> =
+            booleanPreferencesKey("profile_setup.$uid")
+
+        private fun buildLocalUid(email: String?, idToken: String): String {
+            val seed = email?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: idToken
+            val sanitized = seed.replace(Regex("[^a-z0-9._-]"), "_")
+            return "local-${sanitized.take(40)}"
+        }
+    }
+}

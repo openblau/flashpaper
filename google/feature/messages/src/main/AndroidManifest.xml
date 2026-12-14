@@ -1,0 +1,83 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Strict privacy parity with apple/FlashpaperMessages/Info.plist:
+         ONLY Camera, Microphone, and Vibrate. Zero Location, Motion, Weather, or Account permissions. -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application>
+        <activity
+            android:name=".FlashMessagesActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize"
+            android:exported="true"
+            android:label="Flashpaper"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.Flashpaper.Messages"
+            android:windowSoftInputMode="adjustResize">
+
+            <!-- Attachment picker entrypoints for Google Messages & Android RCS clients -->
+            <intent-filter>
+                <action android:name="android.intent.action.GET_CONTENT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.OPENABLE" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.PICK" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+
+            <!-- Verified HTTPS App Links for ephemeral Flash links (v1) -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="flashpaper.app"
+                    android:pathPrefix="/flash/"
+                    android:scheme="https" />
+            </intent-filter>
+
+            <!-- Cross-platform Apple iMessage Flashpaper link compatibility -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="flashpaper.joeblau.com"
+                    android:scheme="https" />
+            </intent-filter>
+
+            <!-- Custom scheme fallback: flashpaper://flash?v=1&id=<uuid> -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="flash"
+                    android:scheme="flashpaper" />
+            </intent-filter>
+        </activity>
+
+        <!-- Dedicated FileProvider subclass scoped exclusively to ephemeral FlashpaperDrafts cache -->
+        <provider
+            android:name=".FlashMessagesFileProvider"
+            android:authorities="${applicationId}.messages.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/flash_messages_file_paths" />
+        </provider>
+    </application>
+
+</manifest>

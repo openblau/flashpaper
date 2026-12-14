@@ -1,0 +1,901 @@
+package com.joeblau.flashpaper.feature.camera
+
+import android.graphics.Bitmap
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import com.joeblau.flashpaper.core.editor.CameraEditState
+import com.joeblau.flashpaper.core.editor.CameraSensorControlState
+import com.joeblau.flashpaper.core.editor.InkStroke
+import com.joeblau.flashpaper.core.editor.NormalizedPoint
+import com.joeblau.flashpaper.core.haptics.RecordingHapticsEngine
+import com.joeblau.flashpaper.core.model.AppPreferencesRepository
+import com.joeblau.flashpaper.core.model.CameraEditorTool
+import com.joeblau.flashpaper.core.model.CaptureMediaType
+import com.joeblau.flashpaper.core.model.Constants
+import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.FlashUser
+import com.joeblau.flashpaper.core.model.GlobalSensorPauses
+import com.joeblau.flashpaper.core.model.GroupIconSpec
+import com.joeblau.flashpaper.core.model.GroupPages
+import com.joeblau.flashpaper.core.model.GroupRepository
+import com.joeblau.flashpaper.core.model.HapticCue
+import com.joeblau.flashpaper.core.model.InboxTap
+import com.joeblau.flashpaper.core.model.MessageRepository
+import com.joeblau.flashpaper.core.model.MusicProviderType
+import com.joeblau.flashpaper.core.model.MusicTrack
+import com.joeblau.flashpaper.core.model.PlaybackMetadata
+import com.joeblau.flashpaper.core.model.ReachabilityMonitor
+import com.joeblau.flashpaper.core.model.SensorSetting
+import com.joeblau.flashpaper.core.model.UserRepository
+import com.joeblau.flashpaper.core.sensors.SensorAccess
+import com.joeblau.flashpaper.core.sensors.SensorSharingPrompt
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import kotlin.math.PI
+import kotlin.math.min
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class CameraFeatureTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val testDispatcher = StandardTestDispatcher()
+    private val activeStores = mutableListOf<ViewModelStore>()
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+    }
+
+    @After
+    fun tearDown() {
+        activeStores.forEach { it.clear() }
+        activeStores.clear()
+        Dispatchers.resetMain()
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. 3-Second Cancel-Send State Machine & Concurrent Captures
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun pendingSendStateMachineHoldsReadyPayloadUntilCountdownElapsesAndHandlesLateReady() {
+        val machine = PendingSendStateMachine<String>()
+        val w1 = CancelSendWindow.start(sendId = "s1", nowMs = 1_000L, durationMs = 3_000L)
+
+        machine.begin(w1)
+        assertTrue(machine.contains("s1"))
+        assertEquals(w1, machine.latestWindow)
+        assertFalse(machine.isSending)
+
+        // Payload ready BEFORE 3s countdown elapses must NOT dispatch early.
+        assertNull(machine.markPayloadReady("asset-1", "s1"))
+        assertFalse(machine.isSending)
+
+        // When countdown elapses, ready payload is returned immediately and state becomes Uploading.
+        assertEquals("asset-1", machine.markCountdownElapsed("s1"))
+        assertNull(machine.latestWindow)
+        assertTrue(machine.isSending)
+
+        // Finish after upload returns null (assets are no longer unsent countdown assets).
+        assertNull(machine.finish("s1"))
+        assertFalse(machine.isSending)
+
+        // Second send where countdown elapses BEFORE payload is ready enters Preparing,
+        // then dispatches immediately when payload arrives.
+        val w2 = CancelSendWindow.start(sendId = "s2", nowMs = 5_000L, durationMs = 3_000L)
+        machine.begin(w2)
+        assertNull(machine.markCountdownElapsed("s2"))
+        assertTrue(machine.isSending)
+        assertEquals("asset-2", machine.markPayloadReady("asset-2", "s2"))
+        assertTrue(machine.isSending)
+    }
+
+    @Test
+    fun cancelBeforeThreeSecondsAbortsSendCleansTempFileAndPlaysCancelHaptic() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+
+        val capturedFiles = mutableListOf<File>()
+        val sendId = env.viewModel.capturePhotoWithCaptureBlock(
+            group = group,
+            captureRawPhoto = { rawFile ->
+                rawFile.writeBytes(byteArrayOf(1, 2, 3, 4))
+                capturedFiles.add(rawFile)
+                Result.success(rawFile)
+            },
+        )
+        assertNotNull(sendId)
+        runCurrent()
+
+        // Shutter haptic fired, cancel window active, nothing uploaded yet.
+        assertEquals(1, env.haptics.countOf(HapticCue.SHUTTER))
+        assertNotNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertTrue(env.messages.sentCalls.isEmpty())
+
+        // Advance 1.5s (still inside the 3-second cancel window) and cancel.
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertTrue(env.messages.sentCalls.isEmpty())
+
+        val cancelled = env.viewModel.cancelLatestSend()
+        assertTrue(cancelled)
+        runCurrent()
+
+        assertEquals(1, env.haptics.countOf(HapticCue.CANCEL))
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertNull(env.viewModel.uiState.value.activeFlight)
+
+        // Advance well past 3s — send must NEVER dispatch!
+        advanceTimeBy(5_000L)
+        advanceUntilIdle()
+        assertTrue(env.messages.sentCalls.isEmpty())
+        assertEquals(0, env.haptics.countOf(HapticCue.SUCCESS))
+        assertTrue(capturedFiles.all { !it.exists() })
+    }
+
+    @Test
+    fun timeoutAtThreeSecondsDispatchesSendPlaysSuccessAndAutoSavesWhenEnabled() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "Family")
+        env.groups.setGroups(listOf(group))
+        env.preferences.setAutoSave(true)
+        advanceUntilIdle()
+
+        env.viewModel.capturePhotoWithCaptureBlock(
+            group = group,
+            captureRawPhoto = { rawFile ->
+                rawFile.writeBytes(byteArrayOf(9, 8, 7, 6))
+                Result.success(rawFile)
+            },
+        )
+        runCurrent()
+
+        // At 2999ms, send must still be waiting in countdown.
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS - 1L)
+        runCurrent()
+        assertTrue(env.messages.sentCalls.isEmpty())
+        assertNotNull(env.viewModel.uiState.value.cancelSendWindow)
+
+        // Crossing 3000ms dispatches send, triggers SUCCESS haptic, and invokes auto-save.
+        advanceTimeBy(1L)
+        advanceUntilIdle()
+
+        assertEquals(1, env.messages.sentCalls.size)
+        val sent = env.messages.sentCalls.single()
+        assertEquals("g1", sent.group.id)
+        assertEquals(CaptureMediaType.PHOTO, sent.mediaType)
+        assertEquals(1, env.haptics.countOf(HapticCue.SUCCESS))
+        assertEquals(1, env.autoSaver.savedMediaTypes.size)
+        assertEquals(CaptureMediaType.PHOTO, env.autoSaver.savedMediaTypes.single())
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertFalse(env.viewModel.uiState.value.isUploading)
+    }
+
+    @Test
+    fun overlappingCapturesKeepIndependentDeadlinesAndCancelOnlyLatest() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val groupA = sampleGroup("gA", "Alpha")
+        val groupB = sampleGroup("gB", "Beta")
+        env.groups.setGroups(listOf(groupA, groupB))
+        advanceUntilIdle()
+
+        // Capture A at t = 0ms
+        val sendA = env.viewModel.capturePhotoWithCaptureBlock(group = groupA) { f ->
+            f.writeBytes(byteArrayOf(1))
+            Result.success(f)
+        }
+        runCurrent()
+        assertEquals(sendA, env.viewModel.uiState.value.cancelSendWindow?.sendId)
+
+        // Capture B at t = 1500ms
+        advanceTimeBy(1_500L)
+        val sendB = env.viewModel.capturePhotoWithCaptureBlock(group = groupB) { f ->
+            f.writeBytes(byteArrayOf(2))
+            Result.success(f)
+        }
+        runCurrent()
+        assertEquals(sendB, env.viewModel.uiState.value.cancelSendWindow?.sendId)
+
+        // Cancel latest at t = 2000ms -> cancels ONLY B; A's window stays active!
+        advanceTimeBy(500L)
+        assertTrue(env.viewModel.cancelLatestSend())
+        runCurrent()
+        assertEquals(sendA, env.viewModel.uiState.value.cancelSendWindow?.sendId)
+
+        // Advance to t = 3000ms -> A dispatches, B never dispatches!
+        advanceTimeBy(1_000L)
+        advanceUntilIdle()
+
+        assertEquals(1, env.messages.sentCalls.size)
+        assertEquals("gA", env.messages.sentCalls.single().group.id)
+    }
+
+    @Test
+    fun slowPreparationPastThreeSecondsShowsUploadingAndDispatchesWhenReady() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "SlowGroup")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+
+        val slowCaptureGate = CompletableDeferred<Unit>()
+        env.viewModel.capturePhotoWithCaptureBlock(group = group) { f ->
+            slowCaptureGate.await()
+            f.writeBytes(byteArrayOf(42))
+            Result.success(f)
+        }
+        runCurrent()
+
+        // Countdown expires at 3000ms while capture is still blocked -> enters Preparing (`isUploading == true`)
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS)
+        runCurrent()
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertTrue(env.viewModel.uiState.value.isUploading)
+        assertTrue(env.messages.sentCalls.isEmpty())
+
+        // Once raw photo completes, upload dispatches immediately!
+        slowCaptureGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, env.messages.sentCalls.size)
+        assertFalse(env.viewModel.uiState.value.isUploading)
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Group-Private Locked Edit Retention Across Groups
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun groupPrivateLockedEditsStayPrivateToLockedGroupAndRestoreOnReturn() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val groupA = sampleGroup("groupA", "Besties")
+        val groupB = sampleGroup("groupB", "Coworkers")
+        env.groups.setGroups(listOf(groupA, groupB))
+        advanceUntilIdle()
+
+        // Enable LOCK only for groupA (no consent dialog needed for LOCK).
+        env.viewModel.onSensorControlTapped(SensorSetting.LOCK, groupA)
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.lockControl.isActive)
+        assertEquals(setOf("groupA"), env.viewModel.uiState.value.lockControl.enabledGroupIds)
+
+        // Add drawing stroke + caption text.
+        val sampleStroke = InkStroke(
+            points = listOf(NormalizedPoint(0.2f, 0.3f), NormalizedPoint(0.6f, 0.7f)),
+            colorArgb = 0xFFFFFFFFL,
+            widthDp = 12f,
+        )
+        env.viewModel.openEditorTool(CameraEditorTool.TEXT)
+        env.viewModel.updateCaptionText("Secret A")
+        env.viewModel.addDrawingStroke(sampleStroke)
+        env.viewModel.dismissEditor()
+
+        // Capture 1: send to locked groupA -> watermark applied AND kept on canvas!
+        env.viewModel.capturePhotoWithCaptureBlock(group = groupA) { f ->
+            f.writeBytes(byteArrayOf(1))
+            Result.success(f)
+        }
+        runCurrent()
+
+        assertEquals(1, env.mediaProcessor.preparedPhotoCalls.size)
+        assertTrue(env.mediaProcessor.preparedPhotoCalls[0].hasWatermark)
+        assertEquals("Secret A", env.mediaProcessor.preparedPhotoCalls[0].editState.text.text)
+        // Edits remain visible for groupA because groupA is locked.
+        assertEquals("Secret A", env.viewModel.uiState.value.editState.text.text)
+        assertEquals(1, env.viewModel.uiState.value.editState.drawing.strokes.size)
+
+        // Capture 2: immediately send to unlocked groupB -> groupA's untouched locked edits MUST NOT leak!
+        env.viewModel.capturePhotoWithCaptureBlock(group = groupB) { f ->
+            f.writeBytes(byteArrayOf(2))
+            Result.success(f)
+        }
+        runCurrent()
+
+        assertEquals(2, env.mediaProcessor.preparedPhotoCalls.size)
+        assertFalse(env.mediaProcessor.preparedPhotoCalls[1].hasWatermark)
+        assertEquals("", env.mediaProcessor.preparedPhotoCalls[1].editState.text.text)
+        assertTrue(env.mediaProcessor.preparedPhotoCalls[1].editState.drawing.isEmpty)
+        // Canvas is now clean.
+        assertTrue(env.viewModel.uiState.value.editState.isWatermarkClean)
+
+        // Capture 3: tap locked groupA again while canvas is clean -> groupA's private edits restore!
+        env.viewModel.capturePhotoWithCaptureBlock(group = groupA) { f ->
+            f.writeBytes(byteArrayOf(3))
+            Result.success(f)
+        }
+        runCurrent()
+
+        assertEquals(3, env.mediaProcessor.preparedPhotoCalls.size)
+        assertTrue(env.mediaProcessor.preparedPhotoCalls[2].hasWatermark)
+        assertEquals("Secret A", env.mediaProcessor.preparedPhotoCalls[2].editState.text.text)
+        assertEquals(1, env.mediaProcessor.preparedPhotoCalls[2].editState.drawing.strokes.size)
+
+        // Turning LOCK off for groupA drops its retained snapshot and clears currently displayed edits.
+        env.viewModel.onSensorControlTapped(SensorSetting.LOCK, groupA)
+        runCurrent()
+        assertFalse(env.viewModel.uiState.value.lockControl.isActive)
+        assertTrue(env.viewModel.uiState.value.editState.isWatermarkClean)
+        assertTrue(env.viewModel.uiState.value.editState.lockedByGroupId.isEmpty())
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. CaptureFlight Parabolic Arc Interpolation & Bounds
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun captureFlightParabolicArcHitsAllAppleKeyframesAndBounds() {
+        val preview = FlightRect(left = 0f, top = 0f, width = 1080f, height = 1600f)
+        // Rightmost tile on bottom row of 4x2 grid
+        val targetRight = FlightRect(left = 810f, top = 1870f, width = 270f, height = 270f)
+        val liftPx = 30f
+
+        val startX = preview.centerX // 540
+        val startY = preview.centerY // 800
+        val endX = targetRight.centerX // 945
+        val endY = targetRight.centerY // 2005
+        val dx = endX - startX // +405
+        val fit = min(targetRight.width / preview.width, targetRight.height / preview.height)
+        val expectedTiltRad = (dx / preview.width) * CaptureFlightMath.TILT_COEFFICIENT_RAD
+
+        // t = 0.00: preview center, full scale, zero rotation, fully opaque, no tile flash
+        val f0 = CaptureFlightMath.evaluate(0.00f, preview, targetRight, liftPx)
+        assertEquals(startX, f0.centerX, 0.01f)
+        assertEquals(startY, f0.centerY, 0.01f)
+        assertEquals(1.00f, f0.scale, 0.001f)
+        assertEquals(0.0f, f0.rotationRadians, 0.001f)
+        assertEquals(1.0f, f0.cardAlpha, 0.001f)
+        assertEquals(0.0f, f0.tileFlashAlpha, 0.001f)
+
+        // t = 0.22: lifted -liftPx vertically, drifted +5% dx, scale 0.86, tilted toward right tile
+        val fLift = CaptureFlightMath.evaluate(0.22f, preview, targetRight, liftPx)
+        assertEquals(startX + dx * 0.05f, fLift.centerX, 0.05f)
+        assertEquals(startY - liftPx, fLift.centerY, 0.05f)
+        assertTrue("Card should lift above preview center", fLift.centerY < startY)
+        assertEquals(0.86f, fLift.scale, 0.005f)
+        assertEquals(expectedTiltRad, fLift.rotationRadians, 0.001f)
+        assertEquals((expectedTiltRad * 180.0 / PI).toFloat(), fLift.rotationDegrees, 0.05f)
+        assertTrue("Tilt should be positive when flying right", fLift.rotationRadians > 0f)
+        assertEquals(1.0f, fLift.cardAlpha, 0.001f)
+        assertEquals(0.0f, fLift.tileFlashAlpha, 0.001f)
+
+        // Left tile tilts in opposite (negative) direction
+        val targetLeft = FlightRect(left = 0f, top = 1870f, width = 270f, height = 270f)
+        val fLiftLeft = CaptureFlightMath.evaluate(0.22f, preview, targetLeft, liftPx)
+        assertTrue("Tilt should be negative when flying left", fLiftLeft.rotationRadians < 0f)
+
+        // t = 0.76: arrives above the landing tile before the downward drop, un-rotated
+        val fHover = CaptureFlightMath.evaluate(0.76f, preview, targetRight, liftPx)
+        assertEquals(endX - dx * 0.04f, fHover.centerX, 0.05f)
+        assertEquals(endY - targetRight.height * 0.80f, fHover.centerY, 0.05f)
+        assertTrue("Card must hover above landing tile before dropping", fHover.centerY < endY)
+        assertEquals(fit * 1.55f, fHover.scale, 0.005f)
+        assertEquals(0.0f, fHover.rotationRadians, 0.001f)
+        assertEquals(1.0f, fHover.cardAlpha, 0.001f)
+
+        // t = 0.93: drops squarely onto tile center, tile flash peaks at 0.24, card is fading
+        val fImpact = CaptureFlightMath.evaluate(0.93f, preview, targetRight, liftPx)
+        assertEquals(endX, fImpact.centerX, 0.05f)
+        assertEquals(endY, fImpact.centerY, 0.05f)
+        assertEquals(fit * 0.82f, fImpact.scale, 0.005f)
+        assertEquals(CaptureFlightMath.TILE_FLASH_PEAK_ALPHA, fImpact.tileFlashAlpha, 0.005f)
+        assertTrue(fImpact.cardAlpha in 0.1f..0.9f)
+
+        // t = 1.00: settled on tile center, shrunk to fit * 0.55, invisible, flash gone
+        val fEnd = CaptureFlightMath.evaluate(1.00f, preview, targetRight, liftPx)
+        assertEquals(endX, fEnd.centerX, 0.05f)
+        assertEquals(endY, fEnd.centerY, 0.05f)
+        assertEquals(fit * 0.55f, fEnd.scale, 0.005f)
+        assertEquals(0.0f, fEnd.cardAlpha, 0.001f)
+        assertEquals(0.0f, fEnd.tileFlashAlpha, 0.001f)
+
+        // Dense 100-step sweep sanity check: finite, bounded, no overshoot past vertical envelope
+        for (step in 0..100) {
+            val t = step / 100f
+            val f = CaptureFlightMath.evaluate(t, preview, targetRight, liftPx)
+            assertTrue(f.centerX.isFinite() && f.centerY.isFinite())
+            assertTrue(f.scale > 0f && f.scale <= 1.05f)
+            assertTrue(f.centerY >= startY - liftPx - 1f)
+            assertTrue(f.centerY <= endY + 1f)
+            assertTrue(f.cardAlpha in 0f..1f)
+            assertTrue(f.tileFlashAlpha in 0f..CaptureFlightMath.TILE_FLASH_PEAK_ALPHA + 0.001f)
+        }
+
+        // Reduced-motion tile flash fallback (0.32 -> 0.0 over 180ms)
+        assertEquals(0.32f, CaptureFlightMath.evaluateReducedMotionFlash(0f), 0.001f)
+        assertEquals(0.16f, CaptureFlightMath.evaluateReducedMotionFlash(0.5f), 0.001f)
+        assertEquals(0.00f, CaptureFlightMath.evaluateReducedMotionFlash(1f), 0.001f)
+
+        // Thumbnail sample-size calculation targeting 896px max dimension
+        assertEquals(4, CaptureFlightMath.computeThumbnailSampleSize(4032, 3024, 896))
+        assertEquals(2, CaptureFlightMath.computeThumbnailSampleSize(1080, 1920, 896))
+        assertEquals(1, CaptureFlightMath.computeThumbnailSampleSize(600, 800, 896))
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Single-Group vs Multi-Group Sensor Toggle & Explicit Consent Prompt
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun sensorControlInteractionSwitchesBetweenDisabledDirectToggleAndMultiGroupMenu() {
+        val g1 = sampleGroup("g1", "Family")
+        val g2 = sampleGroup("g2", "Friends")
+
+        val emptyControl = CameraSensorControlState(
+            setting = SensorSetting.WEATHER,
+            isEnabled = false,
+            groups = emptyList(),
+        )
+        assertEquals(SensorControlInteraction.Disabled, resolveSensorControlInteraction(emptyControl))
+
+        val singleControl = CameraSensorControlState(
+            setting = SensorSetting.WEATHER,
+            isEnabled = true,
+            groups = listOf(g1),
+        )
+        assertEquals(SensorControlInteraction.DirectToggle(g1), resolveSensorControlInteraction(singleControl))
+
+        val multiControl = CameraSensorControlState(
+            setting = SensorSetting.WEATHER,
+            isEnabled = true,
+            groups = listOf(g1, g2),
+        )
+        assertEquals(
+            SensorControlInteraction.OpenGroupMenu(listOf(g1, g2)),
+            resolveSensorControlInteraction(multiControl),
+        )
+    }
+
+    @Test
+    fun firstTimeSensorToggleShowsExplicitConsentPromptAndAppliesPerGroupAfterConfirmation() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val g1 = sampleGroup("g1", "Close Friends")
+        val g2 = sampleGroup("g2", "Hiking Club")
+        env.groups.setGroups(listOf(g1))
+        advanceUntilIdle()
+
+        // Single-group direct toggle on Weather with no prior consent -> triggers explicit consent dialog!
+        env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, targetGroup = null)
+        runCurrent()
+
+        val consent = env.viewModel.uiState.value.pendingSensorConsent
+        assertNotNull(consent)
+        assertEquals(SensorSetting.WEATHER, consent?.setting)
+        assertEquals(g1, consent?.targetGroup)
+        assertEquals(SensorSharingPrompt.WEATHER, consent?.prompt)
+        assertFalse(env.viewModel.uiState.value.weatherControl.isActive)
+
+        // Dismissing consent keeps Weather off.
+        env.viewModel.dismissSensorConsent()
+        runCurrent()
+        assertNull(env.viewModel.uiState.value.pendingSensorConsent)
+        assertFalse(env.viewModel.uiState.value.weatherControl.isActive)
+
+        // Re-tap and confirm consent -> enables Weather for g1 and persists global consent.
+        env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, targetGroup = g1)
+        env.viewModel.confirmSensorConsent()
+        advanceUntilIdle()
+
+        assertNull(env.viewModel.uiState.value.pendingSensorConsent)
+        assertTrue(env.preferences.globalSensorPauses.value.hasWeatherConsent)
+        assertTrue(env.viewModel.uiState.value.weatherControl.isActive)
+        assertEquals(setOf("g1"), env.viewModel.uiState.value.weatherControl.enabledGroupIds)
+
+        // Add a second group -> now menu interaction is active; toggling g2 requires no second consent prompt!
+        env.groups.setGroups(listOf(g1, g2))
+        advanceUntilIdle()
+        assertTrue(env.viewModel.uiState.value.weatherControl.usesDropdownMenu)
+
+        env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, targetGroup = g2)
+        runCurrent()
+        assertNull(env.viewModel.uiState.value.pendingSensorConsent)
+        assertEquals(setOf("g1", "g2"), env.viewModel.uiState.value.weatherControl.enabledGroupIds)
+
+        // Turning g1 OFF leaves g2 ON.
+        env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, targetGroup = g1)
+        runCurrent()
+        assertEquals(setOf("g2"), env.viewModel.uiState.value.weatherControl.enabledGroupIds)
+        assertTrue(env.viewModel.uiState.value.weatherControl.isActive)
+
+        // Globally pausing Weather disables the control while preserving g2's underlying selection.
+        env.preferences.updateGlobalSensorPauses { it.copy(weatherPaused = true) }
+        advanceUntilIdle()
+        assertFalse(env.viewModel.uiState.value.weatherControl.isActive)
+        assertFalse(env.viewModel.uiState.value.weatherControl.isEnabled)
+        assertEquals(setOf("g2"), env.viewModel.uiState.value.sensorPreferences.activeGroupsFor(SensorSetting.WEATHER))
+    }
+
+    @Test
+    fun deniedSensorAccessIncludesSettingsHintInConsentPrompt() = runTest(testDispatcher) {
+        val env = createEnvironment(
+            scope = this,
+            sensorAccessProvider = object : SensorAccessProvider {
+                override fun accessFor(setting: SensorSetting): SensorAccess =
+                    if (setting == SensorSetting.LOCK) SensorAccess.AUTHORIZED else SensorAccess.DENIED
+
+                override fun isMotionHardwareAvailable(): Boolean = true
+            },
+        )
+        val g1 = sampleGroup("g1", "Roadtrip")
+        env.groups.setGroups(listOf(g1))
+        advanceUntilIdle()
+
+        env.viewModel.onSensorControlTapped(SensorSetting.LOCATION, g1)
+        runCurrent()
+
+        val consent = env.viewModel.uiState.value.pendingSensorConsent
+        assertNotNull(consent)
+        assertEquals(SensorAccess.DENIED, consent?.access)
+        assertTrue(consent!!.prompt.formattedMessage(consent.access).contains("Android Settings"))
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Top-Left Nav Mode, Pagination, Flight Cancellation & Unread Badge
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun editorNavModePaginationScrubbingAndInboxUnreadBadgeMatchParity() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val tenGroups = (1..10).map { i -> sampleGroup("g$i", "Group $i") }
+        env.groups.setGroups(tenGroups)
+        env.groups.saveGroupOrder(listOf("g10", "g9"))
+        advanceUntilIdle()
+
+        // 10 groups paginate into 8 + 2 with saved order preserved first.
+        val state = env.viewModel.uiState.value
+        assertEquals(2, state.groupPages.size)
+        assertEquals(GroupPages.CAPACITY, state.groupPages[0].size)
+        assertEquals(2, state.groupPages[1].size)
+        assertEquals("g10", state.groupPages[0][0].id)
+        assertEquals("g9", state.groupPages[0][1].id)
+
+        // Page dot scrubbing math
+        assertEquals(0, CameraTileGestureConfig.resolveScrubbedPage(touchX = 0f, totalWidth = 100f, pageCount = 3))
+        assertEquals(1, CameraTileGestureConfig.resolveScrubbedPage(touchX = 50f, totalWidth = 100f, pageCount = 3))
+        assertEquals(2, CameraTileGestureConfig.resolveScrubbedPage(touchX = 99f, totalWidth = 100f, pageCount = 3))
+
+        // Top-left nav mode transitions: MENU -> NONE (clean editing) -> CLEAR (stroke/text) -> NONE (cleared) -> MENU (done)
+        assertEquals(TopLeftNavMode.MENU, env.viewModel.uiState.value.topLeftNavMode)
+        env.viewModel.openEditorTool(CameraEditorTool.DRAW)
+        assertEquals(TopLeftNavMode.NONE, env.viewModel.uiState.value.topLeftNavMode)
+        env.viewModel.onDrawingStrokeStarted()
+        assertEquals(TopLeftNavMode.CLEAR, env.viewModel.uiState.value.topLeftNavMode)
+        env.viewModel.addDrawingStroke(
+            InkStroke(
+                points = listOf(NormalizedPoint(0.1f, 0.1f)),
+                colorArgb = 0xFFFFFFFFL,
+                widthDp = 12f,
+            ),
+        )
+        assertEquals(TopLeftNavMode.CLEAR, env.viewModel.uiState.value.topLeftNavMode)
+
+        // Music Sync stays enabled when Clear is tapped!
+        env.viewModel.toggleMusicSync(true)
+        env.viewModel.clearEdits()
+        assertEquals(TopLeftNavMode.NONE, env.viewModel.uiState.value.topLeftNavMode)
+        assertTrue(env.viewModel.uiState.value.editState.musicSyncEnabled)
+        assertTrue(env.viewModel.uiState.value.editState.isWatermarkClean)
+
+        env.viewModel.dismissEditor()
+        assertEquals(TopLeftNavMode.MENU, env.viewModel.uiState.value.topLeftNavMode)
+
+        // Unread inbox badge reflects inboxTaps and offline reachability.
+        env.messages.setInbox(
+            listOf(
+                InboxTap(id = "t1", filePath = "/tmp/1.jpg", mediaType = CaptureMediaType.PHOTO),
+                InboxTap(id = "t2", filePath = "/tmp/2.mp4", mediaType = CaptureMediaType.VIDEO),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(2, env.viewModel.uiState.value.unreadCount)
+        assertTrue(env.viewModel.uiState.value.isOnline)
+
+        env.reachability.setOnline(false)
+        advanceUntilIdle()
+        assertFalse(env.viewModel.uiState.value.isOnline)
+
+        // Switching group pages plays selection haptic and updates currentPage.
+        env.haptics.clear()
+        env.viewModel.onGroupPageSelected(1, fromUserInteraction = true)
+        assertEquals(1, env.viewModel.uiState.value.currentPage)
+        assertEquals(1, env.haptics.countOf(HapticCue.SELECTION))
+    }
+
+    // -------------------------------------------------------------------------
+    // Test Harness & Fakes
+    // -------------------------------------------------------------------------
+
+    private data class TestEnvironment(
+        val viewModel: CameraViewModel,
+        val groups: FakeGroupRepository,
+        val messages: FakeMessageRepository,
+        val users: FakeUserRepository,
+        val preferences: FakeAppPreferencesRepository,
+        val reachability: FakeReachabilityMonitor,
+        val haptics: RecordingHapticsEngine,
+        val mediaProcessor: RecordingCaptureMediaProcessor,
+        val autoSaver: RecordingAutoSaver,
+    )
+
+    private fun createEnvironment(
+        scope: TestScope,
+        sensorAccessProvider: SensorAccessProvider = AlwaysAuthorizedSensorAccessProvider,
+    ): TestEnvironment {
+        val groups = FakeGroupRepository()
+        val messages = FakeMessageRepository()
+        val users = FakeUserRepository()
+        val preferences = FakeAppPreferencesRepository()
+        val reachability = FakeReachabilityMonitor()
+        val haptics = RecordingHapticsEngine()
+        val mediaProcessor = RecordingCaptureMediaProcessor()
+        val autoSaver = RecordingAutoSaver()
+        val outboxDir = tempFolder.newFolder("outbox_${System.nanoTime()}")
+
+        val store = ViewModelStore()
+        activeStores.add(store)
+
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
+                return CameraViewModel(
+                    groupRepository = groups,
+                    messageRepository = messages,
+                    userRepository = users,
+                    appPreferencesRepository = preferences,
+                    reachabilityMonitor = reachability,
+                    haptics = haptics,
+                    sensorAccessProvider = sensorAccessProvider,
+                    mediaProcessor = mediaProcessor,
+                    autoSaver = autoSaver,
+                    tempDirectory = outboxDir,
+                    monotonicClockMs = { scope.testScheduler.currentTime },
+                    epochClockMs = { 1_750_000_000_000L + scope.testScheduler.currentTime },
+                    ioDispatcher = testDispatcher,
+                ) as T
+            }
+        }
+        val vm = ViewModelProvider(store, factory)[CameraViewModel::class.java]
+        return TestEnvironment(
+            viewModel = vm,
+            groups = groups,
+            messages = messages,
+            users = users,
+            preferences = preferences,
+            reachability = reachability,
+            haptics = haptics,
+            mediaProcessor = mediaProcessor,
+            autoSaver = autoSaver,
+        )
+    }
+
+    private fun sampleGroup(id: String, name: String): FlashGroup = FlashGroup(
+        id = id,
+        name = name,
+        ownerUid = "owner-1",
+        isOwned = true,
+        iconSpec = GroupIconSpec(),
+    )
+
+    private data class SentMediaCall(
+        val file: File,
+        val mediaType: CaptureMediaType,
+        val group: FlashGroup,
+        val metadata: PlaybackMetadata,
+    )
+
+    private data class PreparedPhotoCall(
+        val editState: CameraEditState,
+        val hasWatermark: Boolean,
+        val metadata: PlaybackMetadata,
+    )
+
+    private class RecordingCaptureMediaProcessor : CaptureMediaProcessor {
+        val preparedPhotoCalls = mutableListOf<PreparedPhotoCall>()
+
+        override suspend fun decodePhotoThumbnail(file: File, reduceMotion: Boolean): Bitmap? = null
+
+        override suspend fun decodeVideoThumbnail(
+            file: File,
+            durationMs: Long,
+            reduceMotion: Boolean,
+        ): Bitmap? = null
+
+        override suspend fun renderWatermarkBitmap(
+            editState: CameraEditState,
+            previewWidthPx: Int,
+            previewHeightPx: Int,
+            referenceWidthDp: Float,
+        ): Bitmap? = null
+
+        override suspend fun preparePhotoForSend(
+            rawPhotoFile: File,
+            outputFile: File,
+            editState: CameraEditState,
+            hasWatermark: Boolean,
+            previewWidthPx: Int,
+            previewHeightPx: Int,
+            previewWidthDp: Float,
+            metadata: PlaybackMetadata,
+        ): Result<File> {
+            preparedPhotoCalls.add(PreparedPhotoCall(editState, hasWatermark, metadata))
+            return runCatching {
+                outputFile.parentFile?.mkdirs()
+                rawPhotoFile.copyTo(outputFile, overwrite = true)
+                outputFile
+            }
+        }
+
+        override suspend fun prepareVideoForSend(
+            rawVideoFile: File,
+            outputFile: File,
+            editState: CameraEditState,
+            hasWatermark: Boolean,
+            previewWidthPx: Int,
+            previewHeightPx: Int,
+            previewWidthDp: Float,
+            metadata: PlaybackMetadata,
+            musicTrack: MusicTrack?,
+        ): Result<File> = Result.success(rawVideoFile)
+    }
+
+    private class RecordingAutoSaver : CaptureAutoSaver {
+        val savedMediaTypes = mutableListOf<CaptureMediaType>()
+        override suspend fun autoSave(file: File, mediaType: CaptureMediaType): Result<Unit> {
+            savedMediaTypes.add(mediaType)
+            return Result.success(Unit)
+        }
+    }
+
+    private class FakeGroupRepository : GroupRepository {
+        private val _groups = MutableStateFlow<List<FlashGroup>>(emptyList())
+        override val groups: StateFlow<List<FlashGroup>> = _groups.asStateFlow()
+
+        private val _orderIds = MutableStateFlow<List<String>>(emptyList())
+        override val groupOrderIds: StateFlow<List<String>> = _orderIds.asStateFlow()
+
+        override val orderedPages: Flow<List<List<FlashGroup>>> = combine(_groups, _orderIds) { g, o ->
+            GroupPages.paginate(g, o)
+        }
+
+        fun setGroups(list: List<FlashGroup>) {
+            _groups.value = list
+        }
+
+        override suspend fun fetchAllGroups(): Result<List<FlashGroup>> = Result.success(_groups.value)
+        override suspend fun createGroup(name: String, iconSpec: GroupIconSpec, iconPngBytes: ByteArray?): Result<FlashGroup> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun updateGroup(groupId: String, name: String, iconSpec: GroupIconSpec, iconPngBytes: ByteArray?): Result<FlashGroup> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun deleteGroup(groupId: String): Result<Unit> = Result.success(Unit)
+        override suspend fun removeMember(groupId: String, memberUid: String): Result<Unit> = error("Unexpected removal")
+        override suspend fun leaveGroup(groupId: String): Result<Unit> = Result.success(Unit)
+        override suspend fun saveGroupOrder(orderIds: List<String>) {
+            _orderIds.value = orderIds
+        }
+        override suspend fun ensureShareUrl(groupId: String): Result<String> = Result.success("https://flashpaper.app/invite/$groupId")
+        override suspend fun acceptInvitation(inviteUrl: String): Result<FlashGroup> =
+            Result.failure(UnsupportedOperationException())
+        override suspend fun enqueuePendingInvite(inviteUrl: String) = Unit
+        override suspend fun processPendingInvites(): Int = 0
+    }
+
+    private class FakeMessageRepository : MessageRepository {
+        private val _inbox = MutableStateFlow<List<InboxTap>>(emptyList())
+        override val inboxTaps: StateFlow<List<InboxTap>> = _inbox.asStateFlow()
+
+        private val _uploading = MutableStateFlow(false)
+        override val isUploading: StateFlow<Boolean> = _uploading.asStateFlow()
+
+        private val _syncing = MutableStateFlow(false)
+        override val isSyncing: StateFlow<Boolean> = _syncing.asStateFlow()
+
+        val sentCalls = mutableListOf<SentMediaCall>()
+
+        fun setInbox(taps: List<InboxTap>) {
+            _inbox.value = taps
+        }
+
+        override suspend fun syncInbox(): Result<List<InboxTap>> = Result.success(_inbox.value)
+
+        override suspend fun sendMedia(
+            file: File,
+            mediaType: CaptureMediaType,
+            group: FlashGroup,
+            metadata: PlaybackMetadata,
+        ): Result<Unit> {
+            sentCalls.add(SentMediaCall(file, mediaType, group, metadata))
+            return Result.success(Unit)
+        }
+
+        override suspend fun consumeLocalTap(tapId: String): Result<Unit> = Result.success(Unit)
+        override suspend fun flushUndownloadedMessages(manual: Boolean): Result<Int> = Result.success(0)
+    }
+
+    private class FakeUserRepository : UserRepository {
+        private val _currentUser = MutableStateFlow<FlashUser?>(
+            FlashUser(uid = "user-1", displayName = "Alex"),
+        )
+        override val currentUser: StateFlow<FlashUser?> = _currentUser.asStateFlow()
+
+        private val _friends = MutableStateFlow<List<FlashUser>>(emptyList())
+        override val friends: StateFlow<List<FlashUser>> = _friends.asStateFlow()
+
+        override suspend fun updateProfile(displayName: String, avatarBytes: ByteArray?): Result<FlashUser> =
+            Result.success(_currentUser.value!!)
+
+        override suspend fun refreshFriends(): Result<List<FlashUser>> = Result.success(emptyList())
+    }
+
+    private class FakeAppPreferencesRepository : AppPreferencesRepository {
+        private val _autoSave = MutableStateFlow(false)
+        override val autoSaveEnabled: StateFlow<Boolean> = _autoSave.asStateFlow()
+
+        private val _visualizer = MutableStateFlow(false)
+        override val visualizerEnabled: StateFlow<Boolean> = _visualizer.asStateFlow()
+
+        private val _onboarding = MutableStateFlow(true)
+        override val onboardingCompleted: StateFlow<Boolean> = _onboarding.asStateFlow()
+
+        private val _musicProvider = MutableStateFlow(MusicProviderType.AUTOMATIC)
+        override val musicProvider: StateFlow<MusicProviderType> = _musicProvider.asStateFlow()
+
+        private val _pauses = MutableStateFlow(GlobalSensorPauses())
+        override val globalSensorPauses: StateFlow<GlobalSensorPauses> = _pauses.asStateFlow()
+
+        override suspend fun setAutoSave(enabled: Boolean) {
+            _autoSave.value = enabled
+        }
+
+        override suspend fun setVisualizerEnabled(enabled: Boolean) {
+            _visualizer.value = enabled
+        }
+
+        override suspend fun setOnboardingCompleted(completed: Boolean) {
+            _onboarding.value = completed
+        }
+
+        override suspend fun setMusicProvider(provider: MusicProviderType) {
+            _musicProvider.value = provider
+        }
+
+        override suspend fun updateGlobalSensorPauses(transform: (GlobalSensorPauses) -> GlobalSensorPauses) {
+            _pauses.value = transform(_pauses.value)
+        }
+    }
+
+    private class FakeReachabilityMonitor : ReachabilityMonitor {
+        private val _online = MutableStateFlow(true)
+        override val isOnline: StateFlow<Boolean> = _online.asStateFlow()
+
+        fun setOnline(online: Boolean) {
+            _online.value = online
+        }
+    }
+}

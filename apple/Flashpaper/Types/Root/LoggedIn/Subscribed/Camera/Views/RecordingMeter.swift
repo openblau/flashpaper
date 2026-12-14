@@ -5,6 +5,26 @@ import UIKit
 
 /// Both meters cover the status and navigation bars behind the camera controls.
 enum CameraProgressLayout {
+    static func installMicrophoneStatus(in container: UIView, camera: CameraSessionController) {
+        var config = UIButton.Configuration.glass()
+        config.buttonSize = .small
+        config.image = UIImage(systemName: "mic.slash.fill")
+        config.imagePadding = 5
+        config.title = "Mic off"
+        let badge = UIButton(configuration: config)
+        badge.accessibilityTraits = .staticText
+        badge.accessibilityLabel = "Videos will record without microphone audio"
+        badge.isUserInteractionEnabled = false
+        badge.isHidden = !camera.isVideoOnly
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(badge)
+        NSLayoutConstraint.activate([
+            badge.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            badge.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 18)
+        ])
+        camera.onVideoOnlyChange = { [weak badge] silent in badge?.isHidden = !silent }
+    }
+
     static func install(_ meter: UIView, in container: UIView) {
         container.addSubview(meter)
         NSLayoutConstraint.activate([

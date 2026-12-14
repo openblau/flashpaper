@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude ephemeral media, saved taps, encrypted outboxes, and pending invite queues -->
+    <exclude domain="file" path="SavedTaps" />
+    <exclude domain="file" path="inbox" />
+    <exclude domain="file" path="outbox" />
+    <exclude domain="file" path="encrypted-outbox" />
+    <exclude domain="file" path="PendingGroupInvites.enc" />
+
+    <!-- Exclude hardware Keystore-wrapped cryptographic key and OAuth token preferences -->
+    <exclude domain="sharedpref" path="com.joeblau.flashpaper.secret_keystore.xml" />
+    <exclude domain="sharedpref" path="flashpaper_spotify_secure_tokens.xml" />
+</full-backup-content>

@@ -7,6 +7,15 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		FBA10000000000000000000B /* PairedPhonesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA10000000000000000000A /* PairedPhonesView.swift */; };
+		FBA10000000000000000000F /* PhoneGroupsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA10000000000000000000E /* PhoneGroupsView.swift */; };
+		FBA100000000000000000009 /* FirebaseAppCheck in Frameworks */ = {isa = PBXBuildFile; productRef = FBA100000000000000000008 /* FirebaseAppCheck */; };
+		FBA100000000000000000003 /* FirebaseMessaging in Frameworks */ = {isa = PBXBuildFile; productRef = FBA100000000000000000002 /* FirebaseMessaging */; };
+		FBA100000000000000000005 /* GoogleService-Info.plist in Resources */ = {isa = PBXBuildFile; fileRef = FBA100000000000000000004 /* GoogleService-Info.plist */; };
+		FBA100000000000000000007 /* PeerPush.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA100000000000000000006 /* PeerPush.swift */; };
+		FBA10000000000000000000D /* PhoneGroups.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA10000000000000000000C /* PhoneGroups.swift */; };
+		FBA200000000000000000011 /* PhoneMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000010 /* PhoneMedia.swift */; };
+		B0DA00000000000000000003 /* NearbyConnections in Frameworks */ = {isa = PBXBuildFile; productRef = B0DA00000000000000000002 /* NearbyConnections */; };
 		82914DBC07E0606276FBBD51 /* SpotifyiOS in Frameworks */ = {isa = PBXBuildFile; productRef = 48707DD18699501614F2728B /* SpotifyiOS */; };
 		A2414A613902A5A55C9D6488 /* SpotifyPhonePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */; };
 		648A312D5CD34BF298CA100A /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A092D38996B34802AF8E4FCA /* PrivacyInfo.xcprivacy */; };
@@ -61,6 +70,7 @@
 		ED82F2312468DF64005070E7 /* CKContainer+UICloudSharingControllerDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1AF2468DF63005070E7 /* CKContainer+UICloudSharingControllerDelegate.swift */; };
 		ED82F2322468DF64005070E7 /* EmptyDataView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B02468DF63005070E7 /* EmptyDataView.swift */; };
 		ED82F2332468DF64005070E7 /* Reachability.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B22468DF63005070E7 /* Reachability.swift */; };
+		B0DA00000000000000000005 /* PhonePairingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0DA00000000000000000004 /* PhonePairingSession.swift */; };
 		BB2026000000000000000003 /* ProximityPairingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB2026000000000000000002 /* ProximityPairingSession.swift */; };
 		ED82F2342468DF64005070E7 /* Formatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B32468DF63005070E7 /* Formatter.swift */; };
 		ED82F2352468DF64005070E7 /* World.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B42468DF63005070E7 /* World.swift */; };
@@ -211,6 +221,12 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		FBA10000000000000000000A /* PairedPhonesView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PairedPhonesView.swift; sourceTree = "<group>"; };
+		FBA10000000000000000000E /* PhoneGroupsView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PhoneGroupsView.swift; sourceTree = "<group>"; };
+		FBA100000000000000000004 /* GoogleService-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "GoogleService-Info.plist"; sourceTree = "<group>"; };
+		FBA100000000000000000006 /* PeerPush.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerPush.swift; sourceTree = "<group>"; };
+		FBA10000000000000000000C /* PhoneGroups.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneGroups.swift; sourceTree = "<group>"; };
+		FBA200000000000000000010 /* PhoneMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneMedia.swift; sourceTree = "<group>"; };
 		AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotifyPhonePlayer.swift; sourceTree = "<group>"; };
 		1C91A7E84958BFD9517292B6 /* Flashpaper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Flashpaper.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1E519411855163D974866C78 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
@@ -270,6 +286,7 @@
 		ED82F1AF2468DF63005070E7 /* CKContainer+UICloudSharingControllerDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CKContainer+UICloudSharingControllerDelegate.swift"; sourceTree = "<group>"; };
 		ED82F1B02468DF63005070E7 /* EmptyDataView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EmptyDataView.swift; sourceTree = "<group>"; };
 		ED82F1B22468DF63005070E7 /* Reachability.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Reachability.swift; sourceTree = "<group>"; };
+		B0DA00000000000000000004 /* PhonePairingSession.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PhonePairingSession.swift; sourceTree = "<group>"; };
 		BB2026000000000000000002 /* ProximityPairingSession.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProximityPairingSession.swift; sourceTree = "<group>"; };
 		ED82F1B32468DF63005070E7 /* Formatter.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Formatter.swift; sourceTree = "<group>"; };
 		ED82F1B42468DF63005070E7 /* World.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = World.swift; sourceTree = "<group>"; };
@@ -372,6 +389,9 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B0DA00000000000000000003 /* NearbyConnections in Frameworks */,
+				FBA100000000000000000003 /* FirebaseMessaging in Frameworks */,
+				FBA100000000000000000009 /* FirebaseAppCheck in Frameworks */,
 				82914DBC07E0606276FBBD51 /* SpotifyiOS in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -465,6 +485,7 @@
 				A092D38996B34802AF8E4FCA /* PrivacyInfo.xcprivacy */,
 				880AA06728253910B5D1F81A /* Info.plist */,
 				9E7383D01AD2CD3DC33CB3E2 /* Flashpaper.entitlements */,
+				FBA100000000000000000004 /* GoogleService-Info.plist */,
 			);
 			path = SupportingFiles;
 			sourceTree = "<group>";
@@ -597,6 +618,10 @@
 		BB2026000000000000000001 /* Pairing */ = {
 			isa = PBXGroup;
 			children = (
+				B0DA00000000000000000004 /* PhonePairingSession.swift */,
+				FBA100000000000000000006 /* PeerPush.swift */,
+				FBA10000000000000000000C /* PhoneGroups.swift */,
+				FBA200000000000000000010 /* PhoneMedia.swift */,
 				BB2026000000000000000002 /* ProximityPairingSession.swift */,
 			);
 			path = Pairing;
@@ -831,6 +856,8 @@
 				ED82F2012468DF64005070E7 /* MyGroupsDiffableDataSource.swift */,
 				ED82F2022468DF64005070E7 /* Controller */,
 				ED82F2062468DF64005070E7 /* MyGroupsViewController.swift */,
+				FBA10000000000000000000A /* PairedPhonesView.swift */,
+				FBA10000000000000000000E /* PhoneGroupsView.swift */,
 				ED82F2072468DF64005070E7 /* Views */,
 			);
 			path = Groups;
@@ -917,6 +944,9 @@
 			);
 			name = Flashpaper;
 			packageProductDependencies = (
+				B0DA00000000000000000002 /* NearbyConnections */,
+				FBA100000000000000000002 /* FirebaseMessaging */,
+				FBA100000000000000000008 /* FirebaseAppCheck */,
 				48707DD18699501614F2728B /* SpotifyiOS */,
 			);
 			productName = Flashpaper;
@@ -989,6 +1019,8 @@
 			);
 			mainGroup = 6803BFD8A97340E540815774;
 			packageReferences = (
+				B0DA00000000000000000001 /* XCRemoteSwiftPackageReference "nearby" */,
+				FBA100000000000000000001 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */,
 				A411E11789F125049DED80B9 /* XCRemoteSwiftPackageReference "ios-sdk" */,
 			);
 			projectDirPath = "";
@@ -1009,6 +1041,7 @@
 				648A312D5CD34BF298CA100A /* PrivacyInfo.xcprivacy in Resources */,
 				A82CDC252A3653C4519C16FA /* Assets.xcassets in Resources */,
 				8E0976B91A9C440BA7DAF963 /* Flashpaper.icon in Resources */,
+				FBA100000000000000000005 /* GoogleService-Info.plist in Resources */,
 				A5D2D31AF5834E87A45C945C /* Fire.png in Resources */,
 				514361ACE1A04C45B966E956 /* FlashBurn.wav in Resources */,
 				826BB4D062BA4B0BABEBD652 /* FlashBurnSources in Resources */,
@@ -1088,6 +1121,8 @@
 				ED82F2552468DF64005070E7 /* SearchContactTableViewCell.swift in Sources */,
 				ED82F25C2468DF64005070E7 /* SearchContactsTableView.swift in Sources */,
 				ED82F2702468DF64005070E7 /* MyGroupsViewController.swift in Sources */,
+				FBA10000000000000000000B /* PairedPhonesView.swift in Sources */,
+				FBA10000000000000000000F /* PhoneGroupsView.swift in Sources */,
 				ED82F2472468DF64005070E7 /* GroupPages.swift in Sources */,
 				ED82F2482468DF64005070E7 /* GroupValue.swift in Sources */,
 				ED82F21C2468DF64005070E7 /* EXIFProperties.swift in Sources */,
@@ -1158,6 +1193,10 @@
 				ED82F25B2468DF64005070E7 /* SearchContactsViewControllerDiffableDataSource.swift in Sources */,
 				ED82F24E2468DF64005070E7 /* ContactsCollectionView.swift in Sources */,
 				ED82F2332468DF64005070E7 /* Reachability.swift in Sources */,
+				B0DA00000000000000000005 /* PhonePairingSession.swift in Sources */,
+				FBA100000000000000000007 /* PeerPush.swift in Sources */,
+				FBA10000000000000000000D /* PhoneGroups.swift in Sources */,
+				FBA200000000000000000011 /* PhoneMedia.swift in Sources */,
 				BB2026000000000000000003 /* ProximityPairingSession.swift in Sources */,
 				BB2026000000000000000005 /* ProximityPairingViewController.swift in Sources */,
 				EDBDACC3247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift in Sources */,
@@ -1534,6 +1573,12 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		FBA100000000000000000001 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/firebase/firebase-ios-sdk.git";
+			traits = ();
+			requirement = {kind = exactVersion; version = 13.3.0; };
+		};
 		A411E11789F125049DED80B9 /* XCRemoteSwiftPackageReference "ios-sdk" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/spotify/ios-sdk.git";
@@ -1542,13 +1587,36 @@
 				version = 5.0.1;
 			};
 		};
+		B0DA00000000000000000001 /* XCRemoteSwiftPackageReference "nearby" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/google/nearby.git";
+			requirement = {
+				kind = revision;
+				revision = a972054ce945496b8c549a2143f43ebaa6561325;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		FBA100000000000000000008 /* FirebaseAppCheck */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = FBA100000000000000000001 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
+			productName = FirebaseAppCheck;
+		};
+		FBA100000000000000000002 /* FirebaseMessaging */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = FBA100000000000000000001 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
+			productName = FirebaseMessaging;
+		};
 		48707DD18699501614F2728B /* SpotifyiOS */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = A411E11789F125049DED80B9 /* XCRemoteSwiftPackageReference "ios-sdk" */;
 			productName = SpotifyiOS;
+		};
+		B0DA00000000000000000002 /* NearbyConnections */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B0DA00000000000000000001 /* XCRemoteSwiftPackageReference "nearby" */;
+			productName = NearbyConnections;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

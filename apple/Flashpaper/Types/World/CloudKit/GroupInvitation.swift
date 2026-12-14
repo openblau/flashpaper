@@ -9,8 +9,8 @@ import os
 struct GroupInvitation {
     let message: String
 
-    static func ownedGroups(_ groups: [CKRecord]) -> [CKRecord] {
-        groups.filter { $0.recordType == .group && $0.isOwnedByCurrentUser }
+    static func ownedGroups(_ groups: [CKRecord], restrictedTo id: CKRecord.ID? = nil) -> [CKRecord] {
+        groups.filter { $0.recordType == .group && $0.isOwnedByCurrentUser && (id == nil || $0.recordID == id) }
     }
 
     static func name(of group: CKRecord) -> String {
@@ -47,52 +47,62 @@ struct GroupInvitation {
 
 /// Only iOS-delivered shares enter this queue. Hold them through iCloud sign-in
 /// and interrupted onboarding, including a relaunch before sign-in finishes.
-final class GroupInvitationInbox {
+/// Isolate secure archiving and file I/O from the main thread. Serialize writes
+/// with incoming links, including links received during an acceptance request.
+actor GroupInvitationInbox {
     static let shared = GroupInvitationInbox()
-    let errorMessage = CurrentValueSubject<String?, Never>(nil)
+    @MainActor static let errorMessage = CurrentValueSubject<String?, Never>(nil)
     private let file = URL.applicationSupportDirectory.appendingPathComponent("PendingGroupInvites")
     private var pending: [CKShare.Metadata] = []
+    private var restored = false
     private var processing = false
 
-    private init() {
+    private init() {}
+
+    private func restoreIfNeeded() {
+        guard !restored else { return }
+        restored = true
         if let data = try? Data(contentsOf: file),
            let shares = try? NSKeyedUnarchiver.unarchivedArrayOfObjects(ofClass: CKShare.Metadata.self, from: data) {
             pending = shares.filter { $0.containerIdentifier == CKContainer.flashpaperContainerIdentifier }
         }
     }
 
-    func receive(_ metadata: CKShare.Metadata) {
+    nonisolated func receive(_ metadata: CKShare.Metadata) {
         guard metadata.containerIdentifier == CKContainer.flashpaperContainerIdentifier else { return }
-        if !pending.contains(where: { $0.share.recordID == metadata.share.recordID }) {
+        Task { await process(receiving: metadata) }
+    }
+
+    nonisolated func resumeAfterSignIn() {
+        Task { await process() }
+    }
+
+    private func process(receiving metadata: CKShare.Metadata? = nil) async {
+        restoreIfNeeded()
+        if let metadata, !pending.contains(where: { $0.share.recordID == metadata.share.recordID }) {
             pending.append(metadata)
             persist()
         }
-        resumeAfterSignIn()
-    }
-
-    func resumeAfterSignIn() {
-        guard Current.cloudKitUserSubject.value != nil, !pending.isEmpty, !processing else { return }
+        guard !pending.isEmpty, !processing else { return }
         processing = true
-        Task {
-            defer { processing = false }
-            var attempted = Set<CKRecord.ID>()
-            while Current.cloudKitUserSubject.value != nil,
-                  let metadata = pending.first(where: { !attempted.contains($0.share.recordID) }) {
-                let id = metadata.share.recordID
-                attempted.insert(id)
-                do {
-                    let outcome = try await CKContainer.flashpaper.acceptGroupShare(metadata)
-                    if case .joined = outcome { Haptics.play(.success) }
-                } catch {
-                    if Self.shouldRetry(error) {
-                        AppLogger.cloudKit.notice("Will retry the group invitation when Flashpaper reconnects")
-                        continue
-                    }
-                    errorMessage.send("Couldn’t join the group. Ask for a new invite.")
+        defer { processing = false }
+        var attempted = Set<CKRecord.ID>()
+        while let metadata = pending.first(where: { !attempted.contains($0.share.recordID) }) {
+            guard await MainActor.run(body: { Current.cloudKitUserSubject.value != nil }) else { return }
+            let id = metadata.share.recordID
+            attempted.insert(id)
+            do {
+                let outcome = try await CKContainer.flashpaper.acceptGroupShare(metadata)
+                if case .joined = outcome { await Haptics.play(.success) }
+            } catch {
+                if Self.shouldRetry(error) {
+                    AppLogger.cloudKit.notice("Will retry the group invitation when Flashpaper reconnects")
+                    continue
                 }
-                pending.removeAll { $0.share.recordID == id }
-                persist()
+                await MainActor.run { Self.errorMessage.send("Couldn’t join the group. Ask for a new invite.") }
             }
+            pending.removeAll { $0.share.recordID == id }
+            persist()
         }
     }
 

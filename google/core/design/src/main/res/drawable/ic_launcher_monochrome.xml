@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher supplies the color. Trace the paper edge and flame ribbons
+     in alpha, leaving the charred seam open even at home-screen size. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="450"
+    android:viewportHeight="450">
+    <group android:translateX="75" android:translateY="75">
+        <!-- Folded paper -->
+        <path android:fillColor="#FFFFFF" android:fillAlpha="0.83"
+            android:pathData="M-75,71 L-12,99 Q8,117 32,116 L50,124 Q71,127 64,158 L69,176 Q88,164 112,177 L139,201 Q166,192 188,209 L207,211 Q223,226 251,205 L284,185 Q312,184 321,163 L375,138 V375 H-75 Z" />
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M-30,232 L69,176 L64,158 Z M66,283 L139,201 L163,199 Z M139,201 L160,198 L188,209 L207,211 L124,248 Z M242,245 L284,185 L307,177 Z" />
+        <!-- Flame above the curl on the left -->
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M-56,10 C5,22 -22,99 31,100 C70,98 79,119 78,141 C79,159 101,146 126,167 C144,183 148,180 165,179 C190,181 195,193 211,194 C233,215 260,166 283,166 C314,163 293,107 352,74 C285,116 256,175 237,153 C223,138 239,126 222,97 C226,127 207,152 219,170 C194,131 200,118 159,86 C198,133 167,177 146,155 C96,104 110,62 151,27 C180,2 175,-24 206,-75 L115,-75 C128,22 75,62 43,77 C18,86 29,40 -56,10 Z" />
+        <!-- Cutouts separate the ascending flame tips. -->
+        <path android:fillColor="#FFFFFF" android:fillAlpha="0.5"
+            android:pathData="M86,123 C98,81 64,91 124,37 C87,78 110,110 129,144 Z M146,34 C147,67 171,75 172,105 C126,76 120,56 146,34 Z M269,147 Q235,115 269,65 Q255,107 287,132 Z" />
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M62,39 L74,11 L70,34 Z M181,59 L201,32 L193,51 Z M238,91 L245,76 L244,88 Z M41,71 L52,58 L50,67 Z" />
+    </group>
+</vector>

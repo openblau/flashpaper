@@ -5,7 +5,7 @@ import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
-struct GroupIcon: Codable, Equatable {
+nonisolated struct GroupIcon: Codable, Equatable, Sendable {
     static let symbols = [
         ("person.2.fill", "Friends"), ("heart.fill", "Heart"), ("house.fill", "Home"),
         ("star.fill", "Star"), ("flame.fill", "Flame"), ("bolt.fill", "Lightning"),

@@ -1,0 +1,98 @@
+package com.joeblau.flashpaper.core.cloud
+
+import com.joeblau.flashpaper.core.model.FlashGroup
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.*
+import org.junit.Test
+
+class PersonalDriveTest {
+    private fun withDrive(test: suspend (PersonalDrive, MockWebServer) -> Unit) = runBlocking {
+        MockWebServer().use { server ->
+            val drive = PersonalDrive(authorization = { uid ->
+                assertEquals("owner", uid)
+                "test-token"
+            }, root = server.url("/"))
+            test(drive, server)
+        }
+    }
+
+    @Test fun createPersonalGroupDoesNotGrantPermissionsOrPersistLocalUrls() = withDrive { drive, server ->
+        val group = FlashGroup("id", "Test", "owner", true, iconUrl = "file:///private/path")
+        val icon = byteArrayOf(1, 3, 7)
+        val data = PrivateGroupFile.encode(group, icon)
+        val result = PrivateGroupFile.decode("owner", data)
+        assertNull(result.group.shareUrl)
+        assertNull(result.group.iconUrl)
+        assertEquals("Test", result.group.name)
+        assertTrue(runCatching { PrivateGroupFile.decode("other", data) }.isFailure)
+        server.enqueue(MockResponse().setBody("""{"files":[]}"""))
+        server.enqueue(MockResponse().setBody("""{"id":"abc"}"""))
+        drive.put("owner", "group-id", data)
+        val list = server.takeRequest()
+        assertEquals("appDataFolder", list.requestUrl!!.queryParameter("spaces"))
+        assertEquals("Bearer test-token", list.getHeader("Authorization"))
+        val write = server.takeRequest()
+        assertEquals("POST", write.method)
+        assertEquals("multipart", write.requestUrl!!.queryParameter("uploadType"))
+        val body = write.body.readUtf8()
+        assertTrue(body.contains(""""parents":["appDataFolder"]"""))
+        assertFalse(body.contains("file:///"))
+        assertFalse(body.contains("permissions"))
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun replacePrivateFileAndRefuseInvalidIds() = withDrive { drive, server ->
+        server.enqueue(MockResponse().setBody("""{"files":[{"id":"old","name":"owner-avatar"}]}"""))
+        server.enqueue(MockResponse().setBody("{}"))
+        drive.put("owner", "avatar", byteArrayOf(7))
+        server.takeRequest()
+        val patch = server.takeRequest()
+        assertEquals("PATCH", patch.method)
+        assertEquals("/upload/drive/v3/files/old", patch.requestUrl!!.encodedPath)
+        assertTrue(runCatching { drive.download("owner", "../bad", 20) }.isFailure)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun explicitReadersOnlyBeforePublishingCiphertext() = withDrive { drive, server ->
+        server.enqueue(MockResponse().setBody("""{"id":"abc"}"""))
+        repeat(2) { server.enqueue(MockResponse().setBody("{}")) }
+        val readers = setOf("one@example.com", "two@example.com")
+        drive.deliver("owner", readers, byteArrayOf(23), "groups/a/messages/b") {
+            assertEquals(3, server.requestCount)
+            assertEquals("drive:abc", it)
+        }
+        assertFalse(server.takeRequest().body.readUtf8().contains("appDataFolder"))
+        readers.forEach { reader ->
+            val request = server.takeRequest()
+            assertEquals("/drive/v3/files/abc/permissions", request.requestUrl!!.encodedPath)
+            assertEquals("false", request.requestUrl!!.queryParameter("sendNotificationEmail"))
+            assertEquals("""{"type":"user","role":"reader","emailAddress":"$reader"}""", request.body.readUtf8())
+        }
+    }
+
+    @Test fun rejectedShareRollsBackFileAndNeverPublishes() = withDrive { drive, server ->
+        server.enqueue(MockResponse().setBody("""{"id":"abc"}"""))
+        server.enqueue(MockResponse().setResponseCode(403))
+        server.enqueue(MockResponse().setResponseCode(204))
+        var published = false
+        val attempt = runCatching {
+            drive.deliver("owner", setOf("one@example.com"), byteArrayOf(5), "publicMessages/a") { published = true }
+        }
+        assertTrue(attempt.isFailure)
+        assertFalse(published)
+        repeat(2) { server.takeRequest() }
+        assertEquals("DELETE", server.takeRequest().method)
+    }
+
+    @Test fun privateKeysRoundTripAndTruncationFailsClosed() {
+        val keys = RemotePrivateKeyRecord("owner", ByteArray(32) { 42 }, ByteArray(32) { 10 }, 1234L)
+        val backup = PrivateKeyBackup.encode(keys)
+        val restored = PrivateKeyBackup.decode("owner", backup)
+        assertArrayEquals(keys.agreementPrivateKey, restored.agreementPrivateKey)
+        assertArrayEquals(keys.signingPrivateKey, restored.signingPrivateKey)
+        assertEquals(keys.updatedAtEpochMs, restored.updatedAtEpochMs)
+        assertTrue(runCatching { PrivateKeyBackup.decode("owner", backup.copyOf(71)) }.isFailure)
+    }
+}

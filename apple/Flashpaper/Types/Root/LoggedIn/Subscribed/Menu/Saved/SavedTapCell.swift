@@ -82,7 +82,7 @@ final class SavedTapCell: UICollectionViewCell {
 
     func configure(url: URL) {
         loadTask?.cancel()
-        let movie = url.pathExtension.lowercased() == "mov"
+        let movie = ["mov", "mp4"].contains(url.pathExtension.lowercased())
         let kind = movie ? "Video" : "Photo"
         imageView.contentMode = .center
         imageView.image = UIImage(systemName: movie ? "video" : "photo")
@@ -118,7 +118,7 @@ final class SavedTapCell: UICollectionViewCell {
                 image = UIImage(cgImage: frame.image)
             }
             if !Task.isCancelled, let (time, metadata) = try? await asset.load(.duration, .metadata) {
-                author = await metadata.loadPlaybackMetadata().author
+                author = await metadata.loadPlaybackMetadata(movieURL: url).author
                 if time.seconds.isFinite, time.seconds > 0 {
                     duration = Duration.seconds(time.seconds.rounded(.up)).formatted(.time(pattern: .minuteSecond))
                 }

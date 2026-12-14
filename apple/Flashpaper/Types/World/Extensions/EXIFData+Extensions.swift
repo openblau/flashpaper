@@ -274,8 +274,84 @@ private extension AVMetadataIdentifier {
     nonisolated static let flashWeather = AVMetadataIdentifier(rawValue: "mdta/com.joeblau.flashpaper.weather")
 }
 
+/// Android appends a Flashpaper UUID box to the movie. AVFoundation only
+/// exposes the standard metadata tracks, so skip media payloads by their box size.
+nonisolated struct AndroidMovieMetadata: Decodable, Sendable {
+    let senderName: String?
+    let groupName: String?
+    let capturedAtEpochMs: Int64?
+    let latitude: Double?
+    let longitude: Double?
+    let placeName: String?
+    let avatarData: String?
+    let activity: String?
+    let weatherAreaCode: String?
+    let musicTitle: String?
+    let musicArtist: String?
+    let musicUrl: String?
+
+    private static let identifier = Data([0xf1, 0xa5, 0xb4, 0xa0]) + Data("FLASHPAPERM1".utf8)
+
+    @concurrent static func read(from url: URL) async throws -> Self? {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let length = try file.seekToEnd()
+        var offset: UInt64 = 0
+        var result: Self?
+        for _ in 0..<4096 {
+            guard offset <= length, length - offset >= 8 else { break }
+            try file.seek(toOffset: offset)
+            guard let header = try file.read(upToCount: 8), header.count == 8 else { break }
+            var size = header.prefix(4).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            var headerSize: UInt64 = 8
+            if size == 1 {
+                guard let wide = try file.read(upToCount: 8), wide.count == 8 else { break }
+                size = wide.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                headerSize = 16
+            } else if size == 0 {
+                size = length - offset
+            }
+            guard size >= headerSize, size <= length - offset else { break }
+            let bodySize = size - headerSize
+            if header.suffix(4) == Data("uuid".utf8), (18...1_048_592).contains(bodySize),
+               try file.read(upToCount: 16) == identifier,
+               let data = try file.read(upToCount: Int(bodySize - 16)), data.count == bodySize - 16,
+               let decoded = try? JSONDecoder().decode(Self.self, from: data) {
+                result = decoded
+            }
+            offset += size
+        }
+        return result
+    }
+
+    func playback(fallbackDate: Date) -> PlaybackMetadata {
+        var location: CLLocation?
+        if let latitude, let longitude,
+           CLLocationCoordinate2DIsValid(.init(latitude: latitude, longitude: longitude)) {
+            location = CLLocation(latitude: latitude, longitude: longitude)
+        }
+        var thumbnail = UIImage()
+        if location != nil, let avatarData, avatarData.utf8.count <= 43_692,
+           let data = Data(base64Encoded: avatarData), data.count <= 32_768,
+           let avatar = UIImage(data: data) {
+            thumbnail = avatar
+        }
+        let date = capturedAtEpochMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000) : nil }
+        return PlaybackMetadata(group: groupName ?? "-", author: senderName ?? "-", thumbnail: thumbnail,
+            date: date ?? fallbackDate, location: location, address: location == nil ? nil : placeName,
+            title: musicTitle, artist: musicArtist, songId: musicUrl,
+            activity: activity.flatMap(FlashActivity.init(rawValue:)),
+            weatherArea: weatherAreaCode.flatMap(WeatherArea.init(encoded:)))
+    }
+}
+
 extension Array where Element: AVMetadataItem {
-    nonisolated func loadPlaybackMetadata(fallbackDate: Date = Date()) async -> PlaybackMetadata {
+    nonisolated func loadPlaybackMetadata(fallbackDate: Date = Date(), movieURL: URL? = nil) async -> PlaybackMetadata {
+        if let movieURL, let android = try? await AndroidMovieMetadata.read(from: movieURL) {
+            // A missing Android location is an intentional privacy choice. Never
+            // resurrect older QuickTime GPS tags when the author turned sharing off.
+            return android.playback(fallbackDate: fallbackDate)
+        }
         let group = await firstStringValue(for: [.quickTimeMetadataAlbum, .quickTimeUserDataAlbum, .commonIdentifierAlbumName]) ?? "-"
         let author = await firstStringValue(for: [.quickTimeMetadataArtist, .quickTimeUserDataArtist, .commonIdentifierArtist]) ?? "-"
         let date = await firstDateValue(for: [.quickTimeMetadataCreationDate, .quickTimeUserDataCreationDate, .commonIdentifierCreationDate]) ?? fallbackDate

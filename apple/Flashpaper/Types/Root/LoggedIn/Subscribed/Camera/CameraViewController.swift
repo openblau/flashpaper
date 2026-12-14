@@ -174,6 +174,24 @@ final class UnreadTapsButton: UIButton {
     }
 }
 
+/// Give AVFoundation time to resume before touching its connections. Only
+/// attempt one automatic repair per activation, even if the camera stays busy.
+enum CameraPreviewRecovery {
+    static func check(after delay: Duration = .seconds(2),
+                      needsRepair: () -> Bool,
+                      repair: () -> Void,
+                      showRetry: () -> Void) async {
+        do {
+            try await Task.sleep(for: delay)
+            guard !Task.isCancelled, needsRepair() else { return }
+            repair()
+            try await Task.sleep(for: delay)
+            guard !Task.isCancelled, needsRepair() else { return }
+            showRetry()
+        } catch { return }
+    }
+}
+
 final class CameraViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
 
@@ -183,6 +201,8 @@ final class CameraViewController: UIViewController {
     private let sendProgressView = IndeterminateProgressView()
     private var sendStateMachine = PendingSendStateMachine<OutgoingMessageBatch>()
     private var inboxSyncTask: Task<Void, Never>?
+    private var previewCheck: Task<Void, Never>?
+    private var retriedMediaServicesReset = false
     private var statusToastTask: Task<Void, Never>?
     private var inboxMessageURLs: [URL] = []
 
@@ -192,8 +212,23 @@ final class CameraViewController: UIViewController {
     private var backgroundSends = [UUID: UIBackgroundTaskIdentifier]()
 
     isolated deinit {
+        inboxSyncTask?.cancel()
+        previewCheck?.cancel()
         for task in backgroundSends.values { UIApplication.shared.endBackgroundTask(task) }
     }
+
+    private lazy var retryCamera: UIButton = {
+        var config = UIButton.Configuration.glass()
+        config.title = "Try Camera Again"
+        config.image = UIImage(systemName: "arrow.clockwise")
+        config.imagePadding = 8
+        let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
+            self?.resumeCamera(repairPreview: true)
+        })
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.isHidden = true
+        return button
+    }()
 
     // Top left
     private lazy var menuButton: UIBarButtonItem = {
@@ -341,12 +376,52 @@ final class CameraViewController: UIViewController {
         super.viewDidAppear(animated)
         previewView.setSensorsActive(true)
         cameraSession.refreshOrientation()
-        cameraSession.startRunningIfNeeded()
+        resumeCamera()
+    }
+
+    // Returning from Messages or an iCloud share need not trigger viewDidAppear.
+    private func resumeCamera(repairPreview: Bool = false) {
+        guard viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive else { return }
         startForegroundInboxSync()
+        guard playbackViewController == nil else { return }
+        if repairPreview, !needsPreviewRepair { return }
+        retryCamera.isHidden = true
+        cameraSession.startRunningIfNeeded(repairPreview: repairPreview)
+        previewCheck?.cancel()
+        previewCheck = Task { [weak self] in
+            await CameraPreviewRecovery.check {
+                self?.needsPreviewRepair == true
+            } repair: {
+                guard !repairPreview else { return }
+                AppLogger.avFoundation.notice("Camera preview did not resume, reconnecting video")
+                self?.cameraSession.startRunningIfNeeded(repairPreview: true)
+            } showRetry: {
+                self?.retryCamera.isHidden = false
+            }
+        }
+    }
+
+    private var needsPreviewRepair: Bool {
+        guard viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
+              playbackViewController == nil, recording == nil, photoCaptures.isEmpty,
+              !previewView.isFlipBlurVisible, AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
+              let layer = previewView.previewLayer, !layer.isPreviewing else { return false }
+        if case .primeVideo = Current.mediaActionSubject.value { return false }
+        return true
+    }
+
+    private func interruptCapture() {
+        captureFlight.cancel()
+        if recording != nil {
+            Current.mediaActionSubject.send(.captureVideoEnd(at: CMClock.hostTimeClock.time))
+        } else if case .primeVideo = Current.mediaActionSubject.value {
+            Current.mediaActionSubject.send(.none)
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        previewCheck?.cancel()
         captureFlight.cancel()
         previewView.setSensorsActive(false)
         guard playbackViewController == nil else { return }
@@ -523,11 +598,11 @@ final class CameraViewController: UIViewController {
 
     private func uploadBatch(_ batch: OutgoingMessageBatch, for sendID: UUID) async {
         defer { finishSend(sendID) }
-        if !batch.records.isEmpty { Haptics.play(.send) }
+        if !batch.records.isEmpty || batch.phonePayload != nil { Haptics.play(.send) }
         switch await CKContainer.flashpaper.sendMessages(batch) {
         case let .sent(count, _):
             guard count > 0 else { return }
-            Haptics.play(count == batch.records.count ? .success : .warning)
+            Haptics.play(count == batch.records.count + (batch.phonePayload?.targets.count ?? 0) ? .success : .warning)
         case let .failed(message):
             showSendError("Upload failed: \(message)")
         }
@@ -641,6 +716,10 @@ extension CameraViewController: ViewBootstrappable {
         previewView.leadingAnchor.constraint(equalTo: view.leadingAnchor).isActive = true
         previewView.trailingAnchor.constraint(equalTo: view.trailingAnchor).isActive = true
 
+        view.addSubview(retryCamera)
+        retryCamera.centerXAnchor.constraint(equalTo: previewView.centerXAnchor).isActive = true
+        retryCamera.centerYAnchor.constraint(equalTo: previewView.centerYAnchor).isActive = true
+
         view.addSubview(editorBar)
         let aboveKeyboard = editorBar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -10)
         aboveKeyboard.priority = .defaultHigh
@@ -658,6 +737,7 @@ extension CameraViewController: ViewBootstrappable {
         fillWidth.isActive = true
 
         CameraProgressLayout.install(cancelProgressView, in: view)
+        CameraProgressLayout.installMicrophoneStatus(in: view, camera: cameraSession)
         view.addSubview(sendProgressView)
         NSLayoutConstraint.activate([
             sendProgressView.bottomAnchor.constraint(equalTo: previewView.bottomAnchor),
@@ -677,16 +757,56 @@ extension CameraViewController: ViewBootstrappable {
     }
 
     func configureStreams() {
+        previewView.previewLayer?.publisher(for: \.isPreviewing)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] previewing in
+                if previewing { self?.retryCamera.isHidden = true }
+            }
+            .store(in: &cancellables)
+
         NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
-            .sink { [weak self] _ in self?.captureFlight.cancel() }
+            .sink { [weak self] _ in
+                self?.previewCheck?.cancel()
+                self?.interruptCapture()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                self?.previewCheck?.cancel()
+                self?.cameraSession.stopRunning()
+                self?.inboxSyncTask?.cancel()
+                self?.inboxSyncTask = nil
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .merge(with: NotificationCenter.default.publisher(for: UIScene.didActivateNotification))
+            .merge(with: NotificationCenter.default.publisher(for: AVCaptureSession.interruptionEndedNotification, object: cameraSession.session))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self else { return }
+                if let scene = notification.object as? UIScene, scene !== self.viewIfLoaded?.window?.windowScene { return }
+                self.retriedMediaServicesReset = false
+                self.resumeCamera()
+            }
             .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification, object: cameraSession.session)
             .merge(with: NotificationCenter.default.publisher(for: AVCaptureSession.runtimeErrorNotification, object: cameraSession.session))
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard self?.recording != nil else { return }
-                Current.mediaActionSubject.send(.captureVideoEnd(at: CMClock.hostTimeClock.time))
+            .sink { [weak self] note in
+                guard let self else { return }
+                self.interruptCapture()
+                if note.name == AVCaptureSession.wasInterruptedNotification {
+                    self.previewCheck?.cancel()
+                    return
+                }
+                guard let error = note.userInfo?[AVCaptureSessionErrorKey] as? AVError else { return }
+                AppLogger.avFoundation.error("Camera runtime error: \(error.code.rawValue, privacy: .public)")
+                guard error.code == .mediaServicesWereReset, !self.retriedMediaServicesReset else { return }
+                self.retriedMediaServicesReset = true
+                self.resumeCamera()
             }
             .store(in: &cancellables)
 
@@ -720,6 +840,7 @@ extension CameraViewController: ViewBootstrappable {
                         guard let self else { return }
                         CKContainer.flashpaper.loadInbox()
                         self.cameraSession.restoreMicrophone()
+                        self.resumeCamera()
                     }
                 case .playback:
                     let deck = PlaybackNavigationController(navigationBarClass: PassthroughNavigationBar.self, toolbarClass: nil)
@@ -820,9 +941,10 @@ extension CameraViewController: ViewBootstrappable {
                     let metadata = MovieMetadataSnapshot.capture(group: group?[GroupKey.name] as? String, sensors: capture.sensors)
                     let url = URL.randomOutboxSaveURL(with: .mov)
                     let watermark = capture.watermark
-                    self.recording = (sendID, metadata.syncsAppleMusic, capture.sensors.keepsEdits)
+                    let syncMusic = !self.cameraSession.isVideoOnly && metadata.syncsAppleMusic
+                    self.recording = (sendID, syncMusic, capture.sensors.keepsEdits)
                     let musicStartHostTime: CMTime?
-                    if metadata.syncsAppleMusic {
+                    if syncMusic {
                         // play() resumes the current queue. Anchor recording start right when music starts
                         // so preroll silence never desyncs video/mic from the overlaid song or creates a loop pause.
                         MPMusicPlayerController.systemMusicPlayer.play()
@@ -850,7 +972,7 @@ extension CameraViewController: ViewBootstrappable {
                                 self.recording = nil
                                 self.endBackgroundSend(sendID)
                                 self.contactsCollectionView.isScrollEnabled = true
-                                if metadata.syncsAppleMusic { MPMusicPlayerController.systemMusicPlayer.pause() }
+                                if syncMusic { MPMusicPlayerController.systemMusicPlayer.pause() }
                                 SpotifyClient.shared.finishPreview()
                                 Current.mediaActionSubject.send(.none)
                                 self.showSendError("Couldn’t record video.")
@@ -885,22 +1007,28 @@ extension CameraViewController: ViewBootstrappable {
             }
             .store(in: &cancellables)
 
-        GroupInvitationInbox.shared.errorMessage
+        GroupInvitationInbox.errorMessage
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] message in
                 guard let self else { return }
                 self.showSendError(message)
-                GroupInvitationInbox.shared.errorMessage.send(nil)
+                GroupInvitationInbox.errorMessage.send(nil)
             }
             .store(in: &cancellables)
 
-        Current.groupsByPage
+        Current.loadingInitialGroups
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] loading in self?.contactsCollectionView.setLoading(loading) }
+            .store(in: &cancellables)
+
+        Current.cameraGroupsByPage
             .receive(on: DispatchQueue.main)
             .sink { [weak self] groups, _ in
-                guard let self else { return }
+                guard let self, let groups else { return }
                 self.captureFlight.cancel()
-                self.contactPageControl.numberOfPages = self.contactsCollectionView.showGroups(groups ?? [])
+                self.contactPageControl.numberOfPages = self.contactsCollectionView.showGroups(groups)
                 self.updatePageControlVisibility()
             }
             .store(in: &cancellables)

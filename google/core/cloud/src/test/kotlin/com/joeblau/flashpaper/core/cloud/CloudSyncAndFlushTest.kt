@@ -1,0 +1,1310 @@
+package com.joeblau.flashpaper.core.cloud
+
+import android.graphics.Bitmap
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import com.joeblau.flashpaper.core.crypto.InMemorySecretKeyStore
+import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
+import com.joeblau.flashpaper.core.crypto.RecipientPublicKey
+import com.joeblau.flashpaper.core.crypto.VideoEnvelopeCodec
+import com.joeblau.flashpaper.core.model.AuthState
+import com.joeblau.flashpaper.core.model.CaptureActivity
+import com.joeblau.flashpaper.core.model.CaptureMediaType
+import com.joeblau.flashpaper.core.model.Constants
+import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.GlobalSensorPauses
+import com.joeblau.flashpaper.core.model.GroupIconMark
+import com.joeblau.flashpaper.core.model.GroupIconSpec
+import com.joeblau.flashpaper.core.model.GroupIconTint
+import com.joeblau.flashpaper.core.model.GroupMember
+import com.joeblau.flashpaper.core.model.HapticCue
+import com.joeblau.flashpaper.core.model.HapticsEngine
+import com.joeblau.flashpaper.core.model.MusicProviderType
+import com.joeblau.flashpaper.core.model.PlaybackMetadata
+import com.joeblau.flashpaper.core.model.SubscriptionStatus
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.time.Instant
+import java.time.ZoneOffset
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class CloudSyncAndFlushTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    @Config(sdk = [32])
+    fun inboxAlertsOnlyAppearInBackground() {
+        val app = RuntimeEnvironment.getApplication()
+        val manager = app.getSystemService(android.app.NotificationManager::class.java)
+        var foreground = true
+        val helper = NotificationHelper(
+            app, ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+            isAppInForeground = { foreground },
+        )
+        helper.showInboxNotification(listOf("Weekend Crew"), body = "Joe Blau sent a photo.")
+        assertTrue(manager.activeNotifications.isEmpty())
+        foreground = false
+        helper.showInboxNotification(listOf("Weekend Crew"), body = "Joe Blau sent a photo.")
+        val extras = manager.activeNotifications.single().notification.extras
+        assertEquals("Weekend Crew", extras.getString(android.app.Notification.EXTRA_TITLE))
+        assertEquals("Joe Blau sent a photo.", extras.getString(android.app.Notification.EXTRA_TEXT))
+    }
+
+    private data class RecordedFcmDevice(
+        val uid: String,
+        val deviceId: String,
+        val fcmToken: String,
+        val updatedAtEpochMs: Long,
+    )
+
+    private class TestHapticsEngine : HapticsEngine {
+        private val _enabled = MutableStateFlow(true)
+        override val enabled: StateFlow<Boolean> = _enabled
+        val playedCues = mutableListOf<HapticCue>()
+
+        override fun setEnabled(enabled: Boolean) {
+            _enabled.value = enabled
+        }
+
+        override fun play(cue: HapticCue) {
+            if (_enabled.value) playedCues.add(cue)
+        }
+
+        override fun playBurnSequence(durationMs: Long) = Unit
+        override fun cancelBurnSequence() = Unit
+    }
+
+    private fun createDataStore(
+        scope: CoroutineScope,
+        name: String = "prefs_${UUID.randomUUID()}.preferences_pb",
+    ): DataStore<Preferences> {
+        val file = File(tempFolder.root, name)
+        return PreferenceDataStoreFactory.create(
+            scope = scope,
+            produceFile = { file },
+        )
+    }
+
+    // =========================================================================
+    // 1. Verified App Links & GroupInvitationInbox Encryption / Retry / Haptics
+    // =========================================================================
+
+    @Test
+    fun inviteLinkParserValidatesAndCanonicalizesAppLinks() {
+        assertEquals(
+            "AbCd1234_-xyz",
+            InviteLinkParser.parseInviteToken("https://flashpaper.app/invite/AbCd1234_-xyz?utm=1#frag"),
+        )
+        assertEquals(
+            "https://flashpaper.app/invite/AbCd1234_-xyz",
+            InviteLinkParser.canonicalizeInviteUrl("  https://FLASHPAPER.APP/invite/AbCd1234_-xyz/  "),
+        )
+
+        // Reject untrusted hosts, http scheme, short tokens, nested paths, userinfo
+        assertNull(InviteLinkParser.parseInviteToken("http://flashpaper.app/invite/AbCd123456"))
+        assertNull(InviteLinkParser.parseInviteToken("https://evil-flashpaper.app/invite/AbCd123456"))
+        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper.app/invite/short"))
+        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper.app/invite/abc12345/extra"))
+        assertNull(InviteLinkParser.parseInviteToken("https://user@flashpaper.app/invite/AbCd123456"))
+        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper.app/other/AbCd123456"))
+
+        // Single-message formatter parity
+        val formatted = GroupInvitationFormatter.formatMessage(
+            groupName = "Weekend Crew",
+            inviteUrl = "https://flashpaper.app/invite/AbCd123456",
+            installLink = "https://play.google.com/store/apps/details?id=com.joeblau.flashpaper",
+        )
+        assertTrue(formatted.startsWith("Join \u201CWeekend Crew\u201D on Flashpaper\nhttps://flashpaper.app/invite/AbCd123456"))
+        assertTrue(formatted.contains("https://play.google.com/store/apps/details?id=com.joeblau.flashpaper"))
+    }
+
+    @Test
+    fun groupInvitationInboxEncryptsAtRestRetriesTransientAndPlaysSuccessOnlyOnJoin() = runBlocking {
+        val queueFile = File(tempFolder.root, "PendingGroupInvites.enc")
+        val keyStore = InMemorySecretKeyStore()
+        val haptics = TestHapticsEngine()
+        var signedIn = false
+        var failTransiently = true
+
+        val dummyGroup = FlashGroup(
+            id = "g-1",
+            name = "Friends",
+            ownerUid = "owner-1",
+            isOwned = false,
+            shareUrl = "https://flashpaper.app/invite/TokenOne12345",
+        )
+        val alreadyGroup = dummyGroup.copy(
+            id = "g-2",
+            shareUrl = "https://flashpaper.app/invite/TokenTwo12345",
+        )
+
+        val inbox1 = GroupInvitationInbox(
+            storageFile = queueFile,
+            secretKeyStore = keyStore,
+            isSignedIn = { signedIn },
+            acceptInvite = { url ->
+                when {
+                    url.endsWith("TokenBad12345") -> Result.failure(CloudSyncError.InviteInvalid())
+                    failTransiently -> Result.failure(CloudSyncError.NetworkError("Offline"))
+                    url.endsWith("TokenTwo12345") -> Result.success(GroupInvitationOutcome.AlreadyMember(alreadyGroup))
+                    else -> Result.success(GroupInvitationOutcome.Joined(dummyGroup))
+                }
+            },
+            hapticsEngine = haptics,
+        )
+
+        // Enqueue while signed out (with duplicate + invalid URL ignored)
+        assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenOne12345"))
+        assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenOne12345?dup=true"))
+        assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenTwo12345"))
+        assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenBad12345"))
+        assertFalse(inbox1.enqueue("https://evil.example/invite/TokenEvil1234"))
+        assertEquals(3, inbox1.pendingCount())
+
+        // Verify persisted queue file is encrypted at rest (does not leak raw tokens in plaintext).
+        assertTrue(queueFile.exists())
+        val rawOnDisk = queueFile.readText(Charsets.ISO_8859_1)
+        assertFalse(rawOnDisk.contains("TokenOne12345"))
+        assertFalse(rawOnDisk.contains("TokenTwo12345"))
+
+        // Simulate app relaunch before sign-in completes
+        val inbox2 = GroupInvitationInbox(
+            storageFile = queueFile,
+            secretKeyStore = keyStore,
+            isSignedIn = { signedIn },
+            acceptInvite = { url ->
+                when {
+                    url.endsWith("TokenBad12345") -> Result.failure(CloudSyncError.InviteInvalid())
+                    failTransiently -> Result.failure(CloudSyncError.NetworkError("Offline"))
+                    url.endsWith("TokenTwo12345") -> Result.success(GroupInvitationOutcome.AlreadyMember(alreadyGroup))
+                    else -> Result.success(GroupInvitationOutcome.Joined(dummyGroup))
+                }
+            },
+            hapticsEngine = haptics,
+        )
+        assertEquals(3, inbox2.pendingCount())
+        assertEquals(0, inbox2.processPending()) // Still signed out
+
+        // Sign in while offline: permanent invalid invite is discarded with exact Apple message;
+        // transient failures remain queued for reconnect!
+        signedIn = true
+        assertEquals(0, inbox2.processPending())
+        assertEquals(2, inbox2.pendingCount())
+        assertEquals(GroupInvitationInbox.PERMANENT_JOIN_FAILURE_MESSAGE, inbox2.errorMessage.value)
+        assertTrue(haptics.playedCues.isEmpty())
+
+        // Network returns: both remaining invites succeed; SUCCESS haptic fires ONLY once (for Joined, not AlreadyMember)
+        failTransiently = false
+        assertEquals(2, inbox2.processPending())
+        assertEquals(0, inbox2.pendingCount())
+        assertFalse(queueFile.exists()) // Cleaned up completely when queue empties
+        assertEquals(listOf(HapticCue.SUCCESS), haptics.playedCues)
+    }
+
+    // =========================================================================
+    // 2. PKI Bootstrap, Multi-Device Sync, Anti-Spoofing & Destructive Reset
+    // =========================================================================
+
+    @Test
+    fun pkiBootstrapMultiDeviceRestoreAndResetKeys() = runBlocking {
+        val remoteBackend = InMemoryRemotePkiStoreBackend()
+        val device1KeyStore = InMemorySecretKeyStore()
+        val resetCallbackCount = AtomicInteger(0)
+
+        val pkiDevice1 = CloudPkiRepository(
+            secretKeyStore = device1KeyStore,
+            currentUidProvider = { "uid-alice" },
+            remoteBackendOverride = remoteBackend,
+            onKeysReset = { resetCallbackCount.incrementAndGet() },
+        )
+
+        assertEquals(0, pkiDevice1.keyByteCount())
+        assertTrue(pkiDevice1.ensureKeysBootstrapped().isSuccess)
+        assertEquals(32, pkiDevice1.keyByteCount())
+
+        val initialAgreement = pkiDevice1.localAgreementKeyPair()!!
+        val initialSigning = pkiDevice1.localSigningKeyPair()!!
+
+        val published = remoteBackend.fetchPublicKey("uid-alice")
+        assertNotNull(published)
+        assertEquals(Constants.VIDEO_ENVELOPE_VERSION, published!!.videoEnvelopeVersion)
+        assertArrayEquals(initialAgreement.publicKey, published.agreementPublicKey)
+        assertArrayEquals(initialSigning.publicKey, published.signingPublicKey)
+
+        // Multi-device restore on Device 2 with empty local keystore
+        val device2KeyStore = InMemorySecretKeyStore()
+        val pkiDevice2 = CloudPkiRepository(
+            secretKeyStore = device2KeyStore,
+            currentUidProvider = { "uid-alice" },
+            remoteBackendOverride = remoteBackend,
+        )
+        assertTrue(pkiDevice2.ensureKeysBootstrapped().isSuccess)
+        assertEquals(initialAgreement, pkiDevice2.localAgreementKeyPair())
+        assertEquals(initialSigning, pkiDevice2.localSigningKeyPair())
+
+        // Destructive key reset replaces local + remote keys and invokes callback
+        assertTrue(pkiDevice1.resetKeys().isSuccess)
+        assertEquals(1, resetCallbackCount.get())
+        val rotatedAgreement = pkiDevice1.localAgreementKeyPair()!!
+        val rotatedSigning = pkiDevice1.localSigningKeyPair()!!
+        assertNotEquals(initialAgreement, rotatedAgreement)
+        assertNotEquals(initialSigning, rotatedSigning)
+        assertArrayEquals(rotatedAgreement.publicKey, remoteBackend.fetchPublicKey("uid-alice")!!.agreementPublicKey)
+    }
+
+    @Test
+    fun pkiRecipientLookupRejectsSpoofedRecordsAndSelectsLatest() = runBlocking {
+        val remoteBackend = InMemoryRemotePkiStoreBackend()
+        val bobOld = PublicKeyCryptography.generateAgreementKeyPair()
+        val bobNew = PublicKeyCryptography.generateAgreementKeyPair()
+        val attacker = PublicKeyCryptography.generateAgreementKeyPair()
+        val dummySig = PublicKeyCryptography.generateSigningKeyPair().publicKey
+
+        // Legitimate older key
+        remoteBackend.putRawPublicKeyForTesting(
+            "uid-bob",
+            RemotePublicKeyRecord(
+                documentId = "legacy-bob-1",
+                ownerUid = "uid-bob",
+                creatorUid = "uid-bob",
+                agreementPublicKey = bobOld.publicKey,
+                signingPublicKey = dummySig,
+                videoEnvelopeVersion = null,
+                updatedAtEpochMs = 1_000L,
+            ),
+        )
+        // Legitimate newer key with VideoEnvelope v1
+        remoteBackend.putRawPublicKeyForTesting(
+            "uid-bob",
+            RemotePublicKeyRecord(
+                documentId = CloudSchema.publicKeyDocumentId("uid-bob"),
+                ownerUid = "uid-bob",
+                creatorUid = "uid-bob",
+                agreementPublicKey = bobNew.publicKey,
+                signingPublicKey = dummySig,
+                videoEnvelopeVersion = 1,
+                updatedAtEpochMs = 2_000L,
+            ),
+        )
+        // Spoofed record claiming creatorUid = "uid-bob" but owned by attacker with higher timestamp
+        remoteBackend.putRawPublicKeyForTesting(
+            "uid-bob",
+            RemotePublicKeyRecord(
+                documentId = "spoofed-bob",
+                ownerUid = "uid-attacker",
+                creatorUid = "uid-bob",
+                agreementPublicKey = attacker.publicKey,
+                signingPublicKey = dummySig,
+                videoEnvelopeVersion = 1,
+                updatedAtEpochMs = 9_999L,
+            ),
+        )
+
+        val pki = CloudPkiRepository(
+            secretKeyStore = InMemorySecretKeyStore(),
+            currentUidProvider = { "uid-alice" },
+            remoteBackendOverride = remoteBackend,
+        )
+
+        val resolved = pki.fetchRecipientPublicKeys(listOf("uid-bob"))
+        assertEquals(1, resolved.size)
+        assertEquals("uid-bob", resolved[0].uid)
+        assertArrayEquals(bobNew.publicKey, resolved[0].agreementPublicKey)
+        assertEquals(1, resolved[0].videoEnvelopeVersion)
+    }
+
+    // =========================================================================
+    // 3. Encrypted Photo, Shared VideoEnvelope v1, Atomic Inbox & Consume Tap
+    // =========================================================================
+
+    @Test
+    fun loadingInboxDiscardsLegacyMetadataWithoutReadingItIntoTaps() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = createDataStore(scope)
+            val root = tempFolder.newFolder("legacy-inbox")
+            val messages = CloudMessageRepository(
+                dataStore = store,
+                rootDir = root,
+                authRepository = GoogleAuthRepository(store, scope = scope),
+                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { "bob" }),
+                groupsProvider = { emptyList() },
+                scope = scope,
+            )
+            val photo = MediaStoragePaths.nextInboxFile(root, "bob", CaptureMediaType.PHOTO)
+            val original = createJpeg(photo)
+            val directory = photo.parentFile!!
+            val legacy = File(directory, ".${photo.name}.meta.json")
+            legacy.writeText("""{"senderUid":"stale","latitude":37.75,"longitude":-122.5,"activity":"WALKING"}""")
+            val orphan = File(directory, ".gone.mp4.meta.json").apply { writeText("{}") }
+            val unrelated = File(directory, ".other.meta.json").apply { writeText("{}") }
+
+            val tap = messages.loadLocalInbox("bob").single()
+            assertNull(tap.senderUid)
+            assertNull(tap.metadata.latitude)
+            assertNull(tap.metadata.longitude)
+            assertNull(tap.metadata.activity)
+            assertFalse(legacy.exists())
+            assertFalse(orphan.exists())
+            assertTrue(unrelated.exists())
+            assertArrayEquals(original, photo.readBytes())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun createJpeg(file: File): ByteArray {
+        val image = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+        file.outputStream().use { assertTrue(image.compress(Bitmap.CompressFormat.JPEG, 90, it)) }
+        return file.readBytes()
+    }
+
+    @Test
+    fun encryptedPhotoSendReceiveConsumePreservesHardLinkedSavedTap() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val sharedPkiBackend = InMemoryRemotePkiStoreBackend()
+            val sharedMessageBackend = InMemoryMessageStoreBackend()
+            val aliceDir = tempFolder.newFolder("alice")
+            val bobDir = tempFolder.newFolder("bob")
+
+            val aliceAuth = GoogleAuthRepository(createDataStore(scope), ioDispatcher = Dispatchers.IO, scope = scope)
+            val bobAuth = GoogleAuthRepository(createDataStore(scope), ioDispatcher = Dispatchers.IO, scope = scope)
+            aliceAuth.signInDemoOffline("Alice").getOrThrow()
+            val aliceUid = aliceAuth.currentUidOrNull()!!
+            bobAuth.signInWithGoogle("token-bob", "Bob", "bob@flashpaper.app", null).getOrThrow()
+            val bobUid = bobAuth.currentUidOrNull()!!
+
+            val alicePki = CloudPkiRepository(InMemorySecretKeyStore(), { aliceUid }, remoteBackendOverride = sharedPkiBackend)
+            val bobPki = CloudPkiRepository(InMemorySecretKeyStore(), { bobUid }, remoteBackendOverride = sharedPkiBackend)
+            alicePki.ensureKeysBootstrapped().getOrThrow()
+            bobPki.ensureKeysBootstrapped().getOrThrow()
+
+            val group = FlashGroup(
+                id = "group-photo-1",
+                name = "Close Friends",
+                ownerUid = aliceUid,
+                isOwned = true,
+                isReadOnly = false,
+                members = listOf(
+                    GroupMember(uid = aliceUid, displayName = "Alice", isOwner = true, isAccepted = true),
+                    GroupMember(uid = bobUid, displayName = "Bob", isOwner = false, isAccepted = true),
+                ),
+            )
+            val bobGroup = group.copy(isOwned = false)
+
+            val bobHaptics = TestHapticsEngine()
+            val aliceMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = aliceDir,
+                authRepository = aliceAuth,
+                pkiRepository = alicePki,
+                groupsProvider = { listOf(group) },
+                remoteBackendOverride = sharedMessageBackend,
+                scope = scope,
+            )
+            val bobMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = bobDir,
+                authRepository = bobAuth,
+                pkiRepository = bobPki,
+                groupsProvider = { listOf(bobGroup) },
+                hapticsEngine = bobHaptics,
+                isAppInForeground = { true },
+                remoteBackendOverride = sharedMessageBackend,
+                scope = scope,
+            )
+
+            val sourcePhoto = File(aliceDir, "capture.jpg")
+            val originalBytes = createJpeg(sourcePhoto)
+            val sendResult = aliceMessages.sendMedia(
+                file = sourcePhoto,
+                mediaType = CaptureMediaType.PHOTO,
+                group = group,
+                metadata = PlaybackMetadata(
+                    latitude = 37.75,
+                    longitude = -122.5,
+                    placeName = "San Francisco",
+                    activity = CaptureActivity.WALKING,
+                    capturedAtEpochMs = 1_700_000_000_000L,
+                ),
+            )
+            assertTrue("Send failed: ${sendResult.exceptionOrNull()}", sendResult.isSuccess)
+            assertArrayEquals(originalBytes, sourcePhoto.readBytes())
+            assertEquals(1, sharedMessageBackend.allMessageIds().size)
+            assertTrue(sharedMessageBackend.allVideoEnvelopeIds().isEmpty())
+
+            // Bob syncs inbox: decrypts photo, deletes server message, fires TAP haptic once
+            val synced = bobMessages.syncInbox().getOrThrow()
+            assertEquals(1, synced.size)
+            val tap = synced[0]
+            assertEquals(CaptureMediaType.PHOTO, tap.mediaType)
+            val photo = File(tap.filePath)
+            val receivedBytes = photo.readBytes()
+            assertEquals(listOf(photo), photo.parentFile!!.listFiles()!!.toList())
+            assertEquals(aliceUid, tap.senderUid)
+            assertEquals(group.id, tap.groupId)
+            assertEquals(37.75, tap.metadata.latitude)
+            assertEquals(-122.5, tap.metadata.longitude)
+            assertEquals("San Francisco", tap.metadata.placeName)
+            assertEquals(CaptureActivity.WALKING, tap.metadata.activity)
+            assertEquals(tap.metadata, bobMessages.loadLocalInbox().single().metadata)
+            assertTrue(sharedMessageBackend.allMessageIds().isEmpty())
+            assertEquals(listOf(HapticCue.TAP), bobHaptics.playedCues)
+
+            // Syncing again with empty inbox does NOT fire duplicate TAP haptic
+            bobMessages.syncInbox().getOrThrow()
+            assertEquals(1, bobHaptics.playedCues.size)
+
+            // Create a hard-linked Saved Tap before consuming the local inbox tap
+            val savedTapDir = File(bobDir, "saved_taps").apply { mkdirs() }
+            val savedHardLink = File(savedTapDir, "saved_copy.jpg")
+            Files.createLink(savedHardLink.toPath(), File(tap.filePath).toPath())
+
+            // Consume tap: deletes inbox file immediately while hard-linked Saved Tap stays intact!
+            assertTrue(bobMessages.consumeLocalTap(tap.id).isSuccess)
+            assertFalse(File(tap.filePath).exists())
+            assertTrue(bobMessages.inboxTaps.value.isEmpty())
+            assertTrue(savedHardLink.exists())
+            assertArrayEquals(receivedBytes, savedHardLink.readBytes())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun sharedVideoEnvelopeDeliversOnceAndCleansUpOnlyAfterAllRecipientReceipts() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val sharedPkiBackend = InMemoryRemotePkiStoreBackend()
+            val sharedMessageBackend = InMemoryMessageStoreBackend()
+
+            val aliceAuth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            val bobAuth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            val carolAuth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            aliceAuth.signInWithGoogle("tok-a", "Alice", "a@flashpaper.app", null).getOrThrow()
+            bobAuth.signInWithGoogle("tok-b", "Bob", "b@flashpaper.app", null).getOrThrow()
+            carolAuth.signInWithGoogle("tok-c", "Carol", "c@flashpaper.app", null).getOrThrow()
+
+            val aliceUid = aliceAuth.currentUidOrNull()!!
+            val bobUid = bobAuth.currentUidOrNull()!!
+            val carolUid = carolAuth.currentUidOrNull()!!
+
+            val alicePki = CloudPkiRepository(InMemorySecretKeyStore(), { aliceUid }, remoteBackendOverride = sharedPkiBackend)
+            val bobPki = CloudPkiRepository(InMemorySecretKeyStore(), { bobUid }, remoteBackendOverride = sharedPkiBackend)
+            val carolPki = CloudPkiRepository(InMemorySecretKeyStore(), { carolUid }, remoteBackendOverride = sharedPkiBackend)
+            alicePki.ensureKeysBootstrapped().getOrThrow()
+            bobPki.ensureKeysBootstrapped().getOrThrow()
+            carolPki.ensureKeysBootstrapped().getOrThrow()
+
+            val group = FlashGroup(
+                id = "group-video-1",
+                name = "Film Club",
+                ownerUid = aliceUid,
+                isOwned = true,
+                isReadOnly = false,
+                members = listOf(
+                    GroupMember(aliceUid, "Alice", isOwner = true, isAccepted = true),
+                    GroupMember(bobUid, "Bob", isOwner = false, isAccepted = true),
+                    GroupMember(carolUid, "Carol", isOwner = false, isAccepted = true),
+                ),
+            )
+
+            val aliceDir = tempFolder.newFolder("v-alice")
+            val bobDir = tempFolder.newFolder("v-bob")
+            val carolDir = tempFolder.newFolder("v-carol")
+            val bobHaptics = TestHapticsEngine()
+
+            val aliceMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = aliceDir,
+                authRepository = aliceAuth,
+                pkiRepository = alicePki,
+                groupsProvider = { listOf(group) },
+                remoteBackendOverride = sharedMessageBackend,
+                scope = scope,
+            )
+            val bobMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = bobDir,
+                authRepository = bobAuth,
+                pkiRepository = bobPki,
+                groupsProvider = { listOf(group.copy(isOwned = false)) },
+                hapticsEngine = bobHaptics,
+                remoteBackendOverride = sharedMessageBackend,
+                scope = scope,
+            )
+            val carolMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = carolDir,
+                authRepository = carolAuth,
+                pkiRepository = carolPki,
+                groupsProvider = { listOf(group.copy(isOwned = false)) },
+                remoteBackendOverride = sharedMessageBackend,
+                scope = scope,
+            )
+
+            // A complete MP4 box lets the reader find the metadata box appended during send.
+            val videoBytes = byteArrayOf(0, 0, 0, 12) + "mdat".toByteArray() + byteArrayOf(1, 2, 3, 4)
+            val videoFile = File(aliceDir, "clip.mp4").apply { writeBytes(videoBytes) }
+
+            // Alice sends video to 2 v1-capable recipients -> SINGLE VideoEnvelope upload!
+            assertTrue(
+                aliceMessages.sendMedia(
+                    file = videoFile,
+                    mediaType = CaptureMediaType.VIDEO,
+                    group = group,
+                    metadata = PlaybackMetadata(activity = CaptureActivity.CYCLING, capturedAtEpochMs = 1_700_000_005_000L),
+                ).isSuccess,
+            )
+            assertEquals(1, sharedMessageBackend.allVideoEnvelopeIds().size)
+            assertTrue(sharedMessageBackend.allMessageIds().isEmpty())
+            val envelopeId = sharedMessageBackend.allVideoEnvelopeIds().first()
+            assertTrue(envelopeId.startsWith(VideoEnvelopeCodec.ENVELOPE_ID_PREFIX))
+
+            // Bob receives: decrypts video (+ embedded Flashpaper MP4 metadata atom), writes Bob's receipt; envelope MUST stay alive for Carol!
+            val bobTaps = bobMessages.syncInbox().getOrThrow()
+            assertEquals(1, bobTaps.size)
+            assertEquals(CaptureMediaType.VIDEO, bobTaps[0].mediaType)
+            val bobFile = File(bobTaps[0].filePath)
+            assertEquals(listOf(bobFile), bobFile.parentFile!!.listFiles()!!.toList())
+            assertArrayEquals(videoBytes, bobFile.readBytes().copyOf(videoBytes.size))
+            assertEquals(CaptureActivity.CYCLING, bobTaps[0].metadata.activity)
+            assertEquals("Alice", bobTaps[0].metadata.senderName)
+            assertEquals("Film Club", bobTaps[0].metadata.groupName)
+            assertEquals(1, sharedMessageBackend.allVideoEnvelopeIds().size)
+            assertEquals(1, sharedMessageBackend.allVideoReceiptIds().size)
+            assertEquals(1, bobHaptics.playedCues.size)
+
+            // Bob re-syncing before Carol reads must NOT re-download or replay haptics!
+            assertEquals(1, bobMessages.syncInbox().getOrThrow().size)
+            assertEquals(1, bobHaptics.playedCues.size)
+
+            // Carol receives: decrypts identical video, writes Carol's receipt -> collective cleanup deletes envelope!
+            val carolTaps = carolMessages.syncInbox().getOrThrow()
+            assertEquals(1, carolTaps.size)
+            assertArrayEquals(bobFile.readBytes(), File(carolTaps[0].filePath).readBytes())
+            assertTrue(sharedMessageBackend.allVideoEnvelopeIds().isEmpty())
+            assertFalse(sharedMessageBackend.hasVideoCiphertext(envelopeId))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun legacyVideoFallbackAndAllOrNothingMissingKeyGuard() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val pkiBackend = InMemoryRemotePkiStoreBackend()
+            val msgBackend = InMemoryMessageStoreBackend()
+            val aliceDir = tempFolder.newFolder("legacy-alice")
+
+            val aliceAuth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            aliceAuth.signInWithGoogle("tok-alice", "Alice", "alice@flashpaper.app", null).getOrThrow()
+            val aliceUid = aliceAuth.currentUidOrNull()!!
+            val alicePki = CloudPkiRepository(InMemorySecretKeyStore(), { aliceUid }, remoteBackendOverride = pkiBackend)
+            alicePki.ensureKeysBootstrapped().getOrThrow()
+
+            // Legacy recipient without videoEnvelopeVersion == 1
+            val legacyKey = PublicKeyCryptography.generateAgreementKeyPair()
+            val legacySig = PublicKeyCryptography.generateSigningKeyPair()
+            pkiBackend.savePublicKey(
+                RemotePublicKeyRecord(
+                    documentId = CloudSchema.publicKeyDocumentId("uid-legacy"),
+                    ownerUid = "uid-legacy",
+                    creatorUid = "uid-legacy",
+                    agreementPublicKey = legacyKey.publicKey,
+                    signingPublicKey = legacySig.publicKey,
+                    videoEnvelopeVersion = null,
+                    updatedAtEpochMs = 1_000L,
+                ),
+            )
+
+            val legacyGroup = FlashGroup(
+                id = "group-legacy",
+                name = "Legacy Group",
+                ownerUid = aliceUid,
+                isOwned = true,
+                members = listOf(
+                    GroupMember(aliceUid, "Alice", isOwner = true, isAccepted = true),
+                    GroupMember("uid-legacy", "LegacyBob", isOwner = false, isAccepted = true),
+                ),
+            )
+
+            val aliceMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = aliceDir,
+                authRepository = aliceAuth,
+                pkiRepository = alicePki,
+                groupsProvider = { listOf(legacyGroup) },
+                remoteBackendOverride = msgBackend,
+                scope = scope,
+            )
+
+            val videoFile = File(aliceDir, "legacy.mp4").apply { writeBytes("mp4-bytes".toByteArray()) }
+            assertTrue(
+                aliceMessages.sendMedia(videoFile, CaptureMediaType.VIDEO, legacyGroup, PlaybackMetadata()).isSuccess,
+            )
+            // Must fall back to per-recipient Message with "movie-" prefix!
+            assertTrue(msgBackend.allVideoEnvelopeIds().isEmpty())
+            assertEquals(1, msgBackend.allMessageIds().size)
+            assertTrue(msgBackend.allMessageIds().first().startsWith(MessageRoutingHelper.LEGACY_MOVIE_PREFIX))
+
+            // Missing key for a second member MUST abort all-or-nothing (no partial send!)
+            val incompleteGroup = legacyGroup.copy(
+                members = legacyGroup.members + GroupMember("uid-missing-key", "NoKey", isAccepted = true),
+            )
+            val failedSend = aliceMessages.sendMedia(videoFile, CaptureMediaType.PHOTO, incompleteGroup, PlaybackMetadata())
+            assertTrue(failedSend.isFailure)
+            assertTrue(failedSend.exceptionOrNull() is CloudSyncError.MissingRecipientKeys)
+            assertEquals(1, msgBackend.allMessageIds().size) // Unchanged!
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // =========================================================================
+    // 4. Manual Flush vs 6-Hour Auto-Flush & Video Protection Rules
+    // =========================================================================
+
+    @Test
+    fun flushUnconditionallyProtectsVideosAndEnforcesScopeBoundaries() = runBlocking {
+        val now = Instant.parse("2026-06-15T12:00:00Z").toEpochMilli()
+        val tenDaysAgo = Instant.parse("2026-06-05T12:00:00Z").toEpochMilli()
+        val twoDaysAgo = Instant.parse("2026-06-13T12:00:00Z").toEpochMilli()
+        val exactWeekCutoff = MessageFlushWindow.ONE_WEEK.cutoffEpochMs(now, ZoneOffset.UTC)!!
+
+        // 1. Hard video protection invariant — even under MessageFlushWindow.ALL
+        val legacyMovie = FlushableServerRecord(
+            recordId = "movie-1234",
+            recordType = CloudRecordType.MESSAGE,
+            scope = CloudDatabaseScope.PRIVATE,
+            groupId = "g-1",
+            createdAtEpochMs = tenDaysAgo,
+            recipientUid = "uid-bob",
+            creatorUid = "uid-me",
+        )
+        val videoEnvelope = FlushableServerRecord(
+            recordId = "video-abcdef",
+            recordType = CloudRecordType.VIDEO_ENVELOPE,
+            scope = CloudDatabaseScope.PRIVATE,
+            groupId = "g-1",
+            createdAtEpochMs = tenDaysAgo,
+            recipientUid = null,
+            creatorUid = "uid-me",
+        )
+        val videoReceipt = FlushableServerRecord(
+            recordId = "receipt-1234",
+            recordType = CloudRecordType.VIDEO_RECEIPT,
+            scope = CloudDatabaseScope.PRIVATE,
+            groupId = "g-1",
+            createdAtEpochMs = tenDaysAgo,
+            recipientUid = null,
+            creatorUid = null,
+        )
+        assertFalse(MessageRoutingHelper.shouldFlush(legacyMovie, "uid-me", MessageFlushWindow.ALL, now))
+        assertFalse(MessageRoutingHelper.shouldFlush(videoEnvelope, "uid-me", MessageFlushWindow.ALL, now))
+        assertFalse(MessageRoutingHelper.shouldFlush(videoReceipt, "uid-me", MessageFlushWindow.ALL, now))
+
+        // 2. Inclusive cutoff boundary & PRIVATE owner storage eligibility
+        val atCutoffPhoto = FlushableServerRecord(
+            recordId = "photo-exact",
+            recordType = CloudRecordType.MESSAGE,
+            scope = CloudDatabaseScope.PRIVATE,
+            groupId = "g-owned",
+            createdAtEpochMs = exactWeekCutoff,
+            recipientUid = "uid-other-a",
+            creatorUid = "uid-other-b",
+        )
+        val newerPhoto = atCutoffPhoto.copy(recordId = "photo-new", createdAtEpochMs = twoDaysAgo)
+        assertTrue(MessageRoutingHelper.shouldFlush(atCutoffPhoto, "uid-me", MessageFlushWindow.ONE_WEEK, now))
+        assertFalse(MessageRoutingHelper.shouldFlush(newerPhoto, "uid-me", MessageFlushWindow.ONE_WEEK, now))
+        assertTrue(MessageRoutingHelper.shouldFlush(newerPhoto, "uid-me", MessageFlushWindow.ALL, now))
+
+        // 3. SHARED scope protects other members' messages
+        val sharedOtherMembersPhoto = FlushableServerRecord(
+            recordId = "photo-shared-other",
+            recordType = CloudRecordType.MESSAGE,
+            scope = CloudDatabaseScope.SHARED,
+            groupId = "g-joined",
+            createdAtEpochMs = tenDaysAgo,
+            recipientUid = "uid-bob",
+            creatorUid = "uid-carol",
+        )
+        val sharedMyOutgoingPhoto = sharedOtherMembersPhoto.copy(recordId = "photo-shared-mine", creatorUid = "uid-me")
+        val sharedToMePhoto = sharedOtherMembersPhoto.copy(recordId = "photo-shared-tome", recipientUid = "uid-me")
+        assertFalse(MessageRoutingHelper.shouldFlush(sharedOtherMembersPhoto, "uid-me", MessageFlushWindow.ALL, now))
+        assertTrue(MessageRoutingHelper.shouldFlush(sharedMyOutgoingPhoto, "uid-me", MessageFlushWindow.ONE_WEEK, now))
+        assertTrue(MessageRoutingHelper.shouldFlush(sharedToMePhoto, "uid-me", MessageFlushWindow.ONE_WEEK, now))
+    }
+
+    @Test
+    fun autoFlushRespectsSixHourThrottleAndPreservesVideoRecordsInRepository() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            var currentTimeMs = Instant.parse("2026-06-15T12:00:00Z").toEpochMilli()
+            val tenDaysAgo = Instant.parse("2026-06-05T12:00:00Z").toEpochMilli()
+
+            val msgBackend = InMemoryMessageStoreBackend()
+            val pkiBackend = InMemoryRemotePkiStoreBackend()
+            val auth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            auth.signInDemoOffline("Owner").getOrThrow()
+            val uid = auth.currentUidOrNull()!!
+            val pki = CloudPkiRepository(InMemorySecretKeyStore(), { uid }, remoteBackendOverride = pkiBackend)
+            pki.ensureKeysBootstrapped().getOrThrow()
+
+            val ownedGroup = FlashGroup(id = "g-own", name = "Owned", ownerUid = uid, isOwned = true)
+            val dummyKey = ByteArray(32) { 1 }
+            val dummySig = ByteArray(64) { 2 }
+
+            // Seed 1 old photo (eligible), 1 old legacy movie (protected!), and 1 old VideoEnvelope (protected!)
+            msgBackend.uploadEncryptedMessages(
+                listOf(
+                    RemoteEncryptedMessage(
+                        recordId = "photo-old-1",
+                        groupId = ownedGroup.id,
+                        scope = CloudDatabaseScope.PRIVATE,
+                        senderUid = uid,
+                        recipientUid = "uid-bob",
+                        mediaType = CaptureMediaType.PHOTO,
+                        notificationTitle = "Photo from Owner",
+                        senderSigningPublicKey = dummyKey,
+                        ephemeralPublicKey = dummyKey,
+                        ciphertext = byteArrayOf(1, 2, 3),
+                        signature = dummySig,
+                        createdAtEpochMs = tenDaysAgo,
+                    ),
+                    RemoteEncryptedMessage(
+                        recordId = "movie-old-protected",
+                        groupId = ownedGroup.id,
+                        scope = CloudDatabaseScope.PRIVATE,
+                        senderUid = uid,
+                        recipientUid = "uid-bob",
+                        mediaType = CaptureMediaType.VIDEO,
+                        notificationTitle = "Video from Owner",
+                        senderSigningPublicKey = dummyKey,
+                        ephemeralPublicKey = dummyKey,
+                        ciphertext = byteArrayOf(4, 5, 6),
+                        signature = dummySig,
+                        createdAtEpochMs = tenDaysAgo,
+                    ),
+                ),
+            )
+            msgBackend.uploadVideoEnvelope(
+                RemoteVideoEnvelopeRecord(
+                    envelopeId = "video-old-protected",
+                    groupId = ownedGroup.id,
+                    scope = CloudDatabaseScope.PRIVATE,
+                    senderUid = uid,
+                    manifestBytes = byteArrayOf(7, 8),
+                    manifestSignature = dummySig,
+                    createdAtEpochMs = tenDaysAgo,
+                ),
+                ciphertext = byteArrayOf(9, 10),
+            )
+
+            val repo = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = tempFolder.newFolder("flush-root"),
+                authRepository = auth,
+                pkiRepository = pki,
+                groupsProvider = { listOf(ownedGroup) },
+                remoteBackendOverride = msgBackend,
+                clockMs = { currentTimeMs },
+                scope = scope,
+            )
+
+            // Policy OFF -> no-op
+            assertNull(repo.autoFlushExpiredMessagesIfEnabled(currentTimeMs).getOrThrow())
+            assertEquals(2, msgBackend.allMessageIds().size)
+
+            // Enable ONE_WEEK policy -> runs immediately, deletes ONLY photo-old-1, preserves both video records!
+            repo.setAutoFlushPolicy(AutoFlushPolicy.ONE_WEEK)
+            val firstReport = repo.autoFlushExpiredMessagesIfEnabled(currentTimeMs).getOrThrow()
+            assertNotNull(firstReport)
+            assertEquals(3, firstReport!!.scannedCount)
+            assertEquals(1, firstReport.matchedCount)
+            assertEquals(1, firstReport.deletedCount)
+            assertEquals(0, firstReport.failedCount)
+            assertEquals(setOf("movie-old-protected"), msgBackend.allMessageIds())
+            assertEquals(setOf("video-old-protected"), msgBackend.allVideoEnvelopeIds())
+
+            // Seed another expired photo; 5h59m later auto-flush is STILL throttled!
+            msgBackend.uploadEncryptedMessages(
+                listOf(
+                    RemoteEncryptedMessage(
+                        recordId = "photo-old-2",
+                        groupId = ownedGroup.id,
+                        scope = CloudDatabaseScope.PRIVATE,
+                        senderUid = uid,
+                        recipientUid = "uid-bob",
+                        mediaType = CaptureMediaType.PHOTO,
+                        notificationTitle = "Photo from Owner",
+                        senderSigningPublicKey = dummyKey,
+                        ephemeralPublicKey = dummyKey,
+                        ciphertext = byteArrayOf(1),
+                        signature = dummySig,
+                        createdAtEpochMs = tenDaysAgo,
+                    ),
+                ),
+            )
+            val justBeforeSixHours = currentTimeMs + Constants.AUTO_FLUSH_AGE_MS - 60_000L
+            assertNull(repo.autoFlushExpiredMessagesIfEnabled(justBeforeSixHours).getOrThrow())
+            assertTrue("photo-old-2" in msgBackend.allMessageIds())
+
+            // At exact 6-hour mark, auto-flush executes again and removes photo-old-2!
+            currentTimeMs += Constants.AUTO_FLUSH_AGE_MS
+            val secondReport = repo.autoFlushExpiredMessagesIfEnabled(currentTimeMs).getOrThrow()
+            assertNotNull(secondReport)
+            assertEquals(1, secondReport!!.deletedCount)
+            assertEquals(setOf("movie-old-protected"), msgBackend.allMessageIds())
+            assertEquals(setOf("video-old-protected"), msgBackend.allVideoEnvelopeIds())
+
+            // Manual flush ALL STILL preserves movie-old-protected and video-old-protected!
+            val manualDeleted = repo.flushUndownloadedMessages(manual = true).getOrThrow()
+            assertEquals(0, manualDeleted)
+            assertEquals(setOf("movie-old-protected"), msgBackend.allMessageIds())
+            assertEquals(setOf("video-old-protected"), msgBackend.allVideoEnvelopeIds())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // =========================================================================
+    // 5. Offline Round-Trips: Auth, User, Groups, Billing, Prefs, Reachability,
+    //    InboxRefreshCoordinator, ProcessedMessageStore, Direct Invites & FCM
+    // =========================================================================
+
+    @Test
+    fun offlineRepositoriesRoundTripAuthUserGroupsBillingPreferencesAndReachability() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val ds = createDataStore(scope)
+            val rootDir = tempFolder.newFolder("offline-roundtrip")
+
+            // Auth: default demo sign-in needs profile setup; updateProfile clears it
+            val auth = GoogleAuthRepository(dataStore = ds, scope = scope)
+            val demoUser = auth.signInDemoOffline().getOrThrow()
+            assertTrue((auth.authState.value as AuthState.SignedIn).needsProfileSetup)
+            assertEquals(ProfileName.PLACEHOLDER, demoUser.displayName)
+
+            val groupRepo = CloudGroupRepository(
+                dataStore = ds,
+                rootDir = rootDir,
+                authRepository = auth,
+                scope = scope,
+            )
+            val userRepo = CloudUserRepository(
+                authRepository = auth,
+                rootDir = rootDir,
+                groupsProvider = { groupRepo.groups.value },
+                scope = scope,
+            )
+
+            // Rejects placeholder name
+            assertTrue(userRepo.updateProfile("Flashpaper User", null).isFailure)
+            // Accepts valid name + small avatar bytes
+            val updatedUser = userRepo.updateProfile("Joe Blau", byteArrayOf(1, 2, 3, 4)).getOrThrow()
+            assertEquals("Joe Blau", updatedUser.displayName)
+            assertNotNull(updatedUser.localAvatarPath)
+            assertTrue(File(updatedUser.localAvatarPath!!).exists())
+            assertFalse((auth.authState.value as AuthState.SignedIn).needsProfileSetup)
+
+            // Create 2 groups, update icon, save reversed order, verify GroupPages pagination
+            val g1 = groupRepo.createGroup("Alpha", GroupIconSpec(GroupIconMark.Symbol("flame.fill"), GroupIconTint.ORANGE), null).getOrThrow()
+            val g2 = groupRepo.createGroup("Beta", GroupIconSpec(GroupIconMark.Emoji("🎉"), GroupIconTint.TEAL), null).getOrThrow()
+            assertEquals(2, groupRepo.groups.value.size)
+
+            val shareUrl = groupRepo.generateInviteUrl(g1.id).getOrThrow()
+            assertNotNull(InviteLinkParser.parseInviteToken(shareUrl))
+
+            val g1Updated = groupRepo.updateGroup(g1.id, "Alpha Renamed", g1.iconSpec, null).getOrThrow()
+            assertEquals("Alpha Renamed", g1Updated.name)
+
+            groupRepo.saveGroupOrder(listOf(g2.id, g1.id))
+            val pages = groupRepo.orderedPages.first()
+            assertEquals(1, pages.size)
+            assertEquals(listOf(g2.id, g1.id), pages[0].map { it.id })
+
+            // Add accepted members & discover friends excluding self sorted case-insensitively
+            groupRepo.addLocalMemberForTesting(g1.id, GroupMember("uid-zoe", "zoe", isAccepted = true))
+            groupRepo.addLocalMemberForTesting(g2.id, GroupMember("uid-amy", "Amy", isAccepted = true))
+            groupRepo.addLocalMemberForTesting(g2.id, GroupMember("uid-pending", "Pending", isAccepted = false))
+            val friends = userRepo.refreshFriends().getOrThrow()
+            assertEquals(listOf("Amy", "zoe"), friends.map { it.displayName })
+
+            // The same person can belong to two groups. Removing one membership survives a reload.
+            groupRepo.addLocalMemberForTesting(g2.id, GroupMember("uid-zoe", "zoe"))
+            assertTrue(groupRepo.removeMember(g1.id, demoUser.uid).isFailure)
+            assertTrue(groupRepo.removeMember(g1.id, "uid-amy").isFailure)
+            groupRepo.removeMember(g1.id, "uid-zoe").getOrThrow()
+            val reloaded = groupRepo.fetchAllGroups().getOrThrow()
+            assertEquals(listOf(demoUser.uid), reloaded.single { it.id == g1.id }.members.map { it.uid })
+            assertTrue(reloaded.single { it.id == g2.id }.members.any { it.uid == "uid-zoe" })
+
+            // Delete group
+            assertTrue(groupRepo.deleteGroup(g2.id).isSuccess)
+            assertEquals(listOf(g1.id), groupRepo.groups.value.map { it.id })
+
+            // Billing offline fallback
+            val billing = PlayBillingRepository(dataStore = ds, enableLocalFallback = true, scope = scope)
+            val refreshedSub = billing.refreshEntitlements()
+            assertEquals(SubscriptionStatus.ACTIVE, refreshedSub.status)
+            val purchasedSub = billing.launchPurchase(Constants.SUBSCRIPTION_MONTHLY_ID).getOrThrow()
+            assertEquals(SubscriptionStatus.ACTIVE, purchasedSub.status)
+            assertEquals(Constants.SUBSCRIPTION_MONTHLY_ID, purchasedSub.productId)
+
+            // Preferences
+            val prefs = DataStoreAppPreferencesRepository(dataStore = ds, scope = scope)
+            prefs.setAutoSave(true)
+            prefs.setVisualizerEnabled(true)
+            prefs.setOnboardingCompleted(true)
+            prefs.setMusicProvider(MusicProviderType.SPOTIFY)
+            prefs.updateGlobalSensorPauses { GlobalSensorPauses(weatherPaused = true, hasWeatherConsent = true) }
+            assertTrue(prefs.autoSaveEnabled.value)
+            assertTrue(prefs.visualizerEnabled.value)
+            assertTrue(prefs.onboardingCompleted.value)
+            assertEquals(MusicProviderType.SPOTIFY, prefs.musicProvider.value)
+            assertTrue(prefs.globalSensorPauses.value.weatherPaused)
+
+            // Reachability transitions
+            val transitions = mutableListOf<ReachabilityStatus>()
+            val reachability = NetworkReachabilityMonitor(
+                context = null,
+                initialOnline = true,
+                onStatusTransition = { _, next -> transitions.add(next) },
+            )
+            assertTrue(reachability.isOnline.value)
+            reachability.setOnlineForTesting(false)
+            assertFalse(reachability.isOnline.value)
+            reachability.setStatusForTesting(ReachabilityStatus.ONLINE_CELLULAR)
+            assertTrue(reachability.isOnline.value)
+            assertEquals(listOf(ReachabilityStatus.OFFLINE, ReachabilityStatus.ONLINE_CELLULAR), transitions)
+
+            // Sign out clears session
+            auth.signOut()
+            assertEquals(AuthState.SignedOut, auth.authState.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun processedMessageStoreEnforces500IdFifoCapAndInboxCoordinatorCoalescesPushes() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = ProcessedMessageStore(createDataStore(scope))
+            val ids = (1..520).map { "msg-$it" }
+            store.markProcessed(ids)
+            val saved = store.recordNames()
+            assertEquals(500, saved.size)
+            assertFalse("msg-1" in saved)
+            assertFalse("msg-20" in saved)
+            assertTrue("msg-21" in saved)
+            assertTrue("msg-520" in saved)
+
+            // InboxRefreshCoordinator single-flight + push coalescing
+            val coordinator = InboxRefreshCoordinator(scope)
+            val firstScanStarted = CompletableDeferred<Unit>()
+            val releaseFirstScan = CompletableDeferred<Unit>()
+            val scanCount = AtomicInteger(0)
+
+            val firstCall = async {
+                coordinator.request(triggeredByPush = false) {
+                    val pass = scanCount.incrementAndGet()
+                    if (pass == 1) {
+                        firstScanStarted.complete(Unit)
+                        releaseFirstScan.await()
+                        InboxSyncOutcome.NO_DATA
+                    } else {
+                        InboxSyncOutcome.NEW_DATA
+                    }
+                }
+            }
+            firstScanStarted.await()
+
+            // Push arrives while pass #1 is running -> coalesced into pass #2
+            val pushCall = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                coordinator.request(triggeredByPush = true) {
+                    scanCount.incrementAndGet()
+                    InboxSyncOutcome.NO_DATA
+                }
+            }
+            kotlinx.coroutines.yield()
+            releaseFirstScan.complete(Unit)
+
+            assertEquals(InboxSyncOutcome.NEW_DATA, firstCall.await())
+            assertEquals(InboxSyncOutcome.NEW_DATA, pushCall.await())
+            assertEquals(2, scanCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun directGroupInviteCreationRotationAndAcceptanceWorksWithoutHttpServer() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val aliceDir = tempFolder.newFolder("invite-alice")
+            val bobDir = tempFolder.newFolder("invite-bob")
+            val aliceAuth = GoogleAuthRepository(dataStore = createDataStore(scope), scope = scope)
+            val bobAuth = GoogleAuthRepository(dataStore = createDataStore(scope), scope = scope)
+            aliceAuth.signInWithGoogle("tok-alice", "Alice", "alice@flashpaper.app", null).getOrThrow()
+            bobAuth.signInWithGoogle("tok-bob", "Bob", "bob@flashpaper.app", null).getOrThrow()
+
+            val bobJoinSyncCount = AtomicInteger(0)
+            val aliceGroups = CloudGroupRepository(
+                dataStore = createDataStore(scope),
+                rootDir = aliceDir,
+                authRepository = aliceAuth,
+                scope = scope,
+            )
+            val bobGroups = CloudGroupRepository(
+                dataStore = createDataStore(scope),
+                rootDir = bobDir,
+                authRepository = bobAuth,
+                onGroupJoinedSync = { bobJoinSyncCount.incrementAndGet() },
+                scope = scope,
+            )
+
+            val created = aliceGroups.createGroup(
+                name = "Hiking Club",
+                iconSpec = GroupIconSpec(GroupIconMark.Symbol("flame.fill"), GroupIconTint.ORANGE),
+                iconPngBytes = null,
+            ).getOrThrow()
+
+            val initialUrl = aliceGroups.ensureShareUrl(created.id).getOrThrow()
+            assertEquals(initialUrl, aliceGroups.invitationUrl(created.id).getOrThrow())
+            val initialToken = InviteLinkParser.parseInviteToken(initialUrl)
+            assertNotNull(initialToken)
+
+            // Rotate invite directly (updates local registry & would update Firestore invites/{token}).
+            val rotatedUrl = aliceGroups.createInvite(created.id, rotate = true).getOrThrow()
+            val rotatedToken = InviteLinkParser.parseInviteToken(rotatedUrl)
+            assertNotNull(rotatedToken)
+            assertNotEquals(initialToken, rotatedToken)
+
+            val latestGroup = aliceGroups.groups.value.single { it.id == created.id }
+            bobGroups.registerLocalInvite(latestGroup)
+
+            // Old rotated-out invite fails cleanly as InviteInvalid.
+            val staleResult = bobGroups.acceptInvitationWithOutcome(initialUrl)
+            assertTrue(staleResult.isFailure)
+            assertTrue(staleResult.exceptionOrNull() is CloudSyncError.InviteInvalid)
+
+            // Valid invite joins Bob atomically and triggers post-join sync exactly once.
+            val firstJoin = bobGroups.acceptInvitationWithOutcome(rotatedUrl).getOrThrow()
+            assertTrue(firstJoin is GroupInvitationOutcome.Joined)
+            assertEquals(created.id, firstJoin.group.id)
+            assertTrue(firstJoin.group.members.any { it.uid == bobAuth.currentUidOrNull() && it.isAccepted && !it.isOwner })
+            assertEquals(1, bobJoinSyncCount.get())
+
+            assertTrue(bobGroups.removeMember(created.id, created.ownerUid).isFailure)
+            assertTrue(bobGroups.removeMember(created.id, bobAuth.currentUidOrNull()!!).isFailure)
+
+            // Re-accepting the same invite reports AlreadyMember without re-running join sync.
+            val repeatJoin = bobGroups.acceptInvitationWithOutcome(rotatedUrl).getOrThrow()
+            assertTrue(repeatJoin is GroupInvitationOutcome.AlreadyMember)
+            assertEquals(1, bobJoinSyncCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun videoEnvelopeReceiptRetrySkipsBlobDownloadAndCleansUpAfterRetry() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val sharedPkiBackend = InMemoryRemotePkiStoreBackend()
+            val delegateBackend = InMemoryMessageStoreBackend()
+            val downloadCount = AtomicInteger(0)
+            var failReceiptSave = true
+
+            val flakyReceiptBackend = object : RemoteMessageStoreBackend by delegateBackend {
+                override suspend fun downloadVideoEnvelopeCiphertext(groupId: String, envelopeId: String): ByteArray? {
+                    downloadCount.incrementAndGet()
+                    return delegateBackend.downloadVideoEnvelopeCiphertext(groupId, envelopeId)
+                }
+
+                override suspend fun saveVideoReceipts(receipts: List<RemoteVideoReceiptRecord>) {
+                    if (failReceiptSave) {
+                        throw IOException("Transient Firestore write error")
+                    }
+                    delegateBackend.saveVideoReceipts(receipts)
+                }
+            }
+
+            val aliceAuth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            val bobAuth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            aliceAuth.signInWithGoogle("tok-a", "Alice", "a@flashpaper.app", null).getOrThrow()
+            bobAuth.signInWithGoogle("tok-b", "Bob", "b@flashpaper.app", null).getOrThrow()
+            val aliceUid = aliceAuth.currentUidOrNull()!!
+            val bobUid = bobAuth.currentUidOrNull()!!
+
+            val alicePki = CloudPkiRepository(InMemorySecretKeyStore(), { aliceUid }, remoteBackendOverride = sharedPkiBackend)
+            val bobPki = CloudPkiRepository(InMemorySecretKeyStore(), { bobUid }, remoteBackendOverride = sharedPkiBackend)
+            alicePki.ensureKeysBootstrapped().getOrThrow()
+            bobPki.ensureKeysBootstrapped().getOrThrow()
+
+            val group = FlashGroup(
+                id = "group-retry-1",
+                name = "Retry Crew",
+                ownerUid = aliceUid,
+                isOwned = true,
+                isReadOnly = false,
+                members = listOf(
+                    GroupMember(aliceUid, "Alice", isOwner = true, isAccepted = true),
+                    GroupMember(bobUid, "Bob", isOwner = false, isAccepted = true),
+                ),
+            )
+
+            val aliceDir = tempFolder.newFolder("retry-alice")
+            val bobDir = tempFolder.newFolder("retry-bob")
+            val bobHaptics = TestHapticsEngine()
+
+            val aliceMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = aliceDir,
+                authRepository = aliceAuth,
+                pkiRepository = alicePki,
+                groupsProvider = { listOf(group) },
+                remoteBackendOverride = flakyReceiptBackend,
+                scope = scope,
+            )
+            val bobMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = bobDir,
+                authRepository = bobAuth,
+                pkiRepository = bobPki,
+                groupsProvider = { listOf(group.copy(isOwned = false)) },
+                hapticsEngine = bobHaptics,
+                remoteBackendOverride = flakyReceiptBackend,
+                scope = scope,
+            )
+
+            val videoFile = File(aliceDir, "clip.mp4").apply {
+                writeBytes(byteArrayOf(0, 0, 0, 12) + "mdat".toByteArray() + byteArrayOf(9, 8, 7, 6))
+            }
+            assertTrue(aliceMessages.sendMedia(videoFile, CaptureMediaType.VIDEO, group, PlaybackMetadata()).isSuccess)
+            val envelopeId = delegateBackend.allVideoEnvelopeIds().single()
+
+            // First sync: Bob decrypts the video, but Firestore receipt write fails -> envelope MUST stay alive!
+            assertEquals(1, bobMessages.syncInbox().getOrThrow().size)
+            assertEquals(1, downloadCount.get())
+            assertEquals(1, bobHaptics.playedCues.size)
+            assertTrue(delegateBackend.allVideoEnvelopeIds().contains(envelopeId))
+            assertTrue(delegateBackend.allVideoReceiptIds().isEmpty())
+
+            // Second sync after transient Firestore outage resolves: receipt retry unwraps receipt ID from
+            // the header with ZERO ciphertext re-download, ZERO duplicate haptic, and cleans up the envelope!
+            failReceiptSave = false
+            assertEquals(1, bobMessages.syncInbox().getOrThrow().size)
+            assertEquals(1, downloadCount.get())
+            assertEquals(1, bobHaptics.playedCues.size)
+            assertTrue(delegateBackend.allVideoEnvelopeIds().isEmpty())
+            assertFalse(delegateBackend.hasVideoCiphertext(envelopeId))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun directFcmDeviceTokenRegistrationHashesTokenAndFormatsNotifications() = runBlocking {
+        val recorded = mutableListOf<RecordedFcmDevice>()
+        val fixedNow = 1_750_000_000_000L
+        val container = FlashpaperCloudContainer(
+            context = RuntimeEnvironment.getApplication(),
+            secretKeyStore = InMemorySecretKeyStore(),
+            fcmTokenRegistrar = FcmDeviceTokenRegistrar { uid, deviceId, fcmToken, updatedAtEpochMs ->
+                recorded.add(RecordedFcmDevice(uid, deviceId, fcmToken, updatedAtEpochMs))
+            },
+            clockMs = { fixedNow },
+        )
+        try {
+            // Ensure deterministic signed-out baseline before testing auth guard.
+            container.authRepository.signOut()
+
+            val expectedDeviceId = FlashpaperCloudContainer.fcmDeviceDocumentId("fcm-token-abc")
+            assertEquals(expectedDeviceId, FlashpaperCloudContainer.fcmDeviceDocumentId("  fcm-token-abc  "))
+            assertTrue(expectedDeviceId.matches(Regex("^[0-9a-f]{64}$")))
+            assertNotEquals(expectedDeviceId, FlashpaperCloudContainer.fcmDeviceDocumentId("fcm-token-xyz"))
+            assertEquals(
+                "users/uid-alice/devices/$expectedDeviceId",
+                CloudSchema.userDeviceDocumentPath("uid-alice", expectedDeviceId),
+            )
+
+            // Signed out -> fails cleanly with AccountUnavailable and writes nothing.
+            val signedOutResult = container.registerFcmDeviceToken("fcm-token-abc")
+            assertTrue(signedOutResult.isFailure)
+            assertTrue(signedOutResult.exceptionOrNull() is CloudSyncError.AccountUnavailable)
+            assertTrue(recorded.isEmpty())
+
+            // Blank token -> fails with ValidationError.
+            val blankResult = container.registerFcmDeviceToken("   ")
+            assertTrue(blankResult.isFailure)
+            assertTrue(blankResult.exceptionOrNull() is CloudSyncError.ValidationError)
+
+            // Sign in and simulate FCM token refresh via CloudPushBridge -> writes users/{uid}/devices/{sha256(token)}.
+            val user = container.authRepository.signInDemoOffline("Alice").getOrThrow()
+            val delegate = CloudPushBridge.currentDelegate()
+            assertNotNull(delegate)
+            delegate!!.onFcmTokenRefreshed("fcm-token-abc")
+
+            assertEquals(1, recorded.size)
+            assertEquals(
+                RecordedFcmDevice(
+                    uid = user.uid,
+                    deviceId = expectedDeviceId,
+                    fcmToken = "fcm-token-abc",
+                    updatedAtEpochMs = fixedNow,
+                ),
+                recorded.single(),
+            )
+
+            // Retry-after clamping and localized notification formatting parity.
+            assertEquals(3.0, CloudSyncError.signInRetryDelaySeconds(3.0)!!, 0.0001)
+            assertNull(CloudSyncError.signInRetryDelaySeconds(10.0))
+            assertEquals("Photo from Alice", NotificationHelper.formatPhotoFrom("Alice"))
+            assertEquals("Video from Bob", NotificationHelper.formatVideoFrom("Bob"))
+            assertEquals(
+                "3 New Taps",
+                NotificationHelper.formatInboxSummaryTitle(listOf("Photo from A", "Video from B", "Photo from C")),
+            )
+        } finally {
+            container.authRepository.signOut()
+            container.close()
+        }
+        assertNull(CloudPushBridge.currentDelegate())
+    }
+}

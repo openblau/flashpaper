@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Strictly scoped to ephemeral Messages companion drafts (auto-pruned after 24h) -->
+    <cache-path
+        name="flashpaper_messages_drafts"
+        path="FlashpaperDrafts/" />
+</paths>

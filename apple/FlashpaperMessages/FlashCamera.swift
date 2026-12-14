@@ -126,6 +126,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         welcomePanel.addSubview(welcome)
         for item in [welcomePanel, shutter, resize] as [UIView] { addSubview(item) }
         addSubview(editor)
+        CameraProgressLayout.installMicrophoneStatus(in: self, camera: camera)
         let bar = editor.bar
         addSubview(bar)
         let barWidth = bar.widthAnchor.constraint(equalTo: safeAreaLayoutGuide.widthAnchor, constant: -32)
@@ -458,7 +459,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     private func beginMovie(start: ContinuousClock.Instant = .now) {
         guard pressed, !recording, let id = generation else { return }
         delay?.cancel()
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+        guard camera.isVideoOnly || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             cancelPress()
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
                 Task { [weak self] in

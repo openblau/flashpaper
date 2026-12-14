@@ -11,6 +11,8 @@ nonisolated enum GroupJoinOutcome: Equatable, Sendable {
 }
 
 extension CKContainer {
+    private static let groupRefresh = RefreshCoordinator()
+
     /// Save the group and its invitation together. A nil avatar keeps the existing asset.
     func saveGroup(recordID: CKRecord.ID?, name: String, avatar: Data?) async throws -> CKRecord {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -52,7 +54,7 @@ extension CKContainer {
         guard let saved = try result.saveResults[group.recordID]?.get() else {
             throw CloudKitSyncError.missingShareReference
         }
-        await fetchAllGroups()
+        await fetchAllGroups(afterChange: true)
         return Current.cloudKitGroupsSubject.value?.first { $0.recordID == saved.recordID } ?? saved
     }
 
@@ -130,17 +132,21 @@ extension CKContainer {
         let metadataTitle = metadata.share[CKShare.SystemFieldKey.title] as? String
 
         if metadata.participantRole == .owner || metadata.participantStatus == .accepted {
-            await CKContainer.flashpaper.fetchAllGroups()
+            await CKContainer.flashpaper.fetchAllGroups(afterChange: true)
             return .alreadyMember(groupName: metadataTitle)
         }
 
         let acceptedShare = try await accept(metadata)
         let finalTitle = (acceptedShare[CKShare.SystemFieldKey.title] as? String) ?? metadataTitle
 
-        await CKContainer.flashpaper.bootstrapKeys()
-        await CKContainer.flashpaper.fetchAllGroups()
-        await CKContainer.flashpaper.subscribeToInbox()
-        await CKContainer.flashpaper.fetchUnreadMessages()
+        // A foreground scan may have started before accept() made this zone visible.
+        // Don't hold the invitation queue open for an inbox download.
+        Task {
+            await CKContainer.flashpaper.bootstrapKeys()
+            await CKContainer.flashpaper.subscribeToInbox()
+            await CKContainer.flashpaper.fetchUnreadMessages(silent: true, triggeredByPush: true)
+        }
+        await CKContainer.flashpaper.fetchAllGroups(afterChange: true)
 
         return .joined(groupName: finalTitle)
     }
@@ -149,7 +155,8 @@ extension CKContainer {
     func removeGroup(recordID: CKRecord.ID) async -> Bool {
         do {
             _ = try await privateCloudDatabase.deleteRecord(withID: recordID)
-            await fetchAllGroups()
+            await PeerPush.shared.deletedGroup(recordID.recordName)
+            await fetchAllGroups(afterChange: true)
             return true
         } catch {
             AppLogger.cloudKit.error("Failed removing group: \(error.localizedDescription, privacy: .public)")
@@ -166,7 +173,7 @@ extension CKContainer {
 
         do {
             _ = try await sharedCloudDatabase.deleteRecord(withID: shareRecordID)
-            await fetchAllGroups()
+            await fetchAllGroups(afterChange: true)
             return true
         } catch {
             AppLogger.cloudKit.error("Failed leaving shared group: \(error.localizedDescription, privacy: .public)")
@@ -182,7 +189,8 @@ extension CKContainer {
             guard let share = try await db.record(for: shareRecordID) as? CKShare else { return }
 
             let groupTitle = record[GroupKey.name] as? String ?? L10n.titleJoinGroup
-            let thumbnailData = loadGroupThumbnailData(from: record)
+            let thumbnailData = await loadGroupThumbnailData(from: record)
+            guard !Task.isCancelled, sender.canPresentGroupShare else { return }
 
             if record.isOwnedByCurrentUser {
                 share[CKShare.SystemFieldKey.title] = groupTitle
@@ -202,38 +210,66 @@ extension CKContainer {
 
             sender.present(controller, animated: true)
         } catch {
+            guard !Task.isCancelled, sender.canPresentGroupShare else { return }
             AppLogger.cloudKit.error("Failed opening share controller for group: \(error.localizedDescription, privacy: .public)")
             presentErrorAlert(on: sender, message: error.localizedDescription)
         }
     }
 
-    func fetchAllGroups() async {
+    func fetchAllGroups(afterChange: Bool = false) async {
+        await Self.groupRefresh.request(afterChange: afterChange) {
+            // A queued follow-up read is part of the same initial load.
+            if Current.cloudKitGroupsSubject.value == nil, !Current.loadingInitialGroups.value {
+                Current.loadingInitialGroups.send(true)
+            }
+            defer {
+                if !Self.groupRefresh.hasPendingRefresh, Current.loadingInitialGroups.value {
+                    Current.loadingInitialGroups.send(false)
+                }
+            }
+            let account = Current.cloudKitUserSubject.value?.recordID
+            let previous = Current.cloudKitGroupsSubject.value ?? []
+            guard let groups = await self.loadGroups(previous: previous),
+                  !Self.groupRefresh.hasPendingRefresh,
+                  account == Current.cloudKitUserSubject.value?.recordID else { return }
+            Current.cloudKitGroupsSubject.send(groups)
+        }.value
+    }
+
+    @concurrent
+    private func loadGroups(previous: [CKRecord]) async -> [CKRecord]? {
         do {
             let status = try await accountStatus()
-            guard status == .available else { return }
-
-            try await ensureSharedZoneExists()
+            guard status == .available else { return nil }
 
             // Group records share a zone with messages. Exclude all message assets.
             let groupKeys = GroupKey.allCases.map(\.rawValue)
-            var recordsByID = [CKRecord.ID: CKRecord]()
+            var groups = [CKRecord]()
+            var failedZones = Set<CKRecordZone.ID>()
+            var loadedAnyZone = false
 
             // Fetch groups owned by the current user from privateCloudDatabase using zone changes (no query index needed).
             do {
+                try await ensureSharedZoneExists()
                 let ownedGroups = try await fetchAllRecordsInZone(
                     zoneID: sharedZoneID,
                     in: privateCloudDatabase,
                     recordType: .group,
                     desiredKeys: groupKeys
                 )
+                groups += ownedGroups
+                loadedAnyZone = true
+                // One request per batch instead of a network round trip per tile.
+                let shareIDs = ownedGroups.compactMap { $0.share?.recordID }
+                let shares = try? await fetchRecordsIfPresent(for: shareIDs, in: privateCloudDatabase)
                 for record in ownedGroups {
-                    recordsByID[record.recordID] = record
                     if let shareID = record.share?.recordID,
-                       let share = try? await privateCloudDatabase.record(for: shareID) as? CKShare {
+                       let share = shares?[shareID] as? CKShare {
                         _ = try? await upgradeShareToReadWriteIfNeeded(share, group: record)
                     }
                 }
             } catch {
+                failedZones.insert(sharedZoneID)
                 AppLogger.cloudKit.error("Failed fetching owned groups: \(error.localizedDescription, privacy: .public)")
             }
 
@@ -248,22 +284,32 @@ extension CKContainer {
                             recordType: .group,
                             desiredKeys: groupKeys
                         )
-                        for record in sharedGroups {
-                            recordsByID[record.recordID] = record
-                        }
+                        groups += sharedGroups
+                        loadedAnyZone = true
+                    } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
+                        continue
                     } catch {
+                        failedZones.insert(zone.zoneID)
                         AppLogger.cloudKit.error("Failed fetching shared groups in zone \(zone.zoneID.zoneName, privacy: .public): \(error.localizedDescription, privacy: .public)")
                     }
                 }
             } catch {
+                failedZones.formUnion(previous.filter { !$0.isOwnedByCurrentUser }.map { $0.recordID.zoneID })
                 AppLogger.cloudKit.error("Failed listing shared zones: \(error.localizedDescription, privacy: .public)")
             }
 
-            let sortedGroups = Self.deduplicatedSortedGroups(Array(recordsByID.values))
-            Current.cloudKitGroupsSubject.send(sortedGroups)
+            guard loadedAnyZone || !previous.isEmpty else { return nil }
+            return Self.mergedGroups(groups, previous: previous, failedZones: failedZones)
         } catch {
             AppLogger.cloudKit.error("Failed fetching groups: \(error.localizedDescription, privacy: .public)")
+            return nil
         }
+    }
+
+    // A successfully scanned empty zone is authoritative. A failed read is not a deletion.
+    nonisolated static func mergedGroups(_ groups: [CKRecord], previous: [CKRecord],
+                                        failedZones: Set<CKRecordZone.ID>) -> [CKRecord] {
+        deduplicatedSortedGroups(groups + previous.filter { failedZones.contains($0.recordID.zoneID) })
     }
 
     nonisolated static func deduplicatedSortedGroups(_ records: [CKRecord]) -> [CKRecord] {
@@ -289,11 +335,12 @@ extension CKContainer {
 
     // MARK: - Private
 
-    private func groupThumbnail(from data: Data) -> Data? {
+    nonisolated private func groupThumbnail(from data: Data) -> Data? {
         UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 180, height: 180))?.jpegData(compressionQuality: 0.9)
     }
 
-    private func loadGroupThumbnailData(from record: CKRecord) -> Data? {
+    @concurrent
+    private func loadGroupThumbnailData(from record: CKRecord) async -> Data? {
         if let asset = record[GroupKey.avatar] as? CKAsset,
            let url = asset.fileURL,
            let data = try? Data(contentsOf: url) {

@@ -130,7 +130,10 @@ final class PlayerLooper {
         let pendingPrepare = prepareTask
         startTask = Task { [weak self] in
             let prepared = await pendingPrepare?.value
-            guard !Task.isCancelled, let self, let activePlayer = self.player, let prepared else { return }
+            guard !Task.isCancelled, let prepared else { return }
+            let audioAvailable = await CameraAudio.preparePlayback()
+            guard !Task.isCancelled, let self, let activePlayer = self.player else { return }
+            activePlayer.isMuted = !audioAvailable
             let templateItem = AVPlayerItem(asset: prepared.asset)
             templateItem.preferredForwardBufferDuration = 2.0
             self.playerLooper = AVPlayerLooper(

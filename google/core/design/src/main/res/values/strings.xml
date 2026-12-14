@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Flashpaper</string>
+
+    <!-- Core Camera, Group & Account Body Copy (1:1 parity with Localizable.strings) -->
+    <string name="body_camera_use">Tap a group to send a photo. Press and hold to record a video.</string>
+    <string name="body_delete_group">Type the word "CONFIRM" in caps to confirm group deletion</string>
+    <string name="body_google_account_use">Flashpaper uses your Google Account as your account. You will not be able to use Flashpaper without a Google Account.</string>
+    <string name="body_location_use">Choose which groups see where you took a photo or video. Tap the location arrow in the camera to share.</string>
+    <string name="body_microphone_use">Use your microphone to record sound with your videos.</string>
+    <string name="body_motion_use">Show when you’re walking, running, cycling, or riding in a car. Tap the activity icon to choose who sees it.</string>
+    <string name="body_weather_use">Use the cloud in the camera to choose which groups see your local weather. You can change access later in Menu → Sensors.</string>
+    <string name="body_new_group">Enter a name for your new group</string>
+    <string name="body_no_connectivity">You are currently not connected to the Internet, please connect to cellular or Wi-Fi.</string>
+    <string name="body_notifications_use">Get notified when a friend sends you a photo or video.</string>
+    <string name="body_reset_keys">Type "RESET KEYS" to reset public and private keys</string>
+
+    <!-- Billing & KeyStore States -->
+    <string name="deferred">Deferred</string>
+    <string name="error_keystore_failed_to_locate_stored_key">Failed to locate stored key.</string>
+    <string name="error_keystore_keychain_read_failed">Keystore read failed: %1$s</string>
+    <string name="error_keystore_unable_to_store">Unable to store item: %1$s</string>
+    <string name="error_keystore_unexpected_deletion">Unexpected deletion error: %1$s</string>
+    <string name="error_no_play_receipt">No Google Play purchase token.</string>
+    <string name="failed">Failed</string>
+    <string name="key_byte_count">Key representation contains %1$d bytes.</string>
+
+    <!-- Sensor Sharing Prompts -->
+    <string name="location_prompt_title">Share map location with groups?</string>
+    <string name="location_share">Share Location</string>
+    <string name="location_sharing_detail">Groups you choose can see a map pin and address for where you took each photo or video.</string>
+    <string name="motion_prompt_title">Share motion activity with groups?</string>
+    <string name="motion_share">Share Activity</string>
+    <string name="motion_sharing_detail">Groups you choose can see your activity, such as walking, running, or cycling, when you take a photo or video.</string>
+    <string name="weather_prompt_title">Share weather with groups?</string>
+    <string name="weather_share">Share Weather</string>
+    <string name="weather_sharing_detail">For groups you choose, photos and videos include your approximate area (about 11 km across) to show the local weather, even when map sharing is off.</string>
+
+    <!-- 7-Step Onboarding -->
+    <string name="onboarding_allow_camera">Allow Camera</string>
+    <string name="onboarding_allow_location">Allow Location</string>
+    <string name="onboarding_allow_microphone">Allow Microphone</string>
+    <string name="onboarding_allow_motion">Allow Activity Recognition</string>
+    <string name="onboarding_allow_notifications">Allow Notifications</string>
+    <string name="onboarding_camera">See it.\nSnap it.</string>
+    <string name="onboarding_continue">Continue with Google</string>
+    <string name="onboarding_account">Your friends,\none tap away.</string>
+    <string name="onboarding_account_body">Sign in with Google to send photos and videos to your friends.</string>
+    <string name="onboarding_location">Put your taps\non the map.</string>
+    <string name="onboarding_microphone">Bring sound\nto your taps.</string>
+    <string name="onboarding_motion">Share how\nyou’re moving.</string>
+    <string name="onboarding_not_now">Not Now</string>
+    <string name="onboarding_notifications">Never miss\na tap.</string>
+    <string name="onboarding_progress">Step %1$d of %2$d</string>
+    <string name="onboarding_settings">Open Settings</string>
+    <string name="onboarding_weather">Share the\nweather.</string>
+    <string name="onboarding_weather_ready">Set Up Weather</string>
+
+    <!-- Notifications & Billing -->
+    <string name="photo_from">Photo from %1$s</string>
+    <string name="video_from">Video from %1$s</string>
+    <string name="prompt_authorization">Prompt Authorization</string>
+    <string name="purchased">Purchased</string>
+    <string name="purchasing">Purchasing</string>
+    <string name="restored">Restored</string>
+    <string name="sensor_location_settings">To finish, allow location access for Flashpaper in Android Settings.</string>
+    <string name="sensor_motion_settings">To finish, allow Physical Activity access for Flashpaper in Android Settings.</string>
+
+    <!-- Menu Subtitles -->
+    <string name="subtitle_reset_keys">Reset public and private keys</string>
+    <string name="subtitle_auto_save">Automatically save sent taps</string>
+    <string name="subtitle_music_playback">Play song from current position when video starts</string>
+    <string name="subtitle_settings">Android app settings</string>
+    <string name="subtitle_visualizer">Visualize touches on screen</string>
+
+    <!-- Titles & Actions -->
+    <string name="title_auto_save">Auto-Save</string>
+    <string name="title_camera">Camera</string>
+    <string name="title_cancel">Cancel</string>
+    <string name="title_cancel_send">Cancel Send</string>
+    <string name="title_create">Create</string>
+    <string name="title_delete">Delete</string>
+    <string name="title_delete_group">Delete Group</string>
+    <string name="title_done">Done</string>
+    <string name="title_edit">Edit</string>
+    <string name="title_group_name">Group Name</string>
+    <string name="title_google_account">Google Account</string>
+    <string name="title_image">Image</string>
+    <string name="title_join_group">Join Flashpaper group</string>
+    <string name="title_location">Location</string>
+    <string name="title_logged_out">Logged Out</string>
+    <string name="title_login">Login</string>
+    <string name="title_microphone">Microphone</string>
+    <string name="title_music_sync">Music Sync</string>
+    <string name="title_my_groups">My Groups</string>
+    <string name="title_new_group">New Group</string>
+    <string name="title_no_connectivity">No Connectivity</string>
+    <string name="title_no_friends">You have no friends.</string>
+    <string name="title_notifications">Notifications</string>
+    <string name="title_profile">Profile</string>
+    <string name="title_rename">Rename</string>
+    <string name="title_rename_group">Rename Group</string>
+    <string name="title_reset">Reset</string>
+    <string name="title_reset_keys">Reset Keys</string>
+    <string name="title_saved_taps">Saved Taps</string>
+    <string name="title_search">Search</string>
+    <string name="title_settings">Settings</string>
+    <string name="title_share">Share</string>
+    <string name="title_sort_by_date">Sort by Date</string>
+    <string name="title_sort_by_name">Sort by Name</string>
+    <string name="title_visualizer">Visualizer</string>
+    <string name="unknown">Unknown</string>
+    <string name="owned_groups">Owned</string>
+    <string name="member_groups">Member</string>
+
+    <!-- Saved Taps & Edit Mode Copy (including commit 604c38a8) -->
+    <string name="saved_taps_videos">Videos</string>
+    <string name="saved_taps_photos">Photos</string>
+    <string name="saved_taps_empty_title">No Saved Taps</string>
+    <string name="saved_taps_empty_body">Tap the heart while viewing a tap to keep it on this device.</string>
+    <string name="saved_taps_load_error">Couldn’t Load Saved Taps</string>
+    <string name="saved_taps_select_videos">Select Videos</string>
+    <string name="saved_taps_select_photos">Select Photos</string>
+    <string name="saved_taps_selected_count">%1$s Selected</string>
+    <string name="saved_taps_select_all">Select All</string>
+    <string name="saved_taps_deselect_all">Deselect All</string>
+    <string name="saved_taps_delete_single_title">Delete Saved Tap?</string>
+    <string name="saved_taps_delete_multi_title">Delete %1$s Saved Taps?</string>
+    <string name="saved_taps_delete_message">Only saved copies in Flashpaper on this device will be deleted. Anything in Photos stays there.</string>
+    <string name="saved_taps_delete_error_title">Couldn’t Delete All Selected Taps</string>
+
+    <!-- Music & Sensors & Messages Copy -->
+    <string name="music_provider_automatic">Automatic</string>
+    <string name="music_provider_youtube_music">YouTube Music</string>
+    <string name="music_provider_spotify">Spotify</string>
+    <string name="weather_attribution_title">Google Weather</string>
+    <string name="weather_data_sources">Data Sources</string>
+    <string name="messages_flash_back">Flash back</string>
+    <string name="messages_tool_text">Text</string>
+    <string name="messages_tool_music">Music</string>
+    <string name="messages_tool_draw">Draw</string>
+</resources>

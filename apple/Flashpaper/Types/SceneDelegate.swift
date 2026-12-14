@@ -11,6 +11,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private weak var launchView: FlashpaperLaunchView?
     private var sensorVisualizerWindow: SensorVisualizerWindow?
+    private var hasEnteredForeground = false
     private var cancellables = Set<AnyCancellable>()
 
     func scene(_ scene: UIScene,
@@ -52,9 +53,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func sceneDidBecomeActive(_ scene: UIScene) {
         guard scene === window?.windowScene else { return }
         launchView?.start()
+        PeerPush.shared.refresh()
+        Task { await PeerPush.shared.checkDeliveredGroups() }
+        (window?.rootViewController as? RootViewController)?.restoreSessionIfNeeded()
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        PhoneMedia.shared.stop()
         launchView?.finish()
         guard scene === window?.windowScene, Current.editingSubject.value != .none else { return }
         // Close the panel immediately before UIKit snapshots the scene for app switching or relaunch.
@@ -75,12 +80,15 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func sceneWillEnterForeground(_: UIScene) {
         guard !ProcessInfo.processInfo.isRunningUnitTests else { return }
 
+        let isReturn = hasEnteredForeground
+        hasEnteredForeground = true
         GroupInvitationInbox.shared.resumeAfterSignIn()
         let status = Current.locationManager.authorizationStatus
         if status == .authorizedWhenInUse || status == .authorizedAlways {
             Current.locationManager.startMonitoringSignificantLocationChanges()
         }
-        guard UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete),
+        // LoggedInViewController owns the initial sync, including cold starts from an invite.
+        guard isReturn, UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete),
               Current.cloudKitUserSubject.value != nil else {
             return
         }

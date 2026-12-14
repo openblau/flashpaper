@@ -1,0 +1,68 @@
+name: Android CI
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "google/**"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "google/**"
+      - ".github/workflows/android.yml"
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: google
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run all JVM unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Build Release AAB (unsigned verification)
+        run: ./gradlew :app:bundleRelease --stacktrace
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-reports
+          path: google/**/build/reports/tests/
+
+  push-trigger-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: google/cloud/functions
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm ci
+      - name: Run Firebase push tests
+        run: npm test

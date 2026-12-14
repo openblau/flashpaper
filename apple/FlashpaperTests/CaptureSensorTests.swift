@@ -106,6 +106,84 @@ struct CaptureSensorTests {
         #expect(requests == 2 && prefs[sharing: .weather])
     }
 
+    @Test func onboardingDefaultsApplyToExistingAndNewGroupsAndRespectOptOuts() throws {
+        let suite = "Flashpaper.SensorTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "A")
+        let existing = GroupCapturePreferences.key(account: "A", group: CKRecord.ID(recordName: "Friends"))
+        prefs[.lock, existing] = true
+        let sensors: [GroupCapturePreferences.Setting] = [.location, .motion, .weather]
+        for sensor in sensors {
+            prefs.recordOnboardingDecision(for: sensor, approved: true)
+        }
+        let joined = GroupCapturePreferences.key(account: "A", group: CKRecord.ID(recordName: "Family"))
+        for sensor in sensors {
+            #expect(prefs[sensor, existing] && prefs[sensor, joined])
+            prefs[sensor, joined] = false
+        }
+        let reloaded = try #require(UserDefaults(suiteName: suite))
+        let restored = GroupCapturePreferences(defaults: reloaded, account: "A")
+        let point = CLLocation(latitude: 37.8, longitude: -122.45)
+        func capture(_ key: String) -> CaptureSensors {
+            restored.snapshot(for: key, location: point, address: "San Francisco", activity: .walking)
+        }
+        for sensor in sensors {
+            restored[sharing: sensor] = false
+        }
+        let paused = capture(existing)
+        #expect(paused.location == nil && paused.weatherArea == nil && paused.activity == nil)
+        for sensor in sensors {
+            restored[sharing: sensor] = true
+        }
+        let shared = capture(existing)
+        #expect(shared.location == point && shared.address == "San Francisco" && shared.keepsEdits)
+        #expect(shared.weatherArea != nil && shared.activity == .walking)
+        let privateGroup = capture(joined)
+        #expect(privateGroup.location == nil && privateGroup.address == nil && !privateGroup.keepsEdits)
+        #expect(privateGroup.weatherArea == nil && privateGroup.activity == nil)
+        restored[.motion, joined] = true
+        let motionOnly = capture(joined)
+        #expect(motionOnly.activity == .walking && motionOnly.weatherArea == nil && motionOnly.location == nil)
+    }
+
+    @Test func weatherOnboardingDoesNotGrantMapSharingOrCarryOverToAnotherAccount() throws {
+        let suite = "Flashpaper.SensorTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "A")
+        prefs.recordOnboardingDecision(for: .location, approved: false)
+        prefs.recordOnboardingDecision(for: .motion, approved: false)
+        prefs.recordOnboardingDecision(for: .weather, approved: true)
+        let a = CKRecord(recordType: "Group"), b = CKRecord(recordType: "Group")
+        let key = GroupCapturePreferences.key(account: "A", group: a.recordID)
+        let snapshot = prefs.snapshot(for: key, location: CLLocation(latitude: 37.8, longitude: -122.45),
+                                      address: "San Francisco", activity: .cycling)
+        #expect(snapshot.weatherArea != nil && snapshot.activity == nil)
+        #expect(snapshot.location == nil && snapshot.address == nil)
+
+        let controls = GroupSensorControls(preferences: prefs, locationStatus: { .authorizedWhenInUse })
+        controls.configure(groups: [a], account: "A")
+        #expect(controls.weather.isSelected && !controls.location.isSelected)
+        controls.weather.sendActions(for: .touchUpInside)
+        // Rebuild the camera with freshly fetched groups in a different order.
+        let reloaded = try #require(UserDefaults(suiteName: suite))
+        let reopened = GroupSensorControls(preferences: GroupCapturePreferences(defaults: reloaded),
+                                           locationStatus: { .authorizedWhenInUse })
+        let fetchedA = CKRecord(recordType: "Group", recordID: a.recordID)
+        reopened.configure(groups: [b, fetchedA], account: "A")
+        let choices = try #require(reopened.weather.menu?.children as? [UIAction])
+        #expect(choices.map(\.state) == [.on, .off])
+        reopened.configure(groups: [fetchedA], account: "A")
+        #expect(!reopened.weather.isSelected)
+        reopened.weather.sendActions(for: .touchUpInside)
+        #expect(prefs[.weather, key])
+        controls.configure(groups: [b], account: "B")
+        #expect(!controls.weather.isSelected)
+        controls.configure(groups: [b], account: "A")
+        #expect(controls.weather.isSelected)
+    }
+
     @Test func weatherTogglesImmediatelyForEachGroupAfterApproval() throws {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))

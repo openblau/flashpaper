@@ -6,6 +6,27 @@ import UIKit
 final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<Int, GroupValue> {
     init(collectionView: UICollectionView) {
         super.init(collectionView: collectionView) { collectionView, indexPath, groupValue -> UICollectionViewCell? in
+            if let record = groupValue.record, record.recordType == "PhoneGroup" {
+                let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "PhoneGroup", for: indexPath) as! UICollectionViewListCell
+                var content = UIListContentConfiguration.subtitleCell()
+                content.text = groupValue.name
+                content.image = UIImage(systemName: "person.2.fill")
+                cell.accessories = []
+                if let row = PeerPush.shared.memberships().first(where: { !$0.owned && $0.cameraID == record.recordID.recordName }) {
+                    let status = row.state == .member ? "Joined" : row.state == .joining ? "Waiting for confirmation" : "Invitation"
+                    let name = PeerPush.shared.contacts().names[row.peer] ?? "Paired phone"
+                    content.secondaryText = status + " · " + name
+                    if row.state != .member {
+                        let button = UIButton(configuration: .tinted(), primaryAction: UIAction(title: row.state == .joining ? "Retry" : "Join") { [weak collectionView] _ in
+                            (collectionView?.delegate as? MyGroupsViewController)?.openInvitation(row)
+                        })
+                        button.sizeToFit()
+                        cell.accessories = [.customView(configuration: .init(customView: button, placement: .trailing()))]
+                    }
+                }
+                cell.contentConfiguration = content
+                return cell
+            }
             guard let cell = collectionView.dequeueReusableCell(withReuseIdentifier: MyGroupCollectionViewCell.id,
                                                                 for: indexPath) as? MyGroupCollectionViewCell,
                   let record = groupValue.record else {
@@ -26,17 +47,17 @@ final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<Int, 
             }
 
             guard let page = self?.sectionIdentifier(for: indexPath.section) else { return nil }
-            header.configure(text: "Page \(page + 1)")
+            header.configure(text: page < 0 ? "Invitations" : "Page \(page + 1)")
             return header
         }
 
-        reorderingHandlers.canReorderItem = { [weak self] _ in
-            Current.cloudKitUserSubject.value != nil && (self?.snapshot().numberOfItems ?? 0) > 1
+        reorderingHandlers.canReorderItem = { [weak self] value in
+            value.record?.recordType != "PhoneGroup" && Current.cloudKitUserSubject.value != nil && (self?.snapshot().numberOfItems ?? 0) > 1
         }
         reorderingHandlers.didReorder = { transaction in
             guard let account = Current.cloudKitUserSubject.value?.recordID.recordName else { return }
             let records = GroupPages.reordered(from: transaction.initialSnapshot, to: transaction.finalSnapshot)
-            Current.groupPages.save(records, account: account)
+            Current.groupPages.save(records.filter { $0.recordType != "PhoneGroup" }, account: account)
         }
     }
 }

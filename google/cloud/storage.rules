@@ -1,0 +1,181 @@
+rules_version = '2';
+
+// Flashpaper Cloud Storage Security Rules (Zero-API-Server Native Firebase Architecture)
+// Mirrors CloudKit CKAsset ACLs for flashpaper-{env}-avatars and flashpaper-{env}-envelopes.
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function groupPath(groupId) {
+      return /databases/(default)/documents/groups/$(groupId);
+    }
+
+    function memberPath(groupId, uid) {
+      return /databases/(default)/documents/groups/$(groupId)/members/$(uid);
+    }
+
+    function isGroupOwner(groupId) {
+      return isSignedIn()
+        && firestore.exists(groupPath(groupId))
+        && firestore.get(groupPath(groupId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isAcceptedMember(groupId) {
+      return isSignedIn()
+        && (
+          (firestore.exists(memberPath(groupId, request.auth.uid))
+            && firestore.get(memberPath(groupId, request.auth.uid)).data.isAccepted == true)
+          || (firestore.exists(groupPath(groupId))
+            && 'memberUids' in firestore.get(groupPath(groupId)).data
+            && request.auth.uid in firestore.get(groupPath(groupId)).data.memberUids)
+        );
+    }
+
+    function canWriteGroup(groupId) {
+      return isGroupOwner(groupId)
+        || (
+          isAcceptedMember(groupId)
+          && (
+            (firestore.exists(memberPath(groupId, request.auth.uid))
+              && 'permission' in firestore.get(memberPath(groupId, request.auth.uid)).data
+              && firestore.get(memberPath(groupId, request.auth.uid)).data.permission == 'readWrite')
+            || (firestore.exists(groupPath(groupId))
+              && (
+                ('publicPermission' in firestore.get(groupPath(groupId)).data
+                  && firestore.get(groupPath(groupId)).data.publicPermission == 'readWrite')
+                || ('isReadOnly' in firestore.get(groupPath(groupId)).data
+                  && firestore.get(groupPath(groupId)).data.isReadOnly == false)
+              ))
+          )
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // User Profile Avatars (256x256, max 32 KiB — matches Constants.AVATAR_MAX_BYTES)
+    // -------------------------------------------------------------------------
+    match /avatars/{uid}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn()
+        && request.auth.uid == uid
+        && request.resource != null
+        && request.resource.size <= 32 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp|heic)');
+      allow delete: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    match /users/{uid}/avatar/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn()
+        && request.auth.uid == uid
+        && request.resource != null
+        && request.resource.size <= 32 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp|heic)');
+      allow delete: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Group Icon / Share Thumbnail Assets (owner writes, group members read)
+    // -------------------------------------------------------------------------
+    match /groups/{groupId}/icon.png {
+      allow read: if isGroupOwner(groupId) || isAcceptedMember(groupId);
+      allow write: if isGroupOwner(groupId)
+        && request.resource != null
+        && request.resource.size <= 512 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+      allow delete: if isGroupOwner(groupId);
+    }
+
+    match /groups/{groupId}/icon/{fileName} {
+      allow read: if isGroupOwner(groupId) || isAcceptedMember(groupId);
+      allow write: if isGroupOwner(groupId)
+        && request.resource != null
+        && request.resource.size <= 512 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+      allow delete: if isGroupOwner(groupId);
+    }
+
+    function messagePath(groupId, messageId) {
+      return /databases/(default)/documents/groups/$(groupId)/messages/$(messageId);
+    }
+
+    function isMessageBlobDeletable(groupId, messageId) {
+      return !messageId.matches('^movie-.*')
+        || !firestore.exists(messagePath(groupId, messageId))
+        || ('recipientUid' in firestore.get(messagePath(groupId, messageId)).data
+            && firestore.get(messagePath(groupId, messageId)).data.recipientUid == request.auth.uid)
+        || ('recipientRecordName' in firestore.get(messagePath(groupId, messageId)).data
+            && firestore.get(messagePath(groupId, messageId)).data.recipientRecordName == request.auth.uid);
+    }
+
+    // -------------------------------------------------------------------------
+    // Individually Addressed Encrypted Message Ciphertexts
+    // -------------------------------------------------------------------------
+    match /groups/public/messages/{messageId}/{assetName} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 50 * 1024 * 1024;
+      allow update: if false;
+      allow delete: if (isSignedIn() && !messageId.matches('^movie-.*'))
+        || (
+          isSignedIn()
+          && (
+            !firestore.exists(/databases/(default)/documents/publicMessages/$(messageId))
+            || ('recipientUid' in firestore.get(/databases/(default)/documents/publicMessages/$(messageId)).data
+                && firestore.get(/databases/(default)/documents/publicMessages/$(messageId)).data.recipientUid == request.auth.uid)
+            || ('recipientRecordName' in firestore.get(/databases/(default)/documents/publicMessages/$(messageId)).data
+                && firestore.get(/databases/(default)/documents/publicMessages/$(messageId)).data.recipientRecordName == request.auth.uid)
+          )
+        );
+    }
+
+    match /groups/{groupId}/messages/{messageId}/{assetName} {
+      allow read: if groupId != 'public' && (isGroupOwner(groupId) || isAcceptedMember(groupId));
+      allow create: if groupId != 'public'
+        && canWriteGroup(groupId)
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 50 * 1024 * 1024;
+      allow update: if false;
+      allow delete: if groupId != 'public'
+        && (isGroupOwner(groupId) || isAcceptedMember(groupId))
+        && isMessageBlobDeletable(groupId, messageId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Group VideoEnvelope v1 Encrypted Ciphertexts (immutable content-addressed)
+    // Direct client upload & cleanup once all recipient capability receipts are verified
+    // (mirrors Apple CloudKit CKAsset cleanup).
+    // -------------------------------------------------------------------------
+    match /groups/{groupId}/videoEnvelopes/{envelopeFile} {
+      allow read: if isGroupOwner(groupId) || isAcceptedMember(groupId);
+      allow create: if canWriteGroup(groupId)
+        && envelopeFile.matches('^video-[0-9a-f]{64}(\\.bin)?$')
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 100 * 1024 * 1024;
+      allow update: if false;
+      allow delete: if canWriteGroup(groupId);
+    }
+
+    match /groups/{groupId}/video-envelopes/{envelopeId}/{assetName} {
+      allow read: if isGroupOwner(groupId) || isAcceptedMember(groupId);
+      allow create: if canWriteGroup(groupId)
+        && envelopeId.matches('^video-[0-9a-f]{64}$')
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 100 * 1024 * 1024;
+      allow update: if false;
+      allow delete: if canWriteGroup(groupId);
+    }
+
+    // Deny everything else by default.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

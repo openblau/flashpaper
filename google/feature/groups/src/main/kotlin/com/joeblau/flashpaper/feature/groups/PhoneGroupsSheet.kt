@@ -1,0 +1,208 @@
+package com.joeblau.flashpaper.feature.groups
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.GroupMember
+import com.joeblau.flashpaper.core.model.PeerNotifications
+import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.PhoneMembership.State
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+// Keep the original membership, including its invitation generation, for each phone action.
+// A paired phone can be a member of several different groups.
+internal data class GroupParticipant(val member: GroupMember, val phone: PhoneMembership? = null)
+
+internal data class GroupRoster(
+    val participants: List<GroupParticipant>,
+    val invitees: Map<String, String>,
+) {
+    val acceptedCount = participants.count { it.member.isAccepted || it.member.isOwner }
+    val tapTarget = participants.firstNotNullOfOrNull { it.phone?.takeIf { row -> row.state == State.MEMBER } }
+}
+
+internal fun groupRoster(
+    group: FlashGroup,
+    memberships: List<PhoneMembership>,
+    names: Map<String, String>,
+): GroupRoster {
+    val native = GroupShareLinkFormatter.sortParticipants(group.members).map { GroupParticipant(it) }
+    if (!group.isOwned) return GroupRoster(native, emptyMap())
+
+    val phones = memberships.filter {
+        it.owned && group.id.equals(it.group, ignoreCase = true) && it.state != State.CLOSED
+    }.associateBy { it.peer }
+    val paired = phones.values.map { row ->
+        GroupParticipant(
+            GroupMember(
+                uid = row.peer,
+                displayName = names[row.peer] ?: "Paired phone",
+                isAccepted = row.state == State.MEMBER,
+            ),
+            phone = row,
+        )
+    }.sortedBy { it.member.displayName.lowercase() }
+    return GroupRoster(native + paired, names - phones.keys)
+}
+
+@Composable
+internal fun PhoneInviteDialog(
+    groupName: String,
+    invitees: Map<String, String>,
+    onInvite: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Invite to $groupName") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (invitees.isEmpty()) {
+                    Text("No more paired phones to invite. Use Tap to Pair Nearby to add someone new.")
+                }
+                for ((peer, name) in invitees.entries.sortedBy { it.value.lowercase() }) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(name, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { onInvite(peer) }) { Text("Invite") }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>) {
+    val scope = rememberCoroutineScope()
+    var selected by remember(push) { mutableStateOf<PhoneMembership?>(null) }
+    var names by remember(push) { mutableStateOf(emptyMap<String, String>()) }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var confirming by remember { mutableStateOf<PhoneMembership?>(null) }
+    LaunchedEffect(push, rows) { names = push.contacts().names }
+
+    fun perform(success: String, action: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        status = ""
+        scope.launch {
+            try {
+                action()
+                status = success
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                status = "Couldn’t reach the other phone. Check your connection and try again."
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun join(row: PhoneMembership) = perform("") { push.joinGroup(row) }
+    fun open(row: PhoneMembership) {
+        status = ""
+        selected = row
+    }
+
+    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 200.dp)) {
+        items(rows, key = { "phone_row:${it.peer}:${it.group}:${it.generation}" }) { row ->
+            val label = when (row.state) {
+                State.MEMBER -> "Joined"
+                State.JOINING -> "Waiting for confirmation"
+                else -> "Invitation"
+            }
+            ListItem(
+                modifier = Modifier.clickable(enabled = !busy) { open(row) },
+                headlineContent = { Text(row.title, maxLines = 1) },
+                supportingContent = { Text("$label · ${names[row.peer] ?: "Paired phone"}") },
+                trailingContent = {
+                    if (row.state == State.MEMBER) {
+                        TextButton(enabled = !busy, onClick = { open(row) }) { Text("Manage") }
+                    } else {
+                        Button(enabled = !busy, onClick = { join(row) }) {
+                            Text(if (row.state == State.JOINING) "Retry" else "Join")
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    // Only the owner is known to an invited device. Never mix in the device's other contacts.
+    val current = selected?.let { target ->
+        rows.singleOrNull { it.peer == target.peer && it.group == target.group && it.generation == target.generation }
+    }
+    if (current == null) {
+        if (status.isNotEmpty()) Text(status, Modifier.padding(horizontal = 16.dp))
+        return
+    }
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { !busy })
+    fun close() {
+        selected = null
+        status = ""
+    }
+    val joined = current.state == State.MEMBER
+    val endAction = if (joined) "Leave Group" else "Decline Invitation"
+    ModalBottomSheet(onDismissRequest = { if (!busy) close() }, sheetState = sheet) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(current.title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                TextButton(enabled = !busy, onClick = {
+                    scope.launch {
+                        sheet.hide()
+                        if (!sheet.isVisible) close()
+                    }
+                }) { Text("Done") }
+            }
+            Text("Owner · ${names[current.peer] ?: "Paired phone"}")
+            if (joined) Text("You · Member")
+            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (status.isNotEmpty()) Text(status)
+            if (joined) {
+                OutlinedButton(
+                    onClick = { perform("Group tap sent.") { push.tapGroup(current) } },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Send Group Tap") }
+            } else {
+                Button(onClick = { join(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (current.state == State.JOINING) "Retry" else "Join Group")
+                }
+            }
+            TextButton(onClick = { confirming = current }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                Text(endAction, color = FlashpaperColors.RecordCrimson)
+            }
+        }
+    }
+    if (confirming == current) {
+        AlertDialog(
+            onDismissRequest = { confirming = null },
+            title = { Text("$endAction?") },
+            text = { Text(current.title) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirming = null
+                    perform("") { push.endMembership(current) }
+                }) { Text(endAction, color = FlashpaperColors.RecordCrimson) }
+            },
+            dismissButton = { TextButton(onClick = { confirming = null }) { Text("Cancel") } },
+        )
+    }
+}

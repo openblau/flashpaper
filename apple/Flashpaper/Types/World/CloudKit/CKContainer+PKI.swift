@@ -8,9 +8,19 @@ import os
 import UIKit
 
 nonisolated extension CKContainer {
+    @MainActor private static let keyRefresh = RefreshCoordinator()
+
     /// Ensures the user's Curve25519 encryption and signing keypairs exist in Keychain and are synced with CloudKit.
     /// - Parameter reset: When `true`, generates brand-new keypairs and replaces both private and public CloudKit key records.
+    @MainActor
     func bootstrapKeys(reset: Bool = false) async {
+        await Self.keyRefresh.request(afterChange: reset) {
+            await self.syncKeys(reset: reset)
+        }.value
+    }
+
+    @concurrent
+    private func syncKeys(reset: Bool) async {
         let store = GenericPasswordStore()
 
         do {

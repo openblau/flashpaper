@@ -13,18 +13,34 @@ extension MyGroupsViewController: UICollectionViewDelegate {
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
-        guard let cell = collectionView.cellForItem(at: indexPath) as? MyGroupCollectionViewCell,
-              let record = cell.record else {
+        if let list = collectionView as? MyGroupsCollectionView,
+           let record = list.groupsDataSource.itemIdentifier(for: indexPath)?.record, record.recordType == "PhoneGroup" {
+            collectionView.deselectItem(at: indexPath, animated: true)
+            if let row = PeerPush.shared.memberships().first(where: { !$0.owned && $0.cameraID == record.recordID.recordName }) {
+                showMembers(.received(row))
+            }
             return
         }
+        guard let cell = collectionView.cellForItem(at: indexPath) as? MyGroupCollectionViewCell,
+              let record = cell.record else { return }
         collectionView.deselectItem(at: indexPath, animated: true)
-        manageGroup(record)
+        if record.isOwnedByCurrentUser {
+            showMembers(.owned(record.recordID))
+        } else { manageGroup(record) }
+    }
+
+    func collectionView(_ collectionView: UICollectionView, targetIndexPathForMoveFromItemAt originalIndexPath: IndexPath,
+                        toProposedIndexPath proposedIndexPath: IndexPath) -> IndexPath {
+        let list = collectionView as? MyGroupsCollectionView
+        return list?.groupsDataSource.sectionIdentifier(for: proposedIndexPath.section) == -1 ? originalIndexPath : proposedIndexPath
     }
 
     private func manageGroup(_ record: CKRecord) {
+        guard sharingTask == nil, canPresentGroupShare else { return }
         Haptics.play(.tap)
-        Task { [weak self] in
-            guard let self else { return }
+        sharingTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { self.sharingTask = nil } }
             await CKContainer.flashpaper.manage(group: record, sender: self)
         }
     }
@@ -68,7 +84,10 @@ extension MyGroupsViewController: UICollectionViewDelegate {
             }
 
             let destructiveMenu = UIMenu(title: "", options: .displayInline, children: [delete])
-            return UIMenu(title: "", children: [pairNearby, share, edit, destructiveMenu])
+            let members = UIAction(title: "Members", image: UIImage(systemName: "person.2")) { [weak self] _ in
+                self?.showMembers(.owned(selectedGroup.recordID))
+            }
+            return UIMenu(title: "", children: [members, pairNearby, share, edit, destructiveMenu])
         } else {
             let leave = UIAction(title: "Leave Group", image: UIImage(systemName: "rectangle.portrait.and.arrow.right"), attributes: .destructive) { _ in
                 Haptics.play(.tap)
@@ -78,7 +97,7 @@ extension MyGroupsViewController: UICollectionViewDelegate {
                 }
             }
             let destructiveMenu = UIMenu(title: "", options: .displayInline, children: [leave])
-            return UIMenu(title: "", children: [pairNearby, share, destructiveMenu])
+            return UIMenu(title: "", children: [share, destructiveMenu])
         }
     }
 }

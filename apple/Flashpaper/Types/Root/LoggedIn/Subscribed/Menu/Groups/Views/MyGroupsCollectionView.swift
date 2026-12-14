@@ -13,6 +13,8 @@ final class MyGroupsCollectionView: UICollectionView {
         translatesAutoresizingMaskIntoConstraints = false
         backgroundColor = .systemGroupedBackground
         refreshControl = UIRefreshControl()
+        alwaysBounceVertical = true
+        register(UICollectionViewListCell.self, forCellWithReuseIdentifier: "PhoneGroup")
         register(MyGroupCollectionViewCell.self, forCellWithReuseIdentifier: MyGroupCollectionViewCell.id)
         register(GroupHeaderCollectionReusableView.self,
                  forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,

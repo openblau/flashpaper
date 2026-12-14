@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="flashpaper_nfc_hce_description">Flashpaper Tap to Pair</string>
+    <string name="flashpaper_nfc_aid_group_description">Flashpaper Group Invite Pairing</string>
+</resources>

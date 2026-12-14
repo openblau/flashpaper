@@ -40,6 +40,7 @@ nonisolated struct OutgoingMessageBatch: Sendable {
     let records: [CKRecord]
     let databaseScope: CKDatabase.Scope
     let groupName: String
+    var phonePayload: PhonePayload? = nil
 }
 
 nonisolated enum SendPreparationResult: Sendable {
@@ -346,6 +347,9 @@ extension CKContainer {
         let start = ContinuousClock.now
         defer { AppLogger.cloudKit.info("Recipient lookup took \(String(describing: start.duration(to: .now)), privacy: .public)") }
         let groupName = (group[GroupKey.name] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Group"
+        if group.recordType == "PhoneGroup" {
+            return .success(MessageRecipients(group: group, groupName: groupName, scope: .private, expectedCount: 0, publicKeys: []))
+        }
         guard let shareRecordID = group.share?.recordID else {
             AppLogger.cloudKit.error("Group has no share reference; cannot resolve recipients")
             return .failure(CloudKitSyncError.missingShareReference)
@@ -392,14 +396,21 @@ extension CKContainer {
     func prepareMessages(for lookup: Result<MessageRecipients, Error>, with media: MediaCapture) async -> SendPreparationResult {
         do {
             let recipients = try lookup.get()
-            guard recipients.expectedCount > 0 else {
+            let group = recipients.group
+            let targets = await PeerPush.shared.memberships().filter { row in
+                guard row.state == .member else { return false }
+                if group.recordType == "PhoneGroup" { return !row.owned && row.cameraID == group.recordID.recordName }
+                return group.isOwnedByCurrentUser && row.owned && row.group == UUID(uuidString: group.recordID.recordName)
+            }
+            guard recipients.expectedCount > 0 || !targets.isEmpty else {
                 return .noOtherParticipants(groupName: recipients.groupName)
             }
             let records = try await buildEncryptedMessages(for: recipients, with: media)
-            guard !records.isEmpty else {
+            guard recipients.expectedCount == 0 || !records.isEmpty else {
                 return .missingRecipientKeys(groupName: recipients.groupName, expectedCount: recipients.expectedCount)
             }
-            return .ready(OutgoingMessageBatch(records: records, databaseScope: recipients.scope, groupName: recipients.groupName))
+            let payload = targets.isEmpty ? nil : try await PhonePayload.read(media, targets: targets, sender: currentSenderDisplayName())
+            return .ready(OutgoingMessageBatch(records: records, databaseScope: recipients.scope, groupName: recipients.groupName, phonePayload: payload))
         } catch {
             AppLogger.cloudKit.error("Failed preparing messages for group: \(error.localizedDescription, privacy: .public)")
             return .failed(error.localizedDescription)
@@ -408,9 +419,18 @@ extension CKContainer {
 
     @discardableResult
     func sendMessages(_ batch: OutgoingMessageBatch) async -> SendUploadResult {
+        if let payload = batch.phonePayload {
+            do { try await PhoneMedia.shared.enqueue(payload) }
+            catch {
+                Current.outboxRecordsSubject.send(nil)
+                cleanUpAssetFiles(for: batch.records)
+                return .failed("Couldn’t queue media for this group. Check membership and device storage.")
+            }
+        }
+        let phoneCount = batch.phonePayload?.targets.count ?? 0
         guard !batch.records.isEmpty else {
             Current.outboxRecordsSubject.send(nil)
-            return .sent(count: 0, groupName: batch.groupName)
+            return .sent(count: phoneCount, groupName: batch.groupName)
         }
 
         defer {
@@ -449,7 +469,7 @@ extension CKContainer {
                 if !UserDefaults.standard.bool(forKey: Constant.databaseSubscriptionsCached) {
                     Task(priority: .utility) { await self.subscribeToInbox() }
                 }
-                return .sent(count: savedCount, groupName: batch.groupName)
+                return .sent(count: savedCount + phoneCount, groupName: batch.groupName)
             }
 
             return .failed(firstError?.localizedDescription ?? "Could not upload message to iCloud.")
@@ -463,8 +483,9 @@ extension CKContainer {
     func fetchUnreadMessages(silent: Bool = false, triggeredByPush: Bool = false) async -> UIBackgroundFetchResult {
         await Self.inboxRefresh.request(triggeredByPush: triggeredByPush) {
             if !silent { Current.inboxURLsSubject.send(.fetching) }
-            defer { self.loadInbox() }
-            return await self.syncInbox()
+            let result = await self.syncInbox()
+            await self.loadInbox().value
+            return result
         }.value
     }
 
@@ -482,6 +503,41 @@ extension CKContainer {
         guard let key = await localEncryptionKey() else { throw CloudKitSyncError.missingEncryptionKey }
         let receipt = try envelope.receive(for: recipient, using: key, processed: processed)
         return (receipt, id, saved ? nil : envelope.notification)
+    }
+
+    /// Legacy messages can contain an entire movie. Keep file reads, signature
+    /// verification, decryption and the atomic inbox write off the UI thread.
+    @concurrent
+    private func receiveMessage(_ message: CKRecord) async -> Bool {
+        guard let ciphertextAsset = message[MessageKey.ciphertext] as? CKAsset,
+              let ciphertextURL = ciphertextAsset.fileURL,
+              let ciphertextData = try? Data(contentsOf: ciphertextURL),
+
+              let signatureAsset = message[MessageKey.signature] as? CKAsset,
+              let signatureURL = signatureAsset.fileURL,
+              let signatureData = try? Data(contentsOf: signatureURL),
+
+              let ephemeralPublicKeyAsset = message[MessageKey.media] as? CKAsset,
+              let ephemeralPublicKeyURL = ephemeralPublicKeyAsset.fileURL,
+              let ephemeralPublicKeyData = try? Data(contentsOf: ephemeralPublicKeyURL),
+
+              let senderSigningKeyData = message[MessageKey.senderSigningKey] as? Data,
+              let senderSigningKey = try? Curve25519.Signing.PublicKey(rawRepresentation: senderSigningKeyData) else {
+            AppLogger.cloudKit.error("Malformed encrypted message record")
+            return false
+        }
+
+        let sealedMessage = SealedMessage(
+            ephemeralPublicKeyData: ephemeralPublicKeyData,
+            ciphertextData: ciphertextData,
+            signatureData: signatureData
+        )
+
+        return await decrypt(
+            sealed: sealedMessage,
+            publicKey: senderSigningKey,
+            creationDate: message.creationDate ?? Date()
+        ) != nil
     }
 
     private func syncInbox() async -> UIBackgroundFetchResult {
@@ -513,6 +569,7 @@ extension CKContainer {
             }
             var newlyProcessedRecordNames = [String]()
             var decryptedNotifications = [String]()
+            var lastNotificationGroup: CKRecord.ID?
 
             for (message, scope) in candidates {
                 if message.recordType == .videoEnvelope {
@@ -521,6 +578,7 @@ extension CKContainer {
                         if let title = delivery.notification {
                             processedStore.markProcessed([delivery.processedID])
                             decryptedNotifications.append(title)
+                            lastNotificationGroup = message.parent?.recordID
                         }
                         receipts[scope, default: []].append(delivery.receipt)
                     } catch {
@@ -536,39 +594,10 @@ extension CKContainer {
                     continue
                 }
 
-                guard let ciphertextAsset = message[MessageKey.ciphertext] as? CKAsset,
-                      let ciphertextURL = ciphertextAsset.fileURL,
-                      let ciphertextData = try? Data(contentsOf: ciphertextURL),
-
-                      let signatureAsset = message[MessageKey.signature] as? CKAsset,
-                      let signatureURL = signatureAsset.fileURL,
-                      let signatureData = try? Data(contentsOf: signatureURL),
-
-                      let ephemeralPublicKeyAsset = message[MessageKey.media] as? CKAsset,
-                      let ephemeralPublicKeyURL = ephemeralPublicKeyAsset.fileURL,
-                      let ephemeralPublicKeyData = try? Data(contentsOf: ephemeralPublicKeyURL),
-
-                      let senderSigningKeyData = message[MessageKey.senderSigningKey] as? Data,
-                      let senderSigningKey = try? Curve25519.Signing.PublicKey(rawRepresentation: senderSigningKeyData) else {
-                    AppLogger.cloudKit.error("Malformed encrypted message record \(recordName, privacy: .public)")
-                    continue
-                }
-
-                let sealedMessage = SealedMessage(
-                    ephemeralPublicKeyData: ephemeralPublicKeyData,
-                    ciphertextData: ciphertextData,
-                    signatureData: signatureData
-                )
-
-                let savedURL = await decrypt(
-                    sealed: sealedMessage,
-                    publicKey: senderSigningKey,
-                    creationDate: message.creationDate ?? Date()
-                )
-
-                if savedURL != nil {
+                if await receiveMessage(message) {
                     let bannerTitle = (message[MessageKey.notification] as? String) ?? "New Tap"
                     decryptedNotifications.append(bannerTitle)
+                    lastNotificationGroup = message.parent?.recordID
                     idsToDeleteByScope[scope, default: []].append(message.recordID)
                     newlyProcessedRecordNames.append(recordName)
                 }
@@ -613,8 +642,8 @@ extension CKContainer {
                 }
             }
 
-            if !decryptedNotifications.isEmpty, UIApplication.shared.applicationState != .active {
-                postLocalNotification(for: decryptedNotifications)
+            if !decryptedNotifications.isEmpty, UIApplication.shared.applicationState == .background {
+                postLocalNotification(for: decryptedNotifications, groupID: lastNotificationGroup)
             }
 
             return decryptedNotifications.isEmpty ? .noData : .newData
@@ -807,7 +836,20 @@ extension CKContainer {
         }
     }
 
-    func loadInbox() {
+    private static let localInboxRefresh = RefreshCoordinator()
+
+    @discardableResult
+    func loadInbox() -> Task<Void, Never> {
+        // A tap may have been viewed and removed while the directory was being read.
+        Self.localInboxRefresh.request(afterChange: true) {
+            let urls = await Self.readInbox()
+            guard !Self.localInboxRefresh.hasPendingRefresh else { return }
+            Current.inboxURLsSubject.send(.completedFetching(urls))
+        }
+    }
+
+    @concurrent
+    private static func readInbox() async -> [URL] {
         do {
             if !FileManager.default.fileExists(atPath: URL.inboxURL.path) {
                 try FileManager.default.createDirectory(at: URL.inboxURL, withIntermediateDirectories: true)
@@ -820,10 +862,10 @@ extension CKContainer {
                     (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? true
                 }
                 .sorted { $0.lastPathComponent > $1.lastPathComponent }
-            Current.inboxURLsSubject.send(.completedFetching(messageURLs))
+            return messageURLs
         } catch {
             AppLogger.fileManager.error("Failed reading inbox directory: \(error.localizedDescription, privacy: .public)")
-            Current.inboxURLsSubject.send(.completedFetching([]))
+            return []
         }
     }
 
@@ -900,10 +942,16 @@ extension CKContainer {
 
     // MARK: - Private
 
-    private func postLocalNotification(for titles: [String]) {
+    private func postLocalNotification(for titles: [String], groupID: CKRecord.ID?) {
         let content = UNMutableNotificationContent()
         content.title = titles.count == 1 ? titles[0] : "\(titles.count) New Taps"
-        content.body = "Tap to view in Flashpaper."
+        if titles.count == 1, let groupID,
+           let group = Current.cloudKitGroupsSubject.value?.first(where: { $0.recordID == groupID }),
+           let name = group[GroupKey.name] as? String, !name.isEmpty {
+            content.body = name
+        } else {
+            content.body = "Tap to view in Flashpaper."
+        }
         content.sound = .default
         let request = UNNotificationRequest(
             identifier: "flashpaper-inbox-\(UUID().uuidString)",

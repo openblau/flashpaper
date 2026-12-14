@@ -1,0 +1,112 @@
+package com.joeblau.flashpaper.feature.saved
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+
+/**
+ * Exports a saved Flashpaper photo or video into the device Photos / Gallery via MediaStore.
+ */
+interface SavedTapMediaExporter {
+    suspend fun exportToPhotos(file: File): Result<Unit>
+}
+
+/**
+ * Android API 29+ scoped-storage MediaStore exporter mirroring Apple's
+ * `PlaybackViewController.saveToPhotos()` behavior:
+ * - Photos are stripped of any legacy photo music EXIF keys via
+ *   [FlashpaperMetadataCodec.stripLegacyPhotoMusic] before publishing.
+ * - Videos are streamed directly to `Movies/Flashpaper` without buffering into memory.
+ * - Both use `IS_PENDING = 1` -> atomic write -> `IS_PENDING = 0` and clean up incomplete
+ *   MediaStore rows on failure.
+ */
+class AndroidMediaStoreExporter(
+    private val context: Context,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : SavedTapMediaExporter {
+
+    override suspend fun exportToPhotos(file: File): Result<Unit> = withContext(ioDispatcher) {
+        runCatching {
+            if (!file.exists() || !file.isFile) {
+                throw IOException("Saved tap file no longer exists.")
+            }
+            if (SavedTapMedia.isVideo(file)) {
+                exportVideo(file)
+            } else {
+                exportPhoto(file)
+            }
+        }
+    }
+
+    private fun exportPhoto(file: File) {
+        val cleanedBytes = FlashpaperMetadataCodec.stripLegacyPhotoMusic(file.readBytes())
+        val mimeType = SavedTapMedia.mimeType(file)
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/$ALBUM_NAME")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("Unable to create Photos entry for ${file.name}")
+
+        publishAtomically(uri) {
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(cleanedBytes)
+                out.flush()
+            } ?: throw IOException("Unable to open output stream for $uri")
+        }
+    }
+
+    private fun exportVideo(file: File) {
+        val mimeType = SavedTapMedia.mimeType(file)
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$ALBUM_NAME")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("Unable to create MediaStore video entry for ${file.name}")
+
+        publishAtomically(uri) {
+            file.inputStream().use { input ->
+                resolver.openOutputStream(uri)?.use { output ->
+                    input.copyTo(output, bufferSize = STREAM_BUFFER_BYTES)
+                    output.flush()
+                } ?: throw IOException("Unable to open output stream for $uri")
+            }
+        }
+    }
+
+    private fun publishAtomically(uri: Uri, writeBlock: () -> Unit) {
+        val resolver = context.contentResolver
+        try {
+            writeBlock()
+            val finalized = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(uri, finalized, null, null)
+        } catch (error: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw error
+        }
+    }
+
+    companion object {
+        const val ALBUM_NAME: String = "Flashpaper"
+        private const val STREAM_BUFFER_BYTES: Int = 64 * 1024
+    }
+}

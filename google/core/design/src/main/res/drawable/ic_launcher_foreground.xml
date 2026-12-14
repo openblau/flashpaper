@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android"
+    android:paddingMode="stack">
+    <!-- Continue the paper below the visible crop during launcher parallax. -->
+    <item>
+        <inset android:insetTop="22%" android:drawable="@drawable/launcher_sheet" />
+    </item>
+    <item>
+        <inset
+            android:drawable="@drawable/launcher_sheet"
+            android:insetLeft="@fraction/icon_art_left"
+            android:insetTop="@fraction/icon_art_top"
+            android:insetRight="@fraction/icon_art_right"
+            android:insetBottom="@fraction/icon_art_bottom" />
+    </item>
+    <!-- The sparks have their own scale and offset in Flashpaper.icon. -->
+    <item>
+        <inset
+            android:insetLeft="11.046%"
+            android:insetTop="13.715%"
+            android:insetRight="24.458%"
+            android:insetBottom="21.788%">
+            <bitmap
+                android:src="@drawable/icon_layer_embers"
+                android:gravity="fill"
+                android:filter="true"
+                android:alpha="0.89" />
+        </inset>
+    </item>
+</layer-list>

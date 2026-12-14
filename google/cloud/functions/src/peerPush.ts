@@ -1,0 +1,99 @@
+import { onRequest } from "firebase-functions/v2/https";
+import { getApps, initializeApp } from "firebase-admin/app";
+import { getAppCheck } from "firebase-admin/app-check";
+import { getAuth } from "firebase-admin/auth";
+import { getFirestore } from "firebase-admin/firestore";
+import { getMessaging } from "firebase-admin/messaging";
+import { digest, key, parseBody, peerMessage, Rejected, streamSession, transition } from "./peer.js";
+import type { Route } from "./peer.js";
+
+const appleAppId = "1:31889313846:ios:fe0d6ded759890f4270897";
+
+async function authenticate(apple: string | undefined, authorization: string | undefined) {
+  try {
+    if (apple && !authorization) {
+      const verified = await getAppCheck().verifyToken(apple);
+      if (verified.appId === appleAppId) return "ios:" + digest(apple);
+    } else if (authorization?.startsWith("Bearer ") && !apple) {
+      const decoded = await getAuth().verifyIdToken(authorization.slice(7));
+      if (decoded.firebase.sign_in_provider === "google.com") return "android:" + decoded.uid;
+    }
+  } catch {
+    // Never expose the supplied credential or a provider's diagnostic in a response.
+  }
+  throw new Rejected(401);
+}
+
+export const peerPush = onRequest({
+  region: "us-central1", invoker: "public", maxInstances: 4, timeoutSeconds: 20, memory: "256MiB",
+  serviceAccount: "flashpaper-prod-push@flashpaper-app.iam.gserviceaccount.com", cpu: 1, concurrency: 12,
+}, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    if (req.method !== "POST") throw new Rejected(405);
+    if (!req.is("application/json") || req.rawBody.length > 1024) throw new Rejected(400);
+    if (!getApps().length) initializeApp();
+    const caller = await authenticate(req.get("X-Firebase-AppCheck"), req.get("Authorization"));
+    const stream = req.body?.action === "stream";
+    if (stream && (!key(req.body.route) || !key(req.body.peer))) throw new Rejected(400);
+    const db = getFirestore();
+    const now = Date.now();
+    // No message documents. Per-caller counters are separate from the private token directory.
+    const bucket = db.collection("pushLimits").doc(digest(caller));
+    const minute = Math.floor(now / 60000);
+    await db.runTransaction(async tx => {
+      const limit = (await tx.get(bucket)).data();
+      const count = limit?.minute === minute ? limit.count + 1 : 1;
+      if (count > 90) throw new Rejected(429);
+      tx.set(bucket, { minute, count, expiresAt: new Date(now + 3600_000) });
+    });
+    if (stream) {
+      const routes = db.collection("pushRoutes");
+      const docs = await db.getAll(routes.doc(digest(req.body.route)), routes.doc(digest(req.body.peer)));
+      const [incoming, outgoing] = docs.map(doc => {
+        const data = doc.data();
+        return data ? { ...data, expiresAt: data.expiresAt.toDate() } as Route : undefined;
+      });
+      res.status(200).json(streamSession(req.body, incoming, outgoing, now));
+      return;
+    }
+    const body = parseBody(req.body);
+    const ref = db.collection("pushRoutes").doc(digest(body.route));
+    if (body.action === "register") {
+      // Reject arbitrary strings before allocating a long-lived routing record.
+      await getMessaging().send({ token: body.token, data: { type: "peer_check" } }, true);
+    }
+    const route = await db.runTransaction(async tx => {
+      const old = (await tx.get(ref)).data();
+      const current = old ? { ...old, expiresAt: old.expiresAt.toDate() } as Route : undefined;
+      const next = transition(body, current, now);
+      if (next) tx.set(ref, { ...next });
+      else if (current) tx.delete(ref);
+      return next;
+    });
+    if ("box" in body && route) {
+      try {
+        await getMessaging().send(peerMessage(body, route.token, now));
+      } catch (error) {
+        if ((error as { code?: string }).code === "messaging/registration-token-not-registered") {
+          await db.runTransaction(async tx => {
+            const current = (await tx.get(ref)).data();
+            if (current?.token === route.token) tx.delete(ref);
+          });
+          throw new Rejected(404);
+        }
+        throw error;
+      }
+    }
+    res.status(204).end();
+  } catch (error) {
+    if (error instanceof Rejected) {
+      res.status(error.status).end();
+      return;
+    }
+    const code = (error as { code?: unknown })?.code;
+    // Logs must never include a route, bearer token, encrypted packet or FCM registration.
+    console.error("Peer push failed", typeof code === "string" && /^messaging\/[a-z-]+$/.test(code) ? code : "server");
+    res.status(code === "messaging/third-party-auth-error" ? 502 : 503).end();
+  }
+});

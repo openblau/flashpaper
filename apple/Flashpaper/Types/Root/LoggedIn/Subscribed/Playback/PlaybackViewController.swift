@@ -78,9 +78,14 @@ final class PlaybackViewController: UIViewController {
     private var photoImageData: Data?
     var senderImage: UIImage? { playbackMetadata?.thumbnail }
 
-    private lazy var backButton = source == .inbox
-        ? PlaybackControls.button(symbol: "chevron.backward", label: "Back to camera")
-        : PlaybackControls.button(symbol: "xmark", label: "Back to Saved Taps")
+    private lazy var backButton: UIButton = {
+        if source == .gallery {
+            return PlaybackControls.button(symbol: "xmark", label: "Back to Saved Taps")
+        }
+        let symbol = if case .photo = mediaCapture { "flame.fill" } else { "chevron.backward" }
+        return PlaybackControls.button(symbol: symbol, label: "Back to camera")
+    }()
+
     private let saveButton = PlaybackControls.button(symbol: "square.and.arrow.down", label: "Save to Photos")
     private let heartButton = PlaybackControls.button(symbol: "heart", label: "Favorite")
     private let locationView = PlaybackLocationView()
@@ -157,7 +162,7 @@ final class PlaybackViewController: UIViewController {
     init(messageURL: URL, source: Source = .inbox, savedTaps: SavedTapStore = .current) {
         self.source = source
         self.savedTaps = savedTaps
-        if messageURL.pathExtension.lowercased() != "mov",
+        if !["mov", "mp4"].contains(messageURL.pathExtension.lowercased()),
            let data = try? Data(contentsOf: messageURL), CKContainer.isImageData(data) {
             mediaCapture = .photo(messageURL)
             photoImageData = data
@@ -194,7 +199,7 @@ final class PlaybackViewController: UIViewController {
                 let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
                 let fallbackDate = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
                 let items = (try? await asset.load(.metadata)) ?? []
-                let loaded = await items.loadPlaybackMetadata(fallbackDate: fallbackDate)
+                let loaded = await items.loadPlaybackMetadata(fallbackDate: fallbackDate, movieURL: url)
                 guard let self else { return }
                 self.playbackMetadata = loaded
                 self.applyPlaybackMetadata(loaded)

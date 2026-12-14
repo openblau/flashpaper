@@ -1,0 +1,482 @@
+rules_version = '2';
+
+// Flashpaper Firestore Security Rules (Zero-API-Server Native Firebase Architecture)
+// Mirrors Apple CloudKit Private, Shared, and Public DB boundaries plus anti-spoofing invariants.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function groupPath(groupId) {
+      return /databases/$(database)/documents/groups/$(groupId);
+    }
+
+    function groupDoc(groupId) {
+      return get(groupPath(groupId));
+    }
+
+    function memberPath(groupId, uid) {
+      return /databases/$(database)/documents/groups/$(groupId)/members/$(uid);
+    }
+
+    function invitePath(token) {
+      return /databases/$(database)/documents/invites/$(token);
+    }
+
+    function videoEnvelopePath(groupId, envelopeId) {
+      return /databases/$(database)/documents/groups/$(groupId)/videoEnvelopes/$(envelopeId);
+    }
+
+    function isGroupOwner(groupId) {
+      return isSignedIn()
+        && exists(groupPath(groupId))
+        && groupDoc(groupId).data.ownerUid == request.auth.uid;
+    }
+
+    function isGroupOwnerNowOrAfter(groupId) {
+      return isSignedIn()
+        && (
+          (exists(groupPath(groupId)) && groupDoc(groupId).data.ownerUid == request.auth.uid)
+          || (existsAfter(groupPath(groupId)) && getAfter(groupPath(groupId)).data.ownerUid == request.auth.uid)
+        );
+    }
+
+    function isAcceptedMember(groupId) {
+      return isSignedIn()
+        && (
+          (exists(memberPath(groupId, request.auth.uid))
+            && get(memberPath(groupId, request.auth.uid)).data.isAccepted == true)
+          || (exists(groupPath(groupId))
+            && 'memberUids' in groupDoc(groupId).data
+            && request.auth.uid in groupDoc(groupId).data.memberUids)
+        );
+    }
+
+    function canReadGroup(groupId) {
+      return isGroupOwner(groupId) || isAcceptedMember(groupId);
+    }
+
+    function canWriteGroup(groupId) {
+      return isGroupOwner(groupId)
+        || (
+          isAcceptedMember(groupId)
+          && (
+            (exists(memberPath(groupId, request.auth.uid))
+              && 'permission' in get(memberPath(groupId, request.auth.uid)).data
+              && get(memberPath(groupId, request.auth.uid)).data.permission == 'readWrite')
+            || (exists(groupPath(groupId))
+              && (
+                ('publicPermission' in groupDoc(groupId).data && groupDoc(groupId).data.publicPermission == 'readWrite')
+                || ('isReadOnly' in groupDoc(groupId).data && groupDoc(groupId).data.isReadOnly == false)
+              ))
+          )
+        );
+    }
+
+    function isInviteActiveForGroup(inviteData, groupId) {
+      return inviteData.groupId == groupId
+        && (!('revoked' in inviteData) || inviteData.revoked != true)
+        && (
+          !('expiresAtEpochMs' in inviteData)
+          || inviteData.expiresAtEpochMs == null
+          || inviteData.expiresAtEpochMs > request.time.toMillis()
+        )
+        && (
+          !('expiresAt' in inviteData)
+          || inviteData.expiresAt == null
+          || inviteData.expiresAt > request.time
+        );
+    }
+
+    function hasValidInviteForGroup(token, groupId) {
+      return token is string
+        && token.matches('^[A-Za-z0-9_-]{6,128}$')
+        && exists(invitePath(token))
+        && isInviteActiveForGroup(get(invitePath(token)).data, groupId);
+    }
+
+    function validDisplayName(data) {
+      return (
+        ('displayName' in data && data.displayName is string && data.displayName.size() > 0 && data.displayName.size() <= 120)
+        || ('name' in data && data.name is string && data.name.size() > 0 && data.name.size() <= 120)
+      );
+    }
+
+    function matchesCreator(data, uid) {
+      return ('creatorUid' in data && data.creatorUid == uid)
+        || ('creator' in data && data.creator == uid);
+    }
+
+    function isMessageRecipient(data) {
+      return ('recipientUid' in data && data.recipientUid == request.auth.uid)
+        || ('recipientRecordName' in data && data.recipientRecordName == request.auth.uid);
+    }
+
+    function hasNonEmptyRecipient(data) {
+      return ('recipientUid' in data && data.recipientUid is string && data.recipientUid.size() > 0)
+        || ('recipientRecordName' in data && data.recipientRecordName is string && data.recipientRecordName.size() > 0);
+    }
+
+    function hasSenderSigningKey(data) {
+      return ('senderSigningKey' in data && (data.senderSigningKey is string || data.senderSigningKey is bytes))
+        || ('senderSigningKeyBase64' in data && data.senderSigningKeyBase64 is string);
+    }
+
+    function hasCiphertextPath(data) {
+      return ('ciphertextPath' in data && data.ciphertextPath is string && data.ciphertextPath.size() > 0)
+        || ('ciphertextStoragePath' in data && data.ciphertextStoragePath is string && data.ciphertextStoragePath.size() > 0);
+    }
+
+    function receiptEnvelopeId(data) {
+      return ('envelopeId' in data && data.envelopeId is string)
+        ? data.envelopeId
+        : (('videoEnvelopeId' in data && data.videoEnvelopeId is string)
+            ? data.videoEnvelopeId
+            : (('videoReference' in data && data.videoReference is string) ? data.videoReference : ''));
+    }
+
+    // -------------------------------------------------------------------------
+    // Public User Profiles (mirrors CloudKit Public DB UserAlias)
+    // Deterministic document ID: users/{uid}
+    // -------------------------------------------------------------------------
+    match /users/{uid} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && matchesCreator(request.resource.data, uid)
+        && validDisplayName(request.resource.data);
+      allow delete: if isOwner(uid);
+
+      // Direct client registration & cleanup of FCM device tokens (strictly owner-only)
+      match /devices/{tokenId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && tokenId.size() > 0
+          && (
+            ('fcmToken' in request.resource.data && request.resource.data.fcmToken is string && request.resource.data.fcmToken.size() > 0)
+            || ('token' in request.resource.data && request.resource.data.token is string && request.resource.data.token.size() > 0)
+          );
+      }
+
+      // Multi-device private PKI key backup (strictly owner-only)
+      match /privateKeys/{keyId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && matchesCreator(request.resource.data, uid);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Cryptographic Keys (mirrors CloudKit Public DB PublicKey)
+    // Anti-spoofing invariant: document ID binds strictly to auth.uid == creator
+    // -------------------------------------------------------------------------
+    match /publicKeys/{docId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn()
+        && (docId == request.auth.uid || docId == ('flashpaper-public-key-' + request.auth.uid))
+        && matchesCreator(request.resource.data, request.auth.uid)
+        && (!('ownerUid' in request.resource.data) || request.resource.data.ownerUid == request.auth.uid)
+        && (
+          ('encryptionKey' in request.resource.data && request.resource.data.encryptionKey is string && request.resource.data.encryptionKey.size() > 0)
+          || ('encryptionKeyBase64' in request.resource.data && request.resource.data.encryptionKeyBase64 is string && request.resource.data.encryptionKeyBase64.size() > 0)
+          || ('encryption' in request.resource.data && request.resource.data.encryption is bytes && request.resource.data.encryption.size() > 0)
+        )
+        && (
+          ('signingKey' in request.resource.data && request.resource.data.signingKey is string && request.resource.data.signingKey.size() > 0)
+          || ('signingKeyBase64' in request.resource.data && request.resource.data.signingKeyBase64 is string && request.resource.data.signingKeyBase64.size() > 0)
+          || ('signing' in request.resource.data && request.resource.data.signing is bytes && request.resource.data.signing.size() > 0)
+        )
+        && request.resource.data.videoEnvelopeVersion is int
+        && request.resource.data.videoEnvelopeVersion >= 1;
+      allow delete: if isSignedIn()
+        && (docId == request.auth.uid || docId == ('flashpaper-public-key-' + request.auth.uid));
+    }
+
+    // -------------------------------------------------------------------------
+    // Private Cryptographic Keys (mirrors CloudKit Private DB PrivateKey)
+    // Strictly isolated to the owning user for multi-device key sync.
+    // -------------------------------------------------------------------------
+    match /privateKeys/{uid} {
+      allow read, delete: if isOwner(uid);
+      allow create, update: if isOwner(uid)
+        && matchesCreator(request.resource.data, uid)
+        && (
+          ('encryptionKey' in request.resource.data && request.resource.data.encryptionKey is string)
+          || ('encryptionKeyBase64' in request.resource.data && request.resource.data.encryptionKeyBase64 is string)
+          || ('encryption' in request.resource.data && request.resource.data.encryption is bytes)
+        )
+        && (
+          ('signingKey' in request.resource.data && request.resource.data.signingKey is string)
+          || ('signingKeyBase64' in request.resource.data && request.resource.data.signingKeyBase64 is string)
+          || ('signing' in request.resource.data && request.resource.data.signing is bytes)
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Groups & Shared Zone Collections (mirrors CloudKit SharedZone)
+    // -------------------------------------------------------------------------
+    match /groups/{groupId} {
+      allow read: if isSignedIn()
+        && (resource.data.ownerUid == request.auth.uid || isAcceptedMember(groupId));
+
+      allow create: if isSignedIn()
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 120;
+
+      allow update: if isSignedIn() && (
+        // Owner updates group metadata while preserving immutable ownerUid
+        (
+          resource.data.ownerUid == request.auth.uid
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 120
+        )
+        // Atomic invite join syncing group member list alongside verified members/{uid} write
+        || (
+          existsAfter(memberPath(groupId, request.auth.uid))
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['memberUids', 'members', 'memberCount', 'userCount', 'updatedAtEpochMs'])
+        )
+        // Non-owner member leaving the group removes only membership roster fields
+        || (
+          isAcceptedMember(groupId)
+          && resource.data.ownerUid != request.auth.uid
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && !existsAfter(memberPath(groupId, request.auth.uid))
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['memberUids', 'members', 'memberCount', 'userCount', 'updatedAtEpochMs'])
+        )
+      );
+
+      allow delete: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid;
+
+      // Group Membership ACLs (mirrors CKShare.Participant)
+      match /members/{memberUid} {
+        allow read: if canReadGroup(groupId);
+
+        // 1) Group owner bootstrapping their own owner membership on group creation.
+        // 2) Invited user atomically adding themselves by presenting a valid, unexpired,
+        //    non-revoked invite token in request.resource.data.inviteToken for this group.
+        allow create: if (
+          isGroupOwnerNowOrAfter(groupId)
+          && memberUid == request.auth.uid
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.isOwner == true
+          && request.resource.data.isAccepted == true
+          && request.resource.data.permission == 'readWrite'
+        ) || (
+          isOwner(memberUid)
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.isOwner == false
+          && request.resource.data.isAccepted == true
+          && 'inviteToken' in request.resource.data
+          && hasValidInviteForGroup(request.resource.data.inviteToken, groupId)
+          && (
+            request.resource.data.permission == 'readOnly'
+            || (
+              request.resource.data.permission == 'readWrite'
+              && exists(groupPath(groupId))
+              && (
+                !('publicPermission' in groupDoc(groupId).data)
+                || groupDoc(groupId).data.publicPermission == 'readWrite'
+              )
+            )
+          )
+        );
+
+        // Owner may update member permissions without altering ownership;
+        // a member may update their own profile fields without escalating privileges.
+        allow update: if (
+          isGroupOwner(groupId)
+          && request.resource.data.uid == resource.data.uid
+          && request.resource.data.isOwner == resource.data.isOwner
+        ) || (
+          isOwner(memberUid)
+          && resource.data.isAccepted == true
+          && request.resource.data.uid == resource.data.uid
+          && request.resource.data.isOwner == resource.data.isOwner
+          && request.resource.data.isAccepted == resource.data.isAccepted
+          && request.resource.data.permission == resource.data.permission
+        );
+
+        // Owner can remove non-owner members, or a member can leave the group themselves.
+        allow delete: if (isGroupOwner(groupId) && resource.data.isOwner != true)
+          || (isOwner(memberUid) && resource.data.isOwner != true);
+      }
+
+      // Individually Addressed Encrypted Messages (photos & legacy movie-* fallback)
+      match /messages/{messageId} {
+        allow read: if canReadGroup(groupId);
+
+        allow create: if canWriteGroup(groupId)
+          && request.resource.data.creatorUid == request.auth.uid
+          && hasNonEmptyRecipient(request.resource.data)
+          && hasSenderSigningKey(request.resource.data)
+          && hasCiphertextPath(request.resource.data);
+
+        // Encrypted messages are immutable once written.
+        allow update: if false;
+
+        // Recipient may delete after decrypting & saving locally (including legacy movie-*).
+        // Client-side manual & 6-hour auto-flush may delete non-video messages ONLY;
+        // legacy movie-* records are unconditionally protected from non-recipient flush deletion.
+        allow delete: if isSignedIn() && (
+          isMessageRecipient(resource.data)
+          || (
+            !messageId.matches('^movie-.*')
+            && (isGroupOwner(groupId) || resource.data.creatorUid == request.auth.uid)
+          )
+        );
+      }
+
+      // Shared Group VideoEnvelope v1 (content-addressed immutable manifest)
+      // Mirrors Apple CloudKit client-side sync: members verify all capability receipts
+      // cryptographically against the signed manifest before deleting a completed envelope.
+      match /videoEnvelopes/{envelopeId} {
+        allow read: if canReadGroup(groupId);
+
+        allow create: if canWriteGroup(groupId)
+          && envelopeId.matches('^video-[0-9a-f]{64}$')
+          && request.resource.data.creatorUid == request.auth.uid
+          && request.resource.data.groupId == groupId
+          && (!('version' in request.resource.data) || request.resource.data.version == 1)
+          && (
+            ('videoManifest' in request.resource.data && (request.resource.data.videoManifest is bytes || request.resource.data.videoManifest is string))
+            || ('videoManifestBase64' in request.resource.data && request.resource.data.videoManifestBase64 is string)
+          )
+          && (
+            ('manifestSignature' in request.resource.data && (request.resource.data.manifestSignature is bytes || request.resource.data.manifestSignature is string))
+            || ('manifestSignatureBase64' in request.resource.data && request.resource.data.manifestSignatureBase64 is string)
+          )
+          && hasCiphertextPath(request.resource.data)
+          && (
+            !('expectedReceiptHashes' in request.resource.data)
+            || (request.resource.data.expectedReceiptHashes is list && request.resource.data.expectedReceiptHashes.size() > 0)
+          );
+
+        // Manifests are strictly immutable so expected receipt hashes can never be tampered with.
+        allow update: if false;
+
+        // Authorized readWrite group member deletes only once receipt cleanup conditions are met
+        // (verified client-side via VideoEnvelopeCodec.canCleanupEnvelope, mirroring CloudKit).
+        // Client manual/auto-flush never targets videoEnvelopes.
+        allow delete: if canWriteGroup(groupId);
+
+        // Optional nested receipt subcollection layout
+        match /receipts/{receiptId} {
+          allow read: if canReadGroup(groupId);
+
+          allow create: if canWriteGroup(groupId)
+            && receiptId.matches('^receipt-.+')
+            && exists(videoEnvelopePath(groupId, envelopeId))
+            && receiptEnvelopeId(request.resource.data) == envelopeId
+            && (
+              !('receiptHash' in request.resource.data)
+              || (request.resource.data.receiptHash is string && request.resource.data.receiptHash.size() == 64)
+            )
+            && (
+              !('receiptHashHex' in request.resource.data)
+              || (request.resource.data.receiptHashHex is string && request.resource.data.receiptHashHex.size() == 64)
+            );
+
+          allow update: if false;
+
+          // Strictly blocks flushing or deleting receipts while their parent VideoEnvelope exists;
+          // permits cascade cleanup alongside or after parent VideoEnvelope deletion.
+          allow delete: if canWriteGroup(groupId)
+            && !existsAfter(videoEnvelopePath(groupId, envelopeId));
+        }
+      }
+
+      // Idempotent Capability Receipts (mirrors CloudKit VideoReceipt sibling records)
+      match /videoReceipts/{receiptId} {
+        allow read: if canReadGroup(groupId);
+
+        allow create: if canWriteGroup(groupId)
+          && receiptId.matches('^receipt-.+')
+          && receiptEnvelopeId(request.resource.data).size() > 0
+          && exists(videoEnvelopePath(groupId, receiptEnvelopeId(request.resource.data)))
+          && (
+            !('receiptHash' in request.resource.data)
+            || (request.resource.data.receiptHash is string && request.resource.data.receiptHash.size() == 64)
+          )
+          && (
+            !('receiptHashHex' in request.resource.data)
+            || (request.resource.data.receiptHashHex is string && request.resource.data.receiptHashHex.size() == 64)
+          );
+
+        allow update: if false;
+
+        // Unconditionally blocks flushing or deleting receipts while their parent VideoEnvelope
+        // still exists; allows atomic cascade cleanup when the parent VideoEnvelope is deleted.
+        allow delete: if canWriteGroup(groupId)
+          && !existsAfter(videoEnvelopePath(groupId, receiptEnvelopeId(resource.data)));
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Public Fallback Encrypted Messages (read-only group fallback; mirrors CloudKit Public DB)
+    // -------------------------------------------------------------------------
+    match /publicMessages/{messageId} {
+      allow read: if isSignedIn()
+        && (isMessageRecipient(resource.data) || resource.data.creatorUid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && request.resource.data.creatorUid == request.auth.uid
+        && hasNonEmptyRecipient(request.resource.data)
+        && hasSenderSigningKey(request.resource.data)
+        && hasCiphertextPath(request.resource.data);
+
+      allow update: if false;
+
+      allow delete: if isSignedIn() && (
+        isMessageRecipient(resource.data)
+        || (!messageId.matches('^movie-.*') && resource.data.creatorUid == request.auth.uid)
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Group Invitations (Android App Links: https://flashpaper.app/invite/{token})
+    // Never listable (capability token required for get); direct client create/revoke/accept.
+    // -------------------------------------------------------------------------
+    match /invites/{token} {
+      allow get: if isSignedIn();
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && token.matches('^[A-Za-z0-9_-]{6,128}$')
+        && request.resource.data.groupId is string
+        && (
+          isGroupOwnerNowOrAfter(request.resource.data.groupId)
+          || canWriteGroup(request.resource.data.groupId)
+        )
+        && existsAfter(groupPath(request.resource.data.groupId))
+        && request.resource.data.ownerUid == getAfter(groupPath(request.resource.data.groupId)).data.ownerUid
+        && (!('revoked' in request.resource.data) || request.resource.data.revoked != true);
+
+      allow update: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.groupId == resource.data.groupId;
+
+      allow delete: if isSignedIn()
+        && resource.data.ownerUid == request.auth.uid;
+    }
+
+    // Deny all other paths by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

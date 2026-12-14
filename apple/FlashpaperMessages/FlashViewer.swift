@@ -17,6 +17,7 @@ final class FlashViewer: UIView {
     private let controls = UIStackView()
     private let pauseButton = UIButton(configuration: .glass())
     private var playbackObserver: NSObjectProtocol?
+    private var playTask: Task<Void, Never>?
 
     init(image: UIImage) {
         super.init(frame: .zero)
@@ -55,6 +56,7 @@ final class FlashViewer: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     isolated deinit {
+        playTask?.cancel()
         if let playbackObserver { NotificationCenter.default.removeObserver(playbackObserver) }
     }
 
@@ -115,13 +117,21 @@ final class FlashViewer: UIView {
 
     private func togglePlayback() {
         guard let player = movie.player else { return }
-        if player.rate != 0 { pause(); return }
-        player.play()
+        if playTask != nil || player.rate != 0 { pause(); return }
+        playTask = Task { [weak self] in
+            let audioAvailable = await CameraAudio.preparePlayback()
+            guard !Task.isCancelled, let self else { return }
+            playTask = nil
+            player.isMuted = !audioAvailable
+            player.play()
+        }
         pauseButton.configuration?.image = UIImage(systemName: "pause.fill")
         pauseButton.accessibilityLabel = "Pause video"
     }
 
     func pause() {
+        playTask?.cancel()
+        playTask = nil
         movie.player?.pause()
         pauseButton.configuration?.image = UIImage(systemName: "play.fill")
         pauseButton.accessibilityLabel = "Play video"

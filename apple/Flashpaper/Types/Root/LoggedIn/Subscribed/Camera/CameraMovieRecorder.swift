@@ -155,8 +155,11 @@ nonisolated struct RecordedTimelineSegment: Equatable, Sendable {
 
 /// Result of a completed camera movie capture, carrying both the encoded file and its continuous segments.
 nonisolated struct RecordedMovie: Equatable, Sendable {
+    enum AudioMode: Sendable { case microphone, videoOnly }
+
     let url: URL
     let segments: [RecordedTimelineSegment]
+    let audioMode: AudioMode
 }
 
 nonisolated enum RecordingAudioSettings {
@@ -978,6 +981,8 @@ nonisolated final class MovieRecording {
             Task { @MainActor in onLastFrame(frame) }
         }
         let finalSegments = recordedSegments
+        // Keep the writer's intended mode even if the call ends before export.
+        let audioMode: RecordedMovie.AudioMode = audio == nil ? .videoOnly : .microphone
         // Never let microphone packets or the music mix extend the final image.
         let picture = video.finish()
         let sound = audio?.finish()
@@ -989,7 +994,7 @@ nonisolated final class MovieRecording {
                 writer.endSession(atSourceTime: end)
                 await writer.finishWriting()
                 guard writer.status == .completed else { throw writer.error ?? RecordingError.writeFailed }
-                completion(.success(RecordedMovie(url: writer.outputURL, segments: finalSegments)))
+                completion(.success(RecordedMovie(url: writer.outputURL, segments: finalSegments, audioMode: audioMode)))
             } catch {
                 picture.cancel()
                 sound?.cancel()

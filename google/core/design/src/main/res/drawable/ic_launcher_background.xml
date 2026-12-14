@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Map the 1024 pt Icon Composer canvas into Android's central 72 of 108 dp.
+     The fire and paper share the same transform. Extend the fire under the
+     overscan area so launcher motion never reveals a transparent edge. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android"
+    android:paddingMode="stack">
+    <item android:drawable="@drawable/icon_layer_fire" />
+    <item>
+        <inset
+            android:drawable="@drawable/icon_layer_fire"
+            android:insetLeft="@fraction/icon_art_left"
+            android:insetTop="@fraction/icon_art_top"
+            android:insetRight="@fraction/icon_art_right"
+            android:insetBottom="@fraction/icon_art_bottom" />
+    </item>
+</layer-list>

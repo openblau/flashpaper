@@ -20,6 +20,18 @@ xcodebuild test -project apple/Flashpaper.xcodeproj -scheme Flashpaper \
 
 After editing `apple/Flashpaper/Resources/Localizable.strings`, run `(cd apple && swiftgen config lint && swiftgen config run)`. Lint resolves the template from the working directory. The template preserves the `nonisolated` declarations used by CloudKit and Keychain.
 
+## Notifications between paired phones
+
+Use **Share Group** and **Join Group** in **My Groups → Tap to Pair**. Verify that the codes match on both phones before confirming. Once you’ve joined, open that group in **My Groups** and choose **Send Group Tap**. A successful request does not confirm delivery or viewing.
+
+## Joining groups across iPhone and Android
+
+In **My Groups**, open a group you own and choose nearby sharing. The other person opens **Tap to Pair → Join Group**. Compare codes, then choose **Codes Match** on both phones. The recipient can join immediately or tap **Join** on the invitation in **My Groups**. To invite a phone you’ve already paired, open the group and choose **Invite a Paired Phone**. Invitations expire after 24 hours. Open Flashpaper on both phones and use **Retry** if confirmation stalls.
+
+Repeat for each phone or group. Joining keeps all existing memberships. An owner can use the menu next to a paired member or pending invitation to remove that person or cancel the invitation. Members can open the group and choose **Leave Group**. These changes only affect that group. For iCloud participants on iPhone, use **iCloud Sharing** in the group. A group tap travels through the owner’s phone to the confirmed phones in that group. Each hop uses a separate encrypted packet.
+
+Once confirmed, the group appears in the camera grid. Tap for a photo or hold for a video. Keep Flashpaper open on both phones for transfer. Group owners forward incoming files to the other confirmed paired members. Each phone stores its own copies. A live relay passes encrypted chunks between phones. Queued files expire after 24 hours and each file is limited to 64 MiB. Native cloud invitations remain separate. See [paired group setup and verification](google/docs/paired-notifications.md).
+
 ## Flashpaper in Messages
 
 Open an iMessage conversation and tap **+ → Flashpaper**. Flashpaper asks Messages to expand the camera automatically. Use the top-right arrows to collapse or expand it during that session.
@@ -36,15 +48,11 @@ The Flashpaper scheme embeds `com.joeblau.flashpaper.MessagesExtension` in the a
 
 If the drawer stays blank after a local reinstall, save any draft, close Messages from the app switcher, then reopen the conversation and tap **+ → Flashpaper**. Messages can keep the old extension path after the app moves. A device log showing `PlugInKit Code=4` with a missing `FlashpaperMessages.appex` path means the launch failed before Flashpaper could show its controls.
 
-## TestFlight build numbers
+## Shared iPhone and Android beta builds
 
-Keep the app version (`MARKETING_VERSION`) unchanged until the owner explicitly requests a major, minor, or patch release. For each TestFlight build, increment only the number in the Git tag. The tag `build-19` produces **1.0.0 (19)** and `build-20` produces **1.0.0 (20)** while the app version is 1.0.0. Keep counting across version changes.
+Both releases use one Git tag and one commit. With the current marketing version, `build-20` produces **1.0.0 (20)** on iPhone, its Messages extension and Android. Keep counting across version changes. Change the app version only when the owner requests a major, minor or patch release.
 
-Run `git fetch --tags origin` and then `./apple/scripts/testflight.sh next-tag` to see the next number. This reads local tags and the project’s starting build number (18). Reserve a fresh number for each upload and check TestFlight if anyone has uploaded outside this process.
-
-Run `./apple/scripts/testflight.sh archive build-19` with the chosen tag to archive the current checkout. The script sets `CURRENT_PROJECT_VERSION` for that archive, verifies both numbers in the app and its Messages extension, and writes to `.build/testflight/` at the repository root. It leaves Git tags, the Xcode project, and App Store Connect untouched. Existing jobs can keep using `./scripts/testflight.sh`, which forwards both commands to the Apple script.
-
-For CI, check out the tagged commit and pass the tag name to the archive command. Disable **Manage version and build number** (`manageAppVersionAndBuildNumber = false`) during export so Xcode preserves the tag number.
+Run `git fetch --tags origin` then `./scripts/mobile-build.sh next-tag`. Check the number against both stores before reserving it. Pushing a release tag runs [mobile beta checks](.github/workflows/mobile-beta.yml) for both platforms. For Google Play, run the workflow manually on that tag to sign a bundle, create a draft or submit to Open testing. See the [beta checklist](docs/mobile-beta.md) for configuration and rollout.
 
 ## Camera controls by group
 

@@ -1,0 +1,317 @@
+// PhoneGroups.swift
+
+import CloudKit
+import CryptoKit
+import Foundation
+
+nonisolated struct PhoneMembership: Codable, Equatable, Identifiable {
+    enum State: String, Codable { case invited, joining, member, closed }
+    struct ID: Hashable {
+        let group: UUID
+        let peer: Data
+        let owned: Bool
+    }
+    let group: UUID
+    let title: String
+    let peer: Data
+    let owned: Bool
+    let generation: Int64
+    var state: State
+    var id: ID { .init(group: group, peer: peer, owned: owned) }
+
+    var cameraID: String { "phone.\(peer.pushBase64).\(group.uuidString)" }
+
+    // View model for the existing camera grid. Never inserted into the CloudKit group store.
+    @MainActor var displayRecord: CKRecord {
+        let record = CKRecord(recordType: "PhoneGroup", recordID: .init(recordName: cameraID))
+        record[GroupKey.name] = title
+        return record
+    }
+
+    func expired(_ now: Int64) -> Bool { state != .member && generation < now - 86_400_000 }
+
+    func signal(_ action: GroupSignal.Action) -> GroupSignal {
+        GroupSignal(action: action, group: group, generation: generation, title: action == .invite ? title : "")
+    }
+}
+
+/// The encrypted hint uses one byte for the kind, leaving 109 bytes for the sender.
+nonisolated struct FlashPreview: Equatable, Sendable {
+    let sender: String
+    let video: Bool
+
+    init(sender: String?, type: UInt8) {
+        let filtered = (sender ?? "").unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && !(0x202a...0x202e).contains($0.value)
+                && !(0x2066...0x2069).contains($0.value)
+        }
+        var name = String(filtered).trimmingCharacters(in: .whitespacesAndNewlines)
+        if name == "-" || name == "Flashpaper" { name = "" }
+        var prefix = name.utf8.prefix(109)
+        while String(bytes: prefix, encoding: .utf8) == nil { prefix = prefix.dropLast() }
+        self.sender = String(decoding: prefix, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        video = type == 3 || type == 4
+    }
+
+    var encoded: String { (video ? "V" : "P") + sender }
+}
+
+/// FPG1 is inside the same authenticated box as a tap. The 53-byte header and up
+/// to 110 UTF-8 bytes fit the relay's existing 256-character ciphertext limit.
+nonisolated struct GroupSignal: Equatable {
+    enum Action: UInt8 {
+        case invite = 1, join, confirm, leave, remove, sendTap, groupTap, sendMedia, groupMedia
+        var toOwner: Bool { self == .join || self == .leave || self == .sendTap || self == .sendMedia }
+        var isMedia: Bool { self == .sendMedia || self == .groupMedia }
+        var delivery: String { isMedia || self == .sendTap || self == .groupTap ? "notify" : "group" }
+    }
+
+    let action: Action
+    let group: UUID
+    let generation: Int64
+    var title = ""
+    var sentAt = Int64(Date().timeIntervalSince1970)
+    var id = UUID()
+    var preview: FlashPreview?
+
+    func encode() throws -> Data {
+        guard title.utf8.count <= 110, preview == nil || action.isMedia,
+              action == .invite ? !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : title.isEmpty
+        else { throw PushError.invalid }
+        var data = Data("FPG1".utf8)
+        data.append(action.rawValue)
+        withUnsafeBytes(of: sentAt.bigEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: id.uuid) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: group.uuid) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: generation.bigEndian) { data.append(contentsOf: $0) }
+        data.append(contentsOf: (preview?.encoded ?? title).utf8)
+        return data
+    }
+
+    static func decode(_ data: Data, now: Int64) throws -> Self {
+        guard (53...163).contains(data.count), data.prefix(4) == Data("FPG1".utf8),
+              let action = Action(rawValue: data[data.startIndex + 4]),
+              let name = String(data: data.dropFirst(53), encoding: .utf8)
+        else { throw PushError.invalid }
+        var preview: FlashPreview?
+        if action.isMedia && !name.isEmpty {
+            guard name.first == "P" || name.first == "V" else { throw PushError.invalid }
+            preview = FlashPreview(sender: String(name.dropFirst()), type: name.first == "V" ? 3 : 1)
+        } else if action == .invite ? name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : !name.isEmpty {
+            throw PushError.invalid
+        }
+        return try data.withUnsafeBytes { bytes in
+            let sent = Int64(bigEndian: bytes.loadUnaligned(fromByteOffset: 5, as: Int64.self))
+            let generation = Int64(bigEndian: bytes.loadUnaligned(fromByteOffset: 45, as: Int64.self))
+            guard (now - 86400...now + 300).contains(sent), generation > 0, generation <= (now + 301) * 1000
+            else { throw PushError.invalid }
+            return Self(action: action, group: UUID(uuid: bytes.loadUnaligned(fromByteOffset: 29, as: uuid_t.self)),
+                        generation: generation, title: action == .invite ? name : "", sentAt: sent,
+                        id: UUID(uuid: bytes.loadUnaligned(fromByteOffset: 13, as: uuid_t.self)), preview: preview)
+        }
+    }
+}
+
+nonisolated struct GroupEffect {
+    var entry: PhoneMembership
+    var replies: [(PhoneMembership, GroupSignal.Action)] = []
+    var message: String?
+    var preview: FlashPreview?
+
+    func notificationBody(peerLabel: String) -> String? {
+        guard let message else { return nil }
+        let sender = preview.map { $0.sender.isEmpty ? "Someone" : $0.sender } ?? peerLabel
+        return sender + " " + message
+    }
+
+    /// An invite creates a pending row only. Join and confirm must match the original
+    /// invitation. Only the owner's phone fans out taps to its confirmed members.
+    static func apply(_ signal: GroupSignal, from peer: Data, rows: [PhoneMembership], now: Int64) -> Self? {
+        let match = rows.first { $0.group == signal.group && $0.owned == signal.action.toOwner && $0.peer == peer }
+        // A cancellation can overtake the original offer on a sleeping phone.
+        if signal.action == .remove, signal.generation >= now - 86_400_000,
+           match == nil || (match?.generation ?? 0) < signal.generation {
+            return Self(entry: PhoneMembership(group: signal.group, title: "", peer: peer, owned: false,
+                                               generation: signal.generation, state: .closed))
+        }
+        if signal.action == .invite {
+            guard signal.generation >= now - 86_400_000 else { return nil }
+            if let match, match.state == .member || match.generation >= signal.generation { return nil }
+            let invite = PhoneMembership(group: signal.group, title: signal.title, peer: peer,
+                                         owned: false, generation: signal.generation, state: .invited)
+            return Self(entry: invite, message: "invited you to join.")
+        }
+        guard var row = match, row.generation == signal.generation, row.state != .closed else { return nil }
+        switch signal.action {
+        case .invite: return nil
+        case .join:
+            guard !row.expired(now), row.state == .invited || row.state == .member else { return nil }
+            let message = row.state == .invited ? "joined your group." : nil
+            row.state = .member
+            return Self(entry: row, replies: [(row, .confirm)], message: message)
+        case .confirm:
+            guard row.state == .joining else { return nil }
+            row.state = .member
+            return Self(entry: row, message: "confirmed your membership.")
+        case .remove, .leave:
+            row.state = .closed
+            return Self(entry: row)
+        case .sendMedia, .groupMedia:
+            guard row.state == .member else { return nil }
+            let media = signal.preview.map { $0.video ? "video" : "photo" } ?? "flash"
+            return Self(entry: row, message: "sent a \(media).", preview: signal.preview)
+        case .sendTap, .groupTap:
+            guard row.state == .member else { return nil }
+            let others = row.owned ? rows.filter {
+                $0.owned && $0.group == row.group && $0.state == .member && $0.peer != peer
+            } : []
+            return Self(entry: row, replies: others.map { ($0, .groupTap) },
+                        message: "sent a tap.")
+        }
+    }
+}
+
+extension PeerPush {
+    private var nowMS: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    private func storageKey(_ key: Curve25519.KeyAgreement.PrivateKey) -> String {
+        "peer.groups." + key.publicKey.rawRepresentation.pushBase64
+    }
+
+    private func rows(_ key: Curve25519.KeyAgreement.PrivateKey) -> [PhoneMembership] {
+        guard let data = defaults.data(forKey: storageKey(key)) else { return [] }
+        return (try? JSONDecoder().decode([PhoneMembership].self, from: data)) ?? []
+    }
+
+    private func store(_ rows: [PhoneMembership], key: Curve25519.KeyAgreement.PrivateKey) {
+        guard let data = try? JSONEncoder().encode(rows) else { return }
+        defaults.set(data, forKey: storageKey(key))
+        groupChanges.send()
+        PhoneMedia.shared.refresh()
+    }
+
+    private func put(_ entry: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) {
+        let valid = rows(key).filter { $0.id != entry.id && !($0.state == .closed && $0.expired(nowMS)) }
+        store(valid + [entry], key: key)
+    }
+
+    func discardGroups(with peer: Data, key: Curve25519.KeyAgreement.PrivateKey) {
+        store(rows(key).filter { $0.peer != peer }, key: key)
+    }
+
+    func memberships() -> [PhoneMembership] {
+        guard let key = identity() else { return [] }
+        let paired = Set(peers(key))
+        return rows(key).filter {
+            paired.contains($0.peer) && $0.state != .closed && (!$0.expired(nowMS) || $0.state == .joining)
+        }
+    }
+
+    func invitePhone(to group: UUID, peer: Data) async throws {
+        let invite = try makeOffer(group: group, peer: peer)
+        guard let key = identity() else { throw PushError.unavailable }
+        try await transmit(invite, .invite, key: key)
+    }
+
+    func makeOffer(group: UUID, peer: Data) throws -> PhoneMembership {
+        guard let key = identity(), peers(key).contains(peer),
+              let record = Current.cloudKitGroupsSubject.value?.first(where: {
+                  $0.isOwnedByCurrentUser && UUID(uuidString: $0.recordID.recordName) == group
+              }) else { throw PushError.unavailable }
+        let old = rows(key).first { $0.owned && $0.group == group && $0.peer == peer }
+        if let old, old.state == .member { return old }
+        let invite: PhoneMembership
+        if let old, old.state == .invited, !old.expired(nowMS) {
+            invite = old
+        } else {
+            let title = (record[GroupKey.name] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let short = String(decoding: title.utf8.prefix(110), as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\u{FFFD}"))
+            invite = PhoneMembership(group: group, title: short.isEmpty ? "Group" : short, peer: peer, owned: true,
+                                     generation: max(nowMS, (old?.generation ?? 0) + 1), state: .invited)
+            put(invite, key: key)
+        }
+        return invite
+    }
+
+    func receiveOffer(_ data: Data, peer: Data) throws -> PhoneMembership {
+        let signal = try GroupSignal.decode(data, now: nowMS / 1000)
+        guard signal.action == .invite, let key = identity(), peers(key).contains(peer) else { throw PushError.invalid }
+        _ = applyGroup(signal, peer: peer, key: key)
+        guard let row = memberships().first(where: {
+            !$0.owned && $0.peer == peer && $0.group == signal.group && $0.generation == signal.generation
+        }) else { throw PushError.invalid }
+        return row
+    }
+
+    func joinGroup(_ row: PhoneMembership) async throws {
+        guard let key = identity(), !row.owned, rows(key).contains(row),
+              row.state == .joining || (row.state == .invited && !row.expired(nowMS)) else { throw PushError.invalid }
+        var waiting = row
+        waiting.state = .joining
+        put(waiting, key: key)
+        try await transmit(waiting, .join, key: key)
+    }
+
+    func endMembership(_ row: PhoneMembership) async throws {
+        guard let key = identity(), rows(key).contains(row) else { throw PushError.invalid }
+        var closed = row
+        closed.state = .closed
+        put(closed, key: key)
+        try await transmit(closed, closed.owned ? .remove : .leave, key: key)
+    }
+
+    func deletedGroup(_ id: String) {
+        guard let key = identity(), let group = UUID(uuidString: id) else { return }
+        for var row in rows(key) where row.owned && row.group == group && row.state != .closed {
+            row.state = .closed
+            put(row, key: key)
+            Task { try? await transmit(row, .remove, key: key) }
+        }
+    }
+
+    func tapGroup(_ row: PhoneMembership) async throws {
+        guard let key = identity(), rows(key).contains(row), row.state == .member else { throw PushError.invalid }
+        if !row.owned { return try await transmit(row, .sendTap, key: key) }
+        var failed = false
+        for target in rows(key) where target.group == row.group && target.owned && target.state == .member {
+            do { try await transmit(target, .groupTap, key: key) }
+            catch { failed = true }
+        }
+        if failed { throw PushError.unavailable }
+    }
+
+    func mediaPending(_ row: PhoneMembership, id: UUID, preview: FlashPreview) async {
+        guard let key = identity() else { return }
+        var signal = row.signal(row.owned ? .groupMedia : .sendMedia)
+        signal.id = id
+        signal.preview = preview
+        try? await transmit(row, signal, key: key)
+    }
+
+    private func transmit(_ row: PhoneMembership, _ action: GroupSignal.Action,
+                          key: Curve25519.KeyAgreement.PrivateKey) async throws {
+        try await transmit(row, row.signal(action), key: key)
+    }
+
+    private func transmit(_ row: PhoneMembership, _ signal: GroupSignal,
+                          key: Curve25519.KeyAgreement.PrivateKey) async throws {
+        guard key.publicKey.rawRepresentation == identity()?.publicKey.rawRepresentation,
+              peers(key).contains(row.peer), row.state == .closed || rows(key).contains(row) else { throw PushError.unavailable }
+        let channel = try PeerChannel(local: key, peer: row.peer)
+        let box = try channel.sealBytes(signal.encode())
+        try await post(["action": signal.action.delivery, "route": channel.destination, "box": box])
+    }
+
+    func applyGroup(_ signal: GroupSignal, peer: Data, key: Curve25519.KeyAgreement.PrivateKey) -> GroupEffect? {
+        let list = rows(key)
+        guard let effect = GroupEffect.apply(signal, from: peer, rows: list, now: nowMS) else { return nil }
+        if !list.contains(effect.entry) { put(effect.entry, key: key) }
+        return effect
+    }
+
+    func sendReplies(_ effect: GroupEffect, key: Curve25519.KeyAgreement.PrivateKey) async {
+        for (target, action) in effect.replies {
+            try? await transmit(target, action, key: key)
+        }
+    }
+}

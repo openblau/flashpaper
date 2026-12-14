@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<host-apdu-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/flashpaper_nfc_hce_description"
+    android:requireDeviceUnlock="true">
+    <aid-group
+        android:category="other"
+        android:description="@string/flashpaper_nfc_aid_group_description">
+        <aid-filter android:name="F0464C4153485041504552" />
+    </aid-group>
+</host-apdu-service>

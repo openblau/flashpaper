@@ -13,9 +13,10 @@ final class RootViewController: UIViewController {
     private var cancellables = Set<AnyCancellable>()
     private var settingsReturn: AnyCancellable?
     private var didPresentOnboarding = false
-    private let sharing = GroupCapturePreferences()
-    private var awaitingWeatherLocation = false
+    private var sharing = GroupCapturePreferences()
+    private var awaitingLocationFor: OnboardingStep?
     private var isTransitioningPresentation = false
+    private var isRestoringAccount = false
 
     lazy var onboarding: UINavigationController = {
         let navigation = UINavigationController(rootViewController: onboardingICloud)
@@ -43,6 +44,7 @@ final class RootViewController: UIViewController {
                     defer { controller.setLoading(false) }
                     do {
                         let profile = try await CKContainer.flashpaper.signIn()
+                        sharing.account = profile.recordID.recordName
                         if ProfileSetupViewController.shouldPresent(for: profile, duringOnboarding: true) {
                             let setup = ProfileSetupViewController(profile: profile) { [weak self] in
                                 Task { await self?.advance(after: .iCloud) }
@@ -182,12 +184,14 @@ final class RootViewController: UIViewController {
             valueAction: { [weak self] controller in
                 controller.setLoading(true)
                 Task {
-                    _ = await MotionSensor.requestAccess()
+                    let approved = await MotionSensor.requestAccess()
+                    self?.sharing.recordOnboardingDecision(for: .motion, approved: approved)
                     controller.setLoading(false)
                     await self?.advance(after: .motion)
                 }
             },
             secondaryAction: { [weak self] _ in
+                self?.sharing.recordOnboardingDecision(for: .motion, approved: false)
                 Task { await self?.advance(after: .motion) }
             }
         )
@@ -220,11 +224,10 @@ final class RootViewController: UIViewController {
         case .authorizedAlways, .authorizedWhenInUse:
             finishWeather(true)
         case .notDetermined:
-            awaitingWeatherLocation = true
+            awaitingLocationFor = .weather
             onboardingWeather.setLoading(true)
             Current.locationManager.requestWhenInUseAuthorization()
         case .denied, .restricted:
-            sharing[sharing: .weather] = true
             openAppSettings(for: .weather)
         @unknown default:
             finishWeather(false)
@@ -232,9 +235,17 @@ final class RootViewController: UIViewController {
     }
 
     private func finishWeather(_ approved: Bool) {
-        awaitingWeatherLocation = false
-        sharing[sharing: .weather] = approved
+        awaitingLocationFor = nil
+        sharing.recordOnboardingDecision(for: .weather, approved: approved)
         completeOnboarding()
+    }
+
+    private func finishMapLocation(_ status: CLAuthorizationStatus) {
+        awaitingLocationFor = nil
+        let approved = status == .authorizedAlways || status == .authorizedWhenInUse
+        sharing.recordOnboardingDecision(for: .location, approved: approved)
+        onboardingLocation.setLoading(false)
+        Task { await advance(after: .location) }
     }
 
     lazy var onboardingLocation: OnboardingViewController = {
@@ -249,13 +260,15 @@ final class RootViewController: UIViewController {
                 guard let self else { return }
                 let status = Current.locationManager.authorizationStatus
                 if status == .notDetermined {
+                    awaitingLocationFor = .location
                     controller.setLoading(true)
                     Current.locationManager.requestWhenInUseAuthorization()
                 } else {
-                    Task { await self.advance(after: .location) }
+                    finishMapLocation(status)
                 }
             },
             secondaryAction: { [weak self] _ in
+                self?.sharing.recordOnboardingDecision(for: .location, approved: false)
                 Task { await self?.advance(after: .location) }
             }
         )
@@ -271,20 +284,42 @@ final class RootViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        guard !ProcessInfo.processInfo.isRunningUnitTests else { return }
-        guard !isTransitioningPresentation, presentedViewController == nil else { return }
-        if UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete) {
-            Task {
-                let record = await CKContainer.flashpaper.currentUser()
-                if record != nil {
-                    self.login()
-                } else if Current.cloudKitUserSubject.value == nil {
-                    self.logout()
-                }
-            }
-        } else if !didPresentOnboarding {
+        restoreSessionIfNeeded()
+    }
+
+    // A scene can be launched while the phone is locked. Recheck on activation
+    // before treating missing preferences as a first launch.
+    func restoreSessionIfNeeded() {
+        guard !ProcessInfo.processInfo.isRunningUnitTests, !isTransitioningPresentation,
+              UIApplication.shared.isProtectedDataAvailable else { return }
+        if let signedIn = presentedViewController as? LoggedInViewController {
+            signedIn.showCameraIfNeeded()
+            return
+        }
+        guard presentedViewController != nil || viewIfLoaded?.window != nil else { return }
+        guard UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete) else {
+            guard presentedViewController == nil, !didPresentOnboarding else { return }
             didPresentOnboarding = true
             present(onboarding, animated: false)
+            return
+        }
+
+        // Do not gate the camera on a network round trip for an existing session.
+        if Current.cloudKitUserSubject.value != nil {
+            login()
+            return
+        }
+        guard !isRestoringAccount,
+              (presentedViewController as? LoggedOutViewController)?.loginButton.isEnabled != false else { return }
+        isRestoringAccount = true
+        Task {
+            defer { isRestoringAccount = false }
+            await CKContainer.flashpaper.currentUser()
+            if Current.cloudKitUserSubject.value != nil {
+                login()
+            } else {
+                logout()
+            }
         }
     }
 
@@ -314,9 +349,12 @@ final class RootViewController: UIViewController {
             let settings = await UNUserNotificationCenter.current().notificationSettings()
             return settings.authorizationStatus == .notDetermined
         case .location:
-            return Current.locationManager.authorizationStatus == .notDetermined
+            let status = Current.locationManager.authorizationStatus
+            return sharing.onboardingDecision(for: .location) == nil &&
+                (status == .notDetermined || status == .authorizedAlways || status == .authorizedWhenInUse)
         case .motion:
-            return MotionSensor.available && MotionSensor.permission == .notDetermined
+            return MotionSensor.available && sharing.onboardingDecision(for: .motion) == nil &&
+                (MotionSensor.permission == .notDetermined || MotionSensor.permission == .authorized)
         case .weather:
             return !sharing.hasWeatherDecision
         }
@@ -413,8 +451,13 @@ final class RootViewController: UIViewController {
                 .sink { [weak self, weak page] _ in
                     Task { @MainActor in
                         guard let self, let page, self.presentedViewController === self.onboarding,
-                              self.onboarding.topViewController === page, !self.isTransitioningPresentation,
-                              !(await self.needsPrompt(for: step)) else { return }
+                              self.onboarding.topViewController === page, !self.isTransitioningPresentation else { return }
+                        if step == .weather {
+                            let status = Current.locationManager.authorizationStatus
+                            self.finishWeather(status == .authorizedAlways || status == .authorizedWhenInUse)
+                            return
+                        }
+                        guard !(await self.needsPrompt(for: step)) else { return }
                         page.show(error: nil)
                         page.setLoading(true)
                         defer { page.setLoading(false) }
@@ -439,11 +482,11 @@ extension RootViewController: ViewBootstrappable {
             .sink { [weak self] status in
                 guard let self, status != .notDetermined,
                       !UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete),
-                      let page = self.onboarding.topViewController as? OnboardingViewController else { return }
+                      let page = self.onboarding.topViewController as? OnboardingViewController,
+                      self.awaitingLocationFor == page.step else { return }
                 if page.step == .location {
-                    page.setLoading(false)
-                    Task { await self.advance(after: .location) }
-                } else if page.step == .weather, self.awaitingWeatherLocation {
+                    self.finishMapLocation(status)
+                } else if page.step == .weather {
                     self.finishWeather(status == .authorizedAlways || status == .authorizedWhenInUse)
                 }
             }
@@ -451,6 +494,9 @@ extension RootViewController: ViewBootstrappable {
 
         Current.cloudKitUserSubject
             .removeDuplicates()
+            // The initial nil means the cached profile hasn't loaded yet.
+            // Let restoreSessionIfNeeded finish before presenting sign-in.
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] record in
                 guard let self, UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete) else { return }

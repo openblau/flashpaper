@@ -17,11 +17,11 @@ nonisolated internal enum L10n {
   internal static let bodyDeleteGroup = L10n.tr("Localizable", "body_delete_group")
   /// Flashpaper uses your iCloud Apple ID account as your account. You will not be able to use Flashpaper without an iCloud account.
   internal static let bodyIcloudUse = L10n.tr("Localizable", "body_icloud_use")
-  /// Choose which groups see where you took a photo or video. Tap the location arrow in the camera to share.
+  /// Share a map pin and address with all groups by default. Tap the location arrow in the camera to turn it off for any group.
   internal static let bodyLocationUse = L10n.tr("Localizable", "body_location_use")
   /// Use your microphone to record sound with your videos.
   internal static let bodyMicrophoneUse = L10n.tr("Localizable", "body_microphone_use")
-  /// Show when you’re walking, running, cycling, or riding in a car. Tap the activity icon to choose who sees it.
+  /// Share your activity, like walking or cycling, with all groups by default. Turn it off for any group in the camera.
   internal static let bodyMotionUse = L10n.tr("Localizable", "body_motion_use")
   /// Enter a name for your new group
   internal static let bodyNewGroup = L10n.tr("Localizable", "body_new_group")
@@ -31,7 +31,7 @@ nonisolated internal enum L10n {
   internal static let bodyNotificationsUse = L10n.tr("Localizable", "body_notifications_use")
   /// Type "RESET KEYS" to reset public and private keys
   internal static let bodyResetKeys = L10n.tr("Localizable", "body_reset_keys")
-  /// Use the cloud in the camera to choose which groups see your local weather. You can change access later in Menu → Sensors.
+  /// Share local weather with all groups by default. Tap the cloud in the camera to turn it off for any group.
   internal static let bodyWeatherUse = L10n.tr("Localizable", "body_weather_use")
   /// Deferred
   internal static let deferred = L10n.tr("Localizable", "deferred")
@@ -215,7 +215,7 @@ nonisolated internal enum L10n {
   internal static let weatherPromptTitle = L10n.tr("Localizable", "weather_prompt_title")
   /// Share Weather
   internal static let weatherShare = L10n.tr("Localizable", "weather_share")
-  /// For groups you choose, photos and videos include your approximate area (about 11 km across) to show the local weather, even when map sharing is off.
+  /// When you share weather, photos and videos include your approximate area (about 11 km across), even when map sharing is off.
   internal static let weatherSharingDetail = L10n.tr("Localizable", "weather_sharing_detail")
 }
 // swiftlint:enable explicit_type_interface function_parameter_count identifier_name line_length

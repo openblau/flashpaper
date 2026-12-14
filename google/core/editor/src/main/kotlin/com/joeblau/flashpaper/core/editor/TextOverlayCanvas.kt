@@ -1,0 +1,552 @@
+package com.joeblau.flashpaper.core.editor
+
+import android.graphics.Bitmap
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.roundToInt
+
+/**
+ * Suppresses Android's floating Copy / Paste / Select All toolbar over the camera preview,
+ * matching Apple's `TextOverlayView.canPerformAction(_:withSender:)` guardrails.
+ */
+private object SuppressingTextToolbar : TextToolbar {
+    override val status: TextToolbarStatus = TextToolbarStatus.Hidden
+
+    override fun showMenu(
+        rect: Rect,
+        onCopyRequested: (() -> Unit)?,
+        onPasteRequested: (() -> Unit)?,
+        onCutRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?,
+    ) = Unit
+
+    override fun hide() = Unit
+}
+
+/**
+ * Pass-through, dynamically auto-sizing, draggable, pinch-scalable, two-finger rotatable
+ * caption overlay mirroring Apple's `TextOverlayView.swift` & `CameraOverlayView.swift`.
+ *
+ * - Default typography: `44sp` ExtraBold (weight 800 = `.heavy`) crisp white with centered
+ *   alignment and `3dp` radius `85%` black drop shadow (`offset = 0`).
+ * - Messages companion passes `state.fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP` (`36f`)
+ *   and `maxLines = 4`.
+ * - When [isEditingText] is `false`: renders a non-focusable, pass-through [Text] node so Android
+ *   never restores keyboard focus on launch or after backgrounding and never blocks camera gestures.
+ * - When [isEditingText] is `true`: activates live [BasicTextField] editing with white caret,
+ *   autocorrect disabled, suppressed copy/paste toolbar, and simultaneous pan/pinch/rotate transforms.
+ */
+@Composable
+fun TextOverlayCanvas(
+    state: TextOverlayState,
+    isEditingText: Boolean,
+    onTextChanged: (String) -> Unit,
+    onTransformChanged: (
+        deltaNormalizedX: Float,
+        deltaNormalizedY: Float,
+        scaleFactor: Float,
+        rotationDeltaDegrees: Float,
+    ) -> Unit,
+    modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
+    onBackgroundTap: (() -> Unit)? = null,
+) {
+    if (!isEditingText && !state.hasText) return
+
+    val density = LocalDensity.current
+    val shadowBlurPx = with(density) { TextOverlayState.SHADOW_RADIUS_DP.dp.toPx() }
+    val captionTextStyle = remember(state.colorArgb, state.fontSizeSp, shadowBlurPx) {
+        TextStyle(
+            color = Color(state.colorArgb),
+            fontSize = state.fontSizeSp.sp,
+            fontWeight = FontWeight.ExtraBold,
+            textAlign = TextAlign.Center,
+            shadow = Shadow(
+                color = Color.Black.copy(alpha = TextOverlayState.SHADOW_OPACITY),
+                offset = Offset.Zero,
+                blurRadius = shadowBlurPx,
+            ),
+        )
+    }
+
+    val currentState by rememberUpdatedState(state)
+    val currentOnTransform by rememberUpdatedState(onTransformChanged)
+    val currentOnBackgroundTap by rememberUpdatedState(onBackgroundTap)
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+    // Live pan/pinch/rotate deltas read exclusively inside graphicsLayer so gesture tracking
+    // runs at display refresh rate with zero CameraScreen / BasicTextField recompositions.
+    val liveDeltaNormX = remember { mutableFloatStateOf(0f) }
+    val liveDeltaNormY = remember { mutableFloatStateOf(0f) }
+    val liveScaleMul = remember { mutableFloatStateOf(1f) }
+    val liveRotationDelta = remember { mutableFloatStateOf(0f) }
+
+    val transformAndTapModifier = if (isEditingText) {
+        Modifier
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var zoom = 1f
+                    var rotation = 0f
+                    var pan = Offset.Zero
+                    var pastTouchSlop = false
+                    var didTransform = false
+                    val touchSlop = viewConfiguration.touchSlop
+
+                    try {
+                        do {
+                            val event = awaitPointerEvent()
+                            val canceled = event.changes.any { it.isConsumed }
+                            if (canceled) break
+
+                            val zoomChange = event.calculateZoom()
+                            val rotationChange = event.calculateRotation()
+                            val panChange = event.calculatePan()
+
+                            if (!pastTouchSlop) {
+                                zoom *= zoomChange
+                                rotation += rotationChange
+                                pan += panChange
+
+                                val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                val zoomMotion = abs(1f - zoom) * centroidSize
+                                val rotationMotion = abs(rotation * PI.toFloat() * centroidSize / 180f)
+                                val panMotion = pan.getDistance()
+
+                                if (zoomMotion > touchSlop ||
+                                    rotationMotion > touchSlop ||
+                                    panMotion > touchSlop
+                                ) {
+                                    pastTouchSlop = true
+                                }
+                            }
+
+                            if (pastTouchSlop) {
+                                val width = size.width.toFloat()
+                                val height = size.height.toFloat()
+                                if (width > 0f && height > 0f &&
+                                    (rotationChange != 0f || zoomChange != 1f || panChange != Offset.Zero)
+                                ) {
+                                    didTransform = true
+                                    liveDeltaNormX.floatValue += panChange.x / width
+                                    liveDeltaNormY.floatValue += panChange.y / height
+                                    liveScaleMul.floatValue *= zoomChange
+                                    liveRotationDelta.floatValue += rotationChange
+                                }
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) {
+                                        change.consume()
+                                    }
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                    } finally {
+                        if (didTransform) {
+                            val dx = liveDeltaNormX.floatValue
+                            val dy = liveDeltaNormY.floatValue
+                            val scaleMul = liveScaleMul.floatValue
+                            val rotDelta = liveRotationDelta.floatValue
+                            if (dx != 0f || dy != 0f || scaleMul != 1f || rotDelta != 0f) {
+                                currentOnTransform(dx, dy, scaleMul, rotDelta)
+                            }
+                        }
+                        liveDeltaNormX.floatValue = 0f
+                        liveDeltaNormY.floatValue = 0f
+                        liveScaleMul.floatValue = 1f
+                        liveRotationDelta.floatValue = 0f
+                    }
+                }
+            }
+            .then(
+                if (onBackgroundTap != null) {
+                    Modifier.pointerInput(Unit) {
+                        detectTapGestures(onTap = { currentOnBackgroundTap?.invoke() })
+                    }
+                } else {
+                    Modifier
+                },
+            )
+    } else {
+        Modifier
+    }
+
+    val overlayWidthDp = if (containerSize.width > 0) {
+        with(density) { containerSize.width.toDp().value }
+    } else {
+        DEFAULT_DRAWING_REFERENCE_WIDTH_DP
+    }
+    val maxTextBoxWidthDp = TextOverlayState.maxBoxWidthDp(overlayWidthDp)
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .onSizeChanged { containerSize = it }
+            .then(transformAndTapModifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        val transformedModifier = Modifier
+            .graphicsLayer {
+                val widthPx = containerSize.width.toFloat()
+                val heightPx = containerSize.height.toFloat()
+                val effectiveX = (currentState.normalizedX + liveDeltaNormX.floatValue)
+                    .coerceIn(TextOverlayState.MIN_NORMALIZED_X, TextOverlayState.MAX_NORMALIZED_X)
+                val effectiveY = (currentState.normalizedY + liveDeltaNormY.floatValue)
+                    .coerceIn(TextOverlayState.MIN_NORMALIZED_Y, TextOverlayState.MAX_NORMALIZED_Y)
+                val effectiveScale = (currentState.scale * liveScaleMul.floatValue)
+                    .coerceIn(TextOverlayState.MIN_SCALE, TextOverlayState.MAX_SCALE)
+                val effectiveRot = currentState.rotationDegrees + liveRotationDelta.floatValue
+                translationX = (effectiveX - 0.5f) * widthPx
+                translationY = (effectiveY - 0.5f) * heightPx
+                scaleX = effectiveScale
+                scaleY = effectiveScale
+                rotationZ = effectiveRot
+            }
+            .widthIn(
+                min = TextOverlayState.MIN_BOX_WIDTH_DP.dp,
+                max = maxTextBoxWidthDp.dp,
+            )
+            .heightIn(min = TextOverlayState.MIN_BOX_HEIGHT_DP.dp)
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+
+        if (isEditingText) {
+            val focusRequester = remember { FocusRequester() }
+            val keyboardController = LocalSoftwareKeyboardController.current
+
+            LaunchedEffect(Unit) {
+                focusRequester.requestFocus()
+                keyboardController?.show()
+            }
+
+            CompositionLocalProvider(LocalTextToolbar provides SuppressingTextToolbar) {
+                BasicTextField(
+                    value = state.text,
+                    onValueChange = { proposed ->
+                        if (maxLines == Int.MAX_VALUE || proposed.count { it == '\n' } < maxLines) {
+                            onTextChanged(proposed)
+                        }
+                    },
+                    textStyle = captionTextStyle,
+                    cursorBrush = SolidColor(Color.White),
+                    maxLines = maxLines,
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences,
+                        autoCorrectEnabled = false,
+                        imeAction = ImeAction.Default,
+                    ),
+                    modifier = transformedModifier
+                        .focusRequester(focusRequester)
+                        .semantics { contentDescription = "Caption text" },
+                    decorationBox = { innerTextField ->
+                        Box(
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            innerTextField()
+                        }
+                    },
+                )
+            }
+        } else {
+            Box(
+                modifier = transformedModifier.focusable(false),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = state.text,
+                    style = captionTextStyle,
+                    maxLines = maxLines,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Renders [TextOverlayState] onto a transparent ARGB_8888 [Bitmap] matching the live on-screen
+ * position, scale, rotation, typography, and drop shadow for photo/video compositing.
+ * Returns `null` when [state] has no visible text or dimensions are invalid.
+ */
+fun renderTextToBitmap(
+    state: TextOverlayState,
+    widthPx: Int,
+    heightPx: Int,
+    referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
+): Bitmap? {
+    if (!state.hasText || widthPx <= 0 || heightPx <= 0) return null
+    val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bitmap)
+    renderTextOntoCanvas(
+        canvas = canvas,
+        state = state,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        referenceWidthDp = referenceWidthDp,
+    )
+    return bitmap
+}
+
+/**
+ * Draws [TextOverlayState] directly onto [canvas] using Android [StaticLayout] so multi-line
+ * centered captions, heavy typography, shadow, scale, and rotation match Compose 1:1.
+ */
+fun renderTextOntoCanvas(
+    canvas: android.graphics.Canvas,
+    state: TextOverlayState,
+    widthPx: Int,
+    heightPx: Int,
+    referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
+) {
+    if (!state.hasText || widthPx <= 0 || heightPx <= 0) return
+
+    val safeRefWidth = if (referenceWidthDp.isFinite() && referenceWidthDp > 0f) {
+        referenceWidthDp
+    } else {
+        DEFAULT_DRAWING_REFERENCE_WIDTH_DP
+    }
+    val pxPerDp = widthPx.toFloat() / safeRefWidth
+    val clamped = state.clamped()
+
+    val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        color = clamped.colorArgb.toInt()
+        textSize = clamped.fontSizeSp * pxPerDp
+        typeface = Typeface.create(Typeface.DEFAULT, 800, false)
+        setShadowLayer(
+            TextOverlayState.SHADOW_RADIUS_DP * pxPerDp,
+            0f,
+            0f,
+            EditorColors.TEXT_SHADOW_BLACK.toInt(),
+        )
+    }
+
+    val maxBoxWidthPx = (TextOverlayState.maxBoxWidthDp(safeRefWidth) * pxPerDp)
+        .roundToInt()
+        .coerceIn(1, widthPx)
+
+    val layout = StaticLayout.Builder
+        .obtain(clamped.text, 0, clamped.text.length, textPaint, maxBoxWidthPx)
+        .setAlignment(Layout.Alignment.ALIGN_CENTER)
+        .setIncludePad(false)
+        .build()
+
+    // Shrink layout width to longest measured line so centered transforms match Compose's wrap width.
+    var maxLineWidth = 0f
+    for (line in 0 until layout.lineCount) {
+        maxLineWidth = maxOf(maxLineWidth, layout.getLineWidth(line))
+    }
+    val effectiveLayoutWidth = maxOf(
+        TextOverlayState.MIN_BOX_WIDTH_DP * pxPerDp,
+        minOf(maxBoxWidthPx.toFloat(), ceil(maxLineWidth) + 16f * pxPerDp),
+    ).roundToInt().coerceIn(1, maxBoxWidthPx)
+
+    val fittedLayout = if (effectiveLayoutWidth < maxBoxWidthPx) {
+        StaticLayout.Builder
+            .obtain(clamped.text, 0, clamped.text.length, textPaint, effectiveLayoutWidth)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setIncludePad(false)
+            .build()
+    } else {
+        layout
+    }
+
+    val centerX = clamped.normalizedX * widthPx.toFloat()
+    val centerY = clamped.normalizedY * heightPx.toFloat()
+
+    canvas.save()
+    canvas.translate(centerX, centerY)
+    canvas.rotate(clamped.rotationDegrees)
+    canvas.scale(clamped.scale, clamped.scale)
+    canvas.translate(-fittedLayout.width * 0.5f, -fittedLayout.height * 0.5f)
+    fittedLayout.draw(canvas)
+    canvas.restore()
+}
+
+/**
+ * Renders the isolated watermark layer (drawing ink + caption text + optional Messages song badge)
+ * to a transparent ARGB_8888 [Bitmap] matching Apple's `CameraOverlayView.captureWatermarkImage()`
+ * and `FlashEditor.snapshot()` (never including UI chrome, buttons, or recording progress bars).
+ *
+ * When [songBadgeText] is non-blank (Messages companion):
+ * - [songAtBottom] = `false`: places `"♫  <song>"` `18dp` from top edge (photos).
+ * - [songAtBottom] = `true`: places `"♫  <song>"` `18dp` from bottom edge (videos).
+ */
+fun renderWatermarkToBitmap(
+    editState: CameraEditState,
+    widthPx: Int,
+    heightPx: Int,
+    referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
+    songBadgeText: String? = null,
+    songAtBottom: Boolean = false,
+): Bitmap? {
+    val cleanSong = songBadgeText?.trim()?.takeIf { it.isNotEmpty() }
+    if ((editState.isWatermarkClean && cleanSong == null) || widthPx <= 0 || heightPx <= 0) {
+        return null
+    }
+
+    val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bitmap)
+
+    renderDrawingOntoCanvas(
+        canvas = canvas,
+        state = editState.drawing,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        referenceWidthDp = referenceWidthDp,
+    )
+    renderTextOntoCanvas(
+        canvas = canvas,
+        state = editState.text,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        referenceWidthDp = referenceWidthDp,
+    )
+    if (cleanSong != null) {
+        renderSongBadgeOntoCanvas(
+            canvas = canvas,
+            songText = if (cleanSong.startsWith("♫")) cleanSong else "♫  $cleanSong",
+            widthPx = widthPx,
+            heightPx = heightPx,
+            referenceWidthDp = referenceWidthDp,
+            atBottom = songAtBottom,
+        )
+    }
+    return bitmap
+}
+
+/**
+ * Composites a preview-aspect [watermark] onto a full-resolution [originalPhoto] using Apple's
+ * exact width-matched, vertically centered placement (`PhotoCompositor.compositeWatermark`).
+ */
+fun compositeWatermarkOntoPhoto(
+    originalPhoto: Bitmap,
+    watermark: Bitmap,
+): Bitmap {
+    val output = Bitmap.createBitmap(
+        originalPhoto.width,
+        originalPhoto.height,
+        Bitmap.Config.ARGB_8888,
+    )
+    val canvas = android.graphics.Canvas(output)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    canvas.drawBitmap(originalPhoto, 0f, 0f, paint)
+
+    val placement = computePhotoWatermarkPlacement(
+        photoWidth = originalPhoto.width,
+        photoHeight = originalPhoto.height,
+        watermarkWidth = watermark.width,
+        watermarkHeight = watermark.height,
+    )
+    if (placement != null) {
+        canvas.drawBitmap(
+            watermark,
+            null,
+            RectF(placement.left, placement.top, placement.right, placement.bottom),
+            paint,
+        )
+    }
+    return output
+}
+
+private fun renderSongBadgeOntoCanvas(
+    canvas: android.graphics.Canvas,
+    songText: String,
+    widthPx: Int,
+    heightPx: Int,
+    referenceWidthDp: Float,
+    atBottom: Boolean,
+) {
+    val safeRefWidth = if (referenceWidthDp.isFinite() && referenceWidthDp > 0f) {
+        referenceWidthDp
+    } else {
+        DEFAULT_DRAWING_REFERENCE_WIDTH_DP
+    }
+    val pxPerDp = widthPx.toFloat() / safeRefWidth
+    val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        textSize = 16f * pxPerDp
+        typeface = Typeface.create(Typeface.DEFAULT, 600, false)
+        setShadowLayer(3f * pxPerDp, 0f, 0f, android.graphics.Color.BLACK)
+    }
+
+    val maxWidthPx = ((safeRefWidth - 136f).coerceAtLeast(120f) * pxPerDp)
+        .roundToInt()
+        .coerceIn(1, widthPx)
+
+    val layout = StaticLayout.Builder
+        .obtain(songText, 0, songText.length, paint, maxWidthPx)
+        .setAlignment(Layout.Alignment.ALIGN_CENTER)
+        .setMaxLines(2)
+        .setIncludePad(false)
+        .build()
+
+    val marginY = 18f * pxPerDp
+    val left = (widthPx - layout.width) * 0.5f
+    val top = if (atBottom) {
+        (heightPx - marginY - layout.height).coerceAtLeast(0f)
+    } else {
+        marginY
+    }
+
+    canvas.save()
+    canvas.translate(left, top)
+    layout.draw(canvas)
+    canvas.restore()
+}

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Flashpaper.icon uses 1254 px layers at 1.035 scale, offset (-45, -123)
+         in a 1024 pt square. Including Android overscan the full width is 1536 pt. -->
+    <item type="fraction" name="icon_art_left">4.821%</item>
+    <item type="fraction" name="icon_art_top">-0.257%</item>
+    <item type="fraction" name="icon_art_right">10.681%</item>
+    <item type="fraction" name="icon_art_bottom">15.759%</item>
+    <item type="drawable" name="launcher_sheet">@drawable/icon_layer_paper</item>
+</resources>

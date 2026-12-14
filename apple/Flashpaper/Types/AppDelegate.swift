@@ -28,6 +28,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             storeKitListenerTask = startStoreKitTransactionListener()
 
             // Notifications
+            PeerPush.shared.configure()
             UIApplication.shared.registerForRemoteNotifications()
             UNUserNotificationCenter.current().delegate = self
         }
@@ -70,10 +71,18 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         return config
     }
 
+    func application(_: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        PeerPush.shared.registerAPNS(deviceToken)
+    }
+
     func application(_: UIApplication,
-                     didReceiveRemoteNotification _: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
+                     didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
+        if userInfo["type"] as? String == "peer_sync_v1" {
+            let hasAlert = (userInfo["aps"] as? [String: Any])?["alert"] != nil
+            return await PeerPush.shared.receive(userInfo, systemAlert: hasAlert)
+        }
         let container = CKContainer.flashpaper
-        async let groups: Void = container.fetchAllGroups()
+        async let groups: Void = container.fetchAllGroups(afterChange: true)
         let result = await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
         await groups
         return result
@@ -96,7 +105,10 @@ extension AppDelegate: ViewBootstrappable {
         Current.cloudKitUserSubject
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
-            .sink { _ in GroupInvitationInbox.shared.resumeAfterSignIn() }
+            .sink { _ in
+                GroupInvitationInbox.shared.resumeAfterSignIn()
+                PeerPush.shared.refresh()
+            }
             .store(in: &cancellables)
 
         Current.inboxURLsSubject

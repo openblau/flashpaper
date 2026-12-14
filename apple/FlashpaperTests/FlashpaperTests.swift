@@ -148,6 +148,49 @@ struct PublicKeyCryptographyTests {
 
 @Suite("Timestamps & Media Metadata")
 struct TimestampAndMetadataTests {
+    @Test func androidMovieReadsSenderPinAndRespectsLocationRedaction() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let avatar = try #require(makeSolidImage(size: CGSize(width: 24, height: 24), color: .green).jpegData(compressionQuality: 0.8))
+        func box(_ fields: [String: Any]) throws -> Data {
+            let json = try JSONSerialization.data(withJSONObject: fields)
+            let identifier = Data([0xf1, 0xa5, 0xb4, 0xa0]) + Data("FLASHPAPERM1".utf8)
+            var size = UInt32(8 + identifier.count + json.count).bigEndian
+            return withUnsafeBytes(of: &size) { Data($0) } + Data("uuid".utf8) + identifier + json
+        }
+
+        let prefix = Data([0, 0, 0, 8]) + Data("free".utf8)
+        let original = try box(["senderName": "Alex", "groupName": "Crew", "capturedAtEpochMs": 1_797_085_413_000,
+                                "latitude": 37.1, "longitude": -122.2, "avatarData": avatar.base64EncodedString()])
+        try (prefix + original).write(to: url)
+        let metadata = await [AVMetadataItem]().loadPlaybackMetadata(movieURL: url)
+        #expect(metadata.author == "Alex")
+        #expect(metadata.group == "Crew")
+        #expect(metadata.date.timeIntervalSince1970 == 1_797_085_413)
+        #expect(metadata.location?.coordinate.latitude == 37.1)
+        #expect(metadata.location?.coordinate.longitude == -122.2)
+        #expect(metadata.thumbnail.size.width == 24)
+
+        let damaged = try box(["senderName": "Alex", "latitude": 37.1, "longitude": -122.2, "avatarData": "invalid"])
+        try (prefix + damaged).write(to: url)
+        let pin = await [AVMetadataItem]().loadPlaybackMetadata(movieURL: url)
+        #expect(pin.location != nil)
+        #expect(pin.thumbnail.size == .zero)
+
+        let stale = [AVMetadataItem].movieMetadata(group: "Crew", author: "Alex", address: nil, location: metadata.location,
+                                                    date: metadata.date, avatarData: avatar)
+        let redacted = try box(["senderName": "Alex", "groupName": "Private"])
+        try (prefix + original + redacted).write(to: url)
+        let hidden = await stale.loadPlaybackMetadata(movieURL: url)
+        #expect(hidden.group == "Private")
+        #expect(hidden.location == nil)
+        #expect(hidden.thumbnail.size == .zero)
+
+        try (prefix + original.dropLast()).write(to: url)
+        let truncated = try await AndroidMovieMetadata.read(from: url)
+        #expect(truncated == nil)
+    }
+
     @Test func `EXIF date formatting round-trips in UTC`() throws {
         let reference = Date(timeIntervalSince1970: 1_797_056_613) // 2026-12-12T06:23:33Z
         let formatted = Formatter.exifDateString(from: reference)
@@ -516,7 +559,11 @@ struct PendingSendStateMachineTests {
         #expect(button.transform == .identity && button.alpha == 1)
         button.setVisible(false, reduceMotion: true)
         #expect(button.transform == .identity)
-        try await Task.sleep(for: .milliseconds(350))
+        // The animation completion schedules a separate main-actor task to hide the button.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !button.isHidden && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(16))
+        }
         #expect(button.isHidden && !button.isUserInteractionEnabled)
     }
 
@@ -767,7 +814,7 @@ struct CloudKitBootstrapAndOnboardingTests {
         #expect(bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String == "Flashpaper")
         #expect(CKContainer.flashpaperContainerIdentifier == "iCloud.\(identifier)")
         let services = try #require(bundle.object(forInfoDictionaryKey: "NSBonjourServices") as? [String])
-        #expect(Set(services) == ["_flashpaper-pair._tcp", "_flashpaper-pair._udp"])
+        #expect(Set(services) == ["_flashpaper-pair._tcp", "_flashpaper-pair._udp", "_DDFA310ED6D0._tcp"])
     }
 
     @Test("Sign-in keeps server record identifiers private and respects the requested retry delay")
@@ -1132,6 +1179,7 @@ struct PlaybackCardTests {
         try #require(tap.messageURL == files[0])
         let stack = try #require(tap.view.descendant(PlaybackCardStack.self))
         let back = try #require(stack.descendant(UIButton.self, label: "Back to camera"))
+        #expect(back.configuration?.image == UIImage(systemName: "chevron.backward"))
         try await Task.sleep(for: .milliseconds(300))
         back.sendActions(for: .touchUpInside)
         back.sendActions(for: .touchUpInside)
@@ -1238,7 +1286,12 @@ struct PlaybackCardTests {
         #expect(cues == [.pluck])
         stack.release(velocity: CGPoint(x: 0, y: 220))
         #expect(cues == [.pluck])
-        try await Task.sleep(for: .milliseconds(550))
+        // A busy simulator may resume the test before it delivers the next
+        // display link callback. Check the actual landing, including its offset.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while landingOffsets.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(16))
+        }
         #expect(cues == [.pluck, .settle])
         let landing = try #require(landingOffsets.first)
         #expect(abs(landing) < 6)
@@ -1457,7 +1510,7 @@ struct PlaybackCardTests {
         let close = try frame("Back to camera")
         #expect(root.descendant(UIButton.self, label: "Next tap") == nil)
         let dismiss = try #require(root.descendant(UIButton.self, label: "Back to camera"))
-        #expect(dismiss.configuration?.image == UIImage(systemName: "chevron.backward"))
+        #expect(dismiss.configuration?.image == UIImage(systemName: "flame.fill"))
         #expect(dismiss.accessibilityCustomActions?.contains { $0.name == "Next tap" } == true)
         #expect(close.size == CGSize(width: 48, height: 48))
         let save = try frame("Save to Photos")
@@ -1998,6 +2051,78 @@ private final class PreviewPlayer: NSObject, MusicPlaybackControlling {
 @Suite("Inviting to Flashpaper")
 @MainActor
 struct GroupInvitationTests {
+    @Test("A late share response cannot present over another screen or a closed menu")
+    func sharePresentation() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let menu = MenuViewController()
+        #expect(!menu.canPresentGroupShare)
+        let navigation = UINavigationController(rootViewController: menu)
+        window.rootViewController = navigation
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        #expect(menu.canPresentGroupShare)
+        window.isHidden = true
+        #expect(!menu.canPresentGroupShare)
+        window.isHidden = false
+        let sheet = UIViewController()
+        sheet.modalPresentationStyle = .pageSheet
+        await withCheckedContinuation { continuation in
+            menu.present(sheet, animated: false) { continuation.resume() }
+        }
+        #expect(!menu.canPresentGroupShare)
+        await withCheckedContinuation { continuation in
+            sheet.dismiss(animated: false) { continuation.resume() }
+        }
+        #expect(menu.canPresentGroupShare)
+        navigation.pushViewController(UIViewController(), animated: false)
+        #expect(!menu.canPresentGroupShare)
+        window.rootViewController = nil
+        #expect(!menu.canPresentGroupShare)
+    }
+
+    @Test("An accepted invite during a foreground reload collapses duplicate reads into one fresh pass")
+    func refreshDuringJoin() async {
+        let refresh = RefreshCoordinator()
+        var reads = 0
+        var published = [Int]()
+        let foreground = refresh.request {
+            reads += 1
+            for change in 1...100 {
+                _ = refresh.request(afterChange: true) {
+                    reads += 1
+                    published.append(change)
+                }
+                _ = refresh.request { Issue.record("A concurrent read bypassed the active reload") }
+            }
+            if !refresh.hasPendingRefresh { published.append(0) }
+        }
+        let duplicate = refresh.request { Issue.record("Login started a duplicate foreground scan") }
+        await duplicate.value
+        #expect(reads == 2)
+        #expect(published == [100])
+        #expect(!refresh.hasPendingRefresh)
+        await foreground.value
+        await refresh.request { reads += 1 }.value
+        #expect(reads == 3)
+    }
+
+    @Test("A failed zone keeps its tiles, while a removed group disappears and a new share appears")
+    func partialGroupReload() {
+        func group(_ name: String, owner: String) -> CKRecord {
+            let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: owner)
+            return CKRecord(recordType: .group, recordID: .init(recordName: name, zoneID: zone))
+        }
+        let unavailable = group("team", owner: "a")
+        let departed = group("team", owner: "b")
+        let joined = group("new", owner: "c")
+        let refreshed = CKContainer.mergedGroups([joined], previous: [unavailable, departed],
+                                                 failedZones: [unavailable.recordID.zoneID])
+        #expect(Set(refreshed.map(\.recordID)) == [unavailable.recordID, joined.recordID])
+        #expect(CKContainer.mergedGroups([], previous: refreshed, failedZones: []).isEmpty)
+    }
+
     @Test("Menu offers Invite and only the sender’s own groups can be included")
     func menu() {
         let menu = MenuViewController()
@@ -2008,6 +2133,63 @@ struct GroupInvitationTests {
         let other = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "g", zoneID: theirs))
         #expect(GroupInvitation.ownedGroups([other, mine]).map(\.recordID) == [mine.recordID])
         #expect(GroupInvitation.ownedGroups([other]).isEmpty)
+    }
+
+    @Test("My Groups has only new group and nearby pairing in its toolbar")
+    func scopedGroupsToolbar() throws {
+        let controller = MyGroupsViewController()
+        controller.loadViewIfNeeded()
+        let buttons = try #require(controller.navigationItem.rightBarButtonItems)
+        #expect(buttons.count == 2)
+        #expect(buttons.contains { $0.accessibilityLabel == "Tap to Pair" })
+        #expect(!buttons.contains { $0.accessibilityLabel == "Paired Phones" })
+        #expect(controller.view.descendant(UIButton.self, label: "Manage Members") == nil)
+        #expect(controller.view.descendant(MyGroupsCollectionView.self) != nil)
+    }
+
+    @Test("Nearby sharing for one group cannot switch to another after a refresh")
+    func restrictedPairing() {
+        let selected = CKRecord(recordType: .group)
+        let other = CKRecord(recordType: .group)
+        let refreshed = CKRecord(recordType: .group, recordID: selected.recordID)
+        let groups = GroupInvitation.ownedGroups([other, refreshed], restrictedTo: selected.recordID)
+        #expect(groups.count == 1 && groups.first === refreshed)
+        #expect(GroupInvitation.ownedGroups([other], restrictedTo: selected.recordID).isEmpty)
+    }
+
+    @Test("Only this group’s paired members and pending invitations block an invite")
+    func scopedMembers() {
+        let id = UUID()
+        let owner = GroupMemberSelection.owned(CKRecord.ID(recordName: id.uuidString))
+        func row(_ peer: UInt8, in group: UUID, _ state: PhoneMembership.State, owned: Bool = true) -> PhoneMembership {
+            PhoneMembership(group: group, title: "Friends", peer: Data([peer]), owned: owned, generation: 1, state: state)
+        }
+        let member = row(1, in: id, .member)
+        let invited = row(2, in: id, .invited)
+        let other = row(3, in: UUID(), .member)
+        let closed = row(4, in: id, .closed)
+        let received = row(5, in: id, .member, owned: false)
+        let rows = [member, invited, other, closed, received, row(1, in: other.group, .member)]
+        #expect(owner.memberships(in: rows) == [member, invited])
+        let candidates = owner.inviteCandidates(phones: rows.prefix(5).map(\.peer), memberships: rows)
+        #expect(candidates == [other.peer, closed.peer, received.peer])
+        #expect(GroupMemberSelection.received(received).inviteCandidates(phones: [other.peer], memberships: rows).isEmpty)
+    }
+
+    @Test("Incoming details follow the same owner and invitation through confirmation and leave")
+    func scopedIncoming() {
+        let group = UUID()
+        func membership(_ peer: UInt8, _ generation: Int64, _ state: PhoneMembership.State) -> PhoneMembership {
+            PhoneMembership(group: group, title: "Test", peer: Data([peer]), owned: false, generation: generation, state: state)
+        }
+        let selection = GroupMemberSelection.received(membership(1, 1, .invited))
+        let other = membership(2, 1, .member)
+        let replacement = membership(1, 2, .invited)
+        for state in [PhoneMembership.State.joining, .member] {
+            let current = membership(1, 1, state)
+            #expect(selection.memberships(in: [other, current]) == [current])
+        }
+        #expect(selection.memberships(in: [other, membership(1, 1, .closed), replacement]).isEmpty)
     }
 
     @Test("A single share message keeps the group and optional TestFlight links together")
@@ -2110,6 +2292,149 @@ struct CameraGroupGridTests {
         grid.layoutIfNeeded()
         let tile = try #require(grid.cellForItem(at: IndexPath(item: 0, section: 0)))
         #expect(tile.descendant(UILabel.self)?.text == "Renamed")
+    }
+
+    @Test("Loading never adds capture targets or covers existing groups")
+    func groupPlaceholders() throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 420, height: 210)
+        let group = CKRecord(recordType: .group)
+        grid.setLoading(true)
+        grid.layoutIfNeeded()
+        let placeholder = try #require(grid.backgroundView)
+        #expect(!placeholder.isUserInteractionEnabled)
+        #expect(grid.visibleCells.isEmpty)
+        #expect(grid.visibleCell(for: group.recordID) == nil)
+        grid.setLoading(true)
+        #expect(grid.backgroundView === placeholder)
+
+        grid.setLoading(false) // failed read
+        #expect(grid.backgroundView == nil)
+        grid.setLoading(true)
+        #expect(grid.showGroups([]) == 0)
+        #expect(grid.backgroundView == nil)
+
+        grid.setLoading(true)
+        #expect(grid.showGroups([group]) == 1)
+        #expect(grid.backgroundView == nil)
+        let cell = try #require(grid.visibleCell(for: group.recordID))
+        grid.setLoading(true)
+        #expect(grid.backgroundView == nil)
+        #expect(grid.visibleCell(for: group.recordID) === cell)
+    }
+
+    @Test("Group loading finishes with the first page immediately interactive")
+    func groupReveal() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let grid = ContactsCollectionView()
+        controller.view.addSubview(grid)
+        grid.frame = CGRect(x: 0, y: 200, width: 390, height: 195)
+        grid.setLoading(true)
+        grid.layoutIfNeeded()
+        let placeholder = try #require(grid.backgroundView)
+        #expect(placeholder.bounds.size == grid.bounds.size)
+        let layers = try #require(placeholder.layer.sublayers)
+        #expect(!layers.contains { $0 is CAGradientLayer })
+        let tiles = layers.compactMap { $0 as? CAShapeLayer }
+        #expect(tiles.count == GroupPages.capacity)
+        let pulses = tiles.compactMap { $0.animation(forKey: "pulse") as? CABasicAnimation }
+        if UIAccessibility.isReduceMotionEnabled {
+            #expect(pulses.isEmpty)
+        } else {
+            #expect(pulses.count == tiles.count)
+            #expect(pulses.allSatisfy { $0.keyPath == "opacity" && $0.autoreverses })
+            #expect(Set(pulses.map(\.timeOffset)).count == tiles.count)
+        }
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try GroupIcon(mark: .emoji("🚀"), tint: .orange).pngData().write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Friends"
+        group[GroupKey.avatar] = CKAsset(fileURL: url)
+        #expect(grid.showGroups([group]) == 1)
+        #expect((grid.layer.animation(forKey: kCATransition) as? CATransition)?.type == .fade)
+        #expect(placeholder.window == nil)
+        #expect(tiles.allSatisfy { $0.animation(forKey: "pulse") == nil })
+        let cell = try #require(grid.visibleCell(for: group.recordID))
+        let hit = try #require(grid.hitTest(CGPoint(x: 40, y: 40), with: nil))
+        #expect(hit.isDescendant(of: cell))
+
+        let avatar = try #require(cell.descendant(GroupAvatarView.self))
+        avatar.layer.speed = 0
+        let fallback = avatar.image
+        for _ in 0..<100 where avatar.image === fallback {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(avatar.image !== fallback)
+        #expect((avatar.layer.animation(forKey: kCATransition) as? CATransition)?.type == .fade)
+        cell.prepareForReuse()
+        #expect(avatar.layer.animation(forKey: kCATransition) == nil)
+    }
+
+    @Test("One point of open space separates the camera tiles with flush outer edges", arguments: [375, 390, 420])
+    func groupSpacing(width: Int) throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(width) / 2)
+        grid.setLoading(true)
+        grid.layoutIfNeeded()
+        let loading = try #require(grid.backgroundView?.layer.sublayers?.compactMap { ($0 as? CAShapeLayer)?.frame })
+        try #require(loading.count == 8)
+        _ = grid.showGroups((0..<8).map { _ in CKRecord(recordType: .group) })
+        grid.layoutIfNeeded()
+        let frames = try (0..<8).map { index in
+            try #require(grid.layoutAttributesForItem(at: IndexPath(item: index, section: 0))).frame
+        }
+        // A 375-point screen gives the grid a half-pixel bottom edge at 3x.
+        let edgeTolerance = 0.5 / max(1, grid.traitCollection.displayScale) + 0.001
+        for tiles in [loading, frames] {
+            #expect(tiles.first?.origin == .zero)
+            let last = try #require(tiles.last)
+            #expect(abs(last.maxX - grid.bounds.width) <= edgeTolerance)
+            #expect(abs(last.maxY - grid.bounds.height) <= edgeTolerance)
+            for index in 0..<8 {
+                if index % 4 != 0 { #expect(abs(tiles[index].minX - tiles[index - 1].maxX - 1) < 0.001) }
+                if index >= 4 { #expect(abs(tiles[index].minY - tiles[index - 4].maxY - 1) < 0.001) }
+            }
+        }
+        let gap = CGPoint(x: frames[0].maxX + 0.5, y: frames[0].midY)
+        #expect(!frames.contains { $0.contains(gap) })
+        _ = grid.showGroups([])
+        let slots = try #require(grid.layer.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+        #expect(slots.strokeColor == nil)
+        #expect(slots.path?.contains(gap) == false)
+    }
+
+    @Test("Empty slots stay on the final page without creating capture targets")
+    func emptyGroupSlots() throws {
+        let grid = ContactsCollectionView()
+        let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
+        for (count, page, occupied) in [(0, 0, 0), (1, 0, 1), (8, 0, 8), (9, 1, 1), (17, 2, 1), (6, 0, 6)] {
+            _ = grid.showGroups(Array(groups.prefix(count)))
+            for width in [CGFloat(390), 420] {
+                grid.frame = CGRect(x: 0, y: 0, width: width, height: width / 2)
+                grid.layoutIfNeeded()
+                grid.contentOffset.x = CGFloat(page) * width
+                grid.layoutIfNeeded()
+                let slots = try #require(grid.layer.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+                let path = try #require(slots.path)
+                #expect(slots.frame == grid.bounds)
+                #expect(slots.animationKeys()?.isEmpty ?? true)
+                #expect(grid.numberOfItems(inSection: 0) == count)
+                for index in 0..<8 {
+                    let center = CGPoint(x: (CGFloat(index % 4) + 0.5) * width / 4,
+                                         y: (CGFloat(index / 4) + 0.5) * width / 4)
+                    #expect(path.contains(center) == (index >= occupied))
+                    let point = CGPoint(x: grid.contentOffset.x + center.x, y: center.y)
+                    #expect((grid.indexPathForItem(at: point) == nil) == (index >= occupied))
+                }
+            }
+        }
     }
 
     @Test("Only groups occupy the camera grid, starting at the top left")
@@ -2216,6 +2541,74 @@ struct CameraGroupGridTests {
 
 @Suite("Camera editing and switching", .serialized)
 struct CameraFlipAnimationTests {
+    @Test("A stalled preview gets one automatic repair and a retry only if it is still blank")
+    @MainActor
+    func previewRecovery() async {
+        var attempts = 0
+        var retries = 0
+        var stalled = false
+        await CameraPreviewRecovery.check(after: .zero) { stalled } repair: {
+            attempts += 1
+        } showRetry: {
+            retries += 1
+        }
+        #expect(attempts == 0 && retries == 0)
+
+        stalled = true
+        await CameraPreviewRecovery.check(after: .zero) { stalled } repair: {
+            attempts += 1
+            stalled = false
+        } showRetry: {
+            retries += 1
+        }
+        #expect(attempts == 1 && retries == 0)
+
+        stalled = true
+        await CameraPreviewRecovery.check(after: .zero) { stalled } repair: {
+            attempts += 1
+        } showRetry: {
+            retries += 1
+        }
+        #expect(attempts == 2 && retries == 1)
+    }
+
+    @Test("Backgrounding again cancels a pending camera reconnect")
+    @MainActor
+    func cancelPreviewRecovery() async {
+        let pending = Task {
+            await CameraPreviewRecovery.check(after: .zero) { true } repair: {
+                Issue.record("Reconnected a background camera")
+            } showRetry: {
+                Issue.record("Displayed a stale retry button")
+            }
+        }
+        pending.cancel()
+        await pending.value
+    }
+
+    @Test("Leaving during a shutter press and returning to the same view releases the camera grid")
+    @MainActor
+    func interruptedShutter() async throws {
+        let original = Current.mediaActionSubject.value
+        defer { Current.mediaActionSubject.send(original) }
+        let camera = CameraViewController()
+        camera.loadViewIfNeeded()
+        let grid = try #require(camera.view.descendant(ContactsCollectionView.self))
+        let preview = try #require(camera.view.descendant(CameraPreviewView.self))
+        let session = try #require(preview.previewLayer?.session)
+        Current.mediaActionSubject.send(.primeVideo(at: .zero))
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: UIApplication.shared)
+        #expect(Current.mediaActionSubject.value == .none)
+        for _ in 0..<5 {
+            Current.mediaActionSubject.send(.primeVideo(at: .zero))
+            NotificationCenter.default.post(name: AVCaptureSession.wasInterruptedNotification, object: session)
+            NotificationCenter.default.post(name: AVCaptureSession.interruptionEndedNotification, object: session)
+            await flushCameraUpdates()
+            #expect(Current.mediaActionSubject.value == .none)
+            #expect(grid.isScrollEnabled)
+        }
+    }
+
     @Test("Camera launch and backgrounding keep the keyboard closed without erasing the draft")
     @MainActor
     func cameraKeyboardFocus() async throws {
@@ -2832,6 +3225,11 @@ struct CameraFlipAnimationTests {
           arguments: [320, 375, 402, 420])
     @MainActor
     func cameraTools(width: Int) throws {
+        // Other suites exercise the shared music provider. Start with all
+        // three tools inactive for this synchronous layout check.
+        let originalSync = Current.musicSyncSubject.value
+        defer { Current.musicSyncSubject.send(originalSync) }
+        Current.musicSyncSubject.send(false)
         let overlay = CameraOverlayView()
         let host = UIView(frame: CGRect(x: 0, y: 0, width: CGFloat(width), height: 540))
         host.addSubview(overlay)
@@ -3554,6 +3952,7 @@ struct GroupIconTests {
                 let visible = GroupMemberGrid.roster(group, excluding: viewer)
                 #expect(!visible.contains { $0.id == viewer })
                 #expect(visible.count == min(count - 1, 16))
+                #expect(GroupMemberGrid.roster(group, excluding: viewer, limit: .max).count == count - 1)
                 #expect(GroupMemberGrid.columns(for: visible.count) == side)
             }
         }
@@ -3661,6 +4060,227 @@ struct GroupIconTests {
 
 @Suite("Tap-to-Pair Proximity Pairing")
 struct ProximityPairingTests {
+    @Test("Apple and Android decrypt identical media chunks and reject expired, malformed and tampered frames")
+    func mediaWireFormat() throws {
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let channel = try PeerChannel(local: b, peer: a.publicKey.rawRepresentation)
+        var box = try #require(Data(pushBase64: "AQIDBAUGBwgJCgsMWtRjSsh9d-jWRCUqVkcP5LNz1XGYJc0h92NmXlzLh_VnI1ME4XnQB3OvPwXEmgnACEdV_-Ij87Lb_AM6i-7P-xtPCcOiamt10ak1JZg"))
+        let bytes = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: box), using: channel.mediaReceive)
+        let now: Int64 = 1700000000123
+        let f = try MediaFrame.decode(bytes, now: now)
+        #expect(f.type == 3 && f.size == 3 && f.toOwner)
+        #expect(f.group.uuidString.lowercased() == "12345678-abcd-4000-8000-000000000002")
+        #expect(f.encode(Data([1, 2, 3])) == bytes)
+        #expect(try MediaFrame.decode(f.ack.encode(), now: now) == f.ack)
+        var row = PhoneMembership(group: f.group, title: "Media", peer: a.publicKey.rawRepresentation,
+                                  owned: true, generation: now, state: .member)
+        #expect(f.matches(row, inbound: true))
+        #expect(!f.matches(row, inbound: false))
+        let other = PhoneMembership(group: f.group, title: "Media", peer: Data(64..<96),
+                                    owned: true, generation: now - 1, state: .member)
+        let newer = PhoneMembership(group: f.group, title: "Media", peer: Data(96..<128),
+                                    owned: true, generation: now + 1, state: .member)
+        let wrong = PhoneMembership(group: UUID(), title: "Media", peer: Data(128..<160),
+                                    owned: true, generation: now, state: .member)
+        #expect(f.forwardingTargets(from: row, members: [other, newer, row, wrong]) == [other])
+        row.state = .closed
+        #expect(f.forwardingTargets(from: row, members: [other]).isEmpty)
+        #expect(!f.matches(row, inbound: true))
+        #expect(throws: (any Error).self) { try MediaFrame.decode(bytes.dropLast(), now: now) }
+        #expect(throws: (any Error).self) { try MediaFrame.decode(bytes, now: now + MediaFrame.day + 1) }
+        box[10] ^= 1
+        #expect(throws: (any Error).self) { try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: box), using: channel.mediaReceive) }
+    }
+
+    @Test("Incoming media notices use the confirmed group and original sender")
+    func flashNotificationPreview() throws {
+        let group = try #require(UUID(uuidString: "12345678-abcd-4000-8000-000000000002"))
+        let notice = try #require(UUID(uuidString: "cafebabe-0000-4000-8000-000000000001"))
+        let now: Int64 = 1700000000123
+        let row = PhoneMembership(group: group, title: "Friends 🌎", peer: Data(0..<32), owned: false,
+                                  generation: now, state: .member)
+        var signal = GroupSignal(action: .groupMedia, group: group, generation: now, sentAt: now / 1000, id: notice,
+                                 preview: FlashPreview(sender: "Joe Blau", type: 1))
+        let hex = "4650473109000000006553f100cafebabe00004000800000000000000112345678abcd400080000000000000020000018bcfe5687b504a6f6520426c6175"
+        let bytes = try signal.encode()
+        #expect(bytes.map { String(format: "%02x", $0) }.joined() == hex)
+        let decoded = try GroupSignal.decode(bytes, now: now / 1000)
+        let effect = try #require(GroupEffect.apply(decoded, from: row.peer, rows: [row], now: now))
+        #expect(effect.entry.title == "Friends 🌎")
+        #expect(effect.notificationBody(peerLabel: "Owner") == "Joe Blau sent a photo.")
+        #expect(GroupEffect.apply(decoded, from: Data(32..<64), rows: [row], now: now) == nil)
+        #expect(decoded.action.delivery == "notify")
+        #expect(GroupSignal.Action.invite.delivery == "group")
+
+        signal.preview = FlashPreview(sender: "Joe Blau", type: 4)
+        let video = try #require(GroupEffect.apply(signal, from: row.peer, rows: [row], now: now))
+        #expect(video.notificationBody(peerLabel: "Owner") == "Joe Blau sent a video.")
+        signal.preview = FlashPreview(sender: String(repeating: "🌎", count: 70), type: 3)
+        let longName = try signal.encode()
+        #expect(longName.count <= 163)
+        #expect(try GroupSignal.decode(longName, now: now / 1000) == signal)
+        signal.preview = nil
+        #expect(try GroupSignal.decode(signal.encode(), now: now / 1000) == signal)
+    }
+
+    @Test("Paired group frames match Android, including Unicode names and the relay size limit")
+    func groupWireFormat() throws {
+        let id = try #require(UUID(uuidString: "12345678-abcd-4000-8000-000000000002"))
+        let notice = try #require(UUID(uuidString: "cafebabe-0000-4000-8000-000000000001"))
+        let signal = GroupSignal(action: .invite, group: id, generation: 1700000000123, title: "Friends 🌎",
+                                 sentAt: 1700000000, id: notice)
+        let bytes = try signal.encode()
+        let hex = "4650473101000000006553f100cafebabe00004000800000000000000112345678abcd400080000000000000020000018bcfe5687b467269656e647320f09f8c8e"
+        #expect(bytes.map { String(format: "%02x", $0) }.joined() == hex)
+        #expect(try GroupSignal.decode(bytes, now: signal.sentAt) == signal)
+        #expect(throws: (any Error).self) { try GroupSignal.decode(bytes, now: signal.sentAt + 86401) }
+        #expect(throws: (any Error).self) { try GroupSignal.decode(bytes.prefix(52), now: signal.sentAt) }
+        #expect(throws: (any Error).self) { try GroupSignal.decode(bytes + Data([255]), now: signal.sentAt) }
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let sender = try PeerChannel(local: a, peer: b.publicKey.rawRepresentation)
+        let receiver = try PeerChannel(local: b, peer: a.publicKey.rawRepresentation)
+        for code: UInt8 in 1...7 {
+            let action = try #require(GroupSignal.Action(rawValue: code))
+            let frame = GroupSignal(action: action, group: id, generation: signal.generation,
+                                    title: action == .invite ? String(repeating: "a", count: 110) : "",
+                                    sentAt: signal.sentAt, id: notice)
+            let box = try sender.sealBytes(frame.encode())
+            #expect(box.count <= 256)
+            #expect(try GroupSignal.decode(receiver.decrypt(box), now: signal.sentAt) == frame)
+        }
+        var bad = signal
+        bad.title = String(repeating: "a", count: 111)
+        #expect(throws: (any Error).self) { try bad.encode() }
+    }
+
+    @Test("Phone group invitations require a matching owner, peer, generation and explicit acceptance")
+    func phoneMembership() throws {
+        let now: Int64 = 1700000000123
+        let android = Data(0..<32)
+        let ios = Data(32..<64)
+        let invite = PhoneMembership(group: UUID(), title: "Friends", peer: android, owned: true, generation: now, state: .invited)
+        let incoming = try #require(GroupEffect.apply(invite.signal(.invite), from: ios, rows: [], now: now)?.entry)
+        #expect(!incoming.owned && incoming.state == .invited)
+        let earlyCancel = try #require(GroupEffect.apply(invite.signal(.remove), from: ios, rows: [], now: now))
+        #expect(GroupEffect.apply(invite.signal(.invite), from: ios, rows: [earlyCancel.entry], now: now) == nil)
+        #expect(GroupEffect.apply(invite.signal(.confirm), from: ios, rows: [incoming], now: now) == nil)
+        let join = incoming.signal(.join)
+        #expect(GroupEffect.apply(join, from: android, rows: [], now: now) == nil)
+        #expect(GroupEffect.apply(join, from: ios, rows: [invite], now: now) == nil)
+        #expect(GroupEffect.apply(join, from: android, rows: [invite], now: now + 86_400_001) == nil)
+        let stale = GroupSignal(action: .join, group: invite.group, generation: now - 1)
+        #expect(GroupEffect.apply(stale, from: android, rows: [invite], now: now) == nil)
+        let accepted = try #require(GroupEffect.apply(join, from: android, rows: [invite], now: now))
+        #expect(accepted.entry.state == .member)
+        #expect(accepted.replies.first?.1 == .confirm)
+        let retry = try #require(GroupEffect.apply(join, from: android, rows: [accepted.entry], now: now))
+        #expect(retry.message == nil && retry.replies.first?.1 == .confirm)
+        var waiting = incoming
+        waiting.state = .joining
+        let joined = try #require(GroupEffect.apply(invite.signal(.confirm), from: ios, rows: [waiting], now: now)?.entry)
+        #expect(joined.state == .member)
+        let closed = try #require(GroupEffect.apply(invite.signal(.remove), from: ios, rows: [joined], now: now)?.entry)
+        #expect(closed.state == .closed)
+        #expect(GroupEffect.apply(invite.signal(.invite), from: ios, rows: [closed], now: now) == nil)
+        #expect(GroupEffect.apply(invite.signal(.confirm), from: ios, rows: [closed], now: now) == nil)
+
+        let second = PhoneMembership(group: invite.group, title: "Friends", peer: Data(64..<96),
+                                     owned: true, generation: now, state: .member)
+        let other = PhoneMembership(group: UUID(), title: "Other", peer: android, owned: true, generation: now, state: .member)
+        let roster = [accepted.entry, second, other]
+        let tap = invite.signal(.sendTap)
+        #expect(GroupEffect.apply(tap, from: android, rows: [invite], now: now) == nil)
+        let effect = try #require(GroupEffect.apply(tap, from: android, rows: roster, now: now))
+        #expect(effect.replies.count == 1 && effect.replies.first?.0 == second && effect.replies.first?.1 == .groupTap)
+        let leave = try #require(GroupEffect.apply(joined.signal(.leave), from: android, rows: roster, now: now))
+        let remaining = [second, other, leave.entry]
+        #expect(GroupEffect.apply(tap, from: android, rows: remaining, now: now) == nil)
+        #expect(GroupEffect.apply(other.signal(.sendTap), from: android, rows: remaining, now: now) != nil)
+    }
+
+    #if FLASHPAPER_NEARBY_TESTS
+    // Use a signed iPhone with an Android peer in the complementary Join Group or Share Group mode.
+    // Stop at verification. The test never accepts a code or records a new peer.
+    @Test("Nearby discovery reaches the verification prompt with a physical Android phone")
+    @MainActor
+    func discoversAndroidDevice() async throws {
+        try await checkPhonePairing(advertising: false)
+    }
+
+    @Test("Nearby advertising reaches verification with an Android phone in discovery mode")
+    @MainActor
+    func advertisesToAndroidDevice() async throws {
+        try await checkPhonePairing(advertising: true)
+    }
+
+    @MainActor
+    private func checkPhonePairing(advertising: Bool) async throws {
+        var state: PhonePairingSession.State = .searching
+        let session = PhonePairingSession(group: advertising ? UUID() : nil) { state = $0 }
+        defer { session.stop() }
+        session.start()
+        for _ in 0..<150 {
+            switch state {
+            case let .verify(code):
+                // Android mirrors Nearby's five-character, uppercased web-safe Base64 prefix.
+                let validFormat = code.wholeMatch(of: /[A-Z0-9_-]{5}/) != nil
+                #expect(validFormat)
+                return
+            case let .failed(message):
+                Issue.record("Nearby discovery failed. \(message)")
+                return
+            default:
+                try await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        Issue.record("No Android verification prompt appeared within 30 seconds.")
+    }
+    #endif
+
+    @Test("Paired notifications match Android and an independent X25519/HKDF/ChaChaPoly fixture")
+    func peerPushWireFormat() throws {
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let sender = try PeerChannel(local: a, peer: b.publicKey.rawRepresentation)
+        let receiver = try PeerChannel(local: b, peer: a.publicKey.rawRepresentation)
+        #expect(sender.destination == "jYNwSTIGyC1jpdUTf6vVOhRrz8M3QkvElFvS875jQxE")
+        #expect(sender.destination == receiver.incoming)
+        #expect(sender.incoming == receiver.destination)
+        #expect(receiver.incoming != receiver.destination)
+        #expect(receiver.incoming != receiver.owner)
+        let fixture = "AQIDBAUGBwgJCgsM87JA7JSugIpXxhNCbbBURLejwxfvT8ghf1n7kUJdPiVET1xrmdmSlCKctY-gZm0Lr9Zke2uVpqD-aqIgYFmeuSHsPxebxnghJkdJ9b4hr4pG1Biwv6yDssD2wcvSfrZYDcJRGA"
+        let notice = try receiver.open(fixture, now: 1700000000)
+        #expect(notice.id.uuidString == "CAFEBABE-0000-4000-8000-000000000001")
+        let roundTrip = try receiver.open(sender.seal(notice), now: 1700000000)
+        #expect(roundTrip == notice)
+        #expect(throws: (any Error).self) { try sender.open(fixture, now: 1700000000) }
+        #expect(throws: (any Error).self) { try receiver.open(fixture, now: 1700086401) }
+        #expect(throws: (any Error).self) { try receiver.open("B" + fixture.dropFirst(), now: 1700000000) }
+        #expect(throws: (any Error).self) { try PeerChannel(local: a, peer: a.publicKey.rawRepresentation) }
+        #expect(throws: (any Error).self) { try PeerChannel(local: a, peer: Data(count: 32)) }
+    }
+
+    @Test("Direct pairing accepts only a different phone’s public key and matches Android receipts")
+    func phoneWireFormat() {
+        let own = Data(repeating: 1, count: 32)
+        let peer = Data(0..<32)
+        let frame = Data("FPD1".utf8) + peer
+        #expect(PhonePairingWire.service == "com.joeblau.flashpaper.device.v1")
+        #expect(PhonePairingWire.supports(PhonePairingWire.android))
+        #expect(PhonePairingWire.supports(PhonePairingWire.ios))
+        #expect(!PhonePairingWire.supports(Data("other".utf8)))
+        #expect(PhonePairingWire.identity(peer) == frame)
+        #expect(PhonePairingWire.readIdentity(frame, own: own) == peer)
+        #expect(PhonePairingWire.readIdentity(frame, own: peer) == nil)
+        #expect(PhonePairingWire.readIdentity(frame.dropLast(), own: own) == nil)
+        #expect(PhonePairingWire.readIdentity(PhonePairingWire.identity(Data(count: 32)), own: own) == nil)
+        #expect(PhonePairingWire.receipt(peer) == Data("FPA1".utf8) + peer)
+        #expect(PhonePairingWire.readIdentity(PhonePairingWire.receipt(peer), own: own) == nil)
+    }
+
+
     @Test("ProximityTapDetector ramps closeness smoothly and debounces near-threshold readings")
     func proximityDetectorDebounceAndTrigger() {
         var detector = ProximityTapDetector()
@@ -3735,25 +4355,13 @@ struct ProximityPairingTests {
         let vc = ProximityPairingViewController()
         vc.loadViewIfNeeded()
 
-        vc.render(state: .searching(role: .join, groupName: nil))
-        #expect(vc.statusTitleLabel.text == "Hold Near a Friend's iPhone")
+        vc.renderPhone(.searching)
+        #expect(vc.statusTitleLabel.text == "Looking for a Group")
         #expect(vc.actionButton.isHidden)
-
-        let peer = PairingPeerSummary(
-            peerKey: "TS-1234",
-            displayName: "SR2",
-            distanceMeters: 0.24,
-            closeness: 0.87,
-            uwbAvailable: true
-        )
-        vc.render(state: .connected(role: .host, peer: peer, groupName: "Crew"))
-        #expect(vc.statusTitleLabel.text == "Connected to SR2")
-        #expect(!vc.actionButton.isHidden)
-        #expect(vc.actionButton.configuration?.title == "Send Invite Now")
-
-        vc.render(state: .joined(groupName: "Crew", hostName: "Joe", alreadyMember: false))
-        #expect(vc.statusTitleLabel.text == "Joined \"Crew\"!")
-        #expect(vc.actionButton.configuration?.title == "Done")
+        vc.renderPhone(.verify("AX2F3"))
+        #expect(vc.actionButton.configuration?.title == "Codes Match")
+        vc.renderPhone(.failed("Try again"))
+        #expect(vc.actionButton.configuration?.title == "Try Again")
     }
 }
 
@@ -4111,18 +4719,21 @@ struct CameraOrientationAndZoomTests {
             try writer.append(frame, isVideo: true, residualRotationDegrees: CGFloat(angle))
             try await Task.sleep(for: .milliseconds(34))
         }
-        let written = try await withCheckedThrowingContinuation { continuation in
-            writer.finish { continuation.resume(with: $0) }
+        let recorded = try await withCheckedThrowingContinuation { continuation in
+            writer.finishMovie { continuation.resume(with: $0) }
         }
-        let movie = AVURLAsset(url: written)
+        #expect(recorded.audioMode == .videoOnly)
+        let movie = AVURLAsset(url: recorded.url)
         let size = try await OutgoingMovie.validate(movie)
         #expect(size == CGSize(width: 1080, height: 1920))
         let watermark = makeSolidImage(size: CGSize(width: 180, height: 12), color: .white)
-        let output = try await VideoWatermarkCompositor.addWatermark(to: movie, image: watermark)
+        let output = try await VideoWatermarkCompositor.prepare(movie, watermark: watermark, metadata: [],
+                                                               music: nil, audioMode: recorded.audioMode)
         defer { try? FileManager.default.removeItem(at: output) }
         let rendered = AVURLAsset(url: output)
         let exportedSize = try await OutgoingMovie.validate(rendered)
         #expect(exportedSize == size)
+        #expect(try await rendered.loadTracks(withMediaType: .audio).isEmpty)
         let duration = try await rendered.load(.duration)
         #expect(duration.seconds >= 0.1)
     }
@@ -4216,6 +4827,62 @@ struct CameraOrientationAndZoomTests {
         let levels = try await audioLevels(in: receivedMovie)
         #expect(levels.microphone > 1_500)
         #expect(levels.music > 1_500)
+    }
+
+    @Test("The camera indicates video-only mode and recovers even if the call still owns the lens")
+    @MainActor
+    func callCameraRecovery() async throws {
+        let call = Mutex(true)
+        let camera = CameraSessionController(hasActiveCall: { _ in call.withLock { $0 } })
+        let container = UIView()
+        CameraProgressLayout.installMicrophoneStatus(in: container, camera: camera)
+        let badge = try #require(container.subviews.first)
+        #expect(badge.isHidden)
+        camera.restoreMicrophone()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while badge.isHidden, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(camera.isVideoOnly && !badge.isHidden)
+        #expect(camera.session.inputs.isEmpty)
+
+        // No camera input is attached. An unsuccessful start must release the
+        // silent mode just like a finished clip, even without a finger-up.
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = await withCheckedContinuation { continuation in
+            camera.startRecording(url: url) { continuation.resume(returning: $0) }
+        }
+        guard case .failure(RecordingError.unavailable) = result else {
+            Issue.record("Expected the camera to reject a recording without video input")
+            return
+        }
+        call.withLock { $0 = false }
+        camera.detachMicrophoneForPlayback()
+        let end = ContinuousClock.now + .seconds(2)
+        while !badge.isHidden, ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!camera.isVideoOnly && badge.isHidden)
+    }
+
+    @Test("A call can reserve the microphone without making permission and hardware errors silent")
+    func microphonePriority() {
+        for code in [AVAudioSession.ErrorCode.insufficientPriority, .cannotInterruptOthers] {
+            #expect(CameraAudio.isPriorityConflict(NSError(domain: NSOSStatusErrorDomain, code: code.rawValue)))
+            #expect(!CameraAudio.isPriorityConflict(NSError(domain: NSCocoaErrorDomain, code: code.rawValue)))
+        }
+        #expect(!CameraAudio.isPriorityConflict(RecordingError.noAudio))
+    }
+
+    @Test("Video-only call captures pass through to encryption and loop without an audio track")
+    func callVideoDelivery() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeSyntheticPortraitMovie(to: url, metadata: [])
+        let prepared = try await VideoWatermarkCompositor.prepare(AVURLAsset(url: url), watermark: nil,
+                                                                 metadata: [], music: nil, audioMode: .videoOnly)
+        #expect(prepared == url)
+        let loop = try #require(try await PlayerLooper.buildSeamlessLoopComposition(from: AVURLAsset(url: prepared)))
+        #expect(loop.repeatCount > 1 && loop.singleLoopRange.duration > .zero)
+        #expect(loop.composition.tracks(withMediaType: .audio).isEmpty)
+        #expect(loop.composition.tracks(withMediaType: .video).count == 1)
     }
 
     @Test("A movie without recorded sound cannot silently proceed to upload")
@@ -4434,6 +5101,7 @@ struct CameraOrientationAndZoomTests {
         let recorded = try await withCheckedThrowingContinuation { continuation in
             movie.finishMovie { continuation.resume(with: $0) }
         }
+        #expect(recorded.audioMode == .microphone)
         // Expect 2 continuous segments separated by the 6-frame (0.20s) camera-flip cut!
         #expect(recorded.segments.count == 2)
         #expect(abs(recorded.segments[0].outputStart.seconds) < 0.001)

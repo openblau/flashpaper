@@ -120,6 +120,10 @@ struct GroupCapturePreferences {
     enum Setting: Int, CaseIterable {
         case location = 1, motion = 2, lock = 4, weather = 8
 
+        // Existing group records use the low byte for explicit enables. Keep
+        // opt-outs in the next byte so an untouched sensor can inherit consent.
+        var optOutBit: Int { self == .lock ? 0 : rawValue << 8 }
+
         var menuTitle: String {
             switch self {
             case .location: "Share location with"
@@ -131,8 +135,12 @@ struct GroupCapturePreferences {
     }
 
     let defaults: UserDefaults
+    var account: String?
 
-    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    init(defaults: UserDefaults = .standard, account: String? = nil) {
+        self.defaults = defaults
+        self.account = account
+    }
 
     static let sharingDidChange = Notification.Name("Flashpaper.sensorSharingDidChange")
 
@@ -141,6 +149,26 @@ struct GroupCapturePreferences {
     }
 
     var hasWeatherDecision: Bool { defaults.object(forKey: sharingKey(.weather)) != nil }
+
+    // A system location grant can be for weather alone. Only an explicit
+    // onboarding choice sets the default for this account's groups.
+    private func onboardingKey(_ setting: Setting) -> String? {
+        guard let account, setting != .lock else { return nil }
+        return "camera.onboarding.\(account).\(setting.rawValue)"
+    }
+
+    func onboardingDecision(for setting: Setting) -> Bool? {
+        guard let key = onboardingKey(setting) else { return nil }
+        return defaults.object(forKey: key) as? Bool
+    }
+
+    func recordOnboardingDecision(for setting: Setting, approved: Bool) {
+        guard let key = onboardingKey(setting) else { return }
+        defaults.set(approved, forKey: key)
+        if approved || setting == .weather {
+            self[sharing: setting] = approved
+        }
+    }
 
     // Map and motion already require iOS authorization. Weather also needs
     // explicit consent to send the approximate area independently of the map.
@@ -163,10 +191,16 @@ struct GroupCapturePreferences {
     }
 
     subscript(_ setting: Setting, _ key: String) -> Bool {
-        get { defaults.integer(forKey: key) & setting.rawValue != 0 }
+        get {
+            let choices = defaults.integer(forKey: key)
+            if choices & setting.optOutBit != 0 { return false }
+            if choices & setting.rawValue != 0 { return true }
+            return onboardingDecision(for: setting) == true
+        }
         nonmutating set {
             let old = defaults.integer(forKey: key)
-            let next = newValue ? old | setting.rawValue : old & ~setting.rawValue
+            let otherChoices = old & ~(setting.rawValue | setting.optOutBit)
+            let next = otherChoices | (newValue ? setting.rawValue : setting.optOutBit)
             if next == 0 { defaults.removeObject(forKey: key) }
             else { defaults.set(next, forKey: key) }
         }

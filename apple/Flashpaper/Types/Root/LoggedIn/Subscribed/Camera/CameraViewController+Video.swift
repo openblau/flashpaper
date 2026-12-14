@@ -44,9 +44,10 @@ nonisolated enum OutgoingMovie {
 /// Export the original picture, microphone and optional song in one pass.
 nonisolated enum VideoWatermarkCompositor {
     static func prepare(_ movie: AVURLAsset, watermark: UIImage?, metadata: [AVMetadataItem],
-                        music: MusicClip?, segments: [RecordedTimelineSegment] = []) async throws -> URL {
-        try await OutgoingMovie.requireAudio(movie)
-        if let music {
+                        music: MusicClip?, segments: [RecordedTimelineSegment] = [],
+                        audioMode: RecordedMovie.AudioMode = .microphone) async throws -> URL {
+        if audioMode == .microphone { try await OutgoingMovie.requireAudio(movie) }
+        if audioMode == .microphone, let music {
             do {
                 let (composition, mix, alignedDuration) = try await mixMusic(music, into: movie, segments: segments)
                 return try await export(
@@ -224,7 +225,8 @@ extension CameraViewController {
                 watermark: watermark,
                 metadata: metadata.items,
                 music: metadata.music?.clip,
-                segments: recorded.segments
+                segments: recorded.segments,
+                audioMode: recorded.audioMode
             )
         } catch {
             AppLogger.avFoundation.error("Outgoing video preparation failed: \(error.localizedDescription, privacy: .public)")
