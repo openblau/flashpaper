@@ -11,6 +11,6 @@ case "$1" in
   decrypt) mode=(--decrypt) ;;
   *) exit 2 ;;
 esac
-: "${PLAY_ARTIFACT_PASSWORD:?Missing PLAY_ARTIFACT_PASSWORD}"
-printf '%s\n' "$PLAY_ARTIFACT_PASSWORD" | gpg --no-options --batch --no-symkey-cache \
+: "${ARTIFACT_PASSWORD:?Missing ARTIFACT_PASSWORD}"
+printf '%s\n' "$ARTIFACT_PASSWORD" | gpg --no-options --batch --no-symkey-cache \
   --pinentry-mode loopback --passphrase-fd 0 --output "$3" "${mode[@]}" -- "$2"

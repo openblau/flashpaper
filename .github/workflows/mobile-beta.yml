@@ -1,11 +1,15 @@
 name: Mobile beta
-run-name: Mobile beta ${{ github.ref_name }} · ${{ inputs.play || 'verify' }}
+run-name: Mobile beta ${{ github.ref_name }} · ${{ (github.event_name == 'push' || inputs.testflight) && 'TestFlight + ' || '' }}${{ inputs.play || 'Play draft' }}
 
 on:
   push:
     tags: ["build-*"]
   workflow_dispatch:
     inputs:
+      testflight:
+        description: Upload to TestFlight after both platforms pass
+        type: boolean
+        default: false
       play:
         description: "Google Play action after both platforms pass (release submits to Open testing)"
         required: true
@@ -22,10 +26,14 @@ concurrency:
 
 jobs:
   release:
+    if: github.ref_type == 'tag' && !github.event.deleted
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.check.outputs.version }}
       build: ${{ steps.check.outputs.build }}
+      # Tag pushes stage both betas. Manual runs can retry either store independently.
+      testflight: ${{ github.event_name == 'push' || inputs.testflight }}
+      play: ${{ github.event_name == 'push' && 'draft' || inputs.play }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,10 +51,15 @@ jobs:
     needs: release
     runs-on: xcode-27
     timeout-minutes: 55
+    outputs:
+      artifact: ${{ steps.transfer.outputs.artifact-id }}
+      sha256: ${{ steps.encrypt.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check TestFlight signing and upload logic offline
+        run: ./apple/scripts/testflight.test.sh
       - name: Restore iOS Firebase client configuration
         env:
           FIREBASE_PLIST: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
@@ -63,6 +76,26 @@ jobs:
             -destination "platform=iOS Simulator,id=$simulator" -configuration Debug
       - name: Verify release app and Messages extension
         run: ./apple/scripts/testflight.sh verify "$GITHUB_REF_NAME"
+
+      - name: Encrypt the verified iPhone archive
+        id: encrypt
+        if: needs.release.outputs.testflight == 'true'
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.PLAY_ARTIFACT_PASSWORD }}
+        run: |
+          archive="$RUNNER_TEMP/ios.zip"
+          ditto -c -k --keepParent ".build/verification/$GITHUB_REF_NAME.xcarchive" "$archive"
+          echo "sha256=$(shasum -a 256 "$archive" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          ./scripts/mobile-artifact.sh encrypt "$archive" "$archive.gpg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: transfer
+        if: steps.encrypt.outcome == 'success'
+        with:
+          name: ios-${{ github.ref_name }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ios.zip.gpg
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
   android:
     needs: release
@@ -113,14 +146,14 @@ jobs:
       # This repository is public. Only transfer encrypted build artifacts.
       - name: Encrypt the verified bundle for the signing job
         id: encrypt
-        if: github.event_name == 'workflow_dispatch' && inputs.play != 'verify'
+        if: needs.release.outputs.play != 'verify'
         env:
-          PLAY_ARTIFACT_PASSWORD: ${{ secrets.PLAY_ARTIFACT_PASSWORD }}
+          ARTIFACT_PASSWORD: ${{ secrets.PLAY_ARTIFACT_PASSWORD }}
           BUNDLE: flashpaper-${{ needs.release.outputs.version }}-${{ needs.release.outputs.build }}.aab
         run: |
           bundle="$GITHUB_WORKSPACE/.build/play/$BUNDLE"
           echo "sha256=$(sha256sum "$bundle" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          ./scripts/play-artifact.sh encrypt "$bundle" "$RUNNER_TEMP/bundle.aab.gpg"
+          ../scripts/mobile-artifact.sh encrypt "$bundle" "$RUNNER_TEMP/bundle.aab.gpg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: transfer
         if: steps.encrypt.outcome == 'success'
@@ -142,12 +175,45 @@ jobs:
         run: |
           echo "Both platforms passed for Flashpaper $VERSION ($BUILD) at $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
 
+  testflight:
+    name: Upload to TestFlight
+    needs: [ready, release, ios]
+    if: needs.release.outputs.testflight == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    environment: testflight
+    concurrency: flashpaper-testflight
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.ios.outputs.artifact }}
+          path: ${{ runner.temp }}/ios
+          merge-multiple: true
+      - name: Restore the exact archive from this run
+        env:
+          ARTIFACT_PASSWORD: ${{ secrets.PLAY_ARTIFACT_PASSWORD }}
+          SHA256: ${{ needs.ios.outputs.sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/ios/ios.zip"
+          ./scripts/mobile-artifact.sh decrypt "$archive.gpg" "$archive"
+          printf '%s  %s\n' "$SHA256" "$archive" | shasum -a 256 -c -
+          ditto -x -k "$archive" .build/verification
+      - name: Sign and upload the app and Messages extension
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+        run: |
+          ./apple/scripts/testflight.sh upload "$GITHUB_REF_NAME"
+          echo "Uploaded $GITHUB_REF_NAME to TestFlight. Check App Store Connect for processing." >> "$GITHUB_STEP_SUMMARY"
+
   play:
-    name: Google Play · ${{ inputs.play }}
+    name: Google Play · ${{ needs.release.outputs.play }}
     needs: [ready, release, android]
-    if: >-
-      github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' &&
-      contains(fromJSON('["sign","draft","release"]'), inputs.play)
+    if: contains(fromJSON('["sign","draft","release"]'), needs.release.outputs.play)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: google-play
@@ -175,11 +241,11 @@ jobs:
           merge-multiple: true
       - name: Verify exact bundle from this run
         env:
-          PLAY_ARTIFACT_PASSWORD: ${{ secrets.PLAY_ARTIFACT_PASSWORD }}
+          ARTIFACT_PASSWORD: ${{ secrets.PLAY_ARTIFACT_PASSWORD }}
           SHA256: ${{ needs.android.outputs.sha256 }}
         run: |
           mkdir -p .build/play
-          ./google/scripts/play-artifact.sh decrypt "$RUNNER_TEMP/play/bundle.aab.gpg" "$BUNDLE.aab"
+          ./scripts/mobile-artifact.sh decrypt "$RUNNER_TEMP/play/bundle.aab.gpg" "$BUNDLE.aab"
           printf '%s  %s\n' "$SHA256" "$BUNDLE.aab" | sha256sum --check -
       - name: Sign and verify with the Android upload key
         env:
@@ -194,12 +260,12 @@ jobs:
           printf '%s' "${KEYSTORE_BASE64:?Missing PLAY_UPLOAD_KEYSTORE_BASE64}" | base64 --decode > "$PLAY_UPLOAD_KEYSTORE"
           ./google/scripts/play-release.sh sign "$GITHUB_REF_NAME"
       - name: Encrypt the signed AAB for a manual Play Console upload
-        if: inputs.play == 'sign'
+        if: needs.release.outputs.play == 'sign'
         env:
-          PLAY_ARTIFACT_PASSWORD: ${{ secrets.PLAY_ARTIFACT_PASSWORD }}
-        run: ./google/scripts/play-artifact.sh encrypt "$BUNDLE-signed.aab" "$RUNNER_TEMP/flashpaper-$GITHUB_REF_NAME.aab.gpg"
+          ARTIFACT_PASSWORD: ${{ secrets.PLAY_ARTIFACT_PASSWORD }}
+        run: ./scripts/mobile-artifact.sh encrypt "$BUNDLE-signed.aab" "$RUNNER_TEMP/flashpaper-$GITHUB_REF_NAME.aab.gpg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.play == 'sign'
+        if: needs.release.outputs.play == 'sign'
         with:
           name: signed-${{ github.ref_name }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/flashpaper-${{ github.ref_name }}.aab.gpg
@@ -208,7 +274,7 @@ jobs:
           if-no-files-found: error
       - name: Authenticate to Google Play with GitHub OIDC
         id: auth
-        if: inputs.play == 'draft' || inputs.play == 'release'
+        if: needs.release.outputs.play == 'draft' || needs.release.outputs.play == 'release'
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           workload_identity_provider: ${{ vars.PLAY_WORKLOAD_IDENTITY_PROVIDER }}
@@ -218,9 +284,9 @@ jobs:
           create_credentials_file: false
           export_environment_variables: false
       - name: Upload to Flashpaper Open testing
-        if: inputs.play == 'draft' || inputs.play == 'release'
+        if: needs.release.outputs.play == 'draft' || needs.release.outputs.play == 'release'
         env:
           PLAY_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          MODE: ${{ inputs.play }}
+          MODE: ${{ needs.release.outputs.play }}
           BUILD: ${{ needs.release.outputs.build }}
         run: node google/scripts/publish-play.mjs "$MODE" "$BUILD" "$BUNDLE-signed.aab"

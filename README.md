@@ -52,7 +52,7 @@ If the drawer stays blank after a local reinstall, save any draft, close Message
 
 Both releases use one Git tag and one commit. With the current marketing version, `build-20` produces **1.0.0 (20)** on iPhone, its Messages extension and Android. Keep counting across version changes. Change the app version only when the owner requests a major, minor or patch release.
 
-Run `git fetch --tags origin` then `./scripts/mobile-build.sh next-tag`. Check the number against both stores before reserving it. Pushing a release tag runs [mobile beta checks](.github/workflows/mobile-beta.yml) for both platforms. For Google Play, run the workflow manually on that tag to sign a bundle, create a draft or submit to Open testing. See the [beta checklist](docs/mobile-beta.md) for configuration and rollout.
+Run `git fetch --tags origin` then `./scripts/mobile-build.sh next-tag`. Check both stores before reserving the number. Pushing a new `build-N` tag starts the [mobile beta workflow](.github/workflows/mobile-beta.yml). Once both builds pass, review the two pending deployments in GitHub Actions. Approval uploads the iPhone build to TestFlight and saves the Android build as a Google Play open-testing draft. See the [beta checklist](docs/mobile-beta.md) for configuration, retries and rollout.
 
 ## Camera controls by group
 

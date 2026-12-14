@@ -4,20 +4,32 @@
 
 Fetch tags from origin and run `./scripts/mobile-build.sh next-tag` from the repository root. Both platform scripts use the same counter, including past `android-build-N` tags. Check TestFlight and Play for any higher uploads made outside Git before choosing a number. Reserve one unique `build-N` tag on the reviewed commit. Never move a tag after either store has accepted its build.
 
-The [Mobile beta workflow](../.github/workflows/mobile-beta.yml) tests both platforms at the same commit and verifies both release builds against one version and number. Pushing a tag runs checks only. After both platforms pass, an explicitly requested Google Play job can sign the exact Android bundle from that run. iPhone distribution remains manual.
+The [Mobile beta workflow](../.github/workflows/mobile-beta.yml) tests iPhone and Android at the same commit. It checks both Apple bundle IDs, both Apple versions and the Android manifest against the shared release number. The workflow must already be on the default branch and in the selected tag. Pushing a new `build-N` tag queues both deployments once the checks pass. Review the commit and approve the `testflight` and `google-play` environments in GitHub Actions.
 
-## Run from GitHub Actions
-
-The workflow must be on the default branch and in the selected release tag. In **Actions → Mobile beta → Run workflow**, choose the `build-N` tag and a Play action. The equivalent CLI command for the first upload is `gh workflow run mobile-beta.yml --ref build-20 -f play=sign`. Substitute the actual pushed tag.
-
-| Play action | What happens after both builds pass |
+| Destination | Default after approval |
 | --- | --- |
-| `verify` (default) | Record the shared version and commit. No signing or store changes. |
-| `sign` | Return an encrypted, signed AAB for manual upload. No Play API access is needed. |
-| `draft` | Upload a new build to Open testing as a draft. Finish its rollout in Play Console. |
-| `release` | Submit a new build to all eligible Open testing participants, subject to Google review and publishing controls. |
+| [TestFlight](https://appstoreconnect.apple.com/apps/6846602265/testflight/ios) | Upload the verified app and Messages extension for processing. Existing tester group settings apply. |
+| [Google Play open testing](https://play.google.com/console/u/0/developers/7236902340762618251/app/4974263757167237276/tracks/open-testing) | Upload the signed bundle and save it as a draft on the `beta` track. Finish the rollout in Play Console when ready. |
 
-The publisher only updates the [Open testing track](https://play.google.com/console/u/0/developers/7236902340762618251/app/4974263757167237276/tracks/open-testing) (`beta`) for `com.joeblau.flashpaper`. The production track, tester limit, countries and listing remain managed in Play Console. Check Publishing overview for unrelated pending changes before release. To coordinate with TestFlight, choose `draft` and finish distribution when both apps are ready.
+Each deployment restores its own encrypted archive from the same workflow run and checks the SHA-256 digest before signing. The uploads run independently. Check both consoles for acceptance before announcing the beta. The workflow leaves production, tester limits, availability and the store listing unchanged.
+
+## Run manually or retry one platform
+
+Choose **Actions → Mobile beta → Run workflow** and select a release tag. The manual defaults run verification only. Select **Upload to TestFlight** for Apple delivery. Choose a Play action independently.
+
+| Play action | Result |
+| --- | --- |
+| `verify` | Verify both builds without a Play upload. |
+| `sign` | Return an encrypted signed AAB for manual upload. |
+| `draft` | Upload a new open-testing draft. |
+| `release` | Submit a new build to all eligible open testers, subject to Google review and publishing controls. |
+
+For example, to retry just one missing upload on a tag containing this workflow, choose the matching command below. A saved Play draft must be completed in Play Console.
+
+```sh
+gh workflow run mobile-beta.yml --ref build-21 -f testflight=true -f play=verify
+gh workflow run mobile-beta.yml --ref build-21 -f testflight=false -f play=draft
+```
 
 ### Build inputs
 
@@ -33,21 +45,15 @@ Use single-line Base64 for the two client files. Both apps use `com.joeblau.flas
 
 ### Configure signing and upload
 
-1. Protect creation and updates of `build-*` tags. Create a GitHub environment named `google-play`, restrict deployments to those tags and require an authorized reviewer. Check the commit and requested action before approving a deployment.
-2. Set a repository secret `PLAY_ARTIFACT_PASSWORD` to an independent random single-line password. Retain it in a password manager. The repository is public, so the workflow encrypts the AAB before artifact transfer. Artifacts expire after one day. The signing job checks the decrypted bundle's SHA-256 against the Android job.
-3. In the `google-play` environment, create secrets `PLAY_UPLOAD_KEYSTORE_BASE64` (single-line Base64 of the backed-up upload keystore), `PLAY_UPLOAD_ALIAS`, `PLAY_STORE_PASSWORD` and `PLAY_KEY_PASSWORD`. The last two may have the same value for PKCS#12. Keep the upload key separate from the Play app signing key and the debug key.
-4. For the first release, use `sign` and download the `signed-build-N-ATTEMPT` artifact from the Actions run. Extract the ZIP, then run `gpg --output flashpaper-build-20.aab --decrypt flashpaper-build-20.aab.gpg` with the correct number. Enter the artifact password when prompted. Upload the signed AAB in Play Console.
-5. For later `draft` and `release` runs, enable the [Google Play Android Developer API](https://developers.google.com/android-publisher/getting_started), IAM Service Account Credentials API and Security Token Service API in the publishing project. Grant a dedicated service account app-level access to Flashpaper in Play Console with **Release apps to testing tracks**. Omit production permissions.
-6. Configure [Workload Identity Federation for GitHub Actions](https://cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines#github-actions) with service account impersonation. Restrict the provider to the repository ID, owner ID, `google-play` environment and the tagged workflow. Grant the restricted principal `roles/iam.workloadIdentityUser` on the service account. Set environment variables `PLAY_WORKLOAD_IDENTITY_PROVIDER` to the full provider resource name and `PLAY_SERVICE_ACCOUNT` to the account email. GitHub obtains a short-lived Android Publisher token. No Google service account JSON is needed.
+Restrict both environments to `build-*` tags and require a trusted reviewer. The repository is public. Keep signing and store secrets in their respective protected environments. Store the independent artifact encryption passphrase in the repository secret `PLAY_ARTIFACT_PASSWORD` and a password manager. Both platforms use this secret for transfer. Artifacts expire after one day.
 
-For this repository, an example provider attribute condition is
+**TestFlight.** Set `ASC_KEY_ID`, `ASC_ISSUER_ID` and `ASC_PRIVATE_KEY_BASE64` in `testflight`. The last value is the single-line Base64 encoding of the App Store Connect team key file. Use a key authorized for distribution signing and upload. Keep the private key out of Git. The workflow restores it only for the signing step. Xcode applies the app entitlements before cloud signing and keeps `manageAppVersionAndBuildNumber` disabled.
 
-```text
-assertion.repository_id == '237565786' &&
-assertion.repository_owner_id == '357464691' &&
-assertion.sub == 'repo:openblau/flashpaper:environment:google-play' &&
-assertion.workflow_ref.startsWith('openblau/flashpaper/.github/workflows/mobile-beta.yml@refs/tags/build-')
-```
+**Google Play.** Set `PLAY_UPLOAD_KEYSTORE_BASE64`, `PLAY_UPLOAD_ALIAS`, `PLAY_STORE_PASSWORD` and `PLAY_KEY_PASSWORD` in `google-play`. Back up the upload key separately. Set the environment variables `PLAY_WORKLOAD_IDENTITY_PROVIDER` and `PLAY_SERVICE_ACCOUNT` to the full provider resource name and service account email.
+
+Enable the [Google Play Android Developer API](https://developers.google.com/android-publisher/getting_started), IAM Service Account Credentials API and Security Token Service API. Give the service account **Release apps to testing tracks** for Flashpaper in Play Console. Configure [Workload Identity Federation](https://cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines) and grant the repository principal `roles/iam.workloadIdentityUser` on that service account. Restrict the provider to the numeric repository and owner IDs, the `google-play` environment, release tags and the tagged workflow. Check the current subject prefix with `gh api repos/openblau/flashpaper/actions/oidc/customization/sub` before changing the trust policy.
+
+For a first upload, download the `signed-build-N-ATTEMPT` artifact from a manual `sign` run, extract the ZIP and decrypt the AAB with the artifact password. For example, use `gpg --output flashpaper-build-21.aab --decrypt flashpaper-build-21.aab.gpg` for build 21.
 
 ### Local checks
 
@@ -58,7 +64,7 @@ To run the unsigned release checks locally, substitute the chosen tag for the ex
 ./google/scripts/play-release.sh bundle build-20
 ```
 
-The verification archive in `.build/verification/` is separate from the signed local archive in `.build/testflight/`. Android writes an unsigned bundle in `.build/play/`.
+The verification archive in `.build/verification/` is separate from the signed local archive in `.build/testflight/`. Android writes an unsigned bundle in `.build/play/`. Run `./apple/scripts/testflight.sh export build-20` to test distribution signing locally without uploading. This uses the verification archive and the local Xcode account unless CI credentials are supplied.
 
 After both checks pass, sign the verified Android bundle in the same workspace. Supply `PLAY_UPLOAD_KEYSTORE` as a file path and `PLAY_UPLOAD_ALIAS` as the alias. Inject `PLAY_STORE_PASSWORD` and `PLAY_KEY_PASSWORD` from a password manager or a protected signing job. Run `./google/scripts/play-release.sh sign build-20`. It verifies the signature against the keystore and writes `.build/play/flashpaper-1.0.0-20-signed.aab`. Keep the unsigned bundle and the signed copy associated with the same commit.
 
@@ -67,7 +73,7 @@ After both checks pass, sign the verified Android bundle in the same workspace. 
 1. In [Play Console](https://play.google.com/console/developers/7236902340762618251/app/4974263757167237276/app-dashboard), finish the store listing, public support contact, privacy and account deletion links, sign-in instructions, content rating, age, data safety and other required declarations. Verify review access on a fresh install. Demo mode skips Drive and cannot establish that the reviewer has full access.
 2. In **Open testing → Testers**, keep **Limited number** selected with a maximum of **10,000** testers. No email group is needed. Use the existing Flashpaper app record and manage testing countries separately from production. See [Play testing tracks](https://support.google.com/googleplay/android-developer/answer/9845334?hl=en).
 3. Secure and back up a dedicated Android upload key. Sign the AAB with that key, enable Play App Signing and upload the first bundle in Play Console. [Play publishing edits](https://developers.google.com/android-publisher/edits) require an existing upload. Register the **Play app signing certificate** fingerprints in Firebase and the Google APIs that verify the installed app. Verify sign-in, push, maps, invitations and cross-platform transfers on the Play-delivered build.
-4. For iPhone, run `./apple/scripts/testflight.sh archive build-20` on the tagged commit with the signing team configured. Keep `manageAppVersionAndBuildNumber` false during export. Verify the app and Messages extension. Prepare a [TestFlight external group and public link](https://developer.apple.com/help/app-store-connect/test-a-beta-version/invite-external-testers/) with manual distribution.
+4. For iPhone, confirm the signing team and [TestFlight group settings](https://developer.apple.com/help/app-store-connect/test-a-beta-version/invite-external-testers/) before approving the upload.
 
 ## Recover from an interrupted release
 
