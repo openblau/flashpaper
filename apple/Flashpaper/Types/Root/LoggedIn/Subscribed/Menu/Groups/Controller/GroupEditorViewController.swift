@@ -12,6 +12,22 @@ private final class GroupEmojiField: UITextField {
     }
 }
 
+private final class SymbolOptionButton: UIButton {
+    private let explicitLabel: String
+    override var accessibilityLabel: String? {
+        get { explicitLabel }
+        set {}
+    }
+
+    init(label: String) {
+        explicitLabel = label
+        super.init(frame: .zero)
+        super.accessibilityLabel = label
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
 final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PHPickerViewControllerDelegate {
     private let group: CKRecord?
     private var recordID: CKRecord.ID? { group?.recordID }
@@ -174,8 +190,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
 
         stack.addArrangedSubview(heading("Symbols"))
         for (symbol, label) in GroupIcon.symbols {
-            let button = UIButton()
-            button.accessibilityLabel = label
+            let button = SymbolOptionButton(label: label)
             button.setImage(UIImage(systemName: symbol), for: .normal)
             button.setPreferredSymbolConfiguration(.init(pointSize: 21, weight: .semibold), forImageIn: .normal)
             button.layer.cornerRadius = 16

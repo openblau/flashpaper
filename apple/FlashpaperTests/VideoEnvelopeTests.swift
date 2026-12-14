@@ -7,7 +7,7 @@ import Foundation
 import Testing
 @testable import Flashpaper
 
-@Suite("Group video envelopes")
+@Suite("Group video envelopes", .timeLimit(.minutes(2)))
 struct VideoEnvelopeTests {
     private let group = CKRecord(recordType: .group, recordID: CKRecord.ID(
         recordName: "group", zoneID: CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
@@ -187,7 +187,7 @@ struct VideoEnvelopeTests {
 
 #if DEBUG && FLASHPAPER_CLOUDKIT_TESTS
 /// Opt in on a development device with iCloud. No group share, invitations or real media.
-@Suite("Private CloudKit video delivery")
+@Suite("Private CloudKit video delivery", .timeLimit(.minutes(2)))
 struct VideoCloudTests {
     @Test("Two independent downloads gate the asset and receipt cascade")
     func receiptRoundTrip() async throws {

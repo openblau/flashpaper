@@ -74,6 +74,7 @@ jobs:
             [.devices[][] | select(.name | startswith("iPhone"))] | last.udid')
           xcodebuild test -project apple/Flashpaper.xcodeproj -scheme Flashpaper \
             -destination "platform=iOS Simulator,id=$simulator" -configuration Debug \
+            -enableCodeCoverage NO -parallel-testing-enabled NO \
             -test-timeouts-enabled YES -default-test-execution-time-allowance 120
       - name: Verify release app and Messages extension
         run: ./apple/scripts/testflight.sh verify "$GITHUB_REF_NAME"
@@ -212,7 +213,7 @@ jobs:
           echo "Uploaded $GITHUB_REF_NAME to TestFlight. Check App Store Connect for processing." >> "$GITHUB_STEP_SUMMARY"
 
   play:
-    name: Google Play · ${{ needs.release.outputs.play }}
+    name: Upload to Google Play
     needs: [ready, release, android]
     if: contains(fromJSON('["sign","draft","release"]'), needs.release.outputs.play)
     runs-on: ubuntu-latest

@@ -17,12 +17,67 @@ import Metal
 import PencilKit
 import Synchronization
 import Testing
+
+private actor SimulatorSuiteGate {
+    static let shared = SimulatorSuiteGate()
+    private var locked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !locked {
+            locked = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+        } else {
+            locked = false
+        }
+    }
+}
+
+/// Serializes UIKit, CoreAnimation, Metal, Audio, and AVAssetWriter test suites across the
+/// single iOS Simulator scene so concurrent suites cannot starve the main actor or collide on
+/// shared windows/singletons on busy CI runners.
+nonisolated struct SimulatorExclusiveTrait: SuiteTrait, TestScoping {
+    var isRecursive: Bool { false }
+
+    @concurrent func provideScope(
+        for test: Test,
+        testCase: Test.Case?,
+        performing function: @concurrent @Sendable () async throws -> Void
+    ) async throws {
+        guard test.isSuite else {
+            try await function()
+            return
+        }
+        await SimulatorSuiteGate.shared.acquire()
+        do {
+            try await function()
+            await SimulatorSuiteGate.shared.release()
+        } catch {
+            await SimulatorSuiteGate.shared.release()
+            throw error
+        }
+    }
+}
+
+nonisolated extension Trait where Self == SimulatorExclusiveTrait {
+    static var simulatorExclusive: Self { Self() }
+}
 import UIKit
 @testable import Flashpaper
 
 // MARK: - Cryptography & Multi-Recipient Encryption
 
-@Suite("Public Key Cryptography")
+@Suite("Public Key Cryptography", .timeLimit(.minutes(2)))
 struct PublicKeyCryptographyTests {
     private let pki = PublicKeyCryptography()
 
@@ -146,7 +201,7 @@ struct PublicKeyCryptographyTests {
 
 // MARK: - Timestamps, EXIF, and QuickTime Metadata
 
-@Suite("Timestamps & Media Metadata")
+@Suite("Timestamps & Media Metadata", .timeLimit(.minutes(2)))
 struct TimestampAndMetadataTests {
     @Test func androidMovieReadsSenderPinAndRespectsLocationRedaction() async throws {
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
@@ -364,7 +419,7 @@ struct TimestampAndMetadataTests {
 
 // MARK: - CloudKit Sharing, Routing & Deduplication
 
-@Suite("CloudKit Routing & Sync")
+@Suite("CloudKit Routing & Sync", .timeLimit(.minutes(2)))
 struct CloudKitRoutingTests {
     @Test("Inbox downloads only unprocessed taps addressed to the current user")
     func selectiveInboxDownload() async throws {
@@ -526,7 +581,7 @@ struct CloudKitRoutingTests {
 
 // MARK: - Pending Send & Cancel Countdown State Machine
 
-@Suite("Pending Send State Machine")
+@Suite("Pending Send State Machine", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct PendingSendStateMachineTests {
     @Test("Cancel Send pops once, stays tappable on entry and survives an interrupted exit")
     @MainActor
@@ -675,7 +730,7 @@ struct PendingSendStateMachineTests {
     }
 }
 
-@Suite("Profile setup")
+@Suite("Profile setup", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 @MainActor
 struct ProfileSetupTests {
     @Test("Only offer profile setup for missing details, once per account")
@@ -804,7 +859,7 @@ struct ProfileSetupTests {
     }
 }
 
-@Suite("CloudKit Fresh Container & Onboarding Tests")
+@Suite("CloudKit Fresh Container & Onboarding Tests", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct CloudKitBootstrapAndOnboardingTests {
     @Test("The installed app, CloudKit and nearby discovery use the Flashpaper identity")
     func appIdentity() throws {
@@ -977,7 +1032,7 @@ struct CloudKitBootstrapAndOnboardingTests {
     }
 }
 
-@Suite("Playback cards", .serialized)
+@Suite("Playback cards", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct PlaybackCardTests {
     private let size = CGSize(width: 370, height: 660)
 
@@ -1804,7 +1859,7 @@ struct PlaybackCardTests {
     }
 }
 
-@Suite("Movie recording across camera changes")
+@Suite("Movie recording across camera changes", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct MovieRecordingTests {
     @Test("HEVC delivery budget preserves 1080p, frame rate and lower camera bitrates")
     func videoDeliveryBudget() throws {
@@ -2052,7 +2107,7 @@ private final class PreviewPlayer: NSObject, MusicPlaybackControlling {
     func endGeneratingPlaybackNotifications() {}
 }
 
-@Suite("Inviting to Flashpaper")
+@Suite("Inviting to Flashpaper", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 @MainActor
 struct GroupInvitationTests {
     @Test("A late share response cannot present over another screen or a closed menu")
@@ -2072,13 +2127,19 @@ struct GroupInvitationTests {
         window.isHidden = false
         let sheet = UIViewController()
         sheet.modalPresentationStyle = .pageSheet
-        await withCheckedContinuation { continuation in
-            menu.present(sheet, animated: false) { continuation.resume() }
+        menu.present(sheet, animated: false)
+        let presentDeadline = ContinuousClock.now + .seconds(5)
+        while menu.presentedViewController !== sheet && ContinuousClock.now < presentDeadline {
+            try await Task.sleep(for: .milliseconds(20))
         }
+        #expect(menu.presentedViewController === sheet)
         #expect(!menu.canPresentGroupShare)
-        await withCheckedContinuation { continuation in
-            sheet.dismiss(animated: false) { continuation.resume() }
+        sheet.dismiss(animated: false)
+        let dismissDeadline = ContinuousClock.now + .seconds(5)
+        while menu.presentedViewController != nil && ContinuousClock.now < dismissDeadline {
+            try await Task.sleep(for: .milliseconds(20))
         }
+        #expect(menu.presentedViewController == nil)
         #expect(menu.canPresentGroupShare)
         navigation.pushViewController(UIViewController(), animated: false)
         #expect(!menu.canPresentGroupShare)
@@ -2224,7 +2285,7 @@ struct GroupInvitationTests {
     }
 }
 
-@Suite("Camera group grid", .serialized)
+@Suite("Camera group grid", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 @MainActor
 struct CameraGroupGridTests {
     @Test("My Groups uses the same eight slots as each camera page")
@@ -2545,7 +2606,7 @@ struct CameraGroupGridTests {
     }
 }
 
-@Suite("Camera editing and switching", .serialized)
+@Suite("Camera editing and switching", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct CameraFlipAnimationTests {
     @Test("A stalled preview gets one automatic repair and a retry only if it is still blank")
     @MainActor
@@ -3503,7 +3564,7 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
     }
 }
 
-@Suite("Spotify and music provider selection", .serialized)
+@Suite("Spotify and music provider selection", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 @MainActor
 struct SpotifyTests {
     private let id = "11dFghVXANMlKmJXsNCbNl"
@@ -3916,7 +3977,7 @@ struct SpotifyTests {
     }
 }
 
-@Suite("Group icons")
+@Suite("Group icons", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct GroupIconTests {
     @Test(arguments: [false, true])
     func memberTilesFillRowsInOrderAndLeaveUnusedSlotsEmpty(thumbnail: Bool) throws {
@@ -4064,7 +4125,7 @@ struct GroupIconTests {
     }
 }
 
-@Suite("Tap-to-Pair Proximity Pairing")
+@Suite("Tap-to-Pair Proximity Pairing", .timeLimit(.minutes(2)))
 struct ProximityPairingTests {
     @Test("Apple and Android decrypt identical media chunks and reject expired, malformed and tampered frames")
     func mediaWireFormat() throws {
@@ -4371,7 +4432,7 @@ struct ProximityPairingTests {
     }
 }
 
-@Suite("Server Message Flush & Retention")
+@Suite("Server Message Flush & Retention", .timeLimit(.minutes(2)))
 struct ServerMessageFlushTests {
     @Test("MessageFlushWindow computes accurate 1-week, 1-month, 1-year, and all cutoffs")
     func flushWindowCutoffs() throws {
@@ -4484,7 +4545,7 @@ struct ServerMessageFlushTests {
     }
 }
 
-@Suite("Camera orientation & smooth multi-lens zoom")
+@Suite("Camera orientation & smooth multi-lens zoom", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct CameraOrientationAndZoomTests {
     #if !targetEnvironment(simulator)
     @Test("Front and rear connections use their own portrait angles after each switch",
@@ -5424,7 +5485,7 @@ func writeSyntheticPortraitMovie(to url: URL, metadata: [AVMetadataItem], portra
 
 // MARK: - Flashpaper launch
 
-@Suite("Flashpaper launch")
+@Suite("Flashpaper launch", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 @MainActor
 struct FlashpaperLaunchTests {
     @Test("The launch vibration runs through the fire and ends before the ember trail")

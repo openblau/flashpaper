@@ -11,7 +11,7 @@ import WeatherKit
 @testable import Flashpaper
 
 @MainActor
-@Suite("Group camera controls", .serialized)
+@Suite("Group camera controls", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct CaptureSensorTests {
     #if DEBUG && FLASHPAPER_WEATHER_TESTS
     @Test("The signed app can fetch the weather for an earlier capture hour")

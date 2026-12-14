@@ -11,7 +11,7 @@ import UIKit
 @testable import Flashpaper
 
 @MainActor
-@Suite("Flashpaper in Messages", .serialized)
+@Suite("Flashpaper in Messages", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct FlashMessageTests {
     @Test func embeddedExtension() throws {
         let plugins = try #require(Bundle.main.builtInPlugInsURL)
