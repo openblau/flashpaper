@@ -33,8 +33,6 @@ nonisolated internal enum L10n {
   internal static let bodyResetKeys = L10n.tr("Localizable", "body_reset_keys")
   /// Share local weather with all groups by default. Tap the cloud in the camera to turn it off for any group.
   internal static let bodyWeatherUse = L10n.tr("Localizable", "body_weather_use")
-  /// Deferred
-  internal static let deferred = L10n.tr("Localizable", "deferred")
   /// Failed to locate stored key.
   internal static let errorKeystoreFailedToLocateStoredKey = L10n.tr("Localizable", "error_keystore_failed_to_locate_stored_key")
   /// Keychain read failed: %@
@@ -49,8 +47,6 @@ nonisolated internal enum L10n {
   internal static func errorKeystoreUnexpectedDeletion(_ p1: String) -> String {
     return L10n.tr("Localizable", "error_keystore_unexpected_deletion", p1)
   }
-  /// No App Store receipt.
-  internal static let errorNoAppStoreReceipt = L10n.tr("Localizable", "error_no_app_store_receipt")
   /// Failed
   internal static let failed = L10n.tr("Localizable", "failed")
   /// Key representation contains %d bytes.
@@ -117,12 +113,6 @@ nonisolated internal enum L10n {
   }
   /// Prompt Authorization
   internal static let promptAuthorization = L10n.tr("Localizable", "prompt_authorization")
-  /// Purchased
-  internal static let purchased = L10n.tr("Localizable", "purchased")
-  /// Purchasing
-  internal static let purchasing = L10n.tr("Localizable", "purchasing")
-  /// Restored
-  internal static let restored = L10n.tr("Localizable", "restored")
   /// To finish, allow location access for Flashpaper in iOS Settings.
   internal static let sensorLocationSettings = L10n.tr("Localizable", "sensor_location_settings")
   /// To finish, allow Motion & Fitness access for Flashpaper in iOS Settings.

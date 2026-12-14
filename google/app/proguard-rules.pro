@@ -40,7 +40,7 @@
 
 # ---------------------------------------------------------------------------
 # Third-Party Warning Suppressions
-# (Firebase, Media3, Maps, Nearby, UWB, Credentials, Play Billing, CameraX, and
+# (Firebase, Media3, Maps, Nearby, UWB, Credentials, CameraX, and
 # kotlinx-serialization ship their own consumer ProGuard rules; BouncyCastle
 # lightweight primitives are traced directly by R8 without JCE reflection.)
 # ---------------------------------------------------------------------------

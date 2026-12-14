@@ -38,10 +38,7 @@ fun interface FcmDeviceTokenRegistrar {
 /**
  * Single wiring entrypoint for `:app` assembling every `:core:cloud` repository,
  * reactive lifecycle observer, direct Firestore FCM device token registration,
- * reachability offline alert, and on-device Play Billing client.
- *
- * Talks directly to Google Drive, Firebase Auth, Firestore, FCM, and Google Play
- * Billing with zero intermediate API server (matching Apple CloudKit's architecture).
+ * and offline alerts.
  * Works out of the box BOTH with full Firebase/GCP credentials (`google-services.json`) AND
  * in local/demo/emulator mode when Firebase is absent.
  */
@@ -51,7 +48,6 @@ class FlashpaperCloudContainer(
     sensorPreferencesStore: GroupCapturePreferencesStore? = null,
     secretKeyStore: SecretKeyStore = AndroidKeyStoreSecretKeyStore(context),
     isAppInForeground: () -> Boolean = { true },
-    enableBillingLocalFallback: Boolean = true,
     private val fcmTokenRegistrar: FcmDeviceTokenRegistrar? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     sharedHttpClient: OkHttpClient? = null,
@@ -149,13 +145,6 @@ class FlashpaperCloudContainer(
     ).also {
         messageRepositoryRef = it
     }
-
-    val billingRepository: PlayBillingRepository = PlayBillingRepository(
-        dataStore = dataStore,
-        context = appContext,
-        enableLocalFallback = enableBillingLocalFallback,
-        scope = scope,
-    )
 
     val reachabilityMonitor: NetworkReachabilityMonitor = NetworkReachabilityMonitor(
         context = appContext,
@@ -270,7 +259,6 @@ class FlashpaperCloudContainer(
     fun close() {
         CloudPushBridge.unregister(pushDelegate)
         reachabilityMonitor.stop()
-        billingRepository.release()
         scope.cancel()
     }
 

@@ -315,6 +315,15 @@ fun openExternalUrl(context: Context, url: String): Boolean = runCatching {
     true
 }.getOrDefault(false)
 
+/** The user chooses the sending account and reviews the request before sending. */
+internal fun openAccountDeletionEmail(context: Context): Boolean = runCatching {
+    val subject = Uri.encode("Delete my Flashpaper account and associated data")
+    val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:im@joeblau.com?subject=$subject"))
+    if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    context.startActivity(intent)
+    true
+}.getOrDefault(false)
+
 /**
  * Presents the standard Android Sharesheet for plain text invitations.
  */

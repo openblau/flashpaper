@@ -15,13 +15,11 @@
     <string name="body_notifications_use">Get notified when a friend sends you a photo or video.</string>
     <string name="body_reset_keys">Type "RESET KEYS" to reset public and private keys</string>
 
-    <!-- Billing & KeyStore States -->
-    <string name="deferred">Deferred</string>
+    <!-- KeyStore States -->
     <string name="error_keystore_failed_to_locate_stored_key">Failed to locate stored key.</string>
     <string name="error_keystore_keychain_read_failed">Keystore read failed: %1$s</string>
     <string name="error_keystore_unable_to_store">Unable to store item: %1$s</string>
     <string name="error_keystore_unexpected_deletion">Unexpected deletion error: %1$s</string>
-    <string name="error_no_play_receipt">No Google Play purchase token.</string>
     <string name="failed">Failed</string>
     <string name="key_byte_count">Key representation contains %1$d bytes.</string>
 
@@ -56,13 +54,10 @@
     <string name="onboarding_weather">Share the\nweather.</string>
     <string name="onboarding_weather_ready">Set Up Weather</string>
 
-    <!-- Notifications & Billing -->
+    <!-- Notifications -->
     <string name="photo_from">Photo from %1$s</string>
     <string name="video_from">Video from %1$s</string>
     <string name="prompt_authorization">Prompt Authorization</string>
-    <string name="purchased">Purchased</string>
-    <string name="purchasing">Purchasing</string>
-    <string name="restored">Restored</string>
     <string name="sensor_location_settings">To finish, allow location access for Flashpaper in Android Settings.</string>
     <string name="sensor_motion_settings">To finish, allow Physical Activity access for Flashpaper in Android Settings.</string>
 

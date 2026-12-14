@@ -12,7 +12,6 @@ import UserNotifications
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
-    private var storeKitListenerTask: Task<Void, Never>?
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         bootstrap()
@@ -23,11 +22,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             Current.cloudKitUserSubject.send(record)
         }
 
-        // StoreKit 2 transaction observer
+        // Notifications
         if !ProcessInfo.processInfo.isRunningUnitTests {
-            storeKitListenerTask = startStoreKitTransactionListener()
-
-            // Notifications
             PeerPush.shared.configure()
             UIApplication.shared.registerForRemoteNotifications()
             UNUserNotificationCenter.current().delegate = self

@@ -22,7 +22,6 @@ import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
-import com.joeblau.flashpaper.core.model.SubscriptionStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -902,12 +901,12 @@ class CloudSyncAndFlushTest {
     }
 
     // =========================================================================
-    // 5. Offline Round-Trips: Auth, User, Groups, Billing, Prefs, Reachability,
+    // 5. Offline Round-Trips: Auth, User, Groups, Prefs, Reachability,
     //    InboxRefreshCoordinator, ProcessedMessageStore, Direct Invites & FCM
     // =========================================================================
 
     @Test
-    fun offlineRepositoriesRoundTripAuthUserGroupsBillingPreferencesAndReachability() = runBlocking {
+    fun offlineRepositoriesRoundTripAuthUserGroupsPreferencesAndReachability() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val ds = createDataStore(scope)
@@ -976,14 +975,6 @@ class CloudSyncAndFlushTest {
             // Delete group
             assertTrue(groupRepo.deleteGroup(g2.id).isSuccess)
             assertEquals(listOf(g1.id), groupRepo.groups.value.map { it.id })
-
-            // Billing offline fallback
-            val billing = PlayBillingRepository(dataStore = ds, enableLocalFallback = true, scope = scope)
-            val refreshedSub = billing.refreshEntitlements()
-            assertEquals(SubscriptionStatus.ACTIVE, refreshedSub.status)
-            val purchasedSub = billing.launchPurchase(Constants.SUBSCRIPTION_MONTHLY_ID).getOrThrow()
-            assertEquals(SubscriptionStatus.ACTIVE, purchasedSub.status)
-            assertEquals(Constants.SUBSCRIPTION_MONTHLY_ID, purchasedSub.productId)
 
             // Preferences
             val prefs = DataStoreAppPreferencesRepository(dataStore = ds, scope = scope)

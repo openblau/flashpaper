@@ -100,13 +100,6 @@ interface PkiRepository {
     suspend fun keyByteCount(): Int
 }
 
-interface BillingRepository {
-    val subscriptionState: StateFlow<SubscriptionState>
-    suspend fun refreshEntitlements(): SubscriptionState
-    suspend fun restorePurchases(): Result<SubscriptionState>
-    suspend fun launchPurchase(productId: String): Result<SubscriptionState>
-}
-
 interface SavedTapRepository {
     suspend fun save(source: File): Result<File>
     suspend fun contains(source: File): Boolean

@@ -54,6 +54,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:host="flashpaper.joeblau.com"
+                    android:path="/"
                     android:scheme="https" />
             </intent-filter>
 

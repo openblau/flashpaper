@@ -13,7 +13,7 @@ Native Kotlin + Jetpack Compose Android client and Google Cloud backend for Flas
 | `minSdk` / `targetSdk` / `compileSdk` | `29` (Android 10) / `36` (Android 16) / `36` |
 | Jetpack Compose BOM | `2025.05.00` (Material 3, Navigation Compose `2.9.0`) |
 | CameraX / Media3 | `1.4.2` / `1.6.1` |
-| Firebase BOM / Play Billing | `33.14.0` / `8.3.0` |
+| Firebase BOM | `33.14.0` |
 | Cloud Function Runtime | Node.js `>= 22` + TypeScript (two Firestore triggers and an authenticated HTTPS endpoint for paired phones) |
 | Firebase Deployment | `firebase deploy` (Firestore rules/indexes, Storage rules, push trigger, static `assetlinks.json` Hosting) |
 
@@ -91,8 +91,8 @@ flowchart TD
 | `:core:camera` | `FlashCameraController` (CameraX + Camera2 focal-length presets, 1080p 9:16 5 Mbps persistent video recording with mid-recording flip, 10s cap, zero LED flash, continuous AF/AE), `ZoomMath`, `RecordingMeterBar`, and `MediaOverlayCompositor`. |
 | `:core:editor` | Non-focusing `DrawingCanvasView` (Pen, Marker, Highlighter, Eraser, 10 light-mode swatches, undo/redo), `TextOverlayCanvas` (44sp / 36sp ExtraBold, drag/pinch/rotate, suppressed copy/paste toolbar), and `CameraEditorBar`. |
 | `:core:pairing` | `ProximityPairingCoordinator` (Google Nearby Connections UKEY2 + Jetpack UWB ranging), `FlashpaperNfcHceService` (ISO 7816-4 AID `F0464C4153485041504552`), and ZXing QR fallback. |
-| `:core:cloud` | `FlashpaperCloudContainer`, `GoogleAuthRepository`, `CloudUserRepository`, `CloudPkiRepository`, `CloudGroupRepository`, `CloudMessageRepository`, `FlashpaperMessagingService`, `NotificationHelper`, `PlayBillingRepository`, and `NetworkReachabilityMonitor`. |
-| `:feature:auth` | `RootStateMachine`, `LoggedInBootstrapCoordinator`, `OnboardingScreen` + `OnboardingPhotoStack`, `LoggedOutScreen`, `ProfileSetupSheet` (`AvatarCompressor` 256×256 ≤ 32 KiB), and `SubscriptionPaywallScreen`. |
+| `:core:cloud` | `FlashpaperCloudContainer`, `GoogleAuthRepository`, `CloudUserRepository`, `CloudPkiRepository`, `CloudGroupRepository`, `CloudMessageRepository`, `FlashpaperMessagingService`, `NotificationHelper`, and `NetworkReachabilityMonitor`. |
+| `:feature:auth` | `RootStateMachine`, `LoggedInBootstrapCoordinator`, `OnboardingScreen` + `OnboardingPhotoStack`, `LoggedOutScreen`, and `ProfileSetupSheet` (`AvatarCompressor` 256×256 ≤ 32 KiB). |
 | `:feature:camera` | `CameraScreen`, `CameraViewModel`, `CaptureFlightOverlay` (300ms parabolic arc), `CancelSendController` (3s undo), `GroupSensorControlsOverlay`, and `CameraGroupPagerGrid` (4×2 = 8 slots/page). |
 | `:feature:playback` | `PlaybackScreen`, `PlaybackViewModel`, 3D `PlaybackCardStack`, gapless `PlayerLooperView` (Media3 ExoPlayer), `PlaybackMapOverlay` (Google Maps 15-level zoom, 3D glass tilt slider, `PrivacyMosaicView`), `ContextualGlassFooter`, and `MediaStoreExporter`. |
 | `:feature:groups` | `MyGroupsScreen` (drag-to-reorder pages), `GroupEditorScreen`, `GroupShareSheet`, `ProximityPairingScreen`, `ContactSearchScreen`, and `GroupMemberGrid`. |
@@ -114,7 +114,7 @@ flowchart TD
 | Drawing & Text | PencilKit (`PKCanvasView`) + `TextOverlayView` | `DrawingCanvasView` (offscreen Compose ink layer) + `TextOverlayCanvas` |
 | Identity & Auth | Sign in with Apple / iCloud Account (`CKContainer`) | Android Credential Manager (Google Sign-In) + Firebase Auth + Firebase App Check (Play Integrity) |
 | Cloud database and files | CloudKit private and shared databases with CKAsset | Personal Google Drive stores files. Firestore coordinates shared groups, public keys and delivery. |
-| Push & Subscriptions | `CKDatabaseSubscription` + APNs | [Paired phone FCM](docs/paired-notifications.md) plus Firestore group triggers and `FlashpaperMessagingService` |
+| Push notifications | `CKDatabaseSubscription` + APNs | [Paired phone FCM](docs/paired-notifications.md) plus Firestore group triggers and `FlashpaperMessagingService` |
 | Scheduled Auto-Flush | Client & CloudKit 6-hour sweep | Client-side 6-hour throttled sweep in `CloudMessageRepository` (matching Apple's CloudKit sweep) |
 | Key Storage | Keychain (`kSecAttrAccessibleAfterFirstUnlock`) | Android Keystore AES-256-GCM master key (StrongBox → TEE) + private wrapped prefs (excluded from Auto Backup) |
 | Sensors & Weather | CoreMotion + CoreLocation + WeatherKit | Activity Recognition API + `FusedLocationProviderClient` + direct Google Maps Platform Weather API (Android-restricted API key, `v1/<row>/<col>`) |
@@ -122,7 +122,7 @@ flowchart TD
 | Music Sync | MusicKit (Apple Music) + Spotify iOS SDK / PKCE | YouTube Music (`NotificationListenerService` + `MediaSessionManager` + oEmbed) + Spotify PKCE / App Remote / Web API / oEmbed |
 | Tap to Pair | Nearby Connections with Share Group and Join Group. | Nearby Connections with the same group invitation protocol. |
 | Messaging Extension | iMessage App Extension (`FlashpaperMessages.appex`) | Zero-auth `FlashMessagesActivity` (`ACTION_GET_CONTENT`/`PICK`, `ACTION_SEND`, App Links, `FlashMessagesFileProvider`) |
-| Subscriptions | StoreKit 2 | Google Play Billing Library `8.3.0` (direct on-device `BillingClient` entitlement queries & acknowledgement) |
+| Access | Free | Free |
 | Privacy & Release | `PrivacyInfo.xcprivacy` + `testflight.sh` (IPA) | [PLAY_DATA_SAFETY.md](docs/PLAY_DATA_SAFETY.md) + `backup_rules.xml` / `data_extraction_rules.xml` + `play-release.sh` (AAB) |
 
 ---
@@ -231,7 +231,7 @@ In **My Groups**, open the group and choose **Tap to Pair Nearby**. The recipien
 
 ## Firebase & Google Cloud Deployment (Zero-API-Server Architecture)
 
-Enable the Google Drive API for the Google Cloud project that owns the Android OAuth client. The app uses Android Credential Manager for sign-in and Google Identity Services for separate Drive authorization. Configure the OAuth consent screen for `drive.appdata` and `drive.file`. The project also uses Firebase Authentication, Firestore, FCM, Google Maps Platform Weather and Play Billing.
+Enable the Google Drive API for the Google Cloud project that owns the Android OAuth client. The app uses Android Credential Manager for sign-in and Google Identity Services for separate Drive authorization. Configure the OAuth consent screen for `drive.appdata` and `drive.file`. The project also uses Firebase Authentication, Firestore, FCM, and Google Maps Platform Weather.
 
 The **only** cloud code in [google/cloud/](cloud) is:
 1. Security rules (`firestore.rules`, `firestore.indexes.json`, `storage.rules`) enforcing anti-spoofing ownership, group membership ACLs, direct `invites/{token}` acceptance, and video-flush protection.
@@ -303,7 +303,6 @@ Configure local development overrides in `google/local.properties` (git-ignored)
 | `MAPS_API_KEY` | `gradle.properties` / `local.properties` → `manifestPlaceholders["MAPS_API_KEY"]` | Maps SDK for Android key. Restrict in Google Cloud Console to **Android apps** (`com.joeblau.flashpaper` + release/debug SHA-1 fingerprints) and limit to **Maps SDK for Android**. |
 | `WEATHER_API_KEY` | `gradle.properties` / `local.properties` → `BuildConfig.WEATHER_API_KEY` | Google Maps Platform Weather API key called directly from `GoogleWeatherClient`. Restrict in Google Cloud Console to **Android apps** (`com.joeblau.flashpaper` + release/debug SHA-1 fingerprints) and limit to **Weather API**; gracefully falls back to `null` when blank or offline. |
 | `google/app/google-services.json` | Firebase Console → Android app `com.joeblau.flashpaper` (and `.debug`) | Configures Firebase Auth, Cloud Firestore, Cloud Storage, FCM, and App Check (Play Integrity). When absent in local/demo builds, `FlashpaperCloudContainer` gracefully runs with offline/in-memory repositories. |
-| Google Play Billing | Play Console Monetize → Subscriptions | Create subscription product IDs `com.joeblau.flashpaper.subscription.annual` and `com.joeblau.flashpaper.subscription.monthly`. `PlayBillingRepository` queries entitlements and acknowledges purchases directly via on-device Google Play `BillingClient` (matching Apple StoreKit 2, zero billing backend required). |
 | Release signing keystore | Protected signing environment | Run `./google/scripts/play-release.sh sign build-N` from the repository root with the dedicated Play upload key. See the [signing inputs](../docs/mobile-beta.md). |
 
 Example `google/local.properties` snippet:
@@ -334,4 +333,4 @@ See the [shared beta checklist](../docs/mobile-beta.md) for signing and Play Ope
 ## Privacy, Compliance & Hardware QA Docs
 
 - [docs/PLAY_DATA_SAFETY.md](docs/PLAY_DATA_SAFETY.md) — Exact 1:1 Android equivalent of `PrivacyInfo.xcprivacy`, Google Play Console Data Safety declarations, runtime permission justifications for Play review, and Auto Backup / D2D exclusion rules.
-- [docs/HARDWARE_PARITY_CHECKLIST.md](docs/HARDWARE_PARITY_CHECKLIST.md) — Exhaustive physical device QA matrix across Pixel, Samsung, and non-UWB / legacy API 29–32 Android hardware covering all 17 haptic cues, GPU burn shaders, 9-stem spatial audio, CameraX, `CaptureFlight`, editor, sensors, music, Google Maps, UWB/NFC/QR pairing, Saved Taps Edit Mode, Play Billing, and Google Messages companion flows.
+- [docs/HARDWARE_PARITY_CHECKLIST.md](docs/HARDWARE_PARITY_CHECKLIST.md) — Exhaustive physical device QA matrix across Pixel, Samsung, and non-UWB / legacy API 29–32 Android hardware covering all 17 haptic cues, GPU burn shaders, 9-stem spatial audio, CameraX, `CaptureFlight`, editor, sensors, music, Google Maps, UWB/NFC/QR pairing, Saved Taps Edit Mode, and Google Messages companion flows.

@@ -339,24 +339,6 @@ sealed interface AuthState {
 }
 
 @Serializable
-enum class SubscriptionStatus {
-    UNKNOWN,
-    ACTIVE,
-    EXPIRED,
-    PURCHASING,
-    DEFERRED,
-    FAILED,
-}
-
-@Serializable
-data class SubscriptionState(
-    val status: SubscriptionStatus = SubscriptionStatus.ACTIVE,
-    val productId: String? = null,
-    val formattedPrice: String = "$4.99/year",
-    val expiryEpochMs: Long? = null,
-)
-
-@Serializable
 enum class CameraEditorTool {
     NONE,
     TEXT,

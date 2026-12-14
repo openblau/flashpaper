@@ -13,6 +13,8 @@ The [Mobile beta workflow](../.github/workflows/mobile-beta.yml) tests iPhone an
 
 Each deployment restores its own encrypted archive from the same workflow run and checks the SHA-256 digest before signing. The uploads run independently. Check both consoles for acceptance before announcing the beta. The workflow leaves production, tester limits, availability and the store listing unchanged.
 
+Flashpaper is free on both platforms. Android open testing uses the same release build as production. The upload script checks that the merged manifest contains no Play Billing permission.
+
 ## Run manually or retry one platform
 
 Choose **Actions → Mobile beta → Run workflow** and select a release tag. The manual defaults run verification only. Select **Upload to TestFlight** for Apple delivery. Choose a Play action independently.

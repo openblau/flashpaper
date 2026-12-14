@@ -41,6 +41,10 @@ bundle_aab() {
     echo "Unexpected Android release manifest. Expected com.joeblau.flashpaper $version_name ($version_code)." >&2
     exit 1
   fi
+  if grep -Fq 'android:name="com.android.vending.BILLING"' "$manifest"; then
+    echo "Flashpaper is free. Remove the Play Billing permission before uploading." >&2
+    exit 1
+  fi
   unzip -tq "$aab_src" >/dev/null
   cp "$aab_src" "$aab_dst"
   echo "Verified AAB written to $aab_dst (versionName=$version_name, versionCode=$version_code)"

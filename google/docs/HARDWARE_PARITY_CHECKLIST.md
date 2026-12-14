@@ -1,8 +1,8 @@
 # Flashpaper Android — Physical Device Hardware Parity QA Checklist
 
 > **Tracking Issue**: `#75` (Physical Hardware Parity Verification) & `#77` (Saved Taps Edit Mode)  
-> **Scope**: Release-gate manual verification on real Android hardware confirming 1:1 sensory, camera, GPU, audio, sensor, pairing, billing, and messaging parity with iOS Flashpaper.  
-> **Rule**: Emulators cannot sign off hardware haptics, Camera2 multi-lens switchovers, active-mic vibration, UWB ranging, NFC HCE, Spotify App Remote, or Play Billing flows. Every release candidate must pass on the physical device matrix below.
+> **Scope**: Release-gate manual verification on real Android hardware confirming 1:1 sensory, camera, GPU, audio, sensor, pairing, and messaging parity with iOS Flashpaper.
+> **Rule**: Emulators cannot sign off hardware haptics, Camera2 multi-lens switchovers, active-mic vibration, UWB ranging, NFC HCE, or Spotify App Remote. Every release candidate must pass on the physical device matrix below.
 
 ---
 
@@ -11,7 +11,7 @@
 | Device Slot | Representative Hardware | OS / API Level | Key Hardware Paths Exercised |
 | --- | --- | --- | --- |
 | **D1 — Pixel Flagship** | Pixel 8 Pro / Pixel 9 Pro | Android 14–16 (API 34–36) | StrongBox Keystore, AGSL `RuntimeShader`, rich `VibrationEffect.Composition` (all 8 primitives), Android Spatializer, multi-lens `0.5x`/`1x`/`2x`/`5x` Camera2 switchovers, Jetpack UWB + NFC HCE, Google Messages RCS. |
-| **D2 — Samsung Flagship** | Galaxy S24 Ultra / S25 Ultra | Android 14–15 (API 34–35, One UI) | Samsung linear resonant motor fallback/primitive fidelity, One UI Camera2 logical multi-camera zoom & persistent flip behavior, Knox/TEE Keystore, UWB + NFC antenna positioning, Play Billing, Google Messages / Samsung Messages intent pickers. |
+| **D2 — Samsung Flagship** | Galaxy S24 Ultra / S25 Ultra | Android 14–15 (API 34–35, One UI) | Samsung linear resonant motor fallback/primitive fidelity, One UI Camera2 logical multi-camera zoom & persistent flip behavior, Knox/TEE Keystore, UWB + NFC antenna positioning, Google Messages / Samsung Messages intent pickers. |
 | **D3 — Non-UWB / Legacy API 29–32** | Pixel 6a / Pixel 7a (non-UWB) **and/or** Android 10–12 (API 29–32) device | Android 10–12 (API 29–32) + non-UWB API 33+ | **OpenGL ES 3.0** (`FlashpaperGlRenderer`) burn shader & 156 instanced embers + Canvas fallback, `createOneShot`/`createWaveform` haptic fallback, non-UWB **NFC HCE + QR + Nearby manual invite** fallback, `AudioAttributes` API 29–32 vibration path. |
 | **D4 — Peer Device(s)** | Second signed-in Android phone (+ optional iOS Flashpaper device) | Android 13–15 (and iOS 26 optional) | Two-device E2EE photo/video delivery, `VideoEnvelope` v1 multi-recipient cleanup, UWB/NFC/QR Tap-to-Pair, FCM push notifications, cross-platform Apple Flash link (`https://flashpaper.joeblau.com/#flash/1/<UUID>`) & EXIF/QuickTime metadata parity. |
 
@@ -19,7 +19,7 @@
 
 - [ ] Release-signed or staging-signed APK/AAB installed with real `MAPS_API_KEY`, Android-restricted `WEATHER_API_KEY`, `SPOTIFY_CLIENT_ID`, and `google-services.json` (with Firestore/Storage rules, the Firestore-to-FCM push trigger `google/cloud/functions/src/index.ts`, and static `assetlinks.json` Hosting deployed via `firebase deploy`).
 - [ ] App Links verified on test devices (`adb shell pm get-app-links com.joeblau.flashpaper` reports `flashpaper.app: verified`).
-- [ ] Two Google test accounts configured (one added to **Play Console → License Testing** for Billing checks).
+- [ ] Two Google test accounts configured.
 - [ ] Wired or Bluetooth headphones on hand for 3D binaural spatial audio inspection.
 - [ ] YouTube Music and Spotify apps installed on D1/D2; one device also tested *without* Spotify installed for Chrome Custom Tabs PKCE fallback.
 
@@ -169,10 +169,10 @@ All 9 bundled mono stems (`Strike`, `Fuse`, `Flame`, `FlameLeft`, `FlameRight`, 
 
 ---
 
-## 13. Auth, E2EE Cloud Sync, Notifications & Google Play Billing (`:feature:auth`, `:core:cloud`, `:feature:menu`)
+## 13. Auth, E2EE Cloud Sync and Notifications (`:feature:auth`, `:core:cloud`, `:feature:menu`)
 
 - [ ] `CLD-01` **Credential Manager Sign-In & Onboarding Flow**: Install fresh on D1; step through `GOOGLE_ACCOUNT → CAMERA → MICROPHONE → NOTIFICATIONS → LOCATION → MOTION → WEATHER` (observing parallax `OnboardingPhotoStack`), complete `ProfileSetupSheet` (pick high-res avatar → verify compressed ≤ `256×256` & ≤ `32 KiB`). **Pass**: `LoggedInBootstrapCoordinator` finishes PKI → Groups → Inbox → Auto-Flush cleanly.
-- [ ] `CLD-02` **Google Play Billing 7.x Direct On-Device Purchase & Restore**: Using a Play License Tester account, open `SubscriptionPaywallScreen`, purchase `com.joeblau.flashpaper.subscription.annual` (and test `monthly`), verify on-device Google Play `BillingClient` acknowledges the purchase and unlocks entitlement immediately (zero billing API server, matching StoreKit 2). Reinstall app and tap **Restore Purchases**. **Pass**: Entitlement unlocks immediately and restores cleanly across reinstalls.
+- [ ] `CLD-02` **Free access**. Complete onboarding with a new Google account, open the camera and relaunch the app. Repeat with offline Demo Mode. Both sessions should reach the camera without a purchase or subscription prompt.
 - [ ] `CLD-03` **Shared `VideoEnvelope` v1 Delivery & Client Collective Cleanup**: Create a 3-member writable group (D1, D2, D4). Send a 10s video from D1. **Pass**: Single ciphertext uploaded directly to Cloud Storage (`groups/{groupId}/videoEnvelopes/{envelopeId}.bin`) + Firestore manifest; after D2 downloads and writes its receipt to `groups/{groupId}/videoReceipts/{receiptId}`, envelope remains for D4; once D4 downloads and writes its receipt, client-side collective cleanup deletes the Firestore envelope, its receipts, and the Cloud Storage blob (matching Apple's `CKContainer+Messages.swift`).
 - [ ] `CLD-04` **FCM Silent Push (Firestore Trigger), Channels & Offline Alert**: Background D2 and send a photo + video from D1. **Pass**: The Firestore `onDocumentCreated` Cloud Function (`google/cloud/functions/src/index.ts`) sends a silent FCM push to `users/{uid}/devices/{sha256(token)}`; `InboxRefreshCoordinator` coalesces the sync and posts localized notifications (`Photo from <Name>` / `Video from <Name>` / `<N> New Taps`) on channel `flashpaper_taps`; tapping notification opens Playback directly. Enable Airplane Mode while attempting send → 2-second delayed *"No Connectivity"* alert fires on `flashpaper_sync`.
 - [ ] `CLD-05` **Manual Flush, 6-Hour Auto-Flush & `RESET KEYS`**: Trigger **Menu → Flush Undownloaded** with both pending photos and an undownloaded `VideoEnvelope` v1. **Pass**: Non-video photos within window are flushed; `VideoEnvelope`, `VideoReceipt`, and legacy `movie-*` records remain intact. Navigate to **Menu → Reset Keys**, verify submit button stays disabled until exact `"RESET KEYS"` is typed, then confirm key rotation succeeds.

@@ -132,7 +132,7 @@ jobs:
       - name: Test Google Play publishing without credentials
         run: node --test scripts/publish-play.test.mjs
       - name: Run Android unit tests
-        run: ./gradlew testDebugUnitTest
+        run: ./gradlew testDebugUnitTest :app:testReleaseUnitTest
       - name: Verify release bundle
         env:
           MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}

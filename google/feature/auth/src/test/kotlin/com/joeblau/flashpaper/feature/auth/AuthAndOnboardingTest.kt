@@ -1,9 +1,7 @@
 package com.joeblau.flashpaper.feature.auth
 
 import com.joeblau.flashpaper.core.model.AuthState
-import com.joeblau.flashpaper.core.model.BillingRepository
 import com.joeblau.flashpaper.core.model.CaptureMediaType
-import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.GroupIconSpec
@@ -12,8 +10,6 @@ import com.joeblau.flashpaper.core.model.InboxTap
 import com.joeblau.flashpaper.core.model.MessageRepository
 import com.joeblau.flashpaper.core.model.PkiRepository
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
-import com.joeblau.flashpaper.core.model.SubscriptionState
-import com.joeblau.flashpaper.core.model.SubscriptionStatus
 import com.joeblau.flashpaper.core.sensors.SensorAccess
 import com.joeblau.flashpaper.core.sensors.SensorSharingPrompt
 import kotlinx.coroutines.flow.Flow
@@ -51,7 +47,6 @@ class AuthAndOnboardingTest {
             resolveRootDestination(
                 authState = AuthState.Loading,
                 onboardingCompleted = false,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.ACTIVE),
                 hasSeenOnboarding = false,
             ),
         )
@@ -60,7 +55,6 @@ class AuthAndOnboardingTest {
             resolveRootDestination(
                 authState = AuthState.Loading,
                 onboardingCompleted = true,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.EXPIRED),
                 hasSeenOnboarding = true,
             ),
         )
@@ -73,7 +67,6 @@ class AuthAndOnboardingTest {
             resolveRootDestination(
                 authState = AuthState.SignedOut,
                 onboardingCompleted = false,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.ACTIVE),
                 hasSeenOnboarding = false,
             ),
         )
@@ -82,7 +75,6 @@ class AuthAndOnboardingTest {
             resolveRootDestination(
                 authState = AuthState.SignedIn(testUser, needsProfileSetup = true),
                 onboardingCompleted = false,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.EXPIRED),
                 hasSeenOnboarding = false,
             ),
         )
@@ -95,7 +87,6 @@ class AuthAndOnboardingTest {
             resolveRootDestination(
                 authState = AuthState.SignedOut,
                 onboardingCompleted = true,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.ACTIVE),
                 hasSeenOnboarding = true,
             ),
         )
@@ -104,7 +95,6 @@ class AuthAndOnboardingTest {
             resolveRootDestination(
                 authState = AuthState.SignedOut,
                 onboardingCompleted = true,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.ACTIVE),
                 hasSeenOnboarding = false,
             ),
         )
@@ -113,79 +103,23 @@ class AuthAndOnboardingTest {
             resolveRootDestination(
                 authState = AuthState.SignedOut,
                 onboardingCompleted = false,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.ACTIVE),
                 hasSeenOnboarding = true,
             ),
         )
     }
 
     @Test
-    fun `resolveRootDestination prioritizes PROFILE_SETUP over PAYWALL and MAIN_CAMERA`() {
-        assertEquals(
-            RootDestination.PROFILE_SETUP,
-            resolveRootDestination(
-                authState = AuthState.SignedIn(testUser, needsProfileSetup = true),
-                onboardingCompleted = true,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.EXPIRED),
-                hasSeenOnboarding = true,
-            ),
-        )
-        assertEquals(
-            RootDestination.PROFILE_SETUP,
-            resolveRootDestination(
-                authState = AuthState.SignedIn(testUser, needsProfileSetup = true),
-                onboardingCompleted = true,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.ACTIVE),
-                hasSeenOnboarding = true,
-            ),
-        )
-    }
-
-    @Test
-    fun `resolveRootDestination handles all SubscriptionStatus values and paywall flag`() {
+    fun `signed in users go straight from profile setup to the camera`() {
         val signedIn = AuthState.SignedIn(testUser, needsProfileSetup = false)
-
-        // ACTIVE and UNKNOWN never block camera.
+        assertEquals(
+            RootDestination.PROFILE_SETUP,
+            resolveRootDestination(signedIn.copy(needsProfileSetup = true), onboardingCompleted = true),
+        )
+        assertEquals(RootDestination.MAIN_CAMERA, resolveRootDestination(signedIn, onboardingCompleted = true))
         assertEquals(
             RootDestination.MAIN_CAMERA,
-            resolveRootDestination(signedIn, true, SubscriptionState(status = SubscriptionStatus.ACTIVE), true),
+            resolveRootDestination(signedIn, onboardingCompleted = false, hasSeenOnboarding = true),
         )
-        assertEquals(
-            RootDestination.MAIN_CAMERA,
-            resolveRootDestination(signedIn, true, SubscriptionState(status = SubscriptionStatus.UNKNOWN), true),
-        )
-
-        // Unentitled states route to PAYWALL when paywallEnabled = true.
-        val paywallStatuses = listOf(
-            SubscriptionStatus.EXPIRED,
-            SubscriptionStatus.PURCHASING,
-            SubscriptionStatus.DEFERRED,
-            SubscriptionStatus.FAILED,
-        )
-        for (status in paywallStatuses) {
-            assertEquals(
-                "Expected PAYWALL for $status when paywallEnabled=true",
-                RootDestination.PAYWALL,
-                resolveRootDestination(
-                    authState = signedIn,
-                    onboardingCompleted = true,
-                    subscriptionState = SubscriptionState(status = status),
-                    hasSeenOnboarding = true,
-                    paywallEnabled = true,
-                ),
-            )
-            assertEquals(
-                "Expected MAIN_CAMERA for $status when paywallEnabled=false (ungated Apple parity)",
-                RootDestination.MAIN_CAMERA,
-                resolveRootDestination(
-                    authState = signedIn,
-                    onboardingCompleted = true,
-                    subscriptionState = SubscriptionState(status = status),
-                    hasSeenOnboarding = true,
-                    paywallEnabled = false,
-                ),
-            )
-        }
     }
 
     @Test
@@ -242,7 +176,6 @@ class AuthAndOnboardingTest {
             pkiRepository = FakePkiRepository(events),
             groupRepository = FakeGroupRepository(events, pendingInvitesProcessed = 2),
             messageRepository = FakeMessageRepository(events, flushedCount = 3),
-            billingRepository = FakeBillingRepository(events),
         )
 
         val result = coordinator.bootstrapForUser("uid-123")
@@ -253,7 +186,7 @@ class AuthAndOnboardingTest {
         assertEquals(2, state.processedInvitesCount)
         assertEquals(3, state.flushedExpiredCount)
 
-        // Verify strict ordering invariants: keys MUST precede groups/invites/billing,
+        // Verify strict ordering invariants: keys MUST precede groups/invites,
         // groups MUST precede syncInbox, and syncInbox MUST precede auto-flush.
         val keysIdx = events.indexOf("pki.bootstrap")
         val groupsIdx = events.indexOf("groups.fetch")
@@ -597,27 +530,6 @@ class AuthAndOnboardingTest {
     }
 
     // -------------------------------------------------------------------------
-    // 5. SubscriptionPaywallCatalog plans & status feedback
-    // -------------------------------------------------------------------------
-
-    @Test
-    fun `SubscriptionPaywallCatalog maps Google Play SKUs and all billing statuses accurately`() {
-        val plans = SubscriptionPaywallCatalog.defaultPlans()
-        assertEquals(2, plans.size)
-        assertEquals(Constants.SUBSCRIPTION_PRODUCT_ID, plans[0].productId)
-        assertEquals(Constants.SUBSCRIPTION_MONTHLY_ID, plans[1].productId)
-        assertEquals(3, SubscriptionPaywallCatalog.DEFAULT_VALUE_PAGES.size)
-
-        assertEquals("Purchasing", SubscriptionPaywallCatalog.statusCopy(SubscriptionStatus.PURCHASING))
-        assertEquals("Purchased", SubscriptionPaywallCatalog.statusCopy(SubscriptionStatus.ACTIVE, wasRestoreFlow = false))
-        assertEquals("Restored", SubscriptionPaywallCatalog.statusCopy(SubscriptionStatus.ACTIVE, wasRestoreFlow = true))
-        assertEquals("Deferred", SubscriptionPaywallCatalog.statusCopy(SubscriptionStatus.DEFERRED))
-        assertEquals("Failed", SubscriptionPaywallCatalog.statusCopy(SubscriptionStatus.FAILED))
-        assertNull(SubscriptionPaywallCatalog.statusCopy(SubscriptionStatus.EXPIRED))
-        assertNull(SubscriptionPaywallCatalog.statusCopy(SubscriptionStatus.UNKNOWN))
-    }
-
-    // -------------------------------------------------------------------------
     // Test fakes for LoggedInBootstrapCoordinator
     // -------------------------------------------------------------------------
 
@@ -691,19 +603,5 @@ class AuthAndOnboardingTest {
             events.add("messages.flush:${if (manual) "manual" else "auto"}")
             return Result.success(flushedCount)
         }
-    }
-
-    private class FakeBillingRepository(
-        private val events: MutableList<String>,
-    ) : BillingRepository {
-        override val subscriptionState: StateFlow<SubscriptionState> = MutableStateFlow(SubscriptionState())
-
-        override suspend fun refreshEntitlements(): SubscriptionState {
-            events.add("billing.refresh")
-            return subscriptionState.value
-        }
-
-        override suspend fun restorePurchases(): Result<SubscriptionState> = Result.success(subscriptionState.value)
-        override suspend fun launchPurchase(productId: String): Result<SubscriptionState> = Result.success(subscriptionState.value)
     }
 }

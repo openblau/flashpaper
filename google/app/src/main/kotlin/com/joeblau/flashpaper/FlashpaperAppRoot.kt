@@ -48,7 +48,6 @@ import com.joeblau.flashpaper.feature.auth.OnboardingScreen
 import com.joeblau.flashpaper.feature.auth.ProfileSetupMode
 import com.joeblau.flashpaper.feature.auth.ProfileSetupSheet
 import com.joeblau.flashpaper.feature.auth.RootDestination
-import com.joeblau.flashpaper.feature.auth.SubscriptionPaywallScreen
 import com.joeblau.flashpaper.feature.auth.resolveRootDestination
 import com.joeblau.flashpaper.feature.camera.AndroidCaptureAutoSaver
 import com.joeblau.flashpaper.feature.camera.AndroidCaptureMediaProcessor
@@ -117,7 +116,7 @@ object AppRoutes {
 
 /**
  * Top-level Compose root orchestrating Flashpaper's root state machine ([resolveRootDestination])
- * across Onboarding, Logged Out, Profile Setup, Subscription Paywall, and the full authenticated
+ * across Onboarding, Logged Out, Profile Setup, and the full authenticated
  * Camera / Playback / Menu / Groups / Saved Taps navigation graph.
  */
 @Composable
@@ -125,15 +124,12 @@ fun FlashpaperAppRoot(
     container: FlashpaperAppContainer,
     modifier: Modifier = Modifier,
     openInboxRequestCount: Int = 0,
-    paywallEnabled: Boolean = true,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val authState by container.cloud.authRepository.authState.collectAsStateWithLifecycle()
     val onboardingCompleted by container.cloud.preferencesRepository.onboardingCompleted
-        .collectAsStateWithLifecycle()
-    val subscriptionState by container.cloud.billingRepository.subscriptionState
         .collectAsStateWithLifecycle()
 
     var hasSeenOnboarding by rememberSaveable { mutableStateOf(false) }
@@ -225,9 +221,7 @@ fun FlashpaperAppRoot(
     val destination = resolveRootDestination(
         authState = authState,
         onboardingCompleted = onboardingCompleted,
-        subscriptionState = subscriptionState,
         hasSeenOnboarding = hasSeenOnboarding,
-        paywallEnabled = paywallEnabled,
     )
 
     when (destination) {
@@ -290,15 +284,6 @@ fun FlashpaperAppRoot(
                     )
                 }
             }
-        }
-
-        RootDestination.PAYWALL -> {
-            SubscriptionPaywallScreen(
-                billingRepository = container.cloud.billingRepository,
-                haptics = container.haptics,
-                onSubscribed = {},
-                modifier = modifier,
-            )
         }
 
         RootDestination.MAIN_CAMERA -> {

@@ -36,10 +36,6 @@ object Constants {
     // Proximity pairing service ID
     const val NEARBY_SERVICE_ID = "com.joeblau.flashpaper.pair"
 
-    // Google Play Billing product IDs
-    const val SUBSCRIPTION_PRODUCT_ID = "com.joeblau.flashpaper.subscription.annual"
-    const val SUBSCRIPTION_MONTHLY_ID = "com.joeblau.flashpaper.subscription.monthly"
-
     // Weather attribution URL
     const val GOOGLE_WEATHER_ATTRIBUTION_URL = "https://developers.google.com/maps/documentation/weather"
 

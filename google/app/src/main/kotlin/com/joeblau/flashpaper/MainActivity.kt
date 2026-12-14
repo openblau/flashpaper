@@ -31,7 +31,6 @@ import kotlinx.coroutines.launch
 /**
  * Primary launcher [ComponentActivity] hosting Flashpaper's edge-to-edge Compose UI:
  * - Installs Android 12+ SplashScreen and hands off seamlessly to [FlashpaperLaunchBurnOverlay].
- * - Attaches itself to [com.joeblau.flashpaper.core.cloud.PlayBillingRepository] for Play Billing flows.
  * - Handles verified Android App Links (`https://flashpaper.app/invite/{token}`), Spotify PKCE OAuth
  *   callbacks (`com.joeblau.flashpaper.spotify://callback`), and tap-notification inbox deep links.
  * - Wraps the entire app in [FlashpaperTheme] -> [TouchVisualizerOverlay] -> [FlashpaperAppRoot]
@@ -83,12 +82,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-
-        window?.decorView?.post {
-            if (!isFinishing && !isDestroyed) {
-                container.cloud.billingRepository.attachActivity(this)
-            }
-        }
     }
 
     override fun onStart() {
@@ -107,26 +100,10 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
-    override fun onResume() {
-        super.onResume()
-        window?.decorView?.post {
-            if (!isFinishing && !isDestroyed) {
-                container.cloud.billingRepository.attachActivity(this)
-            }
-        }
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
-    }
-
-    override fun onDestroy() {
-        if (isContainerInitialized) {
-            container.cloud.billingRepository.attachActivity(null)
-        }
-        super.onDestroy()
     }
 
     private fun preferHighestRefreshRate() {

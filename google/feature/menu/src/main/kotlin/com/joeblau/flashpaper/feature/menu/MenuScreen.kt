@@ -25,12 +25,15 @@ import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Nfc
+import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.PersonSearch
+import androidx.compose.material.icons.rounded.PrivacyTip
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TouchApp
@@ -788,6 +791,14 @@ fun MenuScreen(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val sheetScope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    fun openPolicy(path: String) {
+        val url = "https://flashpaper.joeblau.com/$path"
+        if (!openExternalUrl(context, url)) {
+            sheetScope.launch { snackbarHostState.showSnackbar("Open $url in a browser.") }
+        }
+    }
 
     LaunchedEffect(uiState.toastMessage) {
         val message = uiState.toastMessage ?: return@LaunchedEffect
@@ -969,7 +980,36 @@ fun MenuScreen(
                 )
             }
 
-            // Section 5: Security (Reset Keys & Sign Out)
+            MenuSectionGroup(header = "Privacy and Terms") {
+                MenuActionRow(
+                    title = "Privacy Policy",
+                    icon = Icons.Rounded.PrivacyTip,
+                    showDisclosure = true,
+                    onClick = { openPolicy("privacy") },
+                )
+                MenuDivider()
+                MenuActionRow(
+                    title = "Terms and Conditions",
+                    icon = Icons.Rounded.Description,
+                    showDisclosure = true,
+                    onClick = { openPolicy("terms") },
+                )
+                MenuDivider()
+                MenuActionRow(
+                    title = "Request Account Deletion",
+                    subtitle = "Email im@joeblau.com to delete your Flashpaper account and data",
+                    icon = Icons.Rounded.PersonRemove,
+                    showDisclosure = true,
+                    onClick = {
+                        if (!openAccountDeletionEmail(context)) {
+                            sheetScope.launch {
+                                snackbarHostState.showSnackbar("Send a deletion request to im@joeblau.com.")
+                            }
+                        }
+                    },
+                )
+            }
+
             MenuSectionGroup(header = "Security") {
                 MenuActionRow(
                     title = "Reset Keys",

@@ -24,7 +24,6 @@ playServicesMaps = "19.2.0"
 mapsCompose = "6.6.0"
 playServicesNearby = "19.3.0"
 uwb = "1.0.0-alpha09"
-billing = "8.3.0"
 bouncycastle = "1.80"
 okhttp = "4.12.0"
 browser = "1.8.0"
@@ -99,7 +98,6 @@ play-services-maps = { group = "com.google.android.gms", name = "play-services-m
 maps-compose = { group = "com.google.maps.android", name = "maps-compose", version.ref = "mapsCompose" }
 play-services-nearby = { group = "com.google.android.gms", name = "play-services-nearby", version.ref = "playServicesNearby" }
 androidx-core-uwb = { group = "androidx.core.uwb", name = "uwb", version.ref = "uwb" }
-play-billing = { group = "com.android.billingclient", name = "billing-ktx", version.ref = "billing" }
 
 bouncycastle-bcprov = { group = "org.bouncycastle", name = "bcprov-jdk18on", version.ref = "bouncycastle" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }

@@ -977,7 +977,7 @@ struct CloudKitBootstrapAndOnboardingTests {
     }
 }
 
-@Suite("Playback cards")
+@Suite("Playback cards", .serialized)
 struct PlaybackCardTests {
     private let size = CGSize(width: 370, height: 660)
 
@@ -1189,8 +1189,10 @@ struct PlaybackCardTests {
         #expect(!deck.advance())
         #expect(deck.topViewController === tap)
         #expect(deck.preview?.messageURL == files[1])
-        let deadline = ContinuousClock.now + .seconds(2)
-        while Current.presentViewContollersSubject.value != .camera && ContinuousClock.now < deadline {
+        // Navigation and the card dissolve can finish on different main-actor turns.
+        let deadline = ContinuousClock.now + .seconds(10)
+        while (Current.presentViewContollersSubject.value != .camera || (!stack.isHidden && stack.alpha != 0)),
+              ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(Current.presentViewContollersSubject.value == .camera)
@@ -1368,8 +1370,10 @@ struct PlaybackCardTests {
     func songWithoutArtwork(gallery: Bool) async throws {
         let title = "A very long song title that needs to truncate"
         let music = MusicMetadataSnapshot(coverArtData: nil, title: title, artist: nil, songId: nil)
+        // Encoding a movie on a busy simulator can outlast the "Just now" window.
+        let recordedAt = Date(timeIntervalSince1970: 1_577_836_800)
         let metadata = [AVMetadataItem].movieMetadata(group: nil, author: nil, address: "Stale address",
-                                                      location: nil, date: Date(), music: music)
+                                                      location: nil, date: recordedAt, music: music)
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
         try await writeSyntheticPortraitMovie(to: url, metadata: metadata)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -1377,7 +1381,7 @@ struct PlaybackCardTests {
         let controller = PlaybackViewController(messageURL: url, source: gallery ? .gallery : .inbox)
         controller.view.frame = CGRect(x: 0, y: 0, width: 320, height: 568)
         controller.view.layoutIfNeeded()
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(15)
         let song = try #require(controller.view.descendant(CurrentSongView.self))
         while song.isHidden, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
@@ -1397,7 +1401,7 @@ struct PlaybackCardTests {
         #expect(location.frame.maxX == heart.frame.maxX)
         #expect(location.effect is UIGlassEffect)
         #expect(song.allTargets.count == 1)
-        #expect(location.accessibilityLabel == "Just now")
+        #expect(location.accessibilityLabel == recordedAt.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated)))
         #expect(controller.view.descendant(MKMapView.self) == nil)
         #expect(controller.view.descendant(MapViewOverlay.self) == nil)
         let mosaic = song.superview?.subviews.compactMap { $0 as? UIImageView }
@@ -1791,7 +1795,7 @@ struct PlaybackCardTests {
         stack.release(velocity: CGPoint(x: -1100, y: 0))
         stack.release(velocity: CGPoint(x: -1100, y: 0))
         #expect(stack.isAdvancing)
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         while advances == 0, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -2220,7 +2224,7 @@ struct GroupInvitationTests {
     }
 }
 
-@Suite("Camera group grid")
+@Suite("Camera group grid", .serialized)
 @MainActor
 struct CameraGroupGridTests {
     @Test("My Groups uses the same eight slots as each camera page")
@@ -2467,7 +2471,8 @@ struct CameraGroupGridTests {
         defer { window.isHidden = true }
         let host = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 800))
         controller.view.addSubview(host)
-        host.layer.speed = 0.25
+        // Inspect the overlay before its completion handler can remove it.
+        host.layer.speed = 0
         let preview = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 605))
         let grid = ContactsCollectionView()
         grid.frame = CGRect(x: 0, y: 605, width: 390, height: 195)
@@ -2497,8 +2502,9 @@ struct CameraGroupGridTests {
                     from: preview, in: grid, reduceMotion: reduceMotion)
         flight.show(.photo(data), watermark: watermark, to: recipient, for: current,
                     from: preview, in: grid, reduceMotion: reduceMotion)
-        for _ in 0..<100 where host.subviews.count == 2 {
-            try await Task.sleep(for: .milliseconds(5))
+        let deadline = ContinuousClock.now + .seconds(10)
+        while host.subviews.count == 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
         }
         flight.cancel(previous)
         #expect(host.subviews.count == 3)

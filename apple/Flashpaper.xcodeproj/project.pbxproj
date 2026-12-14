@@ -76,7 +76,6 @@
 		ED82F2352468DF64005070E7 /* World.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B42468DF63005070E7 /* World.swift */; };
 		ED82F2362468DF64005070E7 /* ViewBootstrappable.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B62468DF63005070E7 /* ViewBootstrappable.swift */; };
 		ED82F2372468DF64005070E7 /* AppDelegate+CLLocationManagerDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B72468DF63005070E7 /* AppDelegate+CLLocationManagerDelegate.swift */; };
-		ED82F2382468DF64005070E7 /* AppDelegate+SKPaymentTransactionObserver.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B82468DF64005070E7 /* AppDelegate+SKPaymentTransactionObserver.swift */; };
 		ED82F2392468DF64005070E7 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B92468DF64005070E7 /* AppDelegate.swift */; };
 		ED82F23A2468DF64005070E7 /* AppDelegate+UNUserNotificationCenterDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BA2468DF64005070E7 /* AppDelegate+UNUserNotificationCenterDelegate.swift */; };
 		ED82F23B2468DF64005070E7 /* RootViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1BC2468DF64005070E7 /* RootViewController.swift */; };
@@ -88,8 +87,6 @@
 		820DA54C317E84A300DDBD4B /* OnboardingPhotoStack.swift in Sources */ = {isa = PBXBuildFile; fileRef = 820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */; };
 		E734D2756DD34E3182F7ACB1 /* ProfileSetupViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E734D2756DD34E3182F7ACB2 /* ProfileSetupViewController.swift */; };
 		ED82F23E2468DF64005070E7 /* LoggedInViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C12468DF64005070E7 /* LoggedInViewController.swift */; };
-		ED82F23F2468DF64005070E7 /* SubscriptionValueViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C32468DF64005070E7 /* SubscriptionValueViewController.swift */; };
-		ED82F2402468DF64005070E7 /* SubscriptionViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C42468DF64005070E7 /* SubscriptionViewController.swift */; };
 		ED82F2412468DF64005070E7 /* CameraGroupsDiffableDataSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C72468DF64005070E7 /* CameraGroupsDiffableDataSource.swift */; };
 		ED82F2422468DF64005070E7 /* CameraViewController+UICollectionViewDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1C82468DF64005070E7 /* CameraViewController+UICollectionViewDelegate.swift */; };
 		ED82F2442468DF64005070E7 /* ContactCollectionViewCell.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1CB2468DF64005070E7 /* ContactCollectionViewCell.swift */; };
@@ -292,7 +289,6 @@
 		ED82F1B42468DF63005070E7 /* World.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = World.swift; sourceTree = "<group>"; };
 		ED82F1B62468DF63005070E7 /* ViewBootstrappable.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ViewBootstrappable.swift; sourceTree = "<group>"; };
 		ED82F1B72468DF63005070E7 /* AppDelegate+CLLocationManagerDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "AppDelegate+CLLocationManagerDelegate.swift"; sourceTree = "<group>"; };
-		ED82F1B82468DF64005070E7 /* AppDelegate+SKPaymentTransactionObserver.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "AppDelegate+SKPaymentTransactionObserver.swift"; sourceTree = "<group>"; };
 		ED82F1B92468DF64005070E7 /* AppDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		ED82F1BA2468DF64005070E7 /* AppDelegate+UNUserNotificationCenterDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "AppDelegate+UNUserNotificationCenterDelegate.swift"; sourceTree = "<group>"; };
 		ED82F1BC2468DF64005070E7 /* RootViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RootViewController.swift; sourceTree = "<group>"; };
@@ -304,8 +300,6 @@
 		820DA54D317E84A300DDBD4B /* OnboardingPhotoStack.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = OnboardingPhotoStack.swift; sourceTree = "<group>"; };
 		E734D2756DD34E3182F7ACB2 /* ProfileSetupViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileSetupViewController.swift; sourceTree = "<group>"; };
 		ED82F1C12468DF64005070E7 /* LoggedInViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LoggedInViewController.swift; sourceTree = "<group>"; };
-		ED82F1C32468DF64005070E7 /* SubscriptionValueViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SubscriptionValueViewController.swift; sourceTree = "<group>"; };
-		ED82F1C42468DF64005070E7 /* SubscriptionViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SubscriptionViewController.swift; sourceTree = "<group>"; };
 		ED82F1C72468DF64005070E7 /* CameraGroupsDiffableDataSource.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CameraGroupsDiffableDataSource.swift; sourceTree = "<group>"; };
 		ED82F1C82468DF64005070E7 /* CameraViewController+UICollectionViewDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CameraViewController+UICollectionViewDelegate.swift"; sourceTree = "<group>"; };
 		ED82F1CB2468DF64005070E7 /* ContactCollectionViewCell.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ContactCollectionViewCell.swift; sourceTree = "<group>"; };
@@ -471,7 +465,6 @@
 				ED82F1B92468DF64005070E7 /* AppDelegate.swift */,
 				ED82F1862468DF63005070F1 /* SceneDelegate.swift */,
 				ED82F1B72468DF63005070E7 /* AppDelegate+CLLocationManagerDelegate.swift */,
-				ED82F1B82468DF64005070E7 /* AppDelegate+SKPaymentTransactionObserver.swift */,
 				ED82F1BA2468DF64005070E7 /* AppDelegate+UNUserNotificationCenterDelegate.swift */,
 				ED82F1BB2468DF64005070E7 /* Root */,
 				ED82F1872468DF63005070E7 /* World */,
@@ -663,19 +656,9 @@
 			isa = PBXGroup;
 			children = (
 				ED82F1C12468DF64005070E7 /* LoggedInViewController.swift */,
-				ED82F1C22468DF64005070E7 /* Unsubscribed */,
 				ED82F1C52468DF64005070E7 /* Subscribed */,
 			);
 			path = LoggedIn;
-			sourceTree = "<group>";
-		};
-		ED82F1C22468DF64005070E7 /* Unsubscribed */ = {
-			isa = PBXGroup;
-			children = (
-				ED82F1C32468DF64005070E7 /* SubscriptionValueViewController.swift */,
-				ED82F1C42468DF64005070E7 /* SubscriptionViewController.swift */,
-			);
-			path = Unsubscribed;
 			sourceTree = "<group>";
 		};
 		ED82F1C52468DF64005070E7 /* Subscribed */ = {
@@ -1072,7 +1055,6 @@
 				ED82F2352468DF64005070E7 /* World.swift in Sources */,
 				ED82F26F2468DF64005070E7 /* DeleteGroupViewController.swift in Sources */,
 				ED82F2612468DF64005070E7 /* MapViewOverlay.swift in Sources */,
-				ED82F23F2468DF64005070E7 /* SubscriptionValueViewController.swift in Sources */,
 				ED82F2522468DF64005070E7 /* RecordProgressView.swift in Sources */,
 				A1DA81DF787349819BE38866 /* RecordingMeter.swift in Sources */,
 				ED82F2742468DF64005070E7 /* MenuViewController.swift in Sources */,
@@ -1092,9 +1074,7 @@
 				ED82F2582468DF64005070E7 /* SearchContactsValue.swift in Sources */,
 				ED82F2232468DF64005070E7 /* UILabel+Extension.swift in Sources */,
 				ED82F2622468DF64005070E7 /* SavedTapPager.swift in Sources */,
-				ED82F2382468DF64005070E7 /* AppDelegate+SKPaymentTransactionObserver.swift in Sources */,
 				ED82F2662468DF64005070E7 /* MenuCellTableViewCell.swift in Sources */,
-				ED82F2402468DF64005070E7 /* SubscriptionViewController.swift in Sources */,
 				ED2222D72468DD6D0007D3EE /* Strings.swift in Sources */,
 				ED82F2732468DF64005070E7 /* MenuViewController+UITableViewDataSource.swift in Sources */,
 				ED82F2302468DF64005070E7 /* AVCaptureSession+Extensions.swift in Sources */,

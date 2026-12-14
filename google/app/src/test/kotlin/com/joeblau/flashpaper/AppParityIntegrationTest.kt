@@ -48,7 +48,6 @@ import com.joeblau.flashpaper.core.metadata.GroupIconCodec
 import com.joeblau.flashpaper.core.metadata.GroupMemberGridLayout
 import com.joeblau.flashpaper.core.metadata.WeatherAreaGrid
 import com.joeblau.flashpaper.core.model.AuthState
-import com.joeblau.flashpaper.core.model.BillingRepository
 import com.joeblau.flashpaper.core.model.CameraEditorTool
 import com.joeblau.flashpaper.core.model.CaptureActivity
 import com.joeblau.flashpaper.core.model.CaptureMediaType
@@ -71,8 +70,6 @@ import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.PkiRepository
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.model.SensorSetting
-import com.joeblau.flashpaper.core.model.SubscriptionState
-import com.joeblau.flashpaper.core.model.SubscriptionStatus
 import com.joeblau.flashpaper.core.music.SpotifyAuthorization
 import com.joeblau.flashpaper.core.music.SpotifyError
 import com.joeblau.flashpaper.core.music.SpotifyTrackId
@@ -95,7 +92,6 @@ import com.joeblau.flashpaper.feature.auth.ProfileSetupPolicy
 import com.joeblau.flashpaper.feature.auth.RetryableAuthException
 import com.joeblau.flashpaper.feature.auth.RootDestination
 import com.joeblau.flashpaper.feature.auth.SignInRetryPolicy
-import com.joeblau.flashpaper.feature.auth.SubscriptionPaywallCatalog
 import com.joeblau.flashpaper.feature.auth.resolveRootDestination
 import com.joeblau.flashpaper.feature.camera.CancelSendWindow
 import com.joeblau.flashpaper.feature.camera.CaptureFlightMath
@@ -983,7 +979,7 @@ class AppParityIntegrationTest {
     }
 
     @Test
-    fun authRootStateMachineBootstrapOnboardingProfileAndPaywallInvariants() = runTest {
+    fun authRootStateMachineBootstrapOnboardingAndProfileInvariants() = runTest {
         val user = FlashUser(uid = "u-1", displayName = "Joe Blau", avatarUrl = "https://example.com/a.jpg")
 
         assertEquals(RootDestination.LOADING, resolveRootDestination(AuthState.Loading, onboardingCompleted = false))
@@ -994,22 +990,8 @@ class AppParityIntegrationTest {
             resolveRootDestination(AuthState.SignedIn(user, needsProfileSetup = true), onboardingCompleted = true),
         )
         assertEquals(
-            RootDestination.PAYWALL,
-            resolveRootDestination(
-                AuthState.SignedIn(user, needsProfileSetup = false),
-                onboardingCompleted = true,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.EXPIRED),
-                paywallEnabled = true,
-            ),
-        )
-        assertEquals(
             RootDestination.MAIN_CAMERA,
-            resolveRootDestination(
-                AuthState.SignedIn(user, needsProfileSetup = false),
-                onboardingCompleted = true,
-                subscriptionState = SubscriptionState(status = SubscriptionStatus.ACTIVE),
-                paywallEnabled = true,
-            ),
+            resolveRootDestination(AuthState.SignedIn(user, needsProfileSetup = false), onboardingCompleted = true),
         )
 
         // SignInRetryPolicy: single retry in 0..5s, no retry > 5s, sanitized error messages.
@@ -1027,7 +1009,7 @@ class AppParityIntegrationTest {
         assertEquals(2, retryCalls.get())
         assertFalse(SignInRetryPolicy.sanitizeErrorMessage(RuntimeException("secret_token_xyz")).contains("secret_token"))
 
-        // LoggedInBootstrapCoordinator enforces strict PKI -> Groups/Invites/Billing -> Inbox -> AutoFlush order.
+        // LoggedInBootstrapCoordinator enforces strict PKI -> Groups/Invites -> Inbox -> AutoFlush order.
         val callLog = mutableListOf<String>()
         val coordinator = LoggedInBootstrapCoordinator(
             pkiRepository = object : PkiRepository {
@@ -1075,15 +1057,6 @@ class AppParityIntegrationTest {
                     return Result.success(2)
                 }
             },
-            billingRepository = object : BillingRepository {
-                override val subscriptionState: StateFlow<SubscriptionState> = MutableStateFlow(SubscriptionState())
-                override suspend fun refreshEntitlements(): SubscriptionState {
-                    callLog.add("billing")
-                    return SubscriptionState()
-                }
-                override suspend fun restorePurchases() = Result.success(SubscriptionState())
-                override suspend fun launchPurchase(productId: String) = Result.success(SubscriptionState())
-            },
         )
         val bootstrapState = coordinator.bootstrapForUser("u-1").getOrThrow()
         assertEquals(LoggedInBootstrapStage.READY, bootstrapState.stage)
@@ -1092,7 +1065,7 @@ class AppParityIntegrationTest {
         assertTrue(callLog.indexOf("groups") < callLog.indexOf("inbox"))
         assertEquals("flush:false", callLog.last())
 
-        // 7-step OnboardingFlowPlanner, ProfileName/AvatarCompressor & Paywall catalog
+        // 7-step OnboardingFlowPlanner, ProfileName and AvatarCompressor
         assertEquals(7, OnboardingStep.entries.size)
         val allGrantedEnv = OnboardingEnvironment(
             cameraPermission = OnboardingPermissionState.GRANTED,
@@ -1113,8 +1086,6 @@ class AppParityIntegrationTest {
         }
         assertNotNull(compressed)
         assertTrue(compressed!!.size <= Constants.AVATAR_MAX_BYTES)
-        assertEquals("Restored", SubscriptionPaywallCatalog.statusCopy(SubscriptionStatus.ACTIVE, wasRestoreFlow = true))
-        assertEquals(2, SubscriptionPaywallCatalog.defaultPlans().size)
     }
 
     @Test

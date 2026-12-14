@@ -83,7 +83,6 @@ class FlashpaperAppContainer(context: Context) {
         sensorPreferencesStore = sensorPreferencesStore,
         secretKeyStore = secretKeyStore,
         isAppInForeground = ::isAppInForeground,
-        enableBillingLocalFallback = BuildConfig.DEBUG,
         sharedHttpClientProvider = { sharedHttpClient },
     )
 
@@ -141,7 +140,6 @@ class FlashpaperAppContainer(context: Context) {
             pkiRepository = cloud.pkiRepository,
             groupRepository = cloud.groupRepository,
             messageRepository = cloud.messageRepository,
-            billingRepository = cloud.billingRepository,
         )
     }
 

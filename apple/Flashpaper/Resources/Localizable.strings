@@ -9,12 +9,10 @@
 "body_no_connectivity" = "You are currently not connected to the Internet, please connect to cellular or Wi-Fi.";
 "body_notifications_use" = "Get notified when a friend sends you a photo or video.";
 "body_reset_keys" = "Type \"RESET KEYS\" to reset public and private keys";
-"deferred" = "Deferred";
 "error_keystore_failed_to_locate_stored_key" = "Failed to locate stored key.";
 "error_keystore_keychain_read_failed" = "Keychain read failed: %@";
 "error_keystore_unable_to_store" = "Unable to store item: %@";
 "error_keystore_unexpected_deletion" = "Unexpected deletion error: %@";
-"error_no_app_store_receipt" = "No App Store receipt.";
 "failed" = "Failed";
 "key_byte_count" = "Key representation contains %d bytes.";
 "location_prompt_title" = "Share map location with groups?";
@@ -43,9 +41,6 @@
 "onboarding_weather_ready" = "Set Up Weather";
 "photo_from" = "Photo from %@";
 "prompt_authorization" = "Prompt Authorization";
-"purchased" = "Purchased";
-"purchasing" = "Purchasing";
-"restored" = "Restored";
 "sensor_location_settings" = "To finish, allow location access for Flashpaper in iOS Settings.";
 "sensor_motion_settings" = "To finish, allow Motion & Fitness access for Flashpaper in iOS Settings.";
 "subtilte_reset_keys" = "Reset public and private keys";
