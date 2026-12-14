@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -40,12 +42,15 @@ import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -70,6 +75,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -197,6 +204,16 @@ object GroupInvitationFormatter {
 }
 
 /**
+ * Pure validation helper for in-app permanent account deletion confirmation.
+ */
+object DeleteAccountValidator {
+    const val CONFIRMATION_KEYWORD: String = "DELETE"
+
+    fun isConfirmed(input: String): Boolean =
+        input.trim().equals(CONFIRMATION_KEYWORD, ignoreCase = true)
+}
+
+/**
  * Immutable UI state for [MenuScreen].
  */
 data class MenuUiState(
@@ -214,10 +231,16 @@ data class MenuUiState(
     val showFlushSheet: Boolean = false,
     val showAutoFlushSheet: Boolean = false,
     val showSignOutConfirm: Boolean = false,
+    val showDeleteAccountConfirm: Boolean = false,
+    val deleteAccountInput: String = "",
+    val isDeletingAccount: Boolean = false,
+    val deleteAccountError: String? = null,
     val alertTitle: String? = null,
     val alertMessage: String? = null,
     val toastMessage: String? = null,
 ) {
+    val canConfirmDeleteAccount: Boolean
+        get() = DeleteAccountValidator.isConfirmed(deleteAccountInput) && !isDeletingAccount
     val displayName: String
         get() = user?.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: "Flashpaper User"
 
@@ -249,6 +272,7 @@ class MenuController(
     initialAutoFlushPolicy: AutoFlushPolicy = AutoFlushPolicy.OFF,
     private val onAutoFlushPolicyChanged: ((AutoFlushPolicy) -> Unit)? = null,
     private val playStoreInviteUrl: String? = null,
+    private val onDeleteAccount: (suspend () -> Result<Unit>)? = null,
     scope: CoroutineScope? = null,
 ) {
     private val _uiState = MutableStateFlow(
@@ -529,6 +553,96 @@ class MenuController(
         authRepository.signOut()
     }
 
+    fun requestDeleteAccount() {
+        if (_uiState.value.isDeletingAccount) return
+        haptics?.play(HapticCue.WARNING)
+        _uiState.update {
+            it.copy(
+                showDeleteAccountConfirm = true,
+                deleteAccountInput = "",
+                deleteAccountError = null,
+            )
+        }
+    }
+
+    fun dismissDeleteAccount() {
+        if (_uiState.value.isDeletingAccount) return
+        haptics?.play(HapticCue.CANCEL)
+        _uiState.update {
+            it.copy(
+                showDeleteAccountConfirm = false,
+                deleteAccountInput = "",
+                deleteAccountError = null,
+            )
+        }
+    }
+
+    fun updateDeleteAccountInput(input: String) {
+        _uiState.update {
+            it.copy(
+                deleteAccountInput = input,
+                deleteAccountError = null,
+            )
+        }
+    }
+
+    suspend fun confirmDeleteAccount(): Result<Unit> {
+        val snapshot = _uiState.value
+        if (snapshot.isDeletingAccount) {
+            return Result.failure(IllegalStateException("Account deletion is already in progress."))
+        }
+        if (!DeleteAccountValidator.isConfirmed(snapshot.deleteAccountInput)) {
+            haptics?.play(HapticCue.ERROR)
+            _uiState.update { it.copy(deleteAccountError = "Type DELETE to confirm.") }
+            return Result.failure(IllegalArgumentException("Confirmation keyword mismatch."))
+        }
+
+        haptics?.play(HapticCue.WARNING)
+        _uiState.update { it.copy(isDeletingAccount = true, deleteAccountError = null) }
+
+        return try {
+            val result = (onDeleteAccount ?: authRepository::deleteAccount).invoke()
+            result.fold(
+                onSuccess = {
+                    haptics?.confirm(true)
+                    _uiState.update {
+                        it.copy(
+                            isDeletingAccount = false,
+                            showDeleteAccountConfirm = false,
+                            deleteAccountInput = "",
+                            deleteAccountError = null,
+                        )
+                    }
+                    Result.success(Unit)
+                },
+                onFailure = { error ->
+                    haptics?.play(HapticCue.ERROR)
+                    _uiState.update {
+                        it.copy(
+                            isDeletingAccount = false,
+                            deleteAccountError = error.message?.takeIf { msg -> msg.isNotBlank() }
+                                ?: "Couldn’t delete your account right now. Please try again.",
+                        )
+                    }
+                    Result.failure(error)
+                },
+            )
+        } catch (e: CancellationException) {
+            _uiState.update { it.copy(isDeletingAccount = false) }
+            throw e
+        } catch (t: Throwable) {
+            haptics?.play(HapticCue.ERROR)
+            _uiState.update {
+                it.copy(
+                    isDeletingAccount = false,
+                    deleteAccountError = t.message?.takeIf { msg -> msg.isNotBlank() }
+                        ?: "Couldn’t delete your account right now. Please try again.",
+                )
+            }
+            Result.failure(t)
+        }
+    }
+
     fun dismissAlert() {
         haptics?.play(HapticCue.TAP)
         _uiState.update { it.copy(alertTitle = null, alertMessage = null) }
@@ -745,6 +859,16 @@ fun MenuScreen(
                 onSignedOut()
             }
         },
+        onRequestDeleteAccount = controller::requestDeleteAccount,
+        onDismissDeleteAccount = controller::dismissDeleteAccount,
+        onUpdateDeleteAccountInput = controller::updateDeleteAccountInput,
+        onConfirmDeleteAccount = {
+            scope.launch {
+                if (controller.confirmDeleteAccount().isSuccess) {
+                    onSignedOut()
+                }
+            }
+        },
         onDismissAlert = controller::dismissAlert,
         onConsumeToast = controller::consumeToast,
         modifier = modifier,
@@ -785,6 +909,10 @@ fun MenuScreen(
     onRequestSignOut: () -> Unit,
     onDismissSignOut: () -> Unit,
     onConfirmSignOut: () -> Unit,
+    onRequestDeleteAccount: () -> Unit = {},
+    onDismissDeleteAccount: () -> Unit = {},
+    onUpdateDeleteAccountInput: (String) -> Unit = {},
+    onConfirmDeleteAccount: () -> Unit = {},
     onDismissAlert: () -> Unit,
     onConsumeToast: () -> Unit,
     modifier: Modifier = Modifier,
@@ -996,17 +1124,13 @@ fun MenuScreen(
                 )
                 MenuDivider()
                 MenuActionRow(
-                    title = "Request Account Deletion",
-                    subtitle = "Email im@joeblau.com to delete your Flashpaper account and data",
+                    title = "Delete Account",
+                    subtitle = "Permanently delete your Flashpaper account and data",
                     icon = Icons.Rounded.PersonRemove,
-                    showDisclosure = true,
-                    onClick = {
-                        if (!openAccountDeletionEmail(context)) {
-                            sheetScope.launch {
-                                snackbarHostState.showSnackbar("Send a deletion request to im@joeblau.com.")
-                            }
-                        }
-                    },
+                    iconTint = FlashpaperColors.RecordCrimson,
+                    titleColor = FlashpaperColors.RecordCrimson,
+                    isLoading = uiState.isDeletingAccount,
+                    onClick = onRequestDeleteAccount,
                 )
             }
 
@@ -1280,6 +1404,102 @@ fun MenuScreen(
                         color = FlashpaperColors.RecordCrimson,
                         fontWeight = FontWeight.SemiBold,
                     )
+                }
+            },
+        )
+    }
+
+    // Delete Account Confirmation Dialog
+    if (uiState.showDeleteAccountConfirm) {
+        AlertDialog(
+            onDismissRequest = onDismissDeleteAccount,
+            containerColor = FlashpaperColors.SurfaceDark,
+            titleContentColor = Color.White,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            title = { Text("Delete Account", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        "This permanently deletes your Flashpaper profile, encryption keys, device registrations, groups you own, memberships, and local taps on this phone. Your Google Account stays intact.",
+                    )
+                    OutlinedTextField(
+                        value = uiState.deleteAccountInput,
+                        onValueChange = onUpdateDeleteAccountInput,
+                        enabled = !uiState.isDeletingAccount,
+                        singleLine = true,
+                        label = { Text("Type DELETE to confirm") },
+                        isError = uiState.deleteAccountError != null,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Characters,
+                            imeAction = ImeAction.Done,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                if (uiState.canConfirmDeleteAccount) {
+                                    onConfirmDeleteAccount()
+                                }
+                            },
+                        ),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = FlashpaperColors.RecordCrimson,
+                            unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                            focusedLabelColor = FlashpaperColors.RecordCrimson,
+                            unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                            cursorColor = FlashpaperColors.RecordCrimson,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    uiState.deleteAccountError?.let { errorText ->
+                        Text(
+                            text = errorText,
+                            color = FlashpaperColors.RecordCrimson,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    TextButton(
+                        onClick = { openPolicy("privacy#delete-account") },
+                        enabled = !uiState.isDeletingAccount,
+                    ) {
+                        Text(
+                            text = "View web deletion instructions",
+                            color = FlashpaperColors.SelectionBlue,
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onDismissDeleteAccount,
+                    enabled = !uiState.isDeletingAccount,
+                ) {
+                    Text("Cancel", color = Color.White)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = onConfirmDeleteAccount,
+                    enabled = uiState.canConfirmDeleteAccount,
+                ) {
+                    if (uiState.isDeletingAccount) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = FlashpaperColors.RecordCrimson,
+                        )
+                    } else {
+                        Text(
+                            text = "Delete Account",
+                            color = if (uiState.canConfirmDeleteAccount) {
+                                FlashpaperColors.RecordCrimson
+                            } else {
+                                FlashpaperColors.RecordCrimson.copy(alpha = 0.4f)
+                            },
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             },
         )

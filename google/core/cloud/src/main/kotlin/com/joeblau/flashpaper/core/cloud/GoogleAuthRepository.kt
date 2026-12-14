@@ -15,6 +15,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
@@ -78,6 +79,9 @@ class GoogleAuthRepository(
 
     @Volatile
     private var demoSessionFlag: Boolean = false
+
+    @Volatile
+    internal var accountDeletionHandler: (suspend () -> Result<Unit>)? = null
 
     init {
         scope.launch {
@@ -153,6 +157,82 @@ class GoogleAuthRepository(
                 email = googleCredential.id,
                 photoUrl = googleCredential.profilePictureUri?.toString(),
             ).getOrThrow()
+        }
+    }
+
+    /**
+     * Re-authenticates the currently signed-in Firebase user via Android Credential Manager
+     * before sensitive actions such as permanent account deletion.
+     */
+    suspend fun reauthenticateWithCredentialManager(
+        activityContext: Context,
+        serverClientId: String,
+    ): Result<Unit> {
+        val trimmedClientId = serverClientId.trim()
+        if (trimmedClientId.isEmpty()) {
+            return Result.failure(
+                CloudSyncError.ValidationError("Google Sign-In server client ID is not configured."),
+            )
+        }
+        return runCatching {
+            val googleIdOption = GetGoogleIdOption.Builder()
+                .setFilterByAuthorizedAccounts(true)
+                .setServerClientId(trimmedClientId)
+                .setAutoSelectEnabled(false)
+                .build()
+
+            val request = GetCredentialRequest.Builder()
+                .addCredentialOption(googleIdOption)
+                .build()
+
+            val credentialManager = CredentialManager.create(activityContext)
+            val response = try {
+                credentialManager.getCredential(
+                    context = activityContext,
+                    request = request,
+                )
+            } catch (_: Throwable) {
+                val fallbackOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(trimmedClientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+                credentialManager.getCredential(
+                    context = activityContext,
+                    request = GetCredentialRequest.Builder()
+                        .addCredentialOption(fallbackOption)
+                        .build(),
+                )
+            }
+
+            val credential = response.credential
+            if (credential !is CustomCredential ||
+                credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+            ) {
+                throw CloudSyncError.AccountUnavailable("Unsupported sign-in credential type.")
+            }
+
+            val googleCredential = GoogleIdTokenCredential.createFrom(credential.data)
+            reauthenticateWithGoogle(googleCredential.idToken).getOrThrow()
+        }
+    }
+
+    /**
+     * Re-authenticates the active Firebase user using a fresh Google ID token.
+     */
+    suspend fun reauthenticateWithGoogle(idToken: String): Result<Unit> = withContext(ioDispatcher) {
+        if (idToken.isBlank()) {
+            return@withContext Result.failure(
+                CloudSyncError.AccountUnavailable("Sign in to your Google Account, then try again."),
+            )
+        }
+        runCatching {
+            if (!isFirebaseAvailable || demoSessionFlag) return@runCatching
+            val firebaseUser = FirebaseAuth.getInstance().currentUser
+                ?: throw CloudSyncError.AccountUnavailable()
+            val credential = GoogleAuthProvider.getCredential(idToken, null)
+            firebaseUser.reauthenticate(credential).await()
+            Unit
         }
     }
 
@@ -296,6 +376,99 @@ class GoogleAuthRepository(
                     prefs.remove(KEY_UPDATED_AT_MS)
                     prefs.remove(KEY_NEEDS_PROFILE_SETUP)
                     prefs.remove(KEY_IS_DEMO)
+                }
+                _authState.value = AuthState.SignedOut
+            }
+        }
+    }
+
+    override suspend fun deleteAccount(): Result<Unit> {
+        val handler = accountDeletionHandler
+        return if (handler != null) {
+            handler()
+        } else {
+            deleteAccountInternal(beforeAuthDelete = null, reauthenticate = null)
+        }
+    }
+
+    /**
+     * Permanently deletes the signed-in Flashpaper account:
+     * 1. Ensures recent Firebase credentials when required before touching cloud data.
+     * 2. Runs [beforeAuthDelete] while the Firebase auth token is still valid so Firestore & Drive
+     *    records can be removed cleanly.
+     * 3. Deletes the Firebase Authentication user (retrying once after [reauthenticate] if Firebase
+     *    requires a fresh sign-in).
+     * 4. Clears local session, per-account DataStore keys, and Credential Manager state.
+     */
+    internal suspend fun deleteAccountInternal(
+        beforeAuthDelete: (suspend (uid: String, useFirebase: Boolean) -> Unit)? = null,
+        reauthenticate: (suspend () -> Result<Unit>)? = null,
+    ): Result<Unit> = withContext(ioDispatcher) {
+        stateMutex.withLock {
+            runCatching {
+                val uid = currentUidOrNull()?.takeIf { it.isNotBlank() }
+                    ?: throw CloudSyncError.AccountUnavailable()
+                val useFirebase = isFirebaseAvailable && !demoSessionFlag
+
+                if (useFirebase) {
+                    val firebaseUser = FirebaseAuth.getInstance().currentUser
+                        ?: throw CloudSyncError.AccountUnavailable()
+                    val lastSignIn = firebaseUser.metadata?.lastSignInTimestamp ?: 0L
+                    if (reauthenticate != null &&
+                        lastSignIn > 0L &&
+                        clockMs() - lastSignIn > RECENT_LOGIN_WINDOW_MS
+                    ) {
+                        reauthenticate().getOrThrow()
+                    }
+                }
+
+                beforeAuthDelete?.invoke(uid, useFirebase)
+
+                if (useFirebase) {
+                    val firebaseUser = FirebaseAuth.getInstance().currentUser
+                    if (firebaseUser != null) {
+                        try {
+                            firebaseUser.delete().await()
+                        } catch (error: FirebaseAuthRecentLoginRequiredException) {
+                            if (reauthenticate != null) {
+                                reauthenticate().getOrThrow()
+                                FirebaseAuth.getInstance().currentUser?.delete()?.await()
+                            } else {
+                                throw CloudSyncError.AccountUnavailable(
+                                    "Sign out and sign back in with Google, then try deleting your account again.",
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (isFirebaseAvailable) {
+                    runCatching { FirebaseAuth.getInstance().signOut() }
+                }
+                if (isFirebaseAvailable && !demoSessionFlag && context != null) {
+                    runCatching {
+                        kotlinx.coroutines.withTimeoutOrNull(2_000L) {
+                            CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+                        }
+                    }
+                }
+                demoSessionFlag = false
+                suggestedNameCache = null
+                dataStore.edit { prefs ->
+                    prefs.remove(KEY_UID)
+                    prefs.remove(KEY_DISPLAY_NAME)
+                    prefs.remove(KEY_EMAIL)
+                    prefs.remove(KEY_AVATAR_URL)
+                    prefs.remove(KEY_LOCAL_AVATAR_PATH)
+                    prefs.remove(KEY_UPDATED_AT_MS)
+                    prefs.remove(KEY_NEEDS_PROFILE_SETUP)
+                    prefs.remove(KEY_IS_DEMO)
+                    prefs.remove(profileSetupKey(uid))
+                    prefs.remove(stringPreferencesKey(CloudGroupRepository.groupOrderKeyName(uid)))
+                    prefs.remove(stringPreferencesKey("cached_groups.$uid"))
+                    if (prefs[KEY_DEMO_UID] == uid) {
+                        prefs.remove(KEY_DEMO_UID)
+                    }
                 }
                 _authState.value = AuthState.SignedOut
             }
@@ -518,6 +691,7 @@ class GoogleAuthRepository(
 
     companion object {
         const val DEFAULT_DEMO_UID: String = "demo-local-user"
+        private const val RECENT_LOGIN_WINDOW_MS: Long = 4L * 60L * 1000L
 
         private val KEY_UID = stringPreferencesKey("current_user_cloudkit_record_name")
         private val KEY_DISPLAY_NAME = stringPreferencesKey("current_user_name")

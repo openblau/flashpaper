@@ -1298,4 +1298,45 @@ class CloudSyncAndFlushTest {
         }
         assertNull(CloudPushBridge.currentDelegate())
     }
+
+    @Test
+    fun deleteAccountWipesGroupsKeysLocalMediaAndSignsOut() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val keyStore = InMemorySecretKeyStore()
+        val container = FlashpaperCloudContainer(
+            context = context,
+            secretKeyStore = keyStore,
+        )
+        try {
+            val user = container.authRepository.signInDemoOffline("Alice").getOrThrow()
+            assertTrue(container.pkiRepository.ensureKeysBootstrapped().isSuccess)
+            assertTrue(container.pkiRepository.keyByteCount() > 0)
+
+            val createdGroup = container.groupRepository.createGroup(
+                name = "Weekend Crew",
+                iconSpec = com.joeblau.flashpaper.core.model.GroupIconSpec(),
+                iconPngBytes = null,
+            ).getOrThrow()
+            assertEquals(1, container.groupRepository.groups.value.size)
+
+            val inboxDir = MediaStoragePaths.inboxDirectory(context.filesDir, user.uid).apply { mkdirs() }
+            val inboxFile = File(inboxDir, "tap-1.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            val avatarFile = File(MediaStoragePaths.avatarsDirectory(context.filesDir).apply { mkdirs() }, "${user.uid}.jpg")
+                .apply { writeBytes(byteArrayOf(4, 5, 6)) }
+            var cleanedUid: String? = null
+
+            val result = container.deleteAccount(
+                onLocalCleanup = { uid -> cleanedUid = uid },
+            )
+            assertTrue("Expected account deletion to succeed: $result", result.isSuccess)
+            assertEquals(user.uid, cleanedUid)
+            assertEquals(AuthState.SignedOut, container.authRepository.authState.value)
+            assertTrue(container.groupRepository.groups.value.none { it.id == createdGroup.id })
+            assertEquals(0, container.pkiRepository.keyByteCount())
+            assertFalse(inboxFile.exists())
+            assertFalse(avatarFile.exists())
+        } finally {
+            container.close()
+        }
+    }
 }

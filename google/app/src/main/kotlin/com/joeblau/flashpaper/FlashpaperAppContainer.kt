@@ -150,6 +150,28 @@ class FlashpaperAppContainer(context: Context) {
         }
     }
 
+    suspend fun deleteAccount(
+        reauthenticate: (suspend () -> Result<Unit>)? = null,
+    ): Result<Unit> {
+        return cloud.deleteAccount(
+            reauthenticate = reauthenticate,
+            onLocalCleanup = { uid ->
+                savedTapStores.remove(uid)
+                runCatching {
+                    SavedTapStore.directoryForAccount(appContext.noBackupFilesDir, uid).deleteRecursively()
+                }
+                runCatching {
+                    spotifyClient.disconnect()
+                }
+                runCatching {
+                    sensorPreferencesStore.clearAccount(uid)
+                }
+            },
+        ).onSuccess {
+            bootstrapCoordinator.reset()
+        }
+    }
+
     fun isAppInForeground(): Boolean = foregroundState.get()
 
     fun onAppForegroundChanged(foreground: Boolean) {

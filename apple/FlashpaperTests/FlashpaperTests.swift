@@ -5367,11 +5367,27 @@ func writeSyntheticPortraitMovie(to url: URL, metadata: [AVMetadataItem], portra
     )
 
     writer.add(input)
-    writer.startWriting()
+    guard writer.startWriting() else {
+        throw writer.error ?? NSError(domain: "FlashpaperTests", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "AVAssetWriter failed to start writing (status=\(writer.status.rawValue))",
+        ])
+    }
     writer.startSession(atSourceTime: .zero)
 
     for frameIndex in 0 ..< 6 {
+        let readyDeadline = ContinuousClock.now + .seconds(15)
         while !input.isReadyForMoreMediaData {
+            if writer.status != .writing {
+                throw writer.error ?? NSError(domain: "FlashpaperTests", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "AVAssetWriter stopped writing (status=\(writer.status.rawValue))",
+                ])
+            }
+            if ContinuousClock.now >= readyDeadline {
+                writer.cancelWriting()
+                throw NSError(domain: "FlashpaperTests", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "Timed out waiting for AVAssetWriterInput.isReadyForMoreMediaData",
+                ])
+            }
             try await Task.sleep(for: .milliseconds(5))
         }
         var pixelBuffer: CVPixelBuffer?
@@ -5391,7 +5407,11 @@ func writeSyntheticPortraitMovie(to url: URL, metadata: [AVMetadataItem], portra
             }
             CVPixelBufferUnlockBaseAddress(buffer, [])
             let presentationTime = CMTime(value: CMTimeValue(frameIndex), timescale: 30)
-            adaptor.append(buffer, withPresentationTime: presentationTime)
+            if !adaptor.append(buffer, withPresentationTime: presentationTime) {
+                throw writer.error ?? NSError(domain: "FlashpaperTests", code: 4, userInfo: [
+                    NSLocalizedDescriptionKey: "AVAssetWriterInputPixelBufferAdaptor.append failed (status=\(writer.status.rawValue))",
+                ])
+            }
         }
     }
 

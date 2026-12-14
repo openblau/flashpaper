@@ -12,5 +12,9 @@ case "$1" in
   *) exit 2 ;;
 esac
 : "${ARTIFACT_PASSWORD:?Missing ARTIFACT_PASSWORD}"
-printf '%s\n' "$ARTIFACT_PASSWORD" | gpg --no-options --batch --no-symkey-cache \
-  --pinentry-mode loopback --passphrase-fd 0 --output "$3" "${mode[@]}" -- "$2"
+gnupg_home=$(mktemp -d "${TMPDIR:-/tmp}/flashpaper-gpg.XXXXXXXX")
+chmod 700 "$gnupg_home"
+trap 'rm -rf "$gnupg_home"' EXIT
+printf '%s\n' "$ARTIFACT_PASSWORD" | gpg --homedir "$gnupg_home" --no-options --no-greeting \
+  --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 0 \
+  --output "$3" "${mode[@]}" -- "$2"

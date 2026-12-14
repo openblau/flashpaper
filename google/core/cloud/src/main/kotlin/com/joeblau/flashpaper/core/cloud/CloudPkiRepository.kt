@@ -56,6 +56,7 @@ interface RemotePkiStoreBackend {
     suspend fun fetchPublicKey(uid: String): RemotePublicKeyRecord?
     suspend fun fetchPublicKeys(uids: List<String>): List<RemotePublicKeyRecord>
     suspend fun savePublicKey(record: RemotePublicKeyRecord)
+    suspend fun deleteKeys(uid: String) {}
 }
 
 /**
@@ -95,6 +96,11 @@ class InMemoryRemotePkiStoreBackend : RemotePkiStoreBackend {
             list.removeAll { it.documentId == record.documentId }
             list.add(record.copyBytes())
         }
+    }
+
+    override suspend fun deleteKeys(uid: String) {
+        privateKeys.remove(uid)
+        publicKeys.remove(uid)
     }
 
     /** Inserts a raw record (including potentially spoofed or legacy records) for unit testing. */
@@ -188,6 +194,38 @@ class FirestoreRemotePkiStoreBackend(private val access: DriveAccess) : RemotePk
             .document(record.documentId)
             .set(payload, SetOptions.merge())
             .await()
+    }
+
+    override suspend fun deleteKeys(uid: String) {
+        runCatching { access.files.remove(uid, "keys-v1") }
+        runCatching {
+            db.collection(CloudSchema.COLLECTION_PUBLIC_KEYS)
+                .document(CloudSchema.publicKeyDocumentId(uid))
+                .delete()
+                .await()
+        }
+        runCatching {
+            db.collection(CloudSchema.COLLECTION_PUBLIC_KEYS)
+                .document(uid)
+                .delete()
+                .await()
+        }
+        runCatching {
+            db.collection(CloudSchema.SUBCOLLECTION_PRIVATE_KEYS)
+                .document(uid)
+                .delete()
+                .await()
+        }
+        runCatching {
+            val legacyPrivate = db.collection(CloudSchema.COLLECTION_USERS)
+                .document(uid)
+                .collection(CloudSchema.SUBCOLLECTION_PRIVATE_KEYS)
+                .get()
+                .await()
+            for (doc in legacyPrivate.documents) {
+                runCatching { doc.reference.delete().await() }
+            }
+        }
     }
 
     private fun parsePublicKeySnapshot(
@@ -386,6 +424,24 @@ class CloudPkiRepository(
         runCatching {
             secretKeyStore.keyByteCount(KeyStoreAliases.PRIVATE_ENCRYPTION_KEY)
         }.getOrDefault(0)
+    }
+
+    /**
+     * Permanently deletes local and cloud cryptographic keys for [uid] during account deletion.
+     */
+    suspend fun deleteKeysForAccount(uid: String) = withContext(ioDispatcher) {
+        mutex.withLock {
+            runCatching { activeBackend().deleteKeys(uid) }
+            runCatching { localFallbackBackend.deleteKeys(uid) }
+            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PRIVATE_ENCRYPTION_KEY) }
+            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PUBLIC_ENCRYPTION_KEY) }
+            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PRIVATE_SIGNING_KEY) }
+            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PUBLIC_SIGNING_KEY) }
+            runCatching { secretKeyStore.deleteKey("pairing.$uid") }
+            if (driveUid == uid) {
+                driveUid = null
+            }
+        }
     }
 
     /**

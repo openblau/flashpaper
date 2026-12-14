@@ -685,6 +685,48 @@ class MenuAndSettingsTest {
         }
     }
 
+    @Test
+    fun deleteAccountFlow_requiresDeleteKeywordAndHandlesSuccessAndFailure() = runTest {
+        val haptics = RecordingHapticsEngine()
+        val auth = FakeAuthRepository()
+        val controller = MenuController(
+            appPreferences = FakeAppPreferencesRepository(),
+            userRepository = FakeUserRepository(),
+            groupRepository = FakeGroupRepository(),
+            messageRepository = FakeMessageRepository(),
+            authRepository = auth,
+            haptics = haptics,
+        )
+
+        controller.requestDeleteAccount()
+        assertTrue(controller.uiState.value.showDeleteAccountConfirm)
+        assertFalse(controller.uiState.value.canConfirmDeleteAccount)
+
+        controller.updateDeleteAccountInput("del")
+        assertFalse(controller.uiState.value.canConfirmDeleteAccount)
+        assertTrue(controller.confirmDeleteAccount().isFailure)
+        assertEquals("Type DELETE to confirm.", controller.uiState.value.deleteAccountError)
+        assertEquals(0, auth.deleteAccountCount)
+
+        // Failure keeps dialog open with clear message.
+        auth.nextDeleteAccountResult = Result.failure(IllegalStateException("Network offline"))
+        controller.updateDeleteAccountInput("delete")
+        assertTrue(controller.uiState.value.canConfirmDeleteAccount)
+        assertTrue(controller.confirmDeleteAccount().isFailure)
+        assertTrue(controller.uiState.value.showDeleteAccountConfirm)
+        assertFalse(controller.uiState.value.isDeletingAccount)
+        assertEquals("Network offline", controller.uiState.value.deleteAccountError)
+        assertEquals(1, auth.deleteAccountCount)
+
+        // Success closes dialog, resets input, and invokes deletion.
+        auth.nextDeleteAccountResult = Result.success(Unit)
+        assertTrue(controller.confirmDeleteAccount().isSuccess)
+        assertFalse(controller.uiState.value.showDeleteAccountConfirm)
+        assertEquals("", controller.uiState.value.deleteAccountInput)
+        assertNull(controller.uiState.value.deleteAccountError)
+        assertEquals(2, auth.deleteAccountCount)
+    }
+
     private class FakeAppPreferencesRepository : AppPreferencesRepository {
         private val _autoSave = MutableStateFlow(false)
         override val autoSaveEnabled: StateFlow<Boolean> = _autoSave.asStateFlow()
@@ -830,6 +872,8 @@ class MenuAndSettingsTest {
         private val _authState = MutableStateFlow<AuthState>(AuthState.SignedOut)
         override val authState: StateFlow<AuthState> = _authState.asStateFlow()
         var signOutCount = 0
+        var deleteAccountCount = 0
+        var nextDeleteAccountResult: Result<Unit> = Result.success(Unit)
 
         override suspend fun signInWithGoogle(
             idToken: String,
@@ -846,6 +890,14 @@ class MenuAndSettingsTest {
         override suspend fun signOut() {
             signOutCount += 1
             _authState.value = AuthState.SignedOut
+        }
+
+        override suspend fun deleteAccount(): Result<Unit> {
+            deleteAccountCount += 1
+            if (nextDeleteAccountResult.isSuccess) {
+                _authState.value = AuthState.SignedOut
+            }
+            return nextDeleteAccountResult
         }
     }
 }

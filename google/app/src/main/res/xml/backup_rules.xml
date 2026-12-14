@@ -7,6 +7,11 @@
     <exclude domain="file" path="encrypted-outbox" />
     <exclude domain="file" path="PendingGroupInvites.enc" />
 
+    <!-- Keep sessions, processed message FIFOs, and per-group sensor opt-ins strictly device-local -->
+    <exclude domain="file" path="datastore/flashpaper_cloud_prefs.preferences_pb" />
+    <exclude domain="file" path="datastore/flashpaper_group_sensors.preferences_pb" />
+    <exclude domain="file" path="datastore/flashpaper_music_preferences.preferences_pb" />
+
     <!-- Exclude hardware Keystore-wrapped cryptographic key and OAuth token preferences -->
     <exclude domain="sharedpref" path="com.joeblau.flashpaper.secret_keystore.xml" />
     <exclude domain="sharedpref" path="flashpaper_spotify_secure_tokens.xml" />

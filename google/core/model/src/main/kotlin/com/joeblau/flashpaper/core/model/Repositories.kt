@@ -26,6 +26,8 @@ interface AuthRepository {
     suspend fun signInDemoOffline(displayName: String = "Flashpaper User"): Result<FlashUser>
     suspend fun refreshSession(): AuthState
     suspend fun signOut()
+    suspend fun deleteAccount(): Result<Unit> =
+        Result.failure(UnsupportedOperationException("Account deletion is not available."))
 }
 
 interface UserRepository {

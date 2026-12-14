@@ -34,6 +34,10 @@ import java.util.Locale
  */
 object InviteLinkParser {
     private val TOKEN_REGEX = Regex("^[A-Za-z0-9_-]{6,128}$")
+    private val ACCEPTED_INVITE_HOSTS = setOf(
+        Constants.INVITE_HOST.lowercase(Locale.US),
+        "flashpaper.joeblau.com",
+    )
 
     fun buildInviteUrl(token: String): String {
         val clean = token.trim()
@@ -59,7 +63,8 @@ object InviteLinkParser {
         val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
         if (!uri.scheme.equals("https", ignoreCase = true)) return null
-        if (!uri.host.equals(Constants.INVITE_HOST, ignoreCase = true)) return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
+        if (host !in ACCEPTED_INVITE_HOSTS) return null
         if (uri.port != -1 || !uri.userInfo.isNullOrEmpty()) return null
 
         val path = uri.rawPath ?: return null
@@ -80,7 +85,8 @@ object InviteLinkParser {
         val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
         if (!uri.scheme.equals("https", ignoreCase = true)) return null
-        if (!uri.host.equals(Constants.INVITE_HOST, ignoreCase = true)) return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
+        if (host !in ACCEPTED_INVITE_HOSTS) return null
         if (uri.port != -1 || !uri.userInfo.isNullOrEmpty()) return null
         val path = uri.rawPath ?: return null
         if (!path.startsWith(Constants.FLASH_LINK_PATH_PREFIX)) return null
@@ -96,7 +102,7 @@ object InviteLinkParser {
  * a single text item never drop either link.
  */
 object GroupInvitationFormatter {
-    private val PLAY_STORE_HOSTS = setOf("play.google.com", "flashpaper.app")
+    private val PLAY_STORE_HOSTS = setOf("play.google.com", "flashpaper.app", "flashpaper.joeblau.com")
 
     fun groupDisplayName(group: FlashGroup): String =
         group.name.trim().takeIf { it.isNotEmpty() } ?: "Group"

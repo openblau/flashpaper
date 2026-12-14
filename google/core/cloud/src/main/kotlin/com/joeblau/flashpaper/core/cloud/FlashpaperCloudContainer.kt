@@ -186,6 +186,7 @@ class FlashpaperCloudContainer(
     }
 
     init {
+        authRepository.accountDeletionHandler = { deleteAccount() }
         CloudPushBridge.register(pushDelegate)
 
         scope.launch(Dispatchers.IO) {
@@ -254,6 +255,105 @@ class FlashpaperCloudContainer(
             }
             deviceId
         }
+    }
+
+    /**
+     * Permanently deletes the signed-in Flashpaper account, cloud records, personal Drive
+     * app data, paired notification routes, cryptographic keys, and local device state.
+     */
+    suspend fun deleteAccount(
+        reauthenticate: (suspend () -> Result<Unit>)? = null,
+        onLocalCleanup: (suspend (uid: String) -> Unit)? = null,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        authRepository.deleteAccountInternal(
+            beforeAuthDelete = { uid, useFirebase ->
+                // 1. Delete owned groups and leave joined groups while authenticated.
+                val groups = groupRepository.groups.value.ifEmpty {
+                    groupRepository.fetchAllGroups().getOrDefault(emptyList())
+                }
+                for (group in groups) {
+                    runCatching {
+                        if (group.isOwned || group.ownerUid == uid) {
+                            groupRepository.deleteGroup(group.id)
+                        } else {
+                            groupRepository.leaveGroup(group.id)
+                        }
+                    }
+                }
+
+                // 2. Clear undownloaded messages and revoke paired-phone push routes.
+                runCatching { messageRepository.flushUndownloadedMessages(manual = true) }
+                runCatching {
+                    val peerIds = peerPush.contacts().names.keys.toList()
+                    for (peerId in peerIds) {
+                        runCatching { peerPush.unpair(peerId) }
+                    }
+                }
+
+                // 3. Delete cloud and local PKI keys.
+                pkiRepository.deleteKeysForAccount(uid)
+
+                // 4. Delete Firestore user records, device registrations, and Drive app data.
+                if (useFirebase) {
+                    val db = FirebaseFirestore.getInstance()
+                    runCatching {
+                        val devices = db.collection(CloudSchema.COLLECTION_USERS)
+                            .document(uid)
+                            .collection(CloudSchema.SUBCOLLECTION_DEVICES)
+                            .get()
+                            .await()
+                        for (doc in devices.documents) {
+                            runCatching { doc.reference.delete().await() }
+                        }
+                    }
+                    runCatching {
+                        val sentPublic = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
+                            .whereEqualTo("creatorUid", uid)
+                            .get()
+                            .await()
+                        for (doc in sentPublic.documents) {
+                            if (!doc.id.startsWith("movie-")) {
+                                runCatching { doc.reference.delete().await() }
+                            }
+                        }
+                    }
+                    runCatching {
+                        val receivedPublic = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
+                            .whereEqualTo("recipientUid", uid)
+                            .get()
+                            .await()
+                        for (doc in receivedPublic.documents) {
+                            runCatching { doc.reference.delete().await() }
+                        }
+                    }
+                    runCatching {
+                        db.collection(CloudSchema.COLLECTION_USERS)
+                            .document(uid)
+                            .delete()
+                            .await()
+                    }
+                    runCatching {
+                        for (entry in authRepository.drive.groupIndex(uid)) {
+                            runCatching { authRepository.drive.delete(uid, entry.id) }
+                        }
+                    }
+                    runCatching {
+                        for (entry in authRepository.drive.deliveries(uid)) {
+                            runCatching { authRepository.drive.delete(uid, entry.id) }
+                        }
+                    }
+                }
+
+                // 5. Remove local ephemeral media, cached avatar, and pending invite queue.
+                runCatching { MediaStoragePaths.inboxDirectory(rootDir, uid).deleteRecursively() }
+                runCatching { File(MediaStoragePaths.avatarsDirectory(rootDir), "$uid.jpg").delete() }
+                runCatching { MediaStoragePaths.pendingInvitesFile(rootDir).delete() }
+                runCatching { File(appContext.cacheDir, "outbox").deleteRecursively() }
+                runCatching { File(appContext.cacheDir, "FlashpaperDrafts").deleteRecursively() }
+                runCatching { onLocalCleanup?.invoke(uid) }
+            },
+            reauthenticate = reauthenticate,
+        )
     }
 
     fun close() {

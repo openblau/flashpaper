@@ -567,7 +567,9 @@ private fun FlashpaperMenu(
                 val initialAutoFlush = remember(container.cloud.messageRepository) {
                     container.cloud.messageRepository.autoFlushPolicy.value.toMenuAutoFlushPolicy()
                 }
-                val menuController = remember(container, resolvedMusicProviderFlow, menuScope) {
+                val hostActivity = remember(context) { context.findHostActivity() }
+                val googleWebClientId = remember(context) { resolveGoogleWebClientId(context) }
+                val menuController = remember(container, resolvedMusicProviderFlow, menuScope, hostActivity, googleWebClientId) {
                     MenuController(
                         appPreferences = container.cloud.preferencesRepository,
                         userRepository = container.cloud.userRepository,
@@ -586,6 +588,20 @@ private fun FlashpaperMenu(
                                     container.cloud.messageRepository.autoFlushExpiredMessagesIfEnabled()
                                 }
                             }
+                        },
+                        onDeleteAccount = {
+                            val reauth: (suspend () -> Result<Unit>)? =
+                                if (hostActivity != null && !googleWebClientId.isNullOrBlank()) {
+                                    {
+                                        container.cloud.authRepository.reauthenticateWithCredentialManager(
+                                            activityContext = hostActivity,
+                                            serverClientId = googleWebClientId,
+                                        )
+                                    }
+                                } else {
+                                    null
+                                }
+                            container.deleteAccount(reauthenticate = reauth)
                         },
                         scope = menuScope,
                     )
