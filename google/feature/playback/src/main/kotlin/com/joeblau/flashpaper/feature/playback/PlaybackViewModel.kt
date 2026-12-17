@@ -5,8 +5,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
+import com.joeblau.flashpaper.core.model.senderDisplayName
 import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.FlashUser
+import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.FlashWeather
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
@@ -242,6 +244,7 @@ class PlaybackViewModel(
     private val fileExistsChecker: (String) -> Boolean = { path -> File(path).exists() },
     private val metadataReader: (File, CaptureMediaType) -> PlaybackMetadata? = DEFAULT_METADATA_READER,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val groups: StateFlow<List<FlashGroup>>? = null,
 ) : ViewModel() {
 
     private val sessionQueue = PlaybackSessionQueue()
@@ -291,8 +294,23 @@ class PlaybackViewModel(
         }
     }
 
+    private fun PlaybackCardItem.fromRoster(roster: List<FlashGroup>): PlaybackCardItem {
+        if (metadata.senderName.senderDisplayName() != null || metadata.senderUid.isNullOrBlank()) return this
+        val member = roster.firstOrNull { it.id == metadata.groupId }?.members
+            ?.firstOrNull { it.uid == metadata.senderUid && (it.isAccepted || it.isOwner) } ?: return this
+        val name = member.displayName.senderDisplayName() ?: return this
+        return copy(metadata = metadata.copy(senderName = name), senderAvatarUrl = senderAvatarUrl ?: member.avatarUrl)
+    }
+
     private fun observeInbox() {
         val repo = messageRepository ?: return
+        if (groups != null) viewModelScope.launch {
+            groups.collect { roster ->
+                _uiState.update { state ->
+                    state.copy(activeCard = state.activeCard?.fromRoster(roster), previewCard = state.previewCard?.fromRoster(roster))
+                }
+            }
+        }
         viewModelScope.launch {
             repo.inboxTaps.collect { snapshot ->
                 val pathsToCheck = buildSet(snapshot.size + sessionQueue.pendingCount) {
@@ -815,7 +833,7 @@ class PlaybackViewModel(
     }
 
     private suspend fun resolveInboxCard(tap: InboxTap): PlaybackCardItem {
-        getCachedCard(tap.id)?.let { return it }
+        getCachedCard(tap.id)?.let { return it.fromRoster(groups?.value.orEmpty()) }
         val card = withContext(ioDispatcher) {
             hydrateInboxTap(
                 tap = tap,
@@ -825,7 +843,7 @@ class PlaybackViewModel(
             )
         }
         putCachedCard(tap.id, card)
-        return card
+        return card.fromRoster(groups?.value.orEmpty())
     }
 
     private fun resolveSavedTapCard(savedTap: SavedTap): PlaybackCardItem {
@@ -842,13 +860,13 @@ class PlaybackViewModel(
 
     private fun placeholderSavedTapCard(savedTap: SavedTap): PlaybackCardItem {
         val base = PlaybackMetadata(
-            senderName = savedTap.senderName,
+            senderName = savedTap.senderName.senderDisplayName(),
             capturedAtEpochMs = savedTap.savedAtEpochMs.takeIf { it > 0L }
                 ?: System.currentTimeMillis(),
         )
         val avatarUrl = resolveAvatarUrl(
             senderUid = null,
-            senderName = savedTap.senderName,
+            senderName = savedTap.senderName.senderDisplayName(),
             friends = userRepository?.friends?.value.orEmpty(),
             currentUser = userRepository?.currentUser?.value,
         )
@@ -895,7 +913,7 @@ class PlaybackViewModel(
                 fallbackSenderUid = tap.senderUid,
                 fallbackGroupId = tap.groupId,
                 fallbackCapturedAtEpochMs = tap.receivedAtEpochMs,
-            )
+            ).withSenderName(friends, currentUser)
             val avatarUrl = resolveAvatarUrl(
                 senderUid = merged.senderUid ?: tap.senderUid,
                 senderName = merged.senderName,
@@ -919,7 +937,7 @@ class PlaybackViewModel(
         ): PlaybackCardItem {
             val embedded = metadataReader(File(savedTap.filePath), savedTap.mediaType)
             val base = PlaybackMetadata(
-                senderName = savedTap.senderName,
+                senderName = savedTap.senderName.senderDisplayName(),
                 capturedAtEpochMs = savedTap.savedAtEpochMs.takeIf { it > 0L }
                     ?: System.currentTimeMillis(),
             )
@@ -930,7 +948,7 @@ class PlaybackViewModel(
                 fallbackSenderUid = null,
                 fallbackGroupId = null,
                 fallbackCapturedAtEpochMs = base.capturedAtEpochMs,
-            )
+            ).withSenderName(friends, currentUser)
             val avatarUrl = resolveAvatarUrl(
                 senderUid = merged.senderUid,
                 senderName = merged.senderName,
@@ -946,6 +964,12 @@ class PlaybackViewModel(
             )
         }
 
+        private fun PlaybackMetadata.withSenderName(friends: List<FlashUser>, currentUser: FlashUser?): PlaybackMetadata {
+            if (senderName != null || senderUid.isNullOrBlank()) return this
+            val sender = friends.firstOrNull { it.uid == senderUid } ?: currentUser?.takeIf { it.uid == senderUid }
+            return copy(senderName = sender?.displayName.senderDisplayName())
+        }
+
         private fun mergeMetadata(
             primary: PlaybackMetadata,
             fallback: PlaybackMetadata?,
@@ -959,8 +983,7 @@ class PlaybackViewModel(
             val validCoords = PlaybackFooterFormatter.isValidCoordinate(lat, lon)
             val rawMerged = PlaybackMetadata(
                 avatarData = fallback?.avatarData ?: primary.avatarData,
-                senderName = primary.senderName?.takeIf { it.isNotBlank() }
-                    ?: fallback?.senderName?.takeIf { it.isNotBlank() },
+                senderName = primary.senderName.senderDisplayName() ?: fallback?.senderName.senderDisplayName(),
                 senderUid = primary.senderUid?.takeIf { it.isNotBlank() }
                     ?: fallback?.senderUid?.takeIf { it.isNotBlank() }
                     ?: fallbackSenderUid,
@@ -1030,6 +1053,7 @@ class PlaybackViewModel(
             viewerLocationFlow: StateFlow<LocationFix?>? = null,
             initialGalleryTaps: List<SavedTap> = emptyList(),
             initialGalleryIndex: Int = 0,
+            groups: StateFlow<List<FlashGroup>>? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1047,6 +1071,7 @@ class PlaybackViewModel(
                     viewerLocationFlow = viewerLocationFlow,
                     initialGalleryTaps = initialGalleryTaps,
                     initialGalleryIndex = initialGalleryIndex,
+                    groups = groups,
                 ) as T
             }
         }

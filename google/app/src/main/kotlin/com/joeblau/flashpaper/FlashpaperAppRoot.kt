@@ -124,6 +124,8 @@ fun FlashpaperAppRoot(
     container: FlashpaperAppContainer,
     modifier: Modifier = Modifier,
     openInboxRequestCount: Int = 0,
+    phoneLink: String? = null,
+    onDismissPhoneLink: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -289,6 +291,9 @@ fun FlashpaperAppRoot(
         RootDestination.MAIN_CAMERA -> {
             val user = signedInState?.user
             if (user != null) {
+                if (phoneLink != null && bootstrap.bootstrappedUid == user.uid) {
+                    PhoneLinkDialog(container, phoneLink, onDismissPhoneLink)
+                }
                 FlashpaperMainNavHost(
                     container = container,
                     signedInUser = user,
@@ -490,6 +495,7 @@ private fun FlashpaperMainNavHost(
                             haptics = container.haptics,
                             userRepository = container.cloud.userRepository,
                             viewerLocationFlow = container.locationSensor.lastKnownLocation,
+                            groups = container.cloud.groupRepository.groups,
                         )
                     },
                 )
@@ -695,6 +701,7 @@ private fun FlashpaperMenu(
                 GroupEditorScreen(
                     groupRepository = container.cloud.groupRepository,
                     existingGroup = existingGroup,
+                    peerNotifications = container.cloud.peerPush,
                     haptics = container.haptics,
                     currentUserUid = signedInUser.uid,
                     onDismiss = { navController.popBackStack() },
@@ -968,4 +975,44 @@ private fun MenuAutoFlushPolicy.toCloudAutoFlushPolicy(): CloudAutoFlushPolicy =
     MenuAutoFlushPolicy.ONE_WEEK -> CloudAutoFlushPolicy.ONE_WEEK
     MenuAutoFlushPolicy.ONE_MONTH -> CloudAutoFlushPolicy.ONE_MONTH
     MenuAutoFlushPolicy.ONE_YEAR -> CloudAutoFlushPolicy.ONE_YEAR
+}
+
+@Composable
+private fun PhoneLinkDialog(container: FlashpaperAppContainer, text: String, dismiss: () -> Unit) {
+    val push = container.cloud.peerPush
+    val scope = rememberCoroutineScope()
+    val title = remember(text) { push.previewPhoneLink(text) }
+    var busy by remember(text) { mutableStateOf(false) }
+    var result by remember(text) { mutableStateOf<String?>(null) }
+    val canJoin = title != null && result == null
+    AlertDialog(
+        onDismissRequest = { if (!busy) dismiss() },
+        title = { Text(if (canJoin) "Join “$title”?" else "Group Invitation") },
+        text = {
+            Text(result ?: if (title == null) "This link is invalid or expired. Ask for a new invitation."
+                else "Only join if you trust the sender. Keep both phones online to finish connecting.")
+        },
+        dismissButton = {
+            if (canJoin) TextButton(onClick = dismiss, enabled = !busy) { Text("Cancel") }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = {
+                if (!canJoin) dismiss() else {
+                    busy = true
+                    scope.launch {
+                        try {
+                            push.joinPhoneLink(text)
+                            result = "Check My Groups for confirmation from the owner’s phone."
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            result = "Couldn’t join. Check your connection or ask for a fresh link."
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
+            }) { Text(if (busy) "Joining…" else if (canJoin) "Join Group" else "OK") }
+        },
+    )
 }

@@ -127,6 +127,7 @@ nonisolated struct VideoEnvelope: Sendable {
             let movie = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: ciphertext), using: SymmetricKey(data: material.key))
             let output = destination ?? URL.randomInboxSaveURL(fileExtension: .mov, date: record.creationDate ?? Date())
             try movie.write(to: output, options: .atomic)
+            MovieSender.attach(record.creatorUserRecordID?.recordName, to: output)
         }
         let id = CKRecord.ID(recordName: material.receiptName, zoneID: record.recordID.zoneID)
         let receipt = CKRecord(recordType: .videoReceipt, recordID: id)

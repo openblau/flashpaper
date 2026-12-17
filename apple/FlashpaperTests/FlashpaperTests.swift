@@ -203,6 +203,40 @@ struct PublicKeyCryptographyTests {
 
 @Suite("Timestamps & Media Metadata", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 struct TimestampAndMetadataTests {
+    @Test func publicSenderOnlyUsesTheSignedInAccount() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = CKRecord(recordType: .userAlias)
+        profile[UserAliasKey.creator] = CKRecord.Reference(recordID: .init(recordName: "one"), action: .none)
+        profile[UserAliasKey.name] = ProfileName.placeholder
+        defaults.set("one", forKey: Constant.currentUserRecordName)
+        defaults.set(try CKRecord.archive(record: profile), forKey: Constant.userAccount)
+        defaults.set("Jo Chen", forKey: Constant.currentUserName)
+        #expect(ProfileName.cachedSender(defaults: defaults) == "Jo Chen")
+        defaults.set("two", forKey: Constant.currentUserRecordName)
+        #expect(ProfileName.cachedSender(defaults: defaults) == nil)
+    }
+
+    @MainActor @Test func firstMovieUsesMatchingPortraitAndIgnoresPlaceholder() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("movie".utf8).write(to: url)
+        let sender = UUID().uuidString
+        let account = UUID().uuidString
+        MovieSender.attach(sender, to: url)
+        MovieSender.remember([FriendContact(recordName: "other", displayName: "Other Person")], viewer: account)
+        #expect(MovieSender.name(for: url, account: account) == nil)
+        MovieSender.remember([FriendContact(recordName: sender, displayName: "Jo Chen")], viewer: account)
+        #expect(MovieSender.name(for: url, account: account) == "Jo Chen")
+        #expect(MovieSender.name(for: url, account: "different") == nil)
+        #expect(try Data(contentsOf: url) == Data("movie".utf8))
+        for name in [" Flashpaper User ", "Flashpaper", "Flashpaper Member", "-", ""] {
+            #expect(ProfileName.sender(name) == nil)
+        }
+        #expect(ProfileName.sender(" Jo Chen ") == "Jo Chen")
+    }
+
     @Test func androidMovieReadsSenderPinAndRespectsLocationRedaction() async throws {
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -2117,6 +2151,56 @@ private final class PreviewPlayer: NSObject, MusicPlaybackControlling {
 @Suite("Inviting to Flashpaper", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 @MainActor
 struct GroupInvitationTests {
+    @MainActor @Test func phoneLinkSurvivesLaunchAndSignIn() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now: Int64 = 1_800_000_000_123
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let offer = GroupSignal(action: .invite, group: UUID(), generation: now, title: "CONTENT", sentAt: now / 1000)
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: offer)
+        let incoming = try #require(URL(string: PhoneGroupLink.app + link.bytes.pushBase64))
+        #expect(SceneDelegate.queuePhoneLink([incoming], defaults: defaults))
+        #expect(!SceneDelegate.queuePhoneLink([URL(string: "com.joeblau.flashpaper.spotify://callback")!], defaults: defaults))
+        let queued = try #require(UserDefaults(suiteName: suite)?.string(forKey: SceneDelegate.pendingLink))
+        #expect(try PhoneGroupLink(queued, now: now + 60_000).url == link.url)
+    }
+
+    @Test func phoneLinkUsesTheSameWireFormatAsAndroid() throws {
+        let now: Int64 = 1_800_000_000_123
+        let text = PhoneGroupLink.web + "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9GUEcxAQAAAABrSdIAEAAAAAAAQACAAAAAAAAAASAAAAAAAEAAgAAAAAAAAAIAAAGjGFxQe1dlZWtlbmQg8J-agA"
+        let example = try PhoneGroupLink(text, now: now)
+        #expect(example.offer.title == "Weekend 🚀")
+        // Captured from the Kotlin implementation using the same synthetic keys.
+        let androidBox = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlTHVSOlRBpXUbu9YnTrWR_nyIojkUPBDCUJCqS1-GVmpmceMq3ErJJ800NJJ0ZkFKcaL-liRPoSwR_MKJu-t6sIJ98-bg3Zo8P0NUkPf8mG5rA"
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let fixture = try PhoneGroupLink(owner: a.publicKey.rawRepresentation, offer: example.offer)
+        #expect(try fixture.claimant(androidBox, key: a, now: now) == b.publicKey.rawRepresentation)
+        #expect(example.url.absoluteString == text)
+        #expect(example.route == "CNZdKRK25qF4-yh_PQN4140H92FtquLdoPtq58iYNKo")
+        #expect(throws: PushError.self) { try PhoneGroupLink(text, now: now + 86_400_000) }
+        #expect(throws: PushError.self) { try PhoneGroupLink(text + "=", now: now) }
+        #expect(throws: PushError.self) { try PhoneGroupLink(text.replacingOccurrences(of: "web.app", with: "example.com"), now: now) }
+
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let member = Curve25519.KeyAgreement.PrivateKey()
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: example.offer)
+        let box = try link.request(using: member)
+        #expect(try link.claimant(box, key: owner, now: now) == member.publicKey.rawRepresentation)
+        #expect(throws: PushError.self) { try link.request(using: owner) }
+        var different = example.offer
+        different.id = UUID()
+        let other = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: different)
+        #expect(throws: PushError.self) { try other.claimant(box, key: owner, now: now) }
+
+        let invited = link.membership(peer: member.publicKey.rawRepresentation, owned: true)
+        let waiting = link.membership(peer: owner.publicKey.rawRepresentation, owned: false)
+        let accepted = try #require(GroupEffect.apply(waiting.signal(.join), from: invited.peer, rows: [invited], now: now))
+        let confirmed = try #require(GroupEffect.apply(accepted.entry.signal(.confirm), from: waiting.peer, rows: [waiting], now: now))
+        #expect(confirmed.entry.state == .member && confirmed.entry.viaLink == true)
+    }
+
     @Test("Edit Group can generate an invite before a share exists without saving an edit")
     func editorInvite() async throws {
         let group = CKRecord(recordType: .group)
@@ -2135,6 +2219,7 @@ struct GroupInvitationTests {
         defer { window.isHidden = true }
         window.layoutIfNeeded()
         let invite = try #require(editor.view.descendant(UIButton.self, label: "Invite Link"))
+        #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone or Android") != nil)
         #expect(requests.isEmpty && invite.isEnabled && group.share == nil)
         #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
         invite.sendActions(for: .touchUpInside)
@@ -2158,6 +2243,7 @@ struct GroupInvitationTests {
         for editor in [GroupEditorViewController(), GroupEditorViewController(group: member)] {
             editor.loadViewIfNeeded()
             #expect(editor.view.descendant(UIButton.self, label: "Invite Link") == nil)
+            #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone or Android") == nil)
         }
     }
 
@@ -4137,14 +4223,17 @@ struct GroupIconTests {
             let image = try #require(GroupIcon(mark: .members).image(members: people, thumbnail: thumbnail).cgImage)
             #expect(image.width == (thumbnail ? 144 : 512))
             let width = CGFloat(image.width) / CGFloat(side)
-            let height = side == 1 || thumbnail ? width : width * 0.77
+            let height = width
             for slot in 0..<(side * side) {
                 let center = CGRect(x: (CGFloat(slot % side) + 0.5) * width,
                                     y: (CGFloat(slot / side) + 0.5) * height, width: 1, height: 1)
                 let sample = try #require(image.cropping(to: center))
                 pixel.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
                 if slot < count {
-                    #expect(bytes[slot % 2] > 220, "Missing portrait in slot \(slot) of \(count)")
+                    let channel = bytes[slot % 2]
+                    let fade = thumbnail ? 0 : max(0, (center.minY / CGFloat(image.height) - 0.58) / 0.42)
+                    let expected = 255 * (1 - 0.72 * fade)
+                    #expect(abs(CGFloat(channel) - expected) < 12, "Missing portrait or incorrect gradient in slot \(slot) of \(count)")
                 } else {
                     #expect(bytes[0] < 80 && bytes[1] < 80 && bytes[2] < 80)
                 }

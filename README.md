@@ -26,7 +26,11 @@ Use **Share Group** and **Join Group** in **My Groups → Tap to Pair**. Verify 
 
 ## Joining groups across iPhone and Android
 
-To share a link, open **My Groups** and tap the pencil beside a group you own. Use **Invite Link** under the name to create, copy or share the group's link. You can do this without editing or saving the group. Anyone with the link can join on the same platform. iPhone uses iCloud and Android uses Flashpaper invite links. For a group with both kinds of phones, use nearby pairing.
+Open **My Groups** and tap the pencil beside a group you own. Choose **Invite iPhone or Android** and copy or share the link. Each link lets one person join within 24 hours. Create another link for each additional person. Send it privately, since the first person to redeem it can join.
+
+The recipient opens the link on their phone, taps **Open in Flashpaper** if shown, checks the group name and taps **Join Group**. Both phones need the updated app. Open Flashpaper on the owner’s phone to finish confirming the new member. Check **My Groups** for the result.
+
+The existing **Invite Link** option still creates a native iCloud or Android invitation. Choose that option for people using the same platform who should join through its cloud service.
 
 In **My Groups**, open a group you own and choose nearby sharing. The other person opens **Tap to Pair → Join Group**. Compare codes, then choose **Codes Match** on both phones. The recipient can join immediately or tap **Join** on the invitation in **My Groups**. To invite a phone you’ve already paired, open the group and choose **Invite a Paired Phone**. Invitations expire after 24 hours. Open Flashpaper on both phones and use **Retry** if confirmation stalls.
 

@@ -1,0 +1,138 @@
+import CloudKit
+import CryptoKit
+import UIKit
+
+/// Public phone key + FPG1 invite. The random invitation ID is a bearer secret.
+/// Only its route digest reaches the relay. The redemption echoes the ID inside
+/// an authenticated peer box, binding the first valid request to one phone.
+nonisolated struct PhoneGroupLink {
+    static let web = "https://flashpaper-app.web.app/join/#"
+    static let app = "com.joeblau.flashpaper.join://group/#"
+    let owner: Data
+    let offer: GroupSignal
+    let bytes: Data
+
+    var url: URL { URL(string: Self.web + bytes.pushBase64)! }
+    var route: String { Data(SHA256.hash(data: bytes)).pushBase64 }
+
+    init(owner: Data, offer: GroupSignal) throws {
+        guard owner.count == 32, offer.action == .invite, offer.generation / 1000 == offer.sentAt,
+              offer.title == FlashPreview(sender: offer.title, type: 1).sender else { throw PushError.invalid }
+        self.owner = owner
+        self.offer = offer
+        bytes = try owner + offer.encode()
+    }
+
+    init(_ text: String, now: Int64) throws {
+        guard let prefix = [Self.web, Self.app].first(where: { text.hasPrefix($0) }),
+              text.utf8.count <= 320, let raw = Data(pushBase64: String(text.dropFirst(prefix.count))),
+              raw.count > 85 else { throw PushError.invalid }
+        let signal = try GroupSignal.decode(Data(raw.dropFirst(32)), now: now / 1000)
+        guard signal.generation > now - 86_400_000 else { throw PushError.invalid }
+        try self.init(owner: raw.prefix(32), offer: signal)
+    }
+
+    func request(using key: Curve25519.KeyAgreement.PrivateKey) throws -> String {
+        let channel = try PeerChannel(local: key, peer: owner)
+        let join = GroupSignal(action: .join, group: offer.group, generation: offer.generation,
+                               sentAt: offer.sentAt, id: offer.id)
+        guard let sealed = try Data(pushBase64: channel.sealBytes(join.encode())) else { throw PushError.invalid }
+        return (key.publicKey.rawRepresentation + sealed).pushBase64
+    }
+
+    func claimant(_ box: String, key: Curve25519.KeyAgreement.PrivateKey, now: Int64) throws -> Data {
+        guard key.publicKey.rawRepresentation == owner, box.utf8.count == 151,
+              let raw = Data(pushBase64: box), offer.generation > now - 86_400_000 else { throw PushError.invalid }
+        let peer = Data(raw.prefix(32))
+        let channel = try PeerChannel(local: key, peer: peer)
+        let join = try GroupSignal.decode(channel.decrypt(Data(raw.dropFirst(32)).pushBase64), now: now / 1000)
+        guard join.action == .join, join.id == offer.id, join.sentAt == offer.sentAt, join.generation == offer.generation,
+              join.group == offer.group else { throw PushError.invalid }
+        return peer
+    }
+
+    func membership(peer: Data, owned: Bool) -> PhoneMembership {
+        PhoneMembership(group: offer.group, title: offer.title, peer: peer, owned: owned,
+                        generation: offer.generation, state: owned ? .invited : .joining, viaLink: true)
+    }
+}
+
+extension PeerPush {
+    private var linkTime: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    private func ownedRecord(_ group: UUID) -> CKRecord? {
+        Current.cloudKitGroupsSubject.value?.first {
+            $0.isOwnedByCurrentUser && UUID(uuidString: $0.recordID.recordName) == group
+        }
+    }
+
+    private func linkPrefix(_ owner: Data) -> String { "peer.invite." + owner.pushBase64 + "." }
+
+    func createLink(for record: CKRecord) async throws -> URL {
+        guard let key = identity(), let token, let group = UUID(uuidString: record.recordID.recordName),
+              let saved = ownedRecord(group), saved.recordID == record.recordID else { throw PushError.unavailable }
+        let owner = key.publicKey.rawRepresentation
+        let now = linkTime
+        let name = FlashPreview(sender: saved[GroupKey.name] as? String, type: 1).sender
+        let offer = GroupSignal(action: .invite, group: group, generation: now,
+                                title: name.isEmpty ? "Group" : name, sentAt: now / 1000)
+        let link = try PhoneGroupLink(owner: owner, offer: offer)
+        let credential = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).pushBase64 }
+        try await post(["action": "register", "token": token, "route": link.route, "owner": credential])
+        guard identity()?.publicKey.rawRepresentation == owner, ownedRecord(group) != nil else { throw PushError.invalid }
+        let prefix = linkPrefix(owner)
+        for (name, value) in defaults.dictionaryRepresentation() where name.hasPrefix(prefix) {
+            guard let stored = value as? [String], let text = stored.first,
+                  (try? PhoneGroupLink(text, now: now)) != nil else {
+                defaults.removeObject(forKey: name)
+                continue
+            }
+        }
+        defaults.set([link.url.absoluteString, credential], forKey: prefix + link.route)
+        return link.url
+    }
+
+    func joinLink(_ text: String) async throws {
+        let link = try PhoneGroupLink(text, now: linkTime)
+        guard let key = identity(), let token else { throw PushError.unavailable }
+        let waiting = link.membership(peer: link.owner, owned: false)
+        let channel = try PeerChannel(local: key, peer: link.owner)
+        let box = try link.request(using: key)
+        try await post(["action": "register", "token": token, "route": channel.incoming, "owner": channel.owner])
+        guard identity()?.publicKey.rawRepresentation == key.publicKey.rawRepresentation else { throw PushError.invalid }
+        let old = rows(key).first { $0.id == waiting.id }
+        if let old, old.state == .member { return }
+        guard old == waiting || (old?.generation ?? 0) < waiting.generation else { throw PushError.invalid }
+        put(waiting, key: key)
+        do {
+            try await post(["action": "group", "route": link.route, "box": box])
+        } catch {
+            // The owner may already have consumed this link but its confirmation was lost.
+            if old == waiting { return try await joinGroup(waiting) }
+            if rows(key).contains(waiting) {
+                if let old { put(old, key: key) } else { removePendingLink(waiting, key: key) }
+            }
+            throw error
+        }
+    }
+
+    func redeemLink(route: String, box: String, key: Curve25519.KeyAgreement.PrivateKey) async -> UIBackgroundFetchResult? {
+        let owner = key.publicKey.rawRepresentation
+        let slot = linkPrefix(owner) + route
+        guard let stored = defaults.stringArray(forKey: slot), stored.count == 2 else { return nil }
+        guard let link = try? PhoneGroupLink(stored[0], now: linkTime), link.route == route,
+              let peer = try? link.claimant(box, key: key, now: linkTime),
+              ownedRecord(link.offer.group) != nil else { return .noData }
+        let entry = link.membership(peer: peer, owned: true)
+        if let old = rows(key).first(where: { $0.id == entry.id }),
+           old.state == .member || old.generation >= entry.generation { return .noData }
+        // No suspension between claiming this capability and recording the member.
+        defaults.removeObject(forKey: slot)
+        put(entry, key: key)
+        guard let effect = applyGroup(entry.signal(.join), peer: peer, key: key) else { return .noData }
+        refresh()
+        await sendReplies(effect, key: key)
+        try? await post(["action": "revoke", "route": route, "owner": stored[1]])
+        return .newData
+    }
+}

@@ -213,6 +213,10 @@ final class PlaybackViewController: UIViewController {
                         self.playerView.image = UIImage(cgImage: frame.image)
                     }
                 }
+                if loaded.author == "-", let name = await MovieSender.resolveMissingName(for: url) {
+                    self.playbackMetadata?.author = name
+                    self.updateSenderTitle(self.playbackMetadata)
+                }
             }
         }
 
@@ -388,12 +392,16 @@ final class PlaybackViewController: UIViewController {
         }
     }
 
-    private func applyPlaybackMetadata(_ metadata: PlaybackMetadata?) {
-        title = [metadata?.author, metadata?.group].compactMap { $0 }
+    private func updateSenderTitle(_ metadata: PlaybackMetadata?) {
+        title = [ProfileName.sender(metadata?.author), metadata?.group].compactMap { $0 }
             .filter { !$0.isEmpty && $0 != "-" }
             .joined(separator: " · ")
 
         senderLabel.text = title
+    }
+
+    private func applyPlaybackMetadata(_ metadata: PlaybackMetadata?) {
+        updateSenderTitle(metadata)
         locationView.configure(playbackMetadata: metadata)
         if case .movie = mediaCapture, let metadata,
            let track = PlaybackSong(title: metadata.title, artist: metadata.artist, songID: metadata.songId) {

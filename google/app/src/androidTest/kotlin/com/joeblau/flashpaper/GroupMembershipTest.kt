@@ -37,7 +37,8 @@ class GroupMembershipTest {
     private fun openEditor(group: FlashGroup?) {
         compose.setContent {
             FlashpaperTheme {
-                GroupEditorScreen(groupRepository = groups, existingGroup = group, currentUserUid = "me", onDismiss = {})
+                GroupEditorScreen(groupRepository = groups, existingGroup = group, currentUserUid = "me",
+                    peerNotifications = phones, onDismiss = {})
             }
         }
     }
@@ -57,6 +58,16 @@ class GroupMembershipTest {
     }
 
     @Test
+    fun crossPlatformLinkOnlyUsesPhoneSharing() {
+        openEditor(groups.groups.value.first())
+        compose.onNodeWithText("Invite iPhone or Android").performScrollTo().performClick()
+        compose.onNodeWithText("https://flashpaper-app.web.app/join/#sample").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Copy Link").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Share").performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { assertEquals(emptyList<String>(), groups.linkRequests) }
+    }
+
+    @Test
     fun editorShowsTheExistingLinkWithoutRegeneratingIt() {
         val url = "https://flashpaper.app/invite/existing_123"
         openEditor(groups.groups.value.first().copy(shareUrl = url))
@@ -69,12 +80,14 @@ class GroupMembershipTest {
     fun memberCannotCreateAnInviteInTheEditor() {
         openEditor(groups.groups.value.first().copy(isOwned = false, ownerUid = "someoneElse"))
         compose.onNodeWithText("Invite Link").assertDoesNotExist()
+        compose.onNodeWithText("Invite iPhone or Android").assertDoesNotExist()
     }
 
     @Test
     fun unsavedGroupDoesNotOfferAnInvite() {
         openEditor(null)
         compose.onNodeWithText("Invite Link").assertDoesNotExist()
+        compose.onNodeWithText("Invite iPhone or Android").assertDoesNotExist()
     }
 
     private fun openGroups() {
@@ -187,6 +200,7 @@ class GroupMembershipTest {
             PhoneMembership("other", "Other", "sam", true, 2, State.MEMBER),
             PhoneMembership("other", "Other", "june", true, 3, State.MEMBER),
         )
+        override suspend fun createPhoneLink(group: FlashGroup) = "https://flashpaper-app.web.app/join/#sample"
         override suspend fun contacts() = PairedContacts(mapOf("sam" to "Sam", "june" to "June"))
         override suspend fun memberships() = rows
         override suspend fun invitePhone(group: FlashGroup, peer: String) {

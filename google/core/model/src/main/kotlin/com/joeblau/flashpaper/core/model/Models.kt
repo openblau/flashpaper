@@ -19,10 +19,16 @@ data class PhoneMembership(
     val owned: Boolean,
     val generation: Long,
     val state: State,
+    val viaLink: Boolean = false,
 ) {
     enum class State { INVITED, JOINING, MEMBER, CLOSED }
 
     fun expired(now: Long) = state != State.MEMBER && generation + 86_400_000L < now
+}
+
+/** Never show a default profile or device label as a sender's name. */
+fun String?.senderDisplayName(): String? = this?.trim()?.takeUnless {
+    it.isEmpty() || it.lowercase() in setOf("-", "flashpaper", "flashpaper user", "flashpaper member", "ipad", "iphone", "android")
 }
 
 @Serializable

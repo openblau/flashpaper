@@ -424,6 +424,7 @@ fun GroupShareSheetContent(
             groupRepository = groupRepository,
             haptics = haptics,
             canCreate = canManage,
+            peerNotifications = phones,
             enabled = !isMutating,
             onLoading = { isMutating = it },
         )
@@ -708,6 +709,7 @@ internal fun GroupInviteLink(
     canCreate: Boolean,
     enabled: Boolean,
     onLoading: (Boolean) -> Unit,
+    peerNotifications: PeerNotifications? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -721,19 +723,28 @@ internal fun GroupInviteLink(
 
     var shareError by remember(group.id) { mutableStateOf<String?>(null) }
 
-    val loadShareUrl: () -> Unit = {
+    var crossPlatform by remember(group.id) { mutableStateOf(false) }
+    var retryPhoneLink by remember(group.id) { mutableStateOf(false) }
+    fun loadShareUrl(phoneLink: Boolean) {
         if (canCreate && enabled && !isLoadingLink) {
+            retryPhoneLink = phoneLink
             isLoadingLink = true
             onLoading(true)
             linkError = null
             scope.launch {
                 try {
-                    shareUrl = groupRepository.ensureShareUrl(group.id).getOrThrow()
+                    shareUrl = if (phoneLink) {
+                        requireNotNull(peerNotifications).createPhoneLink(group)
+                    } else {
+                        groupRepository.ensureShareUrl(group.id).getOrThrow()
+                    }
+                    crossPlatform = phoneLink
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (err: Exception) {
                     haptics?.play(HapticCue.ERROR)
-                    linkError = err.localizedMessage ?: "Couldn't generate group invite link."
+                    linkError = if (phoneLink) "Couldn’t create the link. Check your connection and try again."
+                        else err.localizedMessage ?: "Couldn't generate group invite link."
                 } finally {
                     isLoadingLink = false
                     onLoading(false)
@@ -780,6 +791,21 @@ internal fun GroupInviteLink(
                 )
             }
 
+            if (canCreate && peerNotifications != null) {
+                Text(
+                    "One person can join from iPhone or Android within 24 hours.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.7f),
+                )
+                Button(onClick = { loadShareUrl(true) }, enabled = enabled && !isLoadingLink) {
+                    Text(if (crossPlatform) "Create Another Link" else "Invite iPhone or Android")
+                }
+                if (crossPlatform) {
+                    TextButton(onClick = { loadShareUrl(false) }, enabled = enabled && !isLoadingLink) {
+                        Text("Use Android Invite Link")
+                    }
+                }
+            }
             when {
                 shareUrl == null && !isLoadingLink && linkError == null -> {
                     if (canCreate) {
@@ -788,7 +814,7 @@ internal fun GroupInviteLink(
                             style = MaterialTheme.typography.bodySmall,
                             color = Color.White.copy(alpha = 0.7f),
                         )
-                        OutlinedButton(onClick = loadShareUrl, enabled = enabled) { Text("Create Invite Link") }
+                        OutlinedButton(onClick = { loadShareUrl(false) }, enabled = enabled) { Text("Create Invite Link") }
                     } else {
                         Text("Ask the owner for an invitation.")
                     }
@@ -828,7 +854,7 @@ internal fun GroupInviteLink(
                             enabled = enabled && canCreate,
                             onClick = {
                                 haptics?.play(HapticCue.TAP)
-                                loadShareUrl()
+                                loadShareUrl(retryPhoneLink)
                             },
                         ) {
                             Icon(

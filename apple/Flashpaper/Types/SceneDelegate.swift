@@ -45,6 +45,15 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
             .store(in: &cancellables)
 
+        Current.cloudKitGroupsSubject
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.showPhoneLink()
+                Task { await PeerPush.shared.checkDeliveredGroups() }
+            }
+            .store(in: &cancellables)
+        receivePhoneLink(connectionOptions.urlContexts)
         if let metadata = connectionOptions.cloudKitShareMetadata {
             GroupInvitationInbox.shared.receive(metadata)
         }
@@ -53,6 +62,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func sceneDidBecomeActive(_ scene: UIScene) {
         guard scene === window?.windowScene else { return }
         launchView?.start()
+        showPhoneLink()
         PeerPush.shared.refresh()
         Task { await PeerPush.shared.checkDeliveredGroups() }
         (window?.rootViewController as? RootViewController)?.restoreSessionIfNeeded()
@@ -72,9 +82,65 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
+        receivePhoneLink(contexts)
         for context in contexts where SpotifyPhoneLogin.isCallback(context.url) {
             SpotifyClient.shared.phoneLogin.handle(context.url)
         }
+    }
+
+    static let pendingLink = "pending.phone.group.url"
+    private var presentingLink = false
+
+    private func receivePhoneLink(_ contexts: Set<UIOpenURLContext>) {
+        if Self.queuePhoneLink(contexts.map(\.url)) { showPhoneLink() }
+    }
+
+    // Both cold starts and openURLContexts must survive onboarding and key setup.
+    static func queuePhoneLink(_ urls: [URL], defaults: UserDefaults = .standard) -> Bool {
+        guard let url = urls.first(where: { $0.absoluteString.hasPrefix(PhoneGroupLink.app) }) else { return false }
+        defaults.set(String(url.absoluteString.prefix(321)), forKey: Self.pendingLink)
+        return true
+    }
+
+    private func showPhoneLink() {
+        guard !presentingLink, window?.windowScene?.activationState == .foregroundActive,
+              Current.cloudKitUserSubject.value != nil, Current.cloudKitGroupsSubject.value != nil,
+              let text = UserDefaults.standard.string(forKey: Self.pendingLink),
+              var presenter = window?.rootViewController else { return }
+        while let next = presenter.presentedViewController { presenter = next }
+        guard !(presenter is UIAlertController) else { return }
+        let link = try? PhoneGroupLink(text, now: Int64(Date().timeIntervalSince1970 * 1000))
+        let alert = UIAlertController(title: link.map { "Join “\($0.offer.title)”?" } ?? "Invitation unavailable",
+                                      message: link == nil ? "This link is invalid or expired. Ask for a new invitation."
+                                        : "Only join if you trust the sender. Keep both phones online to finish connecting.",
+                                      preferredStyle: .alert)
+        presentingLink = true
+        let finish = { [weak self] in
+            guard let self else { return }
+            presentingLink = false
+            if UserDefaults.standard.string(forKey: Self.pendingLink) == text {
+                UserDefaults.standard.removeObject(forKey: Self.pendingLink)
+            }
+        }
+        alert.addAction(UIAlertAction(title: link == nil ? "OK" : L10n.titleCancel, style: .cancel) { _ in finish() })
+        if link != nil {
+            alert.addAction(UIAlertAction(title: "Join Group", style: .default) { [weak presenter] _ in
+                finish()
+                Task {
+                    let result: String
+                    do {
+                        try await PeerPush.shared.joinLink(text)
+                        result = "Check My Groups for confirmation from the owner’s phone."
+                    } catch {
+                        result = "Couldn’t join. Check your connection or ask for a fresh link."
+                    }
+                    let notice = UIAlertController(title: "Group Invitation", message: result, preferredStyle: .alert)
+                    notice.addAction(UIAlertAction(title: "OK", style: .default))
+                    presenter?.present(notice, animated: true)
+                }
+            })
+        }
+        presenter.present(alert, animated: true)
     }
 
     func sceneWillEnterForeground(_: UIScene) {

@@ -17,6 +17,8 @@ nonisolated struct PhoneMembership: Codable, Equatable, Identifiable {
     let owned: Bool
     let generation: Int64
     var state: State
+    // Link access authorizes just this row. It never adds a trusted nearby contact.
+    var viaLink: Bool? = nil
     var id: ID { .init(group: group, peer: peer, owned: owned) }
 
     var cameraID: String { "phone.\(peer.pushBase64).\(group.uuidString)" }
@@ -178,7 +180,7 @@ extension PeerPush {
         "peer.groups." + key.publicKey.rawRepresentation.pushBase64
     }
 
-    private func rows(_ key: Curve25519.KeyAgreement.PrivateKey) -> [PhoneMembership] {
+    func rows(_ key: Curve25519.KeyAgreement.PrivateKey) -> [PhoneMembership] {
         guard let data = defaults.data(forKey: storageKey(key)) else { return [] }
         return (try? JSONDecoder().decode([PhoneMembership].self, from: data)) ?? []
     }
@@ -190,20 +192,29 @@ extension PeerPush {
         PhoneMedia.shared.refresh()
     }
 
-    private func put(_ entry: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) {
+    func put(_ entry: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) {
         let valid = rows(key).filter { $0.id != entry.id && !($0.state == .closed && $0.expired(nowMS)) }
         store(valid + [entry], key: key)
+    }
+
+    func removePendingLink(_ row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) {
+        guard row.state == .joining, row.viaLink == true else { return }
+        store(rows(key).filter { $0 != row }, key: key)
     }
 
     func discardGroups(with peer: Data, key: Curve25519.KeyAgreement.PrivateKey) {
         store(rows(key).filter { $0.peer != peer }, key: key)
     }
 
+    func deliveryPeers(_ key: Curve25519.KeyAgreement.PrivateKey) -> Set<Data> {
+        Set(peers(key)).union(rows(key).filter { $0.viaLink == true && $0.state != .closed }.map(\.peer))
+    }
+
     func memberships() -> [PhoneMembership] {
         guard let key = identity() else { return [] }
         let paired = Set(peers(key))
         return rows(key).filter {
-            paired.contains($0.peer) && $0.state != .closed && (!$0.expired(nowMS) || $0.state == .joining)
+            ($0.viaLink == true || paired.contains($0.peer)) && $0.state != .closed && (!$0.expired(nowMS) || $0.state == .joining)
         }
     }
 
@@ -296,7 +307,7 @@ extension PeerPush {
     private func transmit(_ row: PhoneMembership, _ signal: GroupSignal,
                           key: Curve25519.KeyAgreement.PrivateKey) async throws {
         guard key.publicKey.rawRepresentation == identity()?.publicKey.rawRepresentation,
-              peers(key).contains(row.peer), row.state == .closed || rows(key).contains(row) else { throw PushError.unavailable }
+              row.viaLink == true || peers(key).contains(row.peer), row.state == .closed || rows(key).contains(row) else { throw PushError.unavailable }
         let channel = try PeerChannel(local: key, peer: row.peer)
         let box = try channel.sealBytes(signal.encode())
         try await post(["action": signal.action.delivery, "route": channel.destination, "box": box])

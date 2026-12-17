@@ -533,11 +533,15 @@ extension CKContainer {
             signatureData: signatureData
         )
 
-        return await decrypt(
+        guard let output = await decrypt(
             sealed: sealedMessage,
             publicKey: senderSigningKey,
             creationDate: message.creationDate ?? Date()
-        ) != nil
+        ) else { return false }
+        if output.pathExtension == "mov" {
+            MovieSender.attach(message.creatorUserRecordID?.recordName, to: output)
+        }
+        return true
     }
 
     private func syncInbox() async -> UIBackgroundFetchResult {
@@ -1086,14 +1090,6 @@ extension CKContainer {
     }
 
     nonisolated private func currentSenderDisplayName() -> String {
-        if let data = UserDefaults.standard.data(forKey: Constant.userAccount),
-           let userRecord = try? CKRecord.unarchive(data: data),
-           let username = userRecord[UserAliasKey.name] as? String, !username.isEmpty {
-            return username
-        }
-        if let stored = UserDefaults.standard.string(forKey: Constant.currentUserName), !stored.isEmpty {
-            return stored
-        }
-        return "Flashpaper"
+        ProfileName.cachedSender() ?? "Flashpaper"
     }
 }

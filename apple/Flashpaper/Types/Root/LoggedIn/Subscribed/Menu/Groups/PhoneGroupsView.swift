@@ -52,6 +52,7 @@ struct PhoneGroupsView: View {
     @State private var loadingCloud = false
     @State private var cloudFailed = false
     @State private var pairing = false
+    @State private var inviteURL: URL?
     @State private var busy = false
     @State private var status = ""
     @State private var ending: PhoneMembership?
@@ -191,6 +192,14 @@ struct PhoneGroupsView: View {
                         Label("Invite a Paired Phone", systemImage: "person.badge.plus")
                     }
                 }
+                if let inviteURL {
+                    ShareLink(item: inviteURL) { Label("Share Invite Link", systemImage: "square.and.arrow.up") }
+                }
+                Button {
+                    run("") { inviteURL = try await push.createLink(for: group) }
+                } label: {
+                    Label(inviteURL == nil ? "Invite iPhone or Android" : "Create Another Link", systemImage: "link")
+                }
                 Button { pairing = true } label: {
                     Label("Share Nearby", systemImage: "iphone.gen3.radiowaves.left.and.right")
                 }
@@ -200,7 +209,7 @@ struct PhoneGroupsView: View {
                     }
                 }
             } footer: {
-                Text("Nearby and paired phone invitations expire after 24 hours. Keep Flashpaper open on both phones to transfer photos and videos.")
+                Text("Each link works once. Invitations expire after 24 hours. Keep Flashpaper open on both phones to transfer photos and videos.")
             }
         }
         if group.share != nil {

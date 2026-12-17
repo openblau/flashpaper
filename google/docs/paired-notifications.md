@@ -5,10 +5,20 @@ Flashpaper sends user-initiated taps through Firebase Cloud Messaging on Android
 ## What gets stored
 
 - Each app stores the verified phone public keys, labels, selected lists, refresh timestamps and up to 256 recent notice IDs per route on the device. These are scoped to the local encryption identity. Private keys stay in the existing key store.
-- Only paired phones can derive the directional addresses from the Nearby-verified X25519 keys. HKDF-SHA256 uses the intended recipient's public key as salt and separate labels for addressing and encryption. Each tap is encrypted separately with ChaCha20-Poly1305, a fresh nonce and an ID. The notice expires after 24 hours. Its schema contains a version, kind, ID and timestamp.
+- Phones derive directional addresses from the X25519 keys exchanged through nearby pairing or a group link. HKDF-SHA256 uses the intended recipient's public key as salt and separate labels for addressing and encryption. Each tap is encrypted separately with ChaCha20-Poly1305, a fresh nonce and an ID. The notice expires after 24 hours. Its schema contains a version, kind, ID and timestamp.
 - The HTTPS function stores the private FCM token, a hash of the update credential, an expiry and rate counters under a hashed route in Firestore. The same device token can appear on several routes. The separate quota collection uses a hash of a signed-in Google user ID or Apple App Check token. Firebase processes requests and delivery metadata. Neither collection stores a group roster, message history, media or a copy of the encrypted packet.
 - The app refreshes registrations on token changes, after pairing and at most daily during ordinary use. An unpair removes the key locally and requests remote revocation. Offline revocations may leave an unused registration until expiration. The service refuses expired routes immediately. Firestore removes expired documents asynchronously.
 - Android continues to use its existing Android group services, including Firestore membership and delivery headers. iOS continues to receive CloudKit notifications. A saved notification list grants no access to camera groups, cloud accounts or media.
+
+## Cross-platform invite links
+
+In **My Groups**, edit an owned group and choose **Invite iPhone or Android**. Share each link with one person. A link authorizes a single membership and expires after 24 hours. It does not add a nearby contact. Both phones must have working push registration. If confirmation stalls, open both apps and retry from My Groups.
+
+The landing page at `https://flashpaper-app.web.app/join/` passes the URL fragment to Flashpaper. The fragment contains the owner’s public key followed by an encoded FPG1 invite with a random invitation ID. Treat the full URL as private. The hosting request excludes the fragment. A link preview cannot accept an invitation. Android also handles the verified HTTPS URL directly.
+
+The owner registers a temporary route using a digest of the invitation bytes and a separate registration credential. After the recipient confirms, their phone registers a reply route and sends its public key plus a sealed join request. The owner checks the original invitation ID, generation, group, account and expiration, consumes the local invitation and replies through the existing membership protocol. Used routes are revoked on a best-effort basis. An expired invitation is rejected even if its route still exists.
+
+Keep the files in `google/cloud/hosting/public/join/` and the Android association file in the same Firebase Hosting deployment. The iOS and Android tests use the same example invitation and verify encrypted requests from the opposite platform.
 
 ## Joining groups with paired phones
 
@@ -28,7 +38,7 @@ Each active phone opens an authenticated WebSocket per confirmed peer. The Worke
 
 Keep Flashpaper open for transfer. The sender stores 128 KiB chunks encrypted with directional ChaCha20-Poly1305 keys derived using the separate `media` HKDF label. The authenticated header binds the media type, group UUID, invitation generation, direction, transfer UUID, time, size and byte offset. The receiver checks membership, assembles the file in private temporary storage and moves it into its local inbox. A final acknowledgment retires the local send queue entry. Interrupted transfers restart from the beginning. The apps reject files over 64 MiB or older than 24 hours and prune expired queues on refresh.
 
-An owner sends separately to each paired member. Incoming member media is decrypted by the owner's phone and re-encrypted for the remaining paired members. Each hop requires overlapping online time. There is no group roster on the relay. Native iCloud share participants and Android link recipients must join through pairing to participate in this path. An owner can send directly to both native and paired recipients.
+An owner sends separately to each paired member. Incoming member media is decrypted by the owner's phone and re-encrypted for the remaining paired members. Each hop requires overlapping online time. There is no group roster on the relay. Native iCloud share participants and Android link recipients must join through nearby pairing or a cross-platform link to participate in this path. An owner can send directly to both native and paired recipients.
 
 Run `npm ci` and `npm test` in `relay/` to check the Worker. The deployment uses `cf deploy` with `cloudflare.config.ts`. Both apps must point to the same Worker URL and Firebase project.
 

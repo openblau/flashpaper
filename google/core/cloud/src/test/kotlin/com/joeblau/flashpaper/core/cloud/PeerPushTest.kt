@@ -13,6 +13,33 @@ class PeerPushTest {
     private val a = makePair(0)
     private val b = makePair(32)
 
+    @Test fun phoneLinkMatchesSwiftAndBindsJoinToOneGroup() {
+        val now = 1_800_000_000_123L
+        val token = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9GUEcxAQAAAABrSdIAEAAAAAAAQACAAAAAAAAAASAAAAAAAEAAgAAAAAAAAAIAAAGjGFxQe1dlZWtlbmQg8J-agA"
+        val sample = PhoneGroupLink.parse(PhoneGroupLink.APP + token, now)
+        assertEquals(PhoneGroupLink.WEB + token, sample.url)
+        assertEquals("Weekend 🚀", sample.offer.title)
+        assertEquals("CNZdKRK25qF4-yh_PQN4140H92FtquLdoPtq58iYNKo", sample.route)
+        assertTrue(runCatching { PhoneGroupLink.parse(sample.url, now + 86_400_000) }.isFailure)
+        assertTrue(runCatching { PhoneGroupLink.parse(sample.url + "=", now) }.isFailure)
+        assertTrue(runCatching { PhoneGroupLink.parse(sample.url.replace("web.app", "example.com"), now) }.isFailure)
+        val link = PhoneGroupLink(a.publicKey, sample.offer)
+        // Captured from the Swift implementation using the same synthetic keys.
+        val iosBox = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlS7ciP3sda85wfa3TvxS6qsgVCPLKLC2UvC45gb6lSchN1LV_zS9RBeT46jD4WUJzObbdf7lwrkUKHTdCzJvTkX9qo9K-wIj2iXHFJDuood7qs"
+        assertArrayEquals(b.publicKey, link.claimant(iosBox, a, now))
+        val box = link.request(b)
+        assertArrayEquals(b.publicKey, link.claimant(box, a, now))
+        assertTrue(runCatching { link.request(a) }.isFailure)
+        val different = PhoneGroupLink(a.publicKey, sample.offer.copy(id = java.util.UUID.randomUUID()))
+        assertTrue(runCatching { different.claimant(box, a, now) }.isFailure)
+        val invited = link.membership(b.publicKey, owned = true)
+        val waiting = link.membership(a.publicKey, owned = false)
+        val accepted = applyGroupSignal(listOf(invited), invited.peer, waiting.signal(GroupSignal.Action.JOIN), now)!!
+        val confirmed = applyGroupSignal(listOf(waiting), waiting.peer, accepted.entry.signal(GroupSignal.Action.CONFIRM), now)!!
+        assertTrue(confirmed.entry.viaLink)
+        assertEquals(com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER, confirmed.entry.state)
+    }
+
     @Test fun mediaChunkMatchesAppleAndRequiresMembershipAndExactLength() {
         val channel = PeerChannel(b, a.publicKey)
         val box = java.util.Base64.getUrlDecoder().decode("AQIDBAUGBwgJCgsMWtRjSsh9d-jWRCUqVkcP5LNz1XGYJc0h92NmXlzLh_VnI1ME4XnQB3OvPwXEmgnACEdV_-Ij87Lb_AM6i-7P-xtPCcOiamt10ak1JZg")

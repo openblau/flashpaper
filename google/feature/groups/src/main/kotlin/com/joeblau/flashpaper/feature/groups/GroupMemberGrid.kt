@@ -7,11 +7,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -64,7 +62,7 @@ import kotlin.math.ceil
 /**
  * Pure-JVM layout dimensions for [GroupMemberGrid], mirroring Apple's
  * `GroupMemberGrid.swift` bucket rules (`1 -> 1x1`, `2..4 -> 2x2`, `5..9 -> 3x3`, `10+ -> 4x4`)
- * and multi-column tile height reservation (`0.77` ratio when not a thumbnail).
+ * with square cells in both thumbnails and full tiles.
  */
 data class GroupMemberGridSpec(
     val columns: Int,
@@ -72,22 +70,19 @@ data class GroupMemberGridSpec(
     val occupiedRows: Int,
     val totalSlots: Int,
     val capacity: Int,
-    val cellHeightRatio: Float,
 ) {
     companion object {
-        fun forMemberCount(memberCount: Int, isThumbnail: Boolean = false): GroupMemberGridSpec {
+        fun forMemberCount(memberCount: Int): GroupMemberGridSpec {
             val safeCount = memberCount.coerceAtLeast(0).coerceAtMost(GroupMemberGridLayout.CAPACITY)
             val columns = GroupMemberGridLayout.columnsForCount(safeCount)
             val rows = columns
             val occupiedRows = if (safeCount == 0) 1 else ceil(safeCount.toDouble() / columns.toDouble()).toInt()
-            val ratio = if (isThumbnail || columns == 1) 1.0f else 0.77f
             return GroupMemberGridSpec(
                 columns = columns,
                 rows = rows,
                 occupiedRows = occupiedRows,
                 totalSlots = columns * rows,
                 capacity = GroupMemberGridLayout.CAPACITY,
-                cellHeightRatio = ratio,
             )
         }
     }
@@ -99,7 +94,7 @@ private val MemberGridInitialsTile = Color(0xFF47546B)
 private val GlossTop = Color(0x29FFFFFF)
 private val GlossBottom = Color(0x40000000)
 
-private val MemberSingleTileScrimBrush = Brush.verticalGradient(
+private val MemberTileScrimBrush = Brush.verticalGradient(
     0.58f to Color.Transparent,
     1.0f to Color.Black.copy(alpha = 0.72f),
 )
@@ -174,16 +169,12 @@ private fun GroupMemberGridContent(
     val roster = remember(members, currentUserUid) {
         GroupMemberGridLayout.roster(members = members, excludingUid = currentUserUid)
     }
-    val spec = remember(roster.size, isThumbnail) {
-        GroupMemberGridSpec.forMemberCount(memberCount = roster.size, isThumbnail = isThumbnail)
+    val spec = remember(roster.size) {
+        GroupMemberGridSpec.forMemberCount(memberCount = roster.size)
     }
     val density = LocalDensity.current
     val tileWidthPx = with(density) { tileSideDp.toPx().coerceAtLeast(1f) }
-    val cellHeightPx = GroupMemberGridLayout.cellHeight(
-        tileSidePx = tileWidthPx,
-        columns = spec.columns,
-        thumbnail = isThumbnail,
-    )
+    val cellHeightPx = tileWidthPx / spec.columns
     val cellHeightDp = with(density) { cellHeightPx.toDp() }
     val cellWidthPx = (tileWidthPx / spec.columns).toInt().coerceAtLeast(1)
     val cellHeightIntPx = cellHeightPx.toInt().coerceAtLeast(1)
@@ -199,7 +190,7 @@ private fun GroupMemberGridContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(cellHeightDp),
+                        .weight(1f),
                 ) {
                     for (col in 0 until spec.columns) {
                         val index = row * spec.columns + col
@@ -240,22 +231,13 @@ private fun GroupMemberGridContent(
                     }
                 }
             }
-            if (!isThumbnail && spec.columns > 1) {
-                Spacer(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .background(MemberGridBackground),
-                )
-            }
         }
 
-        // Single-column full-tile bottom legibility scrim behind Camera/Editor group name overlay.
-        if (spec.columns == 1 && !isThumbnail) {
+        if (!isThumbnail) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(MemberSingleTileScrimBrush),
+                    .background(MemberTileScrimBrush),
             )
         }
     }

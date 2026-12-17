@@ -98,7 +98,7 @@ final class PeerPush: NSObject, MessagingDelegate {
     let groupChanges = PassthroughSubject<Void, Never>()
     let defaults = UserDefaults.standard
     private let endpoint = URL(string: "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush")!
-    private var token: String?
+    private(set) var token: String?
     private var registration: Task<Void, Never>?
     private let log = Logger(subsystem: "com.joeblau.flashpaper", category: "PeerPush")
 
@@ -224,7 +224,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         registration?.cancel()
         guard let token, let key = identity() else { return }
         registration = Task {
-            for peer in peers(key) {
+            for peer in deliveryPeers(key) {
                 guard !Task.isCancelled, self.token == token, identity()?.publicKey.rawRepresentation == key.publicKey.rawRepresentation else { return }
                 do {
                     let channel = try PeerChannel(local: key, peer: peer)
@@ -264,7 +264,8 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     func receive(_ data: [AnyHashable: Any], systemAlert: Bool = false) async -> UIBackgroundFetchResult {
         guard let route = data["route"] as? String, let box = data["box"] as? String, let key = identity() else { return .noData }
-        for peer in peers(key) {
+        if let result = await redeemLink(route: route, box: box, key: key) { return result }
+        for peer in deliveryPeers(key) {
             guard let channel = try? PeerChannel(local: key, peer: peer), route == channel.incoming,
                   let bytes = try? channel.decrypt(box) else { continue }
             let now = Int(Date().timeIntervalSince1970)
@@ -272,10 +273,11 @@ final class PeerPush: NSObject, MessagingDelegate {
             let id: String
             if bytes.first == 0x46 {
                 guard let decoded = try? GroupSignal.decode(bytes, now: Int64(now)) else { return .noData }
+                guard decoded.action != .invite || peers(key).contains(peer) else { return .noData }
                 signal = decoded
                 id = decoded.id.uuidString
             } else {
-                guard let notice = try? channel.parseTap(bytes, now: now) else { return .noData }
+                guard peers(key).contains(peer), let notice = try? channel.parseTap(bytes, now: now) else { return .noData }
                 signal = nil
                 id = notice.id.uuidString
             }

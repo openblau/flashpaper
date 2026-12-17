@@ -224,43 +224,36 @@ class GroupsAndPairingUiTest {
     fun groupMemberGridBucketSizingMatchesExactAppleThresholds() {
         // 0..1 -> 1x1
         for (count in listOf(0, 1)) {
-            val spec = GroupMemberGridSpec.forMemberCount(count, isThumbnail = false)
+            val spec = GroupMemberGridSpec.forMemberCount(count)
             assertEquals("count=$count columns", 1, spec.columns)
             assertEquals("count=$count rows", 1, spec.rows)
             assertEquals("count=$count slots", 1, spec.totalSlots)
-            assertEquals("count=$count heightRatio", 1.0f, spec.cellHeightRatio, 0.0001f)
         }
 
         // 2..4 -> 2x2
         for (count in 2..4) {
-            val tileSpec = GroupMemberGridSpec.forMemberCount(count, isThumbnail = false)
+            val tileSpec = GroupMemberGridSpec.forMemberCount(count)
             assertEquals("count=$count columns", 2, tileSpec.columns)
             assertEquals("count=$count rows", 2, tileSpec.rows)
             assertEquals("count=$count slots", 4, tileSpec.totalSlots)
-            assertEquals("count=$count tile heightRatio", 0.77f, tileSpec.cellHeightRatio, 0.0001f)
             assertEquals(if (count == 2) 1 else 2, tileSpec.occupiedRows)
-
-            val thumbSpec = GroupMemberGridSpec.forMemberCount(count, isThumbnail = true)
-            assertEquals("count=$count thumb heightRatio", 1.0f, thumbSpec.cellHeightRatio, 0.0001f)
         }
 
         // 5..9 -> 3x3
         for (count in 5..9) {
-            val spec = GroupMemberGridSpec.forMemberCount(count, isThumbnail = false)
+            val spec = GroupMemberGridSpec.forMemberCount(count)
             assertEquals("count=$count columns", 3, spec.columns)
             assertEquals("count=$count rows", 3, spec.rows)
             assertEquals("count=$count slots", 9, spec.totalSlots)
-            assertEquals(0.77f, spec.cellHeightRatio, 0.0001f)
         }
 
         // 10+ -> 4x4 (capped at capacity 16)
         for (count in listOf(10, 12, 16, 25)) {
-            val spec = GroupMemberGridSpec.forMemberCount(count, isThumbnail = false)
+            val spec = GroupMemberGridSpec.forMemberCount(count)
             assertEquals("count=$count columns", 4, spec.columns)
             assertEquals("count=$count rows", 4, spec.rows)
             assertEquals("count=$count slots", 16, spec.totalSlots)
             assertEquals(16, spec.capacity)
-            assertEquals(0.77f, spec.cellHeightRatio, 0.0001f)
         }
     }
 

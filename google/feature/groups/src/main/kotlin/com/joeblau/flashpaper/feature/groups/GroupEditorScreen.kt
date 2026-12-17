@@ -99,6 +99,7 @@ import com.joeblau.flashpaper.core.model.GroupIconMark
 import com.joeblau.flashpaper.core.model.GroupIconSpec
 import com.joeblau.flashpaper.core.model.GroupIconTint
 import com.joeblau.flashpaper.core.model.GroupRepository
+import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import kotlinx.coroutines.CoroutineDispatcher
@@ -530,6 +531,7 @@ fun GroupEditorScreen(
     onSaved: (FlashGroup) -> Unit = { onDismiss() },
     onDeleted: () -> Unit = onDismiss,
     modifier: Modifier = Modifier,
+    peerNotifications: PeerNotifications? = null,
 ) {
     val viewModelKey = existingGroup?.id ?: "new_group_editor"
     val viewModel: GroupEditorViewModel = viewModel(
@@ -756,6 +758,7 @@ fun GroupEditorScreen(
                     groupRepository = groupRepository,
                     haptics = haptics,
                     canCreate = true,
+                    peerNotifications = peerNotifications,
                     enabled = !state.isSaving && !state.isDeleting,
                     onLoading = {
                         creatingLink = it

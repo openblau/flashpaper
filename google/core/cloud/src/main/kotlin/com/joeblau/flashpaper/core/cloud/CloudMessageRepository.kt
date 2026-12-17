@@ -5,6 +5,7 @@ import coil3.imageLoader
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.toBitmap
+import com.joeblau.flashpaper.core.model.senderDisplayName
 import com.joeblau.flashpaper.core.model.FlashUser
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -836,7 +837,7 @@ class CloudMessageRepository(
 
                 val enrichedMetadata = metadata.copy(
                     avatarData = if (metadata.hasExactLocation) senderPortrait(user) else null,
-                    senderName = metadata.senderName?.takeIf { it.isNotBlank() } ?: user.displayName,
+                    senderName = metadata.senderName.senderDisplayName() ?: user.displayName.senderDisplayName(),
                     senderUid = user.uid,
                     groupId = phones.firstOrNull()?.group ?: group.id,
                     groupName = groupName,
@@ -868,7 +869,7 @@ class CloudMessageRepository(
                     queuePhones()
                 }
 
-                val senderDisplayName = ProfileName.usable(user.displayName) ?: "Flashpaper"
+                val senderDisplayName = enrichedMetadata.senderName ?: "Flashpaper"
                 val notificationTitle = when (mediaType) {
                     CaptureMediaType.PHOTO -> NotificationHelper.formatPhotoFrom(senderDisplayName)
                     CaptureMediaType.VIDEO -> NotificationHelper.formatVideoFrom(senderDisplayName)
@@ -1265,6 +1266,7 @@ class CloudMessageRepository(
                     destinationFile = destFile,
                 )
 
+                rememberMovieSender(destFile, env.senderUid, env.groupId)
                 val procId = VideoEnvelopeCodec.processedId(uid, env.envelopeId)
                 processed.add(procId)
                 newlyProcessedIds.add(procId)
@@ -1310,6 +1312,7 @@ class CloudMessageRepository(
                     senderSigningPublicKey = msg.senderSigningPublicKey,
                 )
 
+                if (msg.mediaType == CaptureMediaType.VIDEO) rememberMovieSender(destFile, msg.senderUid, msg.groupId)
                 processed.add(msg.recordId)
                 newlyProcessedIds.add(msg.recordId)
                 decryptedNotifications.add(msg.notificationTitle.ifBlank { "New Tap" })
@@ -1428,6 +1431,16 @@ class CloudMessageRepository(
         return workingFile.readBytes()
     }
 
+    // Retain the delivery record's IDs even if an older phone omitted the movie tags.
+    // The local file hint never changes the encrypted payload or exported movie bytes.
+    private fun rememberMovieSender(file: File, uid: String, group: String?) {
+        if (uid.isBlank()) return
+        runCatching {
+            android.system.Os.setxattr(file.path, "user.flashpaper.sender", uid.encodeToByteArray(), 0)
+            if (!group.isNullOrBlank()) android.system.Os.setxattr(file.path, "user.flashpaper.group", group.encodeToByteArray(), 0)
+        }
+    }
+
     private fun buildInboxTapFromFile(file: File): InboxTap {
         val mediaType = if (
             file.extension.equals("mp4", ignoreCase = true) ||
@@ -1438,7 +1451,7 @@ class CloudMessageRepository(
             CaptureMediaType.PHOTO
         }
 
-        val metadata = runCatching {
+        val embedded = runCatching {
             when (mediaType) {
                 CaptureMediaType.PHOTO -> FlashpaperMetadataCodec.readPhotoMetadata(file)
                 CaptureMediaType.VIDEO -> FlashpaperMetadataCodec.readVideoMetadata(file)
@@ -1446,6 +1459,13 @@ class CloudMessageRepository(
         }.getOrElse {
             PlaybackMetadata(capturedAtEpochMs = file.lastModified().takeIf { it > 0L } ?: clockMs())
         }
+
+        fun hint(field: String) = runCatching {
+            android.system.Os.getxattr(file.path, "user.flashpaper.$field").decodeToString()
+        }.getOrNull()
+        val metadata = if (mediaType == CaptureMediaType.VIDEO && embedded.senderName.senderDisplayName() == null) {
+            embedded.copy(senderUid = hint("sender") ?: embedded.senderUid, groupId = hint("group") ?: embedded.groupId)
+        } else embedded
 
         return InboxTap(
             id = file.nameWithoutExtension,

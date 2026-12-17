@@ -30,7 +30,6 @@ import java.util.zip.Inflater
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
-import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -80,20 +79,6 @@ object GroupMemberGridLayout {
             append(firstChar)
             if (lastChar != null) append(lastChar)
         }.uppercase(Locale.US)
-    }
-
-    /**
-     * Computes grid cell height matching Apple's tile proportion: full square when `thumbnail`
-     * or 1x1, and `round(cellWidth * 0.77)` for multi-column camera tiles to reserve bottom
-     * legibility space for the group name overlay.
-     */
-    fun cellHeight(tileSidePx: Float, columns: Int, thumbnail: Boolean): Float {
-        val cellWidth = tileSidePx / columns.coerceAtLeast(1).toFloat()
-        return if (thumbnail || columns == 1) {
-            cellWidth
-        } else {
-            (cellWidth * 0.77f).roundToInt().toFloat()
-        }
     }
 }
 

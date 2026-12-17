@@ -194,6 +194,12 @@ class FlashpaperCloudContainer(
             FirebaseRuntime.installAppCheckIfConfigured(appContext)
         }
 
+        scope.launch {
+            groupRepository.groups.collect { groups ->
+                if (groups.any { it.isOwned }) peerPush.retryLinkRequests()
+            }
+        }
+
         // Mirror AppDelegate.configureStreams(): bootstrap keys, sync groups/inbox, auto-flush, and register FCM token.
         scope.launch {
             authRepository.authState.collect { state ->

@@ -2,6 +2,7 @@
 // Copyright (c) 2020 Flashpaper, LLC
 
 import AVFoundation
+import CloudKit
 import CoreLocation
 import ImageIO
 import MediaPlayer
@@ -27,7 +28,7 @@ extension Data {
     nonisolated func updateMetadata(group name: String?, sensors: CaptureSensors) -> Data? {
         return updateMetadata(
             group: name,
-            author: UserDefaults.standard.string(forKey: Constant.currentUserName),
+            author: ProfileName.cachedSender(),
             address: sensors.address,
             location: sensors.location,
             date: Date(),
@@ -195,7 +196,7 @@ extension Data {
 
         return PlaybackMetadata(
             group: group ?? "-",
-            author: author ?? "-",
+            author: ProfileName.sender(author) ?? "-",
             thumbnail: avatar ?? UIImage(),
             date: date ?? Date(),
             location: location,
@@ -233,7 +234,8 @@ nonisolated struct MovieMetadataSnapshot: Sendable {
     @MainActor static func capture(group name: String?, sensors: CaptureSensors = CaptureSensors()) -> MovieMetadataSnapshot {
         let address = sensors.address
         let location = sensors.location
-        let author = UserDefaults.standard.string(forKey: Constant.currentUserName)
+        let author = ProfileName.sender(Current.cloudKitUserSubject.value?[UserAliasKey.name] as? String)
+            ?? ProfileName.cachedSender()
         let avatarData = UserDefaults.standard.data(forKey: Constant.currentUserAvatar)
 
         var music: MusicMetadataSnapshot?
@@ -337,7 +339,7 @@ nonisolated struct AndroidMovieMetadata: Decodable, Sendable {
             thumbnail = avatar
         }
         let date = capturedAtEpochMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000) : nil }
-        return PlaybackMetadata(group: groupName ?? "-", author: senderName ?? "-", thumbnail: thumbnail,
+        return PlaybackMetadata(group: groupName ?? "-", author: ProfileName.sender(senderName) ?? "-", thumbnail: thumbnail,
             date: date ?? fallbackDate, location: location, address: location == nil ? nil : placeName,
             title: musicTitle, artist: musicArtist, songId: musicUrl,
             activity: activity.flatMap(FlashActivity.init(rawValue:)),
@@ -350,10 +352,14 @@ extension Array where Element: AVMetadataItem {
         if let movieURL, let android = try? await AndroidMovieMetadata.read(from: movieURL) {
             // A missing Android location is an intentional privacy choice. Never
             // resurrect older QuickTime GPS tags when the author turned sharing off.
-            return android.playback(fallbackDate: fallbackDate)
+            var metadata = android.playback(fallbackDate: fallbackDate)
+            if metadata.author == "-" { metadata.author = await MovieSender.name(for: movieURL) ?? "-" }
+            return metadata
         }
         let group = await firstStringValue(for: [.quickTimeMetadataAlbum, .quickTimeUserDataAlbum, .commonIdentifierAlbumName]) ?? "-"
-        let author = await firstStringValue(for: [.quickTimeMetadataArtist, .quickTimeUserDataArtist, .commonIdentifierArtist]) ?? "-"
+        let sender = await firstStringValue(for: [.quickTimeMetadataArtist, .quickTimeUserDataArtist, .commonIdentifierArtist])
+        var author = ProfileName.sender(sender)
+        if author == nil, let movieURL { author = await MovieSender.name(for: movieURL) }
         let date = await firstDateValue(for: [.quickTimeMetadataCreationDate, .quickTimeUserDataCreationDate, .commonIdentifierCreationDate]) ?? fallbackDate
         let locationString = await firstStringValue(for: [.quickTimeMetadataLocationISO6709, .quickTimeUserDataLocationISO6709, .commonIdentifierLocation])
         let location = locationString.flatMap { Self.parseISO6709Location($0) }
@@ -383,7 +389,7 @@ extension Array where Element: AVMetadataItem {
 
         return PlaybackMetadata(
             group: group,
-            author: author,
+            author: author ?? "-",
             thumbnail: thumbnail,
             date: date,
             location: location,
@@ -413,7 +419,7 @@ extension Array where Element: AVMetadataItem {
             metadata.append(makeItem(identifier: .quickTimeUserDataAlbum, value: groupName as NSString))
         }
 
-        if let author, !author.isEmpty {
+        if let author = ProfileName.sender(author) {
             metadata.append(makeItem(identifier: .quickTimeMetadataArtist, value: author as NSString))
             metadata.append(makeItem(identifier: .quickTimeUserDataArtist, value: author as NSString))
         }

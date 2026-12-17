@@ -39,7 +39,7 @@ import okhttp3.Response
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-private fun ByteArray.web64() = Base64.getUrlEncoder().withoutPadding().encodeToString(this)
+internal fun ByteArray.web64() = Base64.getUrlEncoder().withoutPadding().encodeToString(this)
 private fun String.fingerprint() = MessageDigest.getInstance("SHA-256").digest(encodeToByteArray()).web64()
 
 @Serializable
@@ -161,6 +161,13 @@ class PeerPush internal constructor(
         }
     }
 
+    // A link authorizes only its group, never a new trusted nearby contact.
+    private fun deliveryPeers(key: AgreementKeyPair): List<ByteArray> {
+        val linked = rows(key).filter { it.viaLink && it.state != State.CLOSED }
+            .map { Base64.getUrlDecoder().decode(it.peer) }
+        return (peers(key) + linked).distinctBy { it.web64() }
+    }
+
     private fun label(key: AgreementKeyPair, phone: ByteArray): String {
         val suffix = MessageDigest.getInstance("SHA-256").digest(phone).take(4).joinToString("") { "%02X".format(it) }
         return prefs.getString("name." + key.publicKey.web64() + "." + phone.web64(), null) ?: "Phone $suffix"
@@ -251,7 +258,7 @@ class PeerPush internal constructor(
             val token = CloudPushBridge.latestFcmToken ?: return@withLock
             val user = uid() ?: return@withLock
             val key = local(user) ?: return@withLock
-            for (peer in peers(key)) {
+            for (peer in deliveryPeers(key)) {
                 if (user != uid() || token != CloudPushBridge.latestFcmToken) break
                 try {
                     val channel = PeerChannel(key, peer)
@@ -309,7 +316,7 @@ class PeerPush internal constructor(
         if (cached != null && cached.uid == user) {
             val now = System.currentTimeMillis()
             return cached.rawEntries.filter {
-                it.peer in cached.pairedPeerIds && it.state != State.CLOSED && (!it.expired(now) || it.state == State.JOINING)
+                (it.viaLink || it.peer in cached.pairedPeerIds) && it.state != State.CLOSED && (!it.expired(now) || it.state == State.JOINING)
             }
         }
         return withContext(Dispatchers.IO) {
@@ -328,7 +335,7 @@ class PeerPush internal constructor(
             }
             val now = System.currentTimeMillis()
             snapshot.rawEntries.filter {
-                it.peer in snapshot.pairedPeerIds && it.state != State.CLOSED && (!it.expired(now) || it.state == State.JOINING)
+                (it.viaLink || it.peer in snapshot.pairedPeerIds) && it.state != State.CLOSED && (!it.expired(now) || it.state == State.JOINING)
             }
         }
     }
@@ -339,13 +346,116 @@ class PeerPush internal constructor(
     private suspend fun transmit(key: AgreementKeyPair, row: PhoneMembership, signal: GroupSignal) {
         val user = requireNotNull(uid())
         require(local(user)?.publicKey?.contentEquals(key.publicKey) == true)
-        val phone = peers(key).single { it.web64() == row.peer }
+        val phone = if (row.viaLink) Base64.getUrlDecoder().decode(row.peer)
+            else peers(key).single { it.web64() == row.peer }
         // A later mutation may prune an old closed row. A delayed removal can
         // only apply to that generation, never to a newer invitation.
         require(row.state == State.CLOSED || row in rows(key))
         val channel = PeerChannel(key, phone)
         post(user, mapOf("action" to signal.action.delivery, "route" to channel.destination,
             "box" to channel.sealBytes(signal.encode())))
+    }
+
+    private fun linkPrefix(key: AgreementKeyPair) = "invite." + key.publicKey.web64() + "."
+
+    override suspend fun createPhoneLink(group: FlashGroup): String = withContext(Dispatchers.IO) {
+        val user = requireNotNull(uid())
+        val key = requireNotNull(local(user))
+        val token = requireNotNull(CloudPushBridge.latestFcmToken)
+        val current = requireNotNull(ownedGroup(group.id))
+        require(current.isOwned && current.ownerUid == user)
+        val now = System.currentTimeMillis()
+        val name = FlashPreview.from(current.name, 1).sender.ifBlank { "Group" }
+        val offer = GroupSignal(GroupSignal.Action.INVITE, current.id, now, name, now / 1000)
+        val link = PhoneGroupLink(key.publicKey, offer)
+        val credential = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }.web64()
+        post(user, mapOf("action" to "register", "token" to token, "route" to link.route, "owner" to credential))
+        require(user == uid() && local(user)?.publicKey?.contentEquals(key.publicKey) == true)
+        require(ownedGroup(group.id)?.ownerUid == user)
+        val prefix = linkPrefix(key)
+        val changes = prefs.edit()
+        for ((slot, value) in prefs.all) {
+            if (slot.startsWith(prefix) && runCatching { PhoneGroupLink.parse((value as String).substringBefore(' '), now) }.isFailure) {
+                changes.remove(slot).remove("deferred." + slot)
+            }
+        }
+        check(changes.putString(prefix + link.route, link.url + " " + credential).commit())
+        link.url
+    }
+
+    fun isPhoneLink(text: String) = text.startsWith(PhoneGroupLink.WEB) || text.startsWith(PhoneGroupLink.APP)
+    fun previewPhoneLink(text: String): String? = runCatching { PhoneGroupLink.parse(text).offer.title }.getOrNull()
+
+    suspend fun joinPhoneLink(text: String) = withContext(Dispatchers.IO) {
+        val link = PhoneGroupLink.parse(text)
+        val user = requireNotNull(uid())
+        val key = requireNotNull(local(user))
+        val token = requireNotNull(CloudPushBridge.latestFcmToken)
+        val channel = PeerChannel(key, link.owner)
+        val waiting = link.membership(link.owner, owned = false)
+        val box = link.request(key)
+        post(user, mapOf("action" to "register", "token" to token, "route" to channel.incoming, "owner" to channel.owner))
+        val previous = synchronized(this@PeerPush) {
+            require(user == uid() && local(user)?.publicKey?.contentEquals(key.publicKey) == true)
+            val old = rows(key).singleOrNull { !it.owned && it.group == waiting.group && it.peer == waiting.peer }
+            if (old?.state == State.MEMBER) return@withContext
+            require(old == null || old == waiting || old.generation < waiting.generation)
+            put(key, waiting)
+            old
+        }
+        try {
+            post(user, mapOf("action" to "group", "route" to link.route, "box" to box))
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            if (previous == waiting) return@withContext joinGroup(waiting)
+            synchronized(this@PeerPush) {
+                if (waiting in rows(key)) {
+                    if (previous != null) put(key, previous) else store(key, rows(key) - waiting)
+                }
+            }
+            throw error
+        }
+    }
+
+    internal fun retryLinkRequests() {
+        val user = uid() ?: return
+        val key = local(user) ?: return
+        val prefix = "deferred." + linkPrefix(key)
+        for ((slot, value) in prefs.all) {
+            if (slot.startsWith(prefix) && value is String) redeemLink(user, key, slot.removePrefix(prefix), value)
+        }
+    }
+
+    @Synchronized
+    private fun redeemLink(user: String, key: AgreementKeyPair, route: String, box: String): Boolean {
+        val slot = linkPrefix(key) + route
+        val stored = prefs.getString(slot, null) ?: return false
+        val now = System.currentTimeMillis()
+        val link = runCatching { PhoneGroupLink.parse(stored.substringBefore(' '), now) }.getOrNull()
+        if (link == null || link.route != route) {
+            prefs.edit().remove(slot).remove("deferred." + slot).apply()
+            return true
+        }
+        val peer = runCatching { link.claimant(box, key, now) }.getOrNull() ?: return true
+        val entry = link.membership(peer, owned = true)
+        if (uid() != user) return true
+        if (ownedGroup(entry.group)?.ownerUid != user) {
+            // A background push may arrive before the owner's roster has loaded.
+            if (!prefs.contains("deferred." + slot)) prefs.edit().putString("deferred." + slot, box).apply()
+            return true
+        }
+        val previous = rows(key).firstOrNull { it.owned && it.group == entry.group && it.peer == entry.peer }
+        if (previous != null && (previous.state == State.MEMBER || previous.generation >= entry.generation)) return true
+        val effect = applyGroupSignal(listOf(entry), entry.peer, entry.signal(GroupSignal.Action.JOIN), now) ?: return true
+        if (!prefs.edit().remove(slot).remove("deferred." + slot).commit()) return true
+        put(key, effect.entry)
+        scope.launch {
+            runCatching { refresh() }
+            runCatching { transmit(key, effect.entry, GroupSignal.Action.CONFIRM) }
+            runCatching { post(user, mapOf("action" to "revoke", "route" to route, "owner" to stored.substringAfter(' '))) }
+        }
+        notifications.showInboxNotification(listOf(entry.title), body = "A new member joined your group.")
+        return true
     }
 
     override suspend fun invitePhone(group: FlashGroup, peer: String) = withContext(Dispatchers.IO) {
@@ -447,7 +557,8 @@ class PeerPush internal constructor(
         val key = local(user) ?: return
         val route = data["route"] ?: return
         val box = data["box"] ?: return
-        for (peer in peers(key)) {
+        if (redeemLink(user, key, route, box)) return
+        for (peer in deliveryPeers(key)) {
             val channel = runCatching { PeerChannel(key, peer) }.getOrNull() ?: continue
             if (route != channel.incoming) continue
             val bytes = runCatching { channel.decrypt(box) }.getOrNull() ?: return
@@ -457,6 +568,8 @@ class PeerPush internal constructor(
             } else null
             val id = signal?.id?.toString() ?: runCatching { channel.parseTap(bytes, now / 1000).id }.getOrNull() ?: return
             if (uid() != user) return
+            if ((signal == null || signal.action == GroupSignal.Action.INVITE) &&
+                peers(key).none { it.contentEquals(peer) }) return
             val history = "received." + route.fingerprint()
             val ids = prefs.getString(history, "").orEmpty().split(",").filter(String::isNotEmpty)
             if (id in ids) return

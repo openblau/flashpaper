@@ -39,6 +39,11 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private var openInboxRequestCount by mutableIntStateOf(0)
+    private var pendingPhoneLink by mutableStateOf<String?>(null)
+    private fun savePhoneLink(link: String?) {
+        pendingPhoneLink = link
+        getPreferences(MODE_PRIVATE).edit().putString("pendingPhoneLink", link).apply()
+    }
 
     private val container: FlashpaperAppContainer
         get() = (application as FlashpaperApplication).container
@@ -55,6 +60,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
 
+        pendingPhoneLink = getPreferences(MODE_PRIVATE).getString("pendingPhoneLink", null)
         if (savedInstanceState == null) {
             handleIncomingIntent(intent)
         }
@@ -70,6 +76,8 @@ class MainActivity : ComponentActivity() {
                         FlashpaperAppRoot(
                             container = container,
                             openInboxRequestCount = openInboxRequestCount,
+                            phoneLink = pendingPhoneLink,
+                            onDismissPhoneLink = { savePhoneLink(null) },
                         )
                         if (showBurnOverlay) {
                             FlashpaperLaunchBurnOverlay(
@@ -136,6 +144,11 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
 
         val dataUri = intent.dataString
+        if (dataUri != null && container.cloud.peerPush.isPhoneLink(dataUri)) {
+            savePhoneLink(dataUri.take(321))
+            intent.data = null
+            return
+        }
 
         // 1. Spotify PKCE OAuth redirect callback (`com.joeblau.flashpaper.spotify://callback`)
         if (!dataUri.isNullOrBlank() && SpotifyAuthorization.isCallbackUri(dataUri)) {

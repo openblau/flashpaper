@@ -43,6 +43,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     private let previewName = UILabel()
     private let nameField = UITextField()
     private let inviteButton = UIButton()
+    private let phoneLinkButton = UIButton()
     var loadInviteURL: (CKRecord) async throws -> URL = { try await CKContainer.flashpaper.createOrReuseInvitationURL(for: $0) }
     private let emojiField = GroupEmojiField()
     private let emojiButton = UIButton()
@@ -172,6 +173,14 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
             inviteButton.accessibilityLabel = config.title
             inviteButton.accessibilityHint = config.subtitle
             inviteButton.addAction(UIAction { [weak self] _ in self?.invite(to: group) }, for: .touchUpInside)
+            config.title = "Invite iPhone or Android"
+            config.subtitle = "One person can join within 24 hours."
+            config.image = UIImage(systemName: "link.badge.plus")
+            phoneLinkButton.configuration = config
+            phoneLinkButton.accessibilityLabel = config.title
+            phoneLinkButton.accessibilityHint = config.subtitle
+            phoneLinkButton.addAction(UIAction { [weak self] _ in self?.invite(to: group, crossPlatform: true) }, for: .touchUpInside)
+            stack.addArrangedSubview(phoneLinkButton)
             stack.addArrangedSubview(inviteButton)
         }
 
@@ -264,40 +273,46 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         saveButton.isEnabled = inviteButton.isEnabled && !name.isEmpty && (name != originalName || icon != originalIcon || changedPhoto)
     }
 
-    private func invite(to group: CKRecord) {
+    private func invite(to group: CKRecord, crossPlatform: Bool = false) {
         guard inviteButton.isEnabled else { return }
         view.endEditing(true)
         Haptics.play(.tap)
+        let source = crossPlatform ? phoneLinkButton : inviteButton
         inviteButton.isEnabled = false
-        inviteButton.configuration?.showsActivityIndicator = true
+        phoneLinkButton.isEnabled = false
+        source.configuration?.showsActivityIndicator = true
         updateName()
         Task { [weak self, loadInviteURL] in
             defer {
                 self?.inviteButton.isEnabled = true
-                self?.inviteButton.configuration?.showsActivityIndicator = false
+                self?.phoneLinkButton.isEnabled = true
+                source.configuration?.showsActivityIndicator = false
                 self?.updateName()
             }
             do {
-                let url = try await loadInviteURL(group)
+                let url = try await (crossPlatform ? PeerPush.shared.createLink(for: group) : loadInviteURL(group))
                 guard let self, canPresentGroupShare else { return }
-                let options = UIAlertController(title: "Invite Link", message: url.absoluteString, preferredStyle: .actionSheet)
+                let detail = crossPlatform ? "One person can join from iPhone or Android within 24 hours." : url.absoluteString
+                let options = UIAlertController(title: "Invite Link", message: detail, preferredStyle: .actionSheet)
                 options.addAction(UIAlertAction(title: "Copy Link", style: .default) { _ in
                     UIPasteboard.general.url = url
                     Haptics.play(.success)
                 })
                 options.addAction(UIAlertAction(title: "Share Link", style: .default) { [weak self] _ in
                     guard let self else { return }
-                    let invitation = GroupInvitation(group: (GroupInvitation.name(of: group), url))
+                    let invitation = crossPlatform
+                        ? GroupInvitation(group: (GroupInvitation.name(of: group), url), publicLink: nil)
+                        : GroupInvitation(group: (GroupInvitation.name(of: group), url))
                     let sheet = UIActivityViewController(activityItems: [invitation.message], applicationActivities: nil)
-                    sheet.popoverPresentationController?.sourceView = inviteButton
+                    sheet.popoverPresentationController?.sourceView = source
                     present(sheet, animated: true)
                 })
                 options.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
-                options.popoverPresentationController?.sourceView = inviteButton
+                options.popoverPresentationController?.sourceView = source
                 present(options, animated: true)
             } catch {
                 guard let self, canPresentGroupShare else { return }
-                showError(error.localizedDescription)
+                showError(crossPlatform ? "Couldn’t create the link. Check your connection and notification settings, then try again." : error.localizedDescription)
             }
         }
     }

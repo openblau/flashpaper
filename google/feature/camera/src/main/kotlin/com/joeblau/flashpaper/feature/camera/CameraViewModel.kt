@@ -26,6 +26,7 @@ import com.joeblau.flashpaper.core.editor.renderDrawingToBitmap
 import com.joeblau.flashpaper.core.editor.renderTextToBitmap
 import com.joeblau.flashpaper.core.editor.renderWatermarkToBitmap
 import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
+import com.joeblau.flashpaper.core.model.senderDisplayName
 import com.joeblau.flashpaper.core.model.AppPreferencesRepository
 import com.joeblau.flashpaper.core.model.CameraEditorTool
 import com.joeblau.flashpaper.core.model.CaptureMediaType
@@ -1969,7 +1970,8 @@ class CameraViewModel(
     ): PlaybackMetadata {
         val user = userRepository.currentUser.value
         val base = PlaybackMetadata(
-            senderName = user?.displayName,
+            senderName = user?.displayName.senderDisplayName()
+                ?: group.members.firstOrNull { it.uid == user?.uid }?.displayName.senderDisplayName(),
             senderUid = user?.uid,
             groupId = group.id,
             groupName = group.name,

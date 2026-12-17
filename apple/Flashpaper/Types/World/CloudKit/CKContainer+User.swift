@@ -206,6 +206,8 @@ extension CKContainer {
                 return FriendContact(recordName: id.recordName, displayName: name)
             }.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
 
+            guard currentUserID.recordName == UserDefaults.standard.string(forKey: Constant.currentUserRecordName) else { return }
+            MovieSender.remember(friends, viewer: currentUserID.recordName)
             Current.cloudKitFriendsSubject.send(friends)
         } catch {
             AppLogger.cloudKit.error("Failed fetching friends from groups: \(error.localizedDescription, privacy: .public)")
@@ -292,6 +294,23 @@ extension CKContainer {
 
 nonisolated enum ProfileName {
     static let placeholder = "Flashpaper User"
+
+    static func sender(_ name: String?) -> String? {
+        guard let name = usable(name),
+              !["-", "flashpaper", "flashpaper member", "android"].contains(name.lowercased()) else { return nil }
+        return name
+    }
+
+    // Only the public profile is eligible for capture, never a private sign-in suggestion.
+    static func cachedSender(defaults: UserDefaults = .standard) -> String? {
+        if let data = defaults.data(forKey: Constant.userAccount),
+           let record = try? CKRecord.unarchive(data: data) {
+            guard let owner = record[UserAliasKey.creator] as? CKRecord.Reference,
+                  owner.recordID.recordName == defaults.string(forKey: Constant.currentUserRecordName) else { return nil }
+            if let name = sender(record[UserAliasKey.name] as? String) { return name }
+        }
+        return sender(defaults.string(forKey: Constant.currentUserName))
+    }
 
     static func usable(_ name: String?) -> String? {
         guard let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,

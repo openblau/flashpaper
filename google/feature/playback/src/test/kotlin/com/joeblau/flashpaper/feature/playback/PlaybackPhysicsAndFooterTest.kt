@@ -4,6 +4,8 @@ import com.joeblau.flashpaper.core.haptics.RecordingHapticsEngine
 import com.joeblau.flashpaper.core.model.CaptureActivity
 import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.GroupMember
+import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.FlashWeather
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.InboxTap
@@ -43,6 +45,42 @@ import kotlin.math.sin
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlaybackPhysicsAndFooterTest {
+    @Test
+    fun firstMovieUsesKnownSenderWhenProfileMetadataWasMissing() {
+        val tap = InboxTap("first", "first.mov", CaptureMediaType.VIDEO, senderUid = "jc",
+            metadata = PlaybackMetadata(senderName = " Flashpaper User "))
+        val friends = listOf(FlashUser("other", "Other Person"), FlashUser("jc", "Jo Chen"))
+        val card = PlaybackViewModel.hydrateInboxTap(tap, friends) { _, _ -> null }
+        assertEquals("Jo Chen", card.metadata.senderName)
+        val embedded = PlaybackViewModel.hydrateInboxTap(tap, friends) { _, _ -> PlaybackMetadata(senderName = "Jo") }
+        assertEquals("Jo", embedded.metadata.senderName)
+        val unknown = PlaybackViewModel.hydrateInboxTap(tap.copy(senderUid = null), friends) { _, _ -> null }
+        assertNull(unknown.metadata.senderName)
+    }
+
+
+    @Test
+    fun firstMovieUpdatesWhenTheMatchingRosterArrives() = runTest(testDispatcher) {
+        val tap = InboxTap("id", "first.mov", CaptureMediaType.VIDEO, groupId = "g", senderUid = "jc",
+            metadata = PlaybackMetadata(senderName = "Flashpaper User", groupName = "CONTENT"))
+        val groups = MutableStateFlow(emptyList<FlashGroup>())
+        val vm = PlaybackViewModel(
+            messageRepository = FakeMessageRepository(listOf(tap)),
+            groups = groups,
+            ioDispatcher = testDispatcher,
+            fileExistsChecker = { true },
+            metadataReader = { _, _ -> null },
+        )
+        advanceUntilIdle()
+        assertEquals("CONTENT", vm.uiState.value.activeCard?.headerTitle)
+        val group = FlashGroup("other", "CONTENT", "me", true, members = listOf(GroupMember("jc", "Jo Chen")))
+        groups.value = listOf(group)
+        advanceUntilIdle()
+        assertEquals("CONTENT", vm.uiState.value.activeCard?.headerTitle)
+        groups.value = listOf(group.copy(id = "g"))
+        advanceUntilIdle()
+        assertEquals("Jo Chen · CONTENT", vm.uiState.value.activeCard?.headerTitle)
+    }
 
     private val testDispatcher = StandardTestDispatcher()
     private val phoneDeck = DeckSize(width = 370f, height = 660f)

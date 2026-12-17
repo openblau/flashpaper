@@ -34,6 +34,14 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
+			<string>com.joeblau.flashpaper.join</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>com.joeblau.flashpaper.join</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
 			<string>com.joeblau.flashpaper.spotify</string>
 			<key>CFBundleURLSchemes</key>
 			<array>

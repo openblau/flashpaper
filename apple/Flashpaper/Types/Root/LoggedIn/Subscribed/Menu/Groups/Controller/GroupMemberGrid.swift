@@ -66,9 +66,15 @@ nonisolated enum GroupMemberGrid {
         let people = roster(participants, excluding: viewer, limit: limit)
         let aliases = await container.userAliases(for: Set(people.compactMap(\.id)))
         guard !Task.isCancelled else { return nil }
-        return people.map { member in
+        let portraits = people.map { member in
             Portrait(alias: member.id.flatMap { aliases[$0] }, fallback: member.name)
         }
+        let contacts = zip(people, portraits).compactMap { member, portrait -> FriendContact? in
+            guard let id = member.id, let name = ProfileName.sender(portrait.name) else { return nil }
+            return FriendContact(recordName: id.recordName, displayName: name)
+        }
+        await MovieSender.remember(contacts, viewer: viewer.recordName)
+        return portraits
     }
 
     static func columns(for count: Int) -> Int {
@@ -84,8 +90,7 @@ nonisolated enum GroupMemberGrid {
         let bounds = context.format.bounds
         let columns = columns(for: people.count)
         let width = bounds.width / CGFloat(columns)
-        // Reserve the group label area so the last row of portraits stays visible.
-        let height = thumbnail || columns == 1 ? width : (width * 0.77).rounded()
+        let height = bounds.height / CGFloat(columns)
         let cg = context.cgContext
         UIColor(white: 0.09, alpha: 1).setFill()
         context.fill(bounds)
@@ -128,7 +133,7 @@ nonisolated enum GroupMemberGrid {
             }
             cg.restoreGState()
         }
-        if columns == 1, !thumbnail, let shade = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        if !thumbnail, let shade = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
             colors: [UIColor.black.withAlphaComponent(0).cgColor, UIColor.black.withAlphaComponent(0.72).cgColor] as CFArray,
             locations: nil) {
             cg.drawLinearGradient(shade, start: CGPoint(x: 0, y: bounds.height * 0.58),

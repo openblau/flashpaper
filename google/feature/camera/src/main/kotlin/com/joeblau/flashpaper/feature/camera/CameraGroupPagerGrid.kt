@@ -607,11 +607,9 @@ private fun GroupSpecFallbackArtwork(
                 }
             } else {
                 val cols = GroupMemberGridLayout.columnsForCount(roster.size)
-                val rows = (roster.size + cols - 1) / cols
+                val rows = cols
                 Column(
-                    modifier = modifier
-                        .background(Color(0xFF171717))
-                        .padding(bottom = 18.dp),
+                    modifier = modifier.background(Color(0xFF171717)),
                 ) {
                     for (r in 0 until rows) {
                         Row(
