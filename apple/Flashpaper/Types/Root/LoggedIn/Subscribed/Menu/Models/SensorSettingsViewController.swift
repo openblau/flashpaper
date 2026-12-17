@@ -31,7 +31,7 @@ final class SensorSettingsViewController: UITableViewController {
     private let preferences: GroupCapturePreferences
     private let locationStatus: () -> CLAuthorizationStatus
     private let requestLocation: () -> Void
-    private let rows: [(setting: Setting, title: String, symbol: String, prompt: SensorSharingPrompt)] = [
+    static let rows: [(setting: Setting, title: String, symbol: String, prompt: SensorSharingPrompt)] = [
         (.motion, "Motion Activity", "figure.walk.motion", .motion),
         (.weather, "Local Weather", "cloud.sun", .weather),
         (.location, "Map Location", "location.fill", .location)
@@ -64,7 +64,7 @@ final class SensorSettingsViewController: UITableViewController {
     override func numberOfSections(in tableView: UITableView) -> Int { 2 }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        section == 0 ? rows.count : 1
+        section == 0 ? Self.rows.count : 1
     }
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
@@ -86,7 +86,7 @@ final class SensorSettingsViewController: UITableViewController {
             content.image = UIImage(systemName: "gear")
             cell.accessoryType = .disclosureIndicator
         } else {
-            let row = rows[indexPath.row]
+            let row = Self.rows[indexPath.row]
             content.text = row.title
             content.image = UIImage(systemName: row.symbol)
             content.imageProperties.tintColor = row.setting.activeColor

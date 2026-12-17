@@ -122,8 +122,8 @@ private val UploadSweepEasing = CubicBezierEasing(0.65f, 0f, 0.35f, 1f)
  * - Transparent passthrough top bar: top-left Menu / Clear (`×`), top-center spring-animated
  *   `Cancel Send` glass pill, top-right crimson `UnreadTapsBadgeButton` with rolling numeric digits.
  * - 4dp ping-pong [IndeterminateUploadProgressBar] directly on the seam between preview and tile grid.
- * - Isolated watermark layer ([DrawingCanvasView] + [TextOverlayCanvas]) + bottom-left sensor stack
- *   & bottom-right creative tool stack ([GroupSensorControlsOverlay]).
+ * - Isolated watermark layer ([DrawingCanvasView] + [TextOverlayCanvas]) + bottom-left Sensors button
+ *   & bottom-right creative tool row ([GroupSensorControlsOverlay]).
  * - Unified keyboard-height [CameraEditorDock] (`CameraEditorBar` + `DrawingToolsPanel` + `MusicSyncCard`).
  * - Bottom 4×2 [CameraGroupPagerGrid] with tile bounds tracking, tap-for-photo, 350ms hold-for-video
  *   + vertical slide-to-zoom, and tappable/scrubbable page indicator dots.
@@ -280,13 +280,12 @@ fun CameraScreen(
                         )
                     }
 
-                    // Layer 3B: Floating zero-scrim glass sensor & creative tool stacks
+                    // Layer 3B: Floating Sensors button and creative tools
                     GroupSensorControlsOverlay(
                         editState = uiState.editState,
                         motionControl = uiState.motionControl,
                         weatherControl = uiState.weatherControl,
                         locationControl = uiState.locationControl,
-                        lockControl = uiState.lockControl,
                         onToggleSensorGroup = viewModel::onSensorControlTapped,
                         onOpenTool = viewModel::openEditorTool,
                         haptics = haptics,

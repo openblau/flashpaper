@@ -12,11 +12,15 @@ import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
@@ -24,8 +28,14 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.test.espresso.Espresso.pressBack
+import com.joeblau.flashpaper.core.design.FlashpaperTheme
+import com.joeblau.flashpaper.core.editor.CameraEditState
+import com.joeblau.flashpaper.core.editor.CameraSensorControlState
+import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.SensorSetting
 import com.joeblau.flashpaper.feature.camera.CameraTopBar
 import com.joeblau.flashpaper.feature.camera.CancelSendWindow
+import com.joeblau.flashpaper.feature.camera.GroupSensorControlsOverlay
 import com.joeblau.flashpaper.feature.camera.TopLeftNavMode
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -33,6 +43,60 @@ import org.junit.Test
 
 class CameraSheetTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun sensorsOpenOneSheetAndBackShowsUpdatedGroupChoices() {
+        val groups = listOf(
+            FlashGroup("a", "Runners", "owner", isOwned = true),
+            FlashGroup("b", "Book Club", "owner", isOwned = true),
+        )
+        val weather = mutableStateOf(setOf<String>())
+        compose.setContent {
+            FlashpaperTheme {
+                GroupSensorControlsOverlay(
+                    editState = CameraEditState(),
+                    motionControl = CameraSensorControlState(SensorSetting.MOTION, groups = groups),
+                    weatherControl = CameraSensorControlState(
+                        SensorSetting.WEATHER, groups = groups, enabledGroupIds = weather.value,
+                    ),
+                    locationControl = CameraSensorControlState(SensorSetting.LOCATION, groups = groups),
+                    onToggleSensorGroup = { setting, group ->
+                        check(setting == SensorSetting.WEATHER)
+                        val current = weather.value
+                        weather.value = if (group.id in current) current - group.id else current + group.id
+                    },
+                    onOpenTool = { error("Unexpected editor") },
+                )
+            }
+        }
+        compose.onNodeWithContentDescription("Keep edits between sends").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Include local weather").assertDoesNotExist()
+        val frames = listOf("Sensors", "Draw", "Music Sync", "Text").map {
+            compose.onNodeWithContentDescription(it).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        }
+        frames.zipWithNext { left, right ->
+            assertTrue(left.right < right.left)
+            assertTrue(left.center.y == right.center.y)
+        }
+        compose.onNodeWithContentDescription("Sensors").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Runners").performClick()
+        compose.onNodeWithText("Motion Activity").assertIsOff()
+        compose.onNodeWithText("Map Location").assertIsOff()
+        val toggle = compose.onNodeWithText("Local Weather")
+        toggle.assertIsOff().performClick().assertIsOn()
+        pressBack()
+        compose.onNodeWithText("Runners")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Local Weather"))
+        compose.onNodeWithText("Book Club")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "All off"))
+            .performClick()
+        toggle.assertIsOff()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText("Runners").performClick()
+        toggle.assertIsOn().performClick().assertIsOff()
+        compose.onNodeWithContentDescription("Close").performClick()
+        compose.onNodeWithText("Motion Activity").assertDoesNotExist()
+    }
 
     @Test
     fun menuLeavesCameraAboveItAndSupportsChildBackAndSwipeDismissal() {

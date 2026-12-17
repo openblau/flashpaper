@@ -3191,36 +3191,6 @@ struct CameraFlipAnimationTests {
         #expect(music.tintColor == .label)
     }
 
-    @Test("Both lock icons are filled and only the active lock is purple")
-    @MainActor
-    func lockTint() throws {
-        let group = CKRecord(recordType: "Group")
-        let account = UUID().uuidString
-        let overlay = CameraOverlayView()
-        overlay.sensors.configure(groups: [group], account: account)
-        let lock = try #require(overlay.descendant(UIButton.self, label: "Keep edits between sends"))
-        #expect(!lock.isSelected && lock.tintColor == .label)
-        let off = try #require(UIImage(systemName: "lock.slash.fill"))
-        let on = try #require(UIImage(systemName: "lock.fill"))
-        #expect(lock.image(for: .normal) == off)
-        #expect(lock.image(for: .selected) == on)
-        lock.sendActions(for: .touchUpInside)
-        #expect(lock.isSelected && lock.tintColor == .systemPurple)
-        let active = try #require(lock.configuration?.updated(for: lock).background)
-        let glass = try #require(active.customView as? UIVisualEffectView)
-        #expect(glass.effect is UIGlassEffect)
-        #expect(active.resolvedBackgroundColor(for: lock.tintColor) == .clear)
-        let reopened = CameraOverlayView()
-        reopened.sensors.configure(groups: [group], account: account)
-        let restored = try #require(reopened.descendant(UIButton.self, label: "Keep edits between sends"))
-        #expect(restored.isSelected && restored.tintColor == .systemPurple)
-        lock.sendActions(for: .touchUpInside)
-        #expect(!lock.isSelected && lock.tintColor == .label)
-        let inactive = try #require(lock.configuration?.updated(for: lock).background)
-        #expect(inactive.customView === glass)
-        #expect(inactive.resolvedBackgroundColor(for: lock.tintColor) == .clear)
-    }
-
     @Test("Flipping during recording preserves the active capture")
     @MainActor
     func flipDuringRecording() throws {
@@ -3427,7 +3397,7 @@ struct CameraFlipAnimationTests {
         #expect(bar.frame.maxY == 521)
     }
 
-    @Test("Camera sensors align with the three tools below the lock and editor symbols stay white",
+    @Test("Sensors aligns with the Draw, Music and Text row and editor symbols stay white",
           arguments: [320, 375, 402, 420])
     @MainActor
     func cameraTools(width: Int) throws {
@@ -3449,47 +3419,36 @@ struct CameraFlipAnimationTests {
         #expect(overlay.bounds.width == CGFloat(width))
         let bar = CameraEditorBar { Current.editingSubject.send($0) }
         let selector = try #require(bar.descendant(UISegmentedControl.self))
-        let location = try #require(overlay.descendant(UIButton.self, label: "Include location"))
-        let lock = try #require(overlay.descendant(UIButton.self, label: "Keep edits between sends"))
-        let locationOff = try #require(UIImage(systemName: "location.slash.fill"))
-        let locationOn = try #require(UIImage(systemName: "location.fill"))
-        #expect(location.image(for: .normal) == locationOff)
-        #expect(location.image(for: .selected) == locationOn)
-        #expect(location.tintColor == (location.isSelected ? UIColor.systemMint : .label))
-        #expect(lock.tintColor == (lock.isSelected ? UIColor.systemPurple : .label))
+        let sensors = try #require(overlay.descendant(UIButton.self, label: "Sensors"))
+        #expect(sensors.currentImage == UIImage(systemName: "dot.radiowaves.left.and.right"))
+        for oldLabel in ["Include motion activity", "Include local weather", "Include location", "Keep edits between sends"] {
+            #expect(overlay.descendant(UIButton.self, label: oldLabel) == nil)
+        }
         let previous = Current.editingSubject.value
         defer { Current.editingSubject.send(previous) }
-        let weather = try #require(overlay.descendant(UIButton.self, label: "Include local weather"))
-        #expect(weather.tintColor == (weather.isSelected ? UIColor.systemGreen : .label))
-        let motion = try #require(overlay.descendant(UIButton.self, label: "Include motion activity"))
-        #expect(motion.tintColor == (motion.isSelected ? UIColor.systemYellow : .label))
-        let rows = [(motion, "Text"), (weather, "Music Sync"), (location, "Draw")]
-        let lockFrame = lock.convert(lock.bounds, to: overlay)
-        #expect(lockFrame.maxX == overlay.bounds.maxX - 12)
-        #expect(lockFrame.size == CGSize(width: 48, height: 48))
-        var previousBottom = lockFrame.maxY
-        for (left, tool) in rows {
-            let right = try #require(overlay.descendant(UIButton.self, label: tool))
-            let l = left.convert(left.bounds, to: overlay)
-            let r = right.convert(right.bounds, to: overlay)
-            for control in [left, right] {
-                let configuration = try #require(control.configuration)
-                let glass = try #require(configuration.background.customView as? UIVisualEffectView)
-                #expect(glass.effect is UIGlassEffect)
-                #expect(glass.bounds.size == CGSize(width: 40, height: 40))
-                #expect(control.bounds.size == CGSize(width: 48, height: 48))
-                #expect(!glass.isUserInteractionEnabled)
-                #expect(control.layer.shadowOpacity == 0)
-            }
-            #expect(l.width >= 44 && l.width == l.height)
-            #expect(l.size == r.size)
-            #expect(l.minX == 12)
-            #expect(r.maxX == overlay.bounds.maxX - 12)
-            #expect(l.midY == r.midY)
-            #expect(l.minY >= previousBottom + 8)
-            previousBottom = l.maxY
+        let left = sensors.convert(sensors.bounds, to: overlay)
+        #expect(left.minX == 12)
+        #expect(left.maxY == overlay.bounds.maxY - 12)
+        let tools = try ["Draw", "Music Sync", "Text"].map { name in
+            try #require(overlay.descendant(UIButton.self, label: name))
         }
-        #expect(previousBottom == overlay.bounds.maxY - 12)
+        for control in [sensors] + tools {
+            let configuration = try #require(control.configuration)
+            let glass = try #require(configuration.background.customView as? UIVisualEffectView)
+            #expect(glass.effect is UIGlassEffect)
+            #expect(glass.bounds.size == CGSize(width: 40, height: 40))
+            #expect(control.bounds.size == CGSize(width: 48, height: 48))
+            #expect(!glass.isUserInteractionEnabled)
+            #expect(control.layer.shadowOpacity == 0)
+        }
+        var previousRight = left.maxX
+        for tool in tools {
+            let frame = tool.convert(tool.bounds, to: overlay)
+            #expect(frame.minX >= previousRight + 16)
+            #expect(frame.midY == left.midY)
+            previousRight = frame.maxX
+        }
+        #expect(previousRight == overlay.bounds.maxX - 12)
 
         let modes: [EditState] = [.drawing, .music, .keyboard]
         for (index, name) in ["Draw", "Music Sync", "Text"].enumerated() {
@@ -3575,10 +3534,13 @@ struct CameraFlipAnimationTests {
             overlay.centerYAnchor.constraint(equalTo: host.centerYAnchor)
         ])
         host.layoutIfNeeded()
-        let lock = try #require(overlay.descendant(UIButton.self, label: "Keep edits between sends"))
-        let button = lock.convert(lock.bounds, to: overlay)
-        let center = CGPoint(x: button.midX, y: button.midY)
-        #expect(overlay.hitTest(center, with: nil) === lock)
+        let buttons = try ["Sensors", "Draw", "Music Sync", "Text"].map { label in
+            try #require(overlay.descendant(UIButton.self, label: label))
+        }
+        let frames = buttons.map { $0.convert($0.bounds, to: overlay) }
+        for (button, frame) in zip(buttons, frames) {
+            #expect(overlay.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil) === button)
+        }
         #expect(overlay.captureWatermarkImage() == nil)
 
         // Sample the white preview outside the glass and between adjacent buttons.
@@ -3594,20 +3556,17 @@ struct CameraFlipAnimationTests {
             return data.load(as: UInt8.self)
         }
 
-        let location = try #require(overlay.descendant(UIButton.self, label: "Include location"))
-        let bottom = location.convert(location.bounds, to: overlay).midY
-        let gap = (bottom - center.y) / 6
-        for x in [center.x, host.bounds.maxX - center.x] {
-            #expect(try brightness(x, center.y - gap) == 255)
-            #expect(try brightness(x, center.y + gap) == 255)
-            #expect(try brightness(x, center.y + 3 * gap) == 255)
-            #expect(try brightness(x, bottom - gap) == 255)
+        for (left, right) in zip(frames, frames.dropFirst()) {
+            #expect(try brightness((left.maxX + right.minX) / 2, left.midY) == 255)
         }
-        #expect(try brightness(host.bounds.midX, center.y) == 255)
+        for frame in frames {
+            #expect(try brightness(frame.midX, frame.minY - 8) == 255)
+        }
         Current.editingSubject.send(.drawing)
         await flushCameraUpdates()
-        #expect(try brightness(center.x, center.y) == 255)
-        #expect(try brightness(host.bounds.maxX - center.x, center.y) == 255)
+        for frame in frames {
+            #expect(try brightness(frame.midX, frame.midY) == 255)
+        }
     }
 
     @Test("Camera zoom presets stay accessible without a visible zoom control")

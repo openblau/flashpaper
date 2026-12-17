@@ -196,7 +196,7 @@ final class CameraViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
 
     var photoCaptures = [Int64: PhotoCapture]()
-    private var recording: (sendID: UUID, syncMusic: Bool, keepsEdits: Bool)?
+    private var recording: (sendID: UUID, syncMusic: Bool)?
     private let cancelProgressView = CancelSendProgressView(frame: .zero)
     private let sendProgressView = IndeterminateProgressView()
     private var sendStateMachine = PendingSendStateMachine<OutgoingMessageBatch>()
@@ -363,6 +363,16 @@ final class CameraViewController: UIViewController {
         toolbarItems = [.flexibleSpace(), pageItem, .flexibleSpace()]
 
         cameraSession.attachPreviewLayer(previewView.previewLayer)
+        previewView.sensorControls.sensorsButton.addAction(UIAction { [weak self] _ in
+            guard let self, presentedViewController == nil else { return }
+            Haptics.play(.tap)
+            let groups = GroupSensorsViewController(controls: previewView.sensorControls)
+            let sheet = UINavigationController(rootViewController: groups)
+            sheet.modalPresentationStyle = .pageSheet
+            sheet.sheetPresentationController?.detents = [.medium(), .large()]
+            sheet.sheetPresentationController?.prefersGrabberVisible = true
+            present(sheet, animated: true)
+        }, for: .touchUpInside)
         previewView.onWindowChange = { [weak self] in
             self?.cameraSession.refreshOrientation()
         }
@@ -922,7 +932,7 @@ extension CameraViewController: ViewBootstrappable {
                         sendID: sendID, group: group, fileType: settings.processedFileType,
                         watermark: capture.watermark, sensors: capture.sensors
                     )
-                    if !capture.sensors.keepsEdits { self.previewView.clearEdits() }
+                    self.previewView.clearEdits()
                     self.cameraSession.photoOutput.capturePhoto(with: settings, delegate: self)
                     self.cameraSession.resetZoomToDefault(animated: !UIAccessibility.isReduceMotionEnabled)
                     Haptics.play(.shutter)
@@ -942,7 +952,7 @@ extension CameraViewController: ViewBootstrappable {
                     let url = URL.randomOutboxSaveURL(with: .mov)
                     let watermark = capture.watermark
                     let syncMusic = !self.cameraSession.isVideoOnly && metadata.syncsAppleMusic
-                    self.recording = (sendID, syncMusic, capture.sensors.keepsEdits)
+                    self.recording = (sendID, syncMusic)
                     let musicStartHostTime: CMTime?
                     if syncMusic {
                         // play() resumes the current queue. Anchor recording start right when music starts
@@ -988,7 +998,7 @@ extension CameraViewController: ViewBootstrappable {
                     guard let recording = self.recording else { return }
                     self.recording = nil
                     self.cameraSession.stopRecording(at: releasedAt)
-                    if !recording.keepsEdits { self.previewView.clearEdits() }
+                    self.previewView.clearEdits()
                     SpotifyClient.shared.finishPreview()
                     if recording.syncMusic {
                         MPMusicPlayerController.systemMusicPlayer.pause()

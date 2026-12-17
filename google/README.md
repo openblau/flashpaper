@@ -203,7 +203,7 @@ cd google
 ### Camera Controls, Per-Group Sensors & Coarse Weather
 
 - **Group pages**: Open **Menu → My Groups** to drag-reorder groups across 8-slot (4×2) camera pages. Order is persisted per account (`camera.groupOrder.<uid>`).
-- **Camera chrome**: Left stack shows **Motion** (yellow `#FFD60A`), **Weather** (green `#30D158`), and **Location** (mint `#63E6E2`); right stack shows **Lock** (purple `#BF5AF2`), **Text** (pink `#FF2EA3`), **Music** (red `#FF3B30`), and **Draw** (orange `#FF9500`). All sensor toggles start OFF for every group (`camera.groupSensors.<uid>`) and can be globally paused in **Menu → Sensors** without losing per-group selections.
+- Tap **Sensors** at the bottom left of the camera to see which groups receive **Motion Activity** (yellow `#FFD60A`), **Local Weather** (green `#30D158`) and **Map Location** (mint `#63E6E2`). Tap a group to change its three switches and use Back to review the updated colors. **Menu → Sensors** pauses sharing across groups while preserving each group’s choices. The bottom-right row shows **Draw**, **Music**, and **Text** from left to right. Captions and drawings clear after each send.
 - **Weather privacy**: Enabling weather requires explicit in-app consent (**Share Weather**) and location permission. Flashpaper quantizes fixes (≤ 15 min old) into a latitude-compensated ~11 km grid cell (`v1/<row>/<col>`, max 12 UTF-8 bytes) stored in EXIF/QuickTime metadata—never used as a GPS pin or distance coordinate. Viewers query hourly conditions via Google Weather (cached in memory only, never written to disk) and display attribution under **Menu → Sensors → Weather Data Sources** (`https://developers.google.com/maps/documentation/weather`).
 
 ### Personal storage and nearby pairing

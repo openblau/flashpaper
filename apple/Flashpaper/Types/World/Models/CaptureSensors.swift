@@ -118,20 +118,12 @@ final class MotionSensor {
 /// list of enabled groups is written to a shared CloudKit record.
 struct GroupCapturePreferences {
     enum Setting: Int, CaseIterable {
-        case location = 1, motion = 2, lock = 4, weather = 8
+        // Bit 4 was the edit lock. Leave it unused in existing preferences.
+        case location = 1, motion = 2, weather = 8
 
         // Existing group records use the low byte for explicit enables. Keep
         // opt-outs in the next byte so an untouched sensor can inherit consent.
-        var optOutBit: Int { self == .lock ? 0 : rawValue << 8 }
-
-        var menuTitle: String {
-            switch self {
-            case .location: "Share location with"
-            case .motion: "Share activity with"
-            case .lock: "Keep edits for"
-            case .weather: "Share local weather with"
-            }
-        }
+        var optOutBit: Int { rawValue << 8 }
     }
 
     let defaults: UserDefaults
@@ -153,7 +145,7 @@ struct GroupCapturePreferences {
     // A system location grant can be for weather alone. Only an explicit
     // onboarding choice sets the default for this account's groups.
     private func onboardingKey(_ setting: Setting) -> String? {
-        guard let account, setting != .lock else { return nil }
+        guard let account else { return nil }
         return "camera.onboarding.\(account).\(setting.rawValue)"
     }
 
@@ -174,11 +166,9 @@ struct GroupCapturePreferences {
     // explicit consent to send the approximate area independently of the map.
     subscript(sharing setting: Setting) -> Bool {
         get {
-            if setting == .lock { return true }
             return defaults.object(forKey: sharingKey(setting)) as? Bool ?? (setting != .weather)
         }
         nonmutating set {
-            guard setting != .lock else { return }
             defaults.set(newValue, forKey: sharingKey(setting))
             NotificationCenter.default.post(name: Self.sharingDidChange, object: defaults)
         }
@@ -212,7 +202,7 @@ struct GroupCapturePreferences {
         let area = includeWeather ? location.flatMap { WeatherArea(location: $0) } : nil
         return CaptureSensors(location: pin, address: pin == nil ? nil : address,
                               activity: self[sharing: .motion] && self[.motion, key] ? activity : nil,
-                              weatherArea: area, keepsEdits: self[.lock, key])
+                              weatherArea: area)
     }
 }
 
@@ -222,5 +212,4 @@ nonisolated struct CaptureSensors: Sendable {
     var address: String?
     var activity: FlashActivity?
     var weatherArea: WeatherArea?
-    var keepsEdits = false
 }

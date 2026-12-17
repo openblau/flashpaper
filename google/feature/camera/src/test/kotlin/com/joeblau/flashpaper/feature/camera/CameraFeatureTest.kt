@@ -270,22 +270,21 @@ class CameraFeatureTest {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Group-Private Locked Edit Retention Across Groups
+    // 2. Edits clear after each capture
     // -------------------------------------------------------------------------
 
     @Test
-    fun groupPrivateLockedEditsStayPrivateToLockedGroupAndRestoreOnReturn() = runTest(testDispatcher) {
+    fun cameraClearsEditsAfterEachCaptureEvenForAPreviouslyLockedGroup() = runTest(testDispatcher) {
         val env = createEnvironment(this)
         val groupA = sampleGroup("groupA", "Besties")
         val groupB = sampleGroup("groupB", "Coworkers")
         env.groups.setGroups(listOf(groupA, groupB))
         advanceUntilIdle()
 
-        // Enable LOCK only for groupA (no consent dialog needed for LOCK).
+        // Stale lock actions must not bring back edit retention.
         env.viewModel.onSensorControlTapped(SensorSetting.LOCK, groupA)
         runCurrent()
-        assertTrue(env.viewModel.uiState.value.lockControl.isActive)
-        assertEquals(setOf("groupA"), env.viewModel.uiState.value.lockControl.enabledGroupIds)
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.keepsEdits(groupA.id))
 
         // Add drawing stroke + caption text.
         val sampleStroke = InkStroke(
@@ -298,7 +297,7 @@ class CameraFeatureTest {
         env.viewModel.addDrawingStroke(sampleStroke)
         env.viewModel.dismissEditor()
 
-        // Capture 1: send to locked groupA -> watermark applied AND kept on canvas!
+        // The current capture includes the watermark.
         env.viewModel.capturePhotoWithCaptureBlock(group = groupA) { f ->
             f.writeBytes(byteArrayOf(1))
             Result.success(f)
@@ -308,11 +307,8 @@ class CameraFeatureTest {
         assertEquals(1, env.mediaProcessor.preparedPhotoCalls.size)
         assertTrue(env.mediaProcessor.preparedPhotoCalls[0].hasWatermark)
         assertEquals("Secret A", env.mediaProcessor.preparedPhotoCalls[0].editState.text.text)
-        // Edits remain visible for groupA because groupA is locked.
-        assertEquals("Secret A", env.viewModel.uiState.value.editState.text.text)
-        assertEquals(1, env.viewModel.uiState.value.editState.drawing.strokes.size)
+        assertTrue(env.viewModel.uiState.value.editState.isWatermarkClean)
 
-        // Capture 2: immediately send to unlocked groupB -> groupA's untouched locked edits MUST NOT leak!
         env.viewModel.capturePhotoWithCaptureBlock(group = groupB) { f ->
             f.writeBytes(byteArrayOf(2))
             Result.success(f)
@@ -326,7 +322,7 @@ class CameraFeatureTest {
         // Canvas is now clean.
         assertTrue(env.viewModel.uiState.value.editState.isWatermarkClean)
 
-        // Capture 3: tap locked groupA again while canvas is clean -> groupA's private edits restore!
+        // Returning to the same group does not restore the previous caption.
         env.viewModel.capturePhotoWithCaptureBlock(group = groupA) { f ->
             f.writeBytes(byteArrayOf(3))
             Result.success(f)
@@ -334,16 +330,8 @@ class CameraFeatureTest {
         runCurrent()
 
         assertEquals(3, env.mediaProcessor.preparedPhotoCalls.size)
-        assertTrue(env.mediaProcessor.preparedPhotoCalls[2].hasWatermark)
-        assertEquals("Secret A", env.mediaProcessor.preparedPhotoCalls[2].editState.text.text)
-        assertEquals(1, env.mediaProcessor.preparedPhotoCalls[2].editState.drawing.strokes.size)
-
-        // Turning LOCK off for groupA drops its retained snapshot and clears currently displayed edits.
-        env.viewModel.onSensorControlTapped(SensorSetting.LOCK, groupA)
-        runCurrent()
-        assertFalse(env.viewModel.uiState.value.lockControl.isActive)
+        assertFalse(env.mediaProcessor.preparedPhotoCalls[2].hasWatermark)
         assertTrue(env.viewModel.uiState.value.editState.isWatermarkClean)
-        assertTrue(env.viewModel.uiState.value.editState.lockedByGroupId.isEmpty())
     }
 
     // -------------------------------------------------------------------------
@@ -444,33 +432,36 @@ class CameraFeatureTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun sensorControlInteractionSwitchesBetweenDisabledDirectToggleAndMultiGroupMenu() {
-        val g1 = sampleGroup("g1", "Family")
-        val g2 = sampleGroup("g2", "Friends")
-
-        val emptyControl = CameraSensorControlState(
+    fun groupIndicatorsRespectPermissions() {
+        val family = sampleGroup("g1", "Family")
+        val friends = sampleGroup("g2", "Friends")
+        val control = CameraSensorControlState(
             setting = SensorSetting.WEATHER,
-            isEnabled = false,
-            groups = emptyList(),
+            groups = listOf(family, friends),
+            enabledGroupIds = setOf(friends.id),
         )
-        assertEquals(SensorControlInteraction.Disabled, resolveSensorControlInteraction(emptyControl))
+        assertFalse(control.isOnFor(family))
+        assertTrue(control.isOnFor(friends))
+        assertFalse(control.copy(isAllowed = false).isOnFor(friends))
+        assertFalse(control.copy(isEnabled = false).isOnFor(friends))
+    }
 
-        val singleControl = CameraSensorControlState(
-            setting = SensorSetting.WEATHER,
-            isEnabled = true,
-            groups = listOf(g1),
-        )
-        assertEquals(SensorControlInteraction.DirectToggle(g1), resolveSensorControlInteraction(singleControl))
-
-        val multiControl = CameraSensorControlState(
-            setting = SensorSetting.WEATHER,
-            isEnabled = true,
-            groups = listOf(g1, g2),
-        )
-        assertEquals(
-            SensorControlInteraction.OpenGroupMenu(listOf(g1, g2)),
-            resolveSensorControlInteraction(multiControl),
-        )
+    @Test
+    fun removingAGroupCancelsPendingSensorConsentAndIgnoresStaleSwitches() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val family = sampleGroup("g1", "Family")
+        val friends = sampleGroup("g2", "Friends")
+        env.groups.setGroups(listOf(family, friends))
+        advanceUntilIdle()
+        env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, family)
+        assertNotNull(env.viewModel.uiState.value.pendingSensorConsent)
+        env.groups.setGroups(listOf(friends))
+        advanceUntilIdle()
+        env.viewModel.confirmSensorConsent()
+        env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, family)
+        advanceUntilIdle()
+        assertNull(env.viewModel.uiState.value.pendingSensorConsent)
+        assertTrue(env.viewModel.uiState.value.weatherControl.enabledGroupIds.isEmpty())
     }
 
     @Test
@@ -481,8 +472,8 @@ class CameraFeatureTest {
         env.groups.setGroups(listOf(g1))
         advanceUntilIdle()
 
-        // Single-group direct toggle on Weather with no prior consent -> triggers explicit consent dialog!
-        env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, targetGroup = null)
+        // The Weather switch still prompts for consent when there is just one group.
+        env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, targetGroup = g1)
         runCurrent()
 
         val consent = env.viewModel.uiState.value.pendingSensorConsent
@@ -508,10 +499,9 @@ class CameraFeatureTest {
         assertTrue(env.viewModel.uiState.value.weatherControl.isActive)
         assertEquals(setOf("g1"), env.viewModel.uiState.value.weatherControl.enabledGroupIds)
 
-        // Add a second group -> now menu interaction is active; toggling g2 requires no second consent prompt!
+        // Adding a second group does not require a second consent prompt.
         env.groups.setGroups(listOf(g1, g2))
         advanceUntilIdle()
-        assertTrue(env.viewModel.uiState.value.weatherControl.usesDropdownMenu)
 
         env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, targetGroup = g2)
         runCurrent()

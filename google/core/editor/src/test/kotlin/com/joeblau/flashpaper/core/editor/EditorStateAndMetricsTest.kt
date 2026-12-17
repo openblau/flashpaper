@@ -478,23 +478,18 @@ class EditorStateAndMetricsTest {
             groups = listOf(runners),
             enabledGroupIds = emptySet(),
         )
-        assertFalse(single.usesDropdownMenu)
         assertFalse(single.isActive)
         assertEquals("Off", single.accessibilityValue)
-        assertEquals("Runners", single.accessibilityHint)
 
         val multi = CameraSensorControlState(
-            setting = SensorSetting.LOCK,
+            setting = SensorSetting.LOCATION,
             isEnabled = true,
             isAllowed = true,
             groups = listOf(runners, bookClub),
             enabledGroupIds = setOf("g1", "g2"),
         )
-        assertTrue(multi.usesDropdownMenu)
         assertTrue(multi.isActive)
         assertEquals("Runners, Book Club", multi.accessibilityValue)
-        assertEquals("Choose groups", multi.accessibilityHint)
-        assertEquals("Keep edits for", multi.menuTitle)
 
         val disabled = CameraSensorControlState(
             setting = SensorSetting.MOTION,
@@ -504,7 +499,6 @@ class EditorStateAndMetricsTest {
             enabledGroupIds = setOf("g1"),
         )
         assertFalse(disabled.isActive)
-        assertEquals("Review access in Menu, Sensors", disabled.accessibilityHint)
 
         // Exact Apple parity: Weather uses the identical outline icon for off and on states
         assertEquals(

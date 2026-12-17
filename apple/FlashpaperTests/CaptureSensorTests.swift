@@ -112,7 +112,6 @@ struct CaptureSensorTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let prefs = GroupCapturePreferences(defaults: defaults, account: "A")
         let existing = GroupCapturePreferences.key(account: "A", group: CKRecord.ID(recordName: "Friends"))
-        prefs[.lock, existing] = true
         let sensors: [GroupCapturePreferences.Setting] = [.location, .motion, .weather]
         for sensor in sensors {
             prefs.recordOnboardingDecision(for: sensor, approved: true)
@@ -137,10 +136,10 @@ struct CaptureSensorTests {
             restored[sharing: sensor] = true
         }
         let shared = capture(existing)
-        #expect(shared.location == point && shared.address == "San Francisco" && shared.keepsEdits)
+        #expect(shared.location == point && shared.address == "San Francisco")
         #expect(shared.weatherArea != nil && shared.activity == .walking)
         let privateGroup = capture(joined)
-        #expect(privateGroup.location == nil && privateGroup.address == nil && !privateGroup.keepsEdits)
+        #expect(privateGroup.location == nil && privateGroup.address == nil)
         #expect(privateGroup.weatherArea == nil && privateGroup.activity == nil)
         restored[.motion, joined] = true
         let motionOnly = capture(joined)
@@ -164,70 +163,133 @@ struct CaptureSensorTests {
 
         let controls = GroupSensorControls(preferences: prefs, locationStatus: { .authorizedWhenInUse })
         controls.configure(groups: [a], account: "A")
-        #expect(controls.weather.isSelected && !controls.location.isSelected)
-        controls.weather.sendActions(for: .touchUpInside)
+        let target = try #require(controls.targets.first)
+        #expect(controls.isOn(.weather, for: target) && !controls.isOn(.location, for: target))
+        controls.toggle(.weather, for: target)
         // Rebuild the camera with freshly fetched groups in a different order.
         let reloaded = try #require(UserDefaults(suiteName: suite))
         let reopened = GroupSensorControls(preferences: GroupCapturePreferences(defaults: reloaded),
                                            locationStatus: { .authorizedWhenInUse })
         let fetchedA = CKRecord(recordType: "Group", recordID: a.recordID)
         reopened.configure(groups: [b, fetchedA], account: "A")
-        let choices = try #require(reopened.weather.menu?.children as? [UIAction])
-        #expect(choices.map(\.state) == [.on, .off])
+        #expect(reopened.targets.map { reopened.isOn(.weather, for: $0) } == [true, false])
         reopened.configure(groups: [fetchedA], account: "A")
-        #expect(!reopened.weather.isSelected)
-        reopened.weather.sendActions(for: .touchUpInside)
+        let fetched = try #require(reopened.targets.first)
+        #expect(!reopened.isOn(.weather, for: fetched))
+        reopened.toggle(.weather, for: fetched)
         #expect(prefs[.weather, key])
         controls.configure(groups: [b], account: "B")
-        #expect(!controls.weather.isSelected)
+        let otherAccount = try #require(controls.targets.first)
+        #expect(!controls.isOn(.weather, for: otherAccount))
         controls.configure(groups: [b], account: "A")
-        #expect(controls.weather.isSelected)
+        let originalAccount = try #require(controls.targets.first)
+        #expect(controls.isOn(.weather, for: originalAccount))
     }
 
-    @Test func weatherTogglesImmediatelyForEachGroupAfterApproval() throws {
+    @Test func cameraSensorsButtonPresentsGroupListEvenWithOneGroup() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = CameraViewController()
+        window.rootViewController = camera
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let controls = camera.previewView.sensorControls
+        let group = CKRecord(recordType: "Group")
+        controls.configure(groups: [group], account: UUID().uuidString)
+        UIView.performWithoutAnimation { controls.sensorsButton.sendActions(for: .touchUpInside) }
+        let sheet = try #require(camera.presentedViewController as? UINavigationController)
+        let list = try #require(sheet.topViewController as? GroupSensorsViewController)
+        #expect(sheet.modalPresentationStyle == .pageSheet)
+        #expect(list.tableView.numberOfRows(inSection: 0) == 1)
+        sheet.dismiss(animated: false)
+    }
+
+    @Test func sensorSheetShowsGroupsAndUpdatesOnlyTheSelectedGroup() throws {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let prefs = GroupCapturePreferences(defaults: defaults)
         let a = CKRecord(recordType: "Group"), b = CKRecord(recordType: "Group")
+        a[GroupKey.name] = "Runners"
+        b[GroupKey.name] = "Book Club"
         let first = GroupCapturePreferences.key(account: "test", group: a.recordID)
         let second = GroupCapturePreferences.key(account: "test", group: b.recordID)
         let controls = GroupSensorControls(preferences: prefs, locationStatus: { .authorizedWhenInUse })
+        let list = GroupSensorsViewController(controls: controls)
+        let nav = UINavigationController(rootViewController: list)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = nav
+        window.isHidden = false
+        defer { window.isHidden = true }
+        list.loadViewIfNeeded()
+        #expect(list.contentUnavailableConfiguration != nil)
         controls.configure(groups: [a], account: "test")
-        let button = controls.weather
-        #expect(!button.isEnabled && !prefs.hasWeatherDecision)
+        #expect(list.contentUnavailableConfiguration == nil)
+        #expect(list.tableView.numberOfRows(inSection: 0) == 1)
+
+        func group(_ index: Int) -> UITableViewCell {
+            list.tableView(list.tableView, cellForRowAt: IndexPath(row: index, section: 0))
+        }
+        func switches(_ index: Int) throws -> [UISwitch] {
+            UIView.performWithoutAnimation {
+                list.tableView(list.tableView, didSelectRowAt: IndexPath(row: index, section: 0))
+            }
+            let detail = try #require(nav.topViewController as? UITableViewController)
+            detail.loadViewIfNeeded()
+            #expect(detail.title == group(index).accessibilityLabel)
+            #expect(detail.tableView.numberOfRows(inSection: 0) == 3)
+            return try (0..<3).map { row in
+                let cell = detail.tableView(detail.tableView, cellForRowAt: IndexPath(row: row, section: 0))
+                return try #require(cell.accessoryView as? UISwitch)
+            }
+        }
+        #expect(group(0).accessibilityValue == "All off")
+        let rows = try switches(0)
+        #expect(rows.map(\.accessibilityLabel) == ["Motion Activity", "Local Weather", "Map Location"])
+        let weather = rows[1]
+        #expect(!weather.isEnabled && !prefs.hasWeatherDecision)
         prefs[sharing: .weather] = true
-        #expect(button.isEnabled && !button.isSelected)
-        #expect(!prefs[.weather, first] && !prefs[.weather, second])
+        #expect(weather.isEnabled && !weather.isOn)
+        #expect(weather.onTintColor == .systemGreen)
         for expected in [true, false, true] {
-            button.sendActions(for: .touchUpInside)
-            #expect(button.isSelected == expected)
-            #expect(button.tintColor == (expected ? UIColor.systemGreen : .label))
+            weather.isOn = expected
+            weather.sendActions(for: .valueChanged)
+            #expect(weather.isOn == expected)
             #expect(prefs[.weather, first] == expected)
             #expect(!prefs[.weather, second] && !prefs[.location, first])
         }
-        controls.configure(groups: [b], account: "test")
-        #expect(!button.isSelected)
-        button.sendActions(for: .touchUpInside)
-        #expect(prefs[.weather, first] && prefs[.weather, second])
+        nav.popViewController(animated: false)
         controls.configure(groups: [a, b], account: "test")
-        let choices = try #require(button.menu?.children as? [UIAction])
-        #expect(choices.map(\.state) == [.on, .on])
+        #expect(group(0).accessibilityValue == "Local Weather")
+        #expect(group(1).accessibilityValue == "All off")
+        let icons = try #require(group(0).contentView.subviews.compactMap { $0 as? UIStackView }.first)
+            .arrangedSubviews.compactMap { $0 as? UIImageView }
+        #expect(icons.map(\.tintColor) == [.tertiaryLabel, .systemGreen, .tertiaryLabel])
+        let secondWeather = try switches(1)[1]
+        #expect(!secondWeather.isOn)
+        secondWeather.isOn = true
+        secondWeather.sendActions(for: .valueChanged)
+        #expect(prefs[.weather, first] && prefs[.weather, second])
+
         let settings = SensorSettingsViewController(preferences: prefs, locationStatus: { .authorizedWhenInUse })
         settings.loadViewIfNeeded()
         let cell = settings.tableView(settings.tableView, cellForRowAt: IndexPath(row: 1, section: 0))
         let toggle = try #require(cell.accessoryView as? UISwitch)
         toggle.isOn = false
         toggle.sendActions(for: .valueChanged)
-        #expect(!button.isEnabled && !button.isSelected)
-        controls.configure(groups: [a], account: "test")
-        #expect(!button.isEnabled && !prefs[sharing: .weather])
+        #expect(!secondWeather.isEnabled && !secondWeather.isOn)
+        #expect(group(0).accessibilityValue == "All off")
         prefs[sharing: .weather] = true
-        #expect(button.isSelected && prefs[.weather, first])
+        #expect(secondWeather.isOn && prefs[.weather, first])
+        controls.configure(groups: [a], account: "test")
+        #expect(nav.topViewController === list)
+        secondWeather.sendActions(for: .valueChanged)
+        #expect(prefs[.weather, first] && prefs[.weather, second])
         let revoked = GroupSensorControls(preferences: prefs, locationStatus: { .denied })
         revoked.configure(groups: [a], account: "test")
-        #expect(!revoked.weather.isEnabled)
-        #expect(revoked.snapshot(for: a).sensors.weatherArea == nil)
+        #expect(revoked.disabledReason(for: .weather) != nil)
+        #expect(revoked.snapshot(for: a).weatherArea == nil)
     }
 
     @Test func previousWeatherApprovalAndGlobalSensorSwitches() throws {
@@ -240,7 +302,8 @@ struct CaptureSensorTests {
         for setting in GroupCapturePreferences.Setting.allCases { prefs[setting, key] = true }
         let controls = GroupSensorControls(preferences: prefs, locationStatus: { .authorizedWhenInUse })
         controls.configure(groups: [group], account: "test")
-        #expect(controls.location.isSelected && controls.location.tintColor == .systemMint)
+        let target = try #require(controls.targets.first)
+        #expect(controls.isOn(.location, for: target))
         let restored = GroupCapturePreferences(defaults: defaults)
         #expect(restored.hasWeatherDecision && restored[sharing: .weather])
         let point = CLLocation(latitude: 37.8, longitude: -122.45)
@@ -248,11 +311,11 @@ struct CaptureSensorTests {
             restored.snapshot(for: key, location: point, address: "San Francisco", activity: .running)
         }
         prefs[sharing: .location] = false
-        #expect(!controls.location.isSelected && controls.location.tintColor == .label)
+        #expect(!controls.isOn(.location, for: target))
         prefs[sharing: .motion] = false
         let weatherOnly = snapshot()
         #expect(weatherOnly.location == nil && weatherOnly.address == nil && weatherOnly.activity == nil)
-        #expect(weatherOnly.weatherArea != nil && weatherOnly.keepsEdits)
+        #expect(weatherOnly.weatherArea != nil)
         prefs[sharing: .weather] = false
         controls.configure(groups: [group], account: "test")
         #expect(snapshot().weatherArea == nil && restored.hasWeatherDecision)
@@ -473,7 +536,6 @@ struct CaptureSensorTests {
             for option in GroupCapturePreferences.Setting.allCases { #expect(!prefs[option, key]) }
         }
         prefs[.motion, first] = true
-        prefs[.lock, first] = true
         prefs[.location, second] = true
         let restored = GroupCapturePreferences(defaults: defaults)
         let point = CLLocation(latitude: 37.8, longitude: -122.45)
@@ -485,12 +547,12 @@ struct CaptureSensorTests {
         let c = capture(third)
         prefs[.motion, first] = false
         prefs[.location, first] = true
-        #expect(a.activity == .cycling && a.keepsEdits)
+        #expect(a.activity == .cycling)
         #expect(a.location == nil && a.address == nil)
-        #expect(b.activity == nil && !b.keepsEdits)
+        #expect(b.activity == nil)
         #expect(b.location == point && b.address == "San Francisco")
-        #expect(c.activity == nil && c.location == nil && !c.keepsEdits)
-        #expect(capture(first).activity == nil && capture(first).keepsEdits)
+        #expect(c.activity == nil && c.location == nil)
+        #expect(capture(first).activity == nil)
     }
 
     @Test func privateMetadata() async throws {
@@ -532,67 +594,19 @@ struct CaptureSensorTests {
         #expect(Setting.motion.activeColor == .systemYellow)
         #expect(Setting.weather.activeColor == .systemGreen)
         #expect(Setting.location.activeColor == .systemMint)
-        #expect(Setting.lock.activeColor == .systemPurple)
     }
 
-    @Test func weatherSelectionOnlyTintsTheOutline() throws {
-        let controls = GroupSensorControls()
-        controls.configure(groups: [CKRecord(recordType: "Group")], account: UUID().uuidString)
-        let weather = controls.weather
-        let glass = try #require(weather.configuration?.background.customView as? UIVisualEffectView)
-        let outline = try #require(UIImage(systemName: "cloud.sun"))
-        for active in [false, true, false] {
-            CameraOverlayView.setActive(active, on: weather, color: GroupCapturePreferences.Setting.weather.activeColor)
-            #expect(weather.currentImage == outline)
-            #expect(weather.tintColor == (active ? UIColor.systemGreen : .label))
-            let effect = try #require(glass.effect as? UIGlassEffect)
-            #expect(effect.tintColor == nil)
+    @Test func previousEditLockBitDoesNotEnableASensor() throws {
+        let suite = "Flashpaper.SensorTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = GroupCapturePreferences(defaults: defaults)
+        defaults.set(4, forKey: "group")
+        for setting in GroupCapturePreferences.Setting.allCases {
+            #expect(!prefs[setting, "group"])
         }
-    }
-
-    @Test func menusAndRetainedEdits() throws {
-        let overlay = CameraOverlayView()
-        let host = UIView(frame: CGRect(x: 0, y: 0, width: 393, height: 590))
-        host.addSubview(overlay)
-        NSLayoutConstraint.activate([
-            overlay.topAnchor.constraint(equalTo: host.topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
-            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor)
-        ])
-        host.layoutIfNeeded()
-        let a = CKRecord(recordType: "Group"), b = CKRecord(recordType: "Group")
-        a[GroupKey.name] = "Runners"
-        b[GroupKey.name] = "Book Club"
-        let account = UUID().uuidString
-        overlay.sensors.configure(groups: [a], account: account)
-        let lock = try #require(overlay.descendant(UIButton.self, label: "Keep edits between sends"))
-        lock.sendActions(for: .touchUpInside)
-        defer { UserDefaults.standard.removeObject(forKey: GroupCapturePreferences.key(account: account, group: a.recordID)) }
-        overlay.sensors.configure(groups: [a, b], account: account)
-        let controls = overlay.sensors
-        let buttons: [(GroupCapturePreferences.Setting, UIButton)] = [
-            (.motion, controls.activity), (.weather, controls.weather), (.location, controls.location), (.lock, lock)
-        ]
-        for (setting, button) in buttons {
-            #expect(button.menu?.title == setting.menuTitle)
-            let choices = try #require(button.menu?.children as? [UIAction])
-            #expect(choices.map(\.title) == ["Runners", "Book Club"])
-            #expect(choices[0].state == (button === lock ? .on : .off))
-            #expect(choices[1].state == .off)
-        }
-        let text = try #require(overlay.descendant(TextOverlayView.self))
-        text.text = "Only for runners"
-        let first = overlay.prepareCapture(for: a)
-        #expect(first.sensors.keepsEdits)
-        #expect(first.watermark != nil)
-        let second = overlay.prepareCapture(for: b)
-        #expect(!second.sensors.keepsEdits && second.watermark == nil)
-        #expect(text.text.isEmpty)
-        overlay.clearEdits()
-        #expect(overlay.prepareCapture(for: a).watermark != nil)
-        #expect(text.text == "Only for runners")
-        overlay.sensors.configure(groups: [b], account: account)
-        #expect(text.text.isEmpty)
+        prefs[.weather, "group"] = true
+        #expect(prefs[.weather, "group"])
+        #expect(!prefs[.location, "group"] && !prefs[.motion, "group"])
     }
 }

@@ -9,7 +9,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -18,24 +18,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.DirectionsRun
 import androidx.compose.material.icons.automirrored.rounded.DirectionsWalk
 import androidx.compose.material.icons.outlined.WbCloudy
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.LocationOff
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.TextFields
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -56,10 +51,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.design.GlassCircleSurface
 import com.joeblau.flashpaper.core.model.CameraEditorTool
 import com.joeblau.flashpaper.core.model.FlashGroup
@@ -68,7 +60,7 @@ import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.SensorSetting
 
 /**
- * UI state for one per-group camera control button (Motion, Weather, Location, or Lock)
+ * UI state for one per-group camera sensor (Motion, Weather or Location)
  * mirroring Apple's `GroupSensorControls.swift`.
  */
 @Immutable
@@ -79,32 +71,17 @@ data class CameraSensorControlState(
     val groups: List<FlashGroup> = emptyList(),
     val enabledGroupIds: Set<String> = emptySet(),
 ) {
-    val activeGroups: List<FlashGroup> =
-        if (!isAllowed) emptyList() else groups.filter { it.id in enabledGroupIds }
+    fun isOnFor(group: FlashGroup): Boolean = isEnabled && isAllowed && group.id in enabledGroupIds
+
+    val activeGroups: List<FlashGroup> = groups.filter(::isOnFor)
 
     val isActive: Boolean = activeGroups.isNotEmpty()
-
-    val usesDropdownMenu: Boolean
-        get() = groups.size > 1
-
-    val accessibilityLabel: String
-        get() = CameraEditorToolOrdering.sensorAccessibilityLabel(setting)
-
-    val menuTitle: String
-        get() = CameraEditorToolOrdering.sensorMenuTitle(setting)
 
     val activeColorArgb: Long
         get() = CameraEditorToolOrdering.sensorActiveColorArgb(setting)
 
     val accessibilityValue: String
         get() = if (activeGroups.isEmpty()) "Off" else activeGroups.joinToString(", ") { it.name }
-
-    val accessibilityHint: String?
-        get() = when {
-            !isEnabled && groups.isNotEmpty() -> "Review access in Menu, Sensors"
-            groups.size > 1 -> "Choose groups"
-            else -> groups.firstOrNull()?.name
-        }
 }
 
 /**
@@ -204,20 +181,14 @@ fun FloatingGlassControlButton(
  *
  * - Isolated `watermarkContainer` holding ONLY [DrawingCanvasView] and [TextOverlayCanvas] so UI
  *   controls and recording progress meters are never rendered into captured watermarks.
- * - Zero-scrim bottom-left `settingsStack` (Motion, Weather, Location) aligned row-for-row with
- *   bottom-right `editorStack` (Lock one row above Text, Music Sync, Draw).
- * - Multi-group dropdown menus on sensor/lock controls when more than 1 group exists.
+ * - One Sensors button at bottom left and a row of editor controls at bottom right.
  * - Conflict-free double-tap camera flip (`activeTool == NONE`) and single-tap dismiss
  *   (`activeTool == TEXT || MUSIC`), plus TalkBack custom actions ("Flip camera", "Cycle camera zoom").
  */
 @Composable
 fun CameraOverlayScaffold(
     editState: CameraEditState,
-    motionControl: CameraSensorControlState,
-    weatherControl: CameraSensorControlState,
-    locationControl: CameraSensorControlState,
-    lockControl: CameraSensorControlState,
-    onToggleSensorGroup: (SensorSetting, FlashGroup?) -> Unit,
+    onOpenSensors: () -> Unit,
     onOpenTool: (CameraEditorTool) -> Unit,
     onDismissEditor: () -> Unit,
     onFlipCamera: () -> Unit,
@@ -320,140 +291,62 @@ fun CameraOverlayScaffold(
             recordingProgressContent()
         }
 
-        // Floating glass control stacks (hidden while editing, zero scrim/backdrop)
-        if (!editState.isEditing) {
-            val edgePadding = CameraEditorPanelMetrics.FLOATING_BUTTON_EDGE_PADDING_DP.dp
-            val stackSpacing = CameraEditorPanelMetrics.FLOATING_BUTTON_SPACING_DP.dp
-
-            // Bottom-left settingsStack: Motion, Weather, Location
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = edgePadding, bottom = edgePadding),
-                verticalArrangement = Arrangement.spacedBy(stackSpacing),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                SensorGlassControlSlot(
-                    control = motionControl,
-                    onToggleGroup = { group -> onToggleSensorGroup(SensorSetting.MOTION, group) },
-                    haptics = haptics,
-                )
-                SensorGlassControlSlot(
-                    control = weatherControl,
-                    onToggleGroup = { group -> onToggleSensorGroup(SensorSetting.WEATHER, group) },
-                    haptics = haptics,
-                )
-                SensorGlassControlSlot(
-                    control = locationControl,
-                    onToggleGroup = { group -> onToggleSensorGroup(SensorSetting.LOCATION, group) },
-                    haptics = haptics,
-                )
-            }
-
-            // Bottom-right editorStack: Lock + [Text, Music Sync, Draw] aligned horizontally with left stack
-            val overlayTools = remember(musicLabel) {
-                CameraEditorToolOrdering.overlayStackTools(musicLabel)
-            }
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = edgePadding, bottom = edgePadding),
-                verticalArrangement = Arrangement.spacedBy(stackSpacing),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                SensorGlassControlSlot(
-                    control = lockControl,
-                    onToggleGroup = { group -> onToggleSensorGroup(SensorSetting.LOCK, group) },
-                    haptics = haptics,
-                )
-                overlayTools.forEach { spec ->
-                    FloatingGlassControlButton(
-                        icon = spec.tool.overlayIcon(),
-                        contentDescription = spec.label,
-                        isActive = editState.isToolActiveBadge(spec.tool),
-                        activeColor = Color(spec.activeColorArgb),
-                        onClick = {
-                            haptics?.play(HapticCue.TAP)
-                            onOpenTool(spec.tool)
-                        },
-                    )
-                }
-            }
-        }
+        CameraFloatingControls(
+            editState = editState,
+            onOpenSensors = onOpenSensors,
+            onOpenTool = onOpenTool,
+            haptics = haptics,
+            musicLabel = musicLabel,
+        )
     }
 }
 
 @Composable
-private fun SensorGlassControlSlot(
-    control: CameraSensorControlState,
-    onToggleGroup: (FlashGroup?) -> Unit,
-    haptics: HapticsEngine?,
+fun CameraFloatingControls(
+    editState: CameraEditState,
+    onOpenSensors: () -> Unit,
+    onOpenTool: (CameraEditorTool) -> Unit,
+    modifier: Modifier = Modifier,
+    haptics: HapticsEngine? = null,
+    musicLabel: String = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
+    if (editState.isEditing) return
+    val edgePadding = CameraEditorPanelMetrics.FLOATING_BUTTON_EDGE_PADDING_DP.dp
+    val stackSpacing = CameraEditorPanelMetrics.FLOATING_BUTTON_SPACING_DP.dp
+    val overlayTools = remember(musicLabel) { CameraEditorToolOrdering.barTools(musicLabel) }
 
-    Box {
+    Box(modifier = modifier.fillMaxSize()) {
         FloatingGlassControlButton(
-            icon = control.setting.sensorIcon(control.isActive),
-            contentDescription = control.accessibilityLabel,
-            stateDescriptionText = control.accessibilityValue,
-            isActive = control.isActive,
-            activeColor = Color(control.activeColorArgb),
-            enabled = control.isEnabled,
+            icon = Icons.Rounded.Sensors,
+            contentDescription = "Sensors",
+            isActive = false,
+            activeColor = Color.White,
             onClick = {
-                if (control.usesDropdownMenu) {
-                    menuExpanded = true
-                } else {
-                    haptics?.play(HapticCue.SELECTION)
-                    onToggleGroup(control.groups.firstOrNull())
-                }
+                haptics?.play(HapticCue.TAP)
+                onOpenSensors()
             },
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = edgePadding, bottom = edgePadding),
         )
-
-        if (control.usesDropdownMenu) {
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false },
-                containerColor = FlashpaperColors.SurfaceDark,
-            ) {
-                Text(
-                    text = control.menuTitle,
-                    color = Color.White.copy(alpha = 0.65f),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = edgePadding, bottom = edgePadding),
+            horizontalArrangement = Arrangement.spacedBy(stackSpacing),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            overlayTools.forEach { spec ->
+                FloatingGlassControlButton(
+                    icon = spec.tool.overlayIcon(),
+                    contentDescription = spec.label,
+                    isActive = editState.isToolActiveBadge(spec.tool),
+                    activeColor = Color(spec.activeColorArgb),
+                    onClick = {
+                        haptics?.play(HapticCue.TAP)
+                        onOpenTool(spec.tool)
+                    },
                 )
-                HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
-                control.groups.forEach { group ->
-                    key(group.id) {
-                        val checked = control.isAllowed && group.id in control.enabledGroupIds
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = group.name,
-                                    color = Color.White,
-                                    fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal,
-                                )
-                            },
-                            trailingIcon = if (checked) {
-                                {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Check,
-                                        contentDescription = "Enabled",
-                                        tint = Color(control.activeColorArgb),
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                haptics?.play(HapticCue.SELECTION)
-                                onToggleGroup(group)
-                            },
-                        )
-                    }
-                }
             }
         }
     }
@@ -466,7 +359,7 @@ private fun SensorGlassControlSlot(
  * - Location switches between slashed/off pin and solid pin.
  * - Lock switches between unlocked and locked.
  */
-internal fun SensorSetting.sensorIcon(active: Boolean): ImageVector = when (this) {
+fun SensorSetting.sensorIcon(active: Boolean): ImageVector = when (this) {
     SensorSetting.MOTION -> if (active) {
         Icons.AutoMirrored.Rounded.DirectionsRun
     } else {

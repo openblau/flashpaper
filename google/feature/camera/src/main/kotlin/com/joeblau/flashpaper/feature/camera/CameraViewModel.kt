@@ -718,7 +718,6 @@ data class CameraUiState(
     val motionControl: CameraSensorControlState = CameraSensorControlState(setting = SensorSetting.MOTION),
     val weatherControl: CameraSensorControlState = CameraSensorControlState(setting = SensorSetting.WEATHER),
     val locationControl: CameraSensorControlState = CameraSensorControlState(setting = SensorSetting.LOCATION),
-    val lockControl: CameraSensorControlState = CameraSensorControlState(setting = SensorSetting.LOCK),
     val pendingSensorConsent: PendingSensorConsent? = null,
     val topLeftNavMode: TopLeftNavMode = TopLeftNavMode.MENU,
     val cancelSendWindow: CancelSendWindow? = null,
@@ -740,8 +739,8 @@ data class CameraUiState(
 /**
  * Primary Camera ViewModel orchestrating:
  * - Paginated 4×2 recipient groups with per-account local ordering (`GroupPages`)
- * - Per-group local sensor toggles (Motion, Weather, Location, Lock) + first-time explicit consent prompts
- * - Group-private locked edit retention (`CameraEditState`)
+ * - Per-group local sensor toggles (Motion, Weather, Location) + first-time explicit consent prompts
+ * - Single-capture text and drawing edits (`CameraEditState`)
  * - Unified editor tool switching (Text, Music Sync, Draw) & top-left Menu/Clear nav mode
  * - Photo & Video capture orchestration with shutter-time state freezing, watermark/metadata compositing,
  *   music preview auto-pause, MediaStore/SavedTaps auto-save, and `CaptureFlight` launch/cancellation
@@ -776,7 +775,6 @@ class CameraViewModel(
         val group: FlashGroup,
         val frozenEditState: CameraEditState,
         val hasWatermark: Boolean,
-        val keepsEdits: Boolean,
         val metadata: PlaybackMetadata,
         val musicTrack: MusicTrack?,
         val rawFile: File,
@@ -1034,37 +1032,25 @@ class CameraViewModel(
         musicCoordinator?.useNowPlaying()
     }
 
-    // MARK: - Per-Group Sensor & Lock Controls
+    // MARK: - Per-Group Sensor Controls
 
-    /**
-     * Handles single-group direct tap or multi-group checklist selection for [setting].
-     *
-     * - Turning OFF an enabled setting disables it immediately (and drops group-private locked edits for `LOCK`).
-     * - Turning ON `LOCK` enables immediately with no consent prompt.
-     * - Turning ON `MOTION`, `WEATHER`, or `LOCATION` for the first time presents an explicit
-     *   [PendingSensorConsent] confirmation dialog before enabling sharing.
-     */
     fun onSensorControlTapped(
         setting: SensorSetting,
-        targetGroup: FlashGroup?,
+        targetGroup: FlashGroup,
     ) {
-        val groups = _uiState.value.groups
-        val resolvedGroup = targetGroup ?: groups.singleOrNull() ?: return
+        if (setting == SensorSetting.LOCK) return // Legacy preference, no longer a camera control.
+        val resolvedGroup = _uiState.value.groups.firstOrNull { it.id == targetGroup.id } ?: return
         val prefs = currentSensorPreferences()
         val pauses = prefs.globalPauses
-        val alreadyEnabled = prefs.isEnabled(resolvedGroup.id, setting)
+        val access = sensorAccessProvider.accessFor(setting)
+        // A saved choice can be inactive after permission is revoked. Match the visible switch.
+        val alreadyEnabled = prefs.isEffectiveEnabled(resolvedGroup.id, setting) &&
+            hasExplicitConsent(setting, pauses) && access == SensorAccess.AUTHORIZED
 
         // Turning OFF an active toggle never requires a consent dialog.
         if (alreadyEnabled) {
             haptics?.play(HapticCue.SELECTION)
             applyGroupSettingChange(resolvedGroup.id, setting, enabled = false)
-            return
-        }
-
-        // Lock never requires global consent or OS permission.
-        if (setting == SensorSetting.LOCK) {
-            haptics?.play(HapticCue.SELECTION)
-            applyGroupSettingChange(resolvedGroup.id, SensorSetting.LOCK, enabled = true)
             return
         }
 
@@ -1074,7 +1060,6 @@ class CameraViewModel(
             return
         }
 
-        val access = sensorAccessProvider.accessFor(setting)
         if (access == SensorAccess.UNAVAILABLE) {
             showStatusToast("Sensor unavailable on this device", feedback = HapticCue.WARNING)
             return
@@ -1245,13 +1230,9 @@ class CameraViewModel(
 
         // Freeze group, sensors, and edits synchronously at shutter time BEFORE any async suspension.
         val sensorResult = freezeSensorResult(group.id, nowEpoch)
-        val preparation = _uiState.value.editState.prepareCapture(
-            groupId = group.id,
-            keepsEditsForGroup = sensorResult.keepsEdits,
-        )
-        val frozenEditState = preparation.updatedState
-        val hasWatermark = preparation.hasWatermark
-        val postCaptureEditState = frozenEditState.consumePostCapture(sensorResult.keepsEdits)
+        val frozenEditState = _uiState.value.editState
+        val hasWatermark = frozenEditState.hasWatermark
+        val postCaptureEditState = frozenEditState.clearEdits()
 
         val photoMetadata = buildPlaybackMetadata(
             group = group,
@@ -1399,12 +1380,8 @@ class CameraViewModel(
         val sendId = UUID.randomUUID().toString()
         val nowEpoch = epochClockMs()
         val sensorResult = freezeSensorResult(group.id, nowEpoch)
-        val preparation = _uiState.value.editState.prepareCapture(
-            groupId = group.id,
-            keepsEditsForGroup = sensorResult.keepsEdits,
-        )
-        val frozenEditState = preparation.updatedState
-        val hasWatermark = preparation.hasWatermark
+        val frozenEditState = _uiState.value.editState
+        val hasWatermark = frozenEditState.hasWatermark
 
         val videoMetadata = buildPlaybackMetadata(
             group = group,
@@ -1423,7 +1400,6 @@ class CameraViewModel(
             group = group,
             frozenEditState = frozenEditState,
             hasWatermark = hasWatermark,
-            keepsEdits = sensorResult.keepsEdits,
             metadata = videoMetadata,
             musicTrack = syncedTrack,
             rawFile = rawVideoFile,
@@ -1496,7 +1472,7 @@ class CameraViewModel(
         isActivelyDrawingStroke = false
         beginFlightSlot(session.sendId)
         _uiState.update { state ->
-            val postCapture = state.editState.consumePostCapture(session.keepsEdits)
+            val postCapture = state.editState.clearEdits()
             state.copy(
                 editState = postCapture,
                 topLeftNavMode = computeTopLeftNavMode(postCapture, isActivelyDrawingStroke = false),
@@ -1705,14 +1681,12 @@ class CameraViewModel(
                 cancelActiveFlight()
                 val activeIds = ordered.map { it.id }.toSet()
                 _uiState.update { state ->
-                    val nextEdit = state.editState.retainOnlyGroups(activeIds)
                     val clampedPage = if (pages.isEmpty()) 0 else state.currentPage.coerceIn(0, pages.lastIndex)
                     state.copy(
                         groups = ordered,
+                        pendingSensorConsent = state.pendingSensorConsent?.takeIf { it.targetGroup.id in activeIds },
                         groupPages = pages,
                         currentPage = clampedPage,
-                        editState = nextEdit,
-                        topLeftNavMode = computeTopLeftNavMode(nextEdit, isActivelyDrawingStroke),
                     )
                 }
                 refreshSensorControls()
@@ -1848,15 +1822,6 @@ class CameraViewModel(
 
         // Optimistically update local state immediately so UI bounces crisply on the same frame.
         localSensorPrefs = localSensorPrefs.set(groupId, setting, enabled)
-        if (setting == SensorSetting.LOCK && !enabled) {
-            _uiState.update { state ->
-                val unlocked = state.editState.unlockGroup(groupId)
-                state.copy(
-                    editState = unlocked,
-                    topLeftNavMode = computeTopLeftNavMode(unlocked, isActivelyDrawingStroke),
-                )
-            }
-        }
         refreshSensorControls()
 
         viewModelScope.launch {
@@ -1946,21 +1911,12 @@ class CameraViewModel(
             groups = groups,
             enabledGroupIds = prefs.activeGroupsFor(SensorSetting.LOCATION),
         )
-        val lockControl = CameraSensorControlState(
-            setting = SensorSetting.LOCK,
-            isEnabled = groups.isNotEmpty(),
-            isAllowed = true,
-            groups = groups,
-            enabledGroupIds = prefs.activeGroupsFor(SensorSetting.LOCK),
-        )
-
         _uiState.update {
             it.copy(
                 sensorPreferences = prefs,
                 motionControl = motionControl,
                 weatherControl = weatherControl,
                 locationControl = locationControl,
-                lockControl = lockControl,
             )
         }
     }

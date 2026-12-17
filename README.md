@@ -58,15 +58,15 @@ Run `git fetch --tags origin` then `./scripts/mobile-build.sh next-tag`. Check b
 
 Open **Menu → My Groups** and drag the handle on a row to move a group within or between camera pages. Each page holds eight groups. Flashpaper remembers the order for your account on this device and appends new groups at the end. Tap the pencil to edit a group you own or the info button to manage a group you joined.
 
-From top to bottom, the camera shows motion, weather and location on the left, and the lock, text, music and drawing tools on the right. Active icons turn yellow for motion, green for weather, mint for location and purple for the lock. With one group, tap the control directly. With multiple groups, choose a group in its menu. Tapping a group tile below the camera still captures and sends a flash.
+Tap **Sensors** at the bottom left of the camera. Each group shows three icons. Yellow means motion activity is on, green means local weather is on, and mint means map location is on. Gray icons are off. Tap a group to change its three switches, then go back to review the list. Changes are saved immediately for this account on this device. Tapping a group tile below the camera still captures and sends a flash.
 
-Each setting starts off for every group. Choices are local to this device and account. Granting iOS permission during onboarding does not select any recipients. The lock keeps the last text and drawing in memory for reuse with that group.
+The bottom-right row shows **Draw**, **Music**, and **Text** from left to right. Captions and drawings clear after each send.
 
 The camera takes a snapshot of the destination’s settings when it captures a photo or starts a video. Only the selected activity label travels with the encrypted media, without motion history or confidence scores. The viewer can show **Cycling in San Francisco** above distance and time, or just **Cycling** when the sender leaves location off. An uncertain reading is omitted. These controls apply to Flashpaper groups. The Messages extension sends no activity or location tag.
 
 ### Weather at capture
 
-Choose **Set Up Weather → Share Weather** during onboarding, or turn on **Local Weather** in **Menu → Sensors** and confirm **Share Weather**. Flashpaper asks before sharing your approximate area even if iOS already allows location access. The camera’s cloud and sun button toggles weather for the chosen group immediately. The icon turns green when weather sharing is on for at least one group. **Menu → Sensors** can pause map location, motion or weather for every group without clearing the group choices. Weather requires iOS location access even when map sharing is off.
+Choose **Set Up Weather → Share Weather** during onboarding, or turn on **Local Weather** in **Menu → Sensors** and confirm **Share Weather**. Flashpaper asks before sharing your approximate area even if iOS already allows location access. In the camera’s **Sensors** sheet, choose a group and switch **Local Weather** on or off. The cloud and sun icon turns green for groups that receive weather. **Menu → Sensors** can pause map location, motion or weather for every group without clearing the group choices. Weather requires iOS location access even when map sharing is off.
 
 When weather is on, Flashpaper sends the approximate area (a grid cell about 11 km across) in photo EXIF and QuickTime metadata. The area can be recovered from a saved file. Only the separate map control includes a GPS pin and address. A group with weather enabled gets no weather tag if the camera lacks a recent location. The Messages extension never adds this tag.
 

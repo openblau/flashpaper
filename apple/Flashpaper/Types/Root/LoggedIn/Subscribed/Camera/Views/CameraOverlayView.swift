@@ -34,14 +34,6 @@ final class CameraOverlayView: UIView {
     }
 
     let sensors = GroupSensorControls()
-    private struct Edits {
-        let text: String
-        let transform: CGAffineTransform
-        let size: CGSize
-        let drawing: PKDrawing
-    }
-    private var retained: [String: Edits] = [:]
-    private var displayedKey: String?
     private var cachedWatermark: UIImage?
 
     private lazy var canvasView: PKCanvasView = {
@@ -119,17 +111,17 @@ final class CameraOverlayView: UIView {
     private let recordingProgressView = RecordProgressView()
     private var measuredKeyboard: CGSize?
 
-    private lazy var settingsStack = controlStack([sensors.activity, sensors.weather, sensors.location])
-    private lazy var editorStack = controlStack([sensors.lock] + editorButtons.reversed())
+    private lazy var settingsStack = controlStack([sensors.sensorsButton])
+    private lazy var editorStack = controlStack(editorButtons)
 
     private func controlStack(_ buttons: [UIButton]) -> UIStackView {
         let stack = UIStackView(arrangedSubviews: buttons)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.axis = .vertical
+        stack.axis = .horizontal
         stack.spacing = 16
-        stack.widthAnchor.constraint(equalToConstant: kButtonSize).isActive = true
+        stack.heightAnchor.constraint(equalToConstant: kButtonSize).isActive = true
         for button in buttons {
-            button.heightAnchor.constraint(equalToConstant: kButtonSize).isActive = true
+            button.widthAnchor.constraint(equalToConstant: kButtonSize).isActive = true
         }
         return stack
     }
@@ -140,15 +132,6 @@ final class CameraOverlayView: UIView {
         translatesAutoresizingMaskIntoConstraints = false
         pencilKitResponderState.activeToolPicker = nil
         pencilKitResponderState.toolPickerVisibility = .inactive
-        sensors.onUnlock = { [weak self] key in
-            self?.retained[key] = nil
-            if self?.displayedKey == key { self?.clearEdits() }
-        }
-        sensors.onTargetsChanged = { [weak self] keys in
-            guard let self else { return }
-            retained = retained.filter { keys.contains($0.key) }
-            if let displayedKey, !keys.contains(displayedKey) { clearEdits() }
-        }
         updateEditorButtons()
         bootstrap()
     }
@@ -365,39 +348,11 @@ final class CameraOverlayView: UIView {
         panTextRecognizer.isEnabled = enableTextTransforms
     }
 
-    /// Keep retained text and ink private to the group that locked them. New
-    /// edits are a fresh composition until the user taps a recipient.
     func prepareCapture(for group: CKRecord?) -> (sensors: CaptureSensors, watermark: UIImage?) {
-        let (key, snapshot) = sensors.snapshot(for: group)
-        if let owner = displayedKey, owner != key, let previous = retained[owner],
-           previous.text == annotationTextView.text, previous.transform == annotationTransformContainer.transform,
-           previous.drawing == canvasView.drawing {
-            resetWatermark()
-        }
-        displayedKey = nil
-        if let key, snapshot.keepsEdits {
-            if isWatermarkClean(), let edits = retained[key] {
-                annotationTextView.text = edits.text
-                annotationTransformContainer.transform = edits.transform
-                annotationTextViewWidth.constant = edits.size.width
-                annotationTextViewHeight.constant = edits.size.height
-                updateAnnotationTextSize()
-                canvasView.drawing = edits.drawing
-                updateEditorButtons()
-            }
-            if !isWatermarkClean() {
-                retained[key] = Edits(text: annotationTextView.text, transform: annotationTransformContainer.transform,
-                                      size: CGSize(width: annotationTextViewWidth.constant, height: annotationTextViewHeight.constant),
-                                      drawing: canvasView.drawing)
-                displayedKey = key
-            }
-        }
-        return (snapshot, cachedWatermark ?? captureWatermarkImage())
+        (sensors.snapshot(for: group), cachedWatermark ?? captureWatermarkImage())
     }
 
     func clearEdits() {
-        if let displayedKey { retained[displayedKey] = nil }
-        displayedKey = nil
         resetWatermark()
         updateOverlay()
     }

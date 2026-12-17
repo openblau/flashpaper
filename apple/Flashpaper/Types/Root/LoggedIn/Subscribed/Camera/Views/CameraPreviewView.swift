@@ -87,6 +87,8 @@ final class CameraPreviewView: UIView {
         cameraOverlay.prepareCapture(for: group)
     }
 
+    var sensorControls: GroupSensorControls { cameraOverlay.sensors }
+
     func setSensorsActive(_ active: Bool) {
         cameraOverlay.sensors.setActive(active)
     }

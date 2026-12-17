@@ -576,8 +576,8 @@ data class CameraEditorToolSpec(
 
 /**
  * Canonical tool ordering and visual metadata matching Apple CameraEditorTool.
- * - Bar order (left-to-right): [DRAW, MUSIC, TEXT]
- * - Overlay stack order (top-to-bottom below Lock): [TEXT, MUSIC, DRAW]
+ * - Camera and bar order (left-to-right): [DRAW, MUSIC, TEXT]
+ * - Messages overlay (top-to-bottom): [TEXT, MUSIC, DRAW]
  */
 object CameraEditorToolOrdering {
     const val DEFAULT_MUSIC_LABEL: String = "Music Sync"
@@ -609,20 +609,6 @@ object CameraEditorToolOrdering {
         SensorSetting.WEATHER -> EditorColors.SENSOR_WEATHER_GREEN
         SensorSetting.LOCATION -> EditorColors.SENSOR_LOCATION_MINT
         SensorSetting.LOCK -> EditorColors.SENSOR_LOCK_PURPLE
-    }
-
-    fun sensorAccessibilityLabel(setting: SensorSetting): String = when (setting) {
-        SensorSetting.MOTION -> "Include motion activity"
-        SensorSetting.WEATHER -> "Include local weather"
-        SensorSetting.LOCATION -> "Include location"
-        SensorSetting.LOCK -> "Keep edits between sends"
-    }
-
-    fun sensorMenuTitle(setting: SensorSetting): String = when (setting) {
-        SensorSetting.MOTION -> "Share activity with"
-        SensorSetting.WEATHER -> "Share local weather with"
-        SensorSetting.LOCATION -> "Share location with"
-        SensorSetting.LOCK -> "Keep edits for"
     }
 }
 
