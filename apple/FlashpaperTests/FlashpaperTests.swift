@@ -2117,6 +2117,50 @@ private final class PreviewPlayer: NSObject, MusicPlaybackControlling {
 @Suite("Inviting to Flashpaper", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 @MainActor
 struct GroupInvitationTests {
+    @Test("Edit Group can generate an invite before a share exists without saving an edit")
+    func editorInvite() async throws {
+        let group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Hikers"
+        let editor = GroupEditorViewController(group: group)
+        let url = try #require(URL(string: "https://www.icloud.com/share/hikers"))
+        var requests: [CKRecord.ID] = []
+        editor.loadInviteURL = { selected in
+            requests.append(selected.recordID)
+            return url
+        }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UINavigationController(rootViewController: editor)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let invite = try #require(editor.view.descendant(UIButton.self, label: "Invite Link"))
+        #expect(requests.isEmpty && invite.isEnabled && group.share == nil)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+        invite.sendActions(for: .touchUpInside)
+        #expect(!invite.isEnabled)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while editor.presentedViewController == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let options = try #require(editor.presentedViewController as? UIAlertController)
+        #expect(requests == [group.recordID])
+        #expect(options.message == url.absoluteString)
+        #expect(options.actions.map(\.title).contains("Copy Link"))
+        #expect(options.actions.map(\.title).contains("Share Link"))
+        #expect(invite.isEnabled && editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+    }
+
+    @Test("Only existing groups owned by the editor have an invite button")
+    func editorInviteOwnership() {
+        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: "anotherOwner")
+        let member = CKRecord(recordType: .group, recordID: .init(recordName: "member", zoneID: zone))
+        for editor in [GroupEditorViewController(), GroupEditorViewController(group: member)] {
+            editor.loadViewIfNeeded()
+            #expect(editor.view.descendant(UIButton.self, label: "Invite Link") == nil)
+        }
+    }
+
     @Test("A late share response cannot present over another screen or a closed menu")
     func sharePresentation() async throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)

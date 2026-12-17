@@ -548,6 +548,8 @@ fun GroupEditorScreen(
     val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
 
+    var creatingLink by remember(existingGroup?.id) { mutableStateOf(false) }
+    val canSave = state.canSave && !creatingLink
     var showEmojiDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
@@ -615,7 +617,7 @@ fun GroupEditorScreen(
                         )
                     } else {
                         TextButton(
-                            enabled = state.canSave,
+                            enabled = canSave,
                             onClick = {
                                 keyboardController?.hide()
                                 viewModel.save(onSaved)
@@ -624,7 +626,7 @@ fun GroupEditorScreen(
                             Text(
                                 text = saveLabel,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (state.canSave) {
+                                color = if (canSave) {
                                     FlashpaperColors.SelectionBlue
                                 } else {
                                     Color.White.copy(alpha = 0.35f)
@@ -747,6 +749,21 @@ fun GroupEditorScreen(
             )
 
             Spacer(Modifier.height(14.dp))
+
+            if (existingGroup != null && existingGroup.isOwned && existingGroup.ownerUid == currentUserUid) {
+                GroupInviteLink(
+                    group = existingGroup,
+                    groupRepository = groupRepository,
+                    haptics = haptics,
+                    canCreate = true,
+                    enabled = !state.isSaving && !state.isDeleting,
+                    onLoading = {
+                        creatingLink = it
+                        if (it) keyboardController?.hide()
+                    },
+                )
+                Spacer(Modifier.height(14.dp))
+            }
 
             // Icon Source Selector Row: Emoji / Photo / Members
             Row(
@@ -915,7 +932,7 @@ fun GroupEditorScreen(
             }
 
             // Delete Group button (owned existing groups only)
-            if (state.canDelete) {
+            if (state.canDelete && !creatingLink) {
                 Spacer(Modifier.height(36.dp))
                 OutlinedButton(
                     onClick = {

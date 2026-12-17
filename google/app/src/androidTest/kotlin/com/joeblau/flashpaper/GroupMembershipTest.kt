@@ -1,6 +1,7 @@
 package com.joeblau.flashpaper
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasText
@@ -19,6 +20,7 @@ import com.joeblau.flashpaper.core.model.PairedContacts
 import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
+import com.joeblau.flashpaper.feature.groups.GroupEditorScreen
 import com.joeblau.flashpaper.feature.groups.MyGroupsScreen
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
@@ -31,6 +33,49 @@ class GroupMembershipTest {
 
     private val groups = TestGroups()
     private val phones = TestPhones()
+
+    private fun openEditor(group: FlashGroup?) {
+        compose.setContent {
+            FlashpaperTheme {
+                GroupEditorScreen(groupRepository = groups, existingGroup = group, currentUserUid = "me", onDismiss = {})
+            }
+        }
+    }
+
+    @Test
+    fun ownerCanCreateAnInviteFromTheUnchangedEditor() {
+        openEditor(groups.groups.value.first())
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        compose.onNodeWithText("Invite Link").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(emptyList<String>(), groups.linkRequests) }
+        compose.onNodeWithText("Create Invite Link").performClick()
+        compose.onNodeWithText("https://flashpaper.app/invite/alpha_123").assertIsDisplayed()
+        compose.onNodeWithText("Copy Link").assertIsDisplayed()
+        compose.onNodeWithText("Share").assertIsDisplayed()
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        compose.runOnIdle { assertEquals(listOf("alpha"), groups.linkRequests) }
+    }
+
+    @Test
+    fun editorShowsTheExistingLinkWithoutRegeneratingIt() {
+        val url = "https://flashpaper.app/invite/existing_123"
+        openEditor(groups.groups.value.first().copy(shareUrl = url))
+        compose.onNodeWithText(url).assertIsDisplayed()
+        compose.onNodeWithText("Create Invite Link").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(emptyList<String>(), groups.linkRequests) }
+    }
+
+    @Test
+    fun memberCannotCreateAnInviteInTheEditor() {
+        openEditor(groups.groups.value.first().copy(isOwned = false, ownerUid = "someoneElse"))
+        compose.onNodeWithText("Invite Link").assertDoesNotExist()
+    }
+
+    @Test
+    fun unsavedGroupDoesNotOfferAnInvite() {
+        openEditor(null)
+        compose.onNodeWithText("Invite Link").assertDoesNotExist()
+    }
 
     private fun openGroups() {
         compose.setContent {
@@ -125,7 +170,11 @@ class GroupMembershipTest {
         override suspend fun deleteGroup(groupId: String) = error("delete")
         override suspend fun leaveGroup(groupId: String) = error("leave")
         override suspend fun saveGroupOrder(orderIds: List<String>) = error("order")
-        override suspend fun ensureShareUrl(groupId: String) = error("link")
+        val linkRequests = mutableListOf<String>()
+        override suspend fun ensureShareUrl(groupId: String): Result<String> {
+            linkRequests.add(groupId)
+            return Result.success("https://flashpaper.app/invite/${groupId}_123")
+        }
         override suspend fun acceptInvitation(inviteUrl: String) = error("accept")
         override suspend fun enqueuePendingInvite(inviteUrl: String) = error("enqueue")
         override suspend fun processPendingInvites() = error("process")

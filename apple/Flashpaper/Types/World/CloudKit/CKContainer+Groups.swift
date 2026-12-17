@@ -70,6 +70,26 @@ extension CKContainer {
         return url
     }
 
+    /// Only an explicit owner action can create a new link for a previously unshared group.
+    func createOrReuseInvitationURL(for group: CKRecord) async throws -> URL {
+        guard group.recordType == .group, group.isOwnedByCurrentUser else {
+            throw CloudKitSyncError.missingShareReference
+        }
+        // The editor can outlive a revoked link. Use the saved record, never unsaved edits.
+        let saved = try await privateCloudDatabase.record(for: group.recordID)
+        if saved.share != nil { return try await ensureShareURL(for: saved) }
+
+        let share = CKShare(rootRecord: saved)
+        share.publicPermission = .readWrite
+        share[CKShare.SystemFieldKey.title] = GroupInvitation.name(of: saved)
+        let result = try await privateCloudDatabase.modifyRecords(saving: [saved, share], deleting: [], atomically: true)
+        for value in result.saveResults.values { _ = try value.get() }
+        guard let created = try result.saveResults[share.recordID]?.get() as? CKShare,
+              let url = created.url else { throw CloudKitSyncError.missingShareURL }
+        Task { await fetchAllGroups(afterChange: true) }
+        return url
+    }
+
     /// Resolves the CloudKit share URL for Tap to Pair.
     func ensureShareURL(for group: CKRecord) async throws -> URL {
         guard let shareRecordID = group.share?.recordID else {
