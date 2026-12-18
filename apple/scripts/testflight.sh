@@ -59,16 +59,25 @@ fi
 umask 077
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/flashpaper.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+# Xcode can preserve the linker's short identifier on static framework
+# stubs during export. Seed each signature with its actual bundle ID first.
+for framework in "$app"/Frameworks/*.framework; do
+    [[ -d "$framework" ]] || continue
+    identifier=$(plutil -extract CFBundleIdentifier raw "$framework/Info.plist")
+    codesign --force --sign - --identifier "$identifier" "$framework"
+done
+codesign --force --sign - "$app/PlugIns/FlashpaperMessages.appex"
 codesign --force --sign - --generate-entitlement-der \
     --entitlements apple/Flashpaper/SupportingFiles/Flashpaper.entitlements "$app"
 
+team=K78G42H4U2
 options="$work/ExportOptions.plist"
 plutil -create xml1 "$options"
 plutil -insert method -string app-store-connect "$options"
 plutil -insert destination -string export "$options"
 plutil -insert thinning -string '<none>' "$options"
 plutil -insert manageAppVersionAndBuildNumber -bool NO "$options"
-plutil -insert teamID -string K78G42H4U2 "$options"
+plutil -insert teamID -string "$team" "$options"
 plutil -insert signingStyle -string automatic "$options"
 plutil -insert uploadSymbols -bool YES "$options"
 
@@ -84,9 +93,21 @@ if [[ -n ${ASC_PRIVATE_KEY_BASE64:-} ]]; then
 fi
 xcodebuild "${args[@]}"
 
+ipa="$export_dir/Flashpaper.ipa"
+[[ -s "$ipa" ]] || { echo "Expected exported IPA at $ipa" >&2; exit 1; }
+ditto -x -k "$ipa" "$work/export"
+signed_app="$work/export/Payload/Flashpaper.app"
+check_bundle "$signed_app" com.joeblau.flashpaper
+check_bundle "$signed_app/PlugIns/FlashpaperMessages.appex" com.joeblau.flashpaper.MessagesExtension
+# A linker-generated identifier can pass the signature's own requirement
+# while failing App Store validation (90035). Check against Info.plist.
+for bundle in "$signed_app" "$signed_app"/PlugIns/*.appex "$signed_app"/Frameworks/*.framework; do
+    [[ -d "$bundle" ]] || continue
+    identifier=$(plutil -extract CFBundleIdentifier raw "$bundle/Info.plist")
+    codesign --verify --strict -R="identifier \"$identifier\" and anchor apple generic and certificate leaf[subject.OU] = \"$team\"" "$bundle"
+done
+
 if [[ $1 == upload ]]; then
-    ipa="$export_dir/Flashpaper.ipa"
-    [[ -s "$ipa" ]] || { echo "Expected exported IPA at $ipa" >&2; exit 1; }
     xcrun altool --upload-package "$ipa" \
         --api-key "$ASC_KEY_ID" --api-issuer "$ASC_ISSUER_ID" \
         --p8-file-path "$work/key.p8"

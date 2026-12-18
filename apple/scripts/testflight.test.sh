@@ -17,7 +17,10 @@ unset ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY_BASE64
 
 app=.build/verification/build-42.xcarchive/Products/Applications/Flashpaper.app
 extension="$app/PlugIns/FlashpaperMessages.appex"
-mkdir -p "$extension"
+framework="$app/Frameworks/FirebaseCore.framework"
+mkdir -p "$extension" "$framework"
+plutil -create xml1 "$framework/Info.plist"
+plutil -insert CFBundleIdentifier -string com.google.firebase.FirebaseCore "$framework/Info.plist"
 for bundle in "$app" "$extension"; do
     id=com.joeblau.flashpaper
     if [[ $bundle == "$extension" ]]; then id+=.MessagesExtension; fi
@@ -29,41 +32,63 @@ done
 cat >bin/codesign <<'FAKE'
 #!/bin/bash
 set -eu
-[[ "$*" == *"--entitlements apple/Flashpaper/SupportingFiles/Flashpaper.entitlements"* ]]
-touch requested-entitlements
+case "${!#}" in
+    */FirebaseCore.framework) id=com.google.firebase.FirebaseCore ;;
+    */FlashpaperMessages.appex) id=com.joeblau.flashpaper.MessagesExtension ;;
+    */Flashpaper.app) id=com.joeblau.flashpaper ;;
+    *) exit 1 ;;
+esac
+if [[ $1 == --verify ]]; then
+    [[ $2 == --strict && $3 == "-R=identifier \"$id\" and anchor apple generic and certificate leaf[subject.OU] = \"K78G42H4U2\"" ]] || exit 1
+    [[ $4 == */Payload/* && $id != "${BAD_SIGNATURE:-}" ]] || exit 1
+    touch "verified-$id"
+    exit 0
+fi
+[[ $1 == --force && $2 == --sign && $3 == - ]] || exit 1
+case "${!#}" in
+    *.framework) [[ $4 == --identifier && $5 == "$id" ]] || exit 1 ;;
+    *.app)
+        [[ -f signed-com.google.firebase.FirebaseCore && -f signed-com.joeblau.flashpaper.MessagesExtension ]] || exit 1
+        [[ "$*" == *"--entitlements apple/Flashpaper/SupportingFiles/Flashpaper.entitlements"* ]] || exit 1
+        touch requested-entitlements ;;
+esac
+touch "signed-$id"
 FAKE
 cat >bin/xcodebuild <<'FAKE'
 #!/bin/bash
 set -eu
 touch called-xcode
-[[ -f requested-entitlements && -z ${ASC_PRIVATE_KEY_BASE64:-} ]]
-[[ $1 == -exportArchive && $2 == -allowProvisioningUpdates ]]
+[[ -f requested-entitlements && -z ${ASC_PRIVATE_KEY_BASE64:-} ]] || exit 1
+[[ $1 == -exportArchive && $2 == -allowProvisioningUpdates ]] || exit 1
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        -archivePath) archive=$2 ;;
         -authenticationKeyPath) key=$2 ;;
         -exportOptionsPlist) plist=$2 ;;
         -exportPath) out=$2 ;;
     esac
     shift
 done
-[[ $(cat "$key") == sample-key ]]
+[[ $(cat "$key") == sample-key ]] || exit 1
 printf '%s' "$key" > temporary-key-path
-[[ $(plutil -extract destination raw "$plist") == export ]]
-[[ $(plutil -extract thinning raw "$plist") == '<none>' ]]
-[[ $(plutil -extract method raw "$plist") == app-store-connect ]]
-[[ $(plutil -extract manageAppVersionAndBuildNumber raw "$plist") == false ]]
+[[ $(plutil -extract destination raw "$plist") == export ]] || exit 1
+[[ $(plutil -extract thinning raw "$plist") == '<none>' ]] || exit 1
+[[ $(plutil -extract method raw "$plist") == app-store-connect ]] || exit 1
+[[ $(plutil -extract manageAppVersionAndBuildNumber raw "$plist") == false ]] || exit 1
 if [[ "${XCODE_RESULT:-0}" == 0 ]]; then
-    mkdir -p "$out"
-    printf 'fake-ipa' > "$out/Flashpaper.ipa"
+    mkdir -p "$out/Payload"
+    ditto "$archive/Products/Applications" "$out/Payload"
+    ditto -c -k --keepParent "$out/Payload" "$out/Flashpaper.ipa"
 fi
 exit "${XCODE_RESULT:-0}"
 FAKE
 cat >bin/xcrun <<'FAKE'
 #!/bin/bash
 set -eu
-[[ $1 == altool && $2 == --upload-package ]]
+[[ $1 == altool && $2 == --upload-package ]] || exit 1
+[[ -f verified-com.google.firebase.FirebaseCore && -f verified-com.joeblau.flashpaper && -f verified-com.joeblau.flashpaper.MessagesExtension ]] || exit 1
 ipa=$3
-[[ -s "$ipa" && -z ${ASC_PRIVATE_KEY_BASE64:-} ]]
+[[ -s "$ipa" && -z ${ASC_PRIVATE_KEY_BASE64:-} ]] || exit 1
 shift 3
 key=""
 while [[ $# -gt 0 ]]; do
@@ -72,7 +97,7 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
-[[ $(cat "$key") == sample-key ]]
+[[ $(cat "$key") == sample-key ]] || exit 1
 touch called-altool
 FAKE
 chmod +x bin/codesign bin/xcodebuild bin/xcrun
@@ -82,7 +107,7 @@ expect_rejection() {
         echo "Unexpected success for $1" >&2
         exit 1
     fi
-    [[ ! -f called-xcode && ! -f called-altool ]]
+    [[ ! -f called-xcode && ! -f called-altool ]] || exit 1
 }
 expect_rejection 'missing credentials'
 export ASC_ISSUER_ID=example ASC_KEY_ID=example
@@ -95,17 +120,23 @@ plutil -replace CFBundleIdentifier -string com.example "$app/Info.plist"
 expect_rejection 'different application'
 plutil -replace CFBundleIdentifier -string com.joeblau.flashpaper "$app/Info.plist"
 for mode in export upload; do
-    rm -f called-altool
+    rm -f called-altool signed-* verified-*
     ./apple/scripts/testflight.sh "$mode" build-42
-    [[ -s temporary-key-path && ! -f $(cat temporary-key-path) ]]
+    [[ -f verified-com.google.firebase.FirebaseCore && -f verified-com.joeblau.flashpaper && -f verified-com.joeblau.flashpaper.MessagesExtension ]] || exit 1
+    [[ -s temporary-key-path && ! -f $(cat temporary-key-path) ]] || exit 1
     if [[ $mode == upload ]]; then
-        [[ -f called-altool ]]
+        [[ -f called-altool ]] || exit 1
     else
-        [[ ! -f called-altool ]]
+        [[ ! -f called-altool ]] || exit 1
     fi
 done
 rm -f called-altool
+if BAD_SIGNATURE=com.google.firebase.FirebaseCore ./apple/scripts/testflight.sh upload build-42; then
+    echo "Accepted a framework with a mismatched signing identifier" >&2
+    exit 1
+fi
+[[ ! -f called-altool && ! -f $(cat temporary-key-path) ]] || exit 1
 result=0
 XCODE_RESULT=65 ./apple/scripts/testflight.sh upload build-42 || result=$?
-[[ $result == 65 && ! -f called-altool && ! -f $(cat temporary-key-path) ]]
+[[ $result == 65 && ! -f called-altool && ! -f $(cat temporary-key-path) ]] || exit 1
 echo "TestFlight release checks passed"

@@ -70,6 +70,8 @@ To run the unsigned release checks locally, substitute the chosen tag for the ex
 
 The verification archive in `.build/verification/` is separate from the signed local archive in `.build/testflight/`. Android writes an unsigned bundle in `.build/play/`. Run `./apple/scripts/testflight.sh export build-20` to test distribution signing locally without uploading. This uses the verification archive and the local Xcode account unless CI credentials are supplied.
 
+Before export, the script signs each embedded framework locally with its bundle ID so Xcode can replace the temporary signature during distribution signing. It then checks the exported app, Messages extension and frameworks against their bundle IDs and the distribution team before upload. If a framework fails this check, inspect its signing identifier with `codesign -dv` and compare it with `CFBundleIdentifier` in its `Info.plist`. A short linker-generated name can cause App Store Connect error 90035.
+
 After both checks pass, sign the verified Android bundle in the same workspace. Supply `PLAY_UPLOAD_KEYSTORE` as a file path and `PLAY_UPLOAD_ALIAS` as the alias. Inject `PLAY_STORE_PASSWORD` and `PLAY_KEY_PASSWORD` from a password manager or a protected signing job. Run `./google/scripts/play-release.sh sign build-20`. It verifies the signature against the keystore and writes `.build/play/flashpaper-1.0.0-20-signed.aab`. Keep the unsigned bundle and the signed copy associated with the same commit.
 
 ## First store setup
