@@ -95,6 +95,7 @@ nonisolated enum PushError: Error { case invalid, unavailable, rejected(Int) }
 @MainActor
 final class PeerPush: NSObject, MessagingDelegate {
     static let shared = PeerPush()
+    let profiles = PhoneProfileCache()
     let groupChanges = PassthroughSubject<Void, Never>()
     let defaults = UserDefaults.standard
     private let endpoint = URL(string: "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush")!
@@ -172,6 +173,11 @@ final class PeerPush: NSObject, MessagingDelegate {
         "peerPush." + key.publicKey.rawRepresentation.pushBase64 + "."
     }
 
+    func customLabel(_ peer: Data) -> String? {
+        guard let key = identity() else { return nil }
+        return ProfileName.usable(defaults.string(forKey: scope(key) + peer.pushBase64))
+    }
+
     func contacts() -> Contacts {
         guard let key = identity() else { return Contacts() }
         let prefix = scope(key)
@@ -198,6 +204,7 @@ final class PeerPush: NSObject, MessagingDelegate {
     func rename(_ peer: Data, to name: String) {
         guard let key = identity(), peers(key).contains(peer) else { return }
         defaults.set(name, forKey: scope(key) + peer.pushBase64)
+        groupChanges.send()
     }
 
     func unpair(_ peer: Data) {

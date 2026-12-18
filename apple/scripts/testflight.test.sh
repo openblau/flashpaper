@@ -42,24 +42,47 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         -authenticationKeyPath) key=$2 ;;
         -exportOptionsPlist) plist=$2 ;;
+        -exportPath) out=$2 ;;
     esac
     shift
 done
 [[ $(cat "$key") == sample-key ]]
 printf '%s' "$key" > temporary-key-path
-[[ $(plutil -extract destination raw "$plist") == "$EXPECTED_DESTINATION" ]]
+[[ $(plutil -extract destination raw "$plist") == export ]]
+[[ $(plutil -extract thinning raw "$plist") == '<none>' ]]
 [[ $(plutil -extract method raw "$plist") == app-store-connect ]]
 [[ $(plutil -extract manageAppVersionAndBuildNumber raw "$plist") == false ]]
+if [[ "${XCODE_RESULT:-0}" == 0 ]]; then
+    mkdir -p "$out"
+    printf 'fake-ipa' > "$out/Flashpaper.ipa"
+fi
 exit "${XCODE_RESULT:-0}"
 FAKE
-chmod +x bin/codesign bin/xcodebuild
+cat >bin/xcrun <<'FAKE'
+#!/bin/bash
+set -eu
+[[ $1 == altool && $2 == --upload-package ]]
+ipa=$3
+[[ -s "$ipa" && -z ${ASC_PRIVATE_KEY_BASE64:-} ]]
+shift 3
+key=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --p8-file-path) key=$2 ;;
+    esac
+    shift
+done
+[[ $(cat "$key") == sample-key ]]
+touch called-altool
+FAKE
+chmod +x bin/codesign bin/xcodebuild bin/xcrun
 
 expect_rejection() {
     if ./apple/scripts/testflight.sh upload build-42 2>/dev/null; then
         echo "Unexpected success for $1" >&2
         exit 1
     fi
-    [[ ! -f called-xcode ]]
+    [[ ! -f called-xcode && ! -f called-altool ]]
 }
 expect_rejection 'missing credentials'
 export ASC_ISSUER_ID=example ASC_KEY_ID=example
@@ -72,10 +95,17 @@ plutil -replace CFBundleIdentifier -string com.example "$app/Info.plist"
 expect_rejection 'different application'
 plutil -replace CFBundleIdentifier -string com.joeblau.flashpaper "$app/Info.plist"
 for mode in export upload; do
-    EXPECTED_DESTINATION=$mode ./apple/scripts/testflight.sh "$mode" build-42
+    rm -f called-altool
+    ./apple/scripts/testflight.sh "$mode" build-42
     [[ -s temporary-key-path && ! -f $(cat temporary-key-path) ]]
+    if [[ $mode == upload ]]; then
+        [[ -f called-altool ]]
+    else
+        [[ ! -f called-altool ]]
+    fi
 done
+rm -f called-altool
 result=0
-EXPECTED_DESTINATION=upload XCODE_RESULT=65 ./apple/scripts/testflight.sh upload build-42 || result=$?
-[[ $result == 65 && ! -f $(cat temporary-key-path) ]]
+XCODE_RESULT=65 ./apple/scripts/testflight.sh upload build-42 || result=$?
+[[ $result == 65 && ! -f called-altool && ! -f $(cat temporary-key-path) ]]
 echo "TestFlight release checks passed"

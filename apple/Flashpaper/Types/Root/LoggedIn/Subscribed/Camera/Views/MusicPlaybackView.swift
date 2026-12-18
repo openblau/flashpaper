@@ -28,6 +28,7 @@ final class MusicPlaybackView: MusicCardPanel {
     init(keyboardHeight: CGFloat, player: any MusicPlaybackControlling = MPMusicPlayerController.systemMusicPlayer) {
         self.player = player
         super.init(keyboardHeight: keyboardHeight, provider: .appleMusic)
+        options.menu = UIMenu(children: [importAction()])
         toggle.addTarget(self, action: #selector(changedSwitch), for: .valueChanged)
         rewind.addTarget(self, action: #selector(rewindFiveSeconds), for: .touchUpInside)
         playPause.addTarget(self, action: #selector(togglePlayback), for: .touchUpInside)
@@ -71,9 +72,15 @@ final class MusicPlaybackView: MusicCardPanel {
 
     private func showCurrentSong() {
         let item = player.nowPlayingItem
+        let position = player.currentPlaybackTime
+        if let item {
+            setSharingDetail(item.musicClip(at: position) == nil ? "Song details only" : "Audio in video")
+        } else {
+            setSharingDetail("Add a file with …")
+        }
         configure(artwork: item?.artwork?.image(at: CGSize(width: 320, height: 320)),
                   title: item?.title, artist: item?.artist ?? item?.albumArtist,
-                  position: player.currentPlaybackTime, duration: item?.playbackDuration)
+                  position: position, duration: item?.playbackDuration)
     }
 
     // The recorder uses this same player's playhead for both sync and export.
@@ -181,6 +188,9 @@ final class MusicPlaybackView: MusicCardPanel {
 /// Each provider owns its playback and sharing behavior.
 class MusicCardPanel: CameraInputPanel {
     private let card = MusicSyncCard()
+    var onChooseAudioFile: (() -> Void)?
+    let options = UIButton(configuration: .plain())
+    let sharingDetail = UILabel()
     let toggle = UISwitch()
     let backdrop = UIImageView()
     private let tint = CAGradientLayer()
@@ -196,6 +206,7 @@ class MusicCardPanel: CameraInputPanel {
     let timeline = UIStackView()
     let header = UIStackView()
     let heading = UILabel()
+    let headingStack = UIStackView()
     let labels = UIStackView()
 
     init(keyboardHeight: CGFloat, provider: MusicProvider) {
@@ -209,6 +220,18 @@ class MusicCardPanel: CameraInputPanel {
     // a whole-second cue such as 3.0 doesn't display as 0:02 after seeking.
     var scrubberPosition: TimeInterval {
         (TimeInterval(scrubber.value) * 1000).rounded() / 1000
+    }
+
+    func importAction() -> UIAction {
+        UIAction(title: "Add Audio File", image: UIImage(systemName: "waveform.badge.plus")) { [weak self] _ in
+            self?.onChooseAudioFile?()
+        }
+    }
+
+    func setSharingDetail(_ text: String) {
+        sharingDetail.text = text
+        sharingDetail.isHidden = false
+        toggle.accessibilityHint = text
     }
 
     func setPlaying(_ playing: Bool) {
@@ -279,7 +302,23 @@ class MusicCardPanel: CameraInputPanel {
         heading.text = L10n.titleMusicSync
         heading.font = .preferredFont(forTextStyle: .headline)
         header.addArrangedSubview(note)
-        header.addArrangedSubview(heading)
+        sharingDetail.font = .preferredFont(forTextStyle: .caption1)
+        sharingDetail.textColor = .white.withAlphaComponent(0.9)
+        sharingDetail.isHidden = true
+        sharingDetail.adjustsFontSizeToFitWidth = true
+        sharingDetail.minimumScaleFactor = 0.75
+        headingStack.axis = .vertical
+        headingStack.addArrangedSubview(heading)
+        headingStack.addArrangedSubview(sharingDetail)
+        header.addArrangedSubview(headingStack)
+        options.configuration?.image = UIImage(systemName: "ellipsis")
+        options.configuration?.baseForegroundColor = .white
+        options.configuration?.contentInsets = .zero
+        options.accessibilityLabel = provider == .spotify ? "Spotify options" : "Music options"
+        options.showsMenuAsPrimaryAction = true
+        header.addArrangedSubview(options)
+        options.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        options.heightAnchor.constraint(equalToConstant: 44).isActive = true
         header.spacing = 8
         header.alignment = .center
         toggle.accessibilityLabel = L10n.titleMusicSync

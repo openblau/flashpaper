@@ -14,7 +14,13 @@ final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<Int, 
                 cell.accessories = []
                 if let row = PeerPush.shared.memberships().first(where: { !$0.owned && $0.cameraID == record.recordID.recordName }) {
                     let status = row.state == .member ? "Joined" : row.state == .joining ? "Waiting for confirmation" : "Invitation"
-                    let name = PeerPush.shared.contacts().names[row.peer] ?? "Paired phone"
+                    let person = PeerPush.shared.profile(for: row)?.portrait
+                    let name = PeerPush.shared.customLabel(row.peer) ?? person?.name ?? PeerPush.shared.contacts().names[row.peer] ?? "Paired phone"
+                    if let photo = person?.photo {
+                        content.image = photo
+                        content.imageProperties.maximumSize = CGSize(width: 32, height: 32)
+                        content.imageProperties.cornerRadius = 16
+                    }
                     content.secondaryText = status + " · " + name
                     if row.state != .member {
                         let button = UIButton(configuration: .tinted(), primaryAction: UIAction(title: row.state == .joining ? "Retry" : "Join") { [weak collectionView] _ in

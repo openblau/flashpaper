@@ -222,6 +222,8 @@ In **My Groups**, open the group and choose **Tap to Pair Nearby**. The recipien
 
 ### Music Providers (YouTube Music & Spotify)
 
+- To include audio in the next video, choose **Music → … → Add Audio File**. Select an unprotected file you have permission to share, choose the start time and preview it. Media3 mixes it with the microphone before the video is sent or saved. This works with headphones. The file replaces the provider link for that recording, and its location stays on the phone.
+
 - Choose **Automatic**, **YouTube Music**, or **Spotify** in **Menu → Music**.
 - **YouTube Music**: Uses the privacy-scoped `FlashpaperMusicNotificationListenerService` solely to obtain `MediaSessionManager.getActiveSessions` access for Now Playing metadata and `TransportControls` (5s rewind, seek, play/pause), plus public YouTube oEmbed (`https://www.youtube.com/oembed`) for pasted links. Flashpaper never reads or logs notification content from any app.
 - **Spotify**: Uses OAuth 2.0 Authorization Code with PKCE (`S256`) over Chrome Custom Tabs returning to `com.joeblau.flashpaper.spotify://callback`, requesting `user-read-playback-state user-modify-playback-state app-remote-control`. Refresh tokens are AES-256-GCM encrypted in Android Keystore (`KeystoreSpotifyTokenStore`). Connects locally via `SpotifyAppRemoteBridge`, falls back to Spotify Web API, and supports unauthenticated pasted-link previews via Spotify oEmbed (`https://open.spotify.com/oembed`).

@@ -1,0 +1,74 @@
+name: Build iOS binary dependencies
+
+on:
+  workflow_dispatch:
+    inputs:
+      firebase_version:
+        description: Official Firebase Apple SDK release version
+        required: true
+        default: "13.3.0"
+      nearby_revision:
+        description: google/nearby commit SHA to prebuild
+        required: true
+        default: "a972054ce945496b8c549a2143f43ebaa6561325"
+      release_tag:
+        description: GitHub Release tag to publish (leave empty to derive automatically)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Determine release tag
+        id: meta
+        env:
+          FIREBASE_VERSION: ${{ inputs.firebase_version }}
+          NEARBY_REVISION: ${{ inputs.nearby_revision }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          tag="${RELEASE_TAG:-ios-deps-firebase-${FIREBASE_VERSION}-nearby-${NEARBY_REVISION:0:7}}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Build NearbyCoreAdapter and package Firebase XCFrameworks
+        env:
+          FIREBASE_VERSION: ${{ inputs.firebase_version }}
+          NEARBY_REVISION: ${{ inputs.nearby_revision }}
+        run: |
+          ./apple/scripts/build-ios-deps.sh \
+            --firebase "$FIREBASE_VERSION" \
+            --nearby "$NEARBY_REVISION" \
+            --out "$RUNNER_TEMP/ios-deps"
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          FIREBASE_VERSION: ${{ inputs.firebase_version }}
+          NEARBY_REVISION: ${{ inputs.nearby_revision }}
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            echo "Prebuilt iOS XCFramework dependencies for Flashpaper."
+            echo
+            echo "- Firebase Apple SDK: \`${FIREBASE_VERSION}\` (official untouched Google-signed static XCFrameworks)"
+            echo "- NearbyCoreAdapter: \`google/nearby@${NEARBY_REVISION}\` (pure C/C++/ObjC++ static XCFramework)"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/ios-deps/checksums.txt"
+            echo '```'
+          } > "$notes"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP/ios-deps/zips/"*.zip --clobber
+            gh release edit "$TAG" --notes-file "$notes"
+          else
+            gh release create "$TAG" "$RUNNER_TEMP/ios-deps/zips/"*.zip \
+              --title "iOS Binary Dependencies ($TAG)" \
+              --notes-file "$notes"
+          fi
+          cat "$RUNNER_TEMP/ios-deps/checksums.txt" >> "$GITHUB_STEP_SUMMARY"

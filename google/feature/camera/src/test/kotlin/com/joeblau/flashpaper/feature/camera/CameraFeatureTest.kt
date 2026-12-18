@@ -3,6 +3,7 @@ package com.joeblau.flashpaper.feature.camera
 import android.graphics.Bitmap
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import com.joeblau.flashpaper.core.camera.VideoSoundtrack
 import com.joeblau.flashpaper.core.editor.CameraEditState
 import com.joeblau.flashpaper.core.editor.CameraSensorControlState
 import com.joeblau.flashpaper.core.editor.InkStroke
@@ -752,6 +753,7 @@ class CameraFeatureTest {
             previewWidthDp: Float,
             metadata: PlaybackMetadata,
             musicTrack: MusicTrack?,
+            soundtrack: VideoSoundtrack?,
         ): Result<File> = Result.success(rawVideoFile)
     }
 

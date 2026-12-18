@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
@@ -57,6 +59,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,6 +90,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.joeblau.flashpaper.core.camera.CameraPreviewSurface
 import com.joeblau.flashpaper.core.camera.FlashCameraController
 import com.joeblau.flashpaper.core.camera.RecordingMeterBar
+import com.joeblau.flashpaper.core.camera.VideoSoundtrack
 import com.joeblau.flashpaper.core.camera.rememberCameraPreviewState
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.editor.CameraEditorDock
@@ -103,10 +107,12 @@ import com.joeblau.flashpaper.core.music.MusicSyncCard
 import com.joeblau.flashpaper.core.music.SpotifyAuthAndApiClient
 import com.joeblau.flashpaper.core.music.SpotifyTrackId
 import com.joeblau.flashpaper.core.music.YouTubeMusicController
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -148,6 +154,16 @@ fun CameraScreen(
     menuVisible: Boolean = false,
 ) {
     val context = LocalContext.current
+    val audioScope = rememberCoroutineScope()
+    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) audioScope.launch {
+            val selected = withContext(Dispatchers.IO) {
+                runCatching { VideoSoundtrack.open(context, uri) }.getOrNull()
+            }
+            if (selected == null) viewModel.showStatusToast("Choose a playable, unprotected audio file.")
+            else viewModel.selectSoundtrack(selected)
+        }
+    }
     val density = LocalDensity.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     // Narrow cameraController.state strictly to recording fields so pinch/drag/ramp zoom
@@ -430,41 +446,53 @@ fun CameraScreen(
             onDrawingStateChange = viewModel::updateDrawingState,
             musicPanelContent = { panelHeightDp ->
                 CameraInputPanelContainer(panelHeightDp = panelHeightDp) {
-                    MusicSyncCard(
-                        uiState = uiState.musicUiState,
-                        onToggleSync = viewModel::toggleMusicSync,
-                        onTogglePlayPause = viewModel::toggleMusicPlayPause,
-                        onRewindFiveSeconds = viewModel::rewindMusicFiveSeconds,
-                        onSeekTo = viewModel::seekMusicTo,
-                        onPasteSongLink = viewModel::pasteMusicLink,
-                        onUseNowPlaying = viewModel::useMusicNowPlaying,
-                        onConnectSpotify = { onConnectSpotify?.invoke() },
-                        onOpenProviderApp = {
-                            val provider = uiState.musicUiState.playbackState.activeProvider
-                            if (onOpenMusicApp != null) {
-                                onOpenMusicApp(provider)
-                            } else {
-                                openDefaultMusicProvider(
-                                    context = context,
-                                    provider = provider,
-                                    trackUrl = uiState.musicUiState.playbackState.track?.externalUrl,
-                                )
-                            }
-                        },
-                        onRequestNotificationAccess = {
-                            if (onRequestNotificationAccess != null) {
-                                onRequestNotificationAccess()
-                            } else {
-                                YouTubeMusicController.openNotificationListenerSettings(context)
-                            }
-                        },
-                        haptics = haptics,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
-                            .widthIn(max = 448.dp)
-                            .heightIn(min = 232.dp, max = 278.dp),
-                    )
+                    val cardModifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .widthIn(max = 448.dp)
+                        .heightIn(min = 232.dp, max = 278.dp)
+                    val file = uiState.soundtrack
+                    if (file != null) {
+                        SoundtrackCard(
+                            file = file,
+                            onCue = viewModel::cueSoundtrack,
+                            onRemove = { viewModel.selectSoundtrack(null) },
+                            modifier = cardModifier,
+                        )
+                    } else {
+                        MusicSyncCard(
+                            uiState = uiState.musicUiState,
+                            onChooseAudioFile = { audioPicker.launch(arrayOf("audio/*")) },
+                            onToggleSync = viewModel::toggleMusicSync,
+                            onTogglePlayPause = viewModel::toggleMusicPlayPause,
+                            onRewindFiveSeconds = viewModel::rewindMusicFiveSeconds,
+                            onSeekTo = viewModel::seekMusicTo,
+                            onPasteSongLink = viewModel::pasteMusicLink,
+                            onUseNowPlaying = viewModel::useMusicNowPlaying,
+                            onConnectSpotify = { onConnectSpotify?.invoke() },
+                            onOpenProviderApp = {
+                                val provider = uiState.musicUiState.playbackState.activeProvider
+                                if (onOpenMusicApp != null) {
+                                    onOpenMusicApp(provider)
+                                } else {
+                                    openDefaultMusicProvider(
+                                        context = context,
+                                        provider = provider,
+                                        trackUrl = uiState.musicUiState.playbackState.track?.externalUrl,
+                                    )
+                                }
+                            },
+                            onRequestNotificationAccess = {
+                                if (onRequestNotificationAccess != null) {
+                                    onRequestNotificationAccess()
+                                } else {
+                                    YouTubeMusicController.openNotificationListenerSettings(context)
+                                }
+                            },
+                            haptics = haptics,
+                            modifier = cardModifier,
+                        )
+                    }
                 }
             },
             musicLabel = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,

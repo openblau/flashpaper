@@ -16,7 +16,7 @@ private final class VideoPreviewHostView: UIView {
 }
 
 final class CameraPreviewView: UIView {
-    private let cameraOverlay = CameraOverlayView()
+    let cameraOverlay = CameraOverlayView()
 
     private let previewHostView: VideoPreviewHostView = {
         let v = VideoPreviewHostView()

@@ -88,6 +88,7 @@ class FlashpaperCloudContainer(
     )
 
     val peerPush = PeerPush(
+        authState = authRepository.authState,
         context = appContext,
         keyStore = secretKeyStore,
         notifications = notificationHelper,

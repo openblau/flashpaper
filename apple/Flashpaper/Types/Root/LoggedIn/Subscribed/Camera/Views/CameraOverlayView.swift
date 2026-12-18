@@ -34,6 +34,10 @@ final class CameraOverlayView: UIView {
     }
 
     let sensors = GroupSensorControls()
+    var onChooseAudioFile: (() -> Void)?
+    var soundtrack: SoundtrackSelection? {
+        didSet { updateEditorButtons() }
+    }
     private var cachedWatermark: UIImage?
 
     private lazy var canvasView: PKCanvasView = {
@@ -260,7 +264,7 @@ final class CameraOverlayView: UIView {
             let active: Bool
             switch tool.mode {
             case .drawing: active = !canvasView.drawing.bounds.isEmpty
-            case .music: active = Current.musicSyncSubject.value
+            case .music: active = soundtrack != nil || Current.musicSyncSubject.value
             case .keyboard: active = !annotationTextView.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             case .none: continue
             }
@@ -303,7 +307,14 @@ final class CameraOverlayView: UIView {
             canvasView.tool = drawingTools.pen
             annotationTextView.inputView = drawingTools
         case .music:
-            if MusicProvider.current == .spotify {
+            if let soundtrack {
+                let panel = SoundtrackView(keyboardHeight: height, selection: soundtrack)
+                panel.onRemove = { [weak self] in
+                    self?.soundtrack = nil
+                    self?.applyEditState(.music)
+                }
+                annotationTextView.inputView = panel
+            } else if MusicProvider.current == .spotify {
                 let panel = SpotifyMusicView(keyboardHeight: height)
                 panel.resumeAfterLogin = { [weak self] in
                     guard self?.window != nil, Current.editingSubject.value == .none,
@@ -313,13 +324,16 @@ final class CameraOverlayView: UIView {
                 panel.onNoTrack = { [weak self, weak panel] in
                     guard let self, let panel, self.annotationTextView.inputView === panel,
                           MusicProvider.preference == .automatic, MusicProvider.hasAppleTrack else { return }
-                    self.annotationTextView.inputView = MusicPlaybackView(keyboardHeight: height)
+                    let apple = MusicPlaybackView(keyboardHeight: height)
+                    apple.onChooseAudioFile = self.onChooseAudioFile
+                    self.annotationTextView.inputView = apple
                     self.annotationTextView.reloadInputViews()
                 }
                 annotationTextView.inputView = panel
             } else {
                 annotationTextView.inputView = MusicPlaybackView(keyboardHeight: height)
             }
+            (annotationTextView.inputView as? MusicCardPanel)?.onChooseAudioFile = onChooseAudioFile
         case .keyboard, .none:
             annotationTextView.inputView = nil
         }

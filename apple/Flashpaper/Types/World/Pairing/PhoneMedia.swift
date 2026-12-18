@@ -2,6 +2,7 @@
 
 import AVFoundation
 import CloudKit
+import Combine
 import CryptoKit
 import FirebaseAppCheck
 import Foundation
@@ -66,7 +67,8 @@ nonisolated struct MediaFrame: Equatable, Sendable {
                 sent: Int64(bigEndian: bytes.loadUnaligned(fromByteOffset: 42, as: Int64.self)),
                 size: Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 50, as: UInt32.self))),
                 offset: Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 54, as: UInt32.self))))
-            guard (1...5).contains(f.type), bytes[25] <= 1, (now - day...now + 300_000).contains(f.sent),
+            guard (1...5).contains(f.type) || (f.type == profile && f.id == profileID && f.offset == 0 && f.size <= 32_878),
+                  bytes[25] <= 1, (now - day...now + 300_000).contains(f.sent),
                   (1...maximum).contains(f.size), f.offset < f.size, f.offset % chunk == 0,
                   data.count == 58 + (f.type == 5 ? 0 : f.end - f.offset) else { throw PushError.invalid }
             return f
@@ -80,11 +82,21 @@ nonisolated struct PhonePayload: Sendable {
     let targets: [PhoneMembership]
     let sender: String?
 
-    @concurrent static func originalSender(file: URL, bytes: Data, type: UInt8) async -> String? {
-        if type <= 2 { return bytes.playbackMetadata?.author }
-        if let android = try? await AndroidMovieMetadata.read(from: file) { return android.senderName }
-        let metadata = try? await AVURLAsset(url: file).load(.metadata)
-        return await metadata?.loadPlaybackMetadata().author
+    @concurrent static func originalSender(file: URL, bytes: Data, type: UInt8) async -> PhoneProfile? {
+        let metadata: PlaybackMetadata?
+        if type <= 2 {
+            metadata = bytes.playbackMetadata
+        } else if let android = try? await AndroidMovieMetadata.read(from: file) {
+            metadata = android.playback(fallbackDate: Date())
+        } else {
+            let items = try? await AVURLAsset(url: file).load(.metadata)
+            metadata = await items?.loadPlaybackMetadata()
+        }
+        guard let metadata else { return nil }
+        let photo = metadata.thumbnail
+        let jpeg = photo.size.width > 0 && max(photo.size.width, photo.size.height) <= 512
+            ? photo.jpegData(compressionQuality: 0.75) : nil
+        return PhoneProfile(name: metadata.author, jpeg: jpeg)
     }
 
     @concurrent static func read(_ capture: MediaCapture, targets: [PhoneMembership], sender: String) async throws -> Self {
@@ -246,6 +258,10 @@ private final class MediaConnection {
     private var pending: MediaFrame?
     private var cursor: MediaFrame?
     private var receiving: MediaFrame?
+    private var changes: AnyCancellable?
+    private var publishing: Task<Void, Never>?
+    private var requested = [PhoneMembership.ID: Int64]()
+    private var subscribers = [PhoneMembership.ID: Int64]()
 
     init(local: Data, peer: Data, channel: PeerChannel) {
         self.local = local
@@ -275,6 +291,10 @@ private final class MediaConnection {
     }
 
     private func reset() {
+        changes = nil
+        publishing?.cancel()
+        requested.removeAll()
+        subscribers.removeAll()
         timeout?.cancel()
         sending?.cancel()
         sending = nil
@@ -284,6 +304,44 @@ private final class MediaConnection {
         cursor = nil
         receiving = nil
         try? FileManager.default.removeItem(at: partial)
+    }
+
+    private func observeMembers() {
+        changes = push.groupChanges.prepend(())
+            .combineLatest(Current.cloudKitGroupsSubject, Current.cloudKitUserSubject)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncMembers() }
+    }
+
+    private func syncMembers() {
+        guard ready, let socket else { return }
+        publishing?.cancel()
+        publishing = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+                let members = push.memberships().filter { $0.peer == peer && $0.state == .member }
+                for row in members {
+                    try Task.checkCancellation()
+                    guard local == push.identity()?.publicKey.rawRepresentation, push.memberships().contains(row) else { return }
+                    if requested[row.id] != row.generation {
+                        let request = MediaFrame.profileRequest(for: row)
+                        let box = try ChaChaPoly.seal(request.encode(), using: channel.mediaSend)
+                        requested[row.id] = row.generation
+                        try await socket.send(.data(box.combined))
+                    }
+                    guard row.owned, subscribers[row.id] == row.generation,
+                          let roster = await PhoneRoster.snapshot(for: row) else { continue }
+                    try Task.checkCancellation()
+                    guard local == push.identity()?.publicKey.rawRepresentation, push.memberships().contains(row) else { return }
+                    let header = MediaFrame(type: MediaFrame.roster, group: row.group, generation: row.generation,
+                                            toOwner: false, id: MediaFrame.profileID, sent: MediaFrame.now, size: roster.count)
+                    let box = try ChaChaPoly.seal(header.encode(roster), using: channel.mediaSend)
+                    try await socket.send(.data(box.combined))
+                }
+            } catch is CancellationError {
+                return
+            } catch { AppLogger.cloudKit.error("Phone profile update deferred") }
+        }
     }
 
     private func connect() async throws {
@@ -305,8 +363,21 @@ private final class MediaConnection {
             case let .string(value):
                 reset()
                 ready = value == "ready"
+                if ready { observeMembers() }
             case let .data(box):
                 let plain = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: box), using: channel.mediaReceive)
+                if plain.first == MediaFrame.profile {
+                    guard ready, let frame = try? MediaFrame.decode(plain),
+                          let row = push.memberships().first(where: { $0.peer == peer && frame.matches($0, inbound: true) }),
+                          requested[row.id] == row.generation,
+                          let profile = PhoneProfile(payload: plain.dropFirst(58), sent: frame.sent) else { continue }
+                    push.remember(profile, for: row, local: local)
+                    if row.owned && subscribers[row.id] != row.generation {
+                        subscribers[row.id] = row.generation
+                        syncMembers()
+                    }
+                    continue
+                }
                 let frame = try MediaFrame.decode(plain)
                 if frame.type == 5 {
                     guard let sent = pending, frame == sent.ack else { continue }
@@ -370,11 +441,15 @@ private final class MediaConnection {
         receiving = frame.next
         guard receiving == nil else { return }
         let others = frame.forwardingTargets(from: sender, members: members)
-        if !others.isEmpty {
+        // Owners receive directly. A member can receive someone else's forwarded flash.
+        if sender.owned && (!others.isEmpty || push.profile(for: sender)?.jpeg == nil) {
             let bytes = try Data(contentsOf: partial, options: .mappedIfSafe)
             let author = await PhonePayload.originalSender(file: partial, bytes: bytes, type: frame.type)
-            try await PhoneMedia.shared.enqueue(PhonePayload(bytes: bytes, type: frame.type, targets: others, sender: author),
-                                                id: frame.id, sent: frame.sent)
+            if let author { push.remember(author, for: sender, local: local) }
+            if !others.isEmpty {
+                try await PhoneMedia.shared.enqueue(PhonePayload(bytes: bytes, type: frame.type, targets: others, sender: author?.name),
+                                                    id: frame.id, sent: frame.sent)
+            }
         }
         guard !Task.isCancelled, push.memberships().contains(sender) else { throw PushError.invalid }
         try await files.commit(frame, file: partial)

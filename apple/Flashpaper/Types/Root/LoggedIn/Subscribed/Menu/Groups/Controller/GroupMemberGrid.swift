@@ -46,8 +46,16 @@ nonisolated enum GroupMemberGrid {
         }.prefix(limit))
     }
 
+    static func phoneMembers(in rows: [PhoneMembership], group: String, excluding recipient: Data? = nil) -> [PhoneMembership] {
+        guard let id = UUID(uuidString: group) else { return [] }
+        var seen = Set<Data>()
+        return rows.filter {
+            $0.owned && $0.group == id && $0.state == .member && $0.peer != recipient && seen.insert($0.peer).inserted
+        }.sorted { $0.peer.lexicographicallyPrecedes($1.peer) }
+    }
+
     @concurrent
-    static func portraits(for group: CKRecord, limit: Int = capacity) async -> [Portrait]? {
+    static func portraits(for group: CKRecord, limit: Int = capacity, sharing: Bool = false) async -> [Portrait]? {
         guard let shareID = group.share?.recordID else { return [] }
         let container = CKContainer.flashpaper
         guard let viewer = try? await container.resolveUserRecordID(),
@@ -67,7 +75,7 @@ nonisolated enum GroupMemberGrid {
         let aliases = await container.userAliases(for: Set(people.compactMap(\.id)))
         guard !Task.isCancelled else { return nil }
         let portraits = people.map { member in
-            Portrait(alias: member.id.flatMap { aliases[$0] }, fallback: member.name)
+            Portrait(alias: member.id.flatMap { aliases[$0] }, fallback: sharing ? nil : member.name)
         }
         let contacts = zip(people, portraits).compactMap { member, portrait -> FriendContact? in
             guard let id = member.id, let name = ProfileName.sender(portrait.name) else { return nil }
@@ -155,10 +163,8 @@ private final class GroupMemberImage {
         }
 
         @concurrent
-        static func load(for group: CKRecord) async -> Images? {
-            guard let people = await GroupMemberGrid.portraits(for: group),
-                  !Task.isCancelled else { return nil }
-            return Images(people)
+        static func render(_ people: [GroupMemberGrid.Portrait]) async -> Images {
+            Images(Array(people.prefix(GroupMemberGrid.capacity)))
         }
     }
 
@@ -166,6 +172,10 @@ private final class GroupMemberImage {
     static let placeholder = Images([])
     @Published private(set) var images = placeholder
     private var updates: AnyCancellable?
+    private var phoneUpdates: AnyCancellable?
+    private var current: CKRecord?
+    private var cloud = [GroupMemberGrid.Portrait]()
+    private var render: Task<Void, Never>?
     private var load: Task<Void, Never>?
 
     static func source(for group: CKRecord) -> GroupMemberImage {
@@ -178,24 +188,43 @@ private final class GroupMemberImage {
 
     private init(group: CKRecord) {
         let groupID = group.recordID
+        phoneUpdates = PeerPush.shared.groupChanges.sink { [weak self] in self?.redraw() }
         updates = Current.cloudKitGroupsSubject
             .receive(on: DispatchQueue.main)
             .sink { [weak self] groups in
                 guard let self else { return }
                 self.load?.cancel()
-                guard let latest = groups?.first(where: { $0.recordID == groupID }) else {
+                self.current = groups?.first(where: { $0.recordID == groupID })
+                guard let latest = self.current else {
+                    self.render?.cancel()
+                    self.cloud = []
                     self.images = Self.placeholder
                     return
                 }
+                self.redraw()
                 self.load = Task { [weak self] in
-                    guard let images = await Images.load(for: latest),
+                    guard let people = await GroupMemberGrid.portraits(for: latest),
                           !Task.isCancelled else { return }
-                    self?.images = images
+                    self?.cloud = people
+                    self?.redraw()
                 }
             }
     }
 
-    deinit { load?.cancel() }
+    private func redraw() {
+        guard let current else { return }
+        let people = cloud + PeerPush.shared.phonePortraits(for: current)
+        render?.cancel()
+        render = Task { [weak self] in
+            let images = await Images.render(people)
+            if !Task.isCancelled { self?.images = images }
+        }
+    }
+
+    deinit {
+        load?.cancel()
+        render?.cancel()
+    }
 }
 
 extension CALayer {
@@ -233,7 +262,7 @@ final class GroupAvatarView: UIImageView {
 
     func showMembers(of group: CKRecord?) {
         contentMode = .scaleAspectFill
-        guard let group, group.share != nil else {
+        guard let group else {
             reset()
             image = isThumbnail ? GroupMemberImage.placeholder.thumbnail : GroupMemberImage.placeholder.tile
             return

@@ -836,7 +836,9 @@ class CloudMessageRepository(
                 }
 
                 val enrichedMetadata = metadata.copy(
-                    avatarData = if (metadata.hasExactLocation) senderPortrait(user) else null,
+                    avatarData = if (metadata.hasExactLocation) {
+                        user.profileJPEG(context)?.let { java.util.Base64.getEncoder().encodeToString(it) }
+                    } else null,
                     senderName = metadata.senderName.senderDisplayName() ?: user.displayName.senderDisplayName(),
                     senderUid = user.uid,
                     groupId = phones.firstOrNull()?.group ?: group.id,
@@ -1388,27 +1390,6 @@ class CloudMessageRepository(
         return if (decryptedNotifications.isEmpty()) InboxSyncOutcome.NO_DATA else InboxSyncOutcome.NEW_DATA
     }
 
-    /** Embed only the user's chosen profile, never a URL or the picture's original EXIF. */
-    private suspend fun senderPortrait(user: FlashUser): String? {
-        val local = user.localAvatarPath?.let(::File)
-        if (local != null && local.isFile && local.length() in 1L..32_768L) {
-            runCatching { local.readBytes() }.getOrNull()?.let {
-                return java.util.Base64.getEncoder().encodeToString(it)
-            }
-        }
-        val app = context ?: return null
-        val url = user.avatarUrl?.takeIf { it.startsWith("https://") } ?: return null
-        return kotlinx.coroutines.withTimeoutOrNull(1800) {
-            val request = ImageRequest.Builder(app).data(url).size(256).allowHardware(false).build()
-            val image = app.imageLoader.execute(request).image ?: return@withTimeoutOrNull null
-            val output = java.io.ByteArrayOutputStream()
-            image.toBitmap().compress(android.graphics.Bitmap.CompressFormat.JPEG, 87, output)
-            AvatarImageProcessor.compressProfileAvatar(output.toByteArray())?.let {
-                java.util.Base64.getEncoder().encodeToString(it)
-            }
-        }
-    }
-
     private fun embedMetadataOrFallback(
         workingFile: File,
         mediaType: CaptureMediaType,
@@ -1492,5 +1473,22 @@ class CloudMessageRepository(
             stringPreferencesKey("auto_flush_server_messages_policy")
         val KEY_LAST_AUTO_FLUSH_EPOCH_MS: Preferences.Key<Long> =
             longPreferencesKey("last_auto_flush_server_messages_date")
+    }
+}
+
+/** The same bounded, processed profile picture for flashes and confirmed phone members. */
+internal suspend fun FlashUser.profileJPEG(context: Context?): ByteArray? {
+    val local = localAvatarPath?.let(::File)
+    if (local != null && local.isFile && local.length() in 1L..32_768L) {
+        runCatching { local.readBytes() }.getOrNull()?.let { return it }
+    }
+    val app = context ?: return null
+    val url = avatarUrl?.takeIf { it.startsWith("https://") } ?: return null
+    return kotlinx.coroutines.withTimeoutOrNull(1800) {
+        val request = ImageRequest.Builder(app).data(url).size(256).allowHardware(false).build()
+        val image = app.imageLoader.execute(request).image ?: return@withTimeoutOrNull null
+        val output = java.io.ByteArrayOutputStream()
+        image.toBitmap().compress(android.graphics.Bitmap.CompressFormat.JPEG, 87, output)
+        AvatarImageProcessor.compressProfileAvatar(output.toByteArray())
     }
 }

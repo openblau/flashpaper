@@ -103,6 +103,9 @@ data class GroupMember(
     val isAccepted: Boolean = true,
 )
 
+// Display-only information shared by the owner over an encrypted phone channel.
+data class PhoneRoster(val showMembers: Boolean, val people: List<GroupMember>)
+
 @Serializable
 data class FlashGroup(
     val id: String,
@@ -116,6 +119,7 @@ data class FlashGroup(
     val shareUrl: String? = null,
     val createdAtEpochMs: Long = 0L,
     val updatedAtEpochMs: Long = 0L,
+    @kotlinx.serialization.Transient val phoneRoster: PhoneRoster? = null,
 ) {
     val otherMembers: List<GroupMember>
         get() = members.filter { it.isAccepted }

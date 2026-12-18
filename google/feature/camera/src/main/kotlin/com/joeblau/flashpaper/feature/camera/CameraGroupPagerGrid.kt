@@ -588,8 +588,8 @@ private fun GroupSpecFallbackArtwork(
         }
 
         GroupIconMark.Members -> {
-            val roster = remember(group.members, currentUserUid) {
-                GroupMemberGridLayout.roster(group.members, excludingUid = currentUserUid)
+            val roster = remember(group.members, group.phoneRoster, currentUserUid) {
+                GroupMemberGridLayout.roster(group.phoneRoster?.people ?: group.members, excludingUid = currentUserUid)
             }
             if (roster.isEmpty()) {
                 Box(

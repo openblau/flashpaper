@@ -51,7 +51,6 @@ for (const [mode, status] of [['draft', 'draft'], ['release', 'completed']]) {
     } });
     assert.deepEqual(calls, [
       'POST ' + app, 'GET ' + beta, 'POST ' + upload, 'PUT ' + beta,
-      'POST ' + app + '/123:validate',
       'POST ' + app + '/123:commit?changesInReviewBehavior=ERROR_IF_IN_REVIEW',
     ]);
   });

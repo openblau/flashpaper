@@ -111,6 +111,7 @@ apple/*.gcno
 
 ### Android / Google Cloud ###
 google/.gradle/
+google/.kotlin/
 google/local.properties
 google/**/build/
 google/.idea/

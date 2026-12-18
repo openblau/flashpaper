@@ -436,8 +436,8 @@ object MediaOverlayCompositor {
      * Composites optional drawing, text, and music badge overlays onto a recorded MP4 video using
      * Media3 `Transformer` + `OverlayEffect` + `BitmapOverlay`.
      *
-     * ZERO-REENCODE FAST PATH: when all overlay inputs are `null`, returns [inputVideoFile]
-     * immediately without decoding or transcoding.
+     * An optional local soundtrack is mixed before sending. With no edits or soundtrack the
+     * captured video passes through without decoding or transcoding.
      */
     @OptIn(UnstableApi::class)
     suspend fun compositeVideoFile(
@@ -448,23 +448,31 @@ object MediaOverlayCompositor {
         textBitmap: Bitmap? = null,
         musicBadgeBitmap: Bitmap? = null,
         musicTrack: MusicTrack? = null,
+        soundtrack: VideoSoundtrack? = null,
     ): Result<File> {
         val inputExists = withContext(Dispatchers.IO) { inputVideoFile.exists() }
         if (!inputExists) {
             return Result.failure(IllegalArgumentException("Input video does not exist: ${inputVideoFile.absolutePath}"))
         }
-        // Strict zero-reencode fast path when user added no visual edits.
-        if (!hasEdits(drawingBitmap, textBitmap, musicBadgeBitmap, musicTrack)) {
+        val hasOverlay = hasEdits(drawingBitmap, textBitmap, musicBadgeBitmap, musicTrack)
+        if (!hasOverlay && soundtrack == null) {
             return Result.success(inputVideoFile)
         }
 
-        val combinedOverlay = withContext(Dispatchers.IO) {
+        val (durationMs, combinedOverlay) = withContext(Dispatchers.IO) {
             outputVideoFile.parentFile?.mkdirs()
             if (outputVideoFile.exists()) outputVideoFile.delete()
+            val duration = if (soundtrack != null) {
+                MediaMetadataRetriever().use { reader ->
+                    reader.setDataSource(inputVideoFile.absolutePath)
+                    requireNotNull(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull())
+                }
+            } else 0L
+            if (!hasOverlay) return@withContext duration to null
             val layout = inspectVideoLayout(inputVideoFile)
             val width = layout.renderWidth.takeIf { it > 0 } ?: 1080
             val height = layout.renderHeight.takeIf { it > 0 } ?: 1920
-            buildCombinedTransparentOverlay(
+            duration to buildCombinedTransparentOverlay(
                 canvasWidth = width,
                 canvasHeight = height,
                 drawingBitmap = drawingBitmap,
@@ -482,6 +490,8 @@ object MediaOverlayCompositor {
                     inputVideoFile = inputVideoFile,
                     outputVideoFile = outputVideoFile,
                     combinedOverlay = combinedOverlay,
+                    soundtrack = soundtrack,
+                    durationMs = durationMs,
                 )
             }
             succeeded = result.isSuccess
@@ -491,7 +501,7 @@ object MediaOverlayCompositor {
         } catch (error: Throwable) {
             Result.failure(error)
         } finally {
-            combinedOverlay.recycle()
+            combinedOverlay?.recycle()
             if (!succeeded) {
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { if (outputVideoFile.exists()) outputVideoFile.delete() }
@@ -507,12 +517,13 @@ object MediaOverlayCompositor {
         context: Context,
         inputVideoFile: File,
         outputVideoFile: File,
-        combinedOverlay: Bitmap,
+        combinedOverlay: Bitmap?,
+        soundtrack: VideoSoundtrack?,
+        durationMs: Long,
     ): Result<File> = suspendCancellableCoroutine { continuation ->
-        val overlayEffect = buildVideoOverlayEffect(combinedOverlay)
         val effects = Effects(
-            /* audioProcessors = */ emptyList(),
-            /* videoEffects = */ listOf(overlayEffect),
+            if (soundtrack != null) listOf(halfVolume()) else emptyList(),
+            listOfNotNull(combinedOverlay?.let { buildVideoOverlayEffect(it) }),
         )
         val editedMediaItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(inputVideoFile)))
             .setEffects(effects)
@@ -523,7 +534,11 @@ object MediaOverlayCompositor {
                 object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                         if (continuation.isActive) {
-                            continuation.resume(Result.success(outputVideoFile))
+                            if (soundtrack != null && exportResult.audioMimeType == null) {
+                                continuation.resume(Result.failure(IllegalStateException("Missing soundtrack")))
+                            } else {
+                                continuation.resume(Result.success(outputVideoFile))
+                            }
                         }
                     }
 
@@ -544,7 +559,11 @@ object MediaOverlayCompositor {
             transformer.cancel()
         }
 
-        transformer.start(editedMediaItem, outputVideoFile.absolutePath)
+        if (soundtrack == null) {
+            transformer.start(editedMediaItem, outputVideoFile.absolutePath)
+        } else {
+            transformer.start(soundtrack.mixWith(editedMediaItem, durationMs), outputVideoFile.absolutePath)
+        }
     }
 
     private fun inspectVideoLayout(videoFile: File): UprightVideoLayout {

@@ -16,6 +16,8 @@ import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.GroupMember
 import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.PhoneRoster
+import kotlinx.coroutines.flow.collectLatest
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -92,7 +94,15 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var confirming by remember { mutableStateOf<PhoneMembership?>(null) }
-    LaunchedEffect(push, rows) { names = push.contacts().names }
+    var rosters by remember(push) { mutableStateOf(emptyMap<PhoneMembership, PhoneRoster?>()) }
+    LaunchedEffect(push, rows) {
+        push.groupChanges.collectLatest {
+            names = push.contacts().names
+            rosters = rows.filter { it.state == State.MEMBER }.associateWith { push.phoneRoster(it) }
+        }
+    }
+    fun ownerName(row: PhoneMembership) = rosters[row]?.people?.firstOrNull()?.displayName
+        ?: names[row.peer] ?: "Paired phone"
 
     fun perform(success: String, action: suspend () -> Unit) {
         if (busy) return
@@ -128,7 +138,7 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
             ListItem(
                 modifier = Modifier.clickable(enabled = !busy) { open(row) },
                 headlineContent = { Text(row.title, maxLines = 1) },
-                supportingContent = { Text("$label · ${names[row.peer] ?: "Paired phone"}") },
+                supportingContent = { Text("$label · ${ownerName(row)}") },
                 trailingContent = {
                     if (row.state == State.MEMBER) {
                         TextButton(enabled = !busy, onClick = { open(row) }) { Text("Manage") }
@@ -142,7 +152,6 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
         }
     }
 
-    // Only the owner is known to an invited device. Never mix in the device's other contacts.
     val current = selected?.let { target ->
         rows.singleOrNull { it.peer == target.peer && it.group == target.group && it.generation == target.generation }
     }
@@ -171,7 +180,15 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
                     }
                 }) { Text("Done") }
             }
-            Text("Owner · ${names[current.peer] ?: "Paired phone"}")
+            val people = rosters[current]?.people.orEmpty()
+            if (joined && people.isNotEmpty()) {
+                Text("Members", style = MaterialTheme.typography.titleSmall)
+                for (member in people) {
+                    ParticipantRow(member, isSelf = false, isPairedPhone = false) {}
+                }
+            } else {
+                Text("Owner · ${ownerName(current)}")
+            }
             if (joined) Text("You · Member")
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (status.isNotEmpty()) Text(status)

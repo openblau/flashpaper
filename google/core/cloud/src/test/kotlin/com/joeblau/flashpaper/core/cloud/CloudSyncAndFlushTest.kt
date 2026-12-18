@@ -46,6 +46,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -57,6 +58,24 @@ import java.util.concurrent.atomic.AtomicInteger
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class CloudSyncAndFlushTest {
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun phoneRosterDecodesInlineAvatarAndKeepsNamesWhenPhotosAreMissing() {
+        val image = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+        val output = java.io.ByteArrayOutputStream()
+        assertTrue(image.compress(Bitmap.CompressFormat.JPEG, 75, output))
+        val photo = output.toByteArray()
+        val owner = byteArrayOf(3) + "Joe".encodeToByteArray() +
+            byteArrayOf((photo.size shr 8).toByte(), photo.size.toByte()) + photo
+        val member = byteArrayOf(6) + "Doodle".encodeToByteArray() + byteArrayOf(0, 0)
+        val roster = decodePhoneRoster(byteArrayOf(1, 0, 2) + owner + member)
+        assertTrue(roster.showMembers)
+        assertEquals("data:image/jpeg;base64," + java.util.Base64.getEncoder().encodeToString(photo),
+            roster.people.first().avatarUrl)
+        assertEquals("Doodle", roster.people.last().displayName)
+        assertNull(roster.people.last().avatarUrl)
+    }
+
 
     @get:Rule
     val tempFolder = TemporaryFolder()

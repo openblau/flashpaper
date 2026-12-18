@@ -325,6 +325,9 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
     }
 
     func bootstrap(includeMicrophone: Bool = true) {
+        #if targetEnvironment(simulator)
+        return
+        #else
         queue.async { [self] in
             wantsMicrophone = includeMicrophone
             session.automaticallyConfiguresApplicationAudioSession = false
@@ -347,6 +350,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
                 Task { @MainActor [weak self] in self?.refreshOrientation() }
             }
         }
+        #endif
     }
 
     func stopRunning() {
@@ -358,6 +362,9 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
     }
 
     func startRunningIfNeeded(repairPreview: Bool = false) {
+        #if targetEnvironment(simulator)
+        return
+        #else
         queue.async { [self] in
             wantsRunning = true
             if hasCall != isVideoOnly { refreshAudio() }
@@ -388,6 +395,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             let other: AVCaptureDevice.Position = (current?.device.position == .front) ? .back : .front
             _ = prepareInput(other)
         }
+        #endif
     }
 
     // Touch events use host time. Audio and video samples use the session's synchronization clock.

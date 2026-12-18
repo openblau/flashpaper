@@ -17,6 +17,7 @@ import com.joeblau.flashpaper.core.camera.CameraZoomCommand
 import com.joeblau.flashpaper.core.camera.FlashCameraController
 import com.joeblau.flashpaper.core.camera.MediaOverlayCompositor
 import com.joeblau.flashpaper.core.camera.VideoRecordingResult
+import com.joeblau.flashpaper.core.camera.VideoSoundtrack
 import com.joeblau.flashpaper.core.editor.CameraEditState
 import com.joeblau.flashpaper.core.editor.CameraSensorControlState
 import com.joeblau.flashpaper.core.editor.DEFAULT_DRAWING_REFERENCE_WIDTH_DP
@@ -428,6 +429,7 @@ interface CaptureMediaProcessor {
         previewWidthDp: Float,
         metadata: PlaybackMetadata,
         musicTrack: MusicTrack?,
+        soundtrack: VideoSoundtrack? = null,
     ): Result<File>
 }
 
@@ -530,6 +532,7 @@ class AndroidCaptureMediaProcessor(
         previewWidthDp: Float,
         metadata: PlaybackMetadata,
         musicTrack: MusicTrack?,
+        soundtrack: VideoSoundtrack?,
     ): Result<File> = withContext(ioDispatcher) {
         runCatching {
             val safeWidth = previewWidthPx.coerceAtLeast(1080)
@@ -559,6 +562,7 @@ class AndroidCaptureMediaProcessor(
                     drawingBitmap = drawingBitmap,
                     textBitmap = textBitmap,
                     musicTrack = musicTrack,
+                    soundtrack = soundtrack,
                 ).getOrThrow()
 
                 // Embed Flashpaper MP4 UUID metadata atom AFTER optional GPU Media3 export.
@@ -731,6 +735,7 @@ data class CameraUiState(
     val recordingGroupId: String? = null,
     val statusToast: CameraStatusToastState? = null,
     val musicUiState: MusicPanelUiState = MusicPanelUiState(),
+    val soundtrack: VideoSoundtrack? = null,
 )
 
 // -----------------------------------------------------------------------------
@@ -778,6 +783,7 @@ class CameraViewModel(
         val hasWatermark: Boolean,
         val metadata: PlaybackMetadata,
         val musicTrack: MusicTrack?,
+        val soundtrack: VideoSoundtrack?,
         val rawFile: File,
         val previewWidthPx: Int,
         val previewHeightPx: Int,
@@ -994,6 +1000,21 @@ class CameraViewModel(
     }
 
     // MARK: - Music Sync Controls
+
+    fun selectSoundtrack(file: VideoSoundtrack?) {
+        if (_uiState.value.isRecordingVideo) return
+        if (file != null) musicCoordinator?.clearAttachment()
+        _uiState.update {
+            it.copy(soundtrack = file, editState = it.editState.withMusicSync(file != null))
+        }
+    }
+
+    fun cueSoundtrack(startMs: Long) {
+        _uiState.update { state ->
+            val file = state.soundtrack ?: return@update state
+            state.copy(soundtrack = file.copy(startMs = startMs.coerceIn(0, file.durationMs - 1)))
+        }
+    }
 
     fun toggleMusicSync(enabled: Boolean) {
         val coordinator = musicCoordinator
@@ -1384,12 +1405,13 @@ class CameraViewModel(
         val frozenEditState = _uiState.value.editState
         val hasWatermark = frozenEditState.hasWatermark
 
+        val soundtrack = _uiState.value.soundtrack
         val videoMetadata = buildPlaybackMetadata(
             group = group,
             snapshot = sensorResult.snapshot,
-            includeMusic = true,
+            includeMusic = soundtrack == null,
         )
-        val syncedTrack = if (musicCoordinator?.state?.value?.syncEnabled == true) {
+        val syncedTrack = if (soundtrack == null && musicCoordinator?.state?.value?.syncEnabled == true) {
             musicCoordinator.state.value.track
         } else {
             null
@@ -1403,6 +1425,7 @@ class CameraViewModel(
             hasWatermark = hasWatermark,
             metadata = videoMetadata,
             musicTrack = syncedTrack,
+            soundtrack = soundtrack,
             rawFile = rawVideoFile,
             previewWidthPx = previewWidthPx,
             previewHeightPx = previewHeightPx,
@@ -1473,8 +1496,10 @@ class CameraViewModel(
         isActivelyDrawingStroke = false
         beginFlightSlot(session.sendId)
         _uiState.update { state ->
-            val postCapture = state.editState.clearEdits()
+            val cleared = state.editState.clearEdits()
+            val postCapture = if (session.soundtrack != null) cleared.withMusicSync(false) else cleared
             state.copy(
+                soundtrack = null,
                 editState = postCapture,
                 topLeftNavMode = computeTopLeftNavMode(postCapture, isActivelyDrawingStroke = false),
                 isRecordingVideo = false,
@@ -1576,6 +1601,7 @@ class CameraViewModel(
                 previewWidthDp = session.previewWidthDp,
                 metadata = session.metadata,
                 musicTrack = session.musicTrack,
+                soundtrack = session.soundtrack,
             )
 
             val preparedFile = prepared.getOrNull()
@@ -1583,7 +1609,8 @@ class CameraViewModel(
                 cleanupFiles(listOf(recorded.file, outputVideoFile))
                 cancelSendController.failSend(session.sendId)
                 showStatusToast(
-                    "Couldn’t prepare the video. Please record it again.",
+                    if (session.soundtrack != null) "Couldn’t mix the audio file. Video wasn’t sent."
+                    else "Couldn’t prepare the video. Please record it again.",
                     feedback = HapticCue.ERROR,
                 )
                 return@launch
@@ -1764,7 +1791,7 @@ class CameraViewModel(
                 _uiState.update { state ->
                     state.copy(
                         musicUiState = musicState,
-                        editState = state.editState.withMusicSync(musicState.playbackState.syncEnabled),
+                        editState = state.editState.withMusicSync(state.soundtrack != null || musicState.playbackState.syncEnabled),
                     )
                 }
             }
@@ -2279,5 +2306,6 @@ object PassThroughCaptureMediaProcessor : CaptureMediaProcessor {
         previewWidthDp: Float,
         metadata: PlaybackMetadata,
         musicTrack: MusicTrack?,
+        soundtrack: VideoSoundtrack?,
     ): Result<File> = runCatching { rawVideoFile }
 }

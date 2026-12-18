@@ -44,6 +44,7 @@ struct PhoneGroupsView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var contacts = PeerPush.Contacts()
+    @State private var portraits = [PhoneMembership.ID: GroupMemberGrid.Portrait]()
     @State private var rows = [PhoneMembership]()
     @State private var group: CKRecord?
     @State private var awaitingSnapshot = true
@@ -67,6 +68,10 @@ struct PhoneGroupsView: View {
     private func reload() {
         contacts = push.contacts()
         rows = selection.memberships(in: push.memberships())
+        portraits = Dictionary(uniqueKeysWithValues: rows.map { row in
+            let person = push.profile(for: row)?.portrait
+            return (row.id, GroupMemberGrid.Portrait(name: push.customLabel(row.peer) ?? person?.name, photo: person?.photo))
+        })
     }
 
     var body: some View {
@@ -160,7 +165,7 @@ struct PhoneGroupsView: View {
             else if cloudFailed { Button("Retry Loading iCloud Members") { cloudRevision += 1 } }
             ForEach(members) { row in
                 HStack {
-                    Label(phoneName(row), systemImage: "iphone")
+                    phoneLabel(row)
                     Spacer()
                     options(row)
                 }
@@ -225,7 +230,7 @@ struct PhoneGroupsView: View {
 
     @ViewBuilder private func receivedSections(_ row: PhoneMembership) -> some View {
         Section(row.state == .member ? "Members" : "Invitation") {
-            LabeledContent(phoneName(row), value: "Owner")
+            LabeledContent { Text("Owner") } label: { phoneLabel(row) }
             if row.state == .member {
                 LabeledContent("You", value: "Member")
             } else if row.state == .joining {
@@ -245,7 +250,18 @@ struct PhoneGroupsView: View {
     }
 
     private func phoneName(_ row: PhoneMembership) -> String {
-        contacts.names[row.peer] ?? "Paired phone"
+        portraits[row.id]?.name ?? contacts.names[row.peer] ?? "Paired phone"
+    }
+
+    private func phoneLabel(_ row: PhoneMembership) -> some View {
+        HStack {
+            if let photo = portraits[row.id]?.photo {
+                Image(uiImage: photo).resizable().scaledToFill().frame(width: 32, height: 32).clipShape(Circle())
+            } else {
+                Image(systemName: "person.crop.circle").font(.title2).frame(width: 32)
+            }
+            Text(phoneName(row))
+        }
     }
 
     private func options(_ row: PhoneMembership) -> some View {

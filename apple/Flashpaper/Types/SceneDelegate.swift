@@ -18,7 +18,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                willConnectTo _: UISceneSession,
                options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = scene as? UIWindowScene else { return }
-        if !ProcessInfo.processInfo.isRunningUnitTests, Current.editingSubject.value != .none {
+        if ProcessInfo.processInfo.isRunningUnitTests {
+            let hostWindow = UIWindow(windowScene: windowScene)
+            hostWindow.rootViewController = UIViewController()
+            hostWindow.makeKeyAndVisible()
+            window = hostWindow
+            return
+        }
+        if Current.editingSubject.value != .none {
             Current.editingSubject.send(.none)
         }
 
@@ -26,12 +33,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                                                       primary: .systemBlue,
                                                       secondary: .systemBlue)
         visualizerWindow.rootViewController = RootViewController()
-        if !ProcessInfo.processInfo.isRunningUnitTests {
-            let launch = FlashpaperLaunchView(frame: visualizerWindow.bounds,
-                                              appearance: windowScene.traitCollection.userInterfaceStyle)
-            visualizerWindow.addSubview(launch)
-            launchView = launch
-        }
+        let launch = FlashpaperLaunchView(frame: visualizerWindow.bounds,
+                                          appearance: windowScene.traitCollection.userInterfaceStyle)
+        visualizerWindow.addSubview(launch)
+        launchView = launch
         visualizerWindow.makeKeyAndVisible()
         Haptics.install(in: visualizerWindow)
 
@@ -60,6 +65,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
+        guard !ProcessInfo.processInfo.isRunningUnitTests else { return }
         guard scene === window?.windowScene else { return }
         launchView?.start()
         showPhoneLink()

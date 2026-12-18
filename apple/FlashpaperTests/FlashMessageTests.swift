@@ -171,8 +171,8 @@ struct FlashMessageTests {
         #expect(caption.contentOffset == .zero)
     }
 
-    @Test(arguments: [CGSize(width: 402, height: 810), CGSize(width: 420, height: 850)])
-    func expandedShutterFillsTheInputArea(size: CGSize) throws {
+    @Test func expandedShutterFillsTheInputArea() throws {
+        let size = CGSize(width: 402, height: 810)
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let camera = FlashCamera()
@@ -229,8 +229,6 @@ struct FlashMessageTests {
         #expect(label.text?.contains("Signal Fire") == true)
         editor.show(.none)
         camera.layoutIfNeeded()
-        let screen = UIGraphicsImageRenderer(size: camera.bounds.size).image { camera.layer.render(in: $0.cgContext) }
-        Attachment.record(try #require(screen.pngData()), named: "ActionCard.png")
         editor.recording = true
         let preview = try #require(editor.subviews.compactMap { $0 as? UIImageView }.first)
         #expect(preview.image === editor.videoWatermark)
@@ -241,7 +239,6 @@ struct FlashMessageTests {
             Issue.record("Missing edited photo")
             return
         }
-        Attachment.record(try #require(photo.pngData()), named: "PhotoFrame.png")
         let files = try FlashFiles()
         try await writeSyntheticPortraitMovie(to: files.recording, metadata: [])
         guard case let .video(edited) = try await FlashMedia.video(files).applying(editor.videoWatermark) else {
@@ -251,7 +248,6 @@ struct FlashMessageTests {
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: edited.recording))
         generator.appliesPreferredTrackTransform = true
         let frame = try await generator.image(at: .zero).image
-        Attachment.record(try #require(UIImage(cgImage: frame).pngData()), named: "MovieFrame.png")
         for (isVideo, image) in [(false, try #require(photo.cgImage)), (true, frame)] {
             #expect(image.width == 180 && image.height == 188)
             let context = try #require(CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,

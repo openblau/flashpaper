@@ -80,6 +80,7 @@ data class PairedContacts(
 interface PeerNotifications {
     val groupChanges: StateFlow<Long>
     suspend fun memberships(): List<PhoneMembership>
+    suspend fun phoneRoster(row: PhoneMembership): PhoneRoster? = null
     suspend fun createPhoneLink(group: FlashGroup): String = error("Link sharing unavailable")
     suspend fun invitePhone(group: FlashGroup, peer: String)
     suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray): ByteArray

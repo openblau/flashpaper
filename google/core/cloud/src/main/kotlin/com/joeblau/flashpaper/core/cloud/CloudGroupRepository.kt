@@ -118,7 +118,12 @@ class CloudGroupRepository(
     override val groups: StateFlow<List<FlashGroup>> = _groups.asStateFlow()
     override val cameraGroups = if (peerPush == null) groups else groups.combine(peerPush.groupChanges) { native, _ ->
         native + peerPush.memberships().filter { !it.owned && it.state == com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER }
-            .map { FlashGroup(it.cameraId, it.title, "phone." + it.peer, isOwned = false) }
+            .map {
+                val roster = peerPush.phoneRoster(it)
+                val group = FlashGroup(it.cameraId, it.title, "phone." + it.peer, isOwned = false, phoneRoster = roster)
+                if (roster?.showMembers == true) group.copy(iconSpec = group.iconSpec.copy(mark = GroupIconMark.Members))
+                else group
+            }
     }
 
     private val _groupOrderIds = MutableStateFlow<List<String>>(emptyList())

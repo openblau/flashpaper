@@ -25,7 +25,8 @@ if [[ $1 == archive || $1 == verify ]]; then
     else
         project+=(CODE_SIGNING_ALLOWED=NO)
     fi
-    xcodebuild "${project[@]}" -archivePath "$archive" CURRENT_PROJECT_VERSION="$build" archive
+    xcodebuild "${project[@]}" -archivePath "$archive" \
+        CURRENT_PROJECT_VERSION="$build" COMPILER_INDEX_STORE_ENABLE=NO archive
 fi
 
 app="$archive/Products/Applications/Flashpaper.app"
@@ -64,14 +65,17 @@ codesign --force --sign - --generate-entitlement-der \
 options="$work/ExportOptions.plist"
 plutil -create xml1 "$options"
 plutil -insert method -string app-store-connect "$options"
-plutil -insert destination -string "$1" "$options"
+plutil -insert destination -string export "$options"
+plutil -insert thinning -string '<none>' "$options"
 plutil -insert manageAppVersionAndBuildNumber -bool NO "$options"
 plutil -insert teamID -string K78G42H4U2 "$options"
 plutil -insert signingStyle -string automatic "$options"
 plutil -insert uploadSymbols -bool YES "$options"
 
+export_dir="$PWD/.build/testflight/$1-$2"
+rm -rf "$export_dir"
 args=(-exportArchive -allowProvisioningUpdates -archivePath "$archive" -exportOptionsPlist "$options"
-      -exportPath "$PWD/.build/testflight/$1-$2")
+      -exportPath "$export_dir")
 if [[ -n ${ASC_PRIVATE_KEY_BASE64:-} ]]; then
     printf '%s' "$ASC_PRIVATE_KEY_BASE64" | base64 -D > "$work/key.p8"
     unset ASC_PRIVATE_KEY_BASE64
@@ -79,3 +83,11 @@ if [[ -n ${ASC_PRIVATE_KEY_BASE64:-} ]]; then
            -authenticationKeyIssuerID "$ASC_ISSUER_ID")
 fi
 xcodebuild "${args[@]}"
+
+if [[ $1 == upload ]]; then
+    ipa="$export_dir/Flashpaper.ipa"
+    [[ -s "$ipa" ]] || { echo "Expected exported IPA at $ipa" >&2; exit 1; }
+    xcrun altool --upload-package "$ipa" \
+        --api-key "$ASC_KEY_ID" --api-issuer "$ASC_ISSUER_ID" \
+        --p8-file-path "$work/key.p8"
+fi

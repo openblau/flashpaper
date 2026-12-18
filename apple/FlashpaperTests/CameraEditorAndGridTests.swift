@@ -1,0 +1,1598 @@
+// CameraEditorAndGridTests.swift
+// Copyright (c) 2026 Flashpaper, LLC
+
+import AVFoundation
+import CloudKit
+import Contacts
+import ContactsUI
+import CoreHaptics
+import CoreImage
+import CoreLocation
+import CryptoKit
+import Foundation
+import ImageIO
+import MapKit
+import MediaPlayer
+import Metal
+import PencilKit
+import Synchronization
+import Testing
+import UIKit
+@testable import Flashpaper
+
+@Suite("Inviting to Flashpaper", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+@MainActor
+struct GroupInvitationTests {
+    @MainActor @Test func phoneLinkSurvivesLaunchAndSignIn() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now: Int64 = 1_800_000_000_123
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let offer = GroupSignal(action: .invite, group: UUID(), generation: now, title: "CONTENT", sentAt: now / 1000)
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: offer)
+        let incoming = try #require(URL(string: PhoneGroupLink.app + link.bytes.pushBase64))
+        #expect(SceneDelegate.queuePhoneLink([incoming], defaults: defaults))
+        #expect(!SceneDelegate.queuePhoneLink([URL(string: "com.joeblau.flashpaper.spotify://callback")!], defaults: defaults))
+        let queued = try #require(UserDefaults(suiteName: suite)?.string(forKey: SceneDelegate.pendingLink))
+        #expect(try PhoneGroupLink(queued, now: now + 60_000).url == link.url)
+    }
+
+    @Test func phoneLinkUsesTheSameWireFormatAsAndroid() throws {
+        let now: Int64 = 1_800_000_000_123
+        let text = PhoneGroupLink.web + "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9GUEcxAQAAAABrSdIAEAAAAAAAQACAAAAAAAAAASAAAAAAAEAAgAAAAAAAAAIAAAGjGFxQe1dlZWtlbmQg8J-agA"
+        let example = try PhoneGroupLink(text, now: now)
+        #expect(example.offer.title == "Weekend 🚀")
+        // Captured from the Kotlin implementation using the same synthetic keys.
+        let androidBox = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlTHVSOlRBpXUbu9YnTrWR_nyIojkUPBDCUJCqS1-GVmpmceMq3ErJJ800NJJ0ZkFKcaL-liRPoSwR_MKJu-t6sIJ98-bg3Zo8P0NUkPf8mG5rA"
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let fixture = try PhoneGroupLink(owner: a.publicKey.rawRepresentation, offer: example.offer)
+        #expect(try fixture.claimant(androidBox, key: a, now: now) == b.publicKey.rawRepresentation)
+        #expect(example.url.absoluteString == text)
+        #expect(example.route == "CNZdKRK25qF4-yh_PQN4140H92FtquLdoPtq58iYNKo")
+        #expect(throws: PushError.self) { try PhoneGroupLink(text, now: now + 86_400_000) }
+        #expect(throws: PushError.self) { try PhoneGroupLink(text + "=", now: now) }
+        #expect(throws: PushError.self) { try PhoneGroupLink(text.replacingOccurrences(of: "web.app", with: "example.com"), now: now) }
+
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let member = Curve25519.KeyAgreement.PrivateKey()
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: example.offer)
+        let box = try link.request(using: member)
+        #expect(try link.claimant(box, key: owner, now: now) == member.publicKey.rawRepresentation)
+        #expect(throws: PushError.self) { try link.request(using: owner) }
+        var different = example.offer
+        different.id = UUID()
+        let other = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: different)
+        #expect(throws: PushError.self) { try other.claimant(box, key: owner, now: now) }
+
+        let invited = link.membership(peer: member.publicKey.rawRepresentation, owned: true)
+        let waiting = link.membership(peer: owner.publicKey.rawRepresentation, owned: false)
+        let accepted = try #require(GroupEffect.apply(waiting.signal(.join), from: invited.peer, rows: [invited], now: now))
+        let confirmed = try #require(GroupEffect.apply(accepted.entry.signal(.confirm), from: waiting.peer, rows: [waiting], now: now))
+        #expect(confirmed.entry.state == .member && confirmed.entry.viaLink == true)
+    }
+
+    @Test("Edit Group can generate an invite before a share exists without saving an edit")
+    func editorInvite() async throws {
+        let group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Hikers"
+        let editor = GroupEditorViewController(group: group)
+        let url = try #require(URL(string: "https://www.icloud.com/share/hikers"))
+        var requests: [CKRecord.ID] = []
+        editor.loadInviteURL = { selected in
+            requests.append(selected.recordID)
+            return url
+        }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UINavigationController(rootViewController: editor)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let invite = try #require(editor.view.descendant(UIButton.self, label: "Invite Link"))
+        #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone or Android") != nil)
+        #expect(requests.isEmpty && invite.isEnabled && group.share == nil)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+        invite.sendActions(for: .touchUpInside)
+        #expect(!invite.isEnabled)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while editor.presentedViewController == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let options = try #require(editor.presentedViewController as? UIAlertController)
+        #expect(requests == [group.recordID])
+        #expect(options.message == url.absoluteString)
+        #expect(options.actions.map(\.title).contains("Copy Link"))
+        #expect(options.actions.map(\.title).contains("Share Link"))
+        #expect(invite.isEnabled && editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+    }
+
+    @Test("Only existing groups owned by the editor have an invite button")
+    func editorInviteOwnership() {
+        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: "anotherOwner")
+        let member = CKRecord(recordType: .group, recordID: .init(recordName: "member", zoneID: zone))
+        for editor in [GroupEditorViewController(), GroupEditorViewController(group: member)] {
+            editor.loadViewIfNeeded()
+            #expect(editor.view.descendant(UIButton.self, label: "Invite Link") == nil)
+            #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone or Android") == nil)
+        }
+    }
+
+    @Test("A late share response cannot present over another screen or a closed menu")
+    func sharePresentation() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let menu = MenuViewController()
+        #expect(!menu.canPresentGroupShare)
+        let navigation = UINavigationController(rootViewController: menu)
+        window.rootViewController = navigation
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        #expect(menu.canPresentGroupShare)
+        window.isHidden = true
+        #expect(!menu.canPresentGroupShare)
+        window.isHidden = false
+        let sheet = UIViewController()
+        sheet.modalPresentationStyle = .pageSheet
+        menu.present(sheet, animated: false)
+        let presentDeadline = ContinuousClock.now + .seconds(5)
+        while menu.presentedViewController !== sheet && ContinuousClock.now < presentDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(menu.presentedViewController === sheet)
+        #expect(!menu.canPresentGroupShare)
+        sheet.dismiss(animated: false)
+        let dismissDeadline = ContinuousClock.now + .seconds(5)
+        while menu.presentedViewController != nil && ContinuousClock.now < dismissDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(menu.presentedViewController == nil)
+        #expect(menu.canPresentGroupShare)
+        navigation.pushViewController(UIViewController(), animated: false)
+        #expect(!menu.canPresentGroupShare)
+        window.rootViewController = nil
+        #expect(!menu.canPresentGroupShare)
+    }
+
+    @Test("An accepted invite during a foreground reload collapses duplicate reads into one fresh pass")
+    func refreshDuringJoin() async {
+        let refresh = RefreshCoordinator()
+        var reads = 0
+        var published = [Int]()
+        let foreground = refresh.request {
+            reads += 1
+            for change in 1...100 {
+                _ = refresh.request(afterChange: true) {
+                    reads += 1
+                    published.append(change)
+                }
+                _ = refresh.request { Issue.record("A concurrent read bypassed the active reload") }
+            }
+            if !refresh.hasPendingRefresh { published.append(0) }
+        }
+        let duplicate = refresh.request { Issue.record("Login started a duplicate foreground scan") }
+        await duplicate.value
+        #expect(reads == 2)
+        #expect(published == [100])
+        #expect(!refresh.hasPendingRefresh)
+        await foreground.value
+        await refresh.request { reads += 1 }.value
+        #expect(reads == 3)
+    }
+
+    @Test("A failed zone keeps its tiles, while a removed group disappears and a new share appears")
+    func partialGroupReload() {
+        func group(_ name: String, owner: String) -> CKRecord {
+            let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: owner)
+            return CKRecord(recordType: .group, recordID: .init(recordName: name, zoneID: zone))
+        }
+        let unavailable = group("team", owner: "a")
+        let departed = group("team", owner: "b")
+        let joined = group("new", owner: "c")
+        let refreshed = CKContainer.mergedGroups([joined], previous: [unavailable, departed],
+                                                 failedZones: [unavailable.recordID.zoneID])
+        #expect(Set(refreshed.map(\.recordID)) == [unavailable.recordID, joined.recordID])
+        #expect(CKContainer.mergedGroups([], previous: refreshed, failedZones: []).isEmpty)
+    }
+
+    @Test("Menu offers Invite and only the sender’s own groups can be included")
+    func menu() {
+        let menu = MenuViewController()
+        menu.loadViewIfNeeded()
+        #expect(menu.navigationItem.rightBarButtonItem?.title == "Invite")
+        let mine = CKRecord(recordType: .group)
+        let theirs = CKRecordZone.ID(zoneName: "SharedZone", ownerName: "_anotherUser")
+        let other = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "g", zoneID: theirs))
+        #expect(GroupInvitation.ownedGroups([other, mine]).map(\.recordID) == [mine.recordID])
+        #expect(GroupInvitation.ownedGroups([other]).isEmpty)
+    }
+
+    @Test("My Groups has only new group and nearby pairing in its toolbar")
+    func scopedGroupsToolbar() throws {
+        let controller = MyGroupsViewController()
+        controller.loadViewIfNeeded()
+        let buttons = try #require(controller.navigationItem.rightBarButtonItems)
+        #expect(buttons.count == 2)
+        #expect(buttons.contains { $0.accessibilityLabel == "Tap to Pair" })
+        #expect(!buttons.contains { $0.accessibilityLabel == "Paired Phones" })
+        #expect(controller.view.descendant(UIButton.self, label: "Manage Members") == nil)
+        #expect(controller.view.descendant(MyGroupsCollectionView.self) != nil)
+    }
+
+    @Test("Nearby sharing for one group cannot switch to another after a refresh")
+    func restrictedPairing() {
+        let selected = CKRecord(recordType: .group)
+        let other = CKRecord(recordType: .group)
+        let refreshed = CKRecord(recordType: .group, recordID: selected.recordID)
+        let groups = GroupInvitation.ownedGroups([other, refreshed], restrictedTo: selected.recordID)
+        #expect(groups.count == 1 && groups.first === refreshed)
+        #expect(GroupInvitation.ownedGroups([other], restrictedTo: selected.recordID).isEmpty)
+    }
+
+    @Test("Only this group’s paired members and pending invitations block an invite")
+    func scopedMembers() {
+        let id = UUID()
+        let owner = GroupMemberSelection.owned(CKRecord.ID(recordName: id.uuidString))
+        func row(_ peer: UInt8, in group: UUID, _ state: PhoneMembership.State, owned: Bool = true) -> PhoneMembership {
+            PhoneMembership(group: group, title: "Friends", peer: Data([peer]), owned: owned, generation: 1, state: state)
+        }
+        let member = row(1, in: id, .member)
+        let invited = row(2, in: id, .invited)
+        let other = row(3, in: UUID(), .member)
+        let closed = row(4, in: id, .closed)
+        let received = row(5, in: id, .member, owned: false)
+        let rows = [member, invited, other, closed, received, row(1, in: other.group, .member)]
+        #expect(owner.memberships(in: rows) == [member, invited])
+        let candidates = owner.inviteCandidates(phones: rows.prefix(5).map(\.peer), memberships: rows)
+        #expect(candidates == [other.peer, closed.peer, received.peer])
+        #expect(GroupMemberSelection.received(received).inviteCandidates(phones: [other.peer], memberships: rows).isEmpty)
+    }
+
+    @Test("Incoming details follow the same owner and invitation through confirmation and leave")
+    func scopedIncoming() {
+        let group = UUID()
+        func membership(_ peer: UInt8, _ generation: Int64, _ state: PhoneMembership.State) -> PhoneMembership {
+            PhoneMembership(group: group, title: "Test", peer: Data([peer]), owned: false, generation: generation, state: state)
+        }
+        let selection = GroupMemberSelection.received(membership(1, 1, .invited))
+        let other = membership(2, 1, .member)
+        let replacement = membership(1, 2, .invited)
+        for state in [PhoneMembership.State.joining, .member] {
+            let current = membership(1, 1, state)
+            #expect(selection.memberships(in: [other, current]) == [current])
+        }
+        #expect(selection.memberships(in: [other, membership(1, 1, .closed), replacement]).isEmpty)
+    }
+
+    @Test("A single share message keeps the group and optional TestFlight links together")
+    func invitation() throws {
+        let group = try #require(URL(string: "https://www.icloud.com/share/test-group"))
+        let beta = "https://testflight.apple.com/join/AbCd1234"
+        let invitation = GroupInvitation(group: ("Friends", group), publicLink: beta)
+        #expect(invitation.message.contains("Friends"))
+        #expect(invitation.message.contains(group.absoluteString))
+        #expect(invitation.message.contains(beta))
+        let appOnly = GroupInvitation(publicLink: beta)
+        #expect(appOnly.message.contains(beta))
+        #expect(!appOnly.message.contains(group.absoluteString))
+        for value in [nil, "", "$(TESTFLIGHT_PUBLIC_LINK)", "https://example.com/join/abc", "https://testflight.apple.com/join/"] as [String?] {
+            let message = GroupInvitation(group: ("Friends", group), publicLink: value).message
+            #expect(message.contains(group.absoluteString))
+            #expect(!message.contains("TestFlight"))
+            #expect(!GroupInvitation(publicLink: value).message.contains("https://"))
+        }
+    }
+
+    @Test("Invites survive temporary iCloud errors but revoked shares stop retrying")
+    func retry() {
+        #expect(GroupInvitationInbox.shouldRetry(CKError(.notAuthenticated)))
+        #expect(GroupInvitationInbox.shouldRetry(CKError(.networkUnavailable)))
+        #expect(!GroupInvitationInbox.shouldRetry(CKError(.unknownItem)))
+        #expect(!GroupInvitationInbox.shouldRetry(CKError(.permissionFailure)))
+    }
+}
+
+@Suite("Camera group grid", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+@MainActor
+struct CameraGroupGridTests {
+    @Test("My Groups uses the same eight slots as each camera page")
+    func groupSections() {
+        let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
+        for (count, sizes) in [(0, []), (1, [1]), (8, [8]), (9, [8, 1]), (16, [8, 8]), (17, [8, 8, 1])] {
+            let snapshot = GroupPages.snapshot(Array(groups.prefix(count)))
+            #expect(snapshot.sectionIdentifiers.map { snapshot.numberOfItems(inSection: $0) } == sizes)
+            #expect(snapshot.itemIdentifiers.compactMap(\.recordID) == groups.prefix(count).map(\.recordID))
+        }
+    }
+
+    @Test("Dragging a group keeps it on its destination page and repacks the other rows")
+    func moveAcrossPages() {
+        let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
+        let initial = GroupPages.snapshot(groups)
+        let items = initial.itemIdentifiers
+        for (source, before, expected) in [(0, 8, 8), (7, 8, 8), (1, 12, 12), (2, 16, 16),
+                                            (16, 1, 1), (10, 7, 7), (7, 1, 1), (0, 6, 5)] {
+            var final = initial
+            final.deleteItems([items[source]])
+            final.insertItems([items[source]], beforeItem: items[before])
+            let result = GroupPages.reordered(from: initial, to: final)
+            var expectedIDs = groups.map(\.recordID)
+            let moved = expectedIDs.remove(at: source)
+            expectedIDs.insert(moved, at: expected)
+            #expect(result.map(\.recordID) == expectedIDs)
+        }
+        var last = initial
+        last.deleteItems([items[16]])
+        last.appendItems([items[16]], toSection: 0)
+        let moved = GroupPages.reordered(from: initial, to: last)
+        #expect(moved[7].recordID == groups[16].recordID)
+    }
+
+    @Test("Group order survives refresh and renaming, isolates accounts and appends new groups")
+    func savedPageOrder() throws {
+        let suite = "Flashpaper.GroupPages.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let zone = CKRecordZone.ID(zoneName: "Shared", ownerName: "Other")
+        let owned = CKRecord(recordType: .group, recordID: .init(recordName: "Team"))
+        let joined = CKRecord(recordType: .group, recordID: .init(recordName: "Team", zoneID: zone))
+        let added = CKRecord(recordType: .group)
+        GroupPages(defaults: defaults).save([joined, owned], account: "A")
+        let pages = GroupPages(defaults: defaults)
+        let updated = CKRecord(recordType: .group, recordID: joined.recordID)
+        updated[GroupKey.name] = "Renamed"
+        let refresh = [added, owned, updated]
+        #expect(pages.ordered(refresh, account: "B").map(\.recordID) == refresh.map(\.recordID))
+        #expect(pages.ordered([added, owned], account: "A").map(\.recordID) == [owned.recordID, added.recordID])
+        let ordered = pages.ordered(refresh, account: "A")
+        #expect(ordered.map(\.recordID) == [joined.recordID, owned.recordID, added.recordID])
+        #expect(ordered.first === updated)
+        let list = MyGroupsCollectionView()
+        list.frame = CGRect(x: 0, y: 0, width: 375, height: 648)
+        list.groupsDataSource.apply(GroupPages.snapshot(ordered), animatingDifferences: false)
+        list.layoutIfNeeded()
+        let first = try #require(list.cellForItem(at: IndexPath(item: 0, section: 0)) as? MyGroupCollectionViewCell)
+        let second = try #require(list.cellForItem(at: IndexPath(item: 1, section: 0)) as? MyGroupCollectionViewCell)
+        #expect(first.record === updated && second.record === owned)
+        #expect(abs(first.frame.maxY - second.frame.minY) < 0.01)
+        #expect(first.frame.width == second.frame.width)
+        #expect(first.descendant(UIButton.self, label: "Renamed group details") != nil)
+        #expect(second.descendant(UIButton.self, label: "Edit \(L10n.titleGroupName)") != nil)
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 375, height: 187.5)
+        #expect(grid.showGroups(ordered) == 1)
+        grid.layoutIfNeeded()
+        let tile = try #require(grid.cellForItem(at: IndexPath(item: 0, section: 0)))
+        #expect(tile.descendant(UILabel.self)?.text == "Renamed")
+    }
+
+    @Test("Loading never adds capture targets or covers existing groups")
+    func groupPlaceholders() throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 420, height: 210)
+        let group = CKRecord(recordType: .group)
+        grid.setLoading(true)
+        grid.layoutIfNeeded()
+        let placeholder = try #require(grid.backgroundView)
+        #expect(!placeholder.isUserInteractionEnabled)
+        #expect(grid.visibleCells.isEmpty)
+        #expect(grid.visibleCell(for: group.recordID) == nil)
+        grid.setLoading(true)
+        #expect(grid.backgroundView === placeholder)
+
+        grid.setLoading(false) // failed read
+        #expect(grid.backgroundView == nil)
+        grid.setLoading(true)
+        #expect(grid.showGroups([]) == 0)
+        #expect(grid.backgroundView == nil)
+
+        grid.setLoading(true)
+        #expect(grid.showGroups([group]) == 1)
+        #expect(grid.backgroundView == nil)
+        let cell = try #require(grid.visibleCell(for: group.recordID))
+        grid.setLoading(true)
+        #expect(grid.backgroundView == nil)
+        #expect(grid.visibleCell(for: group.recordID) === cell)
+    }
+
+    @Test("Group loading finishes with the first page immediately interactive")
+    func groupReveal() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let grid = ContactsCollectionView()
+        controller.view.addSubview(grid)
+        grid.frame = CGRect(x: 0, y: 200, width: 390, height: 195)
+        grid.setLoading(true)
+        grid.layoutIfNeeded()
+        let placeholder = try #require(grid.backgroundView)
+        #expect(placeholder.bounds.size == grid.bounds.size)
+        let layers = try #require(placeholder.layer.sublayers)
+        #expect(!layers.contains { $0 is CAGradientLayer })
+        let tiles = layers.compactMap { $0 as? CAShapeLayer }
+        #expect(tiles.count == GroupPages.capacity)
+        let pulses = tiles.compactMap { $0.animation(forKey: "pulse") as? CABasicAnimation }
+        if UIAccessibility.isReduceMotionEnabled {
+            #expect(pulses.isEmpty)
+        } else {
+            #expect(pulses.count == tiles.count)
+            #expect(pulses.allSatisfy { $0.keyPath == "opacity" && $0.autoreverses })
+            #expect(Set(pulses.map(\.timeOffset)).count == tiles.count)
+        }
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try GroupIcon(mark: .emoji("🚀"), tint: .orange).pngData().write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Friends"
+        group[GroupKey.avatar] = CKAsset(fileURL: url)
+        #expect(grid.showGroups([group]) == 1)
+        #expect((grid.layer.animation(forKey: kCATransition) as? CATransition)?.type == .fade)
+        #expect(placeholder.window == nil)
+        #expect(tiles.allSatisfy { $0.animation(forKey: "pulse") == nil })
+        let cell = try #require(grid.visibleCell(for: group.recordID))
+        let hit = try #require(grid.hitTest(CGPoint(x: 40, y: 40), with: nil))
+        #expect(hit.isDescendant(of: cell))
+
+        let avatar = try #require(cell.descendant(GroupAvatarView.self))
+        avatar.layer.speed = 0
+        let fallback = avatar.image
+        let avatarDeadline = ContinuousClock.now + .seconds(10)
+        while avatar.image === fallback, ContinuousClock.now < avatarDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(avatar.image !== fallback)
+        #expect((avatar.layer.animation(forKey: kCATransition) as? CATransition)?.type == .fade)
+        cell.prepareForReuse()
+        #expect(avatar.layer.animation(forKey: kCATransition) == nil)
+    }
+
+    @Test("One point of open space separates the camera tiles with flush outer edges", arguments: [375, 420])
+    func groupSpacing(width: Int) throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(width) / 2)
+        grid.setLoading(true)
+        grid.layoutIfNeeded()
+        let loading = try #require(grid.backgroundView?.layer.sublayers?.compactMap { ($0 as? CAShapeLayer)?.frame })
+        try #require(loading.count == 8)
+        _ = grid.showGroups((0..<8).map { _ in CKRecord(recordType: .group) })
+        grid.layoutIfNeeded()
+        let frames = try (0..<8).map { index in
+            try #require(grid.layoutAttributesForItem(at: IndexPath(item: index, section: 0))).frame
+        }
+        // A 375-point screen gives the grid a half-pixel bottom edge at 3x.
+        let edgeTolerance = 0.5 / max(1, grid.traitCollection.displayScale) + 0.001
+        for tiles in [loading, frames] {
+            #expect(tiles.first?.origin == .zero)
+            let last = try #require(tiles.last)
+            #expect(abs(last.maxX - grid.bounds.width) <= edgeTolerance)
+            #expect(abs(last.maxY - grid.bounds.height) <= edgeTolerance)
+            for index in 0..<8 {
+                if index % 4 != 0 { #expect(abs(tiles[index].minX - tiles[index - 1].maxX - 1) < 0.001) }
+                if index >= 4 { #expect(abs(tiles[index].minY - tiles[index - 4].maxY - 1) < 0.001) }
+            }
+        }
+        let gap = CGPoint(x: frames[0].maxX + 0.5, y: frames[0].midY)
+        #expect(!frames.contains { $0.contains(gap) })
+        _ = grid.showGroups([])
+        let slots = try #require(grid.layer.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+        #expect(slots.strokeColor == nil)
+        #expect(slots.path?.contains(gap) == false)
+    }
+
+    @Test("Empty slots stay on the final page without creating capture targets")
+    func emptyGroupSlots() throws {
+        let grid = ContactsCollectionView()
+        let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
+        for (count, page, occupied) in [(0, 0, 0), (1, 0, 1), (8, 0, 8), (9, 1, 1), (17, 2, 1), (6, 0, 6)] {
+            _ = grid.showGroups(Array(groups.prefix(count)))
+            for width in [CGFloat(390), 420] {
+                grid.frame = CGRect(x: 0, y: 0, width: width, height: width / 2)
+                grid.layoutIfNeeded()
+                grid.contentOffset.x = CGFloat(page) * width
+                grid.layoutIfNeeded()
+                let slots = try #require(grid.layer.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+                let path = try #require(slots.path)
+                #expect(slots.frame == grid.bounds)
+                #expect(slots.animationKeys()?.isEmpty ?? true)
+                #expect(grid.numberOfItems(inSection: 0) == count)
+                for index in 0..<8 {
+                    let center = CGPoint(x: (CGFloat(index % 4) + 0.5) * width / 4,
+                                         y: (CGFloat(index / 4) + 0.5) * width / 4)
+                    #expect(path.contains(center) == (index >= occupied))
+                    let point = CGPoint(x: grid.contentOffset.x + center.x, y: center.y)
+                    #expect((grid.indexPathForItem(at: point) == nil) == (index >= occupied))
+                }
+            }
+        }
+    }
+
+    @Test("Only groups occupy the camera grid, starting at the top left")
+    func firstGroup() throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 420, height: 210)
+        #expect(grid.showGroups([]) == 0)
+        grid.layoutIfNeeded()
+        #expect(grid.numberOfItems(inSection: 0) == 0)
+
+        let record = CKRecord(recordType: .group)
+        record[GroupKey.name] = "Test"
+        #expect(grid.showGroups([record]) == 1)
+        grid.layoutIfNeeded()
+        #expect(grid.numberOfItems(inSection: 0) == 1)
+        let first = IndexPath(item: 0, section: 0)
+        let group = try #require(grid.cellForItem(at: first) as? ContactCollectionViewCell)
+        #expect(group.descendant(UILabel.self)?.text == "Test")
+        #expect(group.frame.origin == .zero)
+    }
+
+    @Test("The capture lands on the original recipient on a later page, even for identical group names",
+          arguments: [true, false])
+    func captureFlight(reduceMotion: Bool) async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 800))
+        controller.view.addSubview(host)
+        // Inspect the overlay before its completion handler can remove it.
+        host.layer.speed = 0
+        let preview = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 605))
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 605, width: 390, height: 195)
+        grid.contentInsetAdjustmentBehavior = .never
+        let groups = (0..<16).map { _ in CKRecord(recordType: .group) }
+        groups.forEach { $0[GroupKey.name] = "Team" }
+        _ = grid.showGroups(groups)
+        host.addSubview(grid)
+        host.addSubview(preview)
+        grid.layoutIfNeeded()
+        grid.contentOffset.x = grid.bounds.width
+        grid.layoutIfNeeded()
+        let recipient = groups[15].recordID
+        #expect(grid.visibleCell(for: groups[7].recordID) == nil)
+        let tile = try #require(grid.cellForItem(at: IndexPath(item: 15, section: 0)))
+        #expect(grid.visibleCell(for: recipient) === tile)
+        let destination = tile.convert(tile.bounds, to: host)
+
+        let flight = CaptureFlight()
+        let previous = UUID(), current = UUID()
+        let watermark = makeSolidImage(size: preview.bounds.size, color: .clear)
+        let photo = makeSolidImage(size: preview.bounds.size, color: .systemOrange)
+        let data = try #require(photo.jpegData(compressionQuality: 0.9))
+        flight.begin(previous)
+        flight.begin(current)
+        flight.show(.photo(data), watermark: nil, to: groups[8].recordID, for: previous,
+                    from: preview, in: grid, reduceMotion: reduceMotion)
+        flight.show(.photo(data), watermark: watermark, to: recipient, for: current,
+                    from: preview, in: grid, reduceMotion: reduceMotion)
+        let deadline = ContinuousClock.now + .seconds(10)
+        while host.subviews.count == 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        flight.cancel(previous)
+        #expect(host.subviews.count == 3)
+        let overlay = try #require(host.subviews.last)
+        #expect(!overlay.isUserInteractionEnabled)
+        #expect(overlay.frame == destination)
+        if reduceMotion {
+            #expect(overlay.transform == .identity)
+            #expect(overlay.subviews.isEmpty)
+        } else {
+            let card = try #require(overlay.subviews.first)
+            #expect(card.bounds == preview.bounds)
+            #expect(overlay.bounds.contains(card.frame))
+            #expect(card.center == CGPoint(x: overlay.bounds.midX, y: overlay.bounds.midY))
+            let image = try #require(card.subviews.first as? UIImageView)
+            #expect(image.image != nil)
+            #expect((image.subviews.first as? UIImageView)?.image === watermark)
+        }
+        flight.cancel(current)
+        #expect(host.subviews.count == 2)
+    }
+
+    @Test("Each camera page fits eight groups", arguments: [375, 420])
+    func paging(width: Int) throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(width) / 2)
+        let records = (0..<17).map { _ in CKRecord(recordType: .group) }
+        for (count, pages) in [(8, 1), (9, 2), (16, 2), (17, 3), (1, 1)] {
+            #expect(grid.showGroups(Array(records.prefix(count))) == pages)
+            grid.layoutIfNeeded()
+            #expect(grid.numberOfItems(inSection: 0) == count)
+            #expect(abs(grid.contentSize.width - CGFloat(width * pages)) < 1)
+            let index = count - 1
+            let last = try #require(grid.layoutAttributesForItem(at: IndexPath(item: index, section: 0)))
+            #expect(abs(last.frame.minX - CGFloat(index / 8 * width) - CGFloat(index % 4 * width) / 4) < 1)
+            #expect(abs(last.frame.minY - CGFloat(index % 8 / 4 * width) / 4) < 1)
+        }
+    }
+}
+
+@Suite("Camera editing and switching", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+struct CameraFlipAnimationTests {
+    @Test("A stalled preview gets one automatic repair and a retry only if it is still blank")
+    @MainActor
+    func previewRecovery() async {
+        var attempts = 0
+        var retries = 0
+        var stalled = false
+        await CameraPreviewRecovery.check(after: .zero) { stalled } repair: {
+            attempts += 1
+        } showRetry: {
+            retries += 1
+        }
+        #expect(attempts == 0 && retries == 0)
+
+        stalled = true
+        await CameraPreviewRecovery.check(after: .zero) { stalled } repair: {
+            attempts += 1
+            stalled = false
+        } showRetry: {
+            retries += 1
+        }
+        #expect(attempts == 1 && retries == 0)
+
+        stalled = true
+        await CameraPreviewRecovery.check(after: .zero) { stalled } repair: {
+            attempts += 1
+        } showRetry: {
+            retries += 1
+        }
+        #expect(attempts == 2 && retries == 1)
+    }
+
+    @Test("Backgrounding again cancels a pending camera reconnect")
+    @MainActor
+    func cancelPreviewRecovery() async {
+        let pending = Task {
+            await CameraPreviewRecovery.check(after: .zero) { true } repair: {
+                Issue.record("Reconnected a background camera")
+            } showRetry: {
+                Issue.record("Displayed a stale retry button")
+            }
+        }
+        pending.cancel()
+        await pending.value
+    }
+
+    @Test("Leaving during a shutter press and returning to the same view releases the camera grid")
+    @MainActor
+    func interruptedShutter() async throws {
+        let original = Current.mediaActionSubject.value
+        defer { Current.mediaActionSubject.send(original) }
+        let camera = CameraViewController()
+        camera.loadViewIfNeeded()
+        let grid = try #require(camera.view.descendant(ContactsCollectionView.self))
+        let preview = try #require(camera.view.descendant(CameraPreviewView.self))
+        let session = try #require(preview.previewLayer?.session)
+        Current.mediaActionSubject.send(.primeVideo(at: .zero))
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: UIApplication.shared)
+        #expect(Current.mediaActionSubject.value == .none)
+        for _ in 0..<5 {
+            Current.mediaActionSubject.send(.primeVideo(at: .zero))
+            NotificationCenter.default.post(name: AVCaptureSession.wasInterruptedNotification, object: session)
+            NotificationCenter.default.post(name: AVCaptureSession.interruptionEndedNotification, object: session)
+            await flushCameraUpdates()
+            #expect(Current.mediaActionSubject.value == .none)
+            #expect(grid.isScrollEnabled)
+        }
+    }
+
+    @Test("Camera launch and backgrounding keep the keyboard closed without erasing the draft")
+    @MainActor
+    func cameraKeyboardFocus() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let delegate = SceneDelegate()
+        let window = UIWindow(windowScene: scene)
+        delegate.window = window
+        let previous = Current.editingSubject.value
+        defer { Current.editingSubject.send(previous) }
+        Current.editingSubject.send(.none)
+        let overlay = CameraOverlayView()
+        window.addSubview(overlay)
+        let text = try #require(overlay.descendant(TextOverlayView.self))
+        #expect(!text.canBecomeFirstResponder)
+        #expect(!text.becomeFirstResponder())
+        #expect(!text.isFirstResponder)
+        let keyboard = try #require(overlay.descendant(UIButton.self, label: "Text"))
+        keyboard.sendActions(for: .touchUpInside)
+        #expect(Current.editingSubject.value == .keyboard)
+        #expect(text.canBecomeFirstResponder)
+        text.text = "Keep this caption"
+        delegate.sceneDidEnterBackground(scene)
+        await Task.yield()
+        #expect(Current.editingSubject.value == .none)
+        #expect(!text.canBecomeFirstResponder)
+        #expect(!text.isFirstResponder)
+        #expect(text.text == "Keep this caption")
+    }
+
+    @Test("Typing and backspacing a scaled or rotated multi-line caption never collapses or clips the textbox")
+    @MainActor
+    func captionMultiLineTypingDoesNotCollapse() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let previous = Current.editingSubject.value
+        defer {
+            Current.editingSubject.send(previous)
+            window.isHidden = true
+        }
+        Current.editingSubject.send(.none)
+
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 402, height: 616))
+        window.addSubview(host)
+        window.makeKeyAndVisible()
+
+        let overlay = CameraOverlayView()
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: host.topAnchor),
+            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
+        host.layoutIfNeeded()
+
+        let textButton = try #require(overlay.descendant(UIButton.self, label: "Text"))
+        textButton.sendActions(for: .touchUpInside)
+        let textView = try #require(overlay.descendant(TextOverlayView.self))
+        let transformContainer = try #require(textView.superview)
+        host.layoutIfNeeded()
+
+        func laidOutString(in tv: UITextView) -> String {
+            var rendered = ""
+            tv.textLayoutManager?.enumerateTextLayoutFragments(from: nil, options: []) { fragment in
+                guard let paragraph = fragment.textElement as? NSTextParagraph else { return true }
+                let source = paragraph.attributedString.string as NSString
+                for line in fragment.textLineFragments {
+                    let r = line.characterRange
+                    if NSMaxRange(r) <= source.length {
+                        rendered += source.substring(with: r)
+                    }
+                }
+                return true
+            }
+            return rendered
+        }
+
+        let transforms: [(String, CGAffineTransform)] = [
+            ("scaled-0.6-panned", CGAffineTransform(translationX: 0, y: -40).scaledBy(x: 0.6, y: 0.6)),
+            ("scaled-0.4-rotated-45", CGAffineTransform(rotationAngle: .pi / 4).scaledBy(x: 0.4, y: 0.4)),
+            ("identity", .identity),
+        ]
+
+        let chunks = ["I have been ", "slacking on ", "running weird ", "that its making ", "the text disappear"]
+        for (label, transform) in transforms {
+            overlay.clearEdits()
+            transformContainer.transform = transform
+            host.setNeedsLayout()
+            host.layoutIfNeeded()
+
+            var maxHeightSeen: CGFloat = 0
+            for chunk in chunks {
+                textView.insertText(chunk)
+                host.setNeedsLayout()
+                host.layoutIfNeeded()
+                let currentText = textView.text ?? ""
+                #expect(textView.transform == .identity, "\(label): UITextView must never hold a direct transform")
+                #expect(abs(textView.textContainer.size.width - textView.bounds.width) < 1,
+                        "\(label) len=\(currentText.count): textContainer width \(textView.textContainer.size.width) != bounds width \(textView.bounds.width)")
+                #expect(textView.contentOffset == .zero, "\(label) len=\(currentText.count): contentOffset drifted to \(textView.contentOffset)")
+                #expect(textView.bounds.height >= maxHeightSeen - 1,
+                        "\(label) len=\(currentText.count): height shrank from \(maxHeightSeen) to \(textView.bounds.height)")
+                let laidOut = laidOutString(in: textView)
+                #expect(laidOut == currentText,
+                        "\(label) len=\(currentText.count): laid out '\(laidOut)' != '\(currentText)' (bounds=\(textView.bounds.size), container=\(textView.textContainer.size))")
+                maxHeightSeen = max(maxHeightSeen, textView.bounds.height)
+            }
+
+            // Backspace across multiple word/line boundaries
+            for step in 0 ..< 16 {
+                textView.deleteBackward()
+                if step % 4 == 3 {
+                    host.setNeedsLayout()
+                    host.layoutIfNeeded()
+                    let currentText = textView.text ?? ""
+                    #expect(abs(textView.textContainer.size.width - textView.bounds.width) < 1,
+                            "\(label) backspace len=\(currentText.count): container width drifted")
+                    #expect(textView.contentOffset == .zero)
+                    let laidOut = laidOutString(in: textView)
+                    #expect(laidOut == currentText,
+                            "\(label) backspace len=\(currentText.count): laid out '\(laidOut)' != '\(currentText)'")
+                }
+            }
+
+            // Dismissing with Done keeps all text laid out and renders a non-empty watermark
+            Current.editingSubject.send(.none)
+            host.setNeedsLayout()
+            host.layoutIfNeeded()
+            let afterDoneText = textView.text ?? ""
+            #expect(laidOutString(in: textView) == afterDoneText, "\(label): text clipped after Done")
+            let watermark = try #require(overlay.captureWatermarkImage(), "\(label): watermark missing after Done")
+            if label == "scaled-0.6-panned" {
+                // Verify the rendered watermark actually paints multi-line text centered horizontally
+                let cgImage = try #require(watermark.cgImage)
+                let ctx = try #require(CGContext(data: nil, width: cgImage.width, height: cgImage.height, bitsPerComponent: 8,
+                                                 bytesPerRow: cgImage.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+                let pixels = try #require(ctx.data?.assumingMemoryBound(to: UInt8.self))
+                var minX = cgImage.width, maxX = 0, minY = cgImage.height, maxY = 0
+                for y in 0 ..< cgImage.height {
+                    let row = y * cgImage.width
+                    for x in 0 ..< cgImage.width where pixels[row + x] > 200 {
+                        minX = min(minX, x); maxX = max(maxX, x)
+                        minY = min(minY, y); maxY = max(maxY, y)
+                    }
+                }
+                let midX = CGFloat(minX + maxX) / 2
+                let paintedHeight = CGFloat(maxY - minY) / watermark.scale
+                #expect(abs(midX - CGFloat(cgImage.width) / 2) < 12 * watermark.scale,
+                        "Scaled caption watermark drifted horizontally: midX=\(midX) expected=\(CGFloat(cgImage.width) / 2)")
+                #expect(paintedHeight > 70, "Scaled multi-line caption watermark was vertically clipped: height=\(paintedHeight)pt")
+            }
+            textButton.sendActions(for: .touchUpInside)
+        }
+    }
+
+    @Test("Camera launch never flashes keyboard, color panel, or bottom chrome, and backgrounding clears Draw synchronously")
+    @MainActor
+    func cameraLaunchAndBackgroundClearPanelsSynchronously() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let delegate = SceneDelegate()
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 420, height: 912)
+        delegate.window = window
+
+        let previousMode = Current.editingSubject.value
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        defer {
+            Current.editingSubject.send(previousMode)
+            Current.cloudKitGroupsSubject.send(previousGroups)
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+
+        // Simulate stale state and empty groups before CameraViewController mounts.
+        Current.cloudKitGroupsSubject.send(nil)
+        Current.editingSubject.send(.drawing)
+
+        let keyboardShowCount = Mutex(0)
+        let token = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillShowNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            keyboardShowCount.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        let camera = CameraViewController()
+        let nav = UINavigationController(navigationBarClass: PassthroughNavigationBar.self, toolbarClass: nil)
+        nav.setViewControllers([camera], animated: false)
+        nav.isToolbarHidden = false
+        window.rootViewController = nav
+        window.makeKeyAndVisible()
+        nav.view.layoutIfNeeded()
+        camera.view.layoutIfNeeded()
+
+        // Frame 0 (synchronously, before any async DispatchQueue.main turn):
+        let editorBar = try #require(camera.view.descendant(CameraEditorBar.self))
+        let contacts = try #require(camera.view.descendant(ContactsCollectionView.self))
+        let overlay = try #require(camera.view.descendant(CameraOverlayView.self))
+        let text = try #require(overlay.descendant(TextOverlayView.self))
+        let canvas = try #require(overlay.descendant(PKCanvasView.self))
+        let pageItem = try #require(camera.toolbarItems?.first { $0.customView === camera.contactPageControl })
+
+        #expect(Current.editingSubject.value == .none)
+        #expect(editorBar.isHidden)
+        #expect(!contacts.isHidden)
+        #expect(camera.contactPageControl.isHidden)
+        #expect(pageItem.hidesSharedBackground)
+        #expect(!text.isEditable)
+        #expect(!text.isSelectable)
+        #expect(!text.canBecomeFirstResponder)
+        #expect(!text.canBecomeFocused)
+        #expect(!text.isFirstResponder)
+        #expect(text.inputView == nil)
+        #expect(text.tintColor == .clear)
+        #expect(!canvas.isDrawingEnabled)
+        #expect(!canvas.isUserInteractionEnabled)
+        #expect(!canvas.canBecomeFirstResponder)
+        #expect(!canvas.canBecomeFocused)
+        #expect(canvas.pencilKitResponderState.activeToolPicker == nil)
+        #expect(canvas.pencilKitResponderState.toolPickerVisibility == .inactive)
+        #expect(text.pencilKitResponderState.toolPickerVisibility == .inactive)
+        #expect(overlay.pencilKitResponderState.toolPickerVisibility == .inactive)
+        #expect(camera.pencilKitResponderState.toolPickerVisibility == .inactive)
+
+        // Drain the main run loop and confirm nothing appears late during launch either.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(keyboardShowCount.withLock { $0 } == 0)
+        #expect(editorBar.isHidden)
+        #expect(text.inputView == nil)
+        #expect(!text.isFirstResponder)
+
+        // Open Draw (color panel), then background the scene: everything must tear down
+        // synchronously before sceneDidEnterBackground returns (before UIKit snapshots the scene).
+        let drawButton = try #require(overlay.descendant(UIButton.self, label: "Draw"))
+        drawButton.sendActions(for: .touchUpInside)
+        #expect(Current.editingSubject.value == .drawing)
+        #expect(!editorBar.isHidden)
+        #expect(contacts.isHidden)
+        #expect(text.inputView is DrawingToolsView)
+        #expect(canvas.isDrawingEnabled)
+        #expect(canvas.isUserInteractionEnabled)
+
+        delegate.sceneDidEnterBackground(scene)
+        // Assert synchronously — NO Task.yield() or sleep!
+        #expect(Current.editingSubject.value == .none)
+        #expect(editorBar.isHidden)
+        #expect(!contacts.isHidden)
+        #expect(text.inputView == nil)
+        #expect(!text.isFirstResponder)
+        #expect(!text.isEditable)
+        #expect(!text.canBecomeFirstResponder)
+        #expect(!canvas.isDrawingEnabled)
+        #expect(!canvas.isUserInteractionEnabled)
+    }
+
+    @Test("Drawing keeps the caption and pen settings across Music, and clearing leaves Draw selected")
+    @MainActor
+    func drawingEditor() async throws {
+        let overlay = CameraOverlayView()
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 420, height: 616))
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: host.topAnchor),
+            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
+        host.layoutIfNeeded()
+        let text = try #require(overlay.descendant(TextOverlayView.self))
+        let canvas = try #require(overlay.descendant(PKCanvasView.self))
+        let mode = Current.editingSubject.value
+        defer { Current.editingSubject.send(mode) }
+        text.text = "Hey"
+        let drawButton = try #require(overlay.descendant(UIButton.self, label: "Draw"))
+        drawButton.sendActions(for: .touchUpInside)
+        var deadline = ContinuousClock.now + .seconds(10)
+        while !canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let panel = try #require(text.inputView as? DrawingToolsView)
+        #expect(canvas.pencilKitResponderState.activeToolPicker == nil)
+        #expect(canvas.pencilKitResponderState.toolPickerVisibility == .inactive)
+        let sizes = try #require(panel.descendant(UISegmentedControl.self))
+        #expect(sizes.numberOfSegments == 5)
+        let names = ["White", "Red", "Orange", "Yellow", "Black", "Green", "Blue", "Purple"]
+        let colors = try names.map { name in try #require(panel.descendant(UIButton.self, label: name)) }
+        #expect(colors[0].isSelected)
+        #expect(sizes.selectedSegmentIndex == 2)
+        for (index, width) in [1, 6, 12, 18, 25].enumerated() {
+            sizes.selectedSegmentIndex = index
+            sizes.sendActions(for: .valueChanged)
+            let pen = try #require(canvas.tool as? PKInkingTool)
+            #expect(pen.inkType == .pen)
+            #expect(pen.width == CGFloat(width))
+        }
+        for color in colors {
+            color.sendActions(for: .touchUpInside)
+            #expect(colors.filter { $0.isSelected } == [color])
+        }
+        let selected = try #require(canvas.tool as? PKInkingTool)
+        #expect(selected.width == 25)
+        let purple = UIColor.systemPurple.resolvedColor(with: panel.traitCollection)
+        #expect(selected == PKInkingTool(.pen, color: purple.withAlphaComponent(0.8), width: 25))
+        Current.editingSubject.send(.music)
+        deadline = ContinuousClock.now + .seconds(10)
+        while canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let music = try #require(text.inputView as? CameraInputPanel)
+        if MusicProvider.current == .spotify {
+            #expect(music is SpotifyMusicView)
+        } else {
+            #expect(music is MusicPlaybackView)
+        }
+        #expect(music.frame.height == panel.frame.height)
+        #expect(music.cornerConfiguration == panel.cornerConfiguration)
+        #expect(music.cornerConfiguration == .uniformEdges(topRadius: .fixed(34), bottomRadius: .containerConcentric(minimum: 34)))
+        Current.editingSubject.send(.drawing)
+        deadline = ContinuousClock.now + .seconds(10)
+        while !canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(text.inputView === panel)
+        #expect((canvas.tool as? PKInkingTool) == selected)
+        #expect(text.text == "Hey")
+        host.layoutIfNeeded()
+        #expect(canvas.bounds.width == 420)
+        #expect(overlay.captureWatermarkImage() != nil)
+        overlay.clearEdits()
+        #expect(overlay.captureWatermarkImage() == nil)
+        #expect(Current.editingSubject.value == .drawing)
+        Current.editingSubject.send(.none)
+        deadline = ContinuousClock.now + .seconds(10)
+        while canvas.isUserInteractionEnabled, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(text.inputView == nil)
+        #expect(!canvas.isUserInteractionEnabled)
+    }
+
+    #if !targetEnvironment(simulator)
+    @Test("Music Sync stays open across playback ticks and item changes",
+          .enabled(if: MPMediaLibrary.authorizationStatus() == .authorized))
+    @MainActor
+    func musicRefresh() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let panel = MusicPlaybackView(keyboardHeight: 347)
+        panel.frame.size.width = 420
+        let player = MPMusicPlayerController.systemMusicPlayer
+        for _ in 0 ..< 2 {
+            window.addSubview(panel)
+            try await Task.sleep(for: .milliseconds(1150))
+            NotificationCenter.default.post(name: .MPMusicPlayerControllerNowPlayingItemDidChange, object: player)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(panel.descendant(UISwitch.self)?.isEnabled == true)
+            panel.removeFromSuperview()
+        }
+    }
+    #endif
+
+    @Test("Both the artwork and native switch toggle music sync exactly once")
+    @MainActor
+    func musicSyncCard() throws {
+        let original = Current.musicSyncSubject.value
+        defer { Current.musicSyncSubject.send(original) }
+        Current.musicSyncSubject.send(false)
+        let panel = MusicPlaybackView(keyboardHeight: 347, player: PreviewPlayer())
+        #expect(panel.options.menu?.children.map(\.title) == ["Add Audio File"])
+        panel.frame.size.width = 420
+        panel.configure(artwork: nil, title: "Song", artist: "Artist", position: 63, duration: 158)
+        panel.layoutIfNeeded()
+        let toggle = try #require(panel.descendant(UISwitch.self))
+        let card = try #require(toggle.superview as? UIControl)
+        #expect(panel.hitTest(CGPoint(x: 90, y: 175), with: nil) === card)
+        #expect(panel.hitTest(CGPoint(x: 262, y: 140), with: nil) === card)
+        let slider = try #require(panel.descendant(UISlider.self, label: "Song position"))
+        let timeline = try #require(slider.superview as? UIStackView)
+        #expect(timeline.arrangedSubviews.compactMap { ($0 as? UILabel)?.text } == ["1:03", "2:38"])
+        #expect(slider.accessibilityValue == "1:03 of 2:38")
+        card.sendActions(for: .touchUpInside)
+        #expect(toggle.isOn)
+        #expect(Current.musicSyncSubject.value)
+        toggle.isOn = false
+        toggle.sendActions(for: .valueChanged)
+        #expect(!Current.musicSyncSubject.value)
+        panel.configure(artwork: nil, title: nil, artist: nil, position: .nan, duration: nil)
+        #expect(timeline.isHidden)
+        #expect(panel.descendant(UIStackView.self, label: "Not Playing, Start a song in Apple Music to sync") != nil)
+    }
+
+    @Test("Preview, rewind and scrubbing set the recording playhead independently of Music Sync")
+    @MainActor
+    func musicControls() throws {
+        let sync = Current.musicSyncSubject.value
+        let player = PreviewPlayer()
+        let panel = MusicPlaybackView(keyboardHeight: 328, player: player)
+        panel.frame.size.width = 375
+        panel.configure(artwork: nil, title: "Song", artist: "Artist", position: 63, duration: 158)
+        panel.layoutIfNeeded()
+        let play = try #require(panel.descendant(UIButton.self, label: "Play"))
+        let rewind = try #require(panel.descendant(UIButton.self, label: "Rewind 5 seconds"))
+        let slider = try #require(panel.descendant(UISlider.self, label: "Song position"))
+        #expect(rewind.configuration?.image != nil)
+        for control in [play, rewind, slider] as [UIControl] {
+            let rect = control.convert(control.bounds, to: panel)
+            #expect(rect.height >= 44 && rect.width >= 44)
+            let hit = try #require(panel.hitTest(CGPoint(x: rect.midX, y: rect.midY), with: nil))
+            #expect(hit.isDescendant(of: control))
+        }
+        play.sendActions(for: .touchUpInside)
+        #expect(player.playbackState == .playing)
+        #expect(play.accessibilityLabel == "Pause")
+        rewind.sendActions(for: .touchUpInside)
+        #expect(player.currentPlaybackTime == 58)
+        #expect(player.playbackState == .playing)
+        play.sendActions(for: .touchUpInside)
+        #expect(player.playbackState == .paused)
+        #expect(play.accessibilityLabel == "Play")
+        slider.sendActions(for: .touchDown)
+        slider.value = 90
+        slider.sendActions(for: .valueChanged)
+        #expect(slider.accessibilityValue == "1:30 of 2:38")
+        #expect(player.currentPlaybackTime == 58)
+        slider.sendActions(for: .touchUpOutside)
+        #expect(player.currentPlaybackTime == 90)
+        slider.sendActions(for: .touchDown)
+        slider.value = 47
+        slider.sendActions(for: .valueChanged)
+        slider.sendActions(for: .touchCancel)
+        #expect(slider.value == 90)
+        #expect(player.currentPlaybackTime == 90)
+        slider.value = 3
+        slider.sendActions(for: .valueChanged)
+        #expect(player.currentPlaybackTime == 3)
+        #expect(slider.accessibilityValue == "0:03 of 2:38")
+        rewind.sendActions(for: .touchUpInside)
+        #expect(player.currentPlaybackTime == 0)
+        play.sendActions(for: .touchUpInside)
+        player.currentPlaybackTime = 9.5
+        panel.finishPreview()
+        #expect(player.playbackState == .paused)
+        #expect(player.currentPlaybackTime == 9.5)
+        #expect(Current.musicSyncSubject.value == sync)
+    }
+
+    @Test("An untouched song keeps playing and a stale drag cannot seek a new track")
+    @MainActor
+    func musicTrackChange() throws {
+        let player = PreviewPlayer()
+        player.play()
+        let panel = MusicPlaybackView(keyboardHeight: 347, player: player)
+        panel.configure(artwork: nil, title: "Song", artist: nil, position: 63, duration: 158)
+        let slider = try #require(panel.descendant(UISlider.self))
+        slider.sendActions(for: .touchDown)
+        slider.value = 14
+        slider.sendActions(for: .valueChanged)
+        player.currentPlaybackTime = 1
+        panel.configure(artwork: nil, title: "Next", artist: nil, position: 1, duration: 100)
+        slider.sendActions(for: .touchUpInside)
+        #expect(player.currentPlaybackTime == 1)
+        #expect(slider.value == 1)
+        panel.configure(artwork: nil, title: "Live", artist: nil, position: .nan, duration: .infinity)
+        #expect(slider.superview?.isHidden == true)
+        #expect(panel.descendant(UIButton.self, label: "Rewind 5 seconds")?.isEnabled == false)
+        panel.finishPreview()
+        #expect(player.playbackState == .playing)
+    }
+
+    @Test("Closing the editor highlights only attached edits, and clearing them restores monochrome")
+    @MainActor
+    func attachmentColors() async throws {
+        let previousMode = Current.editingSubject.value
+        let previousSync = Current.musicSyncSubject.value
+        defer {
+            Current.editingSubject.send(previousMode)
+            Current.musicSyncSubject.send(previousSync)
+        }
+        Current.editingSubject.send(.keyboard)
+        let overlay = CameraOverlayView()
+        let text = try #require(overlay.descendant(TextOverlayView.self))
+        let caption = try #require(overlay.descendant(UIButton.self, label: "Text"))
+        let music = try #require(overlay.descendant(UIButton.self, label: "Music Sync"))
+        let draw = try #require(overlay.descendant(UIButton.self, label: "Draw"))
+        text.text = "Hey"
+        Current.musicSyncSubject.send(true)
+        Current.editingSubject.send(.none)
+        var deadline = ContinuousClock.now + .seconds(10)
+        while (!caption.isSelected || !music.isSelected), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(caption.tintColor == CameraEditorTool.text.color)
+        #expect(music.tintColor == .systemRed)
+        #expect(!draw.isSelected && draw.tintColor == .label)
+        overlay.clearEdits()
+        #expect(!caption.isSelected && caption.tintColor == .label)
+        #expect(music.isSelected)
+        Current.musicSyncSubject.send(false)
+        deadline = ContinuousClock.now + .seconds(10)
+        while music.isSelected, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(music.tintColor == .label)
+    }
+
+    @Test("Flipping during recording preserves the active capture")
+    @MainActor
+    func flipDuringRecording() throws {
+        let overlay = CameraOverlayView()
+        let preview = try #require(overlay.descendant(UIView.self, label: "Camera preview"))
+        let flip = try #require(preview.accessibilityCustomActions?.first { $0.name == "Flip camera" })
+        let start = Current.activeCameraSubject.value
+        let action = Current.mediaActionSubject.value
+        defer {
+            Current.activeCameraSubject.send(start)
+            Current.mediaActionSubject.send(action)
+        }
+        Current.mediaActionSubject.send(.captureVideoStart)
+        #expect(flip.actionHandler?(flip) == true)
+        #expect(Current.activeCameraSubject.value != start)
+        #expect(Current.mediaActionSubject.value == .captureVideoStart)
+        #expect(flip.actionHandler?(flip) == true)
+        #expect(Current.activeCameraSubject.value == start)
+    }
+
+    @Test("The live preview stays full-size during the hardware switch")
+    @MainActor
+    func blurOnlyFlip() async throws {
+        let preview = CameraPreviewView(session: AVCaptureSession())
+        var switched = false
+        preview.animateCameraFlip(reduceMotion: false) {
+            #expect(preview.isFlipBlurVisible)
+            #expect(CATransform3DIsIdentity(preview.previewLayerTransform))
+            switched = true
+        }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !switched, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(switched)
+    }
+
+    @Test("Rapidly interrupted camera flips settle cleanly at identity with blur hidden")
+    @MainActor
+    func rapidInterruptedFlipsSettleCleanly() async throws {
+        let preview = CameraPreviewView(session: AVCaptureSession())
+        preview.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        preview.layoutIfNeeded()
+
+        let completedSwitches = Mutex<[AVCaptureDevice.Position]>([])
+        preview.animateCameraFlip(reduceMotion: false) {
+            try? await Task.sleep(for: .milliseconds(30))
+            completedSwitches.withLock { $0.append(.front) }
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        preview.animateCameraFlip(reduceMotion: false) {
+            try? await Task.sleep(for: .milliseconds(20))
+            completedSwitches.withLock { $0.append(.back) }
+        }
+
+        // Wait for the second flip to finish its reveal phase cleanly under parallel test load.
+        let deadline = ContinuousClock.now + .seconds(10)
+        while preview.isFlipBlurVisible || !CATransform3DEqualToTransform(preview.previewLayerTransform, CATransform3DIdentity) || completedSwitches.withLock({ $0.last }) != .back {
+            if ContinuousClock.now >= deadline { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(completedSwitches.withLock { $0.last } == .back)
+        #expect(!preview.isFlipBlurVisible)
+        #expect(CATransform3DEqualToTransform(preview.previewLayerTransform, CATransform3DIdentity))
+    }
+
+    @Test("Reduced motion camera flip keeps transform at identity and clears blur")
+    @MainActor
+    func reducedMotionFlipKeepsIdentityTransform() async throws {
+        let preview = CameraPreviewView(session: AVCaptureSession())
+        preview.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        preview.layoutIfNeeded()
+
+        let didSwitch = Mutex(false)
+        preview.animateCameraFlip(reduceMotion: true) {
+            try? await Task.sleep(for: .milliseconds(20))
+            didSwitch.withLock { $0 = true }
+        }
+
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !didSwitch.withLock({ $0 }) || preview.isFlipBlurVisible {
+            if ContinuousClock.now >= deadline { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(didSwitch.withLock { $0 })
+        #expect(!preview.isFlipBlurVisible)
+        #expect(CATransform3DEqualToTransform(preview.previewLayerTransform, CATransform3DIdentity))
+    }
+
+    @Test("The glass fades in once, then only the unread digits transition")
+    @MainActor
+    func unreadArrivals() throws {
+        let button = UnreadTapsButton(frame: .zero)
+        let spinner = UnreadTapsButton.makeLoadingIndicator()
+        #expect(spinner.isAnimating)
+        #expect(spinner.color == UIColor.systemRed)
+        #expect(spinner.color == button.configuration?.baseBackgroundColor)
+
+        button.update(count: 1, reduceMotion: false)
+        let entry = try #require(button.layer.animation(forKey: "arrival") as? CABasicAnimation)
+        #expect(entry.keyPath == "opacity")
+        #expect(button.accessibilityValue == "1")
+        #expect(button.intrinsicContentSize == CGSize(width: 44, height: 44))
+        #expect(button.layer.shadowOpacity == 0)
+        #expect(button.transform == .identity)
+        let digits = try #require(button.subviews.first { $0 is UIContentView })
+        #expect(!digits.isUserInteractionEnabled)
+        #expect(digits.accessibilityElementsHidden)
+
+        button.layer.removeAnimation(forKey: "arrival")
+        for count in [2, 3, 9, 10, 11, 11, 9, 100] {
+            button.update(count: count, reduceMotion: false)
+            #expect(button.accessibilityValue == String(count))
+            #expect(button.layer.animation(forKey: "arrival") == nil)
+            #expect(digits.superview === button)
+        }
+        #expect(button.intrinsicContentSize.width > 44)
+
+        button.update(count: 101, reduceMotion: true)
+        let fade = try #require(digits.layer.animation(forKey: "arrival") as? CABasicAnimation)
+        #expect(fade.keyPath == "opacity")
+        #expect(button.layer.animation(forKey: "arrival") == nil)
+        digits.layer.removeAnimation(forKey: "arrival")
+        button.update(count: 101, reduceMotion: true)
+        button.update(count: 1, reduceMotion: true)
+        #expect(digits.layer.animation(forKey: "arrival") == nil)
+        button.update(count: 0)
+        button.update(count: 1, reduceMotion: true)
+        #expect(button.layer.animation(forKey: "arrival") != nil)
+        #expect(button.intrinsicContentSize == CGSize(width: 44, height: 44))
+    }
+
+    @Test("The unread button stays tappable and keeps its glass during rapid arrivals and refreshes")
+    @MainActor
+    func unreadBar() throws {
+        let camera = CameraViewController()
+        let navigation = camera.navigationItem
+        camera.updateInbox(.fetching)
+        #expect(navigation.rightBarButtonItem?.customView is UIActivityIndicatorView)
+        let urls = (0..<100).map { URL(filePath: "/test-\($0).mov") }
+        camera.updateInbox(.completedFetching([urls[0]]))
+        let item = try #require(navigation.rightBarButtonItem)
+        let slot = try #require(item.customView as? UIStackView)
+        let button = try #require(slot.arrangedSubviews.first as? UnreadTapsButton)
+        #expect(item.hidesSharedBackground)
+        for count in [2, 8, 9, 10, 11, 99, 100, 2] {
+            camera.updateInbox(.fetching)
+            camera.updateInbox(.completedFetching(Array(urls.prefix(count))))
+            #expect(navigation.rightBarButtonItem === item)
+            #expect(button.accessibilityValue == String(count))
+            slot.frame.size = slot.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+            slot.layoutIfNeeded()
+            #expect(button.bounds.size == button.intrinsicContentSize)
+            #expect(button.hitTest(CGPoint(x: 22, y: 22), with: nil) === button)
+        }
+        camera.updateInbox(.completedFetching([]))
+        #expect(navigation.rightBarButtonItem == nil)
+        camera.updateInbox(.completedFetching([urls[99]]))
+        #expect(button.accessibilityValue == "1")
+        #expect(button.layer.animation(forKey: "arrival") != nil)
+    }
+
+    @Test("Music and Draw use the same keyboard height and follow keyboard resizing")
+    @MainActor
+    func editorModeHeight() {
+        let panel = MusicPlaybackView(keyboardHeight: 347)
+        #expect(panel.bounds.height == 347)
+        let air = CGSize(width: 420, height: 912)
+        let pro = CGSize(width: 402, height: 874)
+        let measured = CGSize(width: 420, height: 368)
+        #expect(CameraEditorBar.panelHeight(in: air, measuredKeyboard: nil) == 347)
+        #expect(CameraEditorBar.panelHeight(in: pro, measuredKeyboard: nil) == 328)
+        #expect(CameraEditorBar.panelHeight(in: air, measuredKeyboard: measured) == 368)
+        #expect(CameraEditorBar.panelHeight(in: pro, measuredKeyboard: measured) == 328)
+
+        let parent = UIView(frame: CGRect(x: 0, y: 0, width: 420, height: 912))
+        let bar = CameraEditorBar { Current.editingSubject.send($0) }
+        parent.addSubview(bar)
+        let aboveKeyboard = bar.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -357)
+        aboveKeyboard.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            bar.centerXAnchor.constraint(equalTo: parent.centerXAnchor),
+            bar.widthAnchor.constraint(equalToConstant: 388),
+            bar.heightAnchor.constraint(equalToConstant: 44),
+            aboveKeyboard,
+        ])
+        func layout(_ mode: EditState, keyboardHeight: CGFloat) {
+            bar.show(mode)
+            aboveKeyboard.constant = -keyboardHeight - 10
+            // This detached host has no window to schedule a layout pass.
+            parent.setNeedsLayout()
+            parent.layoutIfNeeded()
+        }
+        layout(.keyboard, keyboardHeight: 347)
+        let reference = bar.frame
+        #expect(reference.maxY == 555)
+        layout(.drawing, keyboardHeight: 347)
+        #expect(bar.frame == reference)
+        layout(.music, keyboardHeight: 347)
+        #expect(bar.frame == reference)
+        layout(.drawing, keyboardHeight: 381)
+        #expect(bar.frame.maxY == 521)
+        layout(.keyboard, keyboardHeight: 381)
+        #expect(bar.frame.maxY == 521)
+    }
+
+    @Test("Sensors aligns with the Draw, Music and Text row and editor symbols stay white",
+          arguments: [320, 375, 402, 420])
+    @MainActor
+    func cameraTools(width: Int) throws {
+        // Other suites exercise the shared music provider. Start with all
+        // three tools inactive for this synchronous layout check.
+        let originalSync = Current.musicSyncSubject.value
+        defer { Current.musicSyncSubject.send(originalSync) }
+        Current.musicSyncSubject.send(false)
+        let overlay = CameraOverlayView()
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: CGFloat(width), height: 540))
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: host.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+        ])
+        host.layoutIfNeeded()
+        #expect(overlay.bounds.width == CGFloat(width))
+        let bar = CameraEditorBar { Current.editingSubject.send($0) }
+        let selector = try #require(bar.descendant(UISegmentedControl.self))
+        let sensors = try #require(overlay.descendant(UIButton.self, label: "Sensors"))
+        #expect(sensors.currentImage == UIImage(systemName: "dot.radiowaves.left.and.right"))
+        for oldLabel in ["Include motion activity", "Include local weather", "Include location", "Keep edits between sends"] {
+            #expect(overlay.descendant(UIButton.self, label: oldLabel) == nil)
+        }
+        let previous = Current.editingSubject.value
+        defer { Current.editingSubject.send(previous) }
+        let left = sensors.convert(sensors.bounds, to: overlay)
+        #expect(left.minX == 12)
+        #expect(left.maxY == overlay.bounds.maxY - 12)
+        let tools = try ["Draw", "Music Sync", "Text"].map { name in
+            try #require(overlay.descendant(UIButton.self, label: name))
+        }
+        for control in [sensors] + tools {
+            let configuration = try #require(control.configuration)
+            let glass = try #require(configuration.background.customView as? UIVisualEffectView)
+            #expect(glass.effect is UIGlassEffect)
+            #expect(glass.bounds.size == CGSize(width: 40, height: 40))
+            #expect(control.bounds.size == CGSize(width: 48, height: 48))
+            #expect(!glass.isUserInteractionEnabled)
+            #expect(control.layer.shadowOpacity == 0)
+        }
+        var previousRight = left.maxX
+        for tool in tools {
+            let frame = tool.convert(tool.bounds, to: overlay)
+            #expect(frame.minX >= previousRight + 16)
+            #expect(frame.midY == left.midY)
+            previousRight = frame.maxX
+        }
+        #expect(previousRight == overlay.bounds.maxX - 12)
+
+        let modes: [EditState] = [.drawing, .music, .keyboard]
+        for (index, name) in ["Draw", "Music Sync", "Text"].enumerated() {
+            let button = try #require(overlay.descendant(UIButton.self, label: name))
+            #expect(button.tintColor == .label)
+            bar.show(modes[index])
+            for segment in modes.indices {
+                let icon = try #require(selector.imageForSegment(at: segment))
+                let symbol = CameraEditorTool.all[segment].symbol
+                let white = UIImage(systemName: symbol)?.withTintColor(.white, renderingMode: .alwaysOriginal)
+                #expect(icon.renderingMode == .alwaysOriginal)
+                #expect(icon == white)
+            }
+            #expect(selector.selectedSegmentIndex == index)
+            selector.sendActions(for: .valueChanged)
+            #expect(Current.editingSubject.value == modes[index])
+        }
+    }
+
+    // Wait for the camera’s Combine subscriptions scheduled on the main queue.
+    @MainActor
+    private func flushCameraUpdates() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    @Test("Group page dots stay free of a toolbar bezel and follow taps and swipes")
+    @MainActor
+    func groupPageDots() async throws {
+        let previous = Current.cloudKitGroupsSubject.value
+        defer { Current.cloudKitGroupsSubject.send(previous) }
+        Current.cloudKitGroupsSubject.send([CKRecord(recordType: .group)])
+        let camera = CameraViewController()
+        camera.loadViewIfNeeded()
+        camera.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        camera.view.layoutIfNeeded()
+        let dots = camera.contactPageControl
+        let item = try #require(camera.toolbarItems?.first { $0.customView === dots })
+        let grid = try #require(camera.view.descendant(ContactsCollectionView.self))
+        await flushCameraUpdates()
+        #expect(dots.numberOfPages == 1)
+        #expect(!dots.isHidden)
+        #expect(dots.backgroundStyle == .automatic)
+        #expect(item.hidesSharedBackground)
+
+        Current.cloudKitGroupsSubject.send((0..<17).map { _ in CKRecord(recordType: .group) })
+        await flushCameraUpdates()
+        grid.layoutIfNeeded()
+        #expect(dots.numberOfPages == 3)
+        #expect(item.hidesSharedBackground)
+        dots.currentPage = 2
+        dots.sendActions(for: .valueChanged)
+        let scrollDeadline = ContinuousClock.now + .seconds(10)
+        while abs(grid.contentOffset.x - grid.bounds.width * 2) >= 1, ContinuousClock.now < scrollDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(abs(grid.contentOffset.x - grid.bounds.width * 2) < 1)
+        grid.contentOffset.x = grid.bounds.width
+        camera.scrollViewDidEndDecelerating(grid)
+        #expect(dots.currentPage == 1)
+        grid.isScrollEnabled = false
+        dots.currentPage = 0
+        dots.sendActions(for: .valueChanged)
+        #expect(dots.currentPage == 1)
+        #expect(grid.contentOffset.x == grid.bounds.width)
+    }
+
+    @Test("Camera glass leaves the space between controls, the editor and the watermark clear")
+    @MainActor
+    func cameraControlContrast() async throws {
+        let previous = Current.editingSubject.value
+        defer { Current.editingSubject.send(previous) }
+        Current.editingSubject.send(.none)
+        let overlay = CameraOverlayView()
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        overlay.sensors.configure(groups: [CKRecord(recordType: "Group")], account: UUID().uuidString)
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.widthAnchor.constraint(equalTo: host.widthAnchor),
+            overlay.heightAnchor.constraint(equalTo: host.heightAnchor),
+            overlay.centerXAnchor.constraint(equalTo: host.centerXAnchor),
+            overlay.centerYAnchor.constraint(equalTo: host.centerYAnchor)
+        ])
+        host.layoutIfNeeded()
+        let buttons = try ["Sensors", "Draw", "Music Sync", "Text"].map { label in
+            try #require(overlay.descendant(UIButton.self, label: label))
+        }
+        let frames = buttons.map { $0.convert($0.bounds, to: overlay) }
+        for (button, frame) in zip(buttons, frames) {
+            #expect(overlay.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil) === button)
+        }
+        #expect(overlay.captureWatermarkImage() == nil)
+
+        // Sample the white preview outside the glass and between adjacent buttons.
+        func brightness(_ x: CGFloat, _ y: CGFloat) throws -> UInt8 {
+            let pixel = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                                               bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            pixel.setFillColor(UIColor.white.cgColor)
+            pixel.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+            pixel.translateBy(x: -x, y: -y)
+            overlay.layer.render(in: pixel)
+            let data = try #require(pixel.data)
+            return data.load(as: UInt8.self)
+        }
+
+        for (left, right) in zip(frames, frames.dropFirst()) {
+            #expect(try brightness((left.maxX + right.minX) / 2, left.midY) == 255)
+        }
+        for frame in frames {
+            #expect(try brightness(frame.midX, frame.minY - 8) == 255)
+        }
+        Current.editingSubject.send(.drawing)
+        await flushCameraUpdates()
+        for frame in frames {
+            #expect(try brightness(frame.midX, frame.midY) == 255)
+        }
+    }
+
+    @Test("Camera zoom presets stay accessible without a visible zoom control")
+    @MainActor
+    func zoomWithoutReadout() throws {
+        let overlay = CameraOverlayView()
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        host.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: host.topAnchor),
+            overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
+        host.layoutIfNeeded()
+
+        #expect(overlay.descendant(UIButton.self, label: "Camera zoom") == nil)
+        #expect(overlay.descendant(UIButton.self, label: "Flip camera") == nil)
+        let gestures = overlay.gestureRecognizers?.compactMap { $0 as? UITapGestureRecognizer }
+        #expect(gestures?.contains { $0.numberOfTapsRequired == 2 && $0.isEnabled } == true)
+        let preview = try #require(overlay.descendant(UIView.self, label: "Camera preview"))
+        #expect(preview.accessibilityCustomActions?.contains { $0.name == "Cycle camera zoom" } == true)
+        #expect(overlay.captureWatermarkImage() == nil)
+    }
+}

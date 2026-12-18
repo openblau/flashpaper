@@ -20,6 +20,7 @@ import com.joeblau.flashpaper.core.model.PairedContacts
 import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
+import com.joeblau.flashpaper.core.model.PhoneRoster
 import com.joeblau.flashpaper.feature.groups.GroupEditorScreen
 import com.joeblau.flashpaper.feature.groups.MyGroupsScreen
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -71,7 +72,7 @@ class GroupMembershipTest {
     fun editorShowsTheExistingLinkWithoutRegeneratingIt() {
         val url = "https://flashpaper.app/invite/existing_123"
         openEditor(groups.groups.value.first().copy(shareUrl = url))
-        compose.onNodeWithText(url).assertIsDisplayed()
+        compose.onNodeWithText(url).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Create Invite Link").assertDoesNotExist()
         compose.runOnIdle { assertEquals(emptyList<String>(), groups.linkRequests) }
     }
@@ -147,6 +148,31 @@ class GroupMembershipTest {
     }
 
     @Test
+    fun joinedGroupUpdatesOpenSheetWhenOwnerSharesAndRemovesMembers() {
+        val joined = PhoneMembership("group", "Content", "sam", false, 1, State.MEMBER, viaLink = true)
+        phones.rows = listOf(joined)
+        openGroups()
+        compose.onNodeWithText("Manage").performClick()
+        compose.onNodeWithText("Owner · Sam").assertIsDisplayed()
+        val people = listOf(GroupMember("owner", "Alex", isOwner = true), GroupMember("member", "Doodle"))
+        compose.runOnIdle {
+            phones.snapshots[joined] = PhoneRoster(true, people)
+            phones.groupChanges.value++
+        }
+        compose.onNodeWithText("Alex").assertIsDisplayed()
+        compose.onNodeWithText("Doodle").assertIsDisplayed()
+        compose.onNodeWithText("You · Member").assertIsDisplayed()
+        compose.onNodeWithText("Owner · Sam").assertDoesNotExist()
+        compose.onNodeWithText("June").assertDoesNotExist()
+        compose.runOnIdle {
+            phones.snapshots[joined] = PhoneRoster(true, people.take(1))
+            phones.groupChanges.value++
+        }
+        compose.onNodeWithText("Doodle").assertDoesNotExist()
+        compose.onNodeWithText("Alex").assertIsDisplayed()
+    }
+
+    @Test
     fun joinedGroupOpensOnlyItsOwnMembership() {
         phones.rows = listOf(
             PhoneMembership("same-id", "Road trip", "sam", false, 1, State.MEMBER),
@@ -202,6 +228,8 @@ class GroupMembershipTest {
         )
         override suspend fun createPhoneLink(group: FlashGroup) = "https://flashpaper-app.web.app/join/#sample"
         override suspend fun contacts() = PairedContacts(mapOf("sam" to "Sam", "june" to "June"))
+        val snapshots = mutableMapOf<PhoneMembership, PhoneRoster>()
+        override suspend fun phoneRoster(row: PhoneMembership) = snapshots[row]
         override suspend fun memberships() = rows
         override suspend fun invitePhone(group: FlashGroup, peer: String) {
             rows = rows + PhoneMembership(group.id, group.name, peer, true, 4, State.INVITED)

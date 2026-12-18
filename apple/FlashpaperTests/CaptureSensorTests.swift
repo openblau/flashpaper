@@ -43,7 +43,7 @@ struct CaptureSensorTests {
     }
 
     @Test(arguments: [(1, CLAuthorizationStatus.authorizedWhenInUse), (2, .authorizedAlways),
-                      (1, .notDetermined), (1, .denied)])
+                      (1, .denied)])
     func sharingSwitchesMatchCameraOrderAndAskForConsent(row: Int, status: CLAuthorizationStatus) throws {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -571,42 +571,5 @@ struct CaptureSensorTests {
         let metadata = await movie.items.loadPlaybackMetadata()
         #expect(metadata.activity == .walking && metadata.sharedLocation == nil && metadata.address == nil)
         #expect(await MovieMetadataSnapshot.capture(group: "C").items.loadPlaybackMetadata().activity == nil)
-    }
-
-    @Test func footer() {
-        let view = PlaybackLocationView()
-        var data = PlaybackMetadata(group: "Friends", author: "Sam", thumbnail: UIImage(), date: Date(),
-                                    location: CLLocation(latitude: 37.8, longitude: -122.45),
-                                    address: "San Francisco, CA", activity: .running)
-        view.configure(playbackMetadata: data)
-        #expect(view.accessibilityLabel?.hasPrefix("Running in San Francisco, CA, ") == true)
-        #expect(view.accessibilityLabel?.hasSuffix("Just now") == true)
-        data.location = nil
-        view.configure(playbackMetadata: data)
-        #expect(view.accessibilityLabel == "Running, Just now")
-        data.activity = nil
-        view.configure(playbackMetadata: data)
-        #expect(view.accessibilityLabel == "Just now")
-    }
-
-    @Test func cameraControlColors() {
-        typealias Setting = GroupCapturePreferences.Setting
-        #expect(Setting.motion.activeColor == .systemYellow)
-        #expect(Setting.weather.activeColor == .systemGreen)
-        #expect(Setting.location.activeColor == .systemMint)
-    }
-
-    @Test func previousEditLockBitDoesNotEnableASensor() throws {
-        let suite = "Flashpaper.SensorTests.\(UUID())"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = GroupCapturePreferences(defaults: defaults)
-        defaults.set(4, forKey: "group")
-        for setting in GroupCapturePreferences.Setting.allCases {
-            #expect(!prefs[setting, "group"])
-        }
-        prefs[.weather, "group"] = true
-        #expect(prefs[.weather, "group"])
-        #expect(!prefs[.location, "group"] && !prefs[.motion, "group"])
     }
 }

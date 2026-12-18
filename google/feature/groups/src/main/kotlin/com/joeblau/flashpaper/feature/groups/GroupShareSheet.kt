@@ -615,7 +615,7 @@ private fun MemberOptions(
 }
 
 @Composable
-private fun ParticipantRow(
+internal fun ParticipantRow(
     member: GroupMember,
     isSelf: Boolean,
     isPairedPhone: Boolean,

@@ -4,7 +4,9 @@ import android.content.Context
 import com.google.firebase.auth.FirebaseAuth
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
+import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.senderDisplayName
 import com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER
 import java.io.File
 import java.nio.ByteBuffer
@@ -13,6 +15,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.tasks.await
 import okhttp3.*
@@ -30,6 +35,20 @@ internal data class MediaFrame(
     fun matches(row: PhoneMembership, inbound: Boolean) = row.group == group && row.generation == generation &&
         row.state == MEMBER && (row.owned == toOwner) == inbound
 
+    // FPP1 uses an unmatched ACK for discovery. Older apps ignore it. Only a
+    // requester that knows this protocol can receive a standalone profile frame.
+    val isProfileRequest get() = type == ACK && id == PROFILE_ID && size == 1 && offset == 0
+
+    val isRoster get() = type == ROSTER && id == PROFILE_ID && offset == 0 && size <= CHUNK && !toOwner
+
+    fun profileResponse(displayName: String?, jpeg: ByteArray?, now: Long): ByteArray {
+        require(isProfileRequest)
+        val name = FlashPreview.from(displayName, 1).sender.senderDisplayName().orEmpty().encodeToByteArray()
+        val photo = jpeg?.takeIf { it.size <= 32_768 } ?: byteArrayOf()
+        val body = byteArrayOf(name.size.toByte()) + name + photo
+        return copy(type = 6, toOwner = !toOwner, sent = now, size = body.size).encode(body)
+    }
+
     fun forwardingTargets(sender: PhoneMembership, members: List<PhoneMembership>): List<PhoneMembership> {
         if (!sender.owned || !matches(sender, true)) return emptyList()
         return members.filter {
@@ -46,7 +65,9 @@ internal data class MediaFrame(
     }
 
     companion object {
+        private val PROFILE_ID = UUID.fromString("46505031-0000-0000-0000-000000000000")
         const val ACK = 5
+        const val ROSTER = 7
         const val HEADER = 58
         const val CHUNK = 131072
         const val MAX = 64 * 1024 * 1024
@@ -61,7 +82,7 @@ internal data class MediaFrame(
             val generation = buf.long
             val owner = buf.get().toInt()
             val frame = MediaFrame(type, group, generation, owner == 1, UUID(buf.long, buf.long), buf.long, buf.int, buf.int)
-            require(type in 1..ACK && owner in 0..1 && frame.sent in now - DAY..now + 300000)
+            require((type in 1..ACK || frame.isRoster) && owner in 0..1 && frame.sent in now - DAY..now + 300000)
             require(frame.size in 1..MAX && frame.offset in 0 until frame.size && frame.offset % CHUNK == 0)
             require(buf.remaining() == if (type == ACK) 0 else frame.end - frame.offset)
             return frame
@@ -70,7 +91,7 @@ internal data class MediaFrame(
 }
 
 internal class PhoneMedia(
-    context: Context,
+    private val context: Context,
     private val scope: CoroutineScope,
     private val push: PeerPush,
     private val uid: () -> String?,
@@ -164,7 +185,30 @@ internal class PhoneMedia(
         Unit
     }
 
-    private suspend fun connect(user: String, peer: String, channel: PeerChannel) {
+    // A live connection can predate both join confirmation and a profile edit.
+    // Watch the exact invited generation and recheck it after loading the image.
+    private suspend fun sendProfileUpdates(
+        user: String, peer: String, channel: PeerChannel, socket: WebSocket, request: MediaFrame,
+    ) {
+        suspend fun authorized() = user == uid() && push.memberships().any {
+            it.peer == peer && request.matches(it, inbound = true)
+        }
+        push.authState.combine(push.groupChanges) { state, _ ->
+            (state as? AuthState.SignedIn)?.takeIf {
+                !it.needsProfileSetup && it.user.uid == user && authorized()
+            }?.user
+        }.distinctUntilChanged().collectLatest { profile ->
+            if (profile == null) return@collectLatest
+            val photo = runCatching { profile.profileJPEG(context) }.getOrNull()
+            currentCoroutineContext().ensureActive()
+            val bytes = request.profileResponse(profile.displayName, photo, System.currentTimeMillis())
+            if (authorized()) {
+                socket.send(PublicKeyCryptography.sealSymmetric(bytes, channel.mediaSend).toByteString())
+            }
+        }
+    }
+
+    private suspend fun connect(user: String, peer: String, channel: PeerChannel) = coroutineScope {
         val account = requireNotNull(FirebaseAuth.getInstance().currentUser)
         require(account.uid == user)
         val token = requireNotNull(account.getIdToken(false).await().token)
@@ -203,6 +247,11 @@ internal class PhoneMedia(
                 revision = current
             }
             return roster
+        }
+        val profiles = mutableMapOf<Pair<String, Boolean>, Job>()
+        fun stopProfiles() {
+            profiles.values.forEach { it.cancel() }
+            profiles.clear()
         }
         val receipts = history.getStringSet(channel.incoming, emptySet()).orEmpty().toMutableSet()
         try {
@@ -270,6 +319,7 @@ internal class PhoneMedia(
 
                 when (val data = event) {
                     "ready", "wait" -> {
+                        stopProfiles()
                         ready = data == "ready"
                         checkOutbound = ready
                         pending = null
@@ -279,8 +329,27 @@ internal class PhoneMedia(
                     }
                     is ByteString -> {
                         val plain = PublicKeyCryptography.openSymmetric(data.toByteArray(), channel.mediaReceive)
+                        if (plain.firstOrNull()?.toInt() == MediaFrame.ROSTER) {
+                            val frame = runCatching { MediaFrame.decode(plain) }.getOrNull() ?: continue
+                            if (!ready || profiles[frame.group to false]?.isActive != true) continue
+                            val owner = members().singleOrNull { it.peer == peer && frame.matches(it, true) } ?: continue
+                            push.storeRoster(user, owner, frame.sent, plain.copyOfRange(MediaFrame.HEADER, plain.size))
+                            continue
+                        }
                         val frame = MediaFrame.decode(plain)
-                        if (frame.type == MediaFrame.ACK) {
+                        if (frame.isProfileRequest) {
+                            if (!ready || members().none {
+                                it.peer == peer && it.group == frame.group && it.generation == frame.generation &&
+                                    it.owned == frame.toOwner && (it.state == MEMBER || it.state == PhoneMembership.State.JOINING)
+                            }) continue
+                            val key = frame.group to frame.toOwner
+                            profiles.remove(key)?.cancel()
+                            profiles[key] = launch {
+                                try { sendProfileUpdates(user, peer, channel, socket, frame) }
+                                catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { FirebaseRuntime.safeLogWarn("PeerMedia", "Profile deferred") }
+                            }
+                        } else if (frame.type == MediaFrame.ACK) {
                             val sent = pending ?: continue
                             if (frame != sent.ack) continue
                             if (sent.end == sent.size) {
@@ -327,6 +396,7 @@ internal class PhoneMedia(
                 }
             }
         } finally {
+            stopProfiles()
             outboundSignals.remove(channel.incoming, outboundSignal)
             outboundSignal.close()
             partial.delete()

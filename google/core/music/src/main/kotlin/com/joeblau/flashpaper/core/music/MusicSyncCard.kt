@@ -296,6 +296,7 @@ fun MusicSyncCard(
     haptics: HapticsEngine? = null,
     modifier: Modifier = Modifier,
     playbackPositionMsFlow: StateFlow<Long>? = uiState.playbackPositionFlow,
+    onChooseAudioFile: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val playback = uiState.playbackState
@@ -413,14 +414,19 @@ fun MusicSyncCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (isSpotify && playback.spotifyConnected) {
+                    if (track != null || (isSpotify && playback.spotifyConnected)) {
                         Text(
-                            text = "Connected",
+                            text = when {
+                                track == null -> "Connected"
+                                isSpotify && playback.spotifyConnected -> "Connected · Link only"
+                                track.externalUrl.isNullOrBlank() -> "Song details only"
+                                else -> "Song link only"
+                            },
                             color = Color.White.copy(alpha = 0.90f),
                             fontSize = 12.sp,
                             maxLines = 1,
                             modifier = Modifier.semantics {
-                                contentDescription = "Spotify connected"
+                                if (isSpotify && playback.spotifyConnected) contentDescription = "Spotify connected"
                             },
                         )
                     }
@@ -446,6 +452,16 @@ fun MusicSyncCard(
                         expanded = optionsMenuExpanded,
                         onDismissRequest = { optionsMenuExpanded = false },
                     ) {
+                        if (onChooseAudioFile != null) {
+                            DropdownMenuItem(
+                                text = { Text("Add Audio File") },
+                                leadingIcon = { Icon(Icons.Rounded.MusicNote, contentDescription = null) },
+                                onClick = {
+                                    optionsMenuExpanded = false
+                                    onChooseAudioFile()
+                                },
+                            )
+                        }
                         if (uiState.isPinnedLink || (isSpotify && playback.spotifyConnected) ||
                             (!isSpotify && uiState.hasActiveLiveSession)
                         ) {

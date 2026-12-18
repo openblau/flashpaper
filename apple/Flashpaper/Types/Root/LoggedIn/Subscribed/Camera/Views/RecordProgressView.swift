@@ -29,7 +29,7 @@ final class RecordProgressView: RecordingMeter {
                     self.pressedAt = time
                 case .captureVideoStart:
                     let now = CMClock.hostTimeClock.time
-                    let syncsMusic = MusicProvider.syncsAppleMusic && MPMusicPlayerController.systemMusicPlayer.nowPlayingItem != nil
+                    let syncsMusic = MusicProvider.syncsAppleMusic && MPMusicPlayerController.systemMusicPlayer.nowPlayingItem?.exportableMusicURL != nil
                     let anchor = syncsMusic ? now : (self.pressedAt ?? now)
                     let deadline = anchor + MovieRecording.maximumDuration
                     let remaining = max(0, (deadline - now).seconds)

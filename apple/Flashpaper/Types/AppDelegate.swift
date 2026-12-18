@@ -14,21 +14,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        bootstrap()
-
-        // Restore cached user account
-        if let data = UserDefaults.standard.data(forKey: Constant.userAccount),
-           let record = try? CKRecord.unarchive(data: data) {
-            Current.cloudKitUserSubject.send(record)
-        }
-
-        // Notifications
-        if !ProcessInfo.processInfo.isRunningUnitTests {
-            PeerPush.shared.configure()
-            UIApplication.shared.registerForRemoteNotifications()
-            UNUserNotificationCenter.current().delegate = self
-        }
-
         // Local media directories
         do {
             try FileManager.default.createDirectory(at: URL.inboxURL, withIntermediateDirectories: true)
@@ -36,15 +21,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             try FileManager.default.createDirectory(at: URL.encryptedOutboxURL, withIntermediateDirectories: true)
         } catch {
             AppLogger.fileManager.error("Failed creating media directories: \(error.localizedDescription, privacy: .public)")
-        }
-
-        // Location
-        Current.locationManager.delegate = self
-        let locationStatus = Current.locationManager.authorizationStatus
-        Current.currentLocationAuthorizationSubject.send(locationStatus)
-        if locationStatus == .authorizedWhenInUse || locationStatus == .authorizedAlways {
-            Current.locationManager.startMonitoringSignificantLocationChanges()
-            Current.locationManager.requestLocation()
         }
 
         // Global appearance
@@ -55,6 +31,32 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         UIView.appearance(whenContainedInInstancesOf: [ProfileSetupViewController.self]).overrideUserInterfaceStyle = .unspecified
         UIView.appearance(whenContainedInInstancesOf: [PKCanvasView.self]).overrideUserInterfaceStyle = .light
         UIBarButtonItem.appearance().tintColor = .label
+
+        if ProcessInfo.processInfo.isRunningUnitTests {
+            return true
+        }
+
+        bootstrap()
+
+        // Restore cached user account
+        if let data = UserDefaults.standard.data(forKey: Constant.userAccount),
+           let record = try? CKRecord.unarchive(data: data) {
+            Current.cloudKitUserSubject.send(record)
+        }
+
+        // Notifications
+        PeerPush.shared.configure()
+        UIApplication.shared.registerForRemoteNotifications()
+        UNUserNotificationCenter.current().delegate = self
+
+        // Location
+        Current.locationManager.delegate = self
+        let locationStatus = Current.locationManager.authorizationStatus
+        Current.currentLocationAuthorizationSubject.send(locationStatus)
+        if locationStatus == .authorizedWhenInUse || locationStatus == .authorizedAlways {
+            Current.locationManager.startMonitoringSignificantLocationChanges()
+            Current.locationManager.requestLocation()
+        }
 
         return true
     }

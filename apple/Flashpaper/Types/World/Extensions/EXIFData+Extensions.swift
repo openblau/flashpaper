@@ -8,10 +8,44 @@ import ImageIO
 import MediaPlayer
 import UIKit
 
+/// Owns only the temporary copy returned by the document picker, never the original.
+nonisolated final class ImportedAudioFile: Sendable {
+    let url: URL
+    init(pickerCopy: URL) { url = pickerCopy }
+    deinit { try? FileManager.default.removeItem(at: url) }
+}
+
 /// Used only on the sender, never serialized into the tap's metadata.
 nonisolated struct MusicClip: Sendable {
     let url: URL
     let start: TimeInterval
+    // Retain the picker copy for the entire asynchronous export.
+    let importedFile: ImportedAudioFile?
+
+    init(url: URL, start: TimeInterval) {
+        self.url = url
+        self.start = start
+        importedFile = nil
+    }
+
+    init(file: ImportedAudioFile, start: TimeInterval) {
+        url = file.url
+        self.start = start
+        importedFile = file
+    }
+}
+
+extension MPMediaItem {
+    var exportableMusicURL: URL? {
+        guard !hasProtectedAsset else { return nil }
+        return assetURL
+    }
+
+    func musicClip(at position: TimeInterval) -> MusicClip? {
+        guard let url = exportableMusicURL, position.isFinite, position >= 0,
+              playbackDuration <= 0 || position < playbackDuration else { return nil }
+        return MusicClip(url: url, start: position)
+    }
 }
 
 nonisolated struct MusicMetadataSnapshot: Sendable {
@@ -221,8 +255,8 @@ nonisolated struct MovieMetadataSnapshot: Sendable {
     let weatherArea: WeatherArea?
 
     var syncsAppleMusic: Bool {
-        guard let music else { return false }
-        return music.songId?.hasPrefix("spotify:") != true
+        guard let clip = music?.clip else { return false }
+        return clip.importedFile == nil
     }
 
     var items: [AVMetadataItem] {
@@ -231,7 +265,8 @@ nonisolated struct MovieMetadataSnapshot: Sendable {
                                        weatherArea: weatherArea)
     }
 
-    @MainActor static func capture(group name: String?, sensors: CaptureSensors = CaptureSensors()) -> MovieMetadataSnapshot {
+    @MainActor static func capture(group name: String?, sensors: CaptureSensors = CaptureSensors(),
+                                   soundtrack: MusicClip? = nil) -> MovieMetadataSnapshot {
         let address = sensors.address
         let location = sensors.location
         let author = ProfileName.sender(Current.cloudKitUserSubject.value?[UserAliasKey.name] as? String)
@@ -239,7 +274,9 @@ nonisolated struct MovieMetadataSnapshot: Sendable {
         let avatarData = UserDefaults.standard.data(forKey: Constant.currentUserAvatar)
 
         var music: MusicMetadataSnapshot?
-        if Current.musicSyncSubject.value, let track = MusicProvider.attachedSpotify {
+        if let soundtrack {
+            music = MusicMetadataSnapshot(coverArtData: nil, title: nil, artist: nil, songId: nil, clip: soundtrack)
+        } else if Current.musicSyncSubject.value, let track = MusicProvider.attachedSpotify {
             music = track.metadata
         } else if MusicProvider.syncsAppleMusic,
            let nowPlaying = MPMusicPlayerController.systemMusicPlayer.nowPlayingItem {
@@ -249,12 +286,7 @@ nonisolated struct MovieMetadataSnapshot: Sendable {
                 artist: nowPlaying.artist ?? nowPlaying.albumArtist,
                 songId: String(nowPlaying.playbackStoreID)
             )
-            if !nowPlaying.hasProtectedAsset, let url = nowPlaying.assetURL {
-                let position = MPMusicPlayerController.systemMusicPlayer.currentPlaybackTime
-                if position.isFinite, position >= 0 {
-                    music?.clip = MusicClip(url: url, start: position)
-                }
-            }
+            music?.clip = nowPlaying.musicClip(at: MPMusicPlayerController.systemMusicPlayer.currentPlaybackTime)
         }
 
         return MovieMetadataSnapshot(

@@ -1,0 +1,114 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flashpaper · Groups walkthrough</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f4f6;color:#101319;font:16px/1.42 -apple-system,BlinkMacSystemFont,Arial,sans-serif}
+button{font:inherit;font-weight:600;cursor:pointer;color:inherit;background:none;border:0;border-radius:14px;padding:10px 15px;transition:background .15s}
+button:focus-visible{outline:3px solid #4498ff;outline-offset:3px}button:disabled{opacity:.35;cursor:default}button:not(:disabled):hover{filter:brightness(.92)}
+main{max-width:1140px;padding:25px 38px 20px;margin:auto}
+header,nav,.flex,.person,footer{display:flex;align-items:center;gap:12px}header,footer{justify-content:space-between}
+header{padding-bottom:20px;border-bottom:1px solid #d7d9df}header b{letter-spacing:-.7px;font-size:22px}
+.logo{background:#111319;width:35px;height:35px;border-radius:10px;display:grid;place-items:center;color:white}
+small,.tag,.label{font-size:12px;font-weight:650;letter-spacing:.04em;color:#68707d}
+section{display:grid;grid-template-columns:minmax(255px,1fr) minmax(0,2.15fr);gap:46px;align-items:center;margin:24px 0}
+h1{font-size:clamp(35px,3.6vw,48px);line-height:1.06;letter-spacing:-.052em;margin:13px 0 16px}
+p{color:#545d6d;margin:0 0 15px}aside{min-height:445px;display:flex;flex-direction:column;justify-content:center}
+nav{flex-direction:column;align-items:stretch;gap:4px;margin:0 0 28px}
+nav button{display:flex;align-items:center;gap:12px;color:#58616e;padding:10px 12px;text-align:left;font-size:15px}
+nav button span{opacity:.7;font-variant-numeric:tabular-nums;font-size:12px}nav .active{background:#fff;color:#0068db;box-shadow:0 2px 6px #0c14230a}
+.guide{min-height:207px}.tag{color:#0966ce}.controls{margin-top:10px;display:flex;gap:8px}.light{background:#e4e7eb}.dark{background:#11141b;color:white;flex:1}
+.phones{display:grid;grid-template-columns:1fr 1fr;gap:22px;align-items:start}.person{margin:0 0 11px;justify-content:center;font-size:14px;font-weight:650}.person small{font-weight:500}
+.phone{min-height:540px;position:relative;display:flex;flex-direction:column;overflow:hidden;background:#070708;color:white;border:5px solid #252528;border-radius:40px;box-shadow:0 16px 34px #0b142115,0 3px 5px #0b142114;padding:15px 17px 28px;font-size:14px}
+.phone:after{content:"";width:86px;height:4px;background:#e3e4e7;position:absolute;bottom:9px;left:50%;transform:translateX(-50%);border-radius:4px}
+.bar{display:flex;justify-content:space-between;padding:0 9px 24px;font-weight:600;font-size:13px}.bar i{font-style:normal;letter-spacing:2px}
+.phone h2{margin:0 0 18px;letter-spacing:-.035em;font-size:26px}
+.phone h3{font-size:21px;line-height:1.14;letter-spacing:-.03em;margin:14px 0 8px}
+.phone p,.sub{font-size:13px;color:#b0b1bb}.label{color:#a3a4ad;margin:26px 0 9px;letter-spacing:0}
+.row,.item,.primary,.secondary{display:flex;align-items:center;gap:11px;padding:13px;background:#1c1c1f;border-radius:16px;margin:0 0 8px;min-height:58px}.row,.item{justify-content:flex-start}
+.row b{font-size:14px;display:block}.row .sub{font-size:12px;margin-top:1px}
+.blue{color:#5caaff}.end{margin-left:auto;font-size:13px;font-weight:600}
+.icon{width:40px;height:40px;display:grid;place-items:center;border-radius:12px;background:linear-gradient(145deg,#39a0ff,#0064d5);color:white;flex-shrink:0}
+.icon svg{height:60%;width:60%}.mint{background:linear-gradient(135deg,#37bc9b,#006d6d)}
+.glyph{width:24px;height:24px;flex-shrink:0}.large{width:83px;height:83px;border-radius:26px;margin:auto}
+.primary,.secondary{justify-content:center;font-weight:650;min-height:45px;border-radius:23px;margin-bottom:6px}
+.primary{background:#087bf7;color:white}.secondary{background:#212125;color:#70b4ff}
+.fill{flex:1}.center{text-align:center}.near{margin:12px auto;background:#071933;box-shadow:0 0 0 12px #051122,0 0 0 13px #163553;display:grid;place-items:center;color:#319aff;border:1px solid #125399;border-radius:50%;width:76px;height:76px}.near svg{width:36px;height:36px}
+.digits{font:650 32px/1.2 ui-monospace,monospace;margin:16px 0;letter-spacing:5px;color:#fff}
+.success{color:#6ae5ad}.status{font-size:13px;color:#a8b3c4;margin:7px auto 16px}
+.grey{background:#1d1d21;padding:14px 15px;border-radius:16px;margin:8px 0}.note{margin:13px 0 0;font-size:13px}.ok{font-size:24px}
+footer{border-top:1px solid #d7d9df;padding:16px 0;color:#5d6673;font-size:13px}footer b{color:#1c2330}
+@media(max-width:930px){main{padding:20px}section{display:block}aside,.guide{min-height:0}nav{flex-direction:row;flex-wrap:wrap;margin:0 0 12px}nav button{padding:9px}.guide h1{font-size:32px;margin:7px 0}.controls{margin:0 0 22px}.dark{flex:none}.phones{max-width:720px;margin:auto}header{padding-bottom:12px}}
+@media(max-width:590px){.phones{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;padding-bottom:15px;gap:10px}.wrap{flex:0 0 93%;scroll-snap-align:center}footer{flex-wrap:wrap}header small{max-width:108px;text-align:right}nav button{font-size:13px}section{margin:14px 0}body{font-size:15px}}
+</style></head>
+<body><main><header><div class="flex"><span class="logo"><svg width="23" height="23" viewBox="0 0 24 24"><path d="M14 1 4 14h7l-1 9 10-14h-7z" fill="currentColor"/></svg></span><b>Flashpaper</b></div><small>Groups &nbsp; / &nbsp; Interactive proposal</small></header>
+<section><aside><nav id="routes" aria-label="Choose a walkthrough"></nav>
+<div id="guide" class="guide" aria-live="polite"></div><div class="controls"><button class="light" id="back">Back</button><button id="next" class="dark">Next</button></div></aside>
+<div class="phones" id="phones"></div></section>
+<footer><span><b>Two joining methods</b> &nbsp; Nearby or invite link. The same steps work in either direction.</span><span>Sample screens · No messages are sent</span></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+const paths={people:'<circle cx="9" cy="8" r="3.6"/><path d="M2 20v-2c0-6 14-6 14 0v2M16 5a3.5 3.5 0 0 1 0 6.7M18 14c3 1 4 2 4 5"/>',plus:'<path d="M12 4v16M4 12h16"/>',join:'<path d="M11 4h9v16h-9M2 12h13m-5-5 5 5-5 5"/>',near:'<circle cx="12" cy="12" r="1"/><path d="M8 8a6 6 0 0 0 0 8m8 0a6 6 0 0 0 0-8M5 5a10 10 0 0 0 0 14m14 0a10 10 0 0 0 0-14"/>',link:'<path d="M10 14l4-4m-5 0 5-5a4 4 0 0 1 6 6l-3 3m-2 0-5 5a4 4 0 0 1-6-6l3-3"/>',ok:'<path d="m4 12 5 5L20 6"/>'}
+const glyph=key=>'<svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'+paths[key]+'</svg>'
+const icon=(cls='')=>'<span class="icon '+cls+'">'+glyph('people')+'</span>'
+const text=(title,desc='')=>'<div><b>'+title+'</b>'+(desc?'<div class="sub">'+desc+'</div>':'')+'</div>'
+const row=(ico,title,desc='',action='')=>'<div class="row">'+ico+text(title,desc)+(action?'<span class="end blue">'+action+'</span>':'')+'</div>'
+const item=(ico,title,desc='')=>row('<span class="blue">'+glyph(ico)+'</span>',title,desc)
+const fill='<div class="fill"></div>'
+const title=t=>'<h2>'+t+'</h2>'
+const label=t=>'<div class="label">'+t+'</div>'
+const cta=(t,alt='')=>'<div class="primary">'+t+'</div>'+(alt?'<div class="secondary">'+alt+'</div>':'')
+const center=(graphic,t,d)=>'<div class="center">'+graphic+'<h3>'+t+'</h3><p>'+d+'</p></div>'
+const radar='<div class="near">'+glyph('near')+'</div>'
+const actions=item('plus','Create Group')+item('join','Join Group')
+const crew=(n=2)=>row(icon(),'Weekend Crew',n+' members','Invite')
+const club=row(icon('mint'),'Surf Club','4 members','›')
+const groups=(host=false,joined=false)=>title('Groups')+actions+label('My groups')+(host?crew():joined?row(icon(),'Weekend Crew','3 members','›'):'')+club
+const invite=title('Invite')+center(icon('large'),'Weekend Crew','Choose how to invite people.')+item('near','Nearby','Compare codes on both phones')+item('link','Share invite link','Send in any messaging app')
+const waiting=title('Weekend Crew')+fill+center(radar,'Ready to add people','Ask them to open Groups and choose Join Group.')+fill+cta('Done')
+const search=title('Join Group')+fill+center(radar,'Looking nearby','Keep both phones close. A matching code will appear automatically.')+fill+cta('Use invite link')
+const verify=(host,name='Maya',code='Q7F4R',queue='')=>title(host?'Weekend Crew':'Join Group')+fill+center(radar,'Do the codes match?',host?'Compare with '+name+'’s phone.':'Joe is inviting you to Weekend Crew.')+'<div class="digits center">'+code+'</div>'+queue+fill+cta(host?'Add '+name:'Join Weekend Crew','Codes don’t match')
+const ready=()=>title('Groups')+'<div class="success flex">'+glyph('ok')+' Joined Weekend Crew</div>'+label('My groups')+row(icon(),'Weekend Crew','Member','›')+club+fill+cta('Open camera')
+const people=(many=false)=>title('Weekend Crew')+row(icon(),'Weekend Crew',many?'4 members':'3 members','Edit')+item('plus','Invite')+label('Members')+['Joe Blau','Sam','Maya',...(many?['Kai']:[])].map((name,i)=>'<div class="flex" style="padding:8px 3px">'+name+'<span class="end sub">'+(i===0?'Owner':'Member')+'</span></div>').join('')+fill+cta('Send a tap')
+const result=title('Invite nearby')+fill+center(icon('large'),'Maya joined','You can keep this screen open to add the next person.')+fill+cta('Done')
+const idle=groups()
+const scenarios=[
+['Nearby',[
+['Start in Groups','Joe taps Invite beside Weekend Crew. Maya opens Join Group. She can stay in all her existing groups.',groups(true),idle],
+['Find each other','Joe chooses Nearby. Maya’s phone is already looking. Neither person chooses a platform or a pairing mode.',invite,search],
+['Compare once','The same code appears on both phones. Joe taps Add Maya and Maya taps Join Weekend Crew. A mismatch ends this attempt.',verify(true),verify(false)],
+['Ready to send','Weekend Crew appears in Maya’s camera grid after confirmation. Joe can keep inviting or tap Done. No second invitation to accept.',result,ready()]
+]],
+['Several people',[
+['Which invite?','Only show this list when several people are inviting. Maya picks the temporary label on Joe’s screen. This keeps group names out of discovery.',title('Weekend Crew')+fill+center(radar,'Blue Moon','Ask people to choose Blue Moon if they see more than one nearby invite.')+fill+cta('Done'),title('Join Group')+'<p>Choose the name on the other phone.</p>'+row(glyph('near'),'Blue Moon','Nearby','Choose')+row(glyph('near'),'Green Leaf','Nearby','Choose')+fill+cta('Use invite link')],
+['Keep the invite open','Joe selects Nearby once. Maya and Kai each choose Join Group on their own phones. Each connection gets its own code.',waiting,search],
+['One live code','Maya connects first. Kai keeps searching. Only the two phones showing the same code can confirm the connection.',verify(true),verify(false)],
+['Next person','As soon as Maya joins, Joe’s phone starts looking again. Kai gets a fresh code. Joe sees who has already joined.',verify(true,'Kai','F9P2K','<div class="status center success">✓ Maya joined</div>'),verify(false,'Kai','F9P2K')],
+['One member list','Joe taps Done. Everyone appears together, regardless of their phone. Open the group to send a tap or manage members.',people(true),ready()]
+]],
+['Invite link',[
+['Send one link','Joe taps Invite, then Share invite link. The system share sheet lets him message someone or copy the link.',invite,idle],
+['Open the invitation','The link opens a single preview. If Maya needs to sign in, the app brings her back here afterward. Joe can revoke an unused link.',title('Weekend Crew')+crew()+label('Invitations')+row(glyph('link'),'Invite link','Expires in 24 hours','Revoke')+fill+cta('Done'),title('Invitation')+fill+center(icon('large'),'Weekend Crew','Joe Blau invited you to join this group.')+fill+cta('Join Group','Decline')],
+['Join once','After Maya confirms, the app checks the invitation. An existing member goes straight to the group. An expired link asks for a fresh invite.',people(),ready()]
+]],
+['Create & manage',[
+['Create a group','Choose Create Group, enter a name, and tap Create. The icon and color are optional. Invitations can wait.',title('Create Group')+center(icon('large'),'Weekend Crew','')+'<div class="grey">Weekend Crew</div>'+fill+cta('Create'),idle],
+['Everything in one place','Open a group to see members, send a tap, or leave. Owners can invite, edit, remove members, or delete. No separate phone roster.',title('Weekend Crew')+row(icon(),'Weekend Crew','1 member','Edit')+item('plus','Invite')+label('Members')+row(glyph('people'),'Joe Blau','Owner')+fill+'<div class="status center">Invite someone to send a tap.</div>',idle],
+['Two ways in','Nearby and Share invite link are the only invitations. Contact search belongs in the system share sheet. Once someone joins, tap the group in the camera for a photo or hold for video.',invite,search]
+]]
+]
+let route=0, step=0
+const phone=(who,role,html)=>'<div class="wrap"><div class="person">'+who+' <small>'+role+'</small></div><div class="phone"><div class="bar"><span>9:41</span><i>••• ▰</i></div>'+html+'</div></div>'
+function render(){
+ const steps=scenarios[route][1], [heading,desc,left,right]=steps[step]
+ $('routes').innerHTML=scenarios.map(([name],i)=>'<button data-route="'+i+'" class="'+(i===route?'active':'')+'" aria-pressed="'+(i===route)+'"><span>0'+(i+1)+'</span>'+name+'</button>').join('')
+ $('guide').innerHTML='<div class="tag">STEP '+(step+1)+' OF '+steps.length+'</div><h1>'+heading+'</h1><p>'+desc+'</p>'
+ $('phones').innerHTML=phone('Joe','Owner',left)+phone(route===1&&step>2?'Kai':'Maya','Joining',right)
+ $('back').disabled=step===0
+ $('next').textContent=step===steps.length-1?'Replay':'Next step  →'
+}
+$('routes').onclick=e=>{const button=e.target.closest('button');if(button){route=+button.dataset.route;step=0;render()}}
+$('next').onclick=()=>{step=(step+1)%scenarios[route][1].length;render()}
+$('back').onclick=()=>{step=Math.max(0,step-1);render()}
+document.onkeydown=e=>{if(e.key==='ArrowRight')$('next').click();if(e.key==='ArrowLeft')$('back').click()}
+render()
+</script></body></html>

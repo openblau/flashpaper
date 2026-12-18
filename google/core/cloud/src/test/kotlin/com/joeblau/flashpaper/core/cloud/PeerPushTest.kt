@@ -2,6 +2,9 @@ package com.joeblau.flashpaper.core.cloud
 
 import com.joeblau.flashpaper.core.crypto.AgreementKeyPair
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
+import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.PhoneMembership.State
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -38,6 +41,40 @@ class PeerPushTest {
         val confirmed = applyGroupSignal(listOf(waiting), waiting.peer, accepted.entry.signal(GroupSignal.Action.CONFIRM), now)!!
         assertTrue(confirmed.entry.viaLink)
         assertEquals(com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER, confirmed.entry.state)
+    }
+
+    @Test fun confirmedPhoneRespondsWithOnlyItsProfileAndReceivesSwiftRoster() {
+        val now = 1700000000123L
+        val decode = java.util.Base64.getUrlDecoder()
+        val request = MediaFrame.decode(decode.decode("BRI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAABAAAAAA"), now)
+        val membership = PhoneMembership(request.group, "Content", "owner", false, now, State.MEMBER, viaLink = true)
+        assertTrue(request.isProfileRequest && request.matches(membership, true))
+        assertFalse(request.matches(membership.copy(generation = now - 1), true))
+        assertFalse(request.matches(membership.copy(state = State.JOINING), true))
+        assertFalse(request.matches(membership.copy(owned = true), true))
+        assertFalse(request.copy(id = java.util.UUID.randomUUID()).isProfileRequest)
+        val expected = decode.decode("BhI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAHAAAAAAZEb29kbGU")
+        assertArrayEquals(expected, request.profileResponse("  Doodle\n", null, now))
+        val photo = byteArrayOf(1, 2, 3)
+        assertArrayEquals(photo, request.profileResponse("Doodle", photo, now).takeLast(3).toByteArray())
+        assertArrayEquals(expected, request.profileResponse("Doodle", ByteArray(32769), now))
+        assertEquals(0, request.profileResponse("Flashpaper User", null, now).last().toInt())
+
+        val bytes = decode.decode("BxI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAmAAAAAAEABANKb2UAAAZKb24gQy4AAAhQcmFzYW50aAAABkVsbGlucwAA")
+        val frame = MediaFrame.decode(bytes, now)
+        assertTrue(frame.isRoster && frame.matches(membership, true))
+        assertFalse(frame.matches(membership.copy(state = State.CLOSED), true))
+        assertFalse(frame.matches(membership.copy(group = "wrong"), true))
+        val body = bytes.copyOfRange(MediaFrame.HEADER, bytes.size)
+        val roster = decodePhoneRoster(body)
+        assertTrue(roster.showMembers)
+        assertEquals(listOf("Joe", "Jon C.", "Prasanth", "Ellins"), roster.people.map { it.displayName })
+        assertEquals("Joe", roster.people.single { it.isOwner }.displayName)
+        val group = FlashGroup(membership.cameraId, "Content", "owner", false, phoneRoster = roster)
+        assertTrue(MessageRoutingHelper.recipientUids(group, "viewer").isEmpty())
+        assertTrue(runCatching { decodePhoneRoster(body.copyOf(body.size - 1)) }.isFailure)
+        assertTrue(runCatching { decodePhoneRoster(body + byteArrayOf(0)) }.isFailure)
+        assertTrue(runCatching { MediaFrame.decode(frame.copy(toOwner = true).encode(body), now) }.isFailure)
     }
 
     @Test fun mediaChunkMatchesAppleAndRequiresMembershipAndExactLength() {

@@ -32,6 +32,14 @@ The relay accepts a separate `group` action for membership changes, with the sam
 
 Members send group taps to the owner, who forwards a separately encrypted notification to each other confirmed phone in that group. The owner's phone must be reachable. Invitations, confirmations and removals can be delayed or dropped by the push provider. A local removal stops that phone from accepting further group taps for the old membership, even if the other phone still shows it. If necessary, remove a stale member on the owner’s phone and invite again. Native camera invitations and access to camera files remain separate.
 
+## Cross-platform member profiles
+
+Open both updated apps at the same time. In an iPhone-owned group, confirmed Android members send their Flashpaper display name and a small profile photo over the encrypted connection. This works for existing links and nearby pairings, even before anyone sends a flash. The iPhone uses the profile in **Members** and on group tiles set to **Members**.
+
+The owner sends each Android member a display-only roster of the owner, accepted iCloud participants and other confirmed phones. The Android app adds **You** locally. The roster excludes the recipient, pending invitations, private contact labels, account IDs and peer keys. It never supplies message recipients. Each app caches the result under the local identity and membership generation and removes it when the membership closes.
+
+The iPhone requests a profile with an unmatched type 5 acknowledgment using the reserved UUID `46505031-0000-0000-0000-000000000000`. Older clients ignore it. A type 6 response contains a one-byte UTF-8 name length, up to 109 name bytes and an optional JPEG up to 32 KiB. Only after this response can the owner send a type 7 roster. Its first byte selects the Members tile, followed by a big-endian 16-bit count and owner-first entries. Each entry carries the prefixed name and a big-endian 16-bit JPEG length followed by the JPEG. The 128 KiB snapshot reserves space for names before photos. These frames never enter the inbox or media forwarding queue.
+
 ## Photo and video delivery
 
 Each active phone opens an authenticated WebSocket per confirmed peer. The Worker verifies the receiver's route credential and app identity with the existing push function. A Durable Object connects the two registered routes, forwards binary frames and drops them when the other phone is absent. The relay has no file store. It can observe connection times, sizes and route identifiers. A group update via FCM prompts the recipient to open the app.

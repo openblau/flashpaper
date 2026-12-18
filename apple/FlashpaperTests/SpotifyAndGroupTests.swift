@@ -1,0 +1,1139 @@
+// SpotifyAndGroupTests.swift
+// Copyright (c) 2026 Flashpaper, LLC
+
+import AVFoundation
+import CloudKit
+import Contacts
+import ContactsUI
+import CoreHaptics
+import CoreImage
+import CoreLocation
+import CryptoKit
+import Foundation
+import ImageIO
+import MapKit
+import MediaPlayer
+import Metal
+import PencilKit
+import Synchronization
+import Testing
+import UIKit
+@testable import Flashpaper
+
+private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked Sendable {
+    static let commands = Mutex<[String]>([])
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let status: Int
+        let body: String
+        if url.absoluteString == "https://accounts.spotify.com/api/token", request.httpMethod == "POST" {
+            status = 200
+            body = #"{"access_token":"mock","expires_in":3600,"refresh_token":"rotated"}"#
+        } else if url.host == "open.spotify.com", url.path == "/oembed" {
+            status = 200
+            body = #"{"title":"Preview"}"#
+        } else if url.host == "api.spotify.com", request.value(forHTTPHeaderField: "Authorization") == "Bearer mock" {
+            switch (request.httpMethod, url.path, url.query) {
+            case ("GET", "/v1/tracks/11dFghVXANMlKmJXsNCbNl", nil):
+                status = 200
+                body = """
+                {"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
+                "artists":[{"name":"Singer"},{"name":"Guest"}],"album":{"images":[]}}
+                """
+            case ("GET", "/v1/me/player", nil):
+                status = 200
+                body = """
+                {"device":{"id":"phone","is_private_session":false,"is_restricted":false},"is_playing":true,"progress_ms":10000,
+                "item":{"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
+                "artists":[{"name":"Artist"}],"album":{"images":[]}}}
+                """
+            case ("PUT", "/v1/me/player/play", nil) where request.value(forHTTPHeaderField: "Content-Type") == "application/json":
+                var bytes = request.httpBody ?? Data()
+                if let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 512)
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count > 0 { bytes = Data(buffer.prefix(count)) }
+                }
+                let payload = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+                status = payload?["uris"] as? [String] == ["spotify:track:11dFghVXANMlKmJXsNCbNl"] ? 204 : 403
+                if let ms = payload?["position_ms"] as? Int {
+                    Self.commands.withLock { $0.append("start@\(ms)") }
+                }
+                body = ""
+            case ("PUT", "/v1/me/player/pause", "device_id=phone"):
+                Self.commands.withLock { $0.append("pause phone") }
+                status = 204
+                body = ""
+            case ("PUT", "/v1/me/player/play", nil), ("PUT", "/v1/me/player/pause", nil),
+                 ("PUT", "/v1/me/player/seek", "position_ms=5000"):
+                status = 204
+                body = ""
+            default:
+                status = 403
+                body = ""
+            }
+        } else {
+            status = 400
+            body = ""
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !body.isEmpty { client?.urlProtocol(self, didLoad: Data(body.utf8)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@Suite("Spotify and music provider selection", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
+@MainActor
+struct SpotifyTests {
+    private let id = "11dFghVXANMlKmJXsNCbNl"
+
+    @Test func providerSelectionRespectsOverridesAndPlayback() {
+        func choose(_ selection: MusicProvider, apple: Bool, spotify: Bool, installed: Bool = true) -> MusicProvider {
+            selection.resolve(applePlaying: apple, spotifyConnected: spotify,
+                              appleInstalled: installed, spotifyInstalled: true)
+        }
+        #expect(choose(.automatic, apple: true, spotify: true) == .appleMusic)
+        #expect(choose(.automatic, apple: false, spotify: true) == .spotify)
+        #expect(choose(.automatic, apple: false, spotify: false) == .appleMusic)
+        #expect(choose(.automatic, apple: false, spotify: false, installed: false) == .spotify)
+        #expect(choose(.appleMusic, apple: false, spotify: true) == .appleMusic)
+        #expect(choose(.spotify, apple: true, spotify: false) == .spotify)
+        #expect(MusicProvider.appleMusic.icon != nil && MusicProvider.spotify.icon != nil)
+        #expect(SpotifyClient.shared.isConfigured)
+    }
+
+    @Test func refreshAndRemoteControlsUseOnlyTheConnectedAccount() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SpotifyFixtureProtocol.self]
+        let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        let store = GenericPasswordStore()
+        try store.storeKey(SymmetricKey(data: Data("fixture".utf8)), account: key)
+        defer { try? store.deleteKey(account: key) }
+        let client = SpotifyClient(clientID: clientID, configuration: config)
+        #expect(client.isConnected)
+        let playback = try await client.playback()
+        #expect(playback?.track?.artist == "Artist")
+        #expect(playback?.track?.id.value == id)
+        let rotated: SymmetricKey? = try store.readKey(account: key)
+        #expect(rotated?.rawRepresentation == Data("rotated".utf8))
+        try await client.send(.pause)
+        try await client.send(.seek(5000))
+        try await client.send(.play)
+        let selected = try #require(SpotifyTrackID(id))
+        try await client.send(.start(selected))
+        let different = try #require(SpotifyTrackID("4uLU6hMCjMI75M1A2tKUQC"))
+        await #expect(throws: SpotifyError.restricted) { try await client.send(.start(different)) }
+        #expect(client.isConnected)
+        await #expect(throws: SpotifyError.restricted) { try await client.send(.seek(7000)) }
+        try client.disconnect()
+        #expect(!client.isConnected)
+        let deleted: SymmetricKey? = try store.readKey(account: key)
+        #expect(deleted == nil)
+        await #expect(throws: SpotifyError.signIn) { try await client.send(.pause) }
+    }
+
+    @Test func restoredAccountStaysConnectedWithoutPlaybackAndUpdatesBothViewsOnDisconnect() throws {
+        let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        let store = GenericPasswordStore()
+        try store.storeKey(SymmetricKey(data: Data("saved".utf8)), account: key)
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let pasted = MusicProvider.pastedLink
+        defer {
+            try? store.deleteKey(account: key)
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            Current.musicSyncSubject.send(originalSync)
+        }
+        MusicProvider.clearAttachment()
+        let client = SpotifyClient(clientID: clientID)
+        let settings = MusicSettingsViewController(client: client)
+        settings.loadViewIfNeeded()
+        let status = IndexPath(row: 0, section: 1)
+        func accountText() -> String? {
+            let row = settings.tableView(settings.tableView, cellForRowAt: status)
+            return (row.contentConfiguration as? UIListContentConfiguration)?.text
+        }
+        #expect(accountText() == "Connected")
+        settings.tableView(settings.tableView, didSelectRowAt: status)
+        #expect(client.isConnected)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
+        panel.receive(.state(nil, canSeek: false))
+        let connected = try #require(panel.descendant(UILabel.self, label: "Spotify connected"))
+        #expect(!connected.isHidden)
+        #expect(panel.descendant(UIButton.self, label: "Connect Spotify") == nil)
+        let track = SpotifyTrack(id: try #require(SpotifyTrackID(id)), title: "National Treasures", artist: nil, artworkURL: nil)
+        MusicProvider.attach(track, pasted: true)
+        panel.receive(.state(nil, canSeek: false))
+        #expect(panel.descendant(UIButton.self, label: "Play in Spotify") != nil)
+        #expect(panel.descendant(UIButton.self, label: "Connect Spotify") == nil)
+        #expect(!connected.isHidden)
+        try client.disconnect()
+        #expect(connected.isHidden)
+        #expect(accountText() == "Connect Spotify")
+        #expect(panel.descendant(UIButton.self, label: "Connect Spotify") != nil)
+    }
+
+    @Test func pastedURLsAndTextShareOnlyTheCanonicalTrack() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SpotifyFixtureProtocol.self]
+        let client = SpotifyClient(clientID: "", configuration: config)
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        defer {
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment) }
+            Current.musicSyncSubject.send(originalSync)
+        }
+        let link = "https://open.spotify.com/track/\(id)?si=ignored"
+        for source in [NSItemProvider(object: link as NSString), NSItemProvider(object: URL(string: link)! as NSURL)] {
+            MusicProvider.clearAttachment()
+            let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
+            panel.paste(itemProviders: [source])
+            let deadline = ContinuousClock.now + .seconds(10)
+            while MusicProvider.attachedSpotify?.title != "Preview", ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let song = try #require(MusicProvider.attachedSpotify)
+            #expect(song.title == "Preview")
+            #expect(song.metadata.songId == "spotify:track:\(id)")
+            let toggle = try #require(panel.descendant(UISwitch.self, label: L10n.titleMusicSync))
+            #expect(toggle.isEnabled && toggle.isOn)
+            toggle.isOn = false
+            toggle.sendActions(for: .valueChanged)
+            #expect(MusicProvider.attachedSpotify == nil && !Current.musicSyncSubject.value)
+        }
+    }
+
+    @Test func spotifyAuthorizationRoutesOnlyToTheRegisteredCallback() {
+        let callback = SpotifyAuthorization.redirect
+        #expect(SpotifyPhoneLogin.isCallback(URL(string: callback + "?code=example&state=example")!))
+        #expect(!SpotifyPhoneLogin.isCallback(URL(string: callback + ".invalid?code=example")!))
+        #expect(!SpotifyPhoneLogin.isCallback(URL(string: callback + "/other")!))
+        #expect(!SpotifyPhoneLogin.isCallback(URL(string: "https://example.com/callback")!))
+    }
+
+    @Test func automaticOffersSpotifyForOtherAudioOnlyWhenInstalled() {
+        for installed in [false, true] {
+            let choice = MusicProvider.automatic.resolve(applePlaying: false, spotifyConnected: false,
+                                                         appleInstalled: true, spotifyInstalled: installed,
+                                                         otherAudioPlaying: true)
+            #expect(choice == (installed ? MusicProvider.spotify : .appleMusic))
+        }
+        #expect(MusicProvider.automatic.resolve(applePlaying: true, spotifyConnected: true,
+                                               appleInstalled: true, spotifyInstalled: true, otherAudioPlaying: true) == .appleMusic)
+    }
+
+    @Test func nowPlayingUpdatesShowTransportAndKeepPastedLinksPinned() throws {
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let pasted = MusicProvider.pastedLink
+        defer {
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            Current.musicSyncSubject.send(originalSync)
+        }
+        MusicProvider.clearAttachment()
+        let client = SpotifyClient(clientID: UUID().uuidString.replacingOccurrences(of: "-", with: ""))
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
+        panel.frame.size.width = 375
+        panel.layoutIfNeeded()
+        #expect(panel.descendant(UIButton.self, label: "Connect Spotify") != nil)
+        func state(_ track: String, playing: Bool) -> SpotifyPlayback {
+            SpotifyPlayback(device: .init(is_private_session: false, is_restricted: false),
+                            item: .init(id: track, name: track, type: "track", duration_ms: 140000,
+                                        artists: [.init(name: "Singer")], album: nil),
+                            progress_ms: 34000, is_playing: playing)
+        }
+        let first = state(id, playing: true)
+        panel.receive(.state(first, canSeek: true))
+        let toggle = try #require(panel.descendant(UISwitch.self, label: L10n.titleMusicSync))
+        let slider = try #require(panel.descendant(UISlider.self, label: "Spotify song position"))
+        #expect(panel.descendant(UIButton.self, label: "Pause") != nil)
+        #expect(slider.value == 34 && slider.isEnabled)
+        #expect(toggle.isEnabled && !toggle.isOn)
+        #expect(MusicProvider.attachedSpotify == nil)
+        toggle.isOn = true
+        toggle.sendActions(for: .valueChanged)
+        #expect(MusicProvider.attachedSpotify?.id.value == id)
+        let next = state("4uLU6hMCjMI75M1A2tKUQC", playing: false)
+        panel.receive(.state(next, canSeek: false))
+        #expect(panel.descendant(UIButton.self, label: "Play") != nil)
+        #expect(!slider.isEnabled)
+        #expect(MusicProvider.attachedSpotify?.id == next.track?.id)
+        panel.receive(.state(nil, canSeek: false))
+        #expect(!toggle.isEnabled && MusicProvider.attachedSpotify == nil)
+        MusicProvider.attach(try #require(first.track), pasted: true)
+        panel.receive(.state(next, canSeek: true))
+        #expect(MusicProvider.attachedSpotify?.id.value == id)
+        // The pinned track keeps its duration, but it cannot seek the other song.
+        #expect(slider.superview?.isHidden == false)
+        #expect(!slider.isEnabled && slider.value == 0 && slider.maximumValue == 140)
+    }
+
+    @Test func nowPlayingIsAutomaticAndCanReplaceAPinnedSong() throws {
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let pasted = MusicProvider.pastedLink
+        defer {
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            Current.musicSyncSubject.send(originalSync)
+        }
+        MusicProvider.clearAttachment()
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: SpotifyClient(clientID: ""))
+        let options = try #require(panel.descendant(UIButton.self, label: "Spotify options"))
+        let playing = SpotifyPlayback(device: .init(is_private_session: false, is_restricted: false),
+                                      item: .init(id: id, name: "Live song", type: "track", duration_ms: 120000,
+                                                  artists: [.init(name: "Live artist")], album: nil),
+                                      progress_ms: 21000, is_playing: true)
+        panel.receive(.state(playing, canSeek: true))
+        #expect(panel.title.text == "Live song" && panel.artist.text == "Live artist")
+        #expect(!panel.toggle.isOn && MusicProvider.attachedSpotify == nil)
+        let pinned = SpotifyTrack(id: try #require(SpotifyTrackID("4uLU6hMCjMI75M1A2tKUQC")),
+                                  title: "Pinned song", artist: "Other artist", artworkURL: nil)
+        MusicProvider.attach(pinned, pasted: true)
+        panel.receive(.state(playing, canSeek: false))
+        let cover = try #require(UIImage(systemName: "music.note"))
+        panel.receive(.artwork(try #require(SpotifyTrackID(id)), cover))
+        #expect(panel.title.text == "Pinned song")
+        let titles = options.menu?.children.map(\.title)
+        #expect(titles == ["Use Now Playing", "Paste Song Link", "Add Audio File"])
+        panel.useNowPlaying()
+        #expect(!MusicProvider.pastedLink && MusicProvider.attachedSpotify?.id.value == id)
+        #expect(panel.title.text == "Live song" && panel.artist.text == "Live artist")
+        #expect(panel.cover.image === cover)
+        #expect(!panel.scrubber.isEnabled && panel.scrubber.value == 21)
+        #expect(panel.toggle.isOn)
+        panel.receive(.state(nil, canSeek: false))
+        #expect(MusicProvider.attachedSpotify == nil && !panel.toggle.isOn)
+    }
+
+    @Test func pastedSongHasCreditsAndPreviewsFromTheChosenPosition() async throws {
+        let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let store = GenericPasswordStore()
+        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        try store.storeKey(SymmetricKey(data: Data("fixture".utf8)), account: key)
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let pasted = MusicProvider.pastedLink
+        defer {
+            try? store.deleteKey(account: key)
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            Current.musicSyncSubject.send(originalSync)
+        }
+        MusicProvider.clearAttachment()
+        SpotifyFixtureProtocol.commands.withLock { $0.removeAll() }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SpotifyFixtureProtocol.self]
+        let client = SpotifyClient(clientID: clientID, configuration: config)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
+        panel.frame.size.width = 420
+        panel.pasteLink("spotify:track:" + id)
+        var deadline = ContinuousClock.now + .seconds(10)
+        while MusicProvider.attachedSpotify?.artist == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let snapshot = MovieMetadataSnapshot.capture(group: "Test")
+        #expect(snapshot.music?.title == "Example")
+        #expect(snapshot.music?.artist == "Singer, Guest")
+        #expect(snapshot.music?.clip == nil)
+        #expect(panel.heading.text == L10n.titleMusicSync)
+        #expect(panel.artist.text == "Singer, Guest")
+        panel.layoutIfNeeded()
+        let apple = MusicPlaybackView(keyboardHeight: 347, player: PreviewPlayer())
+        apple.frame = panel.frame
+        apple.configure(artwork: nil, title: "Example", artist: "Singer, Guest", position: 0, duration: 180)
+        apple.layoutIfNeeded()
+        for (lhs, rhs) in [(panel.cover, apple.cover), (panel.playPause, apple.playPause),
+                           (panel.rewind, apple.rewind), (panel.scrubber, apple.scrubber)] as [(UIView, UIView)] {
+            let rect = lhs.convert(lhs.bounds, to: panel)
+            #expect(rect == rhs.convert(rhs.bounds, to: apple))
+            #expect(rect.height >= 44 && rect.width >= 44)
+        }
+        let slider = panel.scrubber
+        #expect(slider.isEnabled && slider.maximumValue == 180)
+        slider.value = 26
+        slider.sendActions(for: .valueChanged)
+        panel.rewind.sendActions(for: .touchUpInside)
+        #expect(slider.accessibilityValue == "0:21 of 3:00")
+        slider.sendActions(for: .touchDown)
+        slider.value = 44
+        slider.sendActions(for: .valueChanged)
+        slider.sendActions(for: .touchCancel)
+        #expect(slider.value == 21)
+        #expect(client.previewID == nil)
+        panel.playPause.sendActions(for: .touchUpInside)
+        deadline = ContinuousClock.now + .seconds(10)
+        while !panel.playPause.isSelected, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(client.previewID?.value == id)
+        #expect(panel.playPause.isSelected)
+        client.finishPreview()
+        client.finishPreview()
+        deadline = ContinuousClock.now + .seconds(10)
+        while SpotifyFixtureProtocol.commands.withLock({ $0.count }) < 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let commands = SpotifyFixtureProtocol.commands.withLock { $0 }
+        #expect(commands == ["start@21000", "pause phone"])
+        #expect(client.previewID == nil)
+    }
+
+    @Test func externalTrackChangesEndPreviewOwnershipAndCancelScrubs() throws {
+        let client = SpotifyClient(clientID: "")
+        let panel = SpotifyMusicView(keyboardHeight: 328, client: client)
+        let first = try #require(SpotifyTrackID(id))
+        func state(_ id: String) -> SpotifyPlayback {
+            SpotifyPlayback(device: .init(is_private_session: false, is_restricted: false),
+                            item: .init(id: id, name: "Title", type: "track", duration_ms: 72000,
+                                        artists: [.init(name: "Artist")], album: nil),
+                            progress_ms: 2300, is_playing: true)
+        }
+        panel.receive(.state(state(id), canSeek: true))
+        #expect(client.previewID == nil)
+        client.beginPreview(first, device: nil)
+        panel.scrubber.sendActions(for: .touchDown)
+        panel.scrubber.value = 40
+        panel.scrubber.sendActions(for: .valueChanged)
+        panel.receive(.state(state("4uLU6hMCjMI75M1A2tKUQC"), canSeek: true))
+        panel.scrubber.sendActions(for: .touchUpInside)
+        #expect(panel.scrubber.value == 2.3)
+        #expect(client.previewID == nil)
+    }
+
+    @Test func onlySpotifyTrackLinksAreAccepted() throws {
+        let track = try #require(SpotifyTrackID(id))
+        for link in ["spotify:track:\(id)", "https://open.spotify.com/track/\(id)?si=ignored",
+                     "https://open.spotify.com/intl-es/track/\(id)"] {
+            #expect(SpotifyTrackID(link: link) == track)
+        }
+        for link in ["spotify:track:1", "spotify:track:\(id)/", "https://open.spotify.com/artist/\(id)",
+                     "https://open.spotify.com@evil.example/track/\(id)", "https://open.spotify.com.evil.example/track/\(id)"] {
+            #expect(SpotifyTrackID(link: link) == nil)
+        }
+        #expect(PlaybackSong(title: "Song", artist: nil, songID: "spotify:track:invalid") == nil)
+    }
+
+    @Test func spotifySignInVerifiesTheCallbackAndPKCE() throws {
+        let challenge = SpotifyAuthorization.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        #expect(challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+        let auth = SpotifyAuthorization(clientID: "public-client")
+        let redirect = SpotifyAuthorization.redirect
+        let valid = try #require(URL(string: "\(redirect)?state=\(auth.state)&code=valid"))
+        #expect(try auth.code(from: valid) == "valid")
+        for link in ["\(redirect)?state=invalid&code=valid", "\(redirect)?state=\(auth.state)&error=access_denied",
+                     "\(redirect)/different?state=\(auth.state)&code=valid"] {
+            let callback = try #require(URL(string: link))
+            #expect(throws: SpotifyError.self) { try auth.code(from: callback) }
+        }
+        let request = SpotifyAuthorization.tokenRequest(["code": "test+code&more"])
+        #expect(request.httpBody == Data("code=test%2Bcode%26more".utf8))
+    }
+
+    @Test func privateListeningAndNonMusicAreExcluded() throws {
+        func track(_ kind: String, hidden: Bool) throws -> SpotifyTrack? {
+            let response = """
+            {"device":{"is_private_session":\(hidden),"is_restricted":false},"is_playing":true,"progress_ms":5000,
+            "item":{"id":"\(id)","name":"Example","duration_ms":180000,"type":"\(kind)",
+            "artists":[{"name":"One"},{"name":"Two"}],"album":{"images":[]}}}
+            """
+            return try JSONDecoder().decode(SpotifyPlayback.self, from: Data(response.utf8)).track
+        }
+        #expect(try track("track", hidden: false)?.artist == "One, Two")
+        #expect(try track("track", hidden: true) == nil)
+        #expect(try track("episode", hidden: false) == nil)
+    }
+
+    @Test func songLinkSurvivesMovieExportWithoutStartingAppleMusic() async throws {
+        let track = SpotifyTrack(id: try #require(SpotifyTrackID(id)), title: "Example", artist: "Artist", artworkURL: nil)
+        let original = MusicProvider.preference
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let movie: MovieMetadataSnapshot
+        do {
+            defer {
+                MusicProvider.preference = original
+                if let attachment { MusicProvider.attach(attachment) }
+                Current.musicSyncSubject.send(originalSync)
+            }
+            MusicProvider.preference = .spotify
+            MusicProvider.attach(track)
+            movie = MovieMetadataSnapshot.capture(group: "Example")
+            #expect(movie.music?.clip == nil && !movie.syncsAppleMusic)
+            #expect(!MusicProvider.syncsAppleMusic)
+            MusicProvider.preference = .appleMusic
+            #expect(!Current.musicSyncSubject.value && MusicProvider.attachedSpotify == nil)
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try await writeSyntheticPortraitMovie(to: file, metadata: movie.items)
+        let items = try await AVURLAsset(url: file).load(.metadata)
+        let parsed = await items.loadPlaybackMetadata()
+        #expect(parsed.songId == track.id.uri)
+        #expect(parsed.title == track.title && parsed.artist == track.artist)
+        let song = try #require(PlaybackSong(title: parsed.title, artist: parsed.artist, songID: parsed.songId))
+        #expect(song.musicURL == track.id.url)
+    }
+
+    @Test func spotifyCardUsesKeyboardHeightAndExplicitSharing() throws {
+        let panel = SpotifyMusicView(keyboardHeight: 328, client: SpotifyClient(clientID: ""))
+        panel.frame.size.width = 375
+        panel.layoutIfNeeded()
+        #expect(panel.bounds.height == 328)
+        let toggle = try #require(panel.descendant(UISwitch.self, label: L10n.titleMusicSync))
+        #expect(!toggle.isOn && !toggle.isEnabled)
+        #expect(panel.descendant(UIPasteControl.self) == nil)
+        let options = try #require(panel.descendant(UIButton.self, label: "Spotify options"))
+        #expect(options.showsMenuAsPrimaryAction)
+        let paste = try #require(options.menu?.children.compactMap { $0 as? UIAction }.first)
+        #expect(paste.title == "Paste Song Link" && paste.identifier == .paste)
+        panel.pasteLink("https://wrong.example/track/\(id)")
+        #expect(!toggle.isOn)
+    }
+}
+
+@Suite("Group icons", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+struct GroupIconTests {
+    @Test(arguments: [false, true])
+    func memberTilesFillRowsInOrderAndLeaveUnusedSlotsEmpty(thumbnail: Bool) throws {
+        let red = makeSolidImage(size: CGSize(width: 6, height: 4), color: .red)
+        let green = makeSolidImage(size: CGSize(width: 4, height: 6), color: .green)
+        let pixel = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let bytes = try #require(pixel.data).assumingMemoryBound(to: UInt8.self)
+        for (count, side) in [(1, 1), (2, 2), (3, 2), (4, 2), (5, 3), (6, 3), (9, 3), (10, 4), (16, 4)] {
+            #expect(GroupMemberGrid.columns(for: count) == side)
+            let people = (0..<count).map { GroupMemberGrid.Portrait(photo: $0.isMultiple(of: 2) ? red : green) }
+            let image = try #require(GroupIcon(mark: .members).image(members: people, thumbnail: thumbnail).cgImage)
+            #expect(image.width == (thumbnail ? 144 : 512))
+            let width = CGFloat(image.width) / CGFloat(side)
+            let height = width
+            for slot in 0..<(side * side) {
+                let center = CGRect(x: (CGFloat(slot % side) + 0.5) * width,
+                                    y: (CGFloat(slot / side) + 0.5) * height, width: 1, height: 1)
+                let sample = try #require(image.cropping(to: center))
+                pixel.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                if slot < count {
+                    let channel = bytes[slot % 2]
+                    let fade = thumbnail ? 0 : max(0, (center.minY / CGFloat(image.height) - 0.58) / 0.42)
+                    let expected = 255 * (1 - 0.72 * fade)
+                    #expect(abs(CGFloat(channel) - expected) < 12, "Missing portrait or incorrect gradient in slot \(slot) of \(count)")
+                } else {
+                    #expect(bytes[0] < 80 && bytes[1] < 80 && bytes[2] < 80)
+                }
+            }
+        }
+    }
+
+    @Test func memberGridSizesUseOnlyTheOtherPeopleInTheGroup() {
+        let members = (0..<18).map { index in
+            GroupMemberGrid.Member(id: CKRecord.ID(recordName: "person-\(index)"),
+                                   isOwner: index == 0, accepted: true, name: nil)
+        }
+        for (count, side) in [(1, 1), (2, 1), (3, 2), (5, 2), (6, 3), (10, 3), (11, 4), (16, 4), (17, 4), (18, 4)] {
+            let group = Array(members.prefix(count))
+            for viewer in group.compactMap(\.id) {
+                let visible = GroupMemberGrid.roster(group, excluding: viewer)
+                #expect(!visible.contains { $0.id == viewer })
+                #expect(visible.count == min(count - 1, 16))
+                #expect(GroupMemberGrid.roster(group, excluding: viewer, limit: .max).count == count - 1)
+                #expect(GroupMemberGrid.columns(for: visible.count) == side)
+            }
+        }
+    }
+
+    @Test func memberRosterKeepsOwnerFirstAndSkipsPendingAndDuplicateParticipants() {
+        func member(_ name: String, owner: Bool = false, accepted: Bool = true) -> GroupMemberGrid.Member {
+            .init(id: CKRecord.ID(recordName: name), isOwner: owner, accepted: accepted, name: name)
+        }
+        let people = [member("b"), member("z", owner: true, accepted: false), member("a"),
+                      member("b"), member("invited", accepted: false), member(CKCurrentUserDefaultName)]
+        let viewer = CKRecord.ID(recordName: "b")
+        #expect(GroupMemberGrid.roster(people, excluding: viewer).map(\.name) == ["z", "a"])
+        let other = CKRecord.ID(recordName: "a")
+        #expect(GroupMemberGrid.roster(people.reversed(), excluding: other).map(\.name) == ["z", "b"])
+    }
+
+    @Test func memberPortraitUsesProfileAssetWithNameAndAnonymousFallbacks() throws {
+        let alias = CKRecord(recordType: .userAlias)
+        alias[UserAliasKey.name] = "Alex Lee"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let photo = makeSolidImage(size: CGSize(width: 8, height: 8), color: .red)
+        try #require(photo.pngData()).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        alias[UserAliasKey.avatar] = CKAsset(fileURL: url)
+        let portrait = GroupMemberGrid.Portrait(alias: alias, fallback: "Alex")
+        #expect(portrait.name == "Alex Lee")
+        #expect(portrait.photo?.size == photo.size)
+        alias[UserAliasKey.avatar] = nil
+        alias[UserAliasKey.name] = ProfileName.placeholder
+        let fallback = GroupMemberGrid.Portrait(alias: alias, fallback: "Alex")
+        #expect(fallback.name == "Alex" && fallback.photo == nil)
+        let anonymous = GroupMemberGrid.Portrait(alias: nil)
+        #expect(anonymous.name == nil && anonymous.photo == nil)
+    }
+
+    @Test @MainActor func membersModeReopensInEditorAndClearsReusedGroupTiles() throws {
+        let icon = GroupIcon(mark: .members)
+        let data = try icon.pngData()
+        #expect(GroupIcon.read(from: data) == icon)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try data.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Friends"
+        group[GroupKey.avatar] = CKAsset(fileURL: url)
+        let editor = GroupEditorViewController(group: group)
+        editor.loadViewIfNeeded()
+        let members = try #require(editor.view.descendant(UIButton.self, label: "Members"))
+        let symbol = try #require(editor.view.descendant(UIButton.self, label: "Friends"))
+        let tint = try #require(editor.view.descendant(UIButton.self, label: "Rose"))
+        #expect(members.isSelected && !tint.isEnabled)
+        symbol.sendActions(for: .touchUpInside)
+        #expect(symbol.isSelected && !members.isSelected && tint.isEnabled)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == true)
+        members.sendActions(for: .touchUpInside)
+        #expect(members.isSelected && !symbol.isSelected && !tint.isEnabled)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+
+        let camera = ContactCollectionViewCell(frame: .zero)
+        let menu = MyGroupCollectionViewCell(frame: .zero)
+        camera.configure(record: group)
+        menu.configure(record: group)
+        for cell: UICollectionViewCell in [camera, menu] {
+            let avatar = try #require(cell.descendant(GroupAvatarView.self))
+            #expect(avatar.image != nil)
+            cell.prepareForReuse()
+            #expect(avatar.image == nil)
+        }
+    }
+
+    @Test func `the ten group symbols are available and editable after saving`() throws {
+        #expect(GroupIcon.symbols.count == 10)
+        #expect(Set(GroupIcon.symbols.map(\.0)).count == 10)
+        for (symbol, _) in GroupIcon.symbols {
+            #expect(UIImage(systemName: symbol) != nil)
+            let icon = GroupIcon(mark: .symbol(symbol), tint: .teal)
+            let avatar = try icon.pngData()
+            #expect(UIImage(data: avatar)?.size == CGSize(width: 512, height: 512))
+            #expect(GroupIcon.read(from: avatar) == icon)
+        }
+    }
+
+    @Test func `keyboard emoji round trip with skin tones flags and joined characters`() throws {
+        let emoji = ["👍🏽", "🇮🇹", "🏳️‍🌈", "👩🏾‍🚀", "1️⃣", "❤️", "🪩"]
+        for (value, tint) in zip(emoji, GroupIcon.Tint.allCases) {
+            let icon = GroupIcon(mark: .emoji(value), tint: tint)
+            let avatar = try icon.pngData()
+            #expect(GroupIcon.read(from: avatar) == icon)
+        }
+        for character in "word #1*字" {
+            #expect(!GroupIcon.isEmoji(character))
+        }
+    }
+
+    @Test func `regular photos and unsupported icon data are not interpreted as editable icons`() throws {
+        let photo = try #require(GroupIcon().image().pngData())
+        #expect(GroupIcon.read(from: photo) == nil)
+        for mark in [GroupIcon.Mark.symbol("unknown"), .emoji("abc"), .emoji("🌵🌵")] {
+            let data = try GroupIcon(mark: mark).pngData()
+            #expect(GroupIcon.read(from: data) == nil)
+        }
+    }
+}
+
+@Suite("Tap-to-Pair Proximity Pairing", .timeLimit(.minutes(2)))
+struct ProximityPairingTests {
+    @Test("Android profile replies and iOS rosters agree on the encrypted phone channel format")
+    func phoneProfileWireFormat() throws {
+        let now: Int64 = 1700000000123
+        let group = try #require(UUID(uuidString: "12345678-abcd-4000-8000-000000000002"))
+        let row = PhoneMembership(group: group, title: "Content", peer: Data(0..<32), owned: true,
+                                  generation: now, state: .member, viaLink: true)
+        let request = MediaFrame.profileRequest(for: row, now: now)
+        #expect(request.encode().pushBase64 == "BRI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAABAAAAAA")
+        #expect(try MediaFrame.decode(request.encode(), now: now) == request)
+        var bytes = try #require(Data(pushBase64: "BhI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAHAAAAAAZEb29kbGU"))
+        let frame = try MediaFrame.decode(bytes, now: now)
+        #expect(frame.type == MediaFrame.profile && frame.matches(row, inbound: true))
+        #expect(PhoneProfile(payload: bytes.dropFirst(58), sent: frame.sent)?.name == "Doodle")
+        bytes[26] ^= 1
+        #expect(throws: (any Error).self) { try MediaFrame.decode(bytes, now: now) }
+        #expect(PhoneProfile(payload: Data([110]), sent: now) == nil)
+        #expect(PhoneProfile(payload: Data([1, 0xff]), sent: now) == nil)
+        #expect(PhoneProfile(name: "Flashpaper User", jpeg: Data([1, 2, 3])).jpeg == nil)
+        let people = ["Joe", "Jon C.", "Prasanth", "Ellins"].map { GroupMemberGrid.Portrait(name: $0) }
+        let body = try #require(PhoneRoster.encode(people, showMembers: true))
+        let response = MediaFrame(type: MediaFrame.roster, group: group, generation: now, toOwner: false,
+                                  id: MediaFrame.profileID, sent: now, size: body.count)
+        #expect(response.encode(body).pushBase64 == "BxI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAmAAAAAAEABANKb2UAAAZKb24gQy4AAAhQcmFzYW50aAAABkVsbGlucwAA")
+    }
+
+    @MainActor @Test("Phone names and photos survive reopening and stay scoped to the exact membership")
+    func phoneProfileCache() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = PhoneProfileCache(directory: directory)
+        let local = Data(32..<64)
+        let group = UUID()
+        func row(_ byte: UInt8, generation: Int64 = 123, state: PhoneMembership.State = .member,
+                 owner: Bool = true, id: UUID? = nil) -> PhoneMembership {
+            PhoneMembership(group: id ?? group, title: "Content", peer: Data(repeating: byte, count: 32),
+                            owned: owner, generation: generation, state: state, viaLink: byte == 1)
+        }
+        let doodle = row(1)
+        let jpeg = try #require(makeSolidImage(size: CGSize(width: 64, height: 64), color: .orange).jpegData(compressionQuality: 0.8))
+        let packet = Data([6]) + Data("Doodle".utf8) + jpeg
+        let profile = try #require(PhoneProfile(payload: packet, sent: 124))
+        #expect(cache.update(profile, row: doodle, local: local))
+        #expect(!cache.update(PhoneProfile(name: "Old"), row: doodle, local: local))
+        #expect(!cache.update(PhoneProfile(name: "Old", sent: 123), row: doodle, local: local))
+        #expect(!cache.update(profile, row: row(2, state: .invited), local: local))
+        let stored = try #require(PhoneProfileCache(directory: directory).read(doodle, local: local))
+        #expect(stored.name == "Doodle")
+        #expect(stored.portrait.photo != nil)
+        #expect(cache.read(doodle, local: Data(64..<96)) == nil)
+        #expect(cache.read(row(1, generation: 125), local: local) == nil)
+        #expect(cache.read(row(1, owner: false), local: local) == nil)
+        #expect(cache.read(row(1, state: .closed), local: local) == nil)
+        let rows = [row(2), row(3, state: .joining), doodle, row(4, owner: false), row(5, id: UUID()), doodle]
+        let visible = GroupMemberGrid.phoneMembers(in: rows, group: group.uuidString)
+        #expect(visible == [doodle, row(2)])
+        #expect(GroupMemberGrid.phoneMembers(in: rows, group: group.uuidString, excluding: doodle.peer) == [row(2)])
+        let body = try #require(PhoneRoster.encode([stored.portrait], showMembers: true))
+        #expect(body.prefix(4) == Data([1, 0, 1, 6]))
+        #expect(UIImage(data: body.dropFirst(12))?.size.width == 96)
+        cache.remove(doodle, local: local)
+        #expect(cache.read(doodle, local: local) == nil)
+    }
+
+    @Test("Apple and Android decrypt identical media chunks and reject expired, malformed and tampered frames")
+    func mediaWireFormat() throws {
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let channel = try PeerChannel(local: b, peer: a.publicKey.rawRepresentation)
+        var box = try #require(Data(pushBase64: "AQIDBAUGBwgJCgsMWtRjSsh9d-jWRCUqVkcP5LNz1XGYJc0h92NmXlzLh_VnI1ME4XnQB3OvPwXEmgnACEdV_-Ij87Lb_AM6i-7P-xtPCcOiamt10ak1JZg"))
+        let bytes = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: box), using: channel.mediaReceive)
+        let now: Int64 = 1700000000123
+        let f = try MediaFrame.decode(bytes, now: now)
+        #expect(f.type == 3 && f.size == 3 && f.toOwner)
+        #expect(f.group.uuidString.lowercased() == "12345678-abcd-4000-8000-000000000002")
+        #expect(f.encode(Data([1, 2, 3])) == bytes)
+        #expect(try MediaFrame.decode(f.ack.encode(), now: now) == f.ack)
+        var row = PhoneMembership(group: f.group, title: "Media", peer: a.publicKey.rawRepresentation,
+                                  owned: true, generation: now, state: .member)
+        #expect(f.matches(row, inbound: true))
+        #expect(!f.matches(row, inbound: false))
+        let other = PhoneMembership(group: f.group, title: "Media", peer: Data(64..<96),
+                                    owned: true, generation: now - 1, state: .member)
+        let newer = PhoneMembership(group: f.group, title: "Media", peer: Data(96..<128),
+                                    owned: true, generation: now + 1, state: .member)
+        let wrong = PhoneMembership(group: UUID(), title: "Media", peer: Data(128..<160),
+                                    owned: true, generation: now, state: .member)
+        #expect(f.forwardingTargets(from: row, members: [other, newer, row, wrong]) == [other])
+        row.state = .closed
+        #expect(f.forwardingTargets(from: row, members: [other]).isEmpty)
+        #expect(!f.matches(row, inbound: true))
+        #expect(throws: (any Error).self) { try MediaFrame.decode(bytes.dropLast(), now: now) }
+        #expect(throws: (any Error).self) { try MediaFrame.decode(bytes, now: now + MediaFrame.day + 1) }
+        box[10] ^= 1
+        #expect(throws: (any Error).self) { try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: box), using: channel.mediaReceive) }
+    }
+
+    @Test("Incoming media notices use the confirmed group and original sender")
+    func flashNotificationPreview() throws {
+        let group = try #require(UUID(uuidString: "12345678-abcd-4000-8000-000000000002"))
+        let notice = try #require(UUID(uuidString: "cafebabe-0000-4000-8000-000000000001"))
+        let now: Int64 = 1700000000123
+        let row = PhoneMembership(group: group, title: "Friends 🌎", peer: Data(0..<32), owned: false,
+                                  generation: now, state: .member)
+        var signal = GroupSignal(action: .groupMedia, group: group, generation: now, sentAt: now / 1000, id: notice,
+                                 preview: FlashPreview(sender: "Joe Blau", type: 1))
+        let hex = "4650473109000000006553f100cafebabe00004000800000000000000112345678abcd400080000000000000020000018bcfe5687b504a6f6520426c6175"
+        let bytes = try signal.encode()
+        #expect(bytes.map { String(format: "%02x", $0) }.joined() == hex)
+        let decoded = try GroupSignal.decode(bytes, now: now / 1000)
+        let effect = try #require(GroupEffect.apply(decoded, from: row.peer, rows: [row], now: now))
+        #expect(effect.entry.title == "Friends 🌎")
+        #expect(effect.notificationBody(peerLabel: "Owner") == "Joe Blau sent a photo.")
+        #expect(GroupEffect.apply(decoded, from: Data(32..<64), rows: [row], now: now) == nil)
+        #expect(decoded.action.delivery == "notify")
+        #expect(GroupSignal.Action.invite.delivery == "group")
+
+        signal.preview = FlashPreview(sender: "Joe Blau", type: 4)
+        let video = try #require(GroupEffect.apply(signal, from: row.peer, rows: [row], now: now))
+        #expect(video.notificationBody(peerLabel: "Owner") == "Joe Blau sent a video.")
+        signal.preview = FlashPreview(sender: String(repeating: "🌎", count: 70), type: 3)
+        let longName = try signal.encode()
+        #expect(longName.count <= 163)
+        #expect(try GroupSignal.decode(longName, now: now / 1000) == signal)
+        signal.preview = nil
+        #expect(try GroupSignal.decode(signal.encode(), now: now / 1000) == signal)
+    }
+
+    @Test("Paired group frames match Android, including Unicode names and the relay size limit")
+    func groupWireFormat() throws {
+        let id = try #require(UUID(uuidString: "12345678-abcd-4000-8000-000000000002"))
+        let notice = try #require(UUID(uuidString: "cafebabe-0000-4000-8000-000000000001"))
+        let signal = GroupSignal(action: .invite, group: id, generation: 1700000000123, title: "Friends 🌎",
+                                 sentAt: 1700000000, id: notice)
+        let bytes = try signal.encode()
+        let hex = "4650473101000000006553f100cafebabe00004000800000000000000112345678abcd400080000000000000020000018bcfe5687b467269656e647320f09f8c8e"
+        #expect(bytes.map { String(format: "%02x", $0) }.joined() == hex)
+        #expect(try GroupSignal.decode(bytes, now: signal.sentAt) == signal)
+        #expect(throws: (any Error).self) { try GroupSignal.decode(bytes, now: signal.sentAt + 86401) }
+        #expect(throws: (any Error).self) { try GroupSignal.decode(bytes.prefix(52), now: signal.sentAt) }
+        #expect(throws: (any Error).self) { try GroupSignal.decode(bytes + Data([255]), now: signal.sentAt) }
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let sender = try PeerChannel(local: a, peer: b.publicKey.rawRepresentation)
+        let receiver = try PeerChannel(local: b, peer: a.publicKey.rawRepresentation)
+        for code: UInt8 in 1...7 {
+            let action = try #require(GroupSignal.Action(rawValue: code))
+            let frame = GroupSignal(action: action, group: id, generation: signal.generation,
+                                    title: action == .invite ? String(repeating: "a", count: 110) : "",
+                                    sentAt: signal.sentAt, id: notice)
+            let box = try sender.sealBytes(frame.encode())
+            #expect(box.count <= 256)
+            #expect(try GroupSignal.decode(receiver.decrypt(box), now: signal.sentAt) == frame)
+        }
+        var bad = signal
+        bad.title = String(repeating: "a", count: 111)
+        #expect(throws: (any Error).self) { try bad.encode() }
+    }
+
+    @Test("Phone group invitations require a matching owner, peer, generation and explicit acceptance")
+    func phoneMembership() throws {
+        let now: Int64 = 1700000000123
+        let android = Data(0..<32)
+        let ios = Data(32..<64)
+        let invite = PhoneMembership(group: UUID(), title: "Friends", peer: android, owned: true, generation: now, state: .invited)
+        let incoming = try #require(GroupEffect.apply(invite.signal(.invite), from: ios, rows: [], now: now)?.entry)
+        #expect(!incoming.owned && incoming.state == .invited)
+        let earlyCancel = try #require(GroupEffect.apply(invite.signal(.remove), from: ios, rows: [], now: now))
+        #expect(GroupEffect.apply(invite.signal(.invite), from: ios, rows: [earlyCancel.entry], now: now) == nil)
+        #expect(GroupEffect.apply(invite.signal(.confirm), from: ios, rows: [incoming], now: now) == nil)
+        let join = incoming.signal(.join)
+        #expect(GroupEffect.apply(join, from: android, rows: [], now: now) == nil)
+        #expect(GroupEffect.apply(join, from: ios, rows: [invite], now: now) == nil)
+        #expect(GroupEffect.apply(join, from: android, rows: [invite], now: now + 86_400_001) == nil)
+        let stale = GroupSignal(action: .join, group: invite.group, generation: now - 1)
+        #expect(GroupEffect.apply(stale, from: android, rows: [invite], now: now) == nil)
+        let accepted = try #require(GroupEffect.apply(join, from: android, rows: [invite], now: now))
+        #expect(accepted.entry.state == .member)
+        #expect(accepted.replies.first?.1 == .confirm)
+        let retry = try #require(GroupEffect.apply(join, from: android, rows: [accepted.entry], now: now))
+        #expect(retry.message == nil && retry.replies.first?.1 == .confirm)
+        var waiting = incoming
+        waiting.state = .joining
+        let joined = try #require(GroupEffect.apply(invite.signal(.confirm), from: ios, rows: [waiting], now: now)?.entry)
+        #expect(joined.state == .member)
+        let closed = try #require(GroupEffect.apply(invite.signal(.remove), from: ios, rows: [joined], now: now)?.entry)
+        #expect(closed.state == .closed)
+        #expect(GroupEffect.apply(invite.signal(.invite), from: ios, rows: [closed], now: now) == nil)
+        #expect(GroupEffect.apply(invite.signal(.confirm), from: ios, rows: [closed], now: now) == nil)
+
+        let second = PhoneMembership(group: invite.group, title: "Friends", peer: Data(64..<96),
+                                     owned: true, generation: now, state: .member)
+        let other = PhoneMembership(group: UUID(), title: "Other", peer: android, owned: true, generation: now, state: .member)
+        let roster = [accepted.entry, second, other]
+        let tap = invite.signal(.sendTap)
+        #expect(GroupEffect.apply(tap, from: android, rows: [invite], now: now) == nil)
+        let effect = try #require(GroupEffect.apply(tap, from: android, rows: roster, now: now))
+        #expect(effect.replies.count == 1 && effect.replies.first?.0 == second && effect.replies.first?.1 == .groupTap)
+        let leave = try #require(GroupEffect.apply(joined.signal(.leave), from: android, rows: roster, now: now))
+        let remaining = [second, other, leave.entry]
+        #expect(GroupEffect.apply(tap, from: android, rows: remaining, now: now) == nil)
+        #expect(GroupEffect.apply(other.signal(.sendTap), from: android, rows: remaining, now: now) != nil)
+    }
+
+    #if FLASHPAPER_NEARBY_TESTS
+    // Use a signed iPhone with an Android peer in the complementary Join Group or Share Group mode.
+    // Stop at verification. The test never accepts a code or records a new peer.
+    @Test("Nearby discovery reaches the verification prompt with a physical Android phone")
+    @MainActor
+    func discoversAndroidDevice() async throws {
+        try await checkPhonePairing(advertising: false)
+    }
+
+    @Test("Nearby advertising reaches verification with an Android phone in discovery mode")
+    @MainActor
+    func advertisesToAndroidDevice() async throws {
+        try await checkPhonePairing(advertising: true)
+    }
+
+    @MainActor
+    private func checkPhonePairing(advertising: Bool) async throws {
+        var state: PhonePairingSession.State = .searching
+        let session = PhonePairingSession(group: advertising ? UUID() : nil) { state = $0 }
+        defer { session.stop() }
+        session.start()
+        for _ in 0..<150 {
+            switch state {
+            case let .verify(code):
+                // Android mirrors Nearby's five-character, uppercased web-safe Base64 prefix.
+                let validFormat = code.wholeMatch(of: /[A-Z0-9_-]{5}/) != nil
+                #expect(validFormat)
+                return
+            case let .failed(message):
+                Issue.record("Nearby discovery failed. \(message)")
+                return
+            default:
+                try await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        Issue.record("No Android verification prompt appeared within 30 seconds.")
+    }
+    #endif
+
+    @Test("Paired notifications match Android and an independent X25519/HKDF/ChaChaPoly fixture")
+    func peerPushWireFormat() throws {
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let sender = try PeerChannel(local: a, peer: b.publicKey.rawRepresentation)
+        let receiver = try PeerChannel(local: b, peer: a.publicKey.rawRepresentation)
+        #expect(sender.destination == "jYNwSTIGyC1jpdUTf6vVOhRrz8M3QkvElFvS875jQxE")
+        #expect(sender.destination == receiver.incoming)
+        #expect(sender.incoming == receiver.destination)
+        #expect(receiver.incoming != receiver.destination)
+        #expect(receiver.incoming != receiver.owner)
+        let fixture = "AQIDBAUGBwgJCgsM87JA7JSugIpXxhNCbbBURLejwxfvT8ghf1n7kUJdPiVET1xrmdmSlCKctY-gZm0Lr9Zke2uVpqD-aqIgYFmeuSHsPxebxnghJkdJ9b4hr4pG1Biwv6yDssD2wcvSfrZYDcJRGA"
+        let notice = try receiver.open(fixture, now: 1700000000)
+        #expect(notice.id.uuidString == "CAFEBABE-0000-4000-8000-000000000001")
+        let roundTrip = try receiver.open(sender.seal(notice), now: 1700000000)
+        #expect(roundTrip == notice)
+        #expect(throws: (any Error).self) { try sender.open(fixture, now: 1700000000) }
+        #expect(throws: (any Error).self) { try receiver.open(fixture, now: 1700086401) }
+        #expect(throws: (any Error).self) { try receiver.open("B" + fixture.dropFirst(), now: 1700000000) }
+        #expect(throws: (any Error).self) { try PeerChannel(local: a, peer: a.publicKey.rawRepresentation) }
+        #expect(throws: (any Error).self) { try PeerChannel(local: a, peer: Data(count: 32)) }
+    }
+
+    @Test("Direct pairing accepts only a different phone’s public key and matches Android receipts")
+    func phoneWireFormat() {
+        let own = Data(repeating: 1, count: 32)
+        let peer = Data(0..<32)
+        let frame = Data("FPD1".utf8) + peer
+        #expect(PhonePairingWire.service == "com.joeblau.flashpaper.device.v1")
+        #expect(PhonePairingWire.supports(PhonePairingWire.android))
+        #expect(PhonePairingWire.supports(PhonePairingWire.ios))
+        #expect(!PhonePairingWire.supports(Data("other".utf8)))
+        #expect(PhonePairingWire.identity(peer) == frame)
+        #expect(PhonePairingWire.readIdentity(frame, own: own) == peer)
+        #expect(PhonePairingWire.readIdentity(frame, own: peer) == nil)
+        #expect(PhonePairingWire.readIdentity(frame.dropLast(), own: own) == nil)
+        #expect(PhonePairingWire.readIdentity(PhonePairingWire.identity(Data(count: 32)), own: own) == nil)
+        #expect(PhonePairingWire.receipt(peer) == Data("FPA1".utf8) + peer)
+        #expect(PhonePairingWire.readIdentity(PhonePairingWire.receipt(peer), own: own) == nil)
+    }
+
+
+    @Test("ProximityTapDetector ramps closeness smoothly and debounces near-threshold readings")
+    func proximityDetectorDebounceAndTrigger() {
+        var detector = ProximityTapDetector()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let far = detector.record(distance: 0.90, at: t0)
+        #expect(far.closeness == 0)
+        #expect(!far.didTriggerTap)
+
+        let approaching = detector.record(distance: 0.40, at: t0.addingTimeInterval(0.2))
+        #expect(approaching.closeness > 0.3 && approaching.closeness < 0.8)
+        #expect(!approaching.didTriggerTap)
+
+        // First sample inside 18cm waits for second consecutive confirmation.
+        let near1 = detector.record(distance: 0.16, at: t0.addingTimeInterval(0.4))
+        #expect(!near1.didTriggerTap)
+
+        // Second consecutive sample within gap triggers the tap exactly once.
+        let near2 = detector.record(distance: 0.15, at: t0.addingTimeInterval(0.6))
+        #expect(near2.didTriggerTap)
+        #expect(detector.hasTriggered)
+
+        // Subsequent readings never double-trigger until reset.
+        let afterTrigger = detector.record(distance: 0.08, at: t0.addingTimeInterval(0.8))
+        #expect(!afterTrigger.didTriggerTap)
+
+        detector.reset()
+        #expect(!detector.hasTriggered)
+    }
+
+    @Test("ProximityTapDetector triggers immediately on very close physical touch (<= 13cm)")
+    func proximityDetectorInstantTap() {
+        var detector = ProximityTapDetector()
+        let invalid = detector.record(distance: -0.5)
+        #expect(!invalid.didTriggerTap)
+
+        let touch = detector.record(distance: 0.10)
+        #expect(touch.didTriggerTap)
+        #expect(touch.closeness == 1.0)
+    }
+
+    @Test("PairingWireMessage encodes and decodes all pairing protocol cases cleanly")
+    func wireMessageRoundTrip() throws {
+        let shareURL = try #require(URL(string: "https://www.icloud.com/share/0ab123456789"))
+        let messages: [PairingWireMessage] = [
+            .discoveryToken(tokenData: Data([0x01, 0x02, 0x03]), displayName: "Joe"),
+            .uwbUnavailable(displayName: "SR2"),
+            .tapDetected,
+            .groupInvite(
+                shareURL: shareURL,
+                groupName: "Weekend Crew",
+                hostName: "Joe",
+                containerIdentifier: CKContainer.flashpaperContainerIdentifier
+            ),
+            .joinResult(displayName: "SR2", outcome: .joined),
+            .joinResult(displayName: "SR2", outcome: .alreadyMember),
+            .joinResult(displayName: "SR2", outcome: .failed("No iCloud")),
+        ]
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for message in messages {
+            let data = try encoder.encode(message)
+            let decoded = try decoder.decode(PairingWireMessage.self, from: data)
+            #expect(decoded == message)
+        }
+    }
+
+    @Test("ProximityPairingViewController renders host, joiner, and joined states cleanly")
+    @MainActor
+    func pairingViewControllerStates() {
+        let vc = ProximityPairingViewController()
+        vc.loadViewIfNeeded()
+
+        vc.renderPhone(.searching)
+        #expect(vc.statusTitleLabel.text == "Looking for a Group")
+        #expect(vc.actionButton.isHidden)
+        vc.renderPhone(.verify("AX2F3"))
+        #expect(vc.actionButton.configuration?.title == "Codes Match")
+        vc.renderPhone(.failed("Try again"))
+        #expect(vc.actionButton.configuration?.title == "Try Again")
+    }
+}
+
+@Suite("Server Message Flush & Retention", .timeLimit(.minutes(2)))
+struct ServerMessageFlushTests {
+    @Test("MessageFlushWindow computes accurate 1-week, 1-month, 1-year, and all cutoffs")
+    func flushWindowCutoffs() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 12)))
+
+        let weekCutoff = try #require(MessageFlushWindow.oneWeek.cutoffDate(relativeTo: now, calendar: calendar))
+        let monthCutoff = try #require(MessageFlushWindow.oneMonth.cutoffDate(relativeTo: now, calendar: calendar))
+        let yearCutoff = try #require(MessageFlushWindow.oneYear.cutoffDate(relativeTo: now, calendar: calendar))
+
+        #expect(weekCutoff == calendar.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 12)))
+        #expect(monthCutoff == calendar.date(from: DateComponents(year: 2026, month: 11, day: 12, hour: 12)))
+        #expect(yearCutoff == calendar.date(from: DateComponents(year: 2025, month: 12, day: 12, hour: 12)))
+        #expect(MessageFlushWindow.all.cutoffDate(relativeTo: now, calendar: calendar) == nil)
+    }
+
+    @Test("shouldFlush enforces age cutoffs and protects other members' messages in shared zones")
+    func shouldFlushAgeAndScopeBoundaries() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 12)))
+        let eightDaysAgo = try #require(calendar.date(byAdding: .day, value: -8, to: now))
+        let twoDaysAgo = try #require(calendar.date(byAdding: .day, value: -2, to: now))
+
+        // Owner's private SharedZone: all expired messages are eligible regardless of recipient.
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: eightDaysAgo,
+            recipientRecordName: "_friendA",
+            creatorRecordName: "_friendB",
+            scope: .private,
+            currentUserRecordName: "_me",
+            window: .oneWeek,
+            now: now,
+            calendar: calendar
+        ))
+
+        // Newer than 1 week is preserved.
+        #expect(!MessageRoutingHelper.shouldFlush(
+            creationDate: twoDaysAgo,
+            recipientRecordName: "_friendA",
+            creatorRecordName: "_me",
+            scope: .private,
+            currentUserRecordName: "_me",
+            window: .oneWeek,
+            now: now,
+            calendar: calendar
+        ))
+
+        // In someone else's shared zone: messages between two other users are NEVER flushed.
+        #expect(!MessageRoutingHelper.shouldFlush(
+            creationDate: eightDaysAgo,
+            recipientRecordName: "_friendA",
+            creatorRecordName: "_friendB",
+            scope: .shared,
+            currentUserRecordName: "_me",
+            window: .oneWeek,
+            now: now,
+            calendar: calendar
+        ))
+
+        // In someone else's shared zone: expired messages sent by me OR addressed to me ARE flushed.
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: eightDaysAgo,
+            recipientRecordName: "_friendA",
+            creatorRecordName: "_me",
+            scope: .shared,
+            currentUserRecordName: "_me",
+            window: .oneWeek,
+            now: now,
+            calendar: calendar
+        ))
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: eightDaysAgo,
+            recipientRecordName: "_me",
+            creatorRecordName: "_friendB",
+            scope: .shared,
+            currentUserRecordName: "_me",
+            window: .oneWeek,
+            now: now,
+            calendar: calendar
+        ))
+
+        // Window `.all` matches even recent messages belonging to this scope/user.
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: twoDaysAgo,
+            recipientRecordName: "_friendA",
+            creatorRecordName: "_me",
+            scope: .private,
+            currentUserRecordName: "_me",
+            window: .all,
+            now: now,
+            calendar: calendar
+        ))
+    }
+
+    @Test("AutoFlushPolicy persists selected retention window cleanly")
+    func autoFlushPolicyPersistence() throws {
+        let suiteName = "app.flashpaper.tests.flush.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(AutoFlushPolicy.current(defaults: defaults) == .off)
+        #expect(AutoFlushPolicy.off.flushWindow == nil)
+
+        for policy in [AutoFlushPolicy.oneWeek, .oneMonth, .oneYear, .off] {
+            AutoFlushPolicy.setCurrent(policy, defaults: defaults)
+            #expect(AutoFlushPolicy.current(defaults: defaults) == policy)
+        }
+    }
+}

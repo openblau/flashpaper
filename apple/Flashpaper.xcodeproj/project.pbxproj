@@ -3,7 +3,7 @@
 	archiveVersion = 1;
 	classes = {
 	};
-	objectVersion = 51;
+	objectVersion = 56;
 	objects = {
 
 /* Begin PBXBuildFile section */
@@ -16,6 +16,7 @@
 		FBA10000000000000000000D /* PhoneGroups.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA10000000000000000000C /* PhoneGroups.swift */; };
 		B424E0A2F4A1452DBB160AC9 /* PhoneGroupLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4C656346B704D62B2BF3C10 /* PhoneGroupLink.swift */; };
 		FBA200000000000000000011 /* PhoneMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000010 /* PhoneMedia.swift */; };
+		FBA200000000000000000015 /* PhoneProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000014 /* PhoneProfiles.swift */; };
 		B0DA00000000000000000003 /* NearbyConnections in Frameworks */ = {isa = PBXBuildFile; productRef = B0DA00000000000000000002 /* NearbyConnections */; };
 		82914DBC07E0606276FBBD51 /* SpotifyiOS in Frameworks */ = {isa = PBXBuildFile; productRef = 48707DD18699501614F2728B /* SpotifyiOS */; };
 		A2414A613902A5A55C9D6488 /* SpotifyPhonePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */; };
@@ -108,6 +109,7 @@
 		ED82F24F2468DF64005070E7 /* TextOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1D82468DF64005070E7 /* TextOverlayView.swift */; };
 		ED82F2502468DF64005070E7 /* IndeterminateProgressView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1D92468DF64005070E7 /* IndeterminateProgressView.swift */; };
 		ED82F2512468DF64005070E7 /* MusicPlaybackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1DA2468DF64005070E7 /* MusicPlaybackView.swift */; };
+		BF7D9369B55541DCBEB45210 /* SoundtrackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 916420ED142749FA8106C1E1 /* SoundtrackView.swift */; };
 		CAC6887F92A7CA65E05AA552 /* SpotifyMusicView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65B7088DDA3E989A9B1560EA /* SpotifyMusicView.swift */; };
 		ED82F2522468DF64005070E7 /* RecordProgressView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1DB2468DF64005070E7 /* RecordProgressView.swift */; };
 		A1DA81DF787349819BE38866 /* RecordingMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D109440071F9433496B5B827 /* RecordingMeter.swift */; };
@@ -154,6 +156,10 @@
 		EDBDACC1247DD6F500A3F4F1 /* GroupHeaderCollectionReusableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDBDACC0247DD6F500A3F4F1 /* GroupHeaderCollectionReusableView.swift */; };
 		EDBDACC3247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDBDACC2247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift */; };
 		AA1122334455667788990001 /* FlashpaperTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1122334455667788990002 /* FlashpaperTests.swift */; };
+		F1A500010000000000000001 /* PlaybackCardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A500010000000000000002 /* PlaybackCardTests.swift */; };
+		F1A500010000000000000003 /* CameraEditorAndGridTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A500010000000000000004 /* CameraEditorAndGridTests.swift */; };
+		F1A500010000000000000005 /* SpotifyAndGroupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A500010000000000000006 /* SpotifyAndGroupTests.swift */; };
+		F1A500010000000000000007 /* MovieAndCameraOrientationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A500010000000000000008 /* MovieAndCameraOrientationTests.swift */; };
 		FB53F01932714A6187DCDF81 /* VideoEnvelopeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF9B79EEC7D14E01BA9E6B32 /* VideoEnvelopeTests.swift */; };
 		B9903E68434F654A9EA6594A /* FlashpaperMessages.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 724D8F2F1286A82A8A6D156E /* FlashpaperMessages.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		6CB76D723CC1B7166CBB9C7F /* MessagesViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E9C828BED054ADE5524A946 /* MessagesViewController.swift */; };
@@ -228,6 +234,7 @@
 		FBA10000000000000000000C /* PhoneGroups.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneGroups.swift; sourceTree = "<group>"; };
 		D4C656346B704D62B2BF3C10 /* PhoneGroupLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneGroupLink.swift; sourceTree = "<group>"; };
 		FBA200000000000000000010 /* PhoneMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneMedia.swift; sourceTree = "<group>"; };
+		FBA200000000000000000014 /* PhoneProfiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneProfiles.swift; sourceTree = "<group>"; };
 		AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotifyPhonePlayer.swift; sourceTree = "<group>"; };
 		1C91A7E84958BFD9517292B6 /* Flashpaper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Flashpaper.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1E519411855163D974866C78 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
@@ -243,6 +250,10 @@
 		ED2222D62468DD6D0007D3EE /* Strings.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; name = Strings.swift; path = Flashpaper/Generated/Strings.swift; sourceTree = SOURCE_ROOT; };
 		ED82F1862468DF63005070F1 /* SceneDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		AA1122334455667788990002 /* FlashpaperTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = FlashpaperTests.swift; sourceTree = "<group>"; };
+		F1A500010000000000000002 /* PlaybackCardTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PlaybackCardTests.swift; sourceTree = "<group>"; };
+		F1A500010000000000000004 /* CameraEditorAndGridTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CameraEditorAndGridTests.swift; sourceTree = "<group>"; };
+		F1A500010000000000000006 /* SpotifyAndGroupTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotifyAndGroupTests.swift; sourceTree = "<group>"; };
+		F1A500010000000000000008 /* MovieAndCameraOrientationTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MovieAndCameraOrientationTests.swift; sourceTree = "<group>"; };
 		BF9B79EEC7D14E01BA9E6B32 /* VideoEnvelopeTests.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = VideoEnvelopeTests.swift; sourceTree = "<group>"; };
 		AA1122334455667788990004 /* FlashpaperTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FlashpaperTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		ED82F1882468DF63005070E7 /* Constants.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Constants.swift; sourceTree = "<group>"; };
@@ -324,6 +335,7 @@
 		ED82F1D82468DF64005070E7 /* TextOverlayView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = TextOverlayView.swift; sourceTree = "<group>"; };
 		ED82F1D92468DF64005070E7 /* IndeterminateProgressView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = IndeterminateProgressView.swift; sourceTree = "<group>"; };
 		ED82F1DA2468DF64005070E7 /* MusicPlaybackView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = MusicPlaybackView.swift; sourceTree = "<group>"; };
+		916420ED142749FA8106C1E1 /* SoundtrackView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SoundtrackView.swift; sourceTree = "<group>"; };
 		65B7088DDA3E989A9B1560EA /* SpotifyMusicView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotifyMusicView.swift; sourceTree = "<group>"; };
 		ED82F1DB2468DF64005070E7 /* RecordProgressView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RecordProgressView.swift; sourceTree = "<group>"; };
 		D109440071F9433496B5B827 /* RecordingMeter.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RecordingMeter.swift; sourceTree = "<group>"; };
@@ -429,6 +441,10 @@
 			isa = PBXGroup;
 			children = (
 				AA1122334455667788990002 /* FlashpaperTests.swift */,
+				F1A500010000000000000002 /* PlaybackCardTests.swift */,
+				F1A500010000000000000004 /* CameraEditorAndGridTests.swift */,
+				F1A500010000000000000006 /* SpotifyAndGroupTests.swift */,
+				F1A500010000000000000008 /* MovieAndCameraOrientationTests.swift */,
 				BF9B79EEC7D14E01BA9E6B32 /* VideoEnvelopeTests.swift */,
 				ACAED3CFF516AFDA68A7B016 /* FlashMessageTests.swift */,
 				F8F37246EB694036B1210CC8 /* CaptureSensorTests.swift */,
@@ -623,6 +639,7 @@
 				FBA10000000000000000000C /* PhoneGroups.swift */,
 				D4C656346B704D62B2BF3C10 /* PhoneGroupLink.swift */,
 				FBA200000000000000000010 /* PhoneMedia.swift */,
+				FBA200000000000000000014 /* PhoneProfiles.swift */,
 				BB2026000000000000000002 /* ProximityPairingSession.swift */,
 			);
 			path = Pairing;
@@ -726,6 +743,7 @@
 				ED82F1D82468DF64005070E7 /* TextOverlayView.swift */,
 				ED82F1D92468DF64005070E7 /* IndeterminateProgressView.swift */,
 				ED82F1DA2468DF64005070E7 /* MusicPlaybackView.swift */,
+				916420ED142749FA8106C1E1 /* SoundtrackView.swift */,
 				65B7088DDA3E989A9B1560EA /* SpotifyMusicView.swift */,
 				ED82F1DB2468DF64005070E7 /* RecordProgressView.swift */,
 				D109440071F9433496B5B827 /* RecordingMeter.swift */,
@@ -1011,8 +1029,7 @@
 			);
 			mainGroup = 6803BFD8A97340E540815774;
 			packageReferences = (
-				B0DA00000000000000000001 /* XCRemoteSwiftPackageReference "nearby" */,
-				FBA100000000000000000001 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */,
+				FBD000000000000000000001 /* XCLocalSwiftPackageReference "Packages/FlashpaperDeps" */,
 				A411E11789F125049DED80B9 /* XCRemoteSwiftPackageReference "ios-sdk" */,
 			);
 			projectDirPath = "";
@@ -1138,6 +1155,7 @@
 				ED82F2692468DF64005070E7 /* ResetKeysViewController.swift in Sources */,
 				ED82F26B2468DF64005070E7 /* MyGroupsViewController+UICollectionViewDelegate.swift in Sources */,
 				ED82F2512468DF64005070E7 /* MusicPlaybackView.swift in Sources */,
+				BF7D9369B55541DCBEB45210 /* SoundtrackView.swift in Sources */,
 				CAC6887F92A7CA65E05AA552 /* SpotifyMusicView.swift in Sources */,
 				ED82F2722468DF64005070E7 /* MenuModels.swift in Sources */,
 				8F2C52B64F2ED25133D5AEE5 /* MusicSettingsViewController.swift in Sources */,
@@ -1189,6 +1207,7 @@
 				FBA10000000000000000000D /* PhoneGroups.swift in Sources */,
 				B424E0A2F4A1452DBB160AC9 /* PhoneGroupLink.swift in Sources */,
 				FBA200000000000000000011 /* PhoneMedia.swift in Sources */,
+				FBA200000000000000000015 /* PhoneProfiles.swift in Sources */,
 				BB2026000000000000000003 /* ProximityPairingSession.swift in Sources */,
 				BB2026000000000000000005 /* ProximityPairingViewController.swift in Sources */,
 				EDBDACC3247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift in Sources */,
@@ -1200,6 +1219,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA1122334455667788990001 /* FlashpaperTests.swift in Sources */,
+				F1A500010000000000000001 /* PlaybackCardTests.swift in Sources */,
+				F1A500010000000000000003 /* CameraEditorAndGridTests.swift in Sources */,
+				F1A500010000000000000005 /* SpotifyAndGroupTests.swift in Sources */,
+				F1A500010000000000000007 /* MovieAndCameraOrientationTests.swift in Sources */,
 				FB53F01932714A6187DCDF81 /* VideoEnvelopeTests.swift in Sources */,
 				CF1FA10A0582A1D4C338F1C3 /* FlashMessageTests.swift in Tests */,
 				AE17459F8D594550BC340E52 /* CaptureSensorTests.swift in Tests */,
@@ -1282,7 +1305,7 @@
 				);
 				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.joeblau.flashpaper;
-				OTHER_LDFLAGS = "$(inherited) -ObjC";
+				OTHER_LDFLAGS = "$(inherited) -ObjC -lc++";
 				SPOTIFY_CLIENT_ID = 1ddea407fc434d8c9262d50c5aa12cde;
 				SDKROOT = iphoneos;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -1423,7 +1446,7 @@
 				);
 				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.joeblau.flashpaper;
-				OTHER_LDFLAGS = "$(inherited) -ObjC";
+				OTHER_LDFLAGS = "$(inherited) -ObjC -lc++";
 				SPOTIFY_CLIENT_ID = 1ddea407fc434d8c9262d50c5aa12cde;
 				SDKROOT = iphoneos;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -1564,13 +1587,14 @@
 		};
 /* End XCConfigurationList section */
 
-/* Begin XCRemoteSwiftPackageReference section */
-		FBA100000000000000000001 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/firebase/firebase-ios-sdk.git";
-			traits = ();
-			requirement = {kind = exactVersion; version = 13.3.0; };
+/* Begin XCLocalSwiftPackageReference section */
+		FBD000000000000000000001 /* XCLocalSwiftPackageReference "Packages/FlashpaperDeps" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/FlashpaperDeps;
 		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
 		A411E11789F125049DED80B9 /* XCRemoteSwiftPackageReference "ios-sdk" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/spotify/ios-sdk.git";
@@ -1579,25 +1603,17 @@
 				version = 5.0.1;
 			};
 		};
-		B0DA00000000000000000001 /* XCRemoteSwiftPackageReference "nearby" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/google/nearby.git";
-			requirement = {
-				kind = revision;
-				revision = a972054ce945496b8c549a2143f43ebaa6561325;
-			};
-		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
 		FBA100000000000000000008 /* FirebaseAppCheck */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = FBA100000000000000000001 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
+			package = FBD000000000000000000001 /* XCLocalSwiftPackageReference "Packages/FlashpaperDeps" */;
 			productName = FirebaseAppCheck;
 		};
 		FBA100000000000000000002 /* FirebaseMessaging */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = FBA100000000000000000001 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
+			package = FBD000000000000000000001 /* XCLocalSwiftPackageReference "Packages/FlashpaperDeps" */;
 			productName = FirebaseMessaging;
 		};
 		48707DD18699501614F2728B /* SpotifyiOS */ = {
@@ -1607,7 +1623,7 @@
 		};
 		B0DA00000000000000000002 /* NearbyConnections */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = B0DA00000000000000000001 /* XCRemoteSwiftPackageReference "nearby" */;
+			package = FBD000000000000000000001 /* XCLocalSwiftPackageReference "Packages/FlashpaperDeps" */;
 			productName = NearbyConnections;
 		};
 /* End XCSwiftPackageProductDependency section */

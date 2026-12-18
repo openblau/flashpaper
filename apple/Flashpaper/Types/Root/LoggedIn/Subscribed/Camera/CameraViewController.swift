@@ -301,7 +301,9 @@ final class CameraViewController: UIViewController {
     }()
 
     lazy var previewView: CameraPreviewView = {
-        CameraPreviewView(session: cameraSession.session)
+        let preview = CameraPreviewView(session: cameraSession.session)
+        preview.cameraOverlay.onChooseAudioFile = { [weak self] in self?.chooseAudioFile() }
+        return preview
     }()
 
     let contactPageControl: UIPageControl = {
@@ -491,7 +493,7 @@ final class CameraViewController: UIViewController {
         }
     }
 
-    private func showSendError(_ message: String, feedback: Haptics.Cue = .error) {
+    func showSendError(_ message: String, feedback: Haptics.Cue = .error) {
         Haptics.play(feedback)
         statusToastTask?.cancel()
         statusToastLabel.text = "  \(message)  "
@@ -948,7 +950,10 @@ extension CameraViewController: ViewBootstrappable {
 
                     let group = Current.cloudKitSelectedGroupSubject.value
                     let capture = self.previewView.prepareCapture(for: group)
-                    let metadata = MovieMetadataSnapshot.capture(group: group?[GroupKey.name] as? String, sensors: capture.sensors)
+                    let overlay = self.previewView.cameraOverlay
+                    let metadata = MovieMetadataSnapshot.capture(group: group?[GroupKey.name] as? String,
+                                                                 sensors: capture.sensors, soundtrack: overlay.soundtrack?.clip)
+                    overlay.soundtrack = nil
                     let url = URL.randomOutboxSaveURL(with: .mov)
                     let watermark = capture.watermark
                     let syncMusic = !self.cameraSession.isVideoOnly && metadata.syncsAppleMusic

@@ -187,6 +187,9 @@ extension PeerPush {
 
     private func store(_ rows: [PhoneMembership], key: Curve25519.KeyAgreement.PrivateKey) {
         guard let data = try? JSONEncoder().encode(rows) else { return }
+        for old in self.rows(key) where old.state == .member && !rows.contains(old) {
+            profiles.remove(old, local: key.publicKey.rawRepresentation)
+        }
         defaults.set(data, forKey: storageKey(key))
         groupChanges.send()
         PhoneMedia.shared.refresh()
@@ -317,6 +320,10 @@ extension PeerPush {
         let list = rows(key)
         guard let effect = GroupEffect.apply(signal, from: peer, rows: list, now: nowMS) else { return nil }
         if !list.contains(effect.entry) { put(effect.entry, key: key) }
+        // Group media coming from the owner may have been forwarded for another member.
+        if signal.action == .sendMedia, let preview = effect.preview {
+            remember(PhoneProfile(name: preview.sender), for: effect.entry, local: key.publicKey.rawRepresentation)
+        }
         return effect
     }
 

@@ -66,8 +66,7 @@ export async function publish({ mode, build, bundle, token, request = fetch }) {
     )) {
       throw new Error('Play did not confirm the requested Open testing release');
     }
-    await api('POST', path + ':validate');
-    // Google's default can interrupt an unrelated review already in progress.
+    // Commit validates atomically and Google's default can interrupt an unrelated review in progress.
     await api('POST', path + ':commit?changesInReviewBehavior=ERROR_IF_IN_REVIEW');
   } catch (error) {
     // A timed-out commit may already have succeeded. Never automatically resubmit it.

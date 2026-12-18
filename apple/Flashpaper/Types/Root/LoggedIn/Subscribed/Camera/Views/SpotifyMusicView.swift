@@ -14,7 +14,6 @@ final class SpotifyMusicView: MusicCardPanel {
     private let connectedLabel = UILabel()
     private let client: SpotifyClient
     private let openButton = UIButton(configuration: .glass())
-    private let options = UIButton(configuration: .plain())
     private var nextCheck: Task<Void, Never>?
     private var latestPlayer: (state: SpotifyPlayback, canSeek: Bool)?
     private var latestCover: UIImage?
@@ -122,22 +121,16 @@ final class SpotifyMusicView: MusicCardPanel {
         toggle.accessibilityLabel = L10n.titleMusicSync
         toggle.accessibilityHint = "Attaches a Spotify link to videos."
         toggle.addTarget(self, action: #selector(selectTrack), for: .valueChanged)
-        connectedLabel.text = "Connected"
+        connectedLabel.text = "Connected · Link only"
+        connectedLabel.adjustsFontSizeToFitWidth = true
+        connectedLabel.minimumScaleFactor = 0.75
         connectedLabel.textColor = .white.withAlphaComponent(0.9)
         connectedLabel.font = .preferredFont(forTextStyle: .caption1)
         connectedLabel.adjustsFontForContentSizeCategory = true
         connectedLabel.accessibilityLabel = "Spotify connected"
-        let account = UIStackView(arrangedSubviews: [heading, connectedLabel])
-        account.axis = .vertical
-        header.addArrangedSubview(account)
-        options.configuration?.image = UIImage(systemName: "ellipsis")
-        options.configuration?.baseForegroundColor = .white
-        options.configuration?.contentInsets = .zero
-        options.accessibilityLabel = "Spotify options"
-        options.showsMenuAsPrimaryAction = true
-        header.addArrangedSubview(options)
-        options.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        options.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        // The native connection and what gets sent are separate pieces of information.
+        headingStack.addArrangedSubview(connectedLabel)
+        setSharingDetail("Song link only")
 
         cover.isUserInteractionEnabled = true
         cover.isAccessibilityElement = true
@@ -202,6 +195,7 @@ final class SpotifyMusicView: MusicCardPanel {
                               identifier: .paste) { [weak self] _ in
             self?.paste(itemProviders: UIPasteboard.general.itemProviders)
         })
+        items.append(importAction())
         options.menu = UIMenu(children: items)
     }
 
@@ -229,6 +223,7 @@ final class SpotifyMusicView: MusicCardPanel {
     private func updateAccount() {
         updateOptions()
         connectedLabel.isHidden = !client.isConnected
+        sharingDetail.isHidden = client.isConnected
         let action = action
         openButton.isEnabled = action != .connecting
         playPause.isEnabled = action != .connecting

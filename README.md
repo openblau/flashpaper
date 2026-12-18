@@ -42,7 +42,7 @@ Once confirmed, the group appears in the camera grid. Tap for a photo or hold fo
 
 Open an iMessage conversation and tap **+ → Flashpaper**. Flashpaper asks Messages to expand the camera automatically. Use the top-right arrows to collapse or expand it during that session.
 
-The expanded camera keeps the full drawing surface above the controls. Tap **Text**, **Music**, or **Draw**. Switch tools above the keyboard, then tap **Done** to bring back the capture card. Tap the trash button to clear the edits. Apple Music song details appear at the top of photos and at the bottom center of videos. Edited flashes match the camera crop. Videos keep the original microphone audio.
+The expanded camera keeps the full drawing surface above the controls. Tap **Text**, **Music**, or **Draw**. Switch tools above the keyboard, then tap **Done** to bring back the capture card. Tap the trash button to clear the edits. Music Sync applies only to videos. Edited flashes match the camera crop. Videos include microphone audio when available.
 
 Tap anywhere on the bottom card for a photo or hold to record up to ten seconds of video with sound. The compact camera has a circular shutter. In either size, slide up to zoom in or down to zoom out while holding the shutter. Release to finish. Flashpaper puts the capture straight into the message field and closes the camera.
 
@@ -58,7 +58,7 @@ If the drawer stays blank after a local reinstall, save any draft, close Message
 
 Both releases use one Git tag and one commit. With the current marketing version, `build-20` produces **1.0.0 (20)** on iPhone, its Messages extension and Android. Keep counting across version changes. Change the app version only when the owner requests a major, minor or patch release.
 
-Run `git fetch --tags origin` then `./scripts/mobile-build.sh next-tag`. Check both stores before reserving the number. Pushing a new `build-N` tag starts the [mobile beta workflow](.github/workflows/mobile-beta.yml). Once both builds pass, review the two pending deployments in GitHub Actions. Approval uploads the iPhone build to TestFlight and saves the Android build as a Google Play open-testing draft. See the [beta checklist](docs/mobile-beta.md) for configuration, retries and rollout.
+Run `git fetch --tags origin` then `./scripts/mobile-build.sh next-tag`. Check both stores before reserving the number. Pushing a new `build-N` tag starts the [mobile beta workflow](.github/workflows/mobile-beta.yml). Each platform deploys independently in parallel as soon as its own checks pass: iPhone uploads to TestFlight and Android saves a Google Play open-testing draft. See the [beta checklist](docs/mobile-beta.md) for configuration, retries and rollout.
 
 ## Camera controls by group
 
@@ -105,6 +105,10 @@ The default tests use local synthetic data. To run `VideoCloudTests`, add `FLASH
 To check **Continue with iCloud** on a signed development device, enable `FLASHPAPER_SIGN_IN_TESTS` for the test target. The test signs in with the device’s iCloud account, creates its Flashpaper development profile if needed, and reads the profile back from CloudKit.
 
 ## Music providers
+
+To include music in a video while wearing headphones, choose **Music → … → Add Audio File** on iPhone or Android. Pick an unprotected file you have permission to share. Drag the slider to the start time and tap Play to preview it. Tap **Done** and record. Flashpaper mixes that section with the microphone in the next video, so the recipient can hear it without a music subscription. Selecting a file replaces any song link. Reopen Music to remove it before recording.
+
+On iPhone, Music Sync can also mix an unprotected track from the Music library when iOS provides an exportable audio asset. Subscription tracks, Spotify and YouTube Music share song details or a link. The microphone can pick up music playing over a speaker, but it cannot hear the audio going to headphones.
 
 Choose **Menu → Music** to select Automatic, Apple Music, or Spotify. Automatic keeps an existing selection, prefers active Apple Music playback, then tries the connected Spotify account. When other audio is playing and Spotify is installed, Flashpaper can offer to connect. Only Spotify can identify the song.
 

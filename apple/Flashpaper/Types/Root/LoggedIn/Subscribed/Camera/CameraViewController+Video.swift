@@ -22,7 +22,7 @@ nonisolated enum WatermarkError: Error, LocalizedError, Sendable {
 
 /// Check the exact file handed to encryption, without decoding or transcoding it.
 nonisolated enum OutgoingMovie {
-    enum ValidationError: Error { case invalidVideo, missingAudio }
+    enum ValidationError: Error { case invalidVideo, missingAudio, soundtrackFailed }
 
     static func requireAudio(_ asset: AVURLAsset) async throws {
         guard let audio = try await asset.loadTracks(withMediaType: .audio).first,
@@ -45,9 +45,11 @@ nonisolated enum OutgoingMovie {
 nonisolated enum VideoWatermarkCompositor {
     static func prepare(_ movie: AVURLAsset, watermark: UIImage?, metadata: [AVMetadataItem],
                         music: MusicClip?, segments: [RecordedTimelineSegment] = [],
-                        audioMode: RecordedMovie.AudioMode = .microphone) async throws -> URL {
+                        audioMode: RecordedMovie.AudioMode = .microphone,
+                        onMusicUnavailable: (@MainActor @Sendable () -> Void)? = nil) async throws -> URL {
         if audioMode == .microphone { try await OutgoingMovie.requireAudio(movie) }
-        if audioMode == .microphone, let music {
+        if let music {
+            defer { withExtendedLifetime(music.importedFile) {} }
             do {
                 let (composition, mix, alignedDuration) = try await mixMusic(music, into: movie, segments: segments)
                 return try await export(
@@ -60,6 +62,8 @@ nonisolated enum VideoWatermarkCompositor {
                 )
             } catch {
                 try Task.checkCancellation()
+                if music.importedFile != nil { throw OutgoingMovie.ValidationError.soundtrackFailed }
+                await onMusicUnavailable?()
                 AppLogger.avFoundation.notice("Song unavailable for export, keeping microphone audio: \(error.localizedDescription, privacy: .public)")
             }
         }
@@ -89,9 +93,7 @@ nonisolated enum VideoWatermarkCompositor {
 
         let composition = AVMutableComposition()
         guard let sourceVideo = try await movie.loadTracks(withMediaType: .video).first,
-              let sourceMic = try await movie.loadTracks(withMediaType: .audio).first,
               let videoTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
-              let mic = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid),
               let music = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
             throw OutgoingMovie.ValidationError.missingAudio
         }
@@ -99,7 +101,14 @@ nonisolated enum VideoWatermarkCompositor {
         videoTrack.preferredTransform = try await sourceVideo.load(.preferredTransform)
         // Insert the exact overlapping video+mic range at .zero so neither track overhangs on replay.
         try videoTrack.insertTimeRange(alignedRange, of: sourceVideo, at: .zero)
-        try mic.insertTimeRange(alignedRange, of: sourceMic, at: .zero)
+        var mic: AVMutableCompositionTrack?
+        if let sourceMic = try await movie.loadTracks(withMediaType: .audio).first {
+            guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw OutgoingMovie.ValidationError.missingAudio
+            }
+            try track.insertTimeRange(alignedRange, of: sourceMic, at: .zero)
+            mic = track
+        }
 
         // Align song segments with any camera-flip timeline cuts so studio music and mic stay phase-synced.
         var insertedSongEnd = CMTime.zero
@@ -124,13 +133,16 @@ nonisolated enum VideoWatermarkCompositor {
         }
         guard insertedSongEnd > .zero else { throw OutgoingMovie.ValidationError.missingAudio }
 
-        let microphone = AVMutableAudioMixInputParameters(track: mic)
-        microphone.setVolume(0.5, at: .zero)
-        if insertedSongEnd < duration { microphone.setVolume(1, at: insertedSongEnd) }
         let soundtrack = AVMutableAudioMixInputParameters(track: music)
-        soundtrack.setVolume(0.5, at: .zero)
+        soundtrack.setVolume(mic == nil ? 1 : 0.5, at: .zero)
         let mix = AVMutableAudioMix()
-        mix.inputParameters = [microphone, soundtrack]
+        mix.inputParameters = [soundtrack]
+        if let mic {
+            let microphone = AVMutableAudioMixInputParameters(track: mic)
+            microphone.setVolume(0.5, at: .zero)
+            if insertedSongEnd < duration { microphone.setVolume(1, at: insertedSongEnd) }
+            mix.inputParameters.append(microphone)
+        }
         return (composition, mix, duration)
     }
 
@@ -193,7 +205,7 @@ nonisolated enum VideoWatermarkCompositor {
         do {
             try await exportSession.export(to: outputFileURL, as: .mov)
             let rendered = AVURLAsset(url: outputFileURL)
-            if hasAudio { try await OutgoingMovie.requireAudio(rendered) }
+            if hasAudio || mix != nil { try await OutgoingMovie.requireAudio(rendered) }
             let exportedSize = try await OutgoingMovie.validate(rendered)
             guard exportedSize == videoSize else { throw OutgoingMovie.ValidationError.invalidVideo }
             return outputFileURL
@@ -227,7 +239,13 @@ extension CameraViewController {
                 music: metadata.music?.clip,
                 segments: recorded.segments,
                 audioMode: recorded.audioMode
-            )
+            ) { [weak self] in
+                guard let self, isSendPending(sendID) else { return }
+                showSendError("Song unavailable. Sending without music.", feedback: .warning)
+            }
+        } catch OutgoingMovie.ValidationError.soundtrackFailed {
+            handlePreparedMessages(.failed("Couldn’t mix the audio file. Video wasn’t sent."), for: sendID)
+            return
         } catch {
             AppLogger.avFoundation.error("Outgoing video preparation failed: \(error.localizedDescription, privacy: .public)")
             handlePreparedMessages(.failed("Couldn’t prepare the video. Please record it again."), for: sendID)

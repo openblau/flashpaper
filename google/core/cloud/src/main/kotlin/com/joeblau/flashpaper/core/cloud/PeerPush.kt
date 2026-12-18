@@ -2,11 +2,16 @@ package com.joeblau.flashpaper.core.cloud
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.PhoneRoster
+import java.io.File
+import java.nio.ByteBuffer
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import com.google.firebase.auth.FirebaseAuth
@@ -98,6 +103,7 @@ internal class PeerChannel(local: AgreementKeyPair, peer: ByteArray) {
 }
 
 class PeerPush internal constructor(
+    internal val authState: StateFlow<AuthState>,
     context: Context,
     private val keyStore: SecretKeyStore,
     private val notifications: NotificationHelper,
@@ -126,6 +132,7 @@ class PeerPush internal constructor(
         val pairedPeerIds: Set<String>,
     )
 
+    private val rosterDirectory = File(context.cacheDir, "phone-rosters")
     private val pairs = context.getSharedPreferences("paired_phones", Context.MODE_PRIVATE)
     private val prefs = context.getSharedPreferences("peer_push_v1", Context.MODE_PRIVATE)
     private val http: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -292,8 +299,42 @@ class PeerPush internal constructor(
         return Json.decodeFromString<List<PhoneMembership>>(text)
     }
 
+    private fun rosterFile(key: AgreementKeyPair, row: PhoneMembership): File {
+        val id = key.publicKey.web64() + "." + row.cameraId + "." + row.generation
+        return File(rosterDirectory, id.fingerprint())
+    }
+
+    override suspend fun phoneRoster(row: PhoneMembership): PhoneRoster? = withContext(Dispatchers.IO) {
+        if (row.owned || row.state != State.MEMBER || row !in memberships()) return@withContext null
+        val user = uid() ?: return@withContext null
+        val key = local(user) ?: return@withContext null
+        runCatching {
+            val bytes = rosterFile(key, row).readBytes()
+            decodePhoneRoster(bytes.copyOfRange(8, bytes.size))
+        }.getOrNull()?.takeIf { user == uid() }
+    }
+
+    internal fun storeRoster(user: String, row: PhoneMembership, sent: Long, payload: ByteArray) {
+        if (row.owned || row.state != State.MEMBER || user != uid()) return
+        if (runCatching { decodePhoneRoster(payload) }.isFailure) return
+        val key = local(user) ?: return
+        synchronized(this) {
+            if (user != uid() || row !in rows(key)) return
+            val file = rosterFile(key, row)
+            val old = runCatching { file.readBytes() }.getOrNull()
+            if (old != null && old.size >= 8 && ByteBuffer.wrap(old).long > sent) return
+            val data = ByteBuffer.allocate(8 + payload.size).putLong(sent).put(payload).array()
+            if (runCatching { MediaStoragePaths.writeAtomically(file, data) }.isFailure) return
+            if (old == null || old.size < 8 || !old.copyOfRange(8, old.size).contentEquals(payload)) {
+                groupChanges.update { it + 1 }
+            }
+        }
+    }
+
     private fun store(key: AgreementKeyPair, entries: List<PhoneMembership>) {
+        val removed = rows(key).filter { !it.owned && it.state == State.MEMBER && it !in entries }
         check(prefs.edit().putString("groups." + key.publicKey.web64(), Json.encodeToString(entries)).commit())
+        removed.forEach { rosterFile(key, it).delete() }
         membershipsCache = null
         groupChanges.update { it + 1 }
         media.refresh()

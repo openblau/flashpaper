@@ -1,3 +1,4 @@
+import java.io.StringReader
 import java.util.Properties
 
 plugins {
@@ -9,19 +10,19 @@ plugins {
 
 // Automatically activate Firebase / Google Services whenever google/app/google-services.json is dropped in,
 // while keeping clean CI and unconfigured local builds green without requiring private Firebase files.
-if (file("google-services.json").exists()) {
+if (layout.projectDirectory.file("google-services.json").asFile.exists()) {
     apply(plugin = "com.google.gms.google-services")
 }
 
 val localProps = Properties().apply {
-    val f = rootProject.file("local.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
+    val content = providers.fileContents(rootProject.layout.projectDirectory.file("local.properties")).asText.orNull
+    if (!content.isNullOrBlank()) load(StringReader(content))
 }
 
 fun secretProp(name: String): String =
     localProps.getProperty(name)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: project.findProperty(name)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        ?: System.getenv(name)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: providers.gradleProperty(name).orNull?.trim()?.takeIf { it.isNotEmpty() }
+        ?: providers.environmentVariable(name).orNull?.trim()?.takeIf { it.isNotEmpty() }
         ?: ""
 
 android {
@@ -32,8 +33,8 @@ android {
         applicationId = "com.joeblau.flashpaper"
         minSdk = 29
         targetSdk = 36
-        versionCode = (project.findProperty("FLASHPAPER_VERSION_CODE")?.toString()?.toIntOrNull()) ?: 18
-        versionName = (project.findProperty("FLASHPAPER_VERSION_NAME")?.toString()) ?: "1.0.0"
+        versionCode = providers.gradleProperty("FLASHPAPER_VERSION_CODE").orNull?.toIntOrNull() ?: 18
+        versionName = providers.gradleProperty("FLASHPAPER_VERSION_NAME").orNull ?: "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -46,9 +47,9 @@ android {
         buildConfigField("String", "SPOTIFY_CLIENT_ID", "\"$spotifyClientId\"")
         buildConfigField("String", "WEATHER_API_KEY", "\"$weatherApiKey\"")
         buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"$googleWebClientId\"")
-        buildConfigField("boolean", "FLASHPAPER_GCP_TESTS", (project.findProperty("flashpaperGcpTests")?.toString() ?: "false"))
-        buildConfigField("boolean", "FLASHPAPER_SIGN_IN_TESTS", (project.findProperty("flashpaperSignInTests")?.toString() ?: "false"))
-        buildConfigField("boolean", "FLASHPAPER_WEATHER_TESTS", (project.findProperty("flashpaperWeatherTests")?.toString() ?: "false"))
+        buildConfigField("boolean", "FLASHPAPER_GCP_TESTS", providers.gradleProperty("flashpaperGcpTests").orNull ?: "false")
+        buildConfigField("boolean", "FLASHPAPER_SIGN_IN_TESTS", providers.gradleProperty("flashpaperSignInTests").orNull ?: "false")
+        buildConfigField("boolean", "FLASHPAPER_WEATHER_TESTS", providers.gradleProperty("flashpaperWeatherTests").orNull ?: "false")
 
         manifestPlaceholders["MAPS_API_KEY"] = mapsApiKey
     }

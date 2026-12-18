@@ -18,6 +18,7 @@ EOF
 
 bundle_aab() {
   local tag="${1:-}"
+  shift || true
   # Keep historical android-build-N tags usable for local rebuilds.
   local version_code version_name
   version_code=$("$MOBILE" number "${tag#android-}")
@@ -27,7 +28,7 @@ bundle_aab() {
   echo "Building Flashpaper Android AAB $version_name ($version_code) from tag $tag..."
   (
     cd "$GOOGLE_DIR"
-    ./gradlew :app:bundleRelease \
+    ./gradlew :app:bundleRelease "$@" \
       -PFLASHPAPER_VERSION_CODE="$version_code" \
       -PFLASHPAPER_VERSION_NAME="$version_name"
   )
@@ -79,7 +80,7 @@ sign_aab() {
 
 case "${1:-}" in
   next-tag) exec "$MOBILE" next-tag ;;
-  bundle) bundle_aab "${2:-}" ;;
+  bundle) shift; bundle_aab "$@" ;;
   sign) sign_aab "${2:-}" ;;
   *) usage ;;
 esac

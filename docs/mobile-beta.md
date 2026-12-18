@@ -4,9 +4,9 @@
 
 Fetch tags from origin and run `./scripts/mobile-build.sh next-tag` from the repository root. Both platform scripts use the same counter, including past `android-build-N` tags. Check TestFlight and Play for any higher uploads made outside Git before choosing a number. Reserve one unique `build-N` tag on the reviewed commit. Never move a tag after either store has accepted its build.
 
-The [Mobile beta workflow](../.github/workflows/mobile-beta.yml) tests iPhone and Android at the same commit. It checks both Apple bundle IDs, both Apple versions and the Android manifest against the shared release number. The workflow must already be on the default branch and in the selected tag. Pushing a new `build-N` tag queues both deployments once the checks pass. Review the commit and approve the `testflight` and `google-play` environments in GitHub Actions.
+The [Mobile beta workflow](../.github/workflows/mobile-beta.yml) tests and archives iPhone (in parallel jobs) and Android at the same commit. It checks both Apple bundle IDs, both Apple versions and the Android manifest against the shared release number. The workflow must already be on the default branch and in the selected tag. Pushing a new `build-N` tag stages each platform independently in parallel as soon as its own checks pass, with no manual approval step.
 
-| Destination | Default after approval |
+| Destination | Default on `build-*` tag push |
 | --- | --- |
 | [TestFlight](https://appstoreconnect.apple.com/apps/6846602265/testflight/ios) | Upload the verified app and Messages extension for processing. Existing tester group settings apply. |
 | [Google Play open testing](https://play.google.com/console/u/0/developers/7236902340762618251/app/4974263757167237276/tracks/open-testing) | Upload the signed bundle and save it as a draft on the `beta` track. Finish the rollout in Play Console when ready. |
@@ -47,9 +47,11 @@ Use single-line Base64 for the two client files. Both apps use `com.joeblau.flas
 
 ### Configure signing and upload
 
-Restrict both environments to `build-*` tags and require a trusted reviewer. The repository is public. Keep signing and store secrets in their respective protected environments. Store the independent artifact encryption passphrase in the repository secret `PLAY_ARTIFACT_PASSWORD` and a password manager. Both platforms use this secret for transfer. Artifacts expire after one day.
+Restrict both environments to `build-*` tags so only maintainers with tag-push rights can trigger deployments. The repository is public. Keep signing and store secrets in their respective protected environments. Store the independent artifact encryption passphrase in the repository secret `PLAY_ARTIFACT_PASSWORD` and a password manager. Both platforms use this secret for transfer. Artifacts expire after one day.
 
-**TestFlight.** Set `ASC_KEY_ID`, `ASC_ISSUER_ID` and `ASC_PRIVATE_KEY_BASE64` in `testflight`. The last value is the single-line Base64 encoding of the App Store Connect team key file. Use a key authorized for distribution signing and upload. Keep the private key out of Git. The workflow restores it only for the signing step. Xcode applies the app entitlements before cloud signing and keeps `manageAppVersionAndBuildNumber` disabled.
+**TestFlight.** Set `ASC_KEY_ID`, `ASC_ISSUER_ID` and `ASC_PRIVATE_KEY_BASE64` in `testflight`. The last value is the single-line Base64 encoding of the App Store Connect team key file. Use a key authorized for distribution signing and upload. Keep the private key out of Git. The workflow restores it only for the signing step. `testflight.sh` exports the signed IPA locally with Apple automatic cloud signing (`manageAppVersionAndBuildNumber` disabled) and uploads it directly with `xcrun altool --upload-package`.
+
+**Prebuilt iOS binary dependencies.** `apple/Packages/FlashpaperDeps` links prebuilt static XCFrameworks for Firebase (`Core`, `Messaging`, `AppCheck`) and `NearbyCoreAdapter` hosted as GitHub Release assets, avoiding ~8 minutes of C++/gRPC/Firebase compilation per build. To refresh those assets when upgrading Firebase or `google/nearby`, run the [Build iOS binary dependencies](../.github/workflows/ios-deps.yml) workflow or `./apple/scripts/build-ios-deps.sh --sync-package <tag>`.
 
 **Google Play.** Set `PLAY_UPLOAD_KEYSTORE_BASE64`, `PLAY_UPLOAD_ALIAS`, `PLAY_STORE_PASSWORD` and `PLAY_KEY_PASSWORD` in `google-play`. Back up the upload key separately. Set the environment variables `PLAY_WORKLOAD_IDENTITY_PROVIDER` and `PLAY_SERVICE_ACCOUNT` to the full provider resource name and service account email.
 
@@ -79,4 +81,4 @@ After both checks pass, sign the verified Android bundle in the same workspace. 
 
 ## Recover from an interrupted release
 
-The publisher checks the uploaded version code and SHA-256, validates the edit and requests an error if another review is in progress. It stops on an existing draft, an unfinished rollout or an equal or higher Open testing version. After a timeout, inspect Play Console before retrying. Complete any saved draft there instead of uploading the same code again. If the build changed, choose a new tag for both apps. Review and propagation times can differ between stores.
+The publisher checks the uploaded version code and SHA-256 and commits the edit with `changesInReviewBehavior=ERROR_IF_IN_REVIEW` so Google rejects the commit if another review is in progress. It stops on an existing draft, an unfinished rollout or an equal or higher Open testing version. After a timeout, inspect Play Console before retrying. Complete any saved draft there instead of uploading the same code again. If the build changed, choose a new tag for both apps. Review and propagation times can differ between stores.
