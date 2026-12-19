@@ -7,9 +7,12 @@ import com.google.android.gms.tasks.Task
 import com.google.android.gms.tasks.Tasks
 import com.joeblau.flashpaper.core.model.NearbyPairingOffer
 import com.joeblau.flashpaper.core.model.PhoneMembership
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -113,6 +116,62 @@ class PhonePairingSessionTest {
     }
 
     @Test
+    fun scopeCancelledDuringRecordWriteStillRollsBackProvisionalPair() = runTest {
+        // The owner's scope (viewModelScope) is cancelled and stop() runs while the record write is in flight.
+        val sessionScope = CoroutineScope(Job() + StandardTestDispatcher(testScheduler))
+        val records = FakePairingRecords()
+        val fixture = Fixture(sessionScope, StandardTestDispatcher(testScheduler), discover = false, records = records)
+        records.onPut = {
+            fixture.session.stop()
+            sessionScope.cancel()
+        }
+        fixture.connect()
+        fixture.session.onPayload("endpoint", PhonePairingWire.identity(peerKey))
+        runCurrent()
+
+        assertEquals(1, records.putCount)
+        assertTrue(records.entries.isEmpty())
+        assertEquals(0, fixture.offerCount)
+        assertFalse(fixture.states.any { it is PhonePairingState.Paired })
+    }
+
+    @Test
+    fun scopeCancelledDuringHostOfferWithdrawsOfferAndRollsBackPair() = runTest {
+        val sessionScope = CoroutineScope(Job() + StandardTestDispatcher(testScheduler))
+        val gate = CompletableDeferred<Unit>()
+        val fixture = Fixture(sessionScope, StandardTestDispatcher(testScheduler), discover = false, offerGate = gate)
+        fixture.connect()
+        fixture.session.onPayload("endpoint", PhonePairingWire.identity(peerKey))
+        runCurrent()
+        assertEquals(1, fixture.offerCount)
+        assertEquals(1, fixture.records.entries.size)
+
+        fixture.session.stop()
+        sessionScope.cancel()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertTrue(fixture.records.entries.isEmpty())
+        assertEquals(listOf(hostMembership), fixture.withdrawnOffers)
+        assertTrue(fixture.operations.sentPayloads.none { it.bytes.size > 36 })
+        assertFalse(fixture.states.any { it is PhonePairingState.Paired })
+    }
+
+    @Test
+    fun scopeCancelledWithoutStopDuringRecordWriteDoesNotLeaveOrphanRecord() = runTest {
+        val sessionScope = CoroutineScope(Job() + StandardTestDispatcher(testScheduler))
+        val records = FakePairingRecords()
+        records.onPut = { sessionScope.cancel() }
+        val fixture = Fixture(sessionScope, StandardTestDispatcher(testScheduler), discover = false, records = records)
+        fixture.connect()
+        fixture.session.onPayload("endpoint", PhonePairingWire.identity(peerKey))
+        runCurrent()
+
+        assertEquals(1, records.putCount)
+        assertTrue(records.entries.isEmpty())
+    }
+
+    @Test
     fun hostCommitsPairAfterReceiptWithoutWithdrawingCompletedOffer() = runTest {
         val fixture = Fixture(this, StandardTestDispatcher(testScheduler), discover = false)
         fixture.connect()
@@ -177,6 +236,7 @@ class PhonePairingSessionTest {
         ownKey: ByteArray = this@PhonePairingSessionTest.ownKey,
         discover: Boolean,
         val records: FakePairingRecords = FakePairingRecords(),
+        private val offerGate: CompletableDeferred<Unit>? = null,
     ) {
         val operations = FakePairingOperations()
         val states = mutableListOf<PhonePairingState>()
@@ -192,6 +252,7 @@ class PhonePairingSessionTest {
             discover = discover,
             offer = {
                 offerCount += 1
+                offerGate?.await()
                 NearbyPairingOffer(ByteArray(54) { 7 }, hostMembership)
             },
             receiveOffer = { _, _ ->
@@ -271,8 +332,14 @@ class PhonePairingSessionTest {
 
     private class FakePairingRecords : PhonePairingRecordStore {
         val entries = mutableSetOf<String>()
+        var putCount = 0
+        var onPut: (() -> Unit)? = null
         override fun contains(entry: String): Boolean = entry in entries
-        override fun put(entry: String): Boolean = entries.add(entry)
+        override fun put(entry: String): Boolean {
+            putCount += 1
+            onPut?.invoke()
+            return entries.add(entry)
+        }
         override fun remove(entry: String) {
             entries.remove(entry)
         }

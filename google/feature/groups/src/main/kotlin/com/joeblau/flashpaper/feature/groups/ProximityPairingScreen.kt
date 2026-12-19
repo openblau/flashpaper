@@ -631,6 +631,7 @@ class ProximityPairingViewModel(
     private val sessionCommandMutex = Mutex()
     private var commandGeneration = 0L
     private var externalJoinUrl: String? = null
+    private var phoneLinkJoinUrl: String? = null
 
     fun confirmPhone() = device?.confirm()
 
@@ -686,6 +687,7 @@ class ProximityPairingViewModel(
         preparation = null
         joinJob?.cancel()
         joinJob = null
+        phoneLinkJoinUrl = null
         device?.stop()
         device = null
         _shareUrl.value = null
@@ -873,14 +875,27 @@ class ProximityPairingViewModel(
         val phoneLink = peerNotifications?.canonicalPhoneLink(rawUrl)
         if (phoneLink != null) {
             val push = requireNotNull(peerNotifications)
+            // A repeated read of the same link must not cancel a join that may already have posted its request.
+            if (phoneLinkJoinUrl == phoneLink &&
+                (_phone.value is PhonePairingState.Exchanging || _phone.value is PhonePairingState.Paired)
+            ) {
+                return true
+            }
             stopPhone()
             externalJoinUrl = null
+            phoneLinkJoinUrl = phoneLink
             val generation = commandGeneration
             haptics?.play(HapticCue.TAP)
             _screenState.update { it.copy(selectedMode = PairingMode.JOIN) }
             _phone.value = PhonePairingState.Exchanging
             preparation = viewModelScope.launch {
                 try {
+                    // Retire any QR/NFC coordinator join the same way startExternalJoin does.
+                    sessionCommandMutex.withLock {
+                        if (generation != commandGeneration) return@launch
+                        coordinator.stopAndAwait()
+                    }
+                    if (generation != commandGeneration) return@launch
                     val joined = push.joinPhoneLink(phoneLink)
                     if (generation != commandGeneration) return@launch
                     _phone.value = PhonePairingState.Paired(joined)
