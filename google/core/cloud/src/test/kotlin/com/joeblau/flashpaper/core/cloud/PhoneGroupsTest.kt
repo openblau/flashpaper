@@ -14,6 +14,13 @@ class PhoneGroupsTest {
     private val id = "12345678-abcd-4000-8000-000000000002"
     private val invite = PhoneMembership(id, "Friends 🌎", "android", true, now, State.INVITED)
 
+    @Test fun ownedGroupIdsUseCanonicalAppleUppercase() {
+        assertEquals("12345678-ABCD-4000-8000-000000000002", canonicalOwnedGroupId(id))
+        val created = newOwnedGroupId()
+        assertEquals(created.uppercase(), created)
+        assertEquals(created, canonicalOwnedGroupId(created.lowercase()))
+    }
+
     @Test fun swiftWireFormatAndRelayLimit() {
         val bytes = "4650473101000000006553f100cafebabe00004000800000000000000112345678abcd400080000000000000020000018bcfe5687b467269656e647320f09f8c8e"
             .chunked(2).map { it.toInt(16).toByte() }.toByteArray()

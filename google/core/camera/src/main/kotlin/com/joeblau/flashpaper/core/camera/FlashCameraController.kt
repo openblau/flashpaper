@@ -91,6 +91,15 @@ enum class CameraFacing(val lensFacing: Int) {
         CameraSelector.Builder().requireLensFacing(lensFacing).build()
 }
 
+internal fun resolveAvailableCameraFacing(
+    preferred: CameraFacing,
+    hasCamera: (CameraFacing) -> Boolean,
+): CameraFacing = when {
+    hasCamera(preferred) -> preferred
+    hasCamera(preferred.opposite) -> preferred.opposite
+    else -> preferred
+}
+
 /**
  * Observable camera session, zoom, and recording state consumed by Compose UI layers.
  */
@@ -106,6 +115,14 @@ data class CameraState(
     val currentDisplayZoom: Float = 1f,
     val recordingStartedAtMs: Long? = null,
     val errorMessage: String? = null,
+)
+
+internal fun CameraState.resetForUnbind(facing: CameraFacing): CameraState = CameraState(facing = facing)
+
+internal fun CameraState.resetAfterRecordingStartFailure(message: String): CameraState = copy(
+    isRecording = false,
+    recordingStartedAtMs = null,
+    errorMessage = message,
 )
 
 /**
@@ -211,13 +228,16 @@ class FlashCameraController(
      * Unbinds all CameraX use cases cleanly without destroying the controller.
      */
     fun unbind() {
+        stopRecording()
         zoomRampJob?.cancel()
         zoomRampJob = null
         zoomCoalescer.clear()
-        mainExecutor.execute {
-            cameraProvider?.unbindAll()
-            boundCamera = null
-            _state.update { it.copy(isBound = false, isFlipping = false) }
+        scope.launch {
+            sessionMutex.withLock {
+                withContext(Dispatchers.Main.immediate) {
+                    unbindInternal()
+                }
+            }
         }
     }
 
@@ -441,79 +461,90 @@ class FlashCameraController(
         val startMs = SystemClock.elapsedRealtime()
         primedAtMs = null
 
-        val outputOptions = FileOutputOptions.Builder(outputFile)
-            .setDurationLimitMillis(Constants.MAX_VIDEO_DURATION_MS)
-            .build()
+        try {
+            val outputOptions = FileOutputOptions.Builder(outputFile)
+                .setDurationLimitMillis(Constants.MAX_VIDEO_DURATION_MS)
+                .build()
 
-        var pending = videoCapture.output.prepareRecording(appContext, outputOptions)
-        val hasRecordAudioPermission = ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.RECORD_AUDIO,
-        ) == PackageManager.PERMISSION_GRANTED
+            var pending = videoCapture.output.prepareRecording(appContext, outputOptions)
+            val hasRecordAudioPermission = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
 
-        if (withAudio && hasRecordAudioPermission) {
-            pending = pending.withAudioEnabled()
-        }
-        pending = pending.asPersistentRecording()
+            if (withAudio && hasRecordAudioPermission) {
+                pending = pending.withAudioEnabled()
+            }
+            pending = pending.asPersistentRecording()
 
-        val countdownTracker = RecordingCountdownTracker(startedAtMs = startMs)
+            val countdownTracker = RecordingCountdownTracker(startedAtMs = startMs)
 
-        _state.update {
-            it.copy(
-                isRecording = true,
-                recordingStartedAtMs = startMs,
-                errorMessage = null,
-            )
-        }
+            _state.update {
+                it.copy(
+                    isRecording = true,
+                    recordingStartedAtMs = startMs,
+                    errorMessage = null,
+                )
+            }
 
-        val recording = pending.start(mainExecutor) { event ->
-            when (event) {
-                is VideoRecordEvent.Start -> {
-                    startCountdownLoop(countdownTracker, onWarningTick)
-                }
-                // CameraX reports encoded duration in batches. The meter uses the same
-                // monotonic start time as the warning cues and recording cutoff.
-                is VideoRecordEvent.Status -> Unit
-                is VideoRecordEvent.Finalize -> {
-                    recordingCountdownJob?.cancel()
-                    recordingCountdownJob = null
-                    activeRecording = null
-
-                    _state.update {
-                        it.copy(
-                            isRecording = false,
-                            recordingStartedAtMs = null,
-                        )
+            val recording = pending.start(mainExecutor) { event ->
+                when (event) {
+                    is VideoRecordEvent.Start -> {
+                        startCountdownLoop(countdownTracker, onWarningTick)
                     }
-                    resetZoomToDefault(animated = resetZoomOnStopAnimated)
+                    // CameraX reports encoded duration in batches. The meter uses the same
+                    // monotonic start time as the warning cues and recording cutoff.
+                    is VideoRecordEvent.Status -> Unit
+                    is VideoRecordEvent.Finalize -> {
+                        recordingCountdownJob?.cancel()
+                        recordingCountdownJob = null
+                        activeRecording = null
 
-                    val reachedCap = event.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
-                    val isSuccess = !event.hasError() || reachedCap
-                    if (isSuccess && outputFile.exists() && outputFile.length() > 0L) {
-                        scope.launch {
-                            val durationMs = withContext(Dispatchers.IO) {
-                                runCatching { movieDurationMs(outputFile) }.getOrNull()?.takeIf { it > 0 }
-                                    ?: (event.recordingStats.recordedDurationNanos / 1_000_000L)
-                            }.coerceIn(0L, Constants.MAX_VIDEO_DURATION_MS)
-                            val movie = VideoRecordingResult(
-                                file = outputFile,
-                                durationMs = durationMs,
-                                segments = continuousRecordingSegments(durationMs * 1_000L),
-                                reachedDurationCap = reachedCap,
+                        _state.update {
+                            it.copy(
+                                isRecording = false,
+                                recordingStartedAtMs = null,
                             )
-                            onFinalized(Result.success(movie))
                         }
-                    } else {
-                        val cause = event.cause
-                            ?: IllegalStateException("Video recording failed with code ${event.error}")
-                        onFinalized(Result.failure(cause))
+                        resetZoomToDefault(animated = resetZoomOnStopAnimated)
+
+                        val reachedCap = event.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
+                        val isSuccess = !event.hasError() || reachedCap
+                        if (isSuccess && outputFile.exists() && outputFile.length() > 0L) {
+                            scope.launch {
+                                val durationMs = withContext(Dispatchers.IO) {
+                                    runCatching { movieDurationMs(outputFile) }.getOrNull()?.takeIf { it > 0 }
+                                        ?: (event.recordingStats.recordedDurationNanos / 1_000_000L)
+                                }.coerceIn(0L, Constants.MAX_VIDEO_DURATION_MS)
+                                val movie = VideoRecordingResult(
+                                    file = outputFile,
+                                    durationMs = durationMs,
+                                    segments = continuousRecordingSegments(durationMs * 1_000L),
+                                    reachedDurationCap = reachedCap,
+                                )
+                                onFinalized(Result.success(movie))
+                            }
+                        } else {
+                            val cause = event.cause
+                                ?: IllegalStateException("Video recording failed with code ${event.error}")
+                            onFinalized(Result.failure(cause))
+                        }
                     }
                 }
             }
-        }
 
-        activeRecording = recording
-        return true
+            activeRecording = recording
+            return true
+        } catch (error: Throwable) {
+            recordingCountdownJob?.cancel()
+            recordingCountdownJob = null
+            activeRecording = null
+            _state.update {
+                it.resetAfterRecordingStartFailure(error.message ?: "Failed to start recording")
+            }
+            onFinalized(Result.failure(error))
+            return false
+        }
     }
 
     /** Stops the currently active video recording cleanly. */
@@ -529,17 +560,31 @@ class FlashCameraController(
         zoomRampJob?.cancel()
         zoomRampJob = null
         zoomCoalescer.clear()
-        mainExecutor.execute {
-            cameraProvider?.unbindAll()
-            boundCamera = null
-            previewUseCase = null
-            imageCaptureUseCase = null
-            videoCaptureUseCase = null
-            lifecycleOwner = null
-            previewView = null
+        scope.launch {
+            sessionMutex.withLock {
+                withContext(Dispatchers.Main.immediate) {
+                    unbindInternal()
+                    lifecycleOwner = null
+                    previewView = null
+                    cameraProvider = null
+                }
+            }
+            captureExecutor.shutdown()
+            scope.cancel()
         }
-        scope.cancel()
-        captureExecutor.shutdown()
+    }
+
+    private fun unbindInternal() {
+        cameraProvider?.unbindAll()
+        boundCamera = null
+        previewUseCase = null
+        imageCaptureUseCase = null
+        videoCaptureUseCase = null
+        activeRecording = null
+        recordingCountdownJob?.cancel()
+        recordingCountdownJob = null
+        primedAtMs = null
+        _state.value = _state.value.resetForUnbind(requestedFacing.get())
     }
 
     // MARK: - Internal Binding & Camera2 Interop
@@ -890,11 +935,7 @@ class FlashCameraController(
     private fun resolveAvailableFacing(
         provider: ProcessCameraProvider,
         preferred: CameraFacing,
-    ): CameraFacing = when {
-        hasCamera(provider, preferred) -> preferred
-        hasCamera(provider, preferred.opposite) -> preferred.opposite
-        else -> preferred
-    }
+    ): CameraFacing = resolveAvailableCameraFacing(preferred) { hasCamera(provider, it) }
 
     private fun hasCamera(provider: ProcessCameraProvider, facing: CameraFacing): Boolean =
         runCatching { provider.hasCamera(facing.toCameraSelector()) }.getOrDefault(false)
