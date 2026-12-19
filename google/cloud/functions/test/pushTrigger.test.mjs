@@ -493,7 +493,12 @@ describe("Delivery-gated media cleanup", () => {
     }));
   }
 
-  function fixture({ parentExists = true, receiptIds = ["receipt-alice"], deliveredReceiptIds = receiptIds } = {}) {
+  function fixture({
+    parentExists = true,
+    receiptIds = ["receipt-alice"],
+    deliveredReceiptIds = receiptIds,
+    otherReceipts = () => [],
+  } = {}) {
     const manifest = manifestFor(receiptIds);
     const envelopeId = "video-" + createHash("sha256").update(manifest).digest("hex");
     const envelopeRef = {
@@ -513,11 +518,19 @@ describe("Delivery-gated media cleanup", () => {
       },
     };
     const receiptRefs = deliveredReceiptIds.map((id) => ({ id, path: `groups/g-1/videoReceipts/${id}`, kind: "receipt" }));
-    const receiptDocs = receiptRefs.map((ref) => ({
-      id: ref.id,
-      ref,
-      data: () => ({ envelopeId, videoReference: envelopeId, groupId: "g-1" }),
-    }));
+    const receiptDocs = [
+      ...receiptRefs.map((ref) => ({
+        id: ref.id,
+        ref,
+        data: () => ({ envelopeId, videoReference: envelopeId, groupId: "g-1" }),
+      })),
+      ...otherReceipts(envelopeId).map(({ id, data }) => ({
+        id,
+        ref: { id, path: `groups/g-1/videoReceipts/${id}`, kind: "receipt" },
+        data: () => data,
+      })),
+    ];
+    const receiptQueries = [];
     const commits = [];
     const deletedFiles = [];
     const groupRef = {
@@ -527,9 +540,12 @@ describe("Delivery-gated media cleanup", () => {
         }
         if (name === "videoReceipts") {
           return {
-            where: () => ({
-              get: async () => ({ docs: receiptDocs }),
-            }),
+            // Honors the equality filter like Firestore, so a receipt is returned for any field that matches.
+            where: (field, operator, value) => {
+              assert.equal(operator, "==");
+              receiptQueries.push([field, value]);
+              return { get: async () => ({ docs: receiptDocs.filter((doc) => doc.data()[field] === value) }) };
+            },
           };
         }
         throw new Error(`Unexpected collection ${name}`);
@@ -559,7 +575,7 @@ describe("Delivery-gated media cleanup", () => {
         },
       }),
     };
-    return { db, bucket, envelopeRef, receiptRefs, envelopeId, commits, deletedFiles, manifest };
+    return { db, bucket, envelopeRef, receiptRefs, envelopeId, commits, deletedFiles, manifest, receiptQueries };
   }
 
   it("derives expected hashes from a content-addressed signed manifest", () => {
@@ -614,10 +630,25 @@ describe("Delivery-gated media cleanup", () => {
   });
 
   it("cleans only receipts for a missing parent and leaves unrelated receipts untouched", async () => {
-    const f = fixture({ parentExists: false, receiptIds: ["receipt-orphan"] });
+    const otherEnvelope = `video-${"d".repeat(64)}`;
+    const f = fixture({
+      parentExists: false,
+      receiptIds: ["receipt-orphan"],
+      otherReceipts: (envelopeId) => [
+        // A receipt for another envelope in the same group.
+        { id: "receipt-unrelated", data: { envelopeId: otherEnvelope, videoReference: otherEnvelope, groupId: "g-1" } },
+        // A legacy receipt whose videoReference names this envelope but whose envelopeId is another one:
+        // the videoReference query returns it, and it must still be preserved.
+        { id: "receipt-cross-referenced", data: { envelopeId: otherEnvelope, videoReference: envelopeId, groupId: "g-1" } },
+      ],
+    });
     const result = await cleanupCompletedVideoEnvelope({ db: f.db, groupId: "g-1", envelopeId: f.envelopeId, bucket: f.bucket });
     assert.deepEqual(result, { status: "missingParent", deletedReceipts: 1 });
     assert.deepEqual(f.commits, [[f.receiptRefs[0]]]);
+    const deletedIds = f.commits.flat().map((ref) => ref.id);
+    assert.ok(!deletedIds.includes("receipt-unrelated"));
+    assert.ok(!deletedIds.includes("receipt-cross-referenced"));
+    assert.deepEqual(f.receiptQueries.sort(), [["envelopeId", f.envelopeId], ["videoReference", f.envelopeId]]);
     assert.equal(f.deletedFiles.length, 0);
   });
 

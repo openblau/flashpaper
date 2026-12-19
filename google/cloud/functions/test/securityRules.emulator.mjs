@@ -4,11 +4,14 @@ import { before, describe, it } from "node:test";
 const project = "demo-flashpaper";
 const firestoreHost = process.env.FIRESTORE_EMULATOR_HOST;
 const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
-for (const host of [firestoreHost, authHost]) {
+const storageHost = process.env.FIREBASE_STORAGE_EMULATOR_HOST;
+for (const host of [firestoreHost, authHost, storageHost]) {
   assert.match(host ?? "", /^(127\.0\.0\.1|localhost):\d+$/, "Rules tests require loopback emulators");
 }
 const documentRoot = `http://${firestoreHost}/v1/projects/${project}/databases/(default)/documents`;
 const authRoot = `http://${authHost}/identitytoolkit.googleapis.com/v1`;
+const bucket = `${project}.appspot.com`;
+const storageRoot = `http://${storageHost}/v0/b/${bucket}/o`;
 const users = {};
 let sequence = 0;
 
@@ -53,6 +56,42 @@ function serverTimestamp(path, fieldPath) {
       fieldTransforms: [{ fieldPath, setToServerValue: "REQUEST_TIME" }],
     },
   };
+}
+
+// A full document replacement, like an Android `batch.set(ref, data)` without merge.
+function replace(path, value) {
+  return { update: { name: documentName(path), fields: fields(value) } };
+}
+
+function remove(path) {
+  return { delete: documentName(path) };
+}
+
+// Seeds a legacy blob with emulator admin credentials, bypassing Storage rules.
+async function seedBlob(path) {
+  const response = await fetch(`${storageRoot}?name=${encodeURIComponent(path)}`, {
+    method: "POST",
+    headers: { Authorization: "Bearer owner", "Content-Type": "application/octet-stream" },
+    body: new Uint8Array([1, 2, 3]),
+  });
+  assert.equal(response.status, 200, await response.text());
+}
+
+async function uploadBlob(token, path, expected) {
+  const response = await fetch(`${storageRoot}?name=${encodeURIComponent(path)}`, {
+    method: "POST",
+    headers: { Authorization: `Firebase ${token}`, "Content-Type": "application/octet-stream" },
+    body: new Uint8Array([1, 2, 3]),
+  });
+  assert.equal(response.status, expected, await response.text());
+}
+
+async function deleteBlob(token, path, expected) {
+  const response = await fetch(`${storageRoot}/${encodeURIComponent(path)}`, {
+    method: "DELETE",
+    headers: { Authorization: `Firebase ${token}` },
+  });
+  assert.equal(response.status, expected, await response.text());
 }
 
 async function commit(token, writes, expected = 200) {
@@ -105,11 +144,13 @@ async function createInvite(token, groupId, extra = {}, expected = 200) {
   })], expected);
 }
 
-async function join({ groupId, inviteToken, user, memberUids, members, tokenInMember = false, expected = 200 }) {
+async function join({
+  groupId, inviteToken, user, memberUids, members, tokenInMember = false, driveEmail = user.email, expected = 200,
+}) {
   const fields = {
     ...member(user.uid, false, user.uid),
     permission: "readWrite",
-    driveEmail: `${user.uid}@example.invalid`,
+    driveEmail,
   };
   if (tokenInMember) fields.inviteToken = inviteToken;
   return commit(user.token, [
@@ -126,15 +167,17 @@ async function join({ groupId, inviteToken, user, memberUids, members, tokenInMe
 }
 
 before(async () => {
+  const run = `${process.pid}-${Date.now()}`;
   for (const name of ["owner", "alice", "bob", "mallory"]) {
+    const email = `${name}-${run}@example.invalid`;
     const response = await fetch(`${authRoot}/accounts:signUp?key=synthetic-api-key`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ returnSecureToken: true }),
+      body: JSON.stringify({ email, password: "synthetic-password", returnSecureToken: true }),
     });
     const body = await response.json();
     assert.equal(response.status, 200, JSON.stringify(body));
-    users[name] = { token: body.idToken, uid: body.localId };
+    users[name] = { token: body.idToken, uid: body.localId, email };
   }
 });
 
@@ -365,5 +408,149 @@ describe("Firestore group and invitation rules", () => {
     })]);
     await commit(users.owner.token, [write(`users/${users.owner.uid}`, { name: longest + "x" })], 403);
     await createGroup(id("long-group"), { name: longest + "x" }, 403);
+  });
+  it("accepts the Android invite issue, metadata edit, join and owned-group deletion batches", async () => {
+    const groupId = id("android-group");
+    const inviteToken = id("android-invite");
+    const owner = member(users.owner.uid, true, "Owner");
+    await createGroup(groupId, { ownerDriveEmail: users.owner.email });
+    // GroupFirestoreWrites.issueInvite: group metadata plus an invitation stamped only by the server clock.
+    const androidInvite = {
+      token: inviteToken,
+      groupId,
+      groupName: "Synthetic Group",
+      ownerUid: users.owner.uid,
+      shareUrl: `https://flashpaper.app/invite/${inviteToken}`,
+      revoked: false,
+      lifetimeMs: 86_400_000,
+      permission: "readWrite",
+      updatedAtEpochMs: 5,
+    };
+    // A device-clock expiry next to the server issue time matches neither create branch and fails the batch.
+    await commit(users.owner.token, [
+      write(`groups/${groupId}`, { hasActiveInvite: true, updatedAtEpochMs: 4 }),
+      replace(`invites/${inviteToken}`, { ...androidInvite, expiresAtEpochMs: Date.now() + 86_400_000 }),
+      serverTimestamp(`invites/${inviteToken}`, "createdAt"),
+    ], 403);
+    await commit(users.owner.token, [
+      write(`groups/${groupId}`, { hasActiveInvite: true, updatedAtEpochMs: 5 }),
+      replace(`invites/${inviteToken}`, androidInvite),
+      serverTimestamp(`invites/${inviteToken}`, "createdAt"),
+    ]);
+
+    // GroupFirestoreWrites.metadataEdit writes only the group. Re-issuing the live invite in the same
+    // batch would be rejected and take the rename down with it.
+    await commit(users.owner.token, [
+      write(`groups/${groupId}`, { name: "Renamed", updatedAtEpochMs: 6 }),
+      replace(`invites/${inviteToken}`, androidInvite),
+      serverTimestamp(`invites/${inviteToken}`, "createdAt"),
+    ], 403);
+    await commit(users.owner.token, [write(`groups/${groupId}`, { name: "Renamed", updatedAtEpochMs: 6 })]);
+
+    // GroupFirestoreWrites.join: the server-clock invitation admits the member; no token in the member row.
+    await join({ groupId, inviteToken, user: users.alice, memberUids: [users.owner.uid], members: [owner] });
+
+    // The client-side cascade deleted joined member rows without a roster update and was denied.
+    await commit(users.owner.token, [
+      remove(`groups/${groupId}/members/${users.alice.uid}/inviteProof/current`),
+      remove(`groups/${groupId}/members/${users.alice.uid}`),
+    ], 403);
+    // A stale invite token would fail the batch, so the client includes only a live invite it owns.
+    await commit(users.owner.token, [remove(`invites/${id("stale-invite")}`), remove(`groups/${groupId}`)], 403);
+    // GroupFirestoreWrites.ownedGroupDeletion: the invite and the group; onGroupDeleted cascades the rest.
+    await commit(users.owner.token, [remove(`invites/${inviteToken}`), remove(`groups/${groupId}`)]);
+    await get(users.owner.token, `invites/${inviteToken}`, 404);
+  });
+
+  it("binds delivery addresses to each participant's own signed-in account", async () => {
+    const groupId = id("address-group");
+    const inviteToken = id("address-invite");
+    const owner = member(users.owner.uid, true, "Owner");
+    await createGroup(groupId, { ownerDriveEmail: users.alice.email }, 403);
+    await createGroup(groupId, { hasActiveInvite: true, ownerDriveEmail: users.owner.email });
+    await commit(users.owner.token, [write(`groups/${groupId}`, { ownerDriveEmail: users.mallory.email })], 403);
+    await createInvite(inviteToken, groupId);
+
+    await join({
+      groupId, inviteToken, user: users.alice, memberUids: [users.owner.uid], members: [owner],
+      driveEmail: users.mallory.email, expected: 403,
+    });
+    await join({ groupId, inviteToken, user: users.alice, memberUids: [users.owner.uid], members: [owner] });
+
+    const aliceRow = `groups/${groupId}/members/${users.alice.uid}`;
+    await commit(users.alice.token, [write(aliceRow, { driveEmail: users.mallory.email })], 403);
+    await commit(users.owner.token, [write(aliceRow, { driveEmail: users.owner.email })], 403);
+    await commit(users.owner.token, [write(aliceRow, { displayName: "Alice A" })]);
+    await commit(users.alice.token, [write(aliceRow, { driveEmail: users.alice.email, updatedAtEpochMs: 3 })]);
+
+    const profile = { uid: users.alice.uid, creatorUid: users.alice.uid, name: "Alice" };
+    await commit(users.alice.token, [write(`users/${users.alice.uid}`, { ...profile, email: users.mallory.email })], 403);
+    await commit(users.alice.token, [write(`users/${users.alice.uid}`, { ...profile, email: users.alice.email })]);
+  });
+
+  it("applies the same message and video delete permissions to records and legacy Storage blobs", async () => {
+    const groupId = id("blob-group");
+    const inviteToken = id("blob-invite");
+    const owner = member(users.owner.uid, true, "Owner");
+    await createGroup(groupId, { hasActiveInvite: true });
+    await createInvite(inviteToken, groupId);
+    await join({ groupId, inviteToken, user: users.alice, memberUids: [users.owner.uid], members: [owner] });
+    await join({
+      groupId,
+      inviteToken,
+      user: users.bob,
+      memberUids: [users.owner.uid, users.alice.uid],
+      members: [owner, member(users.alice.uid)],
+    });
+
+    const cases = [
+      // Movies: only the recipient, never the creator or the owner.
+      { messageId: id("movie"), creator: users.alice, recipient: users.bob,
+        denied: [users.alice, users.owner, users.mallory], allowed: users.bob },
+      // Other media: the owner may delete another member's message.
+      { messageId: id("photo"), creator: users.alice, recipient: users.bob,
+        denied: [users.mallory], allowed: users.owner },
+      // Other media: the creator may delete its own message.
+      { messageId: id("photo"), creator: users.alice, recipient: users.bob, denied: [], allowed: users.alice },
+      // Other media: the recipient may delete; an unrelated member may not.
+      { messageId: id("photo"), creator: users.owner, recipient: users.alice,
+        denied: [users.bob, users.mallory], allowed: users.alice },
+    ];
+    for (const { messageId, creator, recipient, denied, allowed } of cases) {
+      const recordPath = `groups/${groupId}/messages/${messageId}`;
+      const blobPath = `${recordPath}/ciphertext.dat`;
+      await commit(creator.token, [write(recordPath, {
+        creatorUid: creator.uid,
+        groupId,
+        recipientUid: recipient.uid,
+        senderSigningKey: "synthetic-signing-key",
+        ciphertextStoragePath: blobPath,
+      })]);
+      await seedBlob(blobPath);
+      await uploadBlob(creator.token, `${recordPath}/replacement.dat`, 403);
+      for (const user of denied) {
+        await deleteBlob(user.token, blobPath, 403);
+        await commit(user.token, [remove(recordPath)], 403);
+      }
+      await deleteBlob(allowed.token, blobPath, 204);
+      await commit(allowed.token, [remove(recordPath)]);
+    }
+
+    // A blob without its record belongs to the owner's cleanup.
+    const orphan = `groups/${groupId}/messages/${id("orphan")}/ciphertext.dat`;
+    await seedBlob(orphan);
+    await deleteBlob(users.alice.token, orphan, 403);
+    await deleteBlob(users.owner.token, orphan, 204);
+
+    // Shared video ciphertext is removed only by trusted receipt lifecycle code, as in Firestore.
+    const envelopeId = `video-${"c".repeat(64)}`;
+    for (const blobPath of [
+      `groups/${groupId}/videoEnvelopes/${envelopeId}.bin`,
+      `groups/${groupId}/video-envelopes/${envelopeId}/asset.bin`,
+    ]) {
+      await seedBlob(blobPath);
+      for (const user of [users.owner, users.alice, users.bob]) await deleteBlob(user.token, blobPath, 403);
+      await uploadBlob(users.owner.token, `${blobPath}.copy`, 403);
+    }
   });
 });
