@@ -3,6 +3,7 @@ package com.joeblau.flashpaper.core.cloud
 import android.content.Context
 import com.google.firebase.firestore.Blob
 import com.google.firebase.firestore.FieldPath
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
 import com.joeblau.flashpaper.core.crypto.AgreementKeyPair
@@ -45,6 +46,8 @@ data class RemotePublicKeyRecord(
     val signingPublicKey: ByteArray,
     val videoEnvelopeVersion: Int?,
     val updatedAtEpochMs: Long,
+    val previousSigningPublicKey: ByteArray? = null,
+    val cryptoVersion: Int? = null,
 )
 
 /**
@@ -114,6 +117,7 @@ class InMemoryRemotePkiStoreBackend : RemotePkiStoreBackend {
     private fun RemotePublicKeyRecord.copyBytes(): RemotePublicKeyRecord = copy(
         agreementPublicKey = agreementPublicKey.copyOf(),
         signingPublicKey = signingPublicKey.copyOf(),
+        previousSigningPublicKey = previousSigningPublicKey?.copyOf(),
     )
 }
 
@@ -127,27 +131,33 @@ class FirestoreRemotePkiStoreBackend(private val access: DriveAccess) : RemotePk
         get() = FirebaseFirestore.getInstance()
 
     override suspend fun fetchPrivateKey(uid: String): RemotePrivateKeyRecord? {
-        access.files.read(uid, "keys-v1")?.let { return PrivateKeyBackup.decode(uid, it) }
-        // Read-only compatibility for accounts created before personal Drive storage.
-        val doc = db.collection(CloudSchema.COLLECTION_USERS)
-            .document(uid)
-            .collection(CloudSchema.SUBCOLLECTION_PRIVATE_KEYS)
-            .document(CloudSchema.PRIVATE_KEY_DOCUMENT_ID)
-            .get()
-            .await()
-        if (!doc.exists()) return null
-        val enc = doc.getBlob(CloudSchema.CryptoKey.ENCRYPTION.rawValue)?.toBytes() ?: return null
-        val sig = doc.getBlob(CloudSchema.CryptoKey.SIGNING.rawValue)?.toBytes() ?: return null
-        return RemotePrivateKeyRecord(
-            uid = uid,
-            agreementPrivateKey = enc,
-            signingPrivateKey = sig,
-            updatedAtEpochMs = doc.getLong("updatedAtEpochMs") ?: 0L,
-        ).also { savePrivateKey(it) }
+        // Private keys stay strictly device-local; never import raw private keys from cloud storage.
+        return null
     }
 
     override suspend fun savePrivateKey(record: RemotePrivateKeyRecord) {
-        access.files.put(record.uid, "keys-v1", PrivateKeyBackup.encode(record))
+        // Never upload plaintext private keys to Google Drive or Firestore.
+    }
+
+    /** Purges any legacy unencrypted private key backups from Google Drive appDataFolder and Firestore. */
+    suspend fun purgeLegacyPrivateKeys(uid: String) {
+        runCatching { access.files.remove(uid, "keys-v1") }
+        runCatching {
+            db.collection(CloudSchema.SUBCOLLECTION_PRIVATE_KEYS)
+                .document(uid)
+                .delete()
+                .await()
+        }
+        runCatching {
+            val legacyPrivate = db.collection(CloudSchema.COLLECTION_USERS)
+                .document(uid)
+                .collection(CloudSchema.SUBCOLLECTION_PRIVATE_KEYS)
+                .get()
+                .await()
+            for (doc in legacyPrivate.documents) {
+                runCatching { doc.reference.delete().await() }
+            }
+        }
     }
 
     override suspend fun fetchPublicKey(uid: String): RemotePublicKeyRecord? {
@@ -187,7 +197,11 @@ class FirestoreRemotePkiStoreBackend(private val access: DriveAccess) : RemotePk
             CloudSchema.CryptoKey.CREATOR.rawValue to record.creatorUid,
             CloudSchema.CryptoKey.ENCRYPTION.rawValue to Blob.fromBytes(record.agreementPublicKey),
             CloudSchema.CryptoKey.SIGNING.rawValue to Blob.fromBytes(record.signingPublicKey),
+            CloudSchema.CryptoKey.PREVIOUS_SIGNING.rawValue to (
+                record.previousSigningPublicKey?.let(Blob::fromBytes) ?: FieldValue.delete()
+                ),
             CloudSchema.CryptoKey.VIDEO_ENVELOPE_VERSION.rawValue to record.videoEnvelopeVersion,
+            CloudSchema.CryptoKey.CRYPTO_VERSION.rawValue to (record.cryptoVersion ?: CloudPkiRepository.CURRENT_CRYPTO_VERSION),
             "updatedAtEpochMs" to record.updatedAtEpochMs,
         )
         db.collection(CloudSchema.COLLECTION_PUBLIC_KEYS)
@@ -239,6 +253,9 @@ class FirestoreRemotePkiStoreBackend(private val access: DriveAccess) : RemotePk
         val owner = ownerUid ?: creatorUid ?: return null
         val creator = creatorUid ?: return null
         val version = doc.getLong(CloudSchema.CryptoKey.VIDEO_ENVELOPE_VERSION.rawValue)?.toInt()
+        val cryptoVersion = doc.getLong(CloudSchema.CryptoKey.CRYPTO_VERSION.rawValue)?.toInt()
+        val previousSig = doc.getBlob(CloudSchema.CryptoKey.PREVIOUS_SIGNING.rawValue)?.toBytes()
+            ?.takeIf { PublicKeyCryptography.isValidSigningPublicKey(it) }
         return RemotePublicKeyRecord(
             documentId = documentId,
             ownerUid = owner,
@@ -247,6 +264,8 @@ class FirestoreRemotePkiStoreBackend(private val access: DriveAccess) : RemotePk
             signingPublicKey = sig,
             videoEnvelopeVersion = version,
             updatedAtEpochMs = doc.getLong("updatedAtEpochMs") ?: 0L,
+            previousSigningPublicKey = previousSig,
+            cryptoVersion = cryptoVersion,
         )
     }
 
@@ -271,7 +290,11 @@ class CloudPkiRepository(
     private val context: Context? = null,
     private val remoteBackendOverride: RemotePkiStoreBackend? = null,
     private val localFallbackBackend: InMemoryRemotePkiStoreBackend = InMemoryRemotePkiStoreBackend(),
+    private val onBeforeKeysReset: (suspend () -> Unit)? = null,
     private val onKeysReset: (suspend () -> Unit)? = null,
+    private val hasLegacyPeerRoutes: (() -> Boolean)? = null,
+    private val onGraceRotationCompleted: (suspend () -> Unit)? = null,
+    private val onLegacyGraceExpired: (suspend () -> Unit)? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) : PkiRepository {
@@ -280,6 +303,7 @@ class CloudPkiRepository(
         context: Context,
         authRepository: GoogleAuthRepository,
         secretKeyStore: SecretKeyStore = AndroidKeyStoreSecretKeyStore(context),
+        onBeforeKeysReset: (suspend () -> Unit)? = null,
         onKeysReset: (suspend () -> Unit)? = null,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ) : this(
@@ -287,6 +311,7 @@ class CloudPkiRepository(
         currentUidProvider = { authRepository.currentUidOrNull() },
         isDemoSessionProvider = { authRepository.isDemoSession() },
         context = context.applicationContext,
+        onBeforeKeysReset = onBeforeKeysReset,
         onKeysReset = onKeysReset,
         ioDispatcher = ioDispatcher,
     )
@@ -308,85 +333,93 @@ class CloudPkiRepository(
                 val uid = currentUidProvider()?.takeIf { it.isNotBlank() }
                     ?: throw CloudSyncError.AccountUnavailable()
                 val backend = activeBackend()
-                // Resolve the signed-in account's backup before using device-wide legacy aliases.
-                // An auth/network error must never be treated as an empty backup and rotate keys.
-                if (backend is FirestoreRemotePkiStoreBackend && (driveUid != uid ||
-                        secretKeyStore.readAgreementKeyPair() == null || secretKeyStore.readSigningKeyPair() == null)) {
-                    val backup = backend.fetchPrivateKey(uid)
-                    if (backup == null) {
-                        val published = backend.fetchPublicKey(uid)
-                        if (published == null) {
-                            generateAndPublishNewKeys(uid, backend)
-                        } else {
-                            // A removed backup must not silently rotate the user's published identity.
-                            val local = secretKeyStore.readAgreementKeyPair()
-                            val signing = secretKeyStore.readSigningKeyPair()
-                            check(local != null && signing != null &&
-                                local.publicKey.contentEquals(published.agreementPublicKey) &&
-                                signing.publicKey.contentEquals(published.signingPublicKey)) {
-                                "Use a previously signed-in phone to restore your key backup."
-                            }
-                            backend.savePrivateKey(RemotePrivateKeyRecord(uid, local.privateKey, signing.privateKey, clockMs()))
-                        }
-                    } else {
-                        check(currentUidProvider() == uid)
-                        val agreement = AgreementKeyPair(backup.agreementPrivateKey,
-                            PublicKeyCryptography.deriveAgreementPublicKey(backup.agreementPrivateKey))
-                        val signing = SigningKeyPair(backup.signingPrivateKey,
-                            PublicKeyCryptography.deriveSigningPublicKey(backup.signingPrivateKey))
-                        secretKeyStore.storeAgreementKeyPair(agreement)
-                        secretKeyStore.storeSigningKeyPair(signing)
-                        ensurePublicKeyPublished(uid, agreement.publicKey, signing.publicKey, backend)
-                    }
-                    check(currentUidProvider() == uid)
-                    driveUid = uid
-                    rememberPairingIdentity(uid)
-                    return@runCatching
-                }
 
-                // 1. Check local hardware-backed SecretKeyStore first.
+                // 1. Private keys stay strictly in the local hardware-backed SecretKeyStore.
                 val localAgreement = runCatching { secretKeyStore.readAgreementKeyPair() }.getOrNull()
                 val localSigning = runCatching { secretKeyStore.readSigningKeyPair() }.getOrNull()
-                if (localAgreement != null && localSigning != null) {
-                    // Keep derived public keys cached locally and ensure remote public key is published.
+                val matchesAccount = backend !is FirestoreRemotePkiStoreBackend ||
+                    secretKeyStore.readKey("pairing.$uid")?.contentEquals(localAgreement?.publicKey) == true ||
+                    driveUid == uid
+
+                if (localAgreement != null && localSigning != null && matchesAccount) {
+                    val (generation, rotatedAtMs) = readKeyMetadata()
+                    // Graceful one-time auto-rotation off pre-hardening keys that may have been backed up in Firestore/Drive.
+                    if (generation < CURRENT_KEY_GENERATION) {
+                        val now = clockMs()
+                        val newAgreement = PublicKeyCryptography.generateAgreementKeyPair()
+                        val newSigning = PublicKeyCryptography.generateSigningKeyPair()
+                        // Publish the new public key (advertising previousSigning grace) BEFORE switching local keys
+                        // so an offline launch keeps operating seamlessly on existing keys until reachable.
+                        backend.savePublicKey(
+                            RemotePublicKeyRecord(
+                                documentId = CloudSchema.publicKeyDocumentId(uid),
+                                ownerUid = uid,
+                                creatorUid = uid,
+                                agreementPublicKey = newAgreement.publicKey,
+                                signingPublicKey = newSigning.publicKey,
+                                previousSigningPublicKey = localSigning.publicKey,
+                                videoEnvelopeVersion = Constants.VIDEO_ENVELOPE_VERSION,
+                                cryptoVersion = CURRENT_CRYPTO_VERSION,
+                                updatedAtEpochMs = now,
+                            ),
+                        )
+                        secretKeyStore.storeKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, localAgreement.privateKey)
+                        secretKeyStore.storeKey("legacyPairing.$uid", localAgreement.publicKey)
+                        secretKeyStore.storeAgreementKeyPair(newAgreement)
+                        secretKeyStore.storeSigningKeyPair(newSigning)
+                        writeKeyMetadata(CURRENT_KEY_GENERATION, now)
+                        if (backend is FirestoreRemotePkiStoreBackend) {
+                            backend.purgeLegacyPrivateKeys(uid)
+                            driveUid = uid
+                            rememberPairingIdentity(uid)
+                        }
+                        runCatching { onGraceRotationCompleted?.invoke() }
+                        return@runCatching
+                    }
+
+                    // Already on hardened v2 keys: retire expired grace keys cleanly.
                     secretKeyStore.storeAgreementKeyPair(localAgreement)
                     secretKeyStore.storeSigningKeyPair(localSigning)
+                    var clearPreviousSigning = false
+                    val hasLegacyKey = runCatching {
+                        secretKeyStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY)
+                    }.getOrNull() != null
+                    if (hasLegacyKey) {
+                        val ageMs = if (rotatedAtMs > 0L) clockMs() - rotatedAtMs else LEGACY_KEY_MAX_GRACE_MS
+                        val legacyPeersRemain = hasLegacyPeerRoutes?.invoke() == true
+                        if (ageMs >= LEGACY_KEY_MAX_GRACE_MS || (ageMs >= LEGACY_KEY_MIN_GRACE_MS && !legacyPeersRemain)) {
+                            runCatching { onLegacyGraceExpired?.invoke() }
+                            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY) }
+                            runCatching { secretKeyStore.deleteKey("legacyPairing.$uid") }
+                            writeKeyMetadata(CURRENT_KEY_GENERATION, 0L)
+                            clearPreviousSigning = true
+                        }
+                    }
+
                     ensurePublicKeyPublished(
                         uid = uid,
                         agreementPublicKey = localAgreement.publicKey,
                         signingPublicKey = localSigning.publicKey,
                         backend = backend,
+                        clearPreviousSigning = clearPreviousSigning,
                     )
+                    if (backend is FirestoreRemotePkiStoreBackend) {
+                        backend.purgeLegacyPrivateKeys(uid)
+                        driveUid = uid
+                        rememberPairingIdentity(uid)
+                    }
                     return@runCatching
                 }
 
-                // 2. Restore existing private keys from private cloud store (multi-device sync).
-                val remotePrivate = backend.fetchPrivateKey(uid)
-                if (remotePrivate != null &&
-                    remotePrivate.agreementPrivateKey.size == PublicKeyCryptography.KEY_SIZE_BYTES &&
-                    remotePrivate.signingPrivateKey.size == PublicKeyCryptography.KEY_SIZE_BYTES
-                ) {
-                    val agreement = AgreementKeyPair(
-                        privateKey = remotePrivate.agreementPrivateKey,
-                        publicKey = PublicKeyCryptography.deriveAgreementPublicKey(remotePrivate.agreementPrivateKey),
-                    )
-                    val signing = SigningKeyPair(
-                        privateKey = remotePrivate.signingPrivateKey,
-                        publicKey = PublicKeyCryptography.deriveSigningPublicKey(remotePrivate.signingPrivateKey),
-                    )
-                    secretKeyStore.storeAgreementKeyPair(agreement)
-                    secretKeyStore.storeSigningKeyPair(signing)
-                    ensurePublicKeyPublished(
-                        uid = uid,
-                        agreementPublicKey = agreement.publicKey,
-                        signingPublicKey = signing.publicKey,
-                        backend = backend,
-                    )
-                    return@runCatching
-                }
-
-                // 3. No keys exist anywhere yet; generate and publish a fresh set.
+                // 2. Fresh device install: generate fresh device-local v2 keys,
+                // publish ONLY the public keys, and purge any legacy cloud private key backups.
                 generateAndPublishNewKeys(uid = uid, backend = backend)
+                writeKeyMetadata(CURRENT_KEY_GENERATION, 0L)
+                if (backend is FirestoreRemotePkiStoreBackend) {
+                    backend.purgeLegacyPrivateKeys(uid)
+                    driveUid = uid
+                    rememberPairingIdentity(uid)
+                }
             }
         }
     }
@@ -396,12 +429,49 @@ class CloudPkiRepository(
             runCatching {
                 val uid = currentUidProvider()?.takeIf { it.isNotBlank() }
                     ?: throw CloudSyncError.AccountUnavailable()
-                generateAndPublishNewKeys(uid = uid, backend = activeBackend())
-                if (activeBackend() is FirestoreRemotePkiStoreBackend) rememberPairingIdentity(uid)
+                runCatching { onBeforeKeysReset?.invoke() }
+                runCatching { secretKeyStore.deleteKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY) }
+                runCatching { secretKeyStore.deleteKey("legacyPairing.$uid") }
+                val backend = activeBackend()
+                generateAndPublishNewKeys(uid = uid, backend = backend)
+                writeKeyMetadata(CURRENT_KEY_GENERATION, 0L)
+                if (backend is FirestoreRemotePkiStoreBackend) {
+                    backend.purgeLegacyPrivateKeys(uid)
+                    rememberPairingIdentity(uid)
+                }
             }
         }.onSuccess {
             runCatching { onKeysReset?.invoke() }
         }
+    }
+
+    /** Returns `[current, legacy?]` X25519 key pairs for seamless decryption during graceful key rotation. */
+    suspend fun localDecryptionKeyPairs(): List<AgreementKeyPair> {
+        val current = localAgreementKeyPair() ?: return emptyList()
+        val (_, rotatedAtMs) = readKeyMetadata()
+        if (rotatedAtMs > 0L && clockMs() - rotatedAtMs >= LEGACY_KEY_MAX_GRACE_MS) {
+            return listOf(current)
+        }
+        val legacyPriv = runCatching {
+            secretKeyStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY)
+        }.getOrNull()?.takeIf { it.size == PublicKeyCryptography.KEY_SIZE_BYTES }
+            ?: return listOf(current)
+        val legacyPub = PublicKeyCryptography.deriveAgreementPublicKey(legacyPriv)
+        if (legacyPub.contentEquals(current.publicKey)) return listOf(current)
+        return listOf(current, AgreementKeyPair(legacyPriv, legacyPub))
+    }
+
+    private fun readKeyMetadata(): Pair<Int, Long> {
+        val raw = runCatching { secretKeyStore.readString(KeyStoreAliases.PKI_KEY_METADATA) }.getOrNull()
+            ?: return 1 to 0L
+        val parts = raw.split(":")
+        val gen = parts.getOrNull(0)?.removePrefix("v")?.toIntOrNull() ?: 1
+        val rotatedAt = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+        return gen to rotatedAt
+    }
+
+    private fun writeKeyMetadata(generation: Int, rotatedAtEpochMs: Long) {
+        secretKeyStore.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v$generation:$rotatedAtEpochMs")
     }
 
     private fun rememberPairingIdentity(uid: String) {
@@ -437,7 +507,10 @@ class CloudPkiRepository(
             runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PUBLIC_ENCRYPTION_KEY) }
             runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PRIVATE_SIGNING_KEY) }
             runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PUBLIC_SIGNING_KEY) }
+            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY) }
+            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PKI_KEY_METADATA) }
             runCatching { secretKeyStore.deleteKey("pairing.$uid") }
+            runCatching { secretKeyStore.deleteKey("legacyPairing.$uid") }
             if (driveUid == uid) {
                 driveUid = null
             }
@@ -507,15 +580,9 @@ class CloudPkiRepository(
         val signing = PublicKeyCryptography.generateSigningKeyPair()
         val now = clockMs()
 
-        // Publish remote records BEFORE overwriting local keystore so failure never strands local keys.
-        backend.savePrivateKey(
-            RemotePrivateKeyRecord(
-                uid = uid,
-                agreementPrivateKey = agreement.privateKey,
-                signingPrivateKey = signing.privateKey,
-                updatedAtEpochMs = now,
-            ),
-        )
+        // Store private keys strictly in local hardware-backed keystore; publish ONLY public keys.
+        secretKeyStore.storeAgreementKeyPair(agreement)
+        secretKeyStore.storeSigningKeyPair(signing)
         backend.savePublicKey(
             RemotePublicKeyRecord(
                 documentId = CloudSchema.publicKeyDocumentId(uid),
@@ -523,13 +590,15 @@ class CloudPkiRepository(
                 creatorUid = uid,
                 agreementPublicKey = agreement.publicKey,
                 signingPublicKey = signing.publicKey,
+                previousSigningPublicKey = null,
                 videoEnvelopeVersion = Constants.VIDEO_ENVELOPE_VERSION,
+                cryptoVersion = CURRENT_CRYPTO_VERSION,
                 updatedAtEpochMs = now,
             ),
         )
-
-        secretKeyStore.storeAgreementKeyPair(agreement)
-        secretKeyStore.storeSigningKeyPair(signing)
+        if (backend is FirestoreRemotePkiStoreBackend) {
+            backend.purgeLegacyPrivateKeys(uid)
+        }
     }
 
     private suspend fun ensurePublicKeyPublished(
@@ -537,6 +606,7 @@ class CloudPkiRepository(
         agreementPublicKey: ByteArray,
         signingPublicKey: ByteArray,
         backend: RemotePkiStoreBackend,
+        clearPreviousSigning: Boolean = false,
     ) {
         val existing = runCatching { backend.fetchPublicKey(uid) }.getOrNull()
         if (existing != null &&
@@ -545,10 +615,15 @@ class CloudPkiRepository(
             existing.agreementPublicKey.contentEquals(agreementPublicKey) &&
             existing.signingPublicKey.contentEquals(signingPublicKey)
         ) {
-            if (existing.videoEnvelopeVersion != VideoEnvelopeCodec.VERSION) {
+            val needsUpgrade = existing.videoEnvelopeVersion != VideoEnvelopeCodec.VERSION ||
+                (existing.cryptoVersion ?: 1) != CURRENT_CRYPTO_VERSION ||
+                (clearPreviousSigning && existing.previousSigningPublicKey != null)
+            if (needsUpgrade) {
                 backend.savePublicKey(
                     existing.copy(
                         videoEnvelopeVersion = VideoEnvelopeCodec.VERSION,
+                        cryptoVersion = CURRENT_CRYPTO_VERSION,
+                        previousSigningPublicKey = if (clearPreviousSigning) null else existing.previousSigningPublicKey,
                         updatedAtEpochMs = clockMs(),
                     ),
                 )
@@ -563,13 +638,20 @@ class CloudPkiRepository(
                 creatorUid = uid,
                 agreementPublicKey = agreementPublicKey.copyOf(),
                 signingPublicKey = signingPublicKey.copyOf(),
+                previousSigningPublicKey = null,
                 videoEnvelopeVersion = VideoEnvelopeCodec.VERSION,
+                cryptoVersion = CURRENT_CRYPTO_VERSION,
                 updatedAtEpochMs = clockMs(),
             ),
         )
     }
 
     companion object {
+        const val CURRENT_KEY_GENERATION: Int = 2
+        const val CURRENT_CRYPTO_VERSION: Int = 2
+        const val LEGACY_KEY_MIN_GRACE_MS: Long = 14L * 86_400_000L
+        const val LEGACY_KEY_MAX_GRACE_MS: Long = 30L * 86_400_000L
+
         /**
          * Anti-spoofing filter + latest-by-modification deduplication mirroring
          * `CKContainer+Messages.swift:fetchRecipientKeys` + `latestPublicKeyRecordsByCreator`.
@@ -595,7 +677,9 @@ class CloudPkiRepository(
                     uid = rec.creatorUid,
                     agreementPublicKey = rec.agreementPublicKey.copyOf(),
                     signingPublicKey = rec.signingPublicKey.copyOf(),
+                    previousSigningPublicKey = rec.previousSigningPublicKey?.copyOf(),
                     videoEnvelopeVersion = rec.videoEnvelopeVersion,
+                    cryptoVersion = rec.cryptoVersion,
                 )
             }
         }

@@ -66,10 +66,12 @@ class MetadataAndGroupIconTest {
         )
 
         val encoded = FlashpaperMetadataCodec.encodeMetadataJson(original, includeMusic = true)
+        assertFalse(encoded.contains("uid_joe_42"))
+        assertFalse(encoded.contains("grp_weekend"))
         val decoded = FlashpaperMetadataCodec.decodeMetadataJson(encoded, includeMusic = true)
 
         assertNotNull(decoded)
-        assertEquals(original, decoded)
+        assertEquals(original.copy(senderUid = null, groupId = null), decoded)
     }
 
     @Test
@@ -320,13 +322,26 @@ class MetadataAndGroupIconTest {
         )
 
         val head = Base64.getEncoder().encodeToString(createMinimalJpeg())
+        // Seed camera hardware EXIF tags to verify writePhotoMetadata strips device fingerprinting tags.
+        androidx.exifinterface.media.ExifInterface(jpegFile).apply {
+            setAttribute(androidx.exifinterface.media.ExifInterface.TAG_MAKE, "Google")
+            setAttribute(androidx.exifinterface.media.ExifInterface.TAG_MODEL, "Pixel 9 Pro")
+            setAttribute(androidx.exifinterface.media.ExifInterface.TAG_SOFTWARE, "HDR+ 1.0")
+            saveAttributes()
+        }
         FlashpaperMetadataCodec.writePhotoMetadata(jpegFile, tagged.copy(avatarData = head))
         val parsed = FlashpaperMetadataCodec.readPhotoMetadata(jpegFile)
 
+        val strippedExif = androidx.exifinterface.media.ExifInterface(jpegFile)
+        assertNull(strippedExif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_MAKE))
+        assertNull(strippedExif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_MODEL))
+        assertNull(strippedExif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_SOFTWARE))
+
         assertEquals("Joe", parsed.senderName)
         assertEquals(head, parsed.avatarData)
-        assertEquals("uid_joe", parsed.senderUid)
-        assertEquals("grp_crew", parsed.groupId)
+        // Never embed internal Firebase UIDs or group UUIDs inside photo EXIF bytes.
+        assertNull(parsed.senderUid)
+        assertNull(parsed.groupId)
         assertEquals("Weekend Crew", parsed.groupName)
         assertEquals("Sydney, NSW", parsed.placeName)
         assertEquals(CaptureActivity.CYCLING, parsed.activity)
@@ -489,7 +504,7 @@ class MetadataAndGroupIconTest {
 
         val read1 = FlashpaperMetadataCodec.readVideoMetadata(mp4File)
         assertEquals(meta1.avatarData, read1.avatarData)
-        assertEquals(meta1, read1)
+        assertEquals(meta1.copy(senderUid = null, groupId = null), read1)
 
         // Updating metadata replaces trailing uuid cleanly and erases exact GPS when turned off
         val meta2 = meta1.copy(

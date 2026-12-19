@@ -177,7 +177,8 @@ struct GroupCapturePreferences {
     static func key(account: String, group: CKRecord.ID) -> String {
         let parts = [account, group.zoneID.ownerName, group.zoneID.zoneName, group.recordName]
         let identity = parts.map { "\($0.utf8.count):\($0)" }.joined()
-        return "camera.group." + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
+        let prefix = group.recordName.hasPrefix("phone.") ? "camera.phoneGroup." : "camera.group."
+        return prefix + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
     }
 
     subscript(_ setting: Setting, _ key: String) -> Bool {
@@ -185,6 +186,8 @@ struct GroupCapturePreferences {
             let choices = defaults.integer(forKey: key)
             if choices & setting.optOutBit != 0 { return false }
             if choices & setting.rawValue != 0 { return true }
+            // Newly joined cross-platform PhoneGroups default to all sensors OFF until explicitly opted in.
+            if key.hasPrefix("camera.phoneGroup.") { return false }
             return onboardingDecision(for: setting) == true
         }
         nonmutating set {

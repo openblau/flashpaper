@@ -112,8 +112,10 @@ object CloudSchema {
 
     enum class CryptoKey(val rawValue: String) {
         VIDEO_ENVELOPE_VERSION("videoEnvelopeVersion"),
+        CRYPTO_VERSION("cryptoVersion"),
         ENCRYPTION("encryption"),
         SIGNING("signing"),
+        PREVIOUS_SIGNING("previousSigning"),
         CREATOR("creator"),
     }
 }

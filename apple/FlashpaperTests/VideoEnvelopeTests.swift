@@ -47,7 +47,11 @@ struct VideoEnvelopeTests {
         #expect(record.allKeys().filter { record[$0] is CKAsset } == ["ciphertext"])
         #expect(!VideoEnvelope.routingKeys.contains("ciphertext"))
         #expect(try Data(contentsOf: ciphertext).count == movie.count + 28)
-        let envelope = try VideoEnvelope(record)
+        let envelope = try VideoEnvelope(record, expectedSigner: sender.publicKey)
+        let wrongSigner = Curve25519.Signing.PrivateKey().publicKey
+        #expect(throws: PublicKeyCryptography.DecryptionErrors.authenticationError) {
+            try VideoEnvelope(record, expectedSigner: wrongSigner)
+        }
         #expect(envelope.notification == "New video")
         #expect(throws: (any Error).self) {
             try envelope.receive(for: "alice", using: bob, processed: [], destination: output)
@@ -57,7 +61,8 @@ struct VideoEnvelopeTests {
         }
         #expect(!FileManager.default.fileExists(atPath: output.path))
         for (name, key) in [("alice", alice), ("bob", bob)] {
-            let receipt = try envelope.receive(for: name, using: key, processed: [], destination: output)
+            let (receipt, writtenURL) = try envelope.receive(for: name, using: key, processed: [], destination: output)
+            #expect(writtenURL == output)
             #expect(try Data(contentsOf: output) == movie)
             #expect(receipt.recordType == .videoReceipt)
             #expect(receipt.parent?.recordID == record.recordID)
@@ -78,15 +83,15 @@ struct VideoEnvelopeTests {
             try? FileManager.default.removeItem(at: output)
         }
         let stub = header(record)
-        let envelope = try VideoEnvelope(record)
-        let aliceReceipt = try envelope.receive(for: "alice", using: alice, processed: [], destination: output)
+        let envelope = try VideoEnvelope(record, expectedSigner: sender.publicKey)
+        let (aliceReceipt, _) = try envelope.receive(for: "alice", using: alice, processed: [], destination: output)
         let processed: Set<String> = [envelope.processedID(for: "alice")]
         let retry = VideoEnvelope.plan(headers: [stub], recipient: "alice", processed: processed)
         #expect(retry.downloads.isEmpty)
         #expect(retry.completed.isEmpty)
         let retryRecord = try #require(retry.receiptRetries.first)
         #expect(retryRecord[MessageKey.ciphertext] == nil)
-        let repeated = try VideoEnvelope(retryRecord).receive(for: "alice", using: alice, processed: processed)
+        let (repeated, _) = try VideoEnvelope(retryRecord, expectedSigner: sender.publicKey).receive(for: "alice", using: alice, processed: processed)
         #expect(repeated.recordID == aliceReceipt.recordID)
         let fake = CKRecord(recordType: .videoReceipt, recordID: CKRecord.ID(
             recordName: "receipt-" + UUID().uuidString, zoneID: record.recordID.zoneID
@@ -100,7 +105,7 @@ struct VideoEnvelopeTests {
             #expect(plan.receiptRetries.isEmpty)
             #expect(plan.completed.isEmpty)
         }
-        let bobReceipt = try envelope.receive(for: "bob", using: bob, processed: [], destination: output)
+        let (bobReceipt, _) = try envelope.receive(for: "bob", using: bob, processed: [], destination: output)
         #expect(aliceReceipt.recordID != bobReceipt.recordID)
         let done = VideoEnvelope.plan(headers: [bobReceipt] + partial, recipient: "alice", processed: [])
         #expect(done.completed == [record.recordID])
@@ -171,6 +176,47 @@ struct VideoEnvelopeTests {
         #expect(recipients([a, b]).encryptionKeys == nil)
     }
 
+    @Test("Graceful key rotation keeps in-flight envelopes readable across previous signing and encryption keys")
+    func gracefulKeyRotationCompatibility() throws {
+        let senderOld = Curve25519.Signing.PrivateKey()
+        let senderNew = Curve25519.Signing.PrivateKey()
+        let recipientOld = Curve25519.KeyAgreement.PrivateKey()
+        let recipientNew = Curve25519.KeyAgreement.PrivateKey()
+        let movie = Data("graceful-rotation-movie".utf8)
+
+        // Envelope sealed with legacy v1 (unbound AAD) to recipientOld, signed by senderOld
+        let v1Record = try VideoEnvelope.seal(movie, in: group, recipients: ["alice": recipientOld.publicKey],
+                                              signedBy: senderOld, notification: "", bindContext: false)
+        // Envelope sealed with v2 (AAD-bound) to recipientOld, signed by senderOld
+        let v2Record = try VideoEnvelope.seal(movie, in: group, recipients: ["alice": recipientOld.publicKey],
+                                              signedBy: senderOld, notification: "", bindContext: true)
+        defer { CKContainer.flashpaper.cleanUpAssetFiles(for: [v1Record, v2Record]) }
+
+        let out1 = URL.randomURL
+        let out2 = URL.randomURL
+        defer {
+            try? FileManager.default.removeItem(at: out1)
+            try? FileManager.default.removeItem(at: out2)
+        }
+
+        // After both sender and recipient rotate, passing [newSigner, oldSigner] and [newKey, oldKey] opens both seamlessly.
+        let env1 = try VideoEnvelope(v1Record, expectedSigners: [senderNew.publicKey, senderOld.publicKey])
+        _ = try env1.receive(for: "alice", using: [recipientNew, recipientOld], processed: [], destination: out1)
+        #expect(try Data(contentsOf: out1) == movie)
+
+        let env2 = try VideoEnvelope(v2Record, expectedSigners: [senderNew.publicKey, senderOld.publicKey])
+        _ = try env2.receive(for: "alice", using: [recipientNew, recipientOld], processed: [], destination: out2)
+        #expect(try Data(contentsOf: out2) == movie)
+
+        // Once grace window expires (only senderNew / recipientNew active), old keys are cleanly rejected.
+        #expect(throws: (any Error).self) {
+            _ = try VideoEnvelope(v2Record, expectedSigners: [senderNew.publicKey])
+        }
+        #expect(throws: (any Error).self) {
+            _ = try env2.receive(for: "alice", using: [recipientNew], processed: [], destination: out2)
+        }
+    }
+
     @Test("Manual and scheduled flushes cannot remove protected movies or receipts")
     func flushProtection() {
         let fallback = CKRecord(recordType: .message, recordID: CKRecord.ID(
@@ -229,7 +275,7 @@ struct VideoCloudTests {
             let plan = VideoEnvelope.plan(headers: headers, recipient: name, processed: [])
             try #require(plan.completed.isEmpty && plan.downloads == [video.recordID])
             let record = try await db.record(for: video.recordID)
-            let receipt = try VideoEnvelope(record).receive(for: name, using: key, processed: [], destination: output)
+            let (receipt, _) = try VideoEnvelope(record).receive(for: name, using: key, processed: [], destination: output)
             try #require(try Data(contentsOf: output) == movie)
             try FileManager.default.removeItem(at: output)
             _ = try await db.save(receipt)

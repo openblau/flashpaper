@@ -46,7 +46,7 @@ export async function load(url, context, nextLoad) {
 
 register(`data:text/javascript,${encodeURIComponent(virtualFirebaseLoader)}`);
 
-const { dispatchSilentPushForRecord, onMessageCreated, onVideoEnvelopeCreated } = await import("../dist/index.js");
+const { dispatchSilentPushForRecord, onMessageCreated, onPublicMessageCreated, onVideoEnvelopeCreated } = await import("../dist/index.js");
 
 describe("Firestore-to-FCM silent push trigger", () => {
   it("sends strictly data-only high-priority silent push on Message creation", async () => {
@@ -87,7 +87,7 @@ describe("Firestore-to-FCM silent push trigger", () => {
         recordType: "Message",
         recordId: "MSG-UUID-123",
       },
-      android: { priority: "high" },
+      android: { priority: "high", collapseKey: "inbox_sync", ttl: 86_400_000 },
     });
     assert.equal("notification" in sentMessages[0], false);
     assert.equal(pruned.length, 0);
@@ -227,14 +227,18 @@ describe("Firestore-to-FCM silent push trigger", () => {
     assert.equal(pruned, false);
   });
 
-  it("wires 2nd-gen Firestore document creation triggers with Firestore device lookup and pruning", async () => {
+  it("wires 2nd-gen Firestore document creation triggers including group owner on VideoEnvelope and publicMessages", async () => {
     assert.equal(onMessageCreated.document, "groups/{groupId}/messages/{messageId}");
+    assert.equal(onPublicMessageCreated.document, "publicMessages/{messageId}");
     assert.equal(onVideoEnvelopeCreated.document, "groups/{groupId}/videoEnvelopes/{envelopeId}");
 
     const deletedDevices = [];
     const sent = [];
 
     const deviceDocsByUid = {
+      owner: [
+        { id: "dev-owner", get: (k) => (k === "fcmToken" ? "tok-owner-1" : undefined) },
+      ],
       alice: [
         { id: "dev-good", get: (k) => (k === "fcmToken" ? "tok-alice-good" : undefined) },
         { id: "dev-dead", get: (k) => (k === "fcmToken" ? "tok-alice-dead" : undefined) },
@@ -249,6 +253,13 @@ describe("Firestore-to-FCM silent push trigger", () => {
       db: {
         collection: (col) => ({
           doc: (id) => ({
+            get: async () => ({
+              get: (field) => {
+                if (col === "groups" && field === "ownerUid") return "owner";
+                if (col === "groups" && field === "memberUids") return ["owner", "bob", "alice", "charlie"];
+                return undefined;
+              },
+            }),
             collection: (sub) => {
               if (col === "users" && sub === "devices") {
                 return {
@@ -263,6 +274,7 @@ describe("Firestore-to-FCM silent push trigger", () => {
               if (col === "groups" && sub === "members") {
                 return {
                   where: () => ({
+                    // Mirror production: ownerUid is on the group doc, NOT in /members.
                     get: async () => ({ docs: [{ id: "bob" }, { id: "alice" }, { id: "charlie" }] }),
                   }),
                 };
@@ -296,19 +308,33 @@ describe("Firestore-to-FCM silent push trigger", () => {
       data: { data: () => ({ creatorUid: "bob" }) },
     });
 
-    assert.equal(sent.length, 2);
+    await onPublicMessageCreated.run({
+      params: { messageId: "pub-1" },
+      data: { data: () => ({ creatorUid: "bob", recipientRecordName: "charlie", groupId: "g-ro" }) },
+    });
+
+    assert.equal(sent.length, 3);
     assert.deepEqual(sent[0].data, {
       type: "inbox_sync",
       groupId: "g-1",
       recordType: "Message",
       recordId: "m-1",
     });
-    assert.deepEqual(sent[1].tokens, ["tok-alice-good", "tok-alice-dead", "tok-charlie-id"]);
+    assert.deepEqual(sent[0].android, { priority: "high", collapseKey: "inbox_sync", ttl: 86_400_000 });
+    // Group owner + accepted members (excluding sender bob) ALL receive the VideoEnvelope push!
+    assert.deepEqual(sent[1].tokens, ["tok-alice-good", "tok-alice-dead", "tok-charlie-id", "tok-owner-1"]);
     assert.deepEqual(sent[1].data, {
       type: "inbox_sync",
       groupId: "g-1",
       recordType: "VideoEnvelope",
       recordId: "video-" + "c".repeat(64),
+    });
+    assert.deepEqual(sent[2].tokens, ["tok-charlie-id"]);
+    assert.deepEqual(sent[2].data, {
+      type: "inbox_sync",
+      groupId: "g-ro",
+      recordType: "Message",
+      recordId: "pub-1",
     });
     assert.deepEqual(deletedDevices, ["alice/dev-dead", "alice/dev-dead"]);
   });

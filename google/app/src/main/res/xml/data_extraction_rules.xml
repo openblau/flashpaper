@@ -7,11 +7,17 @@
         <exclude domain="file" path="outbox" />
         <exclude domain="file" path="encrypted-outbox" />
         <exclude domain="file" path="PendingGroupInvites.enc" />
+        <exclude domain="file" path="avatars" />
+        <exclude domain="file" path="group-icons" />
         <exclude domain="file" path="datastore/flashpaper_cloud_prefs.preferences_pb" />
         <exclude domain="file" path="datastore/flashpaper_group_sensors.preferences_pb" />
         <exclude domain="file" path="datastore/flashpaper_music_preferences.preferences_pb" />
         <exclude domain="sharedpref" path="com.joeblau.flashpaper.secret_keystore.xml" />
         <exclude domain="sharedpref" path="flashpaper_spotify_secure_tokens.xml" />
+        <exclude domain="sharedpref" path="peer_push_v1.xml" />
+        <exclude domain="sharedpref" path="paired_phones.xml" />
+        <exclude domain="sharedpref" path="peer_media_receipts.xml" />
+        <exclude domain="sharedpref" path="MainActivity.xml" />
     </cloud-backup>
 
     <device-transfer>
@@ -21,10 +27,16 @@
         <exclude domain="file" path="outbox" />
         <exclude domain="file" path="encrypted-outbox" />
         <exclude domain="file" path="PendingGroupInvites.enc" />
+        <exclude domain="file" path="avatars" />
+        <exclude domain="file" path="group-icons" />
         <exclude domain="file" path="datastore/flashpaper_cloud_prefs.preferences_pb" />
         <exclude domain="file" path="datastore/flashpaper_group_sensors.preferences_pb" />
         <exclude domain="file" path="datastore/flashpaper_music_preferences.preferences_pb" />
         <exclude domain="sharedpref" path="com.joeblau.flashpaper.secret_keystore.xml" />
         <exclude domain="sharedpref" path="flashpaper_spotify_secure_tokens.xml" />
+        <exclude domain="sharedpref" path="peer_push_v1.xml" />
+        <exclude domain="sharedpref" path="paired_phones.xml" />
+        <exclude domain="sharedpref" path="peer_media_receipts.xml" />
+        <exclude domain="sharedpref" path="MainActivity.xml" />
     </device-transfer>
 </data-extraction-rules>

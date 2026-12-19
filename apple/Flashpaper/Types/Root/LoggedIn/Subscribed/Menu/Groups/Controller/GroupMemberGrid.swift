@@ -61,7 +61,7 @@ nonisolated enum GroupMemberGrid {
     }
 
     @concurrent
-    static func portraits(for group: CKRecord, limit: Int = capacity) async -> [Portrait]? {
+    static func portraits(for group: CKRecord, limit: Int = capacity, includeAppleIDFallback: Bool = true) async -> [Portrait]? {
         guard let shareID = group.share?.recordID else { return [] }
         let container = CKContainer.flashpaper
         guard let viewer = try? await container.resolveUserRecordID(),
@@ -73,7 +73,7 @@ nonisolated enum GroupMemberGrid {
             guard participant != share.currentUserParticipant,
                   !(group.isOwnedByCurrentUser && participant.role == .owner) else { return nil }
             let identity = participant.userIdentity
-            let name = identity.nameComponents?.formatted()
+            let name = includeAppleIDFallback ? identity.nameComponents?.formatted() : nil
             return Member(id: identity.userRecordID, isOwner: participant.role == .owner,
                           accepted: participant.acceptanceStatus == .accepted, name: name)
         }

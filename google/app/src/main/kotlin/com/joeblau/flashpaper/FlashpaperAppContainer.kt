@@ -183,7 +183,10 @@ class FlashpaperAppContainer(context: Context) {
             if (musicCoordinatorLazy.isInitialized()) {
                 musicCoordinator.refresh()
             }
-            containerScope.launch { runCatching { cloud.peerPush.refresh() } }
+            containerScope.launch {
+                runCatching { cloud.peerPush.clearEphemeralPeerTaps() }
+                runCatching { cloud.peerPush.refresh() }
+            }
             containerScope.launch {
                 if (cloud.authRepository.currentUidOrNull() == null) return@launch
                 runCatching { cloud.groupRepository.processPendingInvites() }

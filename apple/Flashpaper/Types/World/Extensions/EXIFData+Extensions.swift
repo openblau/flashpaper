@@ -86,8 +86,14 @@ extension Data {
             return nil
         }
 
-        var metadata = copiedMetadata
-        var exif = (metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]) ?? [:]
+        // Build a clean allowlisted metadata dictionary instead of copying camera Make/Model/Lens/MakerNote.
+        var metadata = [String: Any]()
+        if let orientation = copiedMetadata[kCGImagePropertyOrientation as String] {
+            metadata[kCGImagePropertyOrientation as String] = orientation
+        }
+        metadata[kCGImagePropertyTIFFDictionary as String] = kCFNull
+        metadata[kCGImagePropertyMakerAppleDictionary as String] = kCFNull
+        var exif = [String: Any]()
 
         let exifProperties = EXIFProperties(
             address: address,
@@ -116,8 +122,6 @@ extension Data {
                 kCGImagePropertyGPSLatitude as String: abs(currentLocation.coordinate.latitude),
                 kCGImagePropertyGPSLongitudeRef as String: currentLocation.coordinate.longitude < 0 ? "W" : "E",
                 kCGImagePropertyGPSLongitude as String: abs(currentLocation.coordinate.longitude),
-                kCGImagePropertyGPSAltitudeRef as String: currentLocation.altitude < 0 ? 1 : 0,
-                kCGImagePropertyGPSAltitude as String: abs(currentLocation.altitude),
             ]
         } else {
             // ImageIO otherwise inherits GPS properties from the source.
@@ -193,7 +197,7 @@ extension Data {
                 if let timestamp = exifProperties.timestamp, timestamp.isFinite, timestamp > 0 {
                     date = Date(timeIntervalSince1970: timestamp)
                 }
-                if let avatarData = exifProperties.avatarData {
+                if let avatarData = exifProperties.avatarData, avatarData.count <= 32_768 {
                     avatar = UIImage(data: avatarData)
                 }
             }
@@ -213,7 +217,8 @@ extension Data {
 
         if avatar == nil,
            let aux = metadata[kCGImagePropertyExifAuxDictionary as String] as? [String: Any],
-           let avatarData = aux["avatar"] as? Data {
+           let avatarData = aux["avatar"] as? Data,
+           avatarData.count <= 32_768 {
             avatar = UIImage(data: avatarData)
         }
 
@@ -400,12 +405,14 @@ extension Array where Element: AVMetadataItem {
         let address = await firstStringValue(for: [.quickTimeMetadataDescription, .quickTimeUserDataInformation, .commonIdentifierDescription])
 
         var coverArt: UIImage?
-        if let coverArtData = await firstDataValue(for: [.iTunesMetadataCoverArt, .commonIdentifierArtwork]) {
+        if let coverArtData = await firstDataValue(for: [.iTunesMetadataCoverArt, .commonIdentifierArtwork]),
+           coverArtData.count <= 262_144 {
             coverArt = UIImage(data: coverArtData)
         }
 
         var thumbnail = UIImage()
         if let avatarData = await firstDataValue(for: [.quickTimeMetadataArtwork, .id3MetadataAttachedPicture]),
+           avatarData.count <= 32_768,
            let avatarImage = UIImage(data: avatarData) {
             thumbnail = avatarImage
         }

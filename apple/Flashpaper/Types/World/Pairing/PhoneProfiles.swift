@@ -49,8 +49,13 @@ nonisolated struct PhoneProfile: Codable, Equatable, Sendable {
               let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
               let width = info[kCGImagePropertyPixelWidth as String] as? Int, (1...512).contains(width),
               let height = info[kCGImagePropertyPixelHeight as String] as? Int, (1...512).contains(height),
-              CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else { return nil }
-        return data
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        // Re-encode via ImageIO without source EXIF/metadata so untrusted peer JPEGs are sanitized.
+        let clean = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(clean, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        guard CGImageDestinationFinalize(dest), (1...32_768).contains(clean.length) else { return nil }
+        return clean as Data
     }
 
     var portrait: GroupMemberGrid.Portrait {
@@ -102,12 +107,12 @@ struct PhoneProfileCache {
 
 extension PeerPush {
     func profile(for row: PhoneMembership) -> PhoneProfile? {
-        guard let local = identity()?.publicKey.rawRepresentation else { return nil }
+        guard let local = localKey(for: row.peer)?.publicKey.rawRepresentation else { return nil }
         return profiles.read(row, local: local)
     }
 
     func remember(_ profile: PhoneProfile, for row: PhoneMembership, local: Data) {
-        guard local == identity()?.publicKey.rawRepresentation, memberships().contains(row),
+        guard local == localKey(for: row.peer)?.publicKey.rawRepresentation, memberships().contains(row),
               profiles.update(profile, row: row, local: local) else { return }
         groupChanges.send()
     }
@@ -134,7 +139,8 @@ nonisolated enum PhoneRoster {
               let group = Current.cloudKitGroupsSubject.value?.first(where: {
                   $0.isOwnedByCurrentUser && UUID(uuidString: $0.recordID.recordName) == row.group
               }) else { return nil }
-        guard let cloud = await GroupMemberGrid.portraits(for: group, limit: .max),
+        // Never export iCloud participants' private Apple ID legal names into cross-platform rosters.
+        guard let cloud = await GroupMemberGrid.portraits(for: group, limit: .max, includeAppleIDFallback: false),
               !Task.isCancelled else { return nil }
         // Another phone's profile may have arrived during the CloudKit lookup.
         let phones = PeerPush.shared.phonePortraits(for: group, excluding: row.peer)

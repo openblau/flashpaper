@@ -23,8 +23,16 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(_: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let payload = response.notification.request.content.userInfo
-        guard payload["type"] as? String == "peer_sync_v1",
-              let route = payload["route"] as? String, let box = payload["box"] as? String else { return }
-        _ = await PeerPush.shared.receiveAlert(route: route, box: box)
+        if payload["type"] as? String == "peer_sync_v1",
+           let route = payload["route"] as? String, let box = payload["box"] as? String {
+            _ = await PeerPush.shared.receiveAlert(route: route, box: box)
+            await MainActor.run { PhoneMedia.shared.refresh() }
+            return
+        }
+        if payload["isPeerMedia"] as? Bool == true {
+            await MainActor.run { PhoneMedia.shared.refresh() }
+        } else if payload["tapID"] != nil {
+            await CKContainer.flashpaper.loadInbox().value
+        }
     }
 }

@@ -1,6 +1,7 @@
 // CKContainer+Messages.swift
 // Copyright (c) 2020 Flashpaper, LLC
 
+import AVFoundation
 import CloudKit
 import CryptoKit
 import os
@@ -33,6 +34,21 @@ nonisolated struct MessageRecipients: Sendable {
         return publicKeys.allSatisfy {
             ($0[CryptoKey.videoEnvelopeVersion] as? NSNumber)?.intValue == VideoEnvelope.version
         }
+    }
+
+    var allSupportContextAAD: Bool {
+        !publicKeys.isEmpty && publicKeys.allSatisfy {
+            (($0[CryptoKey.cryptoVersion] as? NSNumber)?.intValue ?? 1) >= CKContainer.currentCryptoProtocolVersion
+        }
+    }
+
+    var cryptoVersionsByRecipient: [String: Int] {
+        var map = [String: Int]()
+        for record in publicKeys {
+            guard let creator = record[CryptoKey.creator] as? CKRecord.Reference else { continue }
+            map[creator.recordID.recordName] = (record[CryptoKey.cryptoVersion] as? NSNumber)?.intValue ?? 1
+        }
+        return map
     }
 }
 
@@ -495,21 +511,116 @@ extension CKContainer {
         var completedVideos = [CKRecord.ID]()
     }
 
+    nonisolated static func messageContextAAD(groupRecordName: String?, recipientRecordName: String) -> Data {
+        Data("Flashpaper/message/v2\0\(groupRecordName ?? "")\0\(recipientRecordName)".utf8)
+    }
+
+    @concurrent
+    private func decryptedNotificationTitle(for fileURL: URL) async -> String {
+        if fileURL.pathExtension.lowercased() == "mov" {
+            let asset = AVURLAsset(url: fileURL)
+            if let metadataItems = try? await asset.load(.metadata) {
+                let playback = await metadataItems.loadPlaybackMetadata(movieURL: fileURL)
+                if let author = ProfileName.sender(playback.author) {
+                    return L10n.videoFrom(author)
+                }
+            }
+            return "New Video"
+        }
+        if let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
+           let author = ProfileName.sender(data.playbackMetadata?.author) {
+            return L10n.photoFrom(author)
+        }
+        return "New Photo"
+    }
+
+    @concurrent
+    private func loadAuthorizedGroupMembers(currentUserID: CKRecord.ID) async -> (byGroup: [String: Set<String>], allMembers: Set<String>) {
+        var byGroup = [String: Set<String>]()
+        var allMembers = Set<String>()
+        var groups = await MainActor.run { Current.cloudKitGroupsSubject.value }
+        if groups == nil || groups?.isEmpty == true {
+            await fetchAllGroups(afterChange: true)
+            groups = await MainActor.run { Current.cloudKitGroupsSubject.value }
+        }
+        for group in (groups ?? []) where group.recordType == .group {
+            guard let shareID = group.share?.recordID else { continue }
+            let db = database(for: group)
+            guard let share = try? await db.record(for: shareID) as? CKShare else { continue }
+            var members = Set<String>()
+            for participant in share.participants {
+                guard participant.role == .owner || participant.acceptanceStatus == .accepted,
+                      let userID = participant.userIdentity.userRecordID,
+                      userID != currentUserID,
+                      userID.recordName != CKCurrentUserDefaultName else { continue }
+                members.insert(userID.recordName)
+                allMembers.insert(userID.recordName)
+            }
+            byGroup[group.recordID.recordName] = members
+        }
+        return (byGroup, allMembers)
+    }
+
+    nonisolated private struct AuthoritativeSender: Sendable {
+        let currentSigning: Curve25519.Signing.PublicKey
+        let previousSigning: Curve25519.Signing.PublicKey?
+        let cryptoVersion: Int
+
+        var validSigners: [Curve25519.Signing.PublicKey] {
+            if let previousSigning { return [currentSigning, previousSigning] }
+            return [currentSigning]
+        }
+    }
+
+    @concurrent
+    private func fetchAuthoritativeSenders(for senderRecordNames: Set<String>) async -> [String: AuthoritativeSender] {
+        guard !senderRecordNames.isEmpty else { return [:] }
+        let ids = senderRecordNames.map { CKRecord.ID(recordName: $0) }
+        guard let records = try? await fetchRecipientKeys(for: ids) else { return [:] }
+        var senders = [String: AuthoritativeSender]()
+        for record in records {
+            guard let creator = record[CryptoKey.creator] as? CKRecord.Reference,
+                  let data = record[CryptoKey.signing] as? Data,
+                  let key = try? Curve25519.Signing.PublicKey(rawRepresentation: data) else { continue }
+            let previous = (record[CryptoKey.previousSigning] as? Data).flatMap {
+                try? Curve25519.Signing.PublicKey(rawRepresentation: $0)
+            }
+            let version = (record[CryptoKey.cryptoVersion] as? NSNumber)?.intValue ?? 1
+            senders[creator.recordID.recordName] = AuthoritativeSender(
+                currentSigning: key,
+                previousSigning: previous,
+                cryptoVersion: version
+            )
+        }
+        return senders
+    }
+
     @concurrent
     private func receiveVideo(_ record: CKRecord, for recipient: String,
-                              processed: Set<String>) async throws -> (receipt: CKRecord, processedID: String, notification: String?) {
-        let envelope = try VideoEnvelope(record)
+                              sender: AuthoritativeSender,
+                              processed: Set<String>) async throws -> (receipt: CKRecord, processedID: String, notification: String?, outputURL: URL?) {
+        let envelope = try VideoEnvelope(record, expectedSigners: sender.validSigners)
         let id = envelope.processedID(for: recipient)
         let saved = processed.contains(id)
-        guard let key = await localEncryptionKey() else { throw CloudKitSyncError.missingEncryptionKey }
-        let receipt = try envelope.receive(for: recipient, using: key, processed: processed)
-        return (receipt, id, saved ? nil : envelope.notification)
+        let keys = await localDecryptionKeys()
+        guard !keys.isEmpty else { throw CloudKitSyncError.missingEncryptionKey }
+        let (receipt, outputURL) = try envelope.receive(for: recipient, using: keys, processed: processed)
+        let title: String? = if saved {
+            nil
+        } else if let outputURL {
+            await decryptedNotificationTitle(for: outputURL)
+        } else {
+            "New Video"
+        }
+        return (receipt, id, title, outputURL)
     }
 
     /// Legacy messages can contain an entire movie. Keep file reads, signature
     /// verification, decryption and the atomic inbox write off the UI thread.
     @concurrent
-    private func receiveMessage(_ message: CKRecord) async -> Bool {
+    private func receiveMessage(_ message: CKRecord,
+                                recipientRecordName: String,
+                                sender: AuthoritativeSender) async -> (title: String, outputURL: URL)? {
         guard let ciphertextAsset = message[MessageKey.ciphertext] as? CKAsset,
               let ciphertextURL = ciphertextAsset.fileURL,
               let ciphertextData = try? Data(contentsOf: ciphertextURL),
@@ -523,9 +634,9 @@ extension CKContainer {
               let ephemeralPublicKeyData = try? Data(contentsOf: ephemeralPublicKeyURL),
 
               let senderSigningKeyData = message[MessageKey.senderSigningKey] as? Data,
-              let senderSigningKey = try? Curve25519.Signing.PublicKey(rawRepresentation: senderSigningKeyData) else {
-            AppLogger.cloudKit.error("Malformed encrypted message record")
-            return false
+              let matchedSigner = sender.validSigners.first(where: { $0.rawRepresentation == senderSigningKeyData }) else {
+            AppLogger.cloudKit.error("Rejected message with malformed payload or unverified sender signing key")
+            return nil
         }
 
         let sealedMessage = SealedMessage(
@@ -533,16 +644,25 @@ extension CKContainer {
             ciphertextData: ciphertextData,
             signatureData: signatureData
         )
+        let aad = Self.messageContextAAD(
+            groupRecordName: message.parent?.recordID.recordName,
+            recipientRecordName: recipientRecordName
+        )
+        // Allow v1 unbound fallback ONLY for senders still on older apps or in-flight messages signed by their previous grace key.
+        let isPreviousKey = sender.previousSigning?.rawRepresentation == matchedSigner.rawRepresentation
+        let allowLegacyUnbound = sender.cryptoVersion < Self.currentCryptoProtocolVersion || isPreviousKey
 
         guard let output = await decrypt(
             sealed: sealedMessage,
-            publicKey: senderSigningKey,
-            creationDate: message.creationDate ?? Date()
-        ) else { return false }
+            publicKey: matchedSigner,
+            creationDate: message.creationDate ?? Date(),
+            authenticating: aad,
+            allowLegacyUnboundFallback: allowLegacyUnbound
+        ) else { return nil }
         if output.pathExtension == "mov" {
             MovieSender.attach(message.creatorUserRecordID?.recordName, to: output)
         }
-        return true
+        return (await decryptedNotificationTitle(for: output), output)
     }
 
     private func syncInbox() async -> UIBackgroundFetchResult {
@@ -573,21 +693,57 @@ extension CKContainer {
                 }
             }
             var newlyProcessedRecordNames = [String]()
-            var decryptedNotifications = [String]()
-            var lastNotificationGroup: CKRecord.ID?
+            var deliveredTaps = [DeliveredTapNotification]()
+
+            let authorized = await loadAuthorizedGroupMembers(currentUserID: currentUserID)
+            let groupNamesByID: [String: String] = Dictionary(
+                uniqueKeysWithValues: (Current.cloudKitGroupsSubject.value ?? []).compactMap { group in
+                    guard let name = group[GroupKey.name] as? String, !name.isEmpty else { return nil }
+                    return (group.recordID.recordName, name)
+                }
+            )
+            let candidateSenders = Set(candidates.compactMap { $0.record.creatorUserRecordID?.recordName })
+            let verifiedSenders = await fetchAuthoritativeSenders(for: candidateSenders)
 
             for (message, scope) in candidates {
+                guard let senderName = message.creatorUserRecordID?.recordName,
+                      let verifiedSender = verifiedSenders[senderName] else {
+                    AppLogger.cloudKit.error("Ignoring incoming record with unverified sender signing key")
+                    continue
+                }
+                let isAuthorizedSender: Bool = if scope == .public {
+                    authorized.allMembers.contains(senderName)
+                } else if let groupName = message.parent?.recordID.recordName,
+                          let members = authorized.byGroup[groupName] {
+                    members.contains(senderName)
+                } else {
+                    authorized.allMembers.contains(senderName)
+                }
+                guard isAuthorizedSender else {
+                    AppLogger.cloudKit.error("Ignoring incoming record from non-member sender")
+                    continue
+                }
+
                 if message.recordType == .videoEnvelope {
                     do {
-                        let delivery = try await receiveVideo(message, for: myRecordName, processed: processed)
+                        let delivery = try await receiveVideo(message, for: myRecordName,
+                                                              sender: verifiedSender, processed: processed)
                         if let title = delivery.notification {
                             processedStore.markProcessed([delivery.processedID])
-                            decryptedNotifications.append(title)
-                            lastNotificationGroup = message.parent?.recordID
+                            let groupID = message.parent?.recordID.recordName
+                            let tapID = delivery.outputURL?.lastPathComponent ?? delivery.processedID
+                            deliveredTaps.append(
+                                DeliveredTapNotification(
+                                    tapID: tapID,
+                                    title: title,
+                                    groupID: groupID,
+                                    groupName: groupID.flatMap { groupNamesByID[$0] }
+                                )
+                            )
                         }
                         receipts[scope, default: []].append(delivery.receipt)
                     } catch {
-                        AppLogger.cloudKit.error("Video delivery failed, keeping it pending: \(error.localizedDescription, privacy: .public)")
+                        AppLogger.cloudKit.error("Video delivery failed, keeping it pending: \(error.localizedDescription, privacy: .private)")
                     }
                     continue
                 }
@@ -599,10 +755,16 @@ extension CKContainer {
                     continue
                 }
 
-                if await receiveMessage(message) {
-                    let bannerTitle = (message[MessageKey.notification] as? String) ?? "New Tap"
-                    decryptedNotifications.append(bannerTitle)
-                    lastNotificationGroup = message.parent?.recordID
+                if let received = await receiveMessage(message, recipientRecordName: myRecordName, sender: verifiedSender) {
+                    let groupID = message.parent?.recordID.recordName
+                    deliveredTaps.append(
+                        DeliveredTapNotification(
+                            tapID: received.outputURL.lastPathComponent,
+                            title: received.title,
+                            groupID: groupID,
+                            groupName: groupID.flatMap { groupNamesByID[$0] }
+                        )
+                    )
                     idsToDeleteByScope[scope, default: []].append(message.recordID)
                     newlyProcessedRecordNames.append(recordName)
                 }
@@ -610,12 +772,25 @@ extension CKContainer {
 
             processedStore.markProcessed(newlyProcessedRecordNames)
 
-            // Make newly decrypted taps available to an open viewer before the
-            // server round trip that acknowledges delivery.
-            if !decryptedNotifications.isEmpty {
-                loadInbox()
-                // One light foreground cue per delivery, independent of inbox refreshes.
-                Haptics.play(.tap)
+            // Make newly decrypted taps available to an open viewer and reconcile badges/notifications
+            // BEFORE server ack/delete round trips and before iOS can suspend the background wakeup.
+            if !deliveredTaps.isEmpty {
+                await loadInbox().value
+                let unreadURLs: [URL] = if case let .completedFetching(urls) = Current.inboxURLsSubject.value {
+                    urls ?? []
+                } else {
+                    []
+                }
+                if UIApplication.shared.applicationState == .background {
+                    await InboxNotificationReconciler.shared.postDeliveredTaps(
+                        deliveredTaps,
+                        totalUnreadInboxCount: unreadURLs.count
+                    )
+                } else {
+                    // One light foreground cue per delivery, independent of inbox refreshes.
+                    Haptics.play(.tap)
+                    await InboxNotificationReconciler.shared.reconcile(unreadURLs: unreadURLs)
+                }
             }
 
             // Receipts and completed-envelope deletions are retried from the next zone scan.
@@ -647,11 +822,7 @@ extension CKContainer {
                 }
             }
 
-            if !decryptedNotifications.isEmpty, UIApplication.shared.applicationState == .background {
-                postLocalNotification(for: decryptedNotifications, groupID: lastNotificationGroup)
-            }
-
-            return decryptedNotifications.isEmpty ? .noData : .newData
+            return deliveredTaps.isEmpty ? .noData : .newData
         } catch {
             AppLogger.cloudKit.error("Failed fetching unread messages: \(error.localizedDescription, privacy: .public)")
             return .failed
@@ -947,25 +1118,6 @@ extension CKContainer {
 
     // MARK: - Private
 
-    private func postLocalNotification(for titles: [String], groupID: CKRecord.ID?) {
-        let content = UNMutableNotificationContent()
-        content.title = titles.count == 1 ? titles[0] : "\(titles.count) New Taps"
-        if titles.count == 1, let groupID,
-           let group = Current.cloudKitGroupsSubject.value?.first(where: { $0.recordID == groupID }),
-           let name = group[GroupKey.name] as? String, !name.isEmpty {
-            content.body = name
-        } else {
-            content.body = "Tap to view in Flashpaper."
-        }
-        content.sound = .default
-        let request = UNNotificationRequest(
-            identifier: "flashpaper-inbox-\(UUID().uuidString)",
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(request)
-    }
-
     private func fetchRecipientKeys(for participantRecordIDs: [CKRecord.ID]) async throws -> [CKRecord] {
         guard !participantRecordIDs.isEmpty else { return [] }
         // 1. Direct batch lookup by deterministic PublicKey record IDs (no CloudKit queryable indexes needed).
@@ -1037,21 +1189,29 @@ extension CKContainer {
         }
         let mediaData = try Data(contentsOf: mediaURL, options: .mappedIfSafe)
 
-        let senderUsername = currentSenderDisplayName()
         defer { AppLogger.cryptoKit.info("Sealing \(mediaData.count) bytes for \(keys.count) recipients took \(String(describing: start.duration(to: .now)), privacy: .public)") }
 
         if recipients.usesVideoEnvelope(for: mediaCapture) {
+            // Never place plaintext sender names or media titles in CloudKit's videoManifest.
+            // Bind context AAD automatically once every recipient in the group advertises cryptoVersion >= 2.
             return [try VideoEnvelope.seal(mediaData, in: group, recipients: keys, signedBy: signingPrivateKey,
-                                           notification: L10n.videoFrom(senderUsername))]
+                                           notification: "", bindContext: recipients.allSupportContextAAD)]
         }
 
         // Photos, read-only shares and older clients still use individually addressed Messages.
         let pki = PublicKeyCryptography()
+        let recipientVersions = recipients.cryptoVersionsByRecipient
         var outgoingRecords = [CKRecord]()
         for (name, pkEncryption) in keys {
             let sealed = URL.sealedURL
             do {
-                let sealedMessage = try pki.encrypt(mediaData, to: pkEncryption, signedBy: signingPrivateKey)
+                let supportsAAD = (recipientVersions[name] ?? 1) >= Self.currentCryptoProtocolVersion
+                let aad = supportsAAD ? Self.messageContextAAD(
+                    groupRecordName: targetScope == .public ? nil : group.recordID.recordName,
+                    recipientRecordName: name
+                ) : Data()
+                let sealedMessage = try pki.encrypt(mediaData, to: pkEncryption, signedBy: signingPrivateKey,
+                                                    authenticating: aad)
 
                 try sealedMessage.ephemeralPublicKeyData.write(to: sealed.ephemeralPublicKeyURL, options: .atomic)
                 try sealedMessage.ciphertextData.write(to: sealed.ciphertextURL, options: .atomic)
@@ -1067,10 +1227,7 @@ extension CKContainer {
                 } else {
                     record.setParent(group)
                 }
-                switch mediaCapture {
-                case .movie: record[MessageKey.notification] = L10n.videoFrom(senderUsername)
-                case .photo: record[MessageKey.notification] = L10n.photoFrom(senderUsername)
-                }
+                // Never publish plaintext "Photo/Video from <Name>" in CloudKit; derive locally after decrypting.
                 record[MessageKey.senderSigningKey] = signingPrivateKey.publicKey.rawRepresentation
                 record[MessageKey.media] = CKAsset(fileURL: sealed.ephemeralPublicKeyURL)
                 record[MessageKey.ciphertext] = CKAsset(fileURL: sealed.ciphertextURL)

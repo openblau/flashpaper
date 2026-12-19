@@ -73,6 +73,7 @@ nonisolated extension Trait where Self == SimulatorExclusiveTrait {
     static var simulatorExclusive: Self { Self() }
 }
 import UIKit
+import UserNotifications
 @testable import Flashpaper
 
 // MARK: - Cryptography & Multi-Recipient Encryption
@@ -1323,5 +1324,208 @@ private func encodeSyntheticMovie(to url: URL, metadata: [AVMetadataItem], portr
     await writer.finishWriting()
     if let error = writer.error {
         throw error
+    }
+}
+
+// MARK: - Inbox Notification Stacking & Badge Reconciliation
+
+@Suite("Inbox Notification Stacking & Badge Reconciliation", .timeLimit(.minutes(2)))
+struct InboxNotificationReconcilerTests {
+    private final class MockNotificationCenter {
+        var addedRequests = [UNNotificationRequest]()
+        var badgeHistory = [Int]()
+        var delivered = [DeliveredNotificationSnapshot]()
+        var removedIdentifierBatches = [[String]]()
+
+        func makeBridge() -> NotificationCenterBridge {
+            NotificationCenterBridge(
+                add: { [self] request in
+                    addedRequests.append(request)
+                    let info = request.content.userInfo
+                    let id = request.identifier
+                    let isTapOrPeer = id.hasPrefix(InboxNotificationReconciler.tapIdentifierPrefix) ||
+                        id.hasPrefix(InboxNotificationReconciler.peerMediaIdentifierPrefix) ||
+                        (info["isPeerMedia"] as? Bool == true)
+                    delivered.removeAll { $0.identifier == id }
+                    delivered.append(
+                        DeliveredNotificationSnapshot(
+                            identifier: id,
+                            route: info["route"] as? String,
+                            box: info["box"] as? String,
+                            isPushTrigger: false,
+                            isTapOrPeerMedia: isTapOrPeer
+                        )
+                    )
+                },
+                setBadgeCount: { [self] count in
+                    badgeHistory.append(count)
+                },
+                deliveredRequests: { [self] in
+                    delivered
+                },
+                removeDelivered: { [self] ids in
+                    guard !ids.isEmpty else { return }
+                    removedIdentifierBatches.append(ids)
+                    let removedSet = Set(ids)
+                    delivered.removeAll { removedSet.contains($0.identifier) }
+                }
+            )
+        }
+    }
+
+    private func makeIsolatedDefaults() -> (UserDefaults, String) {
+        let suiteName = "com.joeblau.flashpaper.tests.notifications.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        return (defaults, suiteName)
+    }
+
+    @Test func `ten sequential taps stack per group and increment badge to ten`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let center = MockNotificationCenter()
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+
+        for index in 1 ... 10 {
+            let groupID = index <= 6 ? "group-weekend" : "group-family"
+            let groupName = index <= 6 ? "Weekend Crew" : "Family"
+            let tap = DeliveredTapNotification(
+                tapID: "20261218-\(index).jpg",
+                title: "Photo from Friend\(index)",
+                groupID: groupID,
+                groupName: groupName
+            )
+            await reconciler.postDeliveredTaps([tap], totalUnreadInboxCount: index)
+        }
+
+        #expect(center.addedRequests.count == 10)
+        #expect(center.badgeHistory == Array(1 ... 10))
+        #expect(center.addedRequests.last?.content.badge == 10)
+        #expect(center.addedRequests.filter { $0.content.threadIdentifier == "group-weekend" }.count == 6)
+        #expect(center.addedRequests.filter { $0.content.threadIdentifier == "group-family" }.count == 4)
+        #expect(center.delivered.count == 10)
+    }
+
+    @Test func `batch delivery plays sound once on newest card while setting full badge`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let center = MockNotificationCenter()
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+
+        let batch = (1 ... 5).map { idx in
+            DeliveredTapNotification(
+                tapID: "batch-\(idx).jpg",
+                title: "Photo from Friend\(idx)",
+                groupID: "group-batch",
+                groupName: "Batch Crew"
+            )
+        }
+        await reconciler.postDeliveredTaps(batch, totalUnreadInboxCount: 5)
+
+        #expect(center.addedRequests.count == 5)
+        for index in 0 ..< 4 {
+            #expect(center.addedRequests[index].content.sound == nil)
+            #expect(center.addedRequests[index].content.badge == 5)
+        }
+        #expect(center.addedRequests[4].content.sound == .default)
+        #expect(center.addedRequests[4].content.badge == 5)
+        #expect(center.badgeHistory.last == 5)
+    }
+
+    @Test func `consuming taps removes delivered notification cards and decrements badge to zero`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let center = MockNotificationCenter()
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+
+        let urls = (1 ... 10).map { URL(fileURLWithPath: "/tmp/inbox/tap-\($0).jpg") }
+        let delivered = urls.enumerated().map { idx, url in
+            DeliveredTapNotification(
+                tapID: url.lastPathComponent,
+                title: "Photo from Friend\(idx + 1)",
+                groupID: "group-1",
+                groupName: "Crew"
+            )
+        }
+        await reconciler.postDeliveredTaps(delivered, totalUnreadInboxCount: 10)
+        #expect(center.delivered.count == 10)
+
+        // Consume 3 taps -> 7 remain in Notification Center and badge drops to 7.
+        let remainingSeven = Array(urls.dropFirst(3))
+        await reconciler.reconcile(unreadURLs: remainingSeven)
+        #expect(center.badgeHistory.last == 7)
+        #expect(center.delivered.count == 7)
+        let removedThree = Set(center.removedIdentifierBatches.last ?? [])
+        #expect(removedThree == Set([
+            InboxNotificationReconciler.tapNotificationIdentifier(for: "tap-1.jpg"),
+            InboxNotificationReconciler.tapNotificationIdentifier(for: "tap-2.jpg"),
+            InboxNotificationReconciler.tapNotificationIdentifier(for: "tap-3.jpg"),
+        ]))
+
+        // Consume all remaining taps -> Notification Center clears and badge drops to 0.
+        await reconciler.reconcile(unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test func `pending peer media upgrades generic APNs alert silently and deduplicates on commit`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let center = MockNotificationCenter()
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+
+        // Simulate a generic APNs system alert ("New Flash") delivered for an incoming peer_sync_v1 media push.
+        center.delivered.append(
+            DeliveredNotificationSnapshot(
+                identifier: "apns-remote-uuid-1",
+                route: "route-abc",
+                box: "box-xyz",
+                isPushTrigger: true,
+                isTapOrPeerMedia: true
+            )
+        )
+
+        let mediaID = "media-uuid-42"
+        reconciler.recordPendingPeerMedia(mediaID)
+        await reconciler.postPeerNotification(
+            id: mediaID,
+            title: "Cross-Platform Crew",
+            body: "Alice sent a photo.",
+            threadIdentifier: "group-cross-1",
+            isMedia: true,
+            replacingRemoteRoute: "route-abc",
+            replacingRemoteBox: "box-xyz",
+            unreadInboxCount: 2,
+            silent: true
+        )
+
+        // Generic APNs placeholder removed; silent decrypted card carries threadIdentifier and cumulative badge 3 (2 local + 1 pending).
+        #expect(center.removedIdentifierBatches.first == ["apns-remote-uuid-1"])
+        let upgraded = center.addedRequests.last
+        #expect(upgraded?.identifier == InboxNotificationReconciler.peerMediaNotificationIdentifier(for: mediaID))
+        #expect(upgraded?.content.title == "Cross-Platform Crew")
+        #expect(upgraded?.content.body == "Alice sent a photo.")
+        #expect(upgraded?.content.threadIdentifier == "group-cross-1")
+        #expect(upgraded?.content.sound == nil)
+        #expect(upgraded?.content.interruptionLevel == .passive)
+        #expect(upgraded?.content.badge == 3)
+        #expect(center.badgeHistory.last == 3)
+
+        // Once PhoneMedia commits the file to inbox/ (now 3 local files), resolving the pending ID must keep badge at 3 (no double count).
+        #expect(reconciler.markPendingPeerMediaResolved(mediaID) == true)
+        let localThree = (1 ... 3).map { URL(fileURLWithPath: "/tmp/inbox/file-\($0).jpg") }
+        await reconciler.reconcile(unreadURLs: localThree)
+        #expect(center.badgeHistory.last == 3)
+        #expect(center.delivered.contains { $0.identifier == InboxNotificationReconciler.peerMediaNotificationIdentifier(for: mediaID) } == false)
+
+        // Ephemeral tap-only notifications clear on foreground without disturbing unread inbox file counts.
+        reconciler.recordEphemeralPeerTap("tap-ephemeral-1")
+        #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 4)
+        reconciler.clearEphemeralPeerTaps()
+        #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 3)
     }
 }

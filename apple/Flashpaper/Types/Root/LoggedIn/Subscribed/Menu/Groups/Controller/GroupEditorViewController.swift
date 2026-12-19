@@ -4,6 +4,7 @@
 import CloudKit
 import PhotosUI
 import UIKit
+import UniformTypeIdentifiers
 
 private final class GroupEmojiField: UITextField {
     override var textInputContextIdentifier: String? { "group-emoji" }
@@ -283,7 +284,10 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
                 let detail = "This link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person."
                 let options = UIAlertController(title: "Invite Link", message: detail, preferredStyle: .actionSheet)
                 options.addAction(UIAlertAction(title: "Copy Link", style: .default) { _ in
-                    UIPasteboard.general.url = url
+                    UIPasteboard.general.setItems(
+                        [[UTType.url.identifier: url, UTType.utf8PlainText.identifier: url.absoluteString]],
+                        options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)]
+                    )
                     Haptics.play(.success)
                 })
                 options.addAction(UIAlertAction(title: "Share Link", style: .default) { [weak self] _ in

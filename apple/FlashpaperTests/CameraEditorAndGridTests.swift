@@ -43,22 +43,48 @@ struct GroupInvitationTests {
         let text = PhoneGroupLink.web + "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9GUEcxAQAAAABrSdIAEAAAAAAAQACAAAAAAAAAASAAAAAAAEAAgAAAAAAAAAIAAAGjGFxQe1dlZWtlbmQg8J-agA"
         let example = try PhoneGroupLink(text, now: now)
         #expect(example.offer.title == "Weekend 🚀")
-        // Captured from the Kotlin implementation using the same synthetic keys.
-        let androidBox = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlTHVSOlRBpXUbu9YnTrWR_nyIojkUPBDCUJCqS1-GVmpmceMq3ErJJ800NJJ0ZkFKcaL-liRPoSwR_MKJu-t6sIJ98-bg3Zo8P0NUkPf8mG5rA"
+        // Legacy 151-char v1 box from un-updated Android client still accepted during rolling migration.
+        let androidBoxV1 = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlTHVSOlRBpXUbu9YnTrWR_nyIojkUPBDCUJCqS1-GVmpmceMq3ErJJ800NJJ0ZkFKcaL-liRPoSwR_MKJu-t6sIJ98-bg3Zo8P0NUkPf8mG5rA"
+        // Hardened 215-char v2 ephemeral + HMAC possession-proof box (hides joiner's static pubkey).
+        let v2Box = "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8BAgMEBQYHCAkKCwyfUhQHTv8lsrv7JFuIJNd7mqVZZu6qOd0piDm26uZ6dyzAmw94oJTr0CAjbY9eEwUiNcgkZcS2H6dH6eb0Le5NQEvMniZfBuY4C8UnywZwa_7c3mLQvCpbEgI5nA-Hm3Pt3yFCDfYS4prGBkHcRZRzDEHBGzQ"
         let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
         let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let c = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(64..<96))
         let fixture = try PhoneGroupLink(owner: a.publicKey.rawRepresentation, offer: example.offer)
-        #expect(try fixture.claimant(androidBox, key: a, now: now) == b.publicKey.rawRepresentation)
+        #expect(try fixture.claimant(androidBoxV1, key: a, now: now) == b.publicKey.rawRepresentation)
+        #expect(try fixture.claimant(v2Box, key: a, now: now) == b.publicKey.rawRepresentation)
+        #expect(!v2Box.contains(b.publicKey.rawRepresentation.pushBase64.prefix(16)))
         #expect(example.url.absoluteString == text)
         #expect(example.route == "CNZdKRK25qF4-yh_PQN4140H92FtquLdoPtq58iYNKo")
         #expect(throws: PushError.self) { try PhoneGroupLink(text, now: now + 86_400_000) }
         #expect(throws: PushError.self) { try PhoneGroupLink(text + "=", now: now) }
         #expect(throws: PushError.self) { try PhoneGroupLink(text.replacingOccurrences(of: "web.app", with: "example.com"), now: now) }
 
+        // Cross-platform FPK1 / FPK2 graceful peer key rotation vectors (must match Android PeerPushTest).
+        let rotID = try #require(UUID(uuidString: "CAFEBABE-0000-4000-8000-000000000042"))
+        let fpk1 = try PeerKeyRotate.create(oldKey: a, newKey: c, peer: b.publicKey.rawRepresentation, sentAt: now / 1000, id: rotID)
+        #expect(fpk1.pushBase64 == "RlBLMQAAAABrSdIAyv66vgAAQACAAAAAAAAAQnmmMe7eG_nJjxIDLN6t0OegeTmPx4a4jMhG7ImvhaUa5SwoMOngyTOeZHf4ovumgQ")
+        let decodedRotate = try PeerKeyRotate.decodeAndVerify(fpk1, localKey: b, oldPeerPublicKey: a.publicKey.rawRepresentation, now: now / 1000)
+        #expect(decodedRotate.id == rotID)
+        #expect(decodedRotate.newPublicKey == c.publicKey.rawRepresentation)
+        var tamperedFpk1 = fpk1
+        tamperedFpk1[75] ^= 0x01
+        #expect(throws: PushError.self) {
+            _ = try PeerKeyRotate.decodeAndVerify(tamperedFpk1, localKey: b, oldPeerPublicKey: a.publicKey.rawRepresentation, now: now / 1000)
+        }
+        let fpk2 = try PeerKeyRotate.encodeAck(oldPublicKey: a.publicKey.rawRepresentation, id: rotID, sentAt: now / 1000)
+        #expect(fpk2.pushBase64 == "RlBLMgAAAABrSdIAyv66vgAAQACAAAAAAAAAQo9Axa22jyViSuWyFOp2em7JTYKdPXteGtG6bz4hOChf")
+        #expect(try PeerKeyRotate.decodeAck(fpk2, expectedOldPublicKey: a.publicKey.rawRepresentation, now: now / 1000) == rotID)
+        #expect(throws: PushError.self) {
+            _ = try PeerKeyRotate.decodeAck(fpk2, expectedOldPublicKey: c.publicKey.rawRepresentation, now: now / 1000)
+        }
+
         let owner = Curve25519.KeyAgreement.PrivateKey()
         let member = Curve25519.KeyAgreement.PrivateKey()
         let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: example.offer)
         let box = try link.request(using: member)
+        #expect(box.utf8.count == 215)
+        #expect(!box.contains(member.publicKey.rawRepresentation.pushBase64.prefix(16)))
         #expect(try link.claimant(box, key: owner, now: now) == member.publicKey.rawRepresentation)
         #expect(throws: PushError.self) { try link.request(using: owner) }
         var different = example.offer

@@ -8,7 +8,7 @@ export interface DeviceTokenRef { uid: string; tokenId: string; token: string }
 export interface SilentMulticastMessage {
   tokens: string[];
   data: { type: "inbox_sync"; groupId: string; recordType: PushRecordType; recordId: string };
-  android: { priority: "high" };
+  android: { priority: "high"; collapseKey: "inbox_sync"; ttl: number };
 }
 export interface MulticastSendResult {
   responses: ReadonlyArray<{ success: boolean; error?: { code?: string } }>;
@@ -31,6 +31,8 @@ const INVALID_TOKEN_CODES = new Set([
   "messaging/invalid-registration-token",
 ]);
 
+const INBOX_SYNC_TTL_MS = 86_400_000;
+
 export async function dispatchSilentPushForRecord(params: DispatchSilentPushParams) {
   const targetUids = [...new Set(params.recipientUids.filter((u) => u && u !== params.senderUid))];
   if (targetUids.length === 0) return { targetedUsers: 0, attemptedTokens: 0, deliveredCount: 0, prunedCount: 0 };
@@ -45,7 +47,7 @@ export async function dispatchSilentPushForRecord(params: DispatchSilentPushPara
     const res = await params.sendMulticast({
       tokens: chunk.map((d) => d.token),
       data: { type: "inbox_sync", groupId: params.groupId, recordType: params.recordType, recordId: params.recordId },
-      android: { priority: "high" },
+      android: { priority: "high", collapseKey: "inbox_sync", ttl: INBOX_SYNC_TTL_MS },
     });
     res.responses.forEach((entry, idx) => {
       const device = chunk[idx];
@@ -90,17 +92,43 @@ export const onMessageCreated = onDocumentCreated("groups/{groupId}/messages/{me
   await dispatchFromFirestore(event.params.groupId, "Message", event.params.messageId, recipientUids, senderUid);
 });
 
+export const onPublicMessageCreated = onDocumentCreated("publicMessages/{messageId}", async (event) => {
+  const data = event.data?.data();
+  if (!data) return;
+  const recipient = data.recipientUid ?? data.recipientRecordName;
+  const recipientUids = typeof recipient === "string" && recipient ? [recipient] : [];
+  const groupId = typeof data.groupId === "string" && data.groupId ? data.groupId : "public";
+  const senderUid = typeof data.creatorUid === "string" ? data.creatorUid : undefined;
+  await dispatchFromFirestore(groupId, "Message", event.params.messageId, recipientUids, senderUid);
+});
+
 export const onVideoEnvelopeCreated = onDocumentCreated("groups/{groupId}/videoEnvelopes/{envelopeId}", async (event) => {
   const data = event.data?.data();
   if (!data) return;
   const groupRef = adminServices().db.collection("groups").doc(event.params.groupId);
   let recipientUids = Array.isArray(data.recipientUids) ? data.recipientUids.filter((u): u is string => typeof u === "string") : [];
   if (recipientUids.length === 0) {
-    recipientUids = (await groupRef.collection("members").where("isAccepted", "==", true).get()).docs.map((d) => d.id);
-    if (recipientUids.length === 0) {
-      const memberUids = (await groupRef.get()).get("memberUids");
-      if (Array.isArray(memberUids)) recipientUids = memberUids.filter((u): u is string => typeof u === "string");
+    // Group owners are stored on the group document (`ownerUid`), not inside the `/members` subcollection.
+    // Fetch both in parallel so members' videos always notify the group owner too.
+    const [membersSnap, groupSnap] = await Promise.all([
+      groupRef.collection("members").where("isAccepted", "==", true).get(),
+      groupRef.get(),
+    ]);
+    const acceptedMemberIds = membersSnap.docs.map((d) => d.id);
+    const ownerUid = groupSnap.get("ownerUid");
+    const resolved = new Set<string>(acceptedMemberIds);
+    if (typeof ownerUid === "string" && ownerUid.length > 0) {
+      resolved.add(ownerUid);
     }
+    if (acceptedMemberIds.length === 0) {
+      const memberUids = groupSnap.get("memberUids");
+      if (Array.isArray(memberUids)) {
+        for (const uid of memberUids) {
+          if (typeof uid === "string" && uid.length > 0) resolved.add(uid);
+        }
+      }
+    }
+    recipientUids = [...resolved];
   }
   const senderUid = typeof data.creatorUid === "string" ? data.creatorUid : undefined;
   await dispatchFromFirestore(event.params.groupId, "VideoEnvelope", event.params.envelopeId, recipientUids, senderUid);

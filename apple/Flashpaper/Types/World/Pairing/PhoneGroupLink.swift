@@ -32,22 +32,72 @@ nonisolated struct PhoneGroupLink {
         try self.init(owner: raw.prefix(32), offer: signal)
     }
 
+    private static let linkJoinInfo = Data("flashpaper/link-join/v1".utf8)
+    private static let linkProofDomain = Data("flashpaper/link-proof/v1".utf8)
+
     func request(using key: Curve25519.KeyAgreement.PrivateKey) throws -> String {
         let channel = try PeerChannel(local: key, peer: owner)
         let join = GroupSignal(action: .join, group: offer.group, generation: offer.generation,
                                sentAt: offer.sentAt, id: offer.id)
-        guard let sealed = try Data(pushBase64: channel.sealBytes(join.encode())) else { throw PushError.invalid }
-        return (key.publicKey.rawRepresentation + sealed).pushBase64
+        let ephemeral = Curve25519.KeyAgreement.PrivateKey()
+        let ephemeralPub = ephemeral.publicKey.rawRepresentation
+        let shared = try ephemeral.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: owner))
+        let linkKey = shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: owner,
+            sharedInfo: Self.linkJoinInfo,
+            outputByteCount: 32
+        )
+        let routeData = Data(route.utf8)
+        let proof = Data(HMAC<SHA256>.authenticationCode(
+            for: Self.linkProofDomain + routeData + ephemeralPub,
+            using: channel.sendingKey
+        ).prefix(16))
+        let plaintext = key.publicKey.rawRepresentation + (try join.encode()) + proof
+        let sealed = try ChaChaPoly.seal(plaintext, using: linkKey, authenticating: routeData).combined
+        return (ephemeralPub + sealed).pushBase64
     }
 
     func claimant(_ box: String, key: Curve25519.KeyAgreement.PrivateKey, now: Int64) throws -> Data {
-        guard key.publicKey.rawRepresentation == owner, box.utf8.count == 151,
-              let raw = Data(pushBase64: box), offer.generation > now - 86_400_000 else { throw PushError.invalid }
-        let peer = Data(raw.prefix(32))
-        let channel = try PeerChannel(local: key, peer: peer)
-        let join = try GroupSignal.decode(channel.decrypt(Data(raw.dropFirst(32)).pushBase64), now: now / 1000)
+        guard key.publicKey.rawRepresentation == owner,
+              offer.generation > now - 86_400_000 else { throw PushError.invalid }
+        // Rolling-upgrade compatibility: accept legacy 151-char v1 boxes from un-updated clients
+        // while always emitting the 215-char ephemeral + HMAC possession-proof box on send.
+        if box.utf8.count == 151 {
+            guard let raw = Data(pushBase64: box), raw.count == 113 else { throw PushError.invalid }
+            let peer = Data(raw.prefix(32))
+            guard peer != owner, peer.contains(where: { $0 != 0 }) else { throw PushError.invalid }
+            let bytes = try PeerChannel(local: key, peer: peer).decrypt(Data(raw.dropFirst(32)).pushBase64)
+            let join = try GroupSignal.decode(bytes, now: now / 1000)
+            guard join.action == .join, join.id == offer.id, join.sentAt == offer.sentAt,
+                  join.generation == offer.generation, join.group == offer.group else { throw PushError.invalid }
+            return peer
+        }
+        guard box.utf8.count == 215,
+              let raw = Data(pushBase64: box), raw.count == 161 else { throw PushError.invalid }
+        let ephemeralPub = Data(raw.prefix(32))
+        let shared = try key.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: ephemeralPub))
+        let linkKey = shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: owner,
+            sharedInfo: Self.linkJoinInfo,
+            outputByteCount: 32
+        )
+        let routeData = Data(route.utf8)
+        guard let sealedBox = try? ChaChaPoly.SealedBox(combined: Data(raw.dropFirst(32))),
+              let plain = try? ChaChaPoly.open(sealedBox, using: linkKey, authenticating: routeData),
+              plain.count == 101 else { throw PushError.invalid }
+        let peer = Data(plain.prefix(32))
+        guard peer != owner, peer.contains(where: { $0 != 0 }) else { throw PushError.invalid }
+        let join = try GroupSignal.decode(Data(plain.dropFirst(32).prefix(53)), now: now / 1000)
         guard join.action == .join, join.id == offer.id, join.sentAt == offer.sentAt, join.generation == offer.generation,
               join.group == offer.group else { throw PushError.invalid }
+        let channel = try PeerChannel(local: key, peer: peer)
+        let expectedProof = Data(HMAC<SHA256>.authenticationCode(
+            for: Self.linkProofDomain + routeData + ephemeralPub,
+            using: channel.receivingKey
+        ).prefix(16))
+        guard Data(plain.suffix(16)) == expectedProof else { throw PushError.invalid }
         return peer
     }
 
@@ -89,11 +139,29 @@ extension PeerPush {
         for (name, value) in defaults.dictionaryRepresentation() where name.hasPrefix(prefix) {
             guard let stored = value as? [String], let text = stored.first,
                   (try? PhoneGroupLink(text, now: now)) != nil else {
+                if let stored = value as? [String], stored.count >= 2 {
+                    let expiredRoute = String(name.dropFirst(prefix.count))
+                    let expiredCred = stored[1]
+                    Task { try? await self.post(["action": "revoke", "route": expiredRoute, "owner": expiredCred]) }
+                }
                 defaults.removeObject(forKey: name)
                 continue
             }
         }
         defaults.set([link.url.absoluteString, credential], forKey: prefix + link.route)
+    }
+
+    func revokeLinks(for group: UUID, owner: Data) {
+        let prefix = linkPrefix(owner)
+        let now = linkTime
+        for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+            guard let stored = value as? [String], stored.count >= 2 else { continue }
+            if let link = try? PhoneGroupLink(stored[0], now: now), link.offer.group != group { continue }
+            let route = String(slot.dropFirst(prefix.count))
+            let credential = stored[1]
+            defaults.removeObject(forKey: slot)
+            Task { try? await self.post(["action": "revoke", "route": route, "owner": credential]) }
+        }
     }
 
     func joinLink(_ text: String) async throws {

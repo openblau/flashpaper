@@ -1,9 +1,7 @@
 package com.joeblau.flashpaper.core.cloud
 
 import android.content.Context
-import com.google.firebase.auth.FirebaseAuth
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
-import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.senderDisplayName
@@ -19,7 +17,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.selects.select
-import kotlinx.coroutines.tasks.await
 import okhttp3.*
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
@@ -115,6 +112,8 @@ internal class PhoneMedia(
     private val sessions = mutableMapOf<String, Job>()
     private val outboundSignals = ConcurrentHashMap<String, Channel<Unit>>()
     private val eventsByPeer = ConcurrentHashMap<String, Channel<Any>>()
+    private val backgroundWaiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    @Volatile
     private var active = false
 
     // Offline members get a new snapshot on the next profile handshake.
@@ -157,8 +156,91 @@ internal class PhoneMedia(
         }
     }
 
-    fun alreadyReceived(route: String, id: String): Boolean =
-        id in history.getStringSet(route, emptySet()).orEmpty()
+    private fun readOrderedReceipts(route: String): LinkedHashSet<String> {
+        val ordered = LinkedHashSet<String>()
+        val csv = history.getString("ids.$route", null)
+        if (!csv.isNullOrEmpty()) {
+            csv.split(",").filterTo(ordered) { it.isNotEmpty() }
+        }
+        // Migrate any legacy unordered StringSet receipts on read.
+        runCatching { history.getStringSet(route, null) }.getOrNull()?.let { legacy ->
+            ordered.addAll(legacy)
+        }
+        return ordered
+    }
+
+    fun alreadyReceived(route: String, id: String): Boolean = id in readOrderedReceipts(route)
+
+    /**
+     * Runs a bounded background transfer burst when woken by an incoming `peer_sync_v1` media push
+     * so the photo/video downloads immediately while the sender's phone is still online.
+     * Returns `true` when the expected media (or an idle drain) completed.
+     */
+    suspend fun syncInBackground(
+        peerId: String?,
+        expectedMediaId: String? = null,
+        timeoutMs: Long = 15_000L,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val user = uid() ?: return@withContext false
+        val members = push.memberships().filter { it.state == MEMBER }
+        val targetPeers = if (!peerId.isNullOrBlank()) {
+            members.filter { it.peer == peerId }.map { it.peer }.distinct()
+        } else {
+            members.map { it.peer }.distinct()
+        }
+        if (targetPeers.isEmpty()) return@withContext false
+
+        val channels = targetPeers.mapNotNull { peer ->
+            runCatching { peer to push.channel(user, peer) }.getOrNull()
+        }
+        if (channels.isEmpty()) return@withContext false
+
+        if (expectedMediaId != null && channels.any { (_, ch) -> alreadyReceived(ch.incoming, expectedMediaId) }) {
+            return@withContext true
+        }
+
+        if (active) {
+            refresh()
+            if (expectedMediaId == null) return@withContext true
+            val waiter = backgroundWaiters.computeIfAbsent(expectedMediaId) { CompletableDeferred() }
+            return@withContext withTimeoutOrNull(timeoutMs) { waiter.await(); true } ?: false
+        }
+
+        val waiter = expectedMediaId?.let { id ->
+            backgroundWaiters.computeIfAbsent(id) { CompletableDeferred() }
+        }
+        try {
+            withTimeoutOrNull(timeoutMs) {
+                coroutineScope {
+                    val jobs = channels.map { (peer, channel) ->
+                        launch {
+                            runCatching {
+                                connect(
+                                    user = user,
+                                    peer = peer,
+                                    channel = channel,
+                                    idleShutdownMs = BACKGROUND_IDLE_SHUTDOWN_MS,
+                                )
+                            }
+                        }
+                    }
+                    if (waiter != null) {
+                        waiter.await()
+                        // Brief grace so the final ACK flushes cleanly over the socket.
+                        delay(200L)
+                        jobs.forEach { it.cancel() }
+                    } else {
+                        jobs.joinAll()
+                    }
+                }
+                true
+            } ?: false
+        } finally {
+            if (expectedMediaId != null && waiter != null) {
+                backgroundWaiters.remove(expectedMediaId, waiter)
+            }
+        }
+    }
 
     suspend fun enqueue(bytes: ByteArray, type: Int, targets: List<PhoneMembership>, id: UUID = UUID.randomUUID(),
                         sent: Long = System.currentTimeMillis(), sender: String? = null) = withContext(Dispatchers.IO) {
@@ -219,13 +301,15 @@ internal class PhoneMedia(
         }
     }
 
-    private suspend fun connect(user: String, peer: String, channel: PeerChannel) = coroutineScope {
-        val account = requireNotNull(FirebaseAuth.getInstance().currentUser)
-        require(account.uid == user)
-        val token = requireNotNull(account.getIdToken(false).await().token)
+    private suspend fun connect(
+        user: String,
+        peer: String,
+        channel: PeerChannel,
+        idleShutdownMs: Long? = null,
+    ) = coroutineScope {
+        val ticket = push.requestStreamTicket(user, channel)
         val request = Request.Builder().url("wss://flashpaper-live.smelt-cash.workers.dev/v1")
-            .header("Authorization", "Bearer $token").header("X-Route", channel.incoming)
-            .header("X-Owner", channel.owner).header("X-Peer", channel.destination).build()
+            .header("X-Stream-Ticket", ticket).build()
         val events = Channel<Any>(8)
         val socket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -260,11 +344,13 @@ internal class PhoneMedia(
             return roster
         }
         val profiles = mutableMapOf<Pair<String, Boolean>, Job>()
+        val lastProfileRequestSent = mutableMapOf<Pair<String, Boolean>, Long>()
+        val lastRosterSent = mutableMapOf<String, Long>()
         fun stopProfiles() {
             profiles.values.forEach { it.cancel() }
             profiles.clear()
         }
-        val receipts = history.getStringSet(channel.incoming, emptySet()).orEmpty().toMutableSet()
+        val receipts = readOrderedReceipts(channel.incoming)
         eventsByPeer[peer] = events
         try {
             while (currentCoroutineContext().isActive && uid() == user) {
@@ -310,19 +396,38 @@ internal class PhoneMedia(
                     if (received.isClosed) break
                     event = received.getOrNull()
                 } else if (ready) {
-                    select<Unit> {
-                        events.onReceiveCatching { result ->
-                            if (result.isClosed) {
-                                closed = true
-                            } else {
-                                event = result.getOrNull()
+                    val selectResult = if (idleShutdownMs != null && receiving == null) {
+                        withTimeoutOrNull(idleShutdownMs) {
+                            select<Unit> {
+                                events.onReceiveCatching { result ->
+                                    if (result.isClosed) {
+                                        closed = true
+                                    } else {
+                                        event = result.getOrNull()
+                                    }
+                                }
+                                outboundSignal.onReceive {
+                                    checkOutbound = true
+                                }
+                            }
+                            true
+                        }
+                    } else {
+                        select<Unit> {
+                            events.onReceiveCatching { result ->
+                                if (result.isClosed) {
+                                    closed = true
+                                } else {
+                                    event = result.getOrNull()
+                                }
+                            }
+                            outboundSignal.onReceive {
+                                checkOutbound = true
                             }
                         }
-                        outboundSignal.onReceive {
-                            checkOutbound = true
-                        }
+                        true
                     }
-                    if (closed) break
+                    if (selectResult == null || closed) break
                 } else {
                     val received = events.receiveCatching()
                     if (received.isClosed) break
@@ -351,7 +456,10 @@ internal class PhoneMedia(
                         if (plain.firstOrNull()?.toInt() == MediaFrame.ROSTER) {
                             val frame = runCatching { MediaFrame.decode(plain) }.getOrNull() ?: continue
                             if (!ready || profiles[frame.group to false]?.isActive != true) continue
+                            val prevSent = lastRosterSent[frame.group]
+                            if (prevSent != null && frame.sent <= prevSent) continue
                             val owner = members().singleOrNull { it.peer == peer && frame.matches(it, true) } ?: continue
+                            lastRosterSent[frame.group] = frame.sent
                             push.storeRoster(user, owner, frame.sent, plain.copyOfRange(MediaFrame.HEADER, plain.size))
                             continue
                         }
@@ -359,9 +467,12 @@ internal class PhoneMedia(
                         if (frame.isProfileRequest) {
                             if (!ready || members().none {
                                 it.peer == peer && it.group == frame.group && it.generation == frame.generation &&
-                                    it.owned == frame.toOwner && (it.state == MEMBER || it.state == PhoneMembership.State.JOINING)
+                                    it.owned == frame.toOwner && it.state == MEMBER
                             }) continue
                             val key = frame.group to frame.toOwner
+                            val prevSent = lastProfileRequestSent[key]
+                            if (prevSent != null && frame.sent <= prevSent) continue
+                            lastProfileRequestSent[key] = frame.sent
                             profiles.remove(key)?.cancel()
                             profiles[key] = launch {
                                 try { sendProfileUpdates(user, peer, channel, socket, frame) }
@@ -392,24 +503,33 @@ internal class PhoneMedia(
                                 if (frame.end == frame.size) {
                                     val others = frame.forwardingTargets(owner, members)
                                     if (others.isNotEmpty()) {
-                                        // Preserve the original sender when the group owner forwards a flash.
-                                        val author = runCatching {
-                                            if (frame.type <= 2) FlashpaperMetadataCodec.readPhotoMetadata(partial).senderName
-                                            else FlashpaperMetadataCodec.readVideoMetadata(partial).senderName
-                                        }.getOrNull()
-                                        enqueue(partial.readBytes(), frame.type, others, frame.id, frame.sent, sender = author)
+                                        // Never trust unverified EXIF author strings when forwarding notifications;
+                                        // use only the owner's local peer label if assigned.
+                                        val verifiedSender = push.labelForPeer(user, peer)
+                                        enqueue(partial.readBytes(), frame.type, others, frame.id, frame.sent, sender = verifiedSender)
                                     }
                                     check(user == uid() && owner in push.memberships())
                                     val inbox = MediaStoragePaths.inboxDirectory(files, user).apply { mkdirs() }
                                     val name = MediaStoragePaths.sortableTimestampUuid() + "." + MediaFrame.extensions[frame.type]
                                     check(partial.renameTo(File(inbox, name)))
                                     receipts.add(frame.id.toString())
-                                    history.edit().putStringSet(channel.incoming, receipts.takeLastSet()).commit()
+                                    val trimmed = receipts.toList().takeLast(2048)
+                                    receipts.clear()
+                                    receipts.addAll(trimmed)
+                                    history.edit()
+                                        .putString("ids.${channel.incoming}", trimmed.joinToString(","))
+                                        .remove(channel.incoming)
+                                        .commit()
+                                    val wasPending = push.markPendingPeerMediaResolved(user, frame.id.toString())
                                     onInbox(user)
+                                    push.notifyNotificationsChanged(user, alertNewArrival = !wasPending)
                                     receiving = null
                                 }
                             }
                             check(socket.send(PublicKeyCryptography.sealSymmetric(frame.ack.encode(), channel.mediaSend).toByteString()))
+                            if (frame.end == frame.size) {
+                                backgroundWaiters.remove(frame.id.toString())?.complete(Unit)
+                            }
                         }
                     }
                 }
@@ -425,6 +545,8 @@ internal class PhoneMedia(
         }
     }
 
-    private fun Set<String>.takeLastSet() = toList().takeLast(2048).toSet()
+    companion object {
+        private const val BACKGROUND_IDLE_SHUTDOWN_MS = 4_000L
+    }
 }
 

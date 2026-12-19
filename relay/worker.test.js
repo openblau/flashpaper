@@ -13,25 +13,35 @@ const hooks = registerHooks({
 const { default: worker, Live } = await import("./worker.js");
 hooks.deregister();
 
-test("the relay requires both routes and a single app proof", async () => {
+test("the relay requires a single-use stream ticket and rejects any credentials", async () => {
   const url = "https://test.invalid/v1";
   assert.equal((await worker.fetch(new Request(url))).status, 404);
-  const headers = { Upgrade: "websocket", "X-Route": "a".repeat(43), "X-Peer": "b".repeat(43),
-    "X-Owner": "c".repeat(43) };
-  assert.equal((await worker.fetch(new Request(url, {headers}))).status, 401);
-  headers.Authorization = "Bearer test";
-  headers["X-Firebase-AppCheck"] = "test";
-  assert.equal((await worker.fetch(new Request(url, {headers}))).status, 401);
+  const ticket = "a".repeat(43);
+  assert.equal((await worker.fetch(new Request(url, {headers: {Upgrade: "websocket"}}))).status, 401);
+  assert.equal((await worker.fetch(new Request(url, {headers: {Upgrade: "websocket", "X-Stream-Ticket": "short"}}))).status, 401);
+  for (const forbidden of [
+    { Authorization: "Bearer test" },
+    { "X-Firebase-AppCheck": "test" },
+    { "X-Owner": "b".repeat(43) },
+    { "X-Route": "c".repeat(43) },
+    { "X-Peer": "d".repeat(43) },
+  ]) {
+    assert.equal((await worker.fetch(new Request(url, {
+      headers: { Upgrade: "websocket", "X-Stream-Ticket": ticket, ...forbidden },
+    }))).status, 400);
+  }
 });
 
-test("verification never follows a redirect or sends credentials to the room", async t => {
+test("verification redeems the ticket without redirects or user credentials", async t => {
   const url = "https://test.invalid/v1";
-  const request = new Request(url, {headers:{ Upgrade: "websocket", Authorization: "Bearer test",
-    "X-Route": "a".repeat(43), "X-Peer": "b".repeat(43), "X-Owner": "c".repeat(43) }});
+  const ticket = "a".repeat(43);
+  const request = new Request(url, {headers: { Upgrade: "websocket", "X-Stream-Ticket": ticket }});
   let response = new Response(null, {status:302});
   t.mock.method(globalThis, "fetch", async (endpoint, init) => {
     assert.equal(init.redirect, "manual");
-    assert.equal(init.headers.Authorization, "Bearer test");
+    assert.equal(init.headers.Authorization, undefined);
+    assert.equal(init.headers["X-Firebase-AppCheck"], undefined);
+    assert.deepEqual(JSON.parse(init.body), { action: "redeem", ticket });
     return response;
   });
   assert.equal((await worker.fetch(request)).status, 502);
@@ -47,6 +57,35 @@ test("verification never follows a redirect or sends credentials to the room", a
     }};
   }}}};
   assert.equal(await worker.fetch(request, {}, ctx), "authorized");
+});
+
+test("optional LEGACY_RELAY_GRACE allows un-updated clients during rolling upgrade only when explicitly enabled", async t => {
+  const url = "https://test.invalid/v1";
+  const ticket = "t".repeat(43);
+  const request = new Request(url, {headers: {
+    Upgrade: "websocket",
+    "X-Firebase-AppCheck": "legacy-token",
+    "X-Route": "a".repeat(43),
+    "X-Owner": "b".repeat(43),
+    "X-Peer": "c".repeat(43),
+  }});
+  assert.equal((await worker.fetch(request, {}, {})).status, 400);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (_endpoint, init) => {
+    calls++;
+    const body = JSON.parse(init.body);
+    if (calls === 1) {
+      assert.equal(body.action, "stream");
+      assert.equal(init.headers["X-Firebase-AppCheck"], "legacy-token");
+      return Response.json({ ticket });
+    }
+    assert.deepEqual(body, { action: "redeem", ticket });
+    assert.equal(init.headers["X-Firebase-AppCheck"], undefined);
+    return Response.json({ room: "d".repeat(43), side: "b" });
+  });
+  const ctx = {exports:{Live:{getByName: () => ({fetch: () => "grace-ok"})}}};
+  assert.equal(await worker.fetch(request, { LEGACY_RELAY_GRACE: "1" }, ctx), "grace-ok");
+  assert.equal(calls, 2);
 });
 
 test("only bounded binary frames are sent to the opposite online side", () => {

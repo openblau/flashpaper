@@ -17,6 +17,7 @@
 		B424E0A2F4A1452DBB160AC9 /* PhoneGroupLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4C656346B704D62B2BF3C10 /* PhoneGroupLink.swift */; };
 		FBA200000000000000000011 /* PhoneMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000010 /* PhoneMedia.swift */; };
 		FBA200000000000000000015 /* PhoneProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000014 /* PhoneProfiles.swift */; };
+		FBA200000000000000000017 /* InboxNotificationReconciler.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000016 /* InboxNotificationReconciler.swift */; };
 		B0DA00000000000000000003 /* NearbyConnections in Frameworks */ = {isa = PBXBuildFile; productRef = B0DA00000000000000000002 /* NearbyConnections */; };
 		82914DBC07E0606276FBBD51 /* SpotifyiOS in Frameworks */ = {isa = PBXBuildFile; productRef = 48707DD18699501614F2728B /* SpotifyiOS */; };
 		A2414A613902A5A55C9D6488 /* SpotifyPhonePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */; };
@@ -74,7 +75,6 @@
 		ED82F2322468DF64005070E7 /* EmptyDataView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B02468DF63005070E7 /* EmptyDataView.swift */; };
 		ED82F2332468DF64005070E7 /* Reachability.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B22468DF63005070E7 /* Reachability.swift */; };
 		B0DA00000000000000000005 /* PhonePairingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0DA00000000000000000004 /* PhonePairingSession.swift */; };
-		BB2026000000000000000003 /* ProximityPairingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB2026000000000000000002 /* ProximityPairingSession.swift */; };
 		ED82F2342468DF64005070E7 /* Formatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B32468DF63005070E7 /* Formatter.swift */; };
 		ED82F2352468DF64005070E7 /* World.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B42468DF63005070E7 /* World.swift */; };
 		ED82F2362468DF64005070E7 /* ViewBootstrappable.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1B62468DF63005070E7 /* ViewBootstrappable.swift */; };
@@ -235,6 +235,7 @@
 		D4C656346B704D62B2BF3C10 /* PhoneGroupLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneGroupLink.swift; sourceTree = "<group>"; };
 		FBA200000000000000000010 /* PhoneMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneMedia.swift; sourceTree = "<group>"; };
 		FBA200000000000000000014 /* PhoneProfiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneProfiles.swift; sourceTree = "<group>"; };
+		FBA200000000000000000016 /* InboxNotificationReconciler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxNotificationReconciler.swift; sourceTree = "<group>"; };
 		AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotifyPhonePlayer.swift; sourceTree = "<group>"; };
 		1C91A7E84958BFD9517292B6 /* Flashpaper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Flashpaper.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1E519411855163D974866C78 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
@@ -300,7 +301,6 @@
 		ED82F1B02468DF63005070E7 /* EmptyDataView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EmptyDataView.swift; sourceTree = "<group>"; };
 		ED82F1B22468DF63005070E7 /* Reachability.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Reachability.swift; sourceTree = "<group>"; };
 		B0DA00000000000000000004 /* PhonePairingSession.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PhonePairingSession.swift; sourceTree = "<group>"; };
-		BB2026000000000000000002 /* ProximityPairingSession.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProximityPairingSession.swift; sourceTree = "<group>"; };
 		ED82F1B32468DF63005070E7 /* Formatter.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Formatter.swift; sourceTree = "<group>"; };
 		ED82F1B42468DF63005070E7 /* World.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = World.swift; sourceTree = "<group>"; };
 		ED82F1B62468DF63005070E7 /* ViewBootstrappable.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ViewBootstrappable.swift; sourceTree = "<group>"; };
@@ -640,7 +640,7 @@
 				D4C656346B704D62B2BF3C10 /* PhoneGroupLink.swift */,
 				FBA200000000000000000010 /* PhoneMedia.swift */,
 				FBA200000000000000000014 /* PhoneProfiles.swift */,
-				BB2026000000000000000002 /* ProximityPairingSession.swift */,
+				FBA200000000000000000016 /* InboxNotificationReconciler.swift */,
 			);
 			path = Pairing;
 			sourceTree = "<group>";
@@ -1208,7 +1208,7 @@
 				B424E0A2F4A1452DBB160AC9 /* PhoneGroupLink.swift in Sources */,
 				FBA200000000000000000011 /* PhoneMedia.swift in Sources */,
 				FBA200000000000000000015 /* PhoneProfiles.swift in Sources */,
-				BB2026000000000000000003 /* ProximityPairingSession.swift in Sources */,
+				FBA200000000000000000017 /* InboxNotificationReconciler.swift in Sources */,
 				BB2026000000000000000005 /* ProximityPairingViewController.swift in Sources */,
 				EDBDACC3247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift in Sources */,
 			);

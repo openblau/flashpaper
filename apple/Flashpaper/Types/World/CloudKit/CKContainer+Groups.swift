@@ -79,15 +79,15 @@ extension CKContainer {
         return url
     }
 
-    /// Ensures owned group shares grant `.readWrite` to both public joiners and already-accepted participants
-    /// so every member can post and clean up encrypted messages directly inside the shared group zone.
+    /// Ensures explicitly invited participants have `.readWrite` permission without making the share public.
+    /// Never downgrades private shares to public `.readWrite` links (which would allow removed members to rejoin).
     @discardableResult
     func upgradeShareToReadWriteIfNeeded(_ share: CKShare, group: CKRecord) async throws -> CKShare {
         guard group.isOwnedByCurrentUser else { return share }
         var needsSave = false
 
-        if share.publicPermission != .readWrite {
-            share.publicPermission = .readWrite
+        if share.publicPermission != .none {
+            share.publicPermission = .none
             needsSave = true
         }
         if let title = group[GroupKey.name] as? String, !title.isEmpty,
@@ -107,12 +107,17 @@ extension CKContainer {
         return share
     }
 
-    /// Accepts a CloudKit group share directly from a `CKShare` URL received via Tap-to-Pair.
+    /// Accepts a CloudKit group share strictly within Flashpaper's pinned CloudKit container.
     func acceptGroupShare(from shareURL: URL,
                           expectedContainerIdentifier: String? = nil) async throws -> GroupJoinOutcome {
-        let targetContainer = expectedContainerIdentifier.map { CKContainer(identifier: $0) } ?? self
-        let metadata = try await targetContainer.shareMetadata(for: shareURL)
-        return try await targetContainer.acceptGroupShare(metadata)
+        if let expectedContainerIdentifier, expectedContainerIdentifier != Self.flashpaperContainerIdentifier {
+            throw CloudKitSyncError.missingShareReference
+        }
+        let metadata = try await shareMetadata(for: shareURL)
+        guard metadata.containerIdentifier == Self.flashpaperContainerIdentifier else {
+            throw CloudKitSyncError.missingShareReference
+        }
+        return try await acceptGroupShare(metadata)
     }
 
     func acceptGroupShare(_ metadata: CKShare.Metadata) async throws -> GroupJoinOutcome {
@@ -141,12 +146,27 @@ extension CKContainer {
     @discardableResult
     func removeGroup(recordID: CKRecord.ID) async -> Bool {
         do {
+            // Delete orphaned child messages/envelopes/receipts in the group's zone before removing the group.
+            if let zoneRecords = try? await fetchAllRecordsInZone(
+                zoneID: recordID.zoneID,
+                in: privateCloudDatabase,
+                recordType: .message,
+                including: [.videoEnvelope, .videoReceipt],
+                desiredKeys: []
+            ) {
+                let childIDs = zoneRecords
+                    .filter { $0.parent?.recordID == recordID }
+                    .map(\.recordID)
+                for chunk in childIDs.chunked(into: 50) {
+                    _ = try? await privateCloudDatabase.modifyRecords(saving: [], deleting: chunk, atomically: false)
+                }
+            }
             _ = try await privateCloudDatabase.deleteRecord(withID: recordID)
             await PeerPush.shared.deletedGroup(recordID.recordName)
             await fetchAllGroups(afterChange: true)
             return true
         } catch {
-            AppLogger.cloudKit.error("Failed removing group: \(error.localizedDescription, privacy: .public)")
+            AppLogger.cloudKit.error("Failed removing group: \(error.localizedDescription, privacy: .private)")
             return false
         }
     }
@@ -191,7 +211,7 @@ extension CKContainer {
             coordinator.currentThumbnailData = thumbnailData
 
             let controller = UICloudSharingController(share: share, container: self)
-            controller.availablePermissions = [.allowPublic, .allowReadWrite]
+            controller.availablePermissions = [.allowPrivate, .allowReadWrite]
             controller.delegate = coordinator
             configurePopover(for: controller, sourceView: sender.view)
 

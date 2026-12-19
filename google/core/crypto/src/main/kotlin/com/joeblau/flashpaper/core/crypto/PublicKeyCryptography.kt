@@ -205,6 +205,7 @@ class PublicKeyCryptography(
         recipientAgreementPublicKey: ByteArray,
         senderSigningPrivateKey: ByteArray,
         salt: ByteArray = defaultProtocolSaltBytes,
+        additionalData: ByteArray? = null,
     ): SealedPayload {
         val ephemeral = generateAgreementKeyPair()
         val nonce = ByteArray(NONCE_SIZE_BYTES).also { secureRandom.nextBytes(it) }
@@ -216,6 +217,7 @@ class PublicKeyCryptography(
                 ephemeralPrivateKey = ephemeral.privateKey,
                 nonce = nonce,
                 salt = salt,
+                additionalData = additionalData,
             )
         } finally {
             ephemeral.privateKey.fill(0)
@@ -233,6 +235,7 @@ class PublicKeyCryptography(
         ephemeralPrivateKey: ByteArray,
         nonce: ByteArray,
         salt: ByteArray = defaultProtocolSaltBytes,
+        additionalData: ByteArray? = null,
     ): SealedPayload {
         require(recipientAgreementPublicKey.size == KEY_SIZE_BYTES) {
             "Recipient X25519 public key must be $KEY_SIZE_BYTES bytes."
@@ -259,8 +262,13 @@ class PublicKeyCryptography(
         )
 
         return try {
-            val ciphertext = sealSymmetric(plaintext, symmetricKey, nonce, secureRandom)
-            val authenticatedData = concat(ciphertext, ephemeralPublicKey, recipientAgreementPublicKey)
+            val aad = additionalData?.takeIf { it.isNotEmpty() }
+            val ciphertext = sealSymmetric(plaintext, symmetricKey, nonce, secureRandom, aad)
+            val authenticatedData = if (aad == null) {
+                concat(ciphertext, ephemeralPublicKey, recipientAgreementPublicKey)
+            } else {
+                concat(AAD_SIGNATURE_DOMAIN, salt, aad, ciphertext, ephemeralPublicKey, recipientAgreementPublicKey)
+            }
             val signature = sign(authenticatedData, senderSigningPrivateKey)
             SealedPayload(
                 ephemeralPublicKey = ephemeralPublicKey,
@@ -286,13 +294,19 @@ class PublicKeyCryptography(
         recipientAgreementPrivateKey: ByteArray,
         senderSigningPublicKey: ByteArray,
         salt: ByteArray = defaultProtocolSaltBytes,
+        additionalData: ByteArray? = null,
     ): ByteArray {
         require(recipientAgreementPrivateKey.size == KEY_SIZE_BYTES) {
             "Recipient X25519 private key must be $KEY_SIZE_BYTES bytes."
         }
 
         val recipientPublicKey = deriveAgreementPublicKey(recipientAgreementPrivateKey)
-        val authenticatedData = concat(payload.ciphertext, payload.ephemeralPublicKey, recipientPublicKey)
+        val aad = additionalData?.takeIf { it.isNotEmpty() }
+        val authenticatedData = if (aad == null) {
+            concat(payload.ciphertext, payload.ephemeralPublicKey, recipientPublicKey)
+        } else {
+            concat(AAD_SIGNATURE_DOMAIN, salt, aad, payload.ciphertext, payload.ephemeralPublicKey, recipientPublicKey)
+        }
 
         // Verify-before-decrypt: reject forged or substituted payloads before touching X25519 or AEAD.
         if (!verify(payload.signature, authenticatedData, senderSigningPublicKey)) {
@@ -318,7 +332,7 @@ class PublicKeyCryptography(
         )
 
         return try {
-            openSymmetric(payload.ciphertext, symmetricKey)
+            openSymmetric(payload.ciphertext, symmetricKey, aad)
         } finally {
             sharedSecret.fill(0)
             symmetricKey.fill(0)
@@ -416,12 +430,14 @@ class PublicKeyCryptography(
         recipientAgreementPrivateKey: ByteArray,
         senderSigningPublicKey: ByteArray,
         salt: ByteArray = defaultProtocolSaltBytes,
+        additionalData: ByteArray? = null,
     ): File {
         val plaintext = decrypt(
             payload = payload,
             recipientAgreementPrivateKey = recipientAgreementPrivateKey,
             senderSigningPublicKey = senderSigningPublicKey,
             salt = salt,
+            additionalData = additionalData,
         )
         writeFileAtomically(outputFile, plaintext)
         return outputFile
@@ -533,8 +549,16 @@ class PublicKeyCryptography(
             return derived
         }
 
+        private val AAD_SIGNATURE_DOMAIN = "Flashpaper/aad/v2".toByteArray(Charsets.UTF_8)
+
+        fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
+            val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+            mac.init(javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"))
+            return mac.doFinal(data)
+        }
+
         /**
-         * Seals [plaintext] with RFC 8439 ChaCha20-Poly1305 (256-bit key, 96-bit nonce, 128-bit tag, empty AAD).
+         * Seals [plaintext] with RFC 8439 ChaCha20-Poly1305 (256-bit key, 96-bit nonce, 128-bit tag, optional AAD).
          * Returns the exact CryptoKit `ChaChaPoly.SealedBox.combined` wire format:
          * `nonce (12B) || ciphertext (N B) || tag (16B)` (length `plaintext.size + 28`).
          */
@@ -543,6 +567,7 @@ class PublicKeyCryptography(
             symmetricKey: ByteArray,
             nonce: ByteArray? = null,
             secureRandom: SecureRandom = SecureRandom(),
+            additionalData: ByteArray? = null,
         ): ByteArray {
             require(symmetricKey.size == KEY_SIZE_BYTES) {
                 "ChaCha20-Poly1305 key must be $KEY_SIZE_BYTES bytes."
@@ -556,8 +581,9 @@ class PublicKeyCryptography(
                 ByteArray(NONCE_SIZE_BYTES).also { secureRandom.nextBytes(it) }
             }
 
+            val aad = additionalData?.takeIf { it.isNotEmpty() }
             val cipher = ChaCha20Poly1305()
-            cipher.init(true, AEADParameters(KeyParameter(symmetricKey), TAG_SIZE_BYTES * 8, iv, null))
+            cipher.init(true, AEADParameters(KeyParameter(symmetricKey), TAG_SIZE_BYTES * 8, iv, aad))
             val outputSize = cipher.getOutputSize(plaintext.size)
             val combined = ByteArray(NONCE_SIZE_BYTES + outputSize)
             System.arraycopy(iv, 0, combined, 0, NONCE_SIZE_BYTES)
@@ -578,6 +604,7 @@ class PublicKeyCryptography(
         fun openSymmetric(
             combined: ByteArray,
             symmetricKey: ByteArray,
+            additionalData: ByteArray? = null,
         ): ByteArray {
             require(symmetricKey.size == KEY_SIZE_BYTES) {
                 "ChaCha20-Poly1305 key must be $KEY_SIZE_BYTES bytes."
@@ -590,8 +617,9 @@ class PublicKeyCryptography(
 
             val nonce = combined.copyOfRange(0, NONCE_SIZE_BYTES)
             val ciphertextAndTagLength = combined.size - NONCE_SIZE_BYTES
+            val aad = additionalData?.takeIf { it.isNotEmpty() }
             val cipher = ChaCha20Poly1305()
-            cipher.init(false, AEADParameters(KeyParameter(symmetricKey), TAG_SIZE_BYTES * 8, nonce, null))
+            cipher.init(false, AEADParameters(KeyParameter(symmetricKey), TAG_SIZE_BYTES * 8, nonce, aad))
 
             val output = ByteArray(cipher.getOutputSize(ciphertextAndTagLength))
             return try {

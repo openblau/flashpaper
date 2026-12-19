@@ -36,9 +36,9 @@ extension AppDelegate: CLLocationManagerDelegate {
             guard let item = mapItems.first else { return }
             if let cityWithContext = item.addressRepresentations?.cityWithContext, !cityWithContext.isEmpty {
                 Current.currentAddressSubject.send(cityWithContext)
-            } else if let fullAddress = item.addressRepresentations?.fullAddress(includingRegion: false, singleLine: true),
-                      !fullAddress.isEmpty {
-                Current.currentAddressSubject.send(fullAddress)
+            } else {
+                // Never fall back to exact street address when city-level context is unavailable.
+                Current.currentAddressSubject.send(nil)
             }
         } catch {
             AppLogger.coreLocation.error("Reverse geocoding failed: \(error.localizedDescription, privacy: .public)")
