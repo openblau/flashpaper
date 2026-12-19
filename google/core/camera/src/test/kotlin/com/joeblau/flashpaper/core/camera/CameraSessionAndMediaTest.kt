@@ -3,6 +3,7 @@ package com.joeblau.flashpaper.core.camera
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.compose.runtime.MonotonicFrameClock
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
@@ -217,7 +218,12 @@ class CameraSessionAndMediaTest {
 
     @Test
     fun flipSnapshotIsCapturedBeforeBlurAndCancellationClearsIt() = runTest(testDispatcher) {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        // Production flips run in a composition scope that carries a MonotonicFrameClock.
+        // Supply one that never ticks, so the blur-in animation suspends deterministically
+        // regardless of when the off-main snapshot downscale finishes. Without it, the test
+        // fails under load with "A MonotonicFrameClock is not available" whenever the
+        // downscale completes before the second runCurrent().
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + PausedFrameClock)
         val preview = CameraPreviewState(scope = scope, haptics = null)
         var captureCount = 0
         preview.flipSnapshotProvider = {
@@ -250,6 +256,11 @@ class CameraSessionAndMediaTest {
         advanceUntilIdle()
         assertEquals(0f, preview.flipBlurProgress, 0f)
         assertNull(preview.flipSnapshot)
+    }
+
+    private object PausedFrameClock : MonotonicFrameClock {
+        override suspend fun <R> withFrameNanos(onFrame: (frameTimeNanos: Long) -> R): R =
+            awaitCancellation()
     }
 
     @Suppress("UNCHECKED_CAST")
