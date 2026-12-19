@@ -58,6 +58,7 @@ class FlashMessagesActivity : ComponentActivity() {
     private var hasPromptedCameraPermission: Boolean = false
     private var hasPromptedAudioPermission: Boolean = false
     private val localDeviceThreadId: UUID = UUID.randomUUID()
+    private var anonymousIntentId: UUID = UUID.randomUUID()
 
     private val cameraAndAudioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -117,6 +118,13 @@ class FlashMessagesActivity : ComponentActivity() {
             haptics = hapticsEngine,
             initialStyle = FlashPresentationStyle.COMPACT,
             initialPickerFilter = initialFilter,
+            cameraCapabilities = {
+                MessagesCameraCapabilities(
+                    hasCameraHardware = hasCameraHardware(),
+                    hasCameraPermission = hasCameraPermission(),
+                    cameraPermissionDeniedPermanently = isCameraPermissionPermanentlyDenied(),
+                )
+            },
             onDismissHost = {
                 if (!isFinishing) {
                     finish()
@@ -158,6 +166,7 @@ class FlashMessagesActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        anonymousIntentId = UUID.randomUUID()
         val nextRoute = FlashIncomingIntentRouter.resolve(intent, callingPackage)
         activeRoute = nextRoute
         applyIncomingRoute(nextRoute)
@@ -176,6 +185,7 @@ class FlashMessagesActivity : ComponentActivity() {
 
     override fun onPause() {
         hapticsEngine.setForegroundActive(false)
+        cameraController.stopRecording()
         coordinator.willResignActive()
         cameraController.unbind()
         super.onPause()
@@ -191,9 +201,25 @@ class FlashMessagesActivity : ComponentActivity() {
     // MARK: - Incoming Route & Viewer Activation
 
     private fun applyIncomingRoute(route: FlashIncomingRoute) {
+        cameraController.stopRecording()
+        val pickerFilter = when (route) {
+            is FlashIncomingRoute.AttachmentPicker -> route.filter
+            else -> PickerMediaFilter.ALL
+        }
+        coordinator.updatePickerFilter(pickerFilter)
         val threadKey = when (route) {
-            is FlashIncomingRoute.AttachmentPicker -> route.threadKey ?: "picker:${callingPackage.orEmpty()}"
-            is FlashIncomingRoute.DirectCompose -> route.threadKey ?: "compose:${callingPackage.orEmpty()}"
+            is FlashIncomingRoute.AttachmentPicker -> FlashConversationIdentity.key(
+                routeKind = "picker",
+                callingPackage = callingPackage,
+                suppliedConversationKey = route.threadKey,
+                anonymousIntentId = anonymousIntentId,
+            )
+            is FlashIncomingRoute.DirectCompose -> FlashConversationIdentity.key(
+                routeKind = "compose",
+                callingPackage = callingPackage,
+                suppliedConversationKey = route.threadKey,
+                anonymousIntentId = anonymousIntentId,
+            )
             is FlashIncomingRoute.OpenReceivedFlash -> "viewer:${route.link?.id ?: route.mediaUriString.orEmpty()}"
         }
         val thread = FlashThread(
@@ -255,7 +281,7 @@ class FlashMessagesActivity : ComponentActivity() {
     private fun openIncomingFlashAsync(route: FlashIncomingRoute.OpenReceivedFlash) {
         val mediaUri = route.mediaUriString
         val linkUrl = route.link?.canonicalAppLink
-        if (mediaUri.isNullOrBlank() || !FlashIncomingIntentRouter.isAllowedLocalMediaUri(mediaUri)) {
+        if (mediaUri == null || !FlashReceivedMediaAccess.hasAuthorizedReadAccess(this, intent, mediaUri)) {
             coordinator.replyInConversation()
             return
         }
@@ -265,6 +291,7 @@ class FlashMessagesActivity : ComponentActivity() {
                 linkUrl = linkUrl,
                 mediaUriString = mediaUri,
                 mediaType = CaptureMediaType.PHOTO,
+                shouldExpire = route.shouldExpire,
                 isPending = false,
                 isMediaReadable = true,
             )
@@ -285,6 +312,7 @@ class FlashMessagesActivity : ComponentActivity() {
                     linkUrl = linkUrl,
                     mediaUriString = mediaUri,
                     mediaType = CaptureMediaType.VIDEO,
+                    shouldExpire = route.shouldExpire,
                     isPending = false,
                     isMediaReadable = isValid,
                 )
@@ -293,6 +321,7 @@ class FlashMessagesActivity : ComponentActivity() {
                     linkUrl = linkUrl,
                     mediaUriString = mediaUri,
                     mediaType = CaptureMediaType.PHOTO,
+                    shouldExpire = route.shouldExpire,
                     isPending = false,
                     isMediaReadable = true,
                 )
@@ -418,6 +447,7 @@ class FlashMessagesActivity : ComponentActivity() {
 
     private fun restartCameraSession() {
         coordinator.stopCamera()
+        cameraController.stopRecording()
         cameraController.unbind()
         coordinator.startCamera(
             hasCameraHardware = hasCameraHardware(),
@@ -456,7 +486,7 @@ class FlashMessagesActivity : ComponentActivity() {
             type = mimeType
         }
 
-        /** Launches the received flash viewer (`FlashViewerScreen`) directly for a local media URI. */
+        /** Launches the received flash viewer (`FlashViewerScreen`) directly for a readable content URI. */
         fun createViewerIntent(
             context: Context,
             mediaUri: Uri,
@@ -472,6 +502,7 @@ class FlashMessagesActivity : ComponentActivity() {
             if (!flashLink.isNullOrBlank()) {
                 putExtra(FlashMessageLink.EXTRA_FLASH_LINK, flashLink)
             }
+            clipData = ClipData.newUri(context.contentResolver, "Received flash", mediaUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 
