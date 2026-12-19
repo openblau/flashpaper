@@ -1444,11 +1444,18 @@ class CameraViewModel(
         cameraController?.discardPrimedRecording()
     }
 
+    /**
+     * Vertical-drag zoom for the active recording. A tile gesture passes its [groupId] so a stale
+     * hold (its recording already auto-stopped) can never zoom a later recording on another tile.
+     */
     fun onVideoVerticalDragZoom(
         cameraController: VideoCaptureController?,
         deltaYDp: Float,
+        groupId: String? = null,
     ) {
-        if (activeRecording == null || !_uiState.value.isRecordingVideo) return
+        val session = activeRecording ?: return
+        if (!_uiState.value.isRecordingVideo) return
+        if (groupId != null && session.group.id != groupId) return
         if (deltaYDp == 0f || !deltaYDp.isFinite()) return
         cameraController?.handleZoomCommand(CameraZoomCommand.VerticalDrag(deltaYDp))
     }
@@ -1577,8 +1584,16 @@ class CameraViewModel(
         haptics?.play(HapticCue.RECORDING_STARTED)
     }
 
-    fun stopVideoRecording(cameraController: VideoCaptureController?) {
+    /**
+     * Stops the active recording. A tile gesture passes its [groupId] so lifting a stale hold
+     * (its recording already auto-stopped) can never stop a later recording on another tile.
+     */
+    fun stopVideoRecording(
+        cameraController: VideoCaptureController?,
+        groupId: String? = null,
+    ) {
         val session = activeRecording ?: return
+        if (groupId != null && session.group.id != groupId) return
         finishRecordingUiTransition(session)
         if (cameraController == null && session.hasStartedCapture) {
             cancelSendController.failSend(session.sendId)

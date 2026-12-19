@@ -176,8 +176,8 @@ fun CameraGroupPagerGrid(
     onPrimeVideo: (touchDownMs: Long) -> Unit,
     onCancelPrime: () -> Unit,
     onStartVideoRecording: (FlashGroup) -> Boolean,
-    onEndVideoRecording: () -> Unit,
-    onVerticalDragZoom: (deltaYDp: Float) -> Unit,
+    onEndVideoRecording: (FlashGroup) -> Unit,
+    onVerticalDragZoom: (FlashGroup, deltaYDp: Float) -> Unit,
     onCreateGroupClick: () -> Unit,
     modifier: Modifier = Modifier,
     loadingGroups: Boolean = false,
@@ -323,8 +323,8 @@ private fun GroupGridPage(
     onPrimeVideo: (touchDownMs: Long) -> Unit,
     onCancelPrime: () -> Unit,
     onStartVideoRecording: (FlashGroup) -> Boolean,
-    onEndVideoRecording: () -> Unit,
-    onVerticalDragZoom: (deltaYDp: Float) -> Unit,
+    onEndVideoRecording: (FlashGroup) -> Unit,
+    onVerticalDragZoom: (FlashGroup, deltaYDp: Float) -> Unit,
 ) {
     GroupGridSlots { index ->
         val group = groups.getOrNull(index) ?: return@GroupGridSlots
@@ -338,8 +338,8 @@ private fun GroupGridPage(
                 onPrimeVideo = onPrimeVideo,
                 onCancelPrime = onCancelPrime,
                 onStartVideoRecording = { onStartVideoRecording(group) },
-                onEndVideoRecording = onEndVideoRecording,
-                onVerticalDragZoom = onVerticalDragZoom,
+                onEndVideoRecording = { onEndVideoRecording(group) },
+                onVerticalDragZoom = { deltaYDp -> onVerticalDragZoom(group, deltaYDp) },
                 modifier = Modifier.fillMaxSize(),
             )
         }
