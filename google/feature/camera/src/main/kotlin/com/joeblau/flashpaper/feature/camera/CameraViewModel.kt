@@ -1049,10 +1049,14 @@ class CameraViewModel(
         }
     }
 
-    fun updateDrawingState(drawing: DrawingState) {
+    /**
+     * Applies a drawing toolbar action to the CURRENT drawing inside the state update, so two
+     * actions before the next recomposition (or an action racing a stroke commit) both land.
+     */
+    fun updateDrawing(transform: (DrawingState) -> DrawingState) {
         isActivelyDrawingStroke = false
         _uiState.update { state ->
-            val nextEdit = state.editState.copy(drawing = drawing)
+            val nextEdit = state.editState.updateDrawing(transform)
             state.copy(
                 editState = nextEdit,
                 topLeftNavMode = computeTopLeftNavMode(nextEdit, isActivelyDrawingStroke = false),

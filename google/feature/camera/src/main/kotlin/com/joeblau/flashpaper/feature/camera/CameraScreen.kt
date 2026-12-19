@@ -187,6 +187,9 @@ fun CameraScreen(
 
     var rootOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var previewRectInRoot by remember { mutableStateOf(FlightRect.ZERO) }
+    // One value feeds both the live DrawingCanvasView and the photo/video/flight export, so the
+    // preview and the exported watermark can never disagree about the editor reference width.
+    val editorGeometry = cameraEditorGeometry(previewRectInRoot, density.density)
     var gridHeightPx by remember { mutableIntStateOf(0) }
     // Plain non-snapshot HashMap so HorizontalPager scrolling never triggers per-frame
     // snapshot writes or CameraScreen recompositions.
@@ -285,10 +288,7 @@ fun CameraScreen(
                             onStrokeCancelled = viewModel::onDrawingStrokeCancelled,
                             // Same reference width the photo/video/flight export uses, so stroke
                             // thickness relative to the image matches what was drawn.
-                            referenceWidthDp = cameraEditorReferenceWidthDp(
-                                previewWidthPx = previewRectInRoot.width,
-                                density = density.density,
-                            ),
+                            referenceWidthDp = editorGeometry.referenceWidthDp,
                         )
 
                         TextOverlayCanvas(
@@ -331,13 +331,6 @@ fun CameraScreen(
             // Bottom 4x2 paginated group shutter tile grid (hidden while editing,
             // reserving its slot so the preview and caption never jump when toggling the keyboard)
             if (!uiState.editState.isEditing) {
-                val previewWidthPx = previewRectInRoot.width.roundToInt().takeIf { it > 0 } ?: 1080
-                val previewHeightPx = previewRectInRoot.height.roundToInt().takeIf { it > 0 } ?: 1920
-                val previewWidthDp = cameraEditorReferenceWidthDp(
-                    previewWidthPx = previewRectInRoot.width,
-                    density = density.density,
-                )
-
                 CameraGroupPagerGrid(
                     pages = uiState.groupPages,
                     loadingGroups = loadingGroups,
@@ -357,9 +350,9 @@ fun CameraScreen(
                         viewModel.capturePhoto(
                             group = group,
                             cameraController = cameraController,
-                            previewWidthPx = previewWidthPx,
-                            previewHeightPx = previewHeightPx,
-                            previewWidthDp = previewWidthDp,
+                            previewWidthPx = editorGeometry.previewWidthPx,
+                            previewHeightPx = editorGeometry.previewHeightPx,
+                            previewWidthDp = editorGeometry.referenceWidthDp,
                             reduceMotion = reduceMotion,
                         )
                     },
@@ -373,9 +366,9 @@ fun CameraScreen(
                         viewModel.startVideoRecording(
                             group = group,
                             cameraController = cameraController,
-                            previewWidthPx = previewWidthPx,
-                            previewHeightPx = previewHeightPx,
-                            previewWidthDp = previewWidthDp,
+                            previewWidthPx = editorGeometry.previewWidthPx,
+                            previewHeightPx = editorGeometry.previewHeightPx,
+                            previewWidthDp = editorGeometry.referenceWidthDp,
                             reduceMotion = reduceMotion,
                         )
                     },
@@ -454,7 +447,7 @@ fun CameraScreen(
             editState = uiState.editState,
             onSelectTool = viewModel::openEditorTool,
             onDone = { viewModel.dismissEditor(playHaptic = false) },
-            onDrawingStateChange = viewModel::updateDrawingState,
+            onDrawingAction = viewModel::updateDrawing,
             musicPanelContent = { panelHeightDp ->
                 CameraInputPanelContainer(panelHeightDp = panelHeightDp) {
                     val cardModifier = Modifier
@@ -968,6 +961,31 @@ internal fun cameraEditorReferenceWidthDp(previewWidthPx: Float, density: Float)
     }
     return previewWidthPx / density
 }
+
+/**
+ * Preview geometry shared by the live editor canvas and every Camera export path. Before the
+ * preview is measured the export falls back to a 1080x1920 image, and the reference width falls
+ * back to [DEFAULT_DRAWING_REFERENCE_WIDTH_DP] for BOTH the preview and the export, so stroke
+ * thickness relative to the image still matches.
+ */
+internal data class CameraEditorGeometry(
+    val previewWidthPx: Int,
+    val previewHeightPx: Int,
+    val referenceWidthDp: Float,
+)
+
+internal fun cameraEditorGeometry(previewRect: FlightRect, density: Float): CameraEditorGeometry =
+    CameraEditorGeometry(
+        previewWidthPx = previewRect.width.positiveRoundedPxOr(FALLBACK_PREVIEW_WIDTH_PX),
+        previewHeightPx = previewRect.height.positiveRoundedPxOr(FALLBACK_PREVIEW_HEIGHT_PX),
+        referenceWidthDp = cameraEditorReferenceWidthDp(previewWidthPx = previewRect.width, density = density),
+    )
+
+private const val FALLBACK_PREVIEW_WIDTH_PX = 1080
+private const val FALLBACK_PREVIEW_HEIGHT_PX = 1920
+
+private fun Float.positiveRoundedPxOr(fallback: Int): Int =
+    if (isFinite()) roundToInt().takeIf { it > 0 } ?: fallback else fallback
 
 private fun openApplicationDetailsSettings(context: Context) {
     val intent = Intent(

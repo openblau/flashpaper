@@ -372,6 +372,32 @@ class CameraFeatureTest {
         assertTrue(env.viewModel.uiState.value.editState.isWatermarkClean)
     }
 
+    @Test
+    fun drawingToolbarActionsApplyToTheCurrentDrawingInsideTheStateUpdate() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val stroke = InkStroke(
+            points = listOf(NormalizedPoint(0.2f, 0.3f), NormalizedPoint(0.6f, 0.7f)),
+            colorArgb = 0xFFFFFFFFL,
+            widthDp = 12f,
+        )
+        val second = stroke.copy(colorArgb = 0xFFFF3B30L)
+        val third = stroke.copy(colorArgb = 0xFF007AFFL)
+        env.viewModel.openEditorTool(CameraEditorTool.DRAW)
+        env.viewModel.addDrawingStroke(stroke)
+        env.viewModel.addDrawingStroke(second)
+
+        // Undo dispatched while a newer stroke commit already landed: the commit survives.
+        env.viewModel.addDrawingStroke(third)
+        env.viewModel.updateDrawing { it.undo() }
+        env.viewModel.updateDrawing { it.undo() }
+        assertEquals(listOf(stroke), env.viewModel.uiState.value.editState.drawing.strokes)
+
+        env.viewModel.updateDrawing { it.redo() }
+        env.viewModel.updateDrawing { it.clear() }
+        assertTrue(env.viewModel.uiState.value.editState.drawing.isEmpty)
+        env.viewModel.dismissEditor()
+    }
+
     // -------------------------------------------------------------------------
     // 3. CaptureFlight Parabolic Arc Interpolation & Bounds
     // -------------------------------------------------------------------------

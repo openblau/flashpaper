@@ -316,16 +316,18 @@ internal class LiveStrokeBuffer {
  *   and enables `CompositingStrategy.Offscreen` strictly when an [InkBrushTool.ERASER] stroke
  *   is present or active so erasing cuts cleanly back to transparent.
  * - Touches pass completely through whenever [isDrawingEnabled] is `false`.
+ * - [referenceWidthDp] has no default: it must be the same value the host's export uses, or
+ *   preview and exported stroke thickness disagree. Pass the measured preview width in dp.
  */
 @Composable
 fun DrawingCanvasView(
     state: DrawingState,
     isDrawingEnabled: Boolean,
     onStrokeCompleted: (InkStroke) -> Unit,
+    referenceWidthDp: Float,
     modifier: Modifier = Modifier,
     onStrokeStarted: (() -> Unit)? = null,
     onStrokeCancelled: (() -> Unit)? = null,
-    referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
 ) {
     val currentState by rememberUpdatedState(state)
     val currentOnStrokeCompleted by rememberUpdatedState(onStrokeCompleted)

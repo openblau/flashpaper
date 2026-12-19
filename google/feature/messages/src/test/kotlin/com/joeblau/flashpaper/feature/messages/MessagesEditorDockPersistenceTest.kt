@@ -54,7 +54,7 @@ class MessagesEditorDockPersistenceTest {
             MessagesEditorDock(
                 editState = editState,
                 onSelectTool = { tool -> editState = editState.openTool(tool) },
-                onDrawingStateChange = {},
+                onDrawingAction = {},
                 musicPanelContent = { musicPanelHeights += it },
                 modifier = Modifier.fillMaxSize(),
             )
