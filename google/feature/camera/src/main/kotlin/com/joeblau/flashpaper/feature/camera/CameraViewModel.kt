@@ -890,6 +890,10 @@ class CameraViewModel(
     private var observedSensorAccountUid: String? = null
     private var sensorPreferencesRevision = 0L
     private var pendingSensorWrites = 0
+    // #101 C0529: counts finished group-setting writes so a coordinator read that overlapped one
+    // is recognised as possibly stale, and remembers to resync once in-flight writes finish.
+    private var sensorWriteEpoch = 0L
+    private var sensorSyncDeferred = false
     private var pendingSensorEnable: PendingSensorEnable? = null
     @Volatile
     private var outboxDirectoryReady: Boolean = false
@@ -1919,6 +1923,8 @@ class CameraViewModel(
     private fun syncSensorMonitoring(isForeground: Boolean) {
         val accountUid = currentAccountUid()
         val revision = sensorPreferencesRevision
+        val writeEpoch = sensorWriteEpoch
+        val startedDuringWrite = pendingSensorWrites > 0
         val groupIds = _uiState.value.groups.map { it.id }
         viewModelScope.launch {
             val coordinator = sensorCoordinator
@@ -1928,9 +1934,21 @@ class CameraViewModel(
                     activeGroupIds = groupIds,
                     isForeground = isForeground,
                 )
-                if (currentAccountUid() == accountUid && sensorPreferencesRevision == revision) {
+                if (currentAccountUid() != accountUid) return@launch
+                val overlappedWrite = startedDuringWrite ||
+                    pendingSensorWrites > 0 ||
+                    sensorWriteEpoch != writeEpoch
+                if (!overlappedWrite && sensorPreferencesRevision == revision) {
                     localSensorPrefs = prefs
                     refreshSensorControls()
+                } else if (overlappedWrite) {
+                    // The read may predate a group-setting write, so neither its preferences nor
+                    // the monitoring it chose can be trusted: run again once writes have landed.
+                    if (pendingSensorWrites > 0) {
+                        sensorSyncDeferred = true
+                    } else {
+                        syncSensorMonitoring(isForeground = isCameraForeground)
+                    }
                 }
             } else {
                 val prefs = currentSensorPreferences()
@@ -2007,6 +2025,11 @@ class CameraViewModel(
                 }
             } finally {
                 pendingSensorWrites--
+                sensorWriteEpoch++
+                if (pendingSensorWrites == 0 && sensorSyncDeferred) {
+                    sensorSyncDeferred = false
+                    syncSensorMonitoring(isForeground = isCameraForeground)
+                }
             }
         }
     }

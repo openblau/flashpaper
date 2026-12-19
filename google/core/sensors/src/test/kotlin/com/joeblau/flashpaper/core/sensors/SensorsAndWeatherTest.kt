@@ -16,9 +16,11 @@ import com.joeblau.flashpaper.core.model.WeatherArea
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -34,6 +36,9 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class SensorsAndWeatherTest {
 
@@ -263,6 +268,29 @@ class SensorsAndWeatherTest {
 
         assertSame(first, second)
         assertTrue(first !== different)
+    }
+
+    @Test
+    fun productionStoreRecoversFromCorruptPreferencesFileOnWrites() = runTest {
+        // #101 C0481: an unreadable file must not make writes throw CorruptionException.
+        val filesDir = tempFolder.newFolder("corrupt_${UUID.randomUUID()}")
+        val fileName = "corrupt_${UUID.randomUUID()}"
+        val file = File(filesDir, "datastore/$fileName.preferences_pb")
+        file.parentFile!!.mkdirs()
+        file.writeBytes(byteArrayOf(0x0A, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x7F, 0x01, 0x02))
+        val context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = filesDir
+        }
+        val store = GroupCapturePreferencesStore.create(context, backgroundScope, fileName = fileName)
+
+        store.setEnabled("alice", "friends", SensorSetting.MOTION, true)
+        store.updateGlobalPauses("alice") { it.copy(hasMotionConsent = true, locationPaused = true) }
+
+        val restored = store.read("alice")
+        assertTrue(restored.isEnabled("friends", SensorSetting.MOTION))
+        assertTrue(restored.globalPauses.hasMotionConsent)
+        assertTrue(restored.globalPauses.locationPaused)
     }
 
     // -------------------------------------------------------------------------
@@ -584,6 +612,159 @@ class SensorsAndWeatherTest {
         sensor.seedLocation(newer)
         assertEquals(newer, sensor.currentLocation()?.fix)
         assertNull(sensor.currentLocation()?.placeName)
+    }
+
+    @Test
+    fun reusedPlaceNameKeepsItsGeocodedAnchorSoSmallStepsCannotDrift() = runTest {
+        // #101 C0474: each step is under 50 m from the last, but the run moves well past 50 m.
+        val nowMs = 1_700_000_000_000L
+        val stepDegrees = 30.0 / 111_320.0
+        val origin = LocationFix(37.0, -122.0, horizontalAccuracyMeters = 5f, timestampEpochMs = nowMs)
+        val steps = (1..3).map { i ->
+            origin.copy(latitude = origin.latitude + i * stepDegrees, timestampEpochMs = nowMs + i)
+        }
+        val fixes = ArrayDeque(steps)
+        val backend = FakeLocationBackend(permitted = true, currentFixProvider = { fixes.removeFirst() })
+        var geocodes = 0
+        val geocoder = FakeLocationGeocoder { _, _ ->
+            geocodes++
+            "Moved City"
+        }
+        val sensor = LocationSensor(backend, geocoder, clockMs = { nowMs })
+        sensor.seedLocation(origin, placeName = "Origin City")
+
+        // ~30 m from the anchor: reuse the name.
+        assertEquals(steps[0], sensor.refreshCurrentLocation())
+        assertEquals("Origin City", sensor.currentLocation()?.placeName)
+        assertEquals(0, geocodes)
+
+        // ~60 m from the anchor (only ~30 m from the previous fix): must geocode again.
+        assertEquals(steps[1], sensor.refreshCurrentLocation())
+        assertEquals(1, geocodes)
+        assertEquals(LocationReading(steps[1], "Moved City"), sensor.currentLocation())
+
+        // The new anchor is steps[1], so the next ~30 m step reuses its name.
+        assertEquals(steps[2], sensor.refreshCurrentLocation())
+        assertEquals(1, geocodes)
+        assertEquals(LocationReading(steps[2], "Moved City"), sensor.currentLocation())
+    }
+
+    @Test
+    fun reusedPlaceNameIsRecheckedAgainstAnchorCommittedConcurrently() = runBlocking {
+        // #101 C0474: a geocoded fix far away commits between a near fix's checks and its commit.
+        val nowMs = 1_700_000_000_000L
+        val origin = LocationFix(37.0, -122.0, horizontalAccuracyMeters = 5f, timestampEpochMs = nowMs)
+        val far = origin.copy(latitude = 37.01, timestampEpochMs = nowMs + 1)
+        val near = origin.copy(latitude = 37.0 + 10.0 / 111_320.0, timestampEpochMs = nowMs + 2)
+        val farGeocodeStarted = CompletableDeferred<Unit>()
+        val releaseFarGeocode = CompletableDeferred<Unit>()
+        val farCommitted = CountDownLatch(1)
+        val nearThreadName = "near-location-read"
+        var nearChecks = 0
+        val backend = object : LocationBackend {
+            override fun hasLocationPermission(): Boolean {
+                if (Thread.currentThread().name.startsWith(nearThreadName)) {
+                    nearChecks++
+                    // Checks 1-2 run before the near fix's decision; any later check sits between
+                    // its decision and its commit, which is where the far fix lands.
+                    if (nearChecks == 3) {
+                        releaseFarGeocode.complete(Unit)
+                        farCommitted.await(5, TimeUnit.SECONDS)
+                    }
+                }
+                return true
+            }
+
+            override fun hasFineLocationPermission(): Boolean = true
+            override suspend fun getCurrentLocation(highAccuracy: Boolean): LocationFix =
+                if (Thread.currentThread().name.startsWith(nearThreadName)) near else far
+
+            override suspend fun getLastKnownLocation(): LocationFix? = null
+        }
+        val geocoder = FakeLocationGeocoder { latitude, _ ->
+            when (latitude) {
+                far.latitude -> {
+                    farGeocodeStarted.complete(Unit)
+                    releaseFarGeocode.await()
+                    "Far City"
+                }
+                else -> "Near City"
+            }
+        }
+        val sensor = LocationSensor(backend, geocoder, clockMs = { nowMs })
+        sensor.seedLocation(origin, placeName = "Origin City")
+        val nearDispatcher = Executors.newSingleThreadExecutor { r -> Thread(r, nearThreadName) }
+            .asCoroutineDispatcher()
+        try {
+            val farRead = async(Dispatchers.Default) {
+                sensor.refreshCurrentLocation().also {
+                    if (sensor.currentLocation()?.fix == far) farCommitted.countDown()
+                }
+            }
+            farGeocodeStarted.await()
+            val nearRead = async(nearDispatcher) { sensor.refreshCurrentLocation() }
+            nearRead.await()
+            releaseFarGeocode.complete(Unit)
+            farRead.await()
+
+            val reading = sensor.currentLocation()!!
+            val pairedNames = when (reading.fix) {
+                far -> setOf("Far City")
+                // Near the origin anchor, or geocoded on its own: never the far fix's name.
+                near -> setOf("Origin City", "Near City")
+                else -> error("unexpected fix ${reading.fix}")
+            }
+            assertTrue("${reading.placeName} is not paired with ${reading.fix}", reading.placeName in pairedNames)
+        } finally {
+            nearDispatcher.close()
+        }
+    }
+
+    @Test
+    fun locationAgeUsesMonotonicClockWhenWallClockIsSkewed() = runTest {
+        // #101 C0477: the wall clock is 20 minutes ahead of the provider's fix time.
+        val fixEpochMs = 1_700_000_000_000L
+        var wallClockMs = fixEpochMs + 20 * 60_000L
+        var elapsedNanos = 50_000_000_000L
+        val fix = LocationFix(
+            latitude = 37.7749,
+            longitude = -122.4194,
+            horizontalAccuracyMeters = 12f,
+            timestampEpochMs = fixEpochMs,
+            elapsedRealtimeNanos = elapsedNanos,
+        )
+        val backend = FakeLocationBackend(permitted = true, currentFixProvider = { fix })
+        val sensor = LocationSensor(
+            backend = backend,
+            geocoder = FakeLocationGeocoder { _, _ -> "San Francisco, CA" },
+            clockMs = { wallClockMs },
+            elapsedRealtimeNanos = { elapsedNanos },
+        )
+        sensor.seedLocation(fix)
+
+        // Just captured on the monotonic clock: fresh and usable despite the wall-clock skew.
+        assertFalse(sensor.isWeatherLocationStale())
+        assertFalse(sensor.refreshWeatherLocationIfStale())
+        assertEquals(0, backend.currentLocationRequests)
+        assertEquals(WeatherArea(37.75, -122.38229093464511), sensor.resolveWeatherArea())
+        assertNotNull(sensor.resolveWeatherGridCell())
+
+        // Wall clock jumps back to match the fix, but 16 real minutes pass: stale and expired.
+        wallClockMs = fixEpochMs
+        elapsedNanos += 16 * 60_000L * 1_000_000L
+        assertTrue(sensor.isWeatherLocationStale())
+        assertNull(sensor.resolveWeatherArea())
+        assertNull(sensor.resolveWeatherGridCell())
+
+        // Exact boundaries: 5 minutes is stale, 15 minutes is the last accepted expiry instant.
+        elapsedNanos = fix.elapsedRealtimeNanos!! + Constants.WEATHER_LOCATION_REFRESH_MS * 1_000_000L - 1_000_000L
+        assertFalse(sensor.isWeatherLocationStale())
+        elapsedNanos += 1_000_000L
+        assertTrue(sensor.isWeatherLocationStale())
+        elapsedNanos = fix.elapsedRealtimeNanos!! + Constants.WEATHER_LOCATION_MAX_AGE_MS * 1_000_000L
+        assertNotNull(sensor.resolveWeatherArea())
+        elapsedNanos += 1_000_000L
+        assertNull(sensor.resolveWeatherArea())
     }
 
     @Test

@@ -26,6 +26,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.IOException
 
 /**
@@ -87,9 +89,10 @@ class DataStoreAppPreferencesRepository(
     @Volatile
     private var activeAccountUid: String? = (authState?.value as? AuthState.SignedIn)?.user?.uid
 
-    // #101 (C0573): a slower update must not overwrite a newer one in the published state.
-    private val sensorUpdateLock = Any()
-    private var sensorUpdateRevision = 0L
+    // #101 (C0573): updates run one at a time, so the sensor store, its mirror in this DataStore
+    // and the published state all end on the last committed value; a slow update cannot
+    // overwrite a newer one.
+    private val sensorUpdateMutex = Mutex()
 
     private val safeData: Flow<Preferences> = dataStore.data.catch { error ->
         if (error is IOException) emit(emptyPreferences()) else throw error
@@ -207,7 +210,13 @@ class DataStoreAppPreferencesRepository(
     ) {
         if (!canWritePersonalSettings()) return
         val uid = sensorAccountForWrite()
-        val revision = synchronized(sensorUpdateLock) { ++sensorUpdateRevision }
+        sensorUpdateMutex.withLock { applyGlobalSensorPausesUpdate(uid, transform) }
+    }
+
+    private suspend fun applyGlobalSensorPausesUpdate(
+        uid: String?,
+        transform: (GlobalSensorPauses) -> GlobalSensorPauses,
+    ) {
         val updated = if (sensorPreferencesStore != null) {
             sensorPreferencesStore.updateGlobalPauses(uid, transform).also { result ->
                 dataStore.edit { prefs -> writeGlobalPauses(prefs, result, uid) }
@@ -221,9 +230,7 @@ class DataStoreAppPreferencesRepository(
             }
             result
         }
-        val stillCurrent = sensorAccountForWrite() == uid &&
-            synchronized(sensorUpdateLock) { sensorUpdateRevision == revision }
-        if (stillCurrent) _globalSensorPauses.value = updated
+        if (sensorAccountForWrite() == uid) _globalSensorPauses.value = updated
     }
 
     private fun sensorAccountForWrite(): String? =

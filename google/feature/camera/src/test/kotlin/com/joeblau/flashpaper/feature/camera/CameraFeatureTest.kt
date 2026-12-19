@@ -32,6 +32,17 @@ import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.model.ReachabilityMonitor
 import com.joeblau.flashpaper.core.model.SensorSetting
 import com.joeblau.flashpaper.core.model.UserRepository
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
+import com.joeblau.flashpaper.core.sensors.CaptureSensorCoordinator
+import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
+import com.joeblau.flashpaper.core.sensors.LocationBackend
+import com.joeblau.flashpaper.core.sensors.LocationFix
+import com.joeblau.flashpaper.core.sensors.LocationGeocoder
+import com.joeblau.flashpaper.core.sensors.LocationSensor
+import com.joeblau.flashpaper.core.sensors.MotionBackend
+import com.joeblau.flashpaper.core.sensors.MotionSensor
 import com.joeblau.flashpaper.core.sensors.SensorAccess
 import com.joeblau.flashpaper.core.sensors.SensorSharingPrompt
 import kotlinx.coroutines.CompletableDeferred
@@ -42,7 +53,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -51,6 +64,8 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -679,6 +694,181 @@ class CameraFeatureTest {
         assertTrue(env.viewModel.uiState.value.sensorPreferences.groupBitmasks.isEmpty())
     }
 
+    @Test
+    fun delayedPersistedReadDuringPendingToggleKeepsNewChoice() = runTest(testDispatcher) {
+        // #101 C0529: the store's first emission is a snapshot taken before the toggle.
+        val dataStore = ControlledPreferencesDataStore()
+        val store = GroupCapturePreferencesStore(dataStore)
+        val env = createEnvironment(this, sensorPreferencesStore = store)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        val delayedRead = CompletableDeferred<Unit>()
+        dataStore.readHold = delayedRead
+        env.preferences.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) }
+        advanceUntilIdle()
+
+        val delayedWrite = CompletableDeferred<Unit>()
+        dataStore.writeHold = delayedWrite
+        env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+        delayedRead.complete(Unit)
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+        delayedWrite.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+        assertTrue(store.read("user-1").isEnabled(group.id, SensorSetting.MOTION))
+    }
+
+    @Test
+    fun coordinatorReadBeforePendingToggleWriteDoesNotRevertChoice() = runTest(testDispatcher) {
+        // #101 C0529: a monitoring sync starts after the toggle but reads before its write lands.
+        val sensors = coordinatorSensors()
+        val env = createEnvironment(
+            this,
+            sensorPreferencesStore = sensors.store,
+            sensorCoordinator = sensors.coordinator,
+            motionSensor = sensors.motion,
+        )
+        val group = sampleGroup("g1", "Friends")
+        sensors.grantMotionConsent(env)
+        env.groups.setGroups(listOf(group))
+        env.viewModel.onCameraForegroundChanged(true)
+        runCurrent()
+        try {
+            assertFalse(sensors.motion.isMonitoring.value)
+
+            val delayedWrite = CompletableDeferred<Unit>()
+            sensors.dataStore.writeHold = delayedWrite
+            env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
+            runCurrent()
+            env.viewModel.onPermissionResultChanged()
+            runCurrent()
+            assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+            delayedWrite.complete(Unit)
+            runCurrent()
+            assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+            assertTrue(sensors.store.read("user-1").isEnabled(group.id, SensorSetting.MOTION))
+            assertTrue(sensors.motion.isMonitoring.value)
+        } finally {
+            // Leave the foreground so the 15 s inbox loop stops before runTest drains.
+            env.viewModel.onCameraForegroundChanged(false)
+        }
+    }
+
+    @Test
+    fun coordinatorReadOverlappingFinishedToggleResyncsMonitoring() = runTest(testDispatcher) {
+        // #101 C0529: a sync reads before a toggle's write and decides monitoring after it lands.
+        val sensors = coordinatorSensors()
+        val env = createEnvironment(
+            this,
+            sensorPreferencesStore = sensors.store,
+            sensorCoordinator = sensors.coordinator,
+            motionSensor = sensors.motion,
+        )
+        val group = sampleGroup("g1", "Friends")
+        sensors.grantMotionConsent(env)
+        env.groups.setGroups(listOf(group))
+        env.viewModel.onCameraForegroundChanged(true)
+        runCurrent()
+        try {
+            assertFalse(sensors.motion.isMonitoring.value)
+
+            val delayedRead = CompletableDeferred<Unit>()
+            sensors.dataStore.readHold = delayedRead
+            env.viewModel.onPermissionResultChanged()
+            runCurrent()
+            sensors.dataStore.readHold = null
+
+            env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
+            runCurrent()
+            assertTrue(sensors.motion.isMonitoring.value)
+
+            delayedRead.complete(Unit)
+            runCurrent()
+            assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+            assertTrue(sensors.motion.isMonitoring.value)
+        } finally {
+            // Leave the foreground so the 15 s inbox loop stops before runTest drains.
+            env.viewModel.onCameraForegroundChanged(false)
+        }
+    }
+
+    private class CoordinatorSensors(
+        val dataStore: ControlledPreferencesDataStore,
+        val store: GroupCapturePreferencesStore,
+        val motion: MotionSensor,
+        val coordinator: CaptureSensorCoordinator,
+    ) {
+        suspend fun grantMotionConsent(env: TestEnvironment) {
+            store.setGlobalSharing("user-1", SensorSetting.MOTION, enabled = true)
+            env.preferences.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) }
+        }
+    }
+
+    private fun coordinatorSensors(): CoordinatorSensors {
+        val dataStore = ControlledPreferencesDataStore()
+        val store = GroupCapturePreferencesStore(dataStore)
+        val motion = MotionSensor(ImmediateMotionBackend())
+        val location = LocationSensor(
+            backend = object : LocationBackend {
+                override fun hasLocationPermission(): Boolean = false
+                override fun hasFineLocationPermission(): Boolean = false
+                override suspend fun getCurrentLocation(highAccuracy: Boolean): LocationFix? = null
+                override suspend fun getLastKnownLocation(): LocationFix? = null
+            },
+            geocoder = object : LocationGeocoder {
+                override suspend fun reverseGeocode(latitude: Double, longitude: Double): String? = null
+            },
+        )
+        return CoordinatorSensors(dataStore, store, motion, CaptureSensorCoordinator(store, motion, location))
+    }
+
+    /**
+     * In-memory preferences DataStore. While [readHold] is set, a new collection emits the value
+     * it saw when it started only after the hold completes (a delayed read). [writeHold] holds
+     * the next update before it reads or writes anything.
+     */
+    private class ControlledPreferencesDataStore : DataStore<Preferences> {
+        private val state = MutableStateFlow(emptyPreferences())
+        private val writeLock = Mutex()
+        var readHold: CompletableDeferred<Unit>? = null
+        var writeHold: CompletableDeferred<Unit>? = null
+
+        override val data: Flow<Preferences> = flow {
+            val snapshot = state.value
+            readHold?.await()
+            emit(snapshot)
+            emitAll(state)
+        }
+
+        override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+            writeHold?.let { hold ->
+                writeHold = null
+                hold.await()
+            }
+            return writeLock.withLock {
+                transform(state.value).also { state.value = it }
+            }
+        }
+    }
+
+    private class ImmediateMotionBackend : MotionBackend {
+        override fun isAvailable(): Boolean = true
+        override fun hasPermission(): Boolean = true
+        override fun startMonitoring(
+            onTransition: (activityType: Int, transitionType: Int) -> Unit,
+            onDetected: (activities: List<Pair<Int, Int>>) -> Unit,
+            onRegistrationResult: (Boolean) -> Unit,
+        ) = onRegistrationResult(true)
+
+        override fun stopMonitoring() = Unit
+    }
+
     // -------------------------------------------------------------------------
     // 5. Top-Left Nav Mode, Pagination, Flight Cancellation & Unread Badge
     // -------------------------------------------------------------------------
@@ -1084,6 +1274,9 @@ class CameraFeatureTest {
         scope: TestScope,
         sensorAccessProvider: SensorAccessProvider = AlwaysAuthorizedSensorAccessProvider,
         outboxDirectory: File? = null,
+        sensorPreferencesStore: GroupCapturePreferencesStore? = null,
+        sensorCoordinator: CaptureSensorCoordinator? = null,
+        motionSensor: MotionSensor? = null,
     ): TestEnvironment {
         val groups = FakeGroupRepository()
         val messages = FakeMessageRepository()
@@ -1108,6 +1301,9 @@ class CameraFeatureTest {
                     appPreferencesRepository = preferences,
                     reachabilityMonitor = reachability,
                     haptics = haptics,
+                    sensorPreferencesStore = sensorPreferencesStore,
+                    sensorCoordinator = sensorCoordinator,
+                    motionSensor = motionSensor,
                     sensorAccessProvider = sensorAccessProvider,
                     mediaProcessor = mediaProcessor,
                     autoSaver = autoSaver,
