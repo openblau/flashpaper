@@ -56,6 +56,10 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     private let nameField = UITextField()
     private let inviteButton = UIButton()
     var loadInviteURL: (CKRecord) async throws -> URL = { try await PeerPush.shared.createLink(for: $0) }
+    /// Pairing starts from `onCreated`, so it must see a group the save already finished writing.
+    var saveGroup: (CKRecord.ID?, String, Data?) async throws -> CKRecord = {
+        try await CKContainer.flashpaper.saveGroup(recordID: $0, name: $1, avatar: $2)
+    }
     private let emojiField = GroupEmojiField()
     private let emojiButton = UIButton()
     private let photoButton = UIButton()
@@ -470,7 +474,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         navigationItem.leftBarButtonItem?.isEnabled = false
         navigationController?.isModalInPresentation = true
         view.isUserInteractionEnabled = false
-        Task {
+        Task { [saveGroup] in
             do {
                 var avatar: Data?
                 if changedPhoto {
@@ -479,7 +483,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
                 } else if icon != originalIcon {
                     avatar = try icon?.pngData()
                 }
-                let saved = try await CKContainer.flashpaper.saveGroup(recordID: recordID, name: name, avatar: avatar)
+                let saved = try await saveGroup(recordID, name, avatar)
                 Haptics.play(.success)
                 dismiss(animated: true) { [onCreated] in onCreated?(saved) }
             } catch {

@@ -130,11 +130,17 @@ actor MediaFiles {
 
     private func folder(_ channel: PeerChannel) -> URL { root.appendingPathComponent(channel.incoming) }
 
-    func prune() {
+    func prune(now: Date = Date()) {
         for route in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
             for item in (try? fm.contentsOfDirectory(at: route, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
-                if let date = try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                   date.timeIntervalSinceNow < -86400 { try? fm.removeItem(at: item) }
+                guard let date = try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { continue }
+                if date > now {
+                    // Written while the clock ran ahead. Restart the day from now instead of keeping
+                    // the item until real time reaches the future stamp.
+                    try? fm.setAttributes([.modificationDate: now], ofItemAtPath: item.path)
+                } else if now.timeIntervalSince(date) > 86400 {
+                    try? fm.removeItem(at: item)
+                }
             }
         }
     }
@@ -322,6 +328,20 @@ actor MediaFiles {
         }
         try fm.moveItem(at: file, to: url)
         return url
+    }
+}
+
+/// A received item is committed to the inbox first, then forwarded, and only then marked seen.
+/// If forwarding fails the sender retries the same frame: the commit reuses its deterministic
+/// inbox name and staging skips folders that already exist, so neither side duplicates.
+enum PeerMediaDelivery {
+    static func commitThenForward(commit: () async throws -> URL,
+                                  forward: (URL) async throws -> Void,
+                                  markSeen: () throws -> Void) async throws -> URL {
+        let committedURL = try await commit()
+        try await forward(committedURL)
+        try markSeen()
+        return committedURL
     }
 }
 
@@ -816,22 +836,24 @@ private final class MediaConnection {
         guard !Task.isCancelled, currentMembers.contains(currentSender),
               push.localKey(for: currentSender)?.publicKey.rawRepresentation == local,
               let account = AccountScope.current()?.recordName else { throw PushError.invalid }
-        let committedURL = try await files.commit(frame, file: partial, account: account)
-        // Forward only after the local commit. A retry reuses both filenames and media IDs.
-        // Owners receive directly. Never trust unauthenticated EXIF author strings when
-        // forwarding notifications to other members; use the authenticated peer profile instead.
-        // Forwarding stages from the committed file in bounded chunks instead of loading it whole.
-        if currentSender.owned && !others.isEmpty {
+        let committedURL = try await PeerMediaDelivery.commitThenForward(commit: {
+            try await files.commit(frame, file: partial, account: account)
+        }, forward: { committedURL in
+            // Owners receive directly. Never trust unauthenticated EXIF author strings when
+            // forwarding notifications to other members; use the authenticated peer profile instead.
+            // Forwarding stages from the committed file in bounded chunks instead of loading it whole.
+            guard currentSender.owned && !others.isEmpty else { return }
             let verifiedSenderName = push.profile(for: currentSender)?.name
             try await PhoneMedia.shared.enqueue(
                 file: committedURL, type: frame.type, targets: others, id: frame.id, sent: frame.sent,
                 sender: verifiedSenderName
             )
-        }
-        guard !Task.isCancelled, push.memberships().contains(currentSender),
-              push.localKey(for: currentSender)?.publicKey.rawRepresentation == local,
-              AccountScope.current()?.recordName == account else { throw PushError.invalid }
-        push.markMediaSeen(frame.id.uuidString, route: channel.incoming)
+        }, markSeen: {
+            guard !Task.isCancelled, push.memberships().contains(currentSender),
+                  push.localKey(for: currentSender)?.publicKey.rawRepresentation == local,
+                  AccountScope.current()?.recordName == account else { throw PushError.invalid }
+            push.markMediaSeen(frame.id.uuidString, route: channel.incoming)
+        })
         await CKContainer.flashpaper.loadInbox().value
         let unreadURLs: [URL] = if case let .completedFetching(urls) = Current.inboxURLsSubject.value {
             urls ?? []
