@@ -270,14 +270,20 @@ fun FlashpaperCardDissolveContainer(
         LatchedDissolveMode.PENDING -> reduceMotion || activeFire == null
     }
     val useAgsl = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val environment = LocalBurnFxRenderEnvironment.current
+    val frameProbe = environment.frameProbe
 
-    val agslShader = remember(activeFire) {
+    val createdAgslShader = remember(activeFire, environment) {
         if (activeFire != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            renderResourceOrNull { FlashpaperAssetCache.getOrCreateCardDissolveShader(activeFire) }
+            renderResourceOrNull { environment.cardShaderFactory(activeFire) }
         } else {
             null
         }
     }
+    // Latched when uniform upload or RenderEffect creation fails inside the layer block, so the
+    // dissolve switches to the legacy LUT/Canvas path instead of crashing every frame.
+    var agslFailed by remember(createdAgslShader) { mutableStateOf(false) }
+    val agslShader = createdAgslShader.takeUnless { agslFailed }
 
     val seedBits = remember(cardSeed) {
         cardSeed.coerceIn(BurnChoreography.CARD_SEED_MIN, BurnChoreography.CARD_SEED_MAX)
@@ -326,12 +332,24 @@ fun FlashpaperCardDissolveContainer(
                         useAgsl && agslShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
                             val w = size.width.coerceAtLeast(1f)
                             val h = size.height.coerceAtLeast(1f)
+                            val shaderTimeSec = burnTimeProvider()
+                            val effect = runCatching {
+                                agslShader.setFloatUniform("uFrame", w, h, shaderTimeSec, -cardSeed)
+                                RenderEffect
+                                    .createRuntimeShaderEffect(agslShader, "uContent")
+                                    .asComposeRenderEffect()
+                            }.getOrNull()
                             alpha = 1f
-                            compositingStrategy = CompositingStrategy.Auto
-                            agslShader.setFloatUniform("uFrame", w, h, burnTimeProvider(), -cardSeed)
-                            renderEffect = RenderEffect
-                                .createRuntimeShaderEffect(agslShader, "uContent")
-                                .asComposeRenderEffect()
+                            if (effect != null) {
+                                compositingStrategy = CompositingStrategy.Auto
+                                renderEffect = effect
+                                frameProbe?.onShaderTime(BurnRenderPath.CARD_AGSL, shaderTimeSec)
+                            } else {
+                                // Prepare the offscreen layer the legacy DstIn mask needs.
+                                renderEffect = null
+                                compositingStrategy = CompositingStrategy.Offscreen
+                                agslFailed = true
+                            }
                         }
 
                         else -> {
@@ -372,6 +390,7 @@ fun FlashpaperCardDissolveContainer(
                 CardDissolveEmberOverlay(
                     cardSeed = cardSeed,
                     progressProvider = progressProvider,
+                    frameProbe = frameProbe,
                 )
             } else {
                 CardDissolveLegacyOverlay(
@@ -381,6 +400,7 @@ fun FlashpaperCardDissolveContainer(
                     lutHolder = legacyLutHolder,
                     progressProvider = progressProvider,
                     burnTimeProvider = burnTimeProvider,
+                    frameProbe = frameProbe,
                 )
             }
         }
@@ -391,6 +411,7 @@ fun FlashpaperCardDissolveContainer(
 private fun CardDissolveEmberOverlay(
     cardSeed: Float,
     progressProvider: () -> Float,
+    frameProbe: BurnFrameProbe?,
 ) {
     val emberFieldHolder = remember(cardSeed) {
         EmberFieldHolder(
@@ -406,11 +427,13 @@ private fun CardDissolveEmberOverlay(
         if (size.width <= 0f || size.height <= 0f) return@Canvas
         val aspect = size.width / size.height.coerceAtLeast(1f)
         val field = emberFieldHolder.getOrBuild(aspect)
+        val progress = progressProvider()
         emberDrawer.draw(
             drawScope = this,
             field = field,
-            progress = progressProvider(),
+            progress = progress,
         )
+        frameProbe?.onEmberTime(BurnRenderPath.CARD_AGSL, EmberField.emberTimeSec(progress))
     }
 }
 
@@ -422,6 +445,7 @@ private fun CardDissolveLegacyOverlay(
     lutHolder: CardRadialIgnitionLutHolder,
     progressProvider: () -> Float,
     burnTimeProvider: () -> Float,
+    frameProbe: BurnFrameProbe?,
 ) {
     var glFailed by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -507,6 +531,7 @@ private fun CardDissolveLegacyOverlay(
                     onDrawBehind {
                         if (size.width <= 0f || size.height <= 0f) return@onDrawBehind
                         val burnTimeSec = burnTimeProvider()
+                        frameProbe?.onShaderTime(BurnRenderPath.CARD_LEGACY_CANVAS, burnTimeSec)
                         lut.fillRemainingPath(
                             path = overlayPath,
                             width = size.width,
@@ -541,10 +566,15 @@ private fun CardDissolveLegacyOverlay(
                                 }
                             }
                         }
+                        val emberProgress = progressProvider()
                         emberDrawer.draw(
                             drawScope = this,
                             field = field,
-                            progress = progressProvider(),
+                            progress = emberProgress,
+                        )
+                        frameProbe?.onEmberTime(
+                            BurnRenderPath.CARD_LEGACY_CANVAS,
+                            EmberField.emberTimeSec(emberProgress),
                         )
                     }
                 },

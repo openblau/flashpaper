@@ -1,9 +1,11 @@
 package com.joeblau.flashpaper.core.fx
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Paint
+import android.graphics.RuntimeShader
 import android.os.Build
 import android.provider.Settings
 import androidx.annotation.RequiresApi
@@ -23,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -94,6 +97,40 @@ internal suspend fun loadAssetBitmap(context: Context, assetPath: String): Bitma
     }
 
 internal fun <T> renderResourceOrNull(factory: () -> T): T? = runCatching(factory).getOrNull()
+
+/** Identifies which renderer reported a frame to a [BurnFrameProbe]. */
+internal enum class BurnRenderPath {
+    LAUNCH_AGSL,
+    LAUNCH_CANVAS,
+    CARD_AGSL,
+    CARD_LEGACY_CANVAS,
+}
+
+/**
+ * Observes the exact time values each renderer hands to its burn shader (or shader-equivalent
+ * Canvas contour) and to its ember drawer, so tests can prove both run on one time domain.
+ */
+internal interface BurnFrameProbe {
+    fun onShaderTime(path: BurnRenderPath, timeSec: Float) {}
+    fun onEmberTime(path: BurnRenderPath, timeSec: Float) {}
+}
+
+/**
+ * Render-resource seams for the launch burn and card dissolve. Production always uses the
+ * default instance; tests provide failing factories or a [BurnFrameProbe].
+ */
+@SuppressLint("NewApi")
+internal class BurnFxRenderEnvironment(
+    val launchShaderFactory: (paper: Bitmap, fire: Bitmap) -> RuntimeShader = { paper, fire ->
+        FlashpaperAssetCache.getOrCreateLaunchBurnShader(paper, fire)
+    },
+    val cardShaderFactory: (fire: Bitmap) -> RuntimeShader = { fire ->
+        FlashpaperAssetCache.getOrCreateCardDissolveShader(fire)
+    },
+    val frameProbe: BurnFrameProbe? = null,
+)
+
+internal val LocalBurnFxRenderEnvironment = staticCompositionLocalOf { BurnFxRenderEnvironment() }
 
 internal class LaunchEffectClock {
     private var accumulatedNanos = 0L
@@ -259,8 +296,13 @@ fun FlashpaperLaunchBurnOverlay(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             hapticController.stop()
-            ownedAudioEngine?.finish()
         }
+    }
+
+    // Finish the engine only when this overlay stops using it. Restarting the lifecycle effect
+    // (for example on a theme change that rebuilds the clocks) must not finish a reused engine.
+    DisposableEffect(ownedAudioEngine) {
+        onDispose { ownedAudioEngine?.finish() }
     }
 
     // Active wall-clock safety deadline (1650ms) so cold GPU driver init can never trap the user.
@@ -446,12 +488,14 @@ private fun LaunchBurnAgslSurface(
     burnTimeProvider: () -> Float,
     onFirstFrameRendered: () -> Unit,
 ) {
-    val shader = remember(paperBitmap, fireBitmap) {
-        renderResourceOrNull {
-            FlashpaperAssetCache.getOrCreateLaunchBurnShader(paperBitmap, fireBitmap)
-        }
+    val environment = LocalBurnFxRenderEnvironment.current
+    val shader = remember(paperBitmap, fireBitmap, environment) {
+        renderResourceOrNull { environment.launchShaderFactory(paperBitmap, fireBitmap) }
     }
-    if (shader == null) {
+    // Latched when the shader fails at draw time (uniform upload or native draw), so the next
+    // composition swaps to the Canvas fallback instead of crashing every frame.
+    var shaderFailed by remember(shader) { mutableStateOf(false) }
+    if (shader == null || shaderFailed) {
         LaunchBurnCanvasFallback(
             paperBitmap = paperBitmap,
             burnTimeProvider = burnTimeProvider,
@@ -479,10 +523,17 @@ private fun LaunchBurnAgslSurface(
         val dispatchedFirstFrame = remember { AtomicBoolean(false) }
 
         Canvas(modifier = Modifier.fillMaxSize()) {
-            if (size.width <= 0f || size.height <= 0f) return@Canvas
+            if (size.width <= 0f || size.height <= 0f || shaderFailed) return@Canvas
             val burnTimeSec = burnTimeProvider()
-            shader.setFloatUniform("uFrame", size.width, size.height, burnTimeSec, sheetAspect)
-            drawContext.canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, nativePaint)
+            val shaderDrawn = runCatching {
+                shader.setFloatUniform("uFrame", size.width, size.height, burnTimeSec, sheetAspect)
+                drawContext.canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, nativePaint)
+            }.isSuccess
+            if (!shaderDrawn) {
+                shaderFailed = true
+                return@Canvas
+            }
+            environment.frameProbe?.onShaderTime(BurnRenderPath.LAUNCH_AGSL, burnTimeSec)
 
             val progress = BurnChoreography.progressForElapsed(burnTimeSec)
             val aspect = size.width / size.height.coerceAtLeast(1f)
@@ -491,6 +542,10 @@ private fun LaunchBurnAgslSurface(
                 drawScope = this,
                 field = field,
                 progress = progress,
+            )
+            environment.frameProbe?.onEmberTime(
+                BurnRenderPath.LAUNCH_AGSL,
+                EmberField.emberTimeSec(progress),
             )
 
             if (dispatchedFirstFrame.compareAndSet(false, true)) {
@@ -596,6 +651,7 @@ private fun LaunchBurnCanvasFallback(
     val view = LocalView.current
     val latestOnFirstFrame by rememberUpdatedState(onFirstFrameRendered)
     val dispatchedFirstFrame = remember { AtomicBoolean(false) }
+    val frameProbe = LocalBurnFxRenderEnvironment.current.frameProbe
 
     Box(
         modifier = Modifier
@@ -625,6 +681,7 @@ private fun LaunchBurnCanvasFallback(
                 onDrawBehind {
                     if (size.width <= 0f || size.height <= 0f) return@onDrawBehind
                     val burnTimeSec = burnTimeProvider()
+                    frameProbe?.onShaderTime(BurnRenderPath.LAUNCH_CANVAS, burnTimeSec)
                     val segments = 40
                     clipPathObj.reset()
                     edgePathObj.reset()
@@ -672,10 +729,15 @@ private fun LaunchBurnCanvasFallback(
                         )
                     }
 
+                    val emberProgress = BurnChoreography.progressForElapsed(burnTimeSec)
                     emberDrawer.draw(
                         drawScope = this,
                         field = emberField,
-                        progress = BurnChoreography.progressForElapsed(burnTimeSec),
+                        progress = emberProgress,
+                    )
+                    frameProbe?.onEmberTime(
+                        BurnRenderPath.LAUNCH_CANVAS,
+                        EmberField.emberTimeSec(emberProgress),
                     )
 
                     if (dispatchedFirstFrame.compareAndSet(false, true)) {
