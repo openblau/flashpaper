@@ -2428,6 +2428,104 @@ struct CloudKitBootstrapAndOnboardingTests {
         #expect(root.presentedViewController === current && !root.isSettlingRoot)
     }
 
+    @Test("Root navigation recovers when UIKit drops or outlasts a root transition")
+    @MainActor
+    func rootNavigationRecoversFromDroppedTransitions() async throws {
+        final class Screen: UIViewController {
+            let destination: RootDestination
+            var dropsNextDismissal = false
+            var droppedDismissals = 0
+            var dismissalsDuringSheetDismissal = 0
+            init(_ destination: RootDestination) {
+                self.destination = destination
+                super.init(nibName: nil, bundle: nil)
+            }
+
+            @available(*, unavailable)
+            required init?(coder _: NSCoder) { nil }
+
+            // Stands in for a dismissal UIKit refuses: the completion never runs.
+            override func dismiss(animated flag: Bool, completion: (() -> Void)? = nil) {
+                if dropsNextDismissal {
+                    dropsNextDismissal = false
+                    droppedDismissals += 1
+                    return
+                }
+                if presentedViewController?.isBeingDismissed == true { dismissalsDuringSheetDismissal += 1 }
+                super.dismiss(animated: flag, completion: completion)
+            }
+        }
+        // A sheet whose dismissal outlasts the root's 0.5 s transition check.
+        final class SlowSheet: UIViewController, UIViewControllerTransitioningDelegate,
+            UIViewControllerAnimatedTransitioning
+        {
+            init() {
+                super.init(nibName: nil, bundle: nil)
+                modalPresentationStyle = .overFullScreen
+                transitioningDelegate = self
+            }
+
+            @available(*, unavailable)
+            required init?(coder _: NSCoder) { nil }
+
+            func animationController(forDismissed _: UIViewController) -> UIViewControllerAnimatedTransitioning? { self }
+            func transitionDuration(using _: UIViewControllerContextTransitioning?) -> TimeInterval { 1.5 }
+            func animateTransition(using context: UIViewControllerContextTransitioning) {
+                let view = context.view(forKey: .from)
+                UIView.animate(withDuration: transitionDuration(using: context), animations: { view?.alpha = 0 }) { _ in
+                    context.completeTransition(!context.transitionWasCancelled)
+                }
+            }
+        }
+        let root = RootViewController()
+        root.makeRootController = { Screen($0) }
+        func shown() -> RootDestination? { (root.presentedViewController as? Screen)?.destination }
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        func settle() async throws {
+            try await waitUntil {
+                !root.isSettlingRoot && root.presentedViewController?.isBeingPresented != true &&
+                    root.presentedViewController?.isBeingDismissed != true
+            }
+        }
+
+        // UIKit refuses the animated signed-out presentation while the root is off screen.
+        root.loadViewIfNeeded()
+        root.requestRoot(.loggedOut)
+        #expect(root.presentedViewController == nil && root.isSettlingRoot)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = root
+        window.isHidden = false
+        defer { window.isHidden = true }
+        try await settle()
+        #expect(shown() == .loggedOut)
+
+        root.requestRoot(.loggedIn(account: "account-a"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-a"))
+
+        // The dismissal of the signed-in screen is dropped and never completes.
+        let dropping = try #require(root.presentedViewController as? Screen)
+        dropping.dropsNextDismissal = true
+        root.requestRoot(.loggedIn(account: "account-b"))
+        try await settle()
+        #expect(dropping.droppedDismissals == 1)
+        #expect(shown() == .loggedIn(account: "account-b"))
+
+        // The signed-in screen's own sheet takes longer to leave than the root's check interval.
+        let signedIn = try #require(root.presentedViewController as? Screen)
+        signedIn.present(SlowSheet(), animated: false)
+        root.requestRoot(.loggedIn(account: "account-c"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-c"))
+        #expect(signedIn.dismissalsDuringSheetDismissal == 0)
+    }
+
     @Test("Profile aliases resolve to a stable creator account")
     func stableAccountIdentity() throws {
         let creator = CKRecord.ID(recordName: "_stable-user")

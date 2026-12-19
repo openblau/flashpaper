@@ -482,16 +482,18 @@ final class RootViewController: UIViewController {
             return
         }
         guard let presented = presentedViewController else {
-            navigationState.clearRequest()
+            // Keep the request until the presented root matches it, so a refused presentation retries.
             showRoot(destination)
             return
         }
 
+        // A screen showing its own sheet dismisses the sheet first, so watch the sheet.
+        let dismissing = presented.presentedViewController ?? presented
         let dismissal = beginRootTransition()
         presented.dismiss(animated: true) { [weak self] in
             self?.finishRootTransition(dismissal)
         }
-        watchRootTransition(dismissal, controller: presented)
+        watchRootTransition(dismissal, controller: dismissing)
     }
 
     // A presentation or dismissal UIKit refuses (for example once the root view has
@@ -548,12 +550,8 @@ final class RootViewController: UIViewController {
         controller.modalPresentationStyle = .fullScreen
         rootController = controller
         rootDestination = destination
-        guard destination == .loggedOut else {
-            present(controller, animated: false)
-            return
-        }
         let presentation = beginRootTransition()
-        present(controller, animated: true) { [weak self] in
+        present(controller, animated: destination == .loggedOut) { [weak self] in
             self?.finishRootTransition(presentation)
         }
         watchRootTransition(presentation, controller: controller)
