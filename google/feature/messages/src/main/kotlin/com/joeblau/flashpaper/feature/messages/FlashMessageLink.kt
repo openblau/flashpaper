@@ -804,16 +804,34 @@ object FlashMediaCompositor {
             )
         }
         runCatching {
-            val upright = MediaOverlayCompositor.decodeUprightBitmap(
-                file = sourceFile,
-                maxDimensionPx = maxPixelSize,
-            ) ?: throw FlashMediaException(FlashMediaFailure.UNREADABLE, "Could not decode captured photo.")
+            val orientation = runCatching {
+                ExifInterface(sourceFile).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(sourceFile.absolutePath, bounds)
+            // #104 (C0440): floor sampling keeps the decoded longest side >= maxPixelSize so the
+            // final downscale lands exactly on the requested limit instead of undershooting it.
+            val decodeOptions = BitmapFactory.Options().apply {
+                inSampleSize = computePowerOfTwoSampleSize(
+                    sourceWidth = bounds.outWidth,
+                    sourceHeight = bounds.outHeight,
+                    maxPixelSize = maxPixelSize,
+                )
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeFile(sourceFile.absolutePath, decodeOptions)
+                ?: throw FlashMediaException(FlashMediaFailure.UNREADABLE, "Could not decode captured photo.")
+            val upright = applyExifOrientation(decoded, orientation)
             val scaled = downscaleIfNeeded(upright, maxPixelSize)
             try {
                 writeCleanJpeg(scaled, destination)
             } finally {
                 if (scaled !== upright) scaled.recycle()
-                upright.recycle()
+                if (upright !== decoded) upright.recycle()
+                decoded.recycle()
             }
         }
     }
