@@ -123,6 +123,50 @@ nonisolated struct PhoneGroupLink {
     }
 }
 
+nonisolated enum PeerDataProtection {
+    static let writingOption: Data.WritingOptions = .completeFileProtectionUntilFirstUserAuthentication
+    static let fileProtection: FileProtectionType = .completeUntilFirstUserAuthentication
+}
+
+nonisolated struct PeerCredentialStore: Sendable {
+    static let shared = PeerCredentialStore()
+
+    let directory: URL
+
+    init(directory: URL? = nil) {
+        self.directory = directory ?? URL.applicationSupportDirectory.appendingPathComponent("peer-credentials", isDirectory: true)
+    }
+
+    private func url(for account: String) -> URL {
+        directory.appendingPathComponent(Data(SHA256.hash(data: Data(account.utf8))).pushBase64)
+    }
+
+    func read(_ account: String) -> [String]? {
+        guard let data = try? Data(contentsOf: url(for: account)) else { return nil }
+        return try? JSONDecoder().decode([String].self, from: data)
+    }
+
+    func write(_ values: [String], for account: String) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var protectedDirectory = directory
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try? protectedDirectory.setResourceValues(flags)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: PeerDataProtection.fileProtection],
+            ofItemAtPath: directory.path
+        )
+        try JSONEncoder().encode(values).write(
+            to: url(for: account),
+            options: [.atomic, PeerDataProtection.writingOption]
+        )
+    }
+
+    func remove(_ account: String) {
+        try? FileManager.default.removeItem(at: url(for: account))
+    }
+}
+
 extension PeerPush {
     private var linkTime: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
@@ -133,6 +177,25 @@ extension PeerPush {
     }
 
     private func linkPrefix(_ owner: Data) -> String { "peer.invite." + owner.pushBase64 + "." }
+
+    func storedCredential(for slot: String) -> [String]? {
+        if let stored = credentials.read(slot) { return stored }
+        guard let legacy = defaults.stringArray(forKey: slot) else { return nil }
+        if let _ = try? credentials.write(legacy, for: slot) {
+            defaults.set(true, forKey: slot)
+        }
+        return legacy
+    }
+
+    func saveCredential(_ stored: [String], for slot: String) throws {
+        try credentials.write(stored, for: slot)
+        defaults.set(true, forKey: slot)
+    }
+
+    func removeCredential(for slot: String) {
+        credentials.remove(slot)
+        defaults.removeObject(forKey: slot)
+    }
 
     func createLink(for record: CKRecord) async throws -> URL {
         guard let key = identity(), let token, let group = UUID(uuidString: record.recordID.recordName),
@@ -146,38 +209,38 @@ extension PeerPush {
         let credential = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).pushBase64 }
         try await post(["action": "register", "token": token, "route": link.route, "owner": credential])
         guard identity()?.publicKey.rawRepresentation == owner, ownedRecord(group) != nil else { throw PushError.invalid }
-        saveLink(link, credential: credential, now: linkTime)
+        try saveLink(link, credential: credential, now: linkTime)
         let admin = ProfileName.sender(Current.cloudKitUserSubject.value?[UserAliasKey.name] as? String)
             ?? ProfileName.cachedSender()
         return link.sharingURL(admin: admin)
     }
 
-    func saveLink(_ link: PhoneGroupLink, credential: String, now: Int64) {
+    func saveLink(_ link: PhoneGroupLink, credential: String, now: Int64) throws {
         let prefix = linkPrefix(link.owner)
-        for (name, value) in defaults.dictionaryRepresentation() where name.hasPrefix(prefix) {
-            guard let stored = value as? [String], let text = stored.first,
+        for (name, _) in defaults.dictionaryRepresentation() where name.hasPrefix(prefix) {
+            guard let stored = storedCredential(for: name), let text = stored.first,
                   (try? PhoneGroupLink(text, now: now)) != nil else {
-                if let stored = value as? [String], stored.count >= 2 {
+                if let stored = storedCredential(for: name), stored.count >= 2 {
                     let expiredRoute = String(name.dropFirst(prefix.count))
                     let expiredCred = stored[1]
                     Task { try? await self.post(["action": "revoke", "route": expiredRoute, "owner": expiredCred]) }
                 }
-                defaults.removeObject(forKey: name)
+                removeCredential(for: name)
                 continue
             }
         }
-        defaults.set([link.url.absoluteString, credential], forKey: prefix + link.route)
+        try saveCredential([link.url.absoluteString, credential], for: prefix + link.route)
     }
 
     func revokeLinks(for group: UUID, owner: Data) {
         let prefix = linkPrefix(owner)
         let now = linkTime
-        for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
-            guard let stored = value as? [String], stored.count >= 2 else { continue }
+        for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+            guard let stored = storedCredential(for: slot), stored.count >= 2 else { continue }
             if let link = try? PhoneGroupLink(stored[0], now: now), link.offer.group != group { continue }
             let route = String(slot.dropFirst(prefix.count))
             let credential = stored[1]
-            defaults.removeObject(forKey: slot)
+            removeCredential(for: slot)
             Task { try? await self.post(["action": "revoke", "route": route, "owner": credential]) }
         }
     }
@@ -197,11 +260,11 @@ extension PeerPush {
         do {
             try await post(["action": "group", "route": link.route, "box": box])
         } catch {
-            // The owner may already have consumed this link but its confirmation was lost.
-            if old == waiting { return try await joinGroup(waiting) }
-            if rows(key).contains(waiting) {
-                if let old { put(old, key: key) } else { removePendingLink(waiting, key: key) }
-            }
+            if error is CancellationError { throw error }
+            // A failed response cannot prove that the owner did not consume the link.
+            // Keep the joining row and use the direct owner route for confirmation.
+            if old == nil || old == waiting { return try await joinGroup(waiting) }
+            if rows(key).contains(waiting), let old { put(old, key: key) }
             throw error
         }
     }
@@ -215,9 +278,9 @@ extension PeerPush {
     func acceptLink(route: String, box: String, key: Curve25519.KeyAgreement.PrivateKey,
                     groups: [CKRecord]?, now: Int64) -> LinkResult {
         let slot = linkPrefix(key.publicKey.rawRepresentation) + route
-        guard let stored = defaults.stringArray(forKey: slot), stored.count >= 2 else { return .unknown }
+        guard let stored = storedCredential(for: slot), stored.count >= 2 else { return .unknown }
         guard let link = try? PhoneGroupLink(stored[0], now: now), link.route == route else {
-            defaults.removeObject(forKey: slot)
+            removeCredential(for: slot)
             return .ignored
         }
         guard let peer = try? link.claimant(box, key: key, now: now) else { return .ignored }
@@ -227,7 +290,7 @@ extension PeerPush {
         // An alert can be opened before CloudKit loads and disappear from Notification Center.
         // Keep one authenticated request per link alongside its URL and revocation credential.
         guard let groups else {
-            if stored.count == 2 { defaults.set(stored + [box], forKey: slot) }
+            if stored.count == 2 { try? saveCredential(stored + [box], for: slot) }
             return .ignored
         }
         guard ownedRecord(entry.group, in: groups) != nil,
@@ -239,8 +302,8 @@ extension PeerPush {
     func pendingLinkRequests(for owner: Data) -> [String: String] {
         let prefix = linkPrefix(owner)
         var requests = [String: String]()
-        for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
-            guard let stored = value as? [String], stored.count == 3 else { continue }
+        for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+            guard let stored = storedCredential(for: slot), stored.count == 3 else { continue }
             requests[String(slot.dropFirst(prefix.count))] = stored[2]
         }
         return requests

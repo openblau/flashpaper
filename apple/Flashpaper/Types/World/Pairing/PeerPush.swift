@@ -188,13 +188,34 @@ final class PeerPush: NSObject, MessagingDelegate {
     let profiles = PhoneProfileCache()
     let groupChanges = PassthroughSubject<Void, Never>()
     let defaults: UserDefaults
+    typealias Transport = @MainActor ([String: String]) async throws -> Void
+    typealias IdentityProvider = @MainActor () -> Curve25519.KeyAgreement.PrivateKey?
+
     private let endpoint = URL(string: "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush")!
+    private let transport: Transport?
+    private let identityProvider: IdentityProvider?
+    private let legacyIdentityProvider: IdentityProvider?
+    let credentials: PeerCredentialStore
     private(set) var token: String?
-    private var registration: Task<Void, Never>?
+    var hasAPNSToken = false
+    private(set) var registration: Task<Void, Never>?
+    private var departureRetry: Task<Void, Never>?
     private let log = Logger(subsystem: "com.joeblau.flashpaper", category: "PeerPush")
 
-    init(defaults: UserDefaults = .standard) {
+    init(
+        defaults: UserDefaults = .standard,
+        credentials: PeerCredentialStore = .shared,
+        transport: Transport? = nil,
+        identity: IdentityProvider? = nil,
+        legacyIdentity: IdentityProvider? = nil,
+        token: String? = nil
+    ) {
         self.defaults = defaults
+        self.credentials = credentials
+        self.transport = transport
+        identityProvider = identity
+        legacyIdentityProvider = legacyIdentity
+        self.token = token
         super.init()
     }
 
@@ -212,6 +233,8 @@ final class PeerPush: NSObject, MessagingDelegate {
         // installation IDs use a different addressing API and aren't interchangeable.
         messaging.apnsToken = data
         messaging.isAutoInitEnabled = true
+        hasAPNSToken = true
+        if token != nil { refresh() }
         Task {
             do { registered(try await messaging.token()) }
             catch { log.error("FCM token unavailable") }
@@ -223,14 +246,15 @@ final class PeerPush: NSObject, MessagingDelegate {
         Task { @MainActor in self.registered(fcmToken) }
     }
 
-    private func registered(_ value: String) {
-        guard Messaging.messaging().apnsToken != nil else { return }
-        guard token != value else { return }
+    func registered(_ value: String) {
+        guard !value.isEmpty, token != value else { return }
         token = value
+        guard hasAPNSToken else { return }
         refresh()
     }
 
     func identity() -> Curve25519.KeyAgreement.PrivateKey? {
+        if let identityProvider { return identityProvider() }
         guard Current.cloudKitUserSubject.value != nil,
               let store = IdentityKeyStore.current(defaults: defaults),
               !store.hasPendingIdentityUpdate else { return nil }
@@ -239,6 +263,7 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     /// Archived pre-rotation X25519 key kept locally during the rolling migration grace window.
     func legacyIdentity() -> Curve25519.KeyAgreement.PrivateKey? {
+        if let legacyIdentityProvider { return legacyIdentityProvider() }
         guard Current.cloudKitUserSubject.value != nil else { return nil }
         guard let store = IdentityKeyStore.current(defaults: defaults) else { return nil }
         let rotatedAt = store.rotatedAt
@@ -269,6 +294,17 @@ final class PeerPush: NSObject, MessagingDelegate {
         return current
     }
 
+    func localKey(for row: PhoneMembership) -> Curve25519.KeyAgreement.PrivateKey? {
+        for key in activeIdentities() where rows(key).contains(row) { return key }
+        return localKey(for: row.peer)
+    }
+
+    func supportsMediaSession(peer: Data, local: Data) -> Bool {
+        memberships().contains {
+            $0.peer == peer && $0.state == .member && localKey(for: $0)?.publicKey.rawRepresentation == local
+        }
+    }
+
     func activeIdentities() -> [Curve25519.KeyAgreement.PrivateKey] {
         guard let current = identity() else { return [] }
         if let legacy = legacyIdentity() { return [current, legacy] }
@@ -285,6 +321,7 @@ final class PeerPush: NSObject, MessagingDelegate {
     }
 
     func post(_ body: [String: String]) async throws {
+        if let transport { return try await transport(body) }
         let proof = try await AppCheck.appCheck().token(forcingRefresh: false)
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "POST"
@@ -338,6 +375,7 @@ final class PeerPush: NSObject, MessagingDelegate {
     func revokeLegacyRoutes() async {
         guard let store = IdentityKeyStore.current(defaults: defaults),
               let legacy = try? store.readKey(Constant.legacyPrivateEncryptionKey) as Curve25519.KeyAgreement.PrivateKey? else { return }
+        saveDepartures([], key: legacy)
         for peer in deliveryPeers(legacy) {
             if let channel = try? PeerChannel(local: legacy, peer: peer) {
                 if let token { defaults.removeObject(forKey: stamp(token, channel)) }
@@ -347,12 +385,12 @@ final class PeerPush: NSObject, MessagingDelegate {
             defaults.removeObject(forKey: "pairedPhones." + legacy.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString())
         }
         let prefix = "peer.invite." + legacy.publicKey.rawRepresentation.pushBase64 + "."
-        for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
-            if let stored = value as? [String], stored.count >= 2 {
+        for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+            if let stored = storedCredential(for: slot), stored.count >= 2 {
                 let route = String(slot.dropFirst(prefix.count))
                 try? await post(["action": "revoke", "route": route, "owner": stored[1]])
             }
-            defaults.removeObject(forKey: slot)
+            removeCredential(for: slot)
         }
     }
 
@@ -361,10 +399,12 @@ final class PeerPush: NSObject, MessagingDelegate {
         PhoneMedia.shared.stop()
         registration?.cancel()
         registration = nil
+        departureRetry?.cancel()
         for slot in defaults.dictionaryRepresentation().keys where slot.hasPrefix("peer.rotate.ack.") {
             defaults.removeObject(forKey: slot)
         }
         for key in identities ?? activeIdentities() {
+            saveDepartures([], key: key)
             let ownerPub = key.publicKey.rawRepresentation
             for peer in deliveryPeers(key) {
                 guard let channel = try? PeerChannel(local: key, peer: peer) else { continue }
@@ -372,11 +412,12 @@ final class PeerPush: NSObject, MessagingDelegate {
                 try? await post(["action": "revoke", "route": channel.incoming, "owner": channel.owner])
             }
             let invitePrefix = "peer.invite." + ownerPub.pushBase64 + "."
-            for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(invitePrefix) {
-                if let stored = value as? [String], stored.count >= 2 {
+            for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(invitePrefix) {
+                if let stored = storedCredential(for: slot), stored.count >= 2 {
                     let route = String(slot.dropFirst(invitePrefix.count))
                     try? await post(["action": "revoke", "route": route, "owner": stored[1]])
                 }
+                removeCredential(for: slot)
             }
             for row in rows(key) {
                 profiles.remove(row, local: ownerPub)
@@ -427,23 +468,31 @@ final class PeerPush: NSObject, MessagingDelegate {
         let localPub = localKey.publicKey.rawRepresentation
         let existing = rows(localKey)
         var migrated = [PhoneMembership]()
-        var seenIDs = Set<PhoneMembership.ID>()
-        for row in existing {
-            if row.peer == oldPeer {
-                let updated = PhoneMembership(
-                    group: row.group, title: row.title, peer: newPeer, owned: row.owned,
-                    generation: row.generation, state: row.state, viaLink: row.viaLink
-                )
-                if let cached = profiles.read(row, local: localPub) {
-                    _ = profiles.update(cached, row: updated, local: localPub)
-                    profiles.remove(row, local: localPub)
-                }
-                if seenIDs.insert(updated.id).inserted { migrated.append(updated) }
-            } else if seenIDs.insert(row.id).inserted {
-                migrated.append(row)
+        var retainedIDs = Set<PhoneMembership.ID>()
+        for row in existing where row.peer != oldPeer {
+            if retainedIDs.insert(row.id).inserted { migrated.append(row) }
+        }
+        for row in existing where row.peer == oldPeer {
+            let updated = PhoneMembership(
+                group: row.group, title: row.title, peer: newPeer, owned: row.owned,
+                generation: row.generation, state: row.state, viaLink: row.viaLink
+            )
+            if let cached = profiles.read(row, local: localPub) {
+                _ = profiles.update(cached, row: updated, local: localPub)
+                profiles.remove(row, local: localPub)
             }
+            if retainedIDs.insert(updated.id).inserted { migrated.append(updated) }
         }
         replaceRows(migrated, key: localKey)
+        let departures = pendingDepartures(localKey).map { departure in
+            guard departure.row.peer == oldPeer else { return departure }
+            let row = PhoneMembership(
+                group: departure.row.group, title: departure.row.title, peer: newPeer, owned: departure.row.owned,
+                generation: departure.row.generation, state: departure.row.state, viaLink: departure.row.viaLink
+            )
+            return PendingDeparture(row: row, signal: departure.signal)
+        }
+        saveDepartures(departures, key: localKey)
     }
 
     /// Migrates a peer from our archived `legacyKey` to our `currentKey` after verifying `FPK2`.
@@ -497,6 +546,15 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
         replaceRows(targetRows, key: currentKey)
         replaceRows(staying, key: legacyKey)
+        let oldDepartures = pendingDepartures(legacyKey)
+        let movingDepartures = oldDepartures.filter { $0.row.peer == peer }
+        saveDepartures(oldDepartures.filter { $0.row.peer != peer }, key: legacyKey)
+        if !movingDepartures.isEmpty {
+            var targetDepartures = pendingDepartures(currentKey)
+            let existingIDs = Set(targetDepartures.map { $0.signal.id })
+            targetDepartures.append(contentsOf: movingDepartures.filter { !existingIDs.contains($0.signal.id) })
+            saveDepartures(targetDepartures, key: currentKey)
+        }
         defaults.removeObject(forKey: "peer.rotate.sent." + peer.pushBase64)
     }
 
@@ -547,12 +605,16 @@ final class PeerPush: NSObject, MessagingDelegate {
     }
 
     func saveList(_ name: String, selection: Set<Data>) {
-        guard let key = identity() else { return }
-        let items = contacts()
-        var lists = items.lists
-        let members = items.phones.filter(selection.contains)
-        lists[name] = members.isEmpty ? nil : members
-        defaults.set(lists, forKey: scope(key) + "lists")
+        guard identity() != nil else { return }
+        let selected = contacts().phones.filter(selection.contains)
+        for key in activeIdentities() {
+            var lists = defaults.dictionary(forKey: scope(key) + "lists") as? [String: [Data]] ?? [:]
+            let available = Set(peers(key))
+            let members = selected.filter(available.contains)
+            lists[name] = members.isEmpty ? nil : members
+            defaults.set(lists, forKey: scope(key) + "lists")
+        }
+        groupChanges.send()
     }
 
     func rename(_ peer: Data, to name: String) {
@@ -564,10 +626,19 @@ final class PeerPush: NSObject, MessagingDelegate {
     func unpair(_ peer: Data) {
         guard let key = localKey(for: peer), peers(key).contains(peer) else { return }
         registration?.cancel()
+        departureRetry?.cancel()
         discardGroups(with: peer, key: key)
+        saveDepartures(pendingDepartures(key).filter { $0.row.peer != peer }, key: key)
         defaults.removeObject(forKey: "pairedPhones." + key.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString())
         defaults.removeObject(forKey: scope(key) + peer.pushBase64)
-        defaults.set(contacts().lists, forKey: scope(key) + "lists")
+        let available = Set(peers(key))
+        var lists = defaults.dictionary(forKey: scope(key) + "lists") as? [String: [Data]] ?? [:]
+        for (name, members) in lists {
+            let valid = members.filter { $0 != peer && available.contains($0) }
+            lists[name] = valid.isEmpty ? nil : valid
+        }
+        defaults.set(lists, forKey: scope(key) + "lists")
+        groupChanges.send()
         guard let channel = try? PeerChannel(local: key, peer: peer) else { return }
         if let token { defaults.removeObject(forKey: stamp(token, channel)) }
         Task {
@@ -631,6 +702,8 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     func refresh() {
         PhoneMedia.shared.refresh()
+        departureRetry?.cancel()
+        departureRetry = Task { await retryDepartures() }
         registration?.cancel()
         guard let token, let current = identity() else { return }
         let legacy = legacyIdentity()
@@ -764,20 +837,21 @@ final class PeerPush: NSObject, MessagingDelegate {
                     id = notice.id.uuidString
                 }
                 let isTapSignal = signal == nil || signal?.action == .sendTap || signal?.action == .groupTap
-                // Only acknowledge a decoded tap or media hint. A background callback may
-                // already have handled this same push, so do this before the replay check.
-                if let deliveredIdentifier, UIApplication.shared.applicationState == .active,
-                   isTapSignal || signal?.action.isMedia == true {
+                let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
+                func reconcileRemoteCard() {
+                    guard let deliveredIdentifier, UIApplication.shared.applicationState == .active else { return }
                     UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [deliveredIdentifier])
                 }
-                let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
-                guard recordReplayID(id, historyKey: history, now: Int64(now)) else { return .noData }
                 let effect: GroupEffect?
                 if let signal {
                     let isPaired = peers(key).contains(peer)
                     guard let update = applyGroup(signal, peer: peer, key: key, allowPreemptiveRemove: isPaired) else { return .noData }
+                    reconcileRemoteCard()
+                    guard recordReplayID(id, historyKey: history, now: Int64(now)) else { return .noData }
                     effect = update
                 } else {
+                    reconcileRemoteCard()
+                    guard recordReplayID(id, historyKey: history, now: Int64(now)) else { return .noData }
                     effect = nil
                 }
                 if let effect { await sendReplies(effect, key: key) }
@@ -786,7 +860,7 @@ final class PeerPush: NSObject, MessagingDelegate {
                 let label = contacts().names[peer] ?? "A paired phone"
 
                 if let signal, signal.action.isMedia {
-                    if defaults.stringArray(forKey: "media.seen." + route)?.contains(id) == true {
+                    if hasSeenMedia(id, route: route) {
                         return .newData
                     }
                     let title = effect?.entry.title.isEmpty == false ? effect!.entry.title : "Flashpaper"
@@ -805,7 +879,12 @@ final class PeerPush: NSObject, MessagingDelegate {
                             silent: systemAlert
                         )
                         // Download the photo/video immediately while the sender's phone is still online.
-                        await PhoneMedia.shared.backgroundSync(peer: peer, expectedMediaID: signal.id, timeout: 15)
+                        await PhoneMedia.shared.backgroundSync(
+                            peer: peer,
+                            local: key.publicKey.rawRepresentation,
+                            expectedMediaID: signal.id,
+                            timeout: 15
+                        )
                     } else {
                         PhoneMedia.shared.refresh()
                         await InboxNotificationReconciler.shared.reconcile(unreadURLs: currentUnreadInboxURLs())
@@ -872,17 +951,31 @@ final class PeerPush: NSObject, MessagingDelegate {
         currentUnreadInboxURLs().count
     }
 
-    private func recordReplayID(_ id: String, historyKey: String, now: Int64) -> Bool {
+    private func replayHistory(_ historyKey: String, now: Int64) -> [String: Int64] {
         let cutoff = now - 86_400
-        let storedHistory = defaults.dictionary(forKey: historyKey) as? [String: Int64] ?? [:]
-        var activeHistory = storedHistory.filter { $0.value >= cutoff }
-        let legacyIds = defaults.stringArray(forKey: historyKey) ?? []
-        guard activeHistory[id] == nil, !legacyIds.contains(id) else { return false }
-        activeHistory[id] = now
-        if activeHistory.count > 4096 {
-            let keep = activeHistory.sorted { $0.value > $1.value }.prefix(4096)
-            activeHistory = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        if let stored = defaults.dictionary(forKey: historyKey) as? [String: Int64] {
+            let active = stored.filter { $0.value >= cutoff }
+            if active.count != stored.count { defaults.set(active, forKey: historyKey) }
+            return active
         }
+        let legacy = defaults.stringArray(forKey: historyKey) ?? []
+        let migrated = legacy.reduce(into: [String: Int64]()) { $0[$1] = now }
+        if !legacy.isEmpty { defaults.set(migrated, forKey: historyKey) }
+        return migrated
+    }
+
+    func hasSeenMedia(_ id: String, route: String, now: Int64 = Int64(Date().timeIntervalSince1970)) -> Bool {
+        replayHistory("media.seen." + route, now: now)[id] != nil
+    }
+
+    func markMediaSeen(_ id: String, route: String, now: Int64 = Int64(Date().timeIntervalSince1970)) {
+        _ = recordReplayID(id, historyKey: "media.seen." + route, now: now)
+    }
+
+    private func recordReplayID(_ id: String, historyKey: String, now: Int64) -> Bool {
+        var activeHistory = replayHistory(historyKey, now: now)
+        guard activeHistory[id] == nil else { return false }
+        activeHistory[id] = now
         defaults.set(activeHistory, forKey: historyKey)
         return true
     }

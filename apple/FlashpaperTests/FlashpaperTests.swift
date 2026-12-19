@@ -2282,18 +2282,51 @@ struct InboxNotificationReconcilerTests {
         #expect(upgraded?.content.badge == 3)
         #expect(center.badgeHistory.last == 3)
 
-        // Once PhoneMedia commits the file to inbox/ (now 3 local files), resolving the pending ID must keep badge at 3 (no double count).
-        #expect(reconciler.markPendingPeerMediaResolved(mediaID) == true)
+        // Once PhoneMedia commits the file to inbox/ (now 3 local files), replace the pending card
+        // with its delivered-media card without changing the badge or dropping the alert.
         let localThree = (1 ... 3).map { URL(fileURLWithPath: "/tmp/inbox/file-\($0).jpg") }
-        await reconciler.reconcile(unreadURLs: localThree)
+        await reconciler.resolvePendingPeerMedia(
+            mediaID,
+            deliveredTap: DeliveredTapNotification(
+                tapID: localThree[2].lastPathComponent,
+                title: "Photo from Alice",
+                groupID: "group-cross-1",
+                groupName: "Cross-Platform Crew"
+            ),
+            unreadURLs: localThree,
+            postDeliveryAlert: true
+        )
         #expect(center.badgeHistory.last == 3)
         #expect(center.delivered.contains { $0.identifier == InboxNotificationReconciler.peerMediaNotificationIdentifier(for: mediaID) } == false)
+        #expect(center.delivered.contains { $0.identifier == InboxNotificationReconciler.tapNotificationIdentifier(for: localThree[2].lastPathComponent) })
 
         // Ephemeral tap-only notifications clear on foreground without disturbing unread inbox file counts.
         reconciler.recordEphemeralPeerTap("tap-ephemeral-1")
         #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 4)
         reconciler.acknowledgePeerAlerts()
         #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 3)
+    }
+
+    @Test func `pending peer media is bounded and acknowledgements reconcile to surviving IDs`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var time: TimeInterval = 1_000
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge(), now: { time })
+        for index in 0..<(InboxNotificationReconciler.maxPendingPeerMedia + 5) {
+            time += 1
+            reconciler.recordPendingPeerMedia("media-\(index)")
+        }
+        #expect(reconciler.pendingPeerMediaIDs().count == InboxNotificationReconciler.maxPendingPeerMedia)
+        #expect(!reconciler.pendingPeerMediaIDs().contains("media-0"))
+        let newest = "media-\(InboxNotificationReconciler.maxPendingPeerMedia + 4)"
+        #expect(reconciler.pendingPeerMediaIDs().contains(newest))
+        reconciler.acknowledgePeerAlerts()
+        #expect(reconciler.totalBadgeCount(unreadInboxCount: 0) == 0)
+        #expect(reconciler.markPendingPeerMediaResolved(newest))
+        #expect(!reconciler.pendingPeerMediaIDs().contains(newest))
+        await reconciler.reconcile(unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
     }
 }
 
@@ -2351,5 +2384,13 @@ struct NotificationDelegateTests {
             #expect(foregroundOnMain)
             #expect(options == (scenario == .offlineWarning ? [.banner, .list, .sound] : []))
         }.value
+    }
+
+    @Test func foregroundNotificationWorkIsBounded() async {
+        let start = ContinuousClock.now
+        await NotificationCallbackBudget.run(seconds: 0.05) {
+            try? await Task.sleep(for: .seconds(5))
+        }
+        #expect(start.duration(to: .now) < .seconds(1))
     }
 }

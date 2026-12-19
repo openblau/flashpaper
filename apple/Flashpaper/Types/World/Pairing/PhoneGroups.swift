@@ -38,7 +38,7 @@ nonisolated struct PhoneMembership: Codable, Equatable, Identifiable {
 }
 
 /// The encrypted hint uses one byte for the kind, leaving 109 bytes for the sender.
-nonisolated struct FlashPreview: Equatable, Sendable {
+nonisolated struct FlashPreview: Codable, Equatable, Sendable {
     let sender: String
     let video: Bool
 
@@ -71,8 +71,8 @@ nonisolated struct FlashPreview: Equatable, Sendable {
 
 /// FPG1 is inside the same authenticated box as a tap. The 53-byte header and up
 /// to 110 UTF-8 bytes fit the relay's existing 256-character ciphertext limit.
-nonisolated struct GroupSignal: Equatable {
-    enum Action: UInt8 {
+nonisolated struct GroupSignal: Codable, Equatable {
+    enum Action: UInt8, Codable {
         case invite = 1, join, confirm, leave, remove, sendTap, groupTap, sendMedia, groupMedia
         var toOwner: Bool { self == .join || self == .leave || self == .sendTap || self == .sendMedia }
         var isMedia: Bool { self == .sendMedia || self == .groupMedia }
@@ -123,6 +123,11 @@ nonisolated struct GroupSignal: Equatable {
                         id: UUID(uuid: bytes.loadUnaligned(fromByteOffset: 13, as: uuid_t.self)), preview: preview)
         }
     }
+}
+
+nonisolated struct PendingDeparture: Codable, Equatable {
+    let row: PhoneMembership
+    let signal: GroupSignal
 }
 
 nonisolated struct GroupEffect {
@@ -192,6 +197,60 @@ extension PeerPush {
         "peer.groups." + key.publicKey.rawRepresentation.pushBase64
     }
 
+    private func departureStorageKey(_ key: Curve25519.KeyAgreement.PrivateKey) -> String {
+        "peer.departures." + key.publicKey.rawRepresentation.pushBase64
+    }
+
+    func pendingDepartures(_ key: Curve25519.KeyAgreement.PrivateKey) -> [PendingDeparture] {
+        guard let data = defaults.data(forKey: departureStorageKey(key)) else { return [] }
+        return (try? JSONDecoder().decode([PendingDeparture].self, from: data)) ?? []
+    }
+
+    func saveDepartures(_ departures: [PendingDeparture], key: Curve25519.KeyAgreement.PrivateKey) {
+        if departures.isEmpty {
+            defaults.removeObject(forKey: departureStorageKey(key))
+        } else if let data = try? JSONEncoder().encode(departures) {
+            defaults.set(data, forKey: departureStorageKey(key))
+        }
+    }
+
+    @discardableResult
+    private func queueDeparture(for row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) -> PendingDeparture {
+        let departure = PendingDeparture(row: row, signal: row.signal(row.owned ? .remove : .leave))
+        var pending = pendingDepartures(key).filter { $0.row.id != row.id }
+        pending.append(departure)
+        saveDepartures(pending, key: key)
+        return departure
+    }
+
+    private func completeDeparture(_ departure: PendingDeparture, key: Curve25519.KeyAgreement.PrivateKey) {
+        let remaining = pendingDepartures(key).filter { $0.signal.id != departure.signal.id }
+        saveDepartures(remaining, key: key)
+        let hasActiveMembership = rows(key).contains { $0.peer == departure.row.peer && $0.state != .closed }
+        let hasPendingDeparture = remaining.contains { $0.row.peer == departure.row.peer }
+        if departure.row.owned, !hasActiveMembership, !hasPendingDeparture {
+            defaults.removeObject(forKey: "pairedPhones." + key.publicKey.rawRepresentation.base64EncodedString() + "." + departure.row.peer.base64EncodedString())
+            groupChanges.send()
+        }
+        revokeRouteIfUnused(for: departure.row.peer, key: key)
+    }
+
+    func retryDepartures() async {
+        for key in activeIdentities() {
+            for departure in pendingDepartures(key) {
+                guard activeIdentities().contains(where: { $0.publicKey.rawRepresentation == key.publicKey.rawRepresentation }) else { return }
+                do {
+                    try await transmit(departure.row, departure.signal, key: key)
+                    completeDeparture(departure, key: key)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    continue
+                }
+            }
+        }
+    }
+
     func rows(_ key: Curve25519.KeyAgreement.PrivateKey) -> [PhoneMembership] {
         guard let data = defaults.data(forKey: storageKey(key)) else { return [] }
         return (try? JSONDecoder().decode([PhoneMembership].self, from: data)) ?? []
@@ -204,7 +263,7 @@ extension PeerPush {
             profiles.remove(old, local: key.publicKey.rawRepresentation)
         }
         defaults.set(data, forKey: storageKey(key))
-        if let consumedInvite { defaults.removeObject(forKey: consumedInvite) }
+        if let consumedInvite { removeCredential(for: consumedInvite) }
         groupChanges.send()
         PhoneMedia.shared.refresh()
         return true
@@ -227,11 +286,6 @@ extension PeerPush {
 
     func replaceRows(_ rows: [PhoneMembership], key: Curve25519.KeyAgreement.PrivateKey) {
         _ = store(rows, key: key)
-    }
-
-    func removePendingLink(_ row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) {
-        guard row.state == .joining, row.viaLink == true else { return }
-        store(rows(key).filter { $0 != row }, key: key)
     }
 
     func discardGroups(with peer: Data, key: Curve25519.KeyAgreement.PrivateKey) {
@@ -293,7 +347,7 @@ extension PeerPush {
     }
 
     func joinGroup(_ row: PhoneMembership) async throws {
-        guard let key = localKey(for: row.peer), !row.owned, rows(key).contains(row),
+        guard let key = localKey(for: row), !row.owned, rows(key).contains(row),
               row.state == .joining || (row.state == .invited && !row.expired(nowMS)) else { throw PushError.invalid }
         var waiting = row
         waiting.state = .joining
@@ -302,39 +356,30 @@ extension PeerPush {
     }
 
     func endMembership(_ row: PhoneMembership) async throws {
-        guard let key = localKey(for: row.peer), rows(key).contains(row) else { throw PushError.invalid }
+        guard let key = localKey(for: row), rows(key).contains(row) else { throw PushError.invalid }
         var closed = row
         closed.state = .closed
+        let departure = queueDeparture(for: closed, key: key)
         put(closed, key: key)
-        // If this was the last active relationship with a nearby-paired phone and the owner removed them,
-        // remove the pairing record too so they cannot keep pinging/inviting this device.
-        let hasOtherActive = rows(key).contains { $0.peer == row.peer && $0.state != .closed }
-        if !hasOtherActive, row.owned, peers(key).contains(row.peer) {
-            defaults.removeObject(forKey: "pairedPhones." + key.publicKey.rawRepresentation.base64EncodedString() + "." + row.peer.base64EncodedString())
-        }
-        try await transmit(closed, closed.owned ? .remove : .leave, key: key)
-        revokeRouteIfUnused(for: row.peer, key: key)
+        try await transmit(departure.row, departure.signal, key: key)
+        completeDeparture(departure, key: key)
     }
 
     func deletedGroup(_ id: String) {
         guard let group = UUID(uuidString: id) else { return }
         for key in activeIdentities() {
             revokeLinks(for: group, owner: key.publicKey.rawRepresentation)
-            var removedPeers = Set<Data>()
             for var row in rows(key) where row.owned && row.group == group && row.state != .closed {
                 row.state = .closed
+                _ = queueDeparture(for: row, key: key)
                 put(row, key: key)
-                removedPeers.insert(row.peer)
-                Task { try? await transmit(row, .remove, key: key) }
-            }
-            for peer in removedPeers {
-                revokeRouteIfUnused(for: peer, key: key)
             }
         }
+        Task { await retryDepartures() }
     }
 
     func tapGroup(_ row: PhoneMembership) async throws {
-        guard let key = localKey(for: row.peer), rows(key).contains(row), row.state == .member else { throw PushError.invalid }
+        guard let key = localKey(for: row), rows(key).contains(row), row.state == .member else { throw PushError.invalid }
         if !row.owned { return try await transmit(row, .sendTap, key: key) }
         var failed = false
         for idKey in activeIdentities() {
@@ -347,7 +392,7 @@ extension PeerPush {
     }
 
     func mediaPending(_ row: PhoneMembership, id: UUID, preview: FlashPreview) async {
-        guard let key = localKey(for: row.peer) else { return }
+        guard let key = localKey(for: row) else { return }
         var signal = row.signal(row.owned ? .groupMedia : .sendMedia)
         signal.id = id
         signal.preview = preview

@@ -65,11 +65,11 @@ nonisolated struct PhoneProfile: Codable, Equatable, Sendable {
     // Older phones can supply a name or photo on a direct flash. A delayed
     // flash must never replace a newer explicit profile.
     func merging(_ old: Self?) -> Self? {
-        guard name != nil || jpeg != nil else { return nil }
         guard let old else { return self }
         guard sent >= old.sent else { return nil }
-        let next = Self(name: sent == 0 ? old.name ?? name : name ?? old.name,
-                        jpeg: sent == 0 ? old.jpeg ?? jpeg : jpeg ?? old.jpeg, sent: sent)
+        if sent > 0 { return self == old ? nil : self }
+        guard name != nil || jpeg != nil else { return nil }
+        let next = Self(name: old.name ?? name, jpeg: old.jpeg ?? jpeg, sent: sent)
         return next == old ? nil : next
     }
 }
@@ -107,12 +107,12 @@ struct PhoneProfileCache {
 
 extension PeerPush {
     func profile(for row: PhoneMembership) -> PhoneProfile? {
-        guard let local = localKey(for: row.peer)?.publicKey.rawRepresentation else { return nil }
+        guard let local = localKey(for: row)?.publicKey.rawRepresentation else { return nil }
         return profiles.read(row, local: local)
     }
 
     func remember(_ profile: PhoneProfile, for row: PhoneMembership, local: Data) {
-        guard local == localKey(for: row.peer)?.publicKey.rawRepresentation, memberships().contains(row),
+        guard local == localKey(for: row)?.publicKey.rawRepresentation, memberships().contains(row),
               profiles.update(profile, row: row, local: local) else { return }
         groupChanges.send()
     }

@@ -70,6 +70,7 @@ final class InboxNotificationReconciler {
     static let peerMediaIdentifierPrefix = "flashpaper-peer-media-"
     static let defaultThreadIdentifier = "flashpaper-inbox"
     static let maxBatchNotifications = 15
+    static let maxPendingPeerMedia = 128
     static let pendingTTL: TimeInterval = 86_400
 
     private static let pendingMediaKey = "inbox.pending.peer.media.v1"
@@ -120,7 +121,9 @@ final class InboxNotificationReconciler {
     func recordPendingPeerMedia(_ mediaID: String, foreground: Bool = false) {
         var active = prunedPendingPeerMedia()
         active[mediaID] = now()
-        savePendingPeerMedia(active)
+        let bounded = Dictionary(uniqueKeysWithValues: active.sorted { $0.value > $1.value }
+            .prefix(Self.maxPendingPeerMedia).map { ($0.key, $0.value) })
+        savePendingPeerMedia(bounded)
         if foreground { acknowledgePeerAlerts() }
     }
 
@@ -130,6 +133,19 @@ final class InboxNotificationReconciler {
         guard active.removeValue(forKey: mediaID) != nil else { return false }
         savePendingPeerMedia(active)
         return true
+    }
+
+    func resolvePendingPeerMedia(
+        _ mediaID: String,
+        deliveredTap: DeliveredTapNotification,
+        unreadURLs: [URL],
+        postDeliveryAlert: Bool
+    ) async {
+        markPendingPeerMediaResolved(mediaID)
+        if postDeliveryAlert, unreadURLs.contains(where: { $0.lastPathComponent == deliveredTap.tapID }) {
+            await postDeliveredTaps([deliveredTap], totalUnreadInboxCount: unreadURLs.count)
+        }
+        await reconcile(unreadURLs: unreadURLs)
     }
 
     func pendingPeerMediaIDs() -> Set<String> {
@@ -347,10 +363,12 @@ final class InboxNotificationReconciler {
             normalized = normalized || clamped != timestamp
             if current - clamped < Self.pendingTTL { active[id] = clamped }
         }
-        if normalized || active.count != stored.count {
-            savePendingPeerMedia(active)
+        let bounded = Dictionary(uniqueKeysWithValues: active.sorted { $0.value > $1.value }
+            .prefix(Self.maxPendingPeerMedia).map { ($0.key, $0.value) })
+        if normalized || bounded.count != stored.count || bounded != active {
+            savePendingPeerMedia(bounded)
         }
-        return active
+        return bounded
     }
 
     private func savePendingPeerMedia(_ map: [String: TimeInterval]) {
@@ -359,11 +377,10 @@ final class InboxNotificationReconciler {
             defaults.removeObject(forKey: acknowledgedMediaStorageKey)
         } else {
             defaults.set(map, forKey: pendingMediaStorageKey)
-            if let acknowledged = defaults.stringArray(forKey: acknowledgedMediaStorageKey) {
-                let remaining = acknowledged.filter { map[$0] != nil }
-                if remaining.count != acknowledged.count {
-                    defaults.set(remaining, forKey: acknowledgedMediaStorageKey)
-                }
+            let acknowledged = defaults.stringArray(forKey: acknowledgedMediaStorageKey) ?? []
+            let remaining = Array(Set(acknowledged).filter { map[$0] != nil }.prefix(Self.maxPendingPeerMedia))
+            if remaining != acknowledged {
+                defaults.set(remaining, forKey: acknowledgedMediaStorageKey)
             }
         }
         if pendingMediaCount != map.count { pendingMediaCount = map.count }

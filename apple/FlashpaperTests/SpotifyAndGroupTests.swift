@@ -963,6 +963,22 @@ struct ProximityPairingTests {
         vc.renderPhone(.failed("Try again"))
         #expect(vc.actionButton.configuration?.title == "Try Again")
     }
+
+    @Test("Pairing cleanup recognizes dismissal by a parent controller")
+    @MainActor
+    func parentDismissalStopsPairing() {
+        final class DismissingParent: UIViewController {
+            override var isBeingDismissed: Bool { true }
+        }
+        let parent = DismissingParent()
+        let child = ProximityPairingViewController()
+        parent.addChild(child)
+        #expect(ProximityPairingViewController.isDismissing(child))
+        let presenter = UIViewController()
+        let other = ProximityPairingViewController()
+        presenter.addChild(other)
+        #expect(!ProximityPairingViewController.isDismissing(other))
+    }
 }
 
 @Suite("Server Message Flush & Retention", .timeLimit(.minutes(2)))
