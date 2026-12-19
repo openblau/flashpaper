@@ -327,7 +327,7 @@ final class CameraViewController: UIViewController {
         return item
     }()
 
-    private lazy var statusToastLabel: UILabel = {
+    private(set) lazy var statusToastLabel: UILabel = {
         let l = UILabel()
         l.translatesAutoresizingMaskIntoConstraints = false
         l.font = UIFont.preferredFont(forTextStyle: .footnote)

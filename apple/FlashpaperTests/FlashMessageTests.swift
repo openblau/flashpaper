@@ -88,6 +88,70 @@ struct FlashMessageTests {
         #expect(!FlashCamera.shouldReconfigure(authorization: .authorized, configured: true))
     }
 
+    @Test func activeCameraReconfiguresWhenPermissionChanges() async throws {
+        let camera = FlashCamera()
+        camera.frame = CGRect(x: 0, y: 0, width: 404, height: 330)
+        var status = AVAuthorizationStatus.denied
+        camera.videoAuthorization = { status }
+        camera.hasVideoDevice = { true }
+        defer { camera.stop() }
+        camera.start()
+        #expect(camera.isStarted && !camera.configured)
+        #expect(flashLabelTexts(in: camera).contains { $0.hasPrefix("Allow Flashpaper to use the camera") })
+        #expect(camera.descendant(UIButton.self, label: "Starting Camera…") == nil)
+        status = .authorized
+        // Messages calls start() again on reactivation without stopping first.
+        camera.start()
+        #expect(camera.isStarted && camera.configured)
+        try await flashEventually { camera.descendant(UIButton.self, label: "Starting Camera…")?.isHidden == false }
+        #expect(!flashLabelTexts(in: camera).contains { $0.hasPrefix("Allow Flashpaper to use the camera") })
+    }
+
+    @Test func permissionAnswerAppliesAfterMessagesRestartsTheCamera() async throws {
+        let camera = FlashCamera()
+        camera.frame = CGRect(x: 0, y: 0, width: 404, height: 330)
+        var status = AVAuthorizationStatus.notDetermined
+        var answer: CheckedContinuation<Bool, Never>?
+        camera.videoAuthorization = { status }
+        camera.hasVideoDevice = { true }
+        camera.requestAccess = { await withCheckedContinuation { answer = $0 } }
+        defer { camera.stop() }
+        camera.start()
+        let enable = try #require(camera.descendant(UIButton.self, label: "Enable Camera"))
+        enable.sendActions(for: .touchUpInside)
+        try await flashEventually { answer != nil }
+        // Messages reactivates the extension while the permission prompt is open.
+        camera.start()
+        #expect(camera.isStarted && !camera.configured)
+        status = .authorized
+        answer?.resume(returning: true)
+        try await flashEventually { camera.configured }
+        #expect(camera.isStarted)
+    }
+
+    @Test func flashCameraRecoversAMissingPhotoProcessingCallbackOnce() async throws {
+        let camera = FlashCamera()
+        var errors: [String] = []
+        var captures = 0
+        camera.onError = { errors.append($0) }
+        camera.onCapture = { _ in captures += 1 }
+        camera.photoID = 41
+        camera.photoCaptureFinished(41)
+        try await flashEventually { !errors.isEmpty }
+        #expect(errors == ["Couldn’t take this photo. Try again."])
+        #expect(camera.photoID == nil)
+
+        errors.removeAll()
+        camera.photoID = 42
+        let photo = makeSolidImage(size: CGSize(width: 240, height: 320), color: .systemRed)
+        camera.photoProcessed(42, data: try #require(photo.jpegData(compressionQuality: 0.8)))
+        camera.photoCaptureFinished(42)
+        try await flashEventually { captures == 1 }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(errors.isEmpty)
+        #expect(captures == 1)
+    }
+
     @Test func sizeControlFollowsMessagesAndNeverInsertsACapture() throws {
         let host = MessageHost()
         let camera = try host.openCamera()
@@ -401,19 +465,29 @@ struct FlashMessageTests {
         #expect(host.view.descendant(UIButton.self, label: "Add to message") == nil)
     }
 
-    @Test func viewerAndCameraPresentationRemainSerialized() throws {
+    @Test func viewerAndCameraPresentationRemainSerialized() async throws {
         let host = MessageHost()
         let camera = try host.openCamera()
+        #expect(camera.isStarted)
         let image = makeSolidImage(size: CGSize(width: 240, height: 320), color: .systemBlue)
         let message = FlashMessage.make(.photo(image))
         host.didSelect(message, conversation: host.chat)
         let viewer = try #require(host.view.descendant(FlashViewer.self))
+        #expect(!camera.isStarted)
         let expansions = host.expansions
         host.didBecomeActive(with: host.chat)
+        #expect(!camera.isStarted)
         #expect(host.view.descendant(FlashViewer.self) === viewer)
         #expect(host.expansions == expansions)
         #expect(camera.editor.watermark == nil)
         host.didSelect(message, conversation: host.chat)
+        #expect(host.view.descendant(FlashViewer.self) === viewer)
+        #expect(!camera.isStarted)
+        // A capture that lands behind the viewer is not inserted.
+        camera.onCapture?(.photo(makeSolidImage(size: CGSize(width: 240, height: 320), color: .systemRed)))
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(host.chat.drafts.withLock { $0.isEmpty })
+        #expect(!host.dismissed)
         #expect(host.view.descendant(FlashViewer.self) === viewer)
     }
 
@@ -535,6 +609,18 @@ struct FlashMessageTests {
         #expect(!FileManager.default.fileExists(atPath: url.path))
         #expect(FileManager.default.fileExists(atPath: other.path))
     }
+}
+
+private func flashLabelTexts(in view: UIView) -> [String] {
+    ((view as? UILabel)?.text.map { [$0] } ?? []) + view.subviews.flatMap(flashLabelTexts(in:))
+}
+
+private func flashEventually(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition(), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(condition())
 }
 
 nonisolated private final class TestConversation: MSConversation {
