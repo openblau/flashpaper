@@ -168,6 +168,18 @@ nonisolated struct PeerKeyRotate: Equatable, Sendable {
     }
 }
 
+@MainActor enum PeerHandoff {
+    static func run(
+        registerRoute: () async throws -> Void,
+        sendAcknowledgement: () async throws -> Void,
+        revokeOldRoute: () async throws -> Void
+    ) async throws {
+        try await registerRoute()
+        try await sendAcknowledgement()
+        try await revokeOldRoute()
+    }
+}
+
 nonisolated enum PushError: Error { case invalid, unavailable, rejected(Int) }
 
 @MainActor
@@ -280,14 +292,9 @@ final class PeerPush: NSObject, MessagingDelegate {
         guard status == 204 else { throw PushError.rejected(status) }
     }
 
-    /// Sends a silent background control packet (`FPK1`/`FPK2` key rotation). Falls back to
-    /// `action = "notify"` if the backend has not yet rolled out `action = "silent"` (HTTP 400).
+    /// Sends a background-only control packet (`FPK1`/`FPK2` key rotation).
     func postSilent(route: String, box: String) async throws {
-        do {
-            try await post(["action": "silent", "route": route, "box": box])
-        } catch PushError.rejected(400) {
-            try await post(["action": "notify", "route": route, "box": box])
-        }
+        try await post(["action": "silent", "route": route, "box": box])
     }
 
     /// Exchanges route ownership directly with Firebase peerPush for a single-use WebSocket ticket.
@@ -348,6 +355,9 @@ final class PeerPush: NSObject, MessagingDelegate {
     func revokeAllForKeyReset() async {
         PhoneMedia.shared.stop()
         registration?.cancel()
+        for slot in defaults.dictionaryRepresentation().keys where slot.hasPrefix("peer.rotate.ack.") {
+            defaults.removeObject(forKey: slot)
+        }
         for key in activeIdentities() {
             let ownerPub = key.publicKey.rawRepresentation
             for peer in deliveryPeers(key) {
@@ -553,6 +563,47 @@ final class PeerPush: NSObject, MessagingDelegate {
         log.info("Peer push route registered")
     }
 
+    private func savePendingHandoff(_ key: Curve25519.KeyAgreement.PrivateKey, oldPeer: Data, newPeer: Data, id: UUID) {
+        let slot = "peer.rotate.ack." + key.publicKey.rawRepresentation.pushBase64 + "." + oldPeer.pushBase64
+        defaults.set([newPeer.pushBase64, id.uuidString], forKey: slot)
+    }
+
+    private func completePendingHandoffs(token: String) async {
+        for key in activeIdentities() {
+            let prefix = "peer.rotate.ack." + key.publicKey.rawRepresentation.pushBase64 + "."
+            for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+                guard let parts = value as? [String], parts.count == 2,
+                      let oldPeer = Data(pushBase64: String(slot.dropFirst(prefix.count))),
+                      let newPeer = Data(pushBase64: parts[0]), let id = UUID(uuidString: parts[1]) else { continue }
+                do {
+                    let oldChannel = try PeerChannel(local: key, peer: oldPeer)
+                    if !deliveryPeers(key).contains(newPeer) {
+                        try await post(["action": "revoke", "route": oldChannel.incoming, "owner": oldChannel.owner])
+                        defaults.removeObject(forKey: slot)
+                        continue
+                    }
+                    let nextChannel = try PeerChannel(local: key, peer: newPeer)
+                    try await PeerHandoff.run(
+                        registerRoute: { try await self.registerChannel(nextChannel, token: token) },
+                        sendAcknowledgement: {
+                            let box = try nextChannel.sealBytes(PeerKeyRotate.encodeAck(oldPublicKey: oldPeer, id: id))
+                            try await self.postSilent(route: nextChannel.destination, box: box)
+                        },
+                        revokeOldRoute: {
+                            try await self.post(["action": "revoke", "route": oldChannel.incoming, "owner": oldChannel.owner])
+                        }
+                    )
+                    defaults.removeObject(forKey: slot)
+                    defaults.removeObject(forKey: stamp(token, oldChannel))
+                } catch is CancellationError {
+                    return
+                } catch {
+                    log.error("Peer key rotation acknowledgement deferred")
+                }
+            }
+        }
+    }
+
     func refresh() {
         PhoneMedia.shared.refresh()
         registration?.cancel()
@@ -590,6 +641,9 @@ final class PeerPush: NSObject, MessagingDelegate {
                     catch { log.error("Peer key rotation probe deferred") }
                 }
             }
+            guard !Task.isCancelled, self.token == token,
+                  identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
+            await completePendingHandoffs(token: token)
         }
     }
 
@@ -662,16 +716,10 @@ final class PeerPush: NSObject, MessagingDelegate {
                     let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
                     guard recordReplayID(rotate.id.uuidString, historyKey: history, now: Int64(now)) else { return .noData }
                     migrateRemotePeer(from: peer, to: rotate.newPublicKey, under: key)
-                    if let nextChannel = try? PeerChannel(local: key, peer: rotate.newPublicKey),
-                       let ackBytes = try? PeerKeyRotate.encodeAck(oldPublicKey: peer, id: rotate.id),
-                       let ackBox = try? nextChannel.sealBytes(ackBytes) {
-                        let fcmToken = self.token
-                        Task {
-                            if let fcmToken {
-                                try? await self.post(["action": "register", "token": fcmToken, "route": nextChannel.incoming, "owner": nextChannel.owner])
-                            }
-                            try? await self.postSilent(route: nextChannel.destination, box: ackBox)
-                            try? await self.post(["action": "revoke", "route": channel.incoming, "owner": channel.owner])
+                    if (try? PeerChannel(local: key, peer: rotate.newPublicKey)) != nil {
+                        savePendingHandoff(key, oldPeer: peer, newPeer: rotate.newPublicKey, id: rotate.id)
+                        if let fcmToken = self.token {
+                            Task { await self.completePendingHandoffs(token: fcmToken) }
                         }
                     }
                     log.info("Migrated paired peer to rotated key")

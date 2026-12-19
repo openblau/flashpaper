@@ -2,6 +2,7 @@ import { getApps, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
 import { onDocumentCreated } from "firebase-functions/v2/firestore";
+import { isInvalidTokenCode } from "./peer.js";
 
 export type PushRecordType = "Message" | "VideoEnvelope";
 export interface DeviceTokenRef { uid: string; tokenId: string; token: string }
@@ -24,13 +25,6 @@ export interface DispatchSilentPushParams {
   pruneTokens: (stale: DeviceTokenRef[]) => Promise<void>;
 }
 
-const INVALID_TOKEN_CODES = new Set([
-  "UNREGISTERED",
-  "INVALID_ARGUMENT",
-  "messaging/registration-token-not-registered",
-  "messaging/invalid-registration-token",
-]);
-
 const INBOX_SYNC_TTL_MS = 86_400_000;
 
 export async function dispatchSilentPushForRecord(params: DispatchSilentPushParams) {
@@ -52,7 +46,7 @@ export async function dispatchSilentPushForRecord(params: DispatchSilentPushPara
     res.responses.forEach((entry, idx) => {
       const device = chunk[idx];
       if (entry.success) deliveredCount += 1;
-      else if (device && entry.error?.code && INVALID_TOKEN_CODES.has(entry.error.code)) stale.push(device);
+      else if (device && isInvalidTokenCode(entry.error?.code)) stale.push(device);
     });
   }
   if (stale.length > 0) await params.pruneTokens(stale);
@@ -78,7 +72,14 @@ async function dispatchFromFirestore(groupId: string, recordType: PushRecordType
     },
     sendMulticast: (message) => messaging.sendEachForMulticast(message),
     pruneTokens: async (stale) => {
-      await Promise.allSettled(stale.map((d) => db.collection("users").doc(d.uid).collection("devices").doc(d.tokenId).delete()));
+      await Promise.allSettled(stale.map(async (d) => {
+        const ref = db.collection("users").doc(d.uid).collection("devices").doc(d.tokenId);
+        await db.runTransaction(async (tx) => {
+          const current = await tx.get(ref);
+          const token = String(current.get("fcmToken") || current.get("token") || current.id);
+          if (current.exists && token === d.token) tx.delete(ref);
+        });
+      }));
     },
   });
 }

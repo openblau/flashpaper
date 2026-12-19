@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { digest, MAX_PUSHES_PER_MINUTE, parseBody, parseRedeem, peerMessage, redeemTicket, streamSession, transition } from "../dist/peer.js";
+import { digest, isInvalidTokenCode, MAX_PUSHES_PER_MINUTE, parseBody, parseRedeem, parseStream, peerMessage, redeemTicket, streamSession, transition } from "../dist/peer.js";
 
 const route = digest("recipient");
 const owner = digest("private");
@@ -117,4 +117,44 @@ test("stream ticket redemption enforces format, expiry, and room validity", () =
   assert.throws(() => redeemTicket(undefined, now), { status: 403 });
   assert.throws(() => redeemTicket({ room, side: "a", expiresAt: new Date(now) }, now), { status: 403 });
   assert.throws(() => redeemTicket({ room: "bad", side: "a", expiresAt: new Date(now + 1000) }, now), { status: 403 });
+});
+
+test("stream requests validate every field before authentication and relay work", () => {
+  const input = { action: "stream", route, owner, peer: digest("peer") };
+  assert.deepEqual(parseStream(input), input);
+  for (const bad of [null, {}, { ...input, owner: "invalid" }, { ...input, peer: route },
+    { ...input, owner: route }, { ...input, extra: true }]) {
+    assert.throws(() => parseStream(bad), { status: 400 });
+    assert.throws(() => streamSession(bad, undefined, undefined, now), { status: 400 });
+  }
+});
+
+test("all delivery paths recognize the same permanent token failures", () => {
+  for (const code of ["UNREGISTERED", "INVALID_ARGUMENT", "messaging/registration-token-not-registered",
+    "messaging/invalid-registration-token"]) {
+    assert.equal(isInvalidTokenCode(code), true);
+  }
+  for (const code of [undefined, null, "messaging/internal-error", "messaging/third-party-auth-error"]) {
+    assert.equal(isInvalidTokenCode(code), false);
+  }
+});
+
+test("new stream tickets revalidate live routes while pre-upgrade tickets remain compatible", () => {
+  const room = digest("room");
+  const linked = {
+    room,
+    side: "a",
+    expiresAt: new Date(now + 1000),
+    routeId: digest(route),
+    peerId: digest("peer-route"),
+    ownerHash: digest(owner),
+  };
+  const incoming = transition(registration, undefined, now);
+  const outgoing = transition({ ...registration, route: digest("peer-route"), owner: digest("other") }, undefined, now);
+  assert.deepEqual(redeemTicket(linked, now, incoming, outgoing), { room, side: "a" });
+  assert.throws(() => redeemTicket(linked, now, undefined, outgoing), { status: 403 });
+  assert.throws(() => redeemTicket(linked, now, incoming, undefined), { status: 403 });
+  assert.throws(() => redeemTicket(linked, now, { ...incoming, ownerHash: digest("wrong") }, outgoing), { status: 403 });
+  assert.throws(() => redeemTicket(linked, now, { ...incoming, expiresAt: new Date(now) }, outgoing), { status: 403 });
+  assert.throws(() => redeemTicket({ ...linked, peerId: undefined }, now, incoming, outgoing), { status: 403 });
 });

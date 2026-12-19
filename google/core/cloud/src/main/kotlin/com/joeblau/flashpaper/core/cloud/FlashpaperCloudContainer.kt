@@ -15,6 +15,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -33,6 +35,8 @@ fun interface FcmDeviceTokenRegistrar {
         fcmToken: String,
         updatedAtEpochMs: Long,
     )
+
+    suspend fun unregisterDeviceToken(uid: String, deviceId: String) = Unit
 }
 
 /**
@@ -55,6 +59,7 @@ class FlashpaperCloudContainer(
 ) {
     private val appContext: Context = context.applicationContext
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pushIdentityMutex = Mutex()
     private val dataStore: DataStore<Preferences> = FlashpaperCloudDataStore.get(appContext)
     private val rootDir: File = appContext.filesDir
     private val cloudHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -228,6 +233,7 @@ class FlashpaperCloudContainer(
 
     init {
         authRepository.accountDeletionHandler = { deleteAccount() }
+        authRepository.accountIdentityChangeHandler = { retirePushRoutesForIdentityChange() }
         CloudPushBridge.register(pushDelegate)
 
         scope.launch(Dispatchers.IO) {
@@ -271,36 +277,66 @@ class FlashpaperCloudContainer(
         if (trimmedToken.isEmpty()) {
             return@withContext Result.failure(CloudSyncError.ValidationError("FCM token must not be blank."))
         }
-        val uid = authRepository.currentUidOrNull()
-            ?: return@withContext Result.failure(CloudSyncError.AccountUnavailable())
-        val deviceId = fcmDeviceDocumentId(trimmedToken)
-        val now = clockMs()
-        runCatching {
-            val overrideRegistrar = fcmTokenRegistrar
-            if (overrideRegistrar != null) {
-                overrideRegistrar.registerDeviceToken(
-                    uid = uid,
-                    deviceId = deviceId,
-                    fcmToken = trimmedToken,
-                    updatedAtEpochMs = now,
-                )
-            } else if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
-                val payload = hashMapOf<String, Any>(
-                    "deviceId" to deviceId,
-                    "uid" to uid,
-                    "fcmToken" to trimmedToken,
-                    "platform" to "android",
-                    "updatedAtEpochMs" to now,
-                )
-                FirebaseFirestore.getInstance()
-                    .collection(CloudSchema.COLLECTION_USERS)
-                    .document(uid)
-                    .collection(CloudSchema.SUBCOLLECTION_DEVICES)
-                    .document(deviceId)
-                    .set(payload, SetOptions.merge())
-                    .await()
+        pushIdentityMutex.withLock {
+            val uid = authRepository.currentUidOrNull()
+                ?: return@withContext Result.failure(CloudSyncError.AccountUnavailable())
+            val deviceId = fcmDeviceDocumentId(trimmedToken)
+            val now = clockMs()
+            runCatching {
+                writeFcmDeviceToken(uid, deviceId, trimmedToken, now)
+                if (authRepository.currentUidOrNull() != uid) {
+                    runCatching { deleteFcmDeviceToken(uid, deviceId) }
+                    throw CloudSyncError.AccountUnavailable()
+                }
+                deviceId
             }
-            deviceId
+        }
+    }
+
+    private suspend fun writeFcmDeviceToken(uid: String, deviceId: String, token: String, now: Long) {
+        val overrideRegistrar = fcmTokenRegistrar
+        if (overrideRegistrar != null) {
+            overrideRegistrar.registerDeviceToken(uid, deviceId, token, now)
+        } else if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
+            val payload = hashMapOf<String, Any>(
+                "deviceId" to deviceId,
+                "uid" to uid,
+                "fcmToken" to token,
+                "platform" to "android",
+                "updatedAtEpochMs" to now,
+            )
+            FirebaseFirestore.getInstance()
+                .collection(CloudSchema.COLLECTION_USERS)
+                .document(uid)
+                .collection(CloudSchema.SUBCOLLECTION_DEVICES)
+                .document(deviceId)
+                .set(payload, SetOptions.merge())
+                .await()
+        }
+    }
+
+    private suspend fun deleteFcmDeviceToken(uid: String, deviceId: String) {
+        val overrideRegistrar = fcmTokenRegistrar
+        if (overrideRegistrar != null) {
+            overrideRegistrar.unregisterDeviceToken(uid, deviceId)
+        } else if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
+            FirebaseFirestore.getInstance()
+                .collection(CloudSchema.COLLECTION_USERS)
+                .document(uid)
+                .collection(CloudSchema.SUBCOLLECTION_DEVICES)
+                .document(deviceId)
+                .delete()
+                .await()
+        }
+    }
+
+    private suspend fun retirePushRoutesForIdentityChange() = pushIdentityMutex.withLock {
+        val uid = authRepository.currentUidOrNull() ?: return@withLock
+        runCatching { peerPush.revokeAllForIdentityChange() }
+        val token = CloudPushBridge.latestFcmToken
+            ?: CloudPushBridge.fetchCurrentTokenIfConfigured(appContext)
+        if (!token.isNullOrBlank()) {
+            runCatching { deleteFcmDeviceToken(uid, fcmDeviceDocumentId(token)) }
         }
     }
 

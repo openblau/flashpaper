@@ -6,7 +6,7 @@ import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
 import {
-  digest, key, parseBody, parseRedeem, peerMessage, redeemTicket,
+  digest, isInvalidTokenCode, parseBody, parseRedeem, parseStream, peerMessage, redeemTicket,
   Rejected, STREAM_TICKET_TTL_MS, streamSession, transition,
 } from "./peer.js";
 import type { Route, StreamTicket } from "./peer.js";
@@ -50,47 +50,67 @@ export const peerPush = onRequest({
         const snap = await tx.get(ref);
         const data = snap.data();
         if (!data) throw new Rejected(403);
-        tx.delete(ref);
         const record: StreamTicket = {
           room: String(data.room ?? ""),
           side: data.side,
           expiresAt: data.expiresAt.toDate(),
+          routeId: data.routeId === undefined ? undefined : String(data.routeId),
+          peerId: data.peerId === undefined ? undefined : String(data.peerId),
+          ownerHash: data.ownerHash === undefined ? undefined : String(data.ownerHash),
         };
-        return redeemTicket(record, now);
+        let incoming: Route | undefined;
+        let outgoing: Route | undefined;
+        if (record.routeId && record.peerId) {
+          const routes = db.collection("pushRoutes");
+          const docs = await Promise.all([tx.get(routes.doc(record.routeId)), tx.get(routes.doc(record.peerId))]);
+          [incoming, outgoing] = docs.map(doc => {
+            const route = doc.data();
+            return route ? { ...route, expiresAt: route.expiresAt.toDate() } as Route : undefined;
+          });
+        }
+        tx.delete(ref);
+        return redeemTicket(record, now, incoming, outgoing);
       });
       res.status(200).json(session);
       return;
     }
+    const body = req.body?.action === "stream" ? parseStream(req.body) : parseBody(req.body);
     const caller = await authenticate(req.get("X-Firebase-AppCheck"), req.get("Authorization"));
-    const stream = req.body?.action === "stream";
-    if (stream && (!key(req.body.route) || !key(req.body.peer))) throw new Rejected(400);
-    // No message documents. Per-caller counters are separate from the private token directory.
+    // No message documents. Caller and stable route counters are separate from private tokens.
     const bucket = db.collection("pushLimits").doc(digest(caller));
+    const routeBucket = db.collection("pushRouteLimits").doc(digest(body.route));
     const minute = Math.floor(now / 60000);
     await db.runTransaction(async tx => {
-      const limit = (await tx.get(bucket)).data();
-      const count = limit?.minute === minute ? limit.count + 1 : 1;
-      if (count > 90) throw new Rejected(429);
-      tx.set(bucket, { minute, count, expiresAt: new Date(now + 3600_000) });
+      const [limit, routeLimit] = await Promise.all([tx.get(bucket), tx.get(routeBucket)]);
+      const limitData = limit.data();
+      const routeLimitData = routeLimit.data();
+      const count = limitData?.minute === minute ? limitData.count + 1 : 1;
+      const routeCount = routeLimitData?.minute === minute ? routeLimitData.count + 1 : 1;
+      if (count > 90 || routeCount > 90) throw new Rejected(429);
+      const expiresAt = new Date(now + 3600_000);
+      tx.set(bucket, { minute, count, expiresAt });
+      tx.set(routeBucket, { minute, count: routeCount, expiresAt });
     });
-    if (stream) {
+    if (body.action === "stream") {
       const routes = db.collection("pushRoutes");
-      const docs = await db.getAll(routes.doc(digest(req.body.route)), routes.doc(digest(req.body.peer)));
+      const docs = await db.getAll(routes.doc(digest(body.route)), routes.doc(digest(body.peer)));
       const [incoming, outgoing] = docs.map(doc => {
         const data = doc.data();
         return data ? { ...data, expiresAt: data.expiresAt.toDate() } as Route : undefined;
       });
-      const session = streamSession(req.body, incoming, outgoing, now);
+      const session = streamSession(body, incoming, outgoing, now);
       const ticket = randomBytes(32).toString("base64url");
       await db.collection("streamTickets").doc(digest(ticket)).set({
         room: session.room,
         side: session.side,
+        routeId: digest(body.route),
+        peerId: digest(body.peer),
+        ownerHash: digest(body.owner),
         expiresAt: new Date(now + STREAM_TICKET_TTL_MS),
       });
       res.status(200).json({ ticket });
       return;
     }
-    const body = parseBody(req.body);
     const ref = db.collection("pushRoutes").doc(digest(body.route));
     if (body.action === "register") {
       // Reject arbitrary strings before allocating a long-lived routing record.
@@ -108,7 +128,7 @@ export const peerPush = onRequest({
       try {
         await getMessaging().send(peerMessage(body, route.token, now));
       } catch (error) {
-        if ((error as { code?: string }).code === "messaging/registration-token-not-registered") {
+        if (isInvalidTokenCode((error as { code?: string }).code)) {
           await db.runTransaction(async tx => {
             const current = (await tx.get(ref)).data();
             if (current?.token === route.token) tx.delete(ref);

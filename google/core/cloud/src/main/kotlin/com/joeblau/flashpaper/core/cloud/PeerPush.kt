@@ -164,6 +164,16 @@ internal data class PeerKeyRotate(
     }
 }
 
+internal suspend fun runPeerHandoff(
+    registerRoute: suspend () -> Unit,
+    sendAcknowledgement: suspend () -> Unit,
+    revokeOldRoute: suspend () -> Unit,
+) {
+    registerRoute()
+    sendAcknowledgement()
+    revokeOldRoute()
+}
+
 /** Keep the HKDF labels, recipient salt and ChaChaPoly combined format in sync with PeerPush.swift. */
 internal class PeerChannel(local: AgreementKeyPair, peer: ByteArray) {
     val incoming: String
@@ -700,20 +710,13 @@ class PeerPush internal constructor(
         check(statusCode == 204) { "Push unavailable (HTTP $statusCode)" }
     }
 
-    /**
-     * Sends a silent background control packet (`FPK1`/`FPK2` key rotation). Falls back to
-     * `action = "notify"` if the backend has not yet rolled out `action = "silent"` (HTTP 400).
-     */
+    /** Sends a background-only control packet (`FPK1`/`FPK2` key rotation). */
     private suspend fun postSilent(user: String, route: String, box: String) {
         val (statusCode, _) = postForResponse(
             user,
             mapOf("action" to "silent", "route" to route, "box" to box),
         )
         if (statusCode == 204) return
-        if (statusCode == 400) {
-            post(user, mapOf("action" to "notify", "route" to route, "box" to box))
-            return
-        }
         if (statusCode == 502) throw com.joeblau.flashpaper.core.model.ApplePushUnavailable()
         check(false) { "Silent push unavailable (HTTP $statusCode)" }
     }
@@ -736,6 +739,59 @@ class PeerPush internal constructor(
 
     fun mediaForeground(active: Boolean) = media.foreground(active)
 
+    private suspend fun registerChannel(user: String, token: String, channel: PeerChannel) {
+        val stamp = "registered." + (token + channel.incoming).fingerprint()
+        val now = System.currentTimeMillis()
+        if (prefs.getLong(stamp, 0) > now - 86400000) return
+        post(user, mapOf("action" to "register", "token" to token, "route" to channel.incoming, "owner" to channel.owner))
+        prefs.edit().putLong(stamp, now).apply()
+        FirebaseRuntime.safeLogInfo("PeerPush", "Peer push route registered")
+    }
+
+    private fun savePendingHandoff(key: AgreementKeyPair, oldPeer: ByteArray, newPeer: ByteArray, id: UUID) {
+        val slot = "rotate.ack." + key.publicKey.web64() + "." + oldPeer.web64()
+        check(prefs.edit().putString(slot, newPeer.web64() + " " + id.toString()).commit())
+    }
+
+    private suspend fun completePendingHandoffs(user: String, token: String) {
+        for (key in activeIdentities(user)) {
+            val prefix = "rotate.ack." + key.publicKey.web64() + "."
+            for ((slot, value) in prefs.all) {
+                if (!slot.startsWith(prefix) || value !is String) continue
+                try {
+                    val oldPeer = Base64.getUrlDecoder().decode(slot.removePrefix(prefix))
+                    val parts = value.split(" ")
+                    require(parts.size == 2)
+                    val newPeer = Base64.getUrlDecoder().decode(parts[0])
+                    val id = UUID.fromString(parts[1])
+                    val oldChannel = PeerChannel(key, oldPeer)
+                    if (deliveryPeers(key).none { it.contentEquals(newPeer) }) {
+                        post(user, mapOf("action" to "revoke", "route" to oldChannel.incoming, "owner" to oldChannel.owner))
+                        prefs.edit().remove(slot).apply()
+                        continue
+                    }
+                    val nextChannel = PeerChannel(key, newPeer)
+                    runPeerHandoff(
+                        registerRoute = { registerChannel(user, token, nextChannel) },
+                        sendAcknowledgement = {
+                            val box = nextChannel.sealBytes(PeerKeyRotate.encodeAck(oldPeer, id))
+                            postSilent(user, nextChannel.destination, box)
+                        },
+                        revokeOldRoute = {
+                            post(user, mapOf("action" to "revoke", "route" to oldChannel.incoming, "owner" to oldChannel.owner))
+                        },
+                    )
+                    prefs.edit().remove(slot)
+                        .remove("registered." + (token + oldChannel.incoming).fingerprint()).apply()
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    FirebaseRuntime.safeLogWarn("PeerPush", "Peer key rotation acknowledgement deferred")
+                }
+            }
+        }
+    }
+
     override suspend fun refresh() = withContext(Dispatchers.IO) {
         membershipsCache = null
         groupChanges.update { it + 1 }
@@ -746,20 +802,11 @@ class PeerPush internal constructor(
             val current = local(user) ?: return@withLock
             val legacy = legacyLocal(user)
 
-            suspend fun registerChannel(channel: PeerChannel) {
-                val stamp = "registered." + (token + channel.incoming).fingerprint()
-                val now = System.currentTimeMillis()
-                if (prefs.getLong(stamp, 0) > now - 86400000) return
-                post(user, mapOf("action" to "register", "token" to token, "route" to channel.incoming, "owner" to channel.owner))
-                prefs.edit().putLong(stamp, now).apply()
-                FirebaseRuntime.safeLogInfo("PeerPush", "Peer push route registered")
-            }
-
             // 1. Register routes for all peers under the active key.
             for (peer in deliveryPeers(current)) {
                 if (user != uid() || token != CloudPushBridge.latestFcmToken) break
                 try {
-                    registerChannel(PeerChannel(current, peer))
+                    registerChannel(user, token, PeerChannel(current, peer))
                 } catch (cancel: kotlinx.coroutines.CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
@@ -774,9 +821,9 @@ class PeerPush internal constructor(
                     try {
                         val oldChannel = PeerChannel(legacy, peer)
                         val nextChannel = PeerChannel(current, peer)
-                        registerChannel(oldChannel)
+                        registerChannel(user, token, oldChannel)
                         // Pre-register incoming v2 route so the peer's FPK2 ack lands immediately.
-                        registerChannel(nextChannel)
+                        registerChannel(user, token, nextChannel)
                         val sentKey = "rotate.sent." + peer.web64()
                         val now = System.currentTimeMillis()
                         if (prefs.getLong(sentKey, 0L) < now - 21_600_000L) {
@@ -791,6 +838,9 @@ class PeerPush internal constructor(
                         FirebaseRuntime.safeLogWarn("PeerPush", "Peer key rotation probe deferred")
                     }
                 }
+            }
+            if (user == uid() && token == CloudPushBridge.latestFcmToken) {
+                completePendingHandoffs(user, token)
             }
         }
     }
@@ -1001,6 +1051,40 @@ class PeerPush internal constructor(
         }
     }
 
+    /** Revokes remote routes on sign-out while preserving this account's local pairings and memberships. */
+    suspend fun revokeAllForIdentityChange() = withContext(Dispatchers.IO) {
+        val user = uid() ?: return@withContext
+        val identities = activeIdentities(user)
+        if (identities.isEmpty()) return@withContext
+        media.stop()
+        val routesToRevoke = mutableListOf<Pair<String, String>>()
+        synchronized(this@PeerPush) {
+            val changes = prefs.edit()
+            for (key in identities) {
+                for (peer in deliveryPeers(key)) {
+                    runCatching { PeerChannel(key, peer) }.getOrNull()?.let { ch ->
+                        routesToRevoke.add(ch.incoming to ch.owner)
+                    }
+                }
+                val invitePrefix = linkPrefix(key.publicKey)
+                for ((slot, value) in prefs.all) {
+                    if (slot.startsWith(invitePrefix) && value is String) {
+                        val cred = value.substringAfter(' ', "")
+                        if (cred.isNotEmpty()) routesToRevoke.add(slot.removePrefix(invitePrefix) to cred)
+                    }
+                }
+            }
+            for (slot in prefs.all.keys) {
+                if (slot.startsWith("registered.") || slot.startsWith("rotate.ack.")) changes.remove(slot)
+            }
+            changes.apply()
+            membershipsCache = null
+        }
+        for ((route, ownerCred) in routesToRevoke) {
+            runCatching { post(user, mapOf("action" to "revoke", "route" to route, "owner" to ownerCred)) }
+        }
+    }
+
     /** Revokes all registered peer push and link routes before resetting or deleting device keys. */
     suspend fun revokeAllForKeyReset() = withContext(Dispatchers.IO) {
         val user = uid() ?: return@withContext
@@ -1031,7 +1115,8 @@ class PeerPush internal constructor(
                 }
             }
             for (slot in prefs.all.keys) {
-                if (slot.startsWith("registered.") || slot.startsWith("received.") || slot.startsWith("rotate.sent.")) {
+                if (slot.startsWith("registered.") || slot.startsWith("received.") ||
+                    slot.startsWith("rotate.sent.") || slot.startsWith("rotate.ack.")) {
                     changes.remove(slot)
                 }
             }
@@ -1307,20 +1392,13 @@ class PeerPush internal constructor(
                     if (uid() != user) return PeerPushReceiveResult()
                     if (!recordReplayId(rotate.id.toString(), history, now)) return PeerPushReceiveResult()
                     migrateRemotePeer(oldPeer = peer, newPeer = rotate.newPublicKey, localKey = key)
-                    val nextChannel = runCatching { PeerChannel(key, rotate.newPublicKey) }.getOrNull()
-                    val ackBox = nextChannel?.let {
-                        runCatching { it.sealBytes(PeerKeyRotate.encodeAck(peer, rotate.id)) }.getOrNull()
-                    }
-                    val fcmToken = CloudPushBridge.latestFcmToken
-                    if (nextChannel != null && ackBox != null) {
-                        scope.launch(Dispatchers.IO) {
-                            if (fcmToken != null) {
-                                runCatching {
-                                    post(user, mapOf("action" to "register", "token" to fcmToken, "route" to nextChannel.incoming, "owner" to nextChannel.owner))
-                                }
+                    if (runCatching { PeerChannel(key, rotate.newPublicKey) }.isSuccess) {
+                        savePendingHandoff(key, peer, rotate.newPublicKey, rotate.id)
+                        val fcmToken = CloudPushBridge.latestFcmToken
+                        if (fcmToken != null) {
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { completePendingHandoffs(user, fcmToken) }
                             }
-                            runCatching { postSilent(user, nextChannel.destination, ackBox) }
-                            runCatching { post(user, mapOf("action" to "revoke", "route" to channel.incoming, "owner" to channel.owner)) }
                         }
                     }
                     FirebaseRuntime.safeLogInfo("PeerPush", "Migrated paired peer to rotated key")

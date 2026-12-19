@@ -5,6 +5,7 @@ import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -144,6 +145,35 @@ class PeerPushTest {
         assertTrue(runCatching { MediaFrame.decode(f.copy(offset = 1).encode(byteArrayOf(2, 3)), now) }.isFailure)
         box[10] = (box[10].toInt() xor 1).toByte()
         assertTrue(runCatching { PublicKeyCryptography.openSymmetric(box, channel.mediaReceive) }.isFailure)
+    }
+
+    @Test fun handoffAcknowledgesBeforeRevocationAndStopsAfterFailure() = runBlocking {
+        val events = mutableListOf<String>()
+        runPeerHandoff(
+            registerRoute = { events += "register" },
+            sendAcknowledgement = { events += "acknowledge" },
+            revokeOldRoute = { events += "revoke" },
+        )
+        assertEquals(listOf("register", "acknowledge", "revoke"), events)
+
+        for (failedStep in 1..2) {
+            events.clear()
+            val result = runCatching {
+                runPeerHandoff(
+                    registerRoute = {
+                        events += "register"
+                        if (failedStep == 1) throw java.io.IOException("synthetic registration failure")
+                    },
+                    sendAcknowledgement = {
+                        events += "acknowledge"
+                        if (failedStep == 2) throw java.io.IOException("synthetic acknowledgement failure")
+                    },
+                    revokeOldRoute = { events += "revoke" },
+                )
+            }
+            assertTrue(result.isFailure)
+            assertEquals(if (failedStep == 1) listOf("register") else listOf("register", "acknowledge"), events)
+        }
     }
 
     @Test fun compatibleWithAppleAndIndependentCryptoFixture() {

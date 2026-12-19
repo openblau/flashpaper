@@ -129,6 +129,11 @@ internal class PhoneMedia(
         } else refresh()
     }
 
+    @Synchronized fun stop() {
+        sessions.values.forEach { it.cancel() }
+        sessions.clear()
+    }
+
     fun refresh() {
         scope.launch(Dispatchers.IO) {
             val user = uid()

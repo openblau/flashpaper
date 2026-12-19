@@ -22,6 +22,17 @@ export function key(value: unknown): value is string {
     && Buffer.from(value, "base64url").toString("base64url") === value;
 }
 
+const INVALID_TOKEN_CODES = new Set([
+  "UNREGISTERED",
+  "INVALID_ARGUMENT",
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-registration-token",
+]);
+
+export function isInvalidTokenCode(code: unknown): boolean {
+  return typeof code === "string" && INVALID_TOKEN_CODES.has(code);
+}
+
 export function parseBody(input: unknown): RequestBody {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Rejected(400);
   const { action, route, owner, token, box } = input as Record<string, unknown>;
@@ -39,18 +50,34 @@ export function parseBody(input: unknown): RequestBody {
   throw new Rejected(400);
 }
 
+export interface StreamRequest {
+  action: "stream";
+  route: string;
+  owner: string;
+  peer: string;
+}
+
 export interface StreamTicket {
   room: string;
   side: "a" | "b";
   expiresAt: Date;
+  routeId?: string;
+  peerId?: string;
+  ownerHash?: string;
 }
 
 export const STREAM_TICKET_TTL_MS = 60_000;
 
-export function streamSession(input: unknown, incoming: Route | undefined, outgoing: Route | undefined, now: number) {
+export function parseStream(input: unknown): StreamRequest {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Rejected(400);
   const { action, route, owner, peer } = input as Record<string, unknown>;
-  if (action !== "stream" || Object.keys(input as object).length !== 4 ||
-      !key(route) || !key(peer) || peer === route || !key(owner)) throw new Rejected(400);
+  if (action !== "stream" || Object.keys(input).length !== 4 ||
+      !key(route) || !key(peer) || peer === route || !key(owner) || owner === route || owner === peer) throw new Rejected(400);
+  return { action, route, owner, peer };
+}
+
+export function streamSession(input: unknown, incoming: Route | undefined, outgoing: Route | undefined, now: number) {
+  const { route, owner, peer } = parseStream(input);
   if (!incoming || !outgoing || incoming.expiresAt.getTime() <= now || outgoing.expiresAt.getTime() <= now ||
       incoming.ownerHash !== digest(owner)) throw new Rejected(403);
   return { room: digest("live/v1/" + [route, peer].sort().join("/")), side: (route < peer ? "a" : "b") as "a" | "b" };
@@ -63,9 +90,18 @@ export function parseRedeem(input: unknown): string {
   return ticket;
 }
 
-export function redeemTicket(record: StreamTicket | undefined, now: number): { room: string; side: "a" | "b" } {
+export function redeemTicket(
+  record: StreamTicket | undefined,
+  now: number,
+  incoming?: Route,
+  outgoing?: Route,
+): { room: string; side: "a" | "b" } {
   if (!record || record.expiresAt.getTime() <= now || !key(record.room) ||
       (record.side !== "a" && record.side !== "b")) throw new Rejected(403);
+  const linked = record.routeId !== undefined || record.peerId !== undefined || record.ownerHash !== undefined;
+  if (linked && (!key(record.routeId) || !key(record.peerId) || !key(record.ownerHash) ||
+      !incoming || !outgoing || incoming.expiresAt.getTime() <= now || outgoing.expiresAt.getTime() <= now ||
+      incoming.ownerHash !== record.ownerHash)) throw new Rejected(403);
   return { room: record.room, side: record.side };
 }
 

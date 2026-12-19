@@ -1402,18 +1402,27 @@ class CloudSyncAndFlushTest {
     @Test
     fun directFcmDeviceTokenRegistrationHashesTokenAndFormatsNotifications() = runBlocking {
         val recorded = mutableListOf<RecordedFcmDevice>()
+        val revoked = mutableListOf<String>()
         val fixedNow = 1_750_000_000_000L
+        CloudPushBridge.recordToken("fcm-token-abc")
         val container = FlashpaperCloudContainer(
             context = RuntimeEnvironment.getApplication(),
             secretKeyStore = InMemorySecretKeyStore(),
-            fcmTokenRegistrar = FcmDeviceTokenRegistrar { uid, deviceId, fcmToken, updatedAtEpochMs ->
-                recorded.add(RecordedFcmDevice(uid, deviceId, fcmToken, updatedAtEpochMs))
+            fcmTokenRegistrar = object : FcmDeviceTokenRegistrar {
+                override suspend fun registerDeviceToken(uid: String, deviceId: String, fcmToken: String, updatedAtEpochMs: Long) {
+                    recorded.add(RecordedFcmDevice(uid, deviceId, fcmToken, updatedAtEpochMs))
+                }
+
+                override suspend fun unregisterDeviceToken(uid: String, deviceId: String) {
+                    revoked.add("$uid/$deviceId")
+                }
             },
             clockMs = { fixedNow },
         )
         try {
             // Ensure deterministic signed-out baseline before testing auth guard.
             container.authRepository.signOut()
+            revoked.clear()
 
             val expectedDeviceId = FlashpaperCloudContainer.fcmDeviceDocumentId("fcm-token-abc")
             assertEquals(expectedDeviceId, FlashpaperCloudContainer.fcmDeviceDocumentId("  fcm-token-abc  "))
@@ -1461,6 +1470,10 @@ class CloudSyncAndFlushTest {
                 "3 New Taps",
                 NotificationHelper.formatInboxSummaryTitle(listOf("Photo from A", "Video from B", "Photo from C")),
             )
+
+            container.authRepository.signOut()
+            assertEquals(listOf("${user.uid}/$expectedDeviceId"), revoked)
+            assertEquals(1, recorded.size)
         } finally {
             container.authRepository.signOut()
             container.close()
