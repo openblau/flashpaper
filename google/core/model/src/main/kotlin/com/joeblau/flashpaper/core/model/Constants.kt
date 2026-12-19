@@ -5,6 +5,8 @@ object Constants {
     const val INVITE_HOST = "flashpaper.app"
     const val INVITE_PATH_PREFIX = "/invite/"
     const val FLASH_LINK_PATH_PREFIX = "/flash/"
+    const val MAX_CLOUD_NAME_LENGTH = 120
+    const val INVITE_LIFETIME_MS = 86_400_000L
     const val SPOTIFY_CALLBACK_SCHEME = "com.joeblau.flashpaper.spotify"
     const val SPOTIFY_CALLBACK_URI = "com.joeblau.flashpaper.spotify://callback"
 

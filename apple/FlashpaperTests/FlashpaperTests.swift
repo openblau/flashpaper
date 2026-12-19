@@ -876,6 +876,11 @@ struct ProfileSetupTests {
             #expect(ProfileName.usable(name) == nil)
         }
         #expect(ProfileName.usable("  Jo 🌍\n") == "Jo 🌍")
+        let longest = String(repeating: "a", count: 120)
+        #expect(ProfileName.usable(longest) == longest)
+        #expect(ProfileName.usable(longest + "x") == nil)
+        #expect(ProfileName.usable(String(repeating: "🌍", count: 60)) != nil)
+        #expect(ProfileName.usable(String(repeating: "🌍", count: 61)) == nil)
     }
 
     @Test("Profile photos use a centered, square thumbnail that fits in photo metadata")

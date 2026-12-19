@@ -340,6 +340,7 @@ nonisolated enum ProfileName {
 
     static func usable(_ name: String?) -> String? {
         guard let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
+              trimmed.utf16.count <= 120,
               ![placeholder, "iPhone", "iPad"].contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame })
         else { return nil }
         return trimmed

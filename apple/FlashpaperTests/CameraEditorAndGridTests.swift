@@ -386,6 +386,40 @@ struct GroupInvitationTests {
         #expect(!GroupInvitationInbox.shouldRetry(CKError(.unknownItem)))
         #expect(!GroupInvitationInbox.shouldRetry(CKError(.permissionFailure)))
     }
+
+    @Test("Group names share cloud limits and deletion keeps only dependent media")
+    func groupNameAndDeletionPlan() {
+        let longest = String(repeating: "a", count: 120)
+        #expect(GroupName.usable(longest) == longest)
+        #expect(GroupName.usable(longest + "x") == nil)
+        #expect(GroupName.usable(String(repeating: "🌍", count: 60)) != nil)
+        #expect(GroupName.usable(String(repeating: "🌍", count: 61)) == nil)
+        #expect(GroupName.usable(" \n") == nil)
+
+        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+        let group = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "group", zoneID: zone))
+        let otherGroup = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "other", zoneID: zone))
+        let envelope = CKRecord(recordType: .videoEnvelope, recordID: CKRecord.ID(recordName: "video", zoneID: zone))
+        envelope.setParent(group)
+        let movie = CKRecord(recordType: .message, recordID: CKRecord.ID(
+            recordName: MessageRoutingHelper.legacyMoviePrefix + "legacy", zoneID: zone
+        ))
+        movie.setParent(group)
+        let receipt = CKRecord(recordType: .videoReceipt, recordID: CKRecord.ID(recordName: "receipt", zoneID: zone))
+        receipt.setParent(envelope)
+        receipt[MessageKey.videoReference] = CKRecord.Reference(recordID: envelope.recordID, action: .deleteSelf)
+        let unrelatedMovie = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "unrelated", zoneID: zone))
+        unrelatedMovie.setParent(otherGroup)
+        let orphan = CKRecord(recordType: .videoReceipt, recordID: CKRecord.ID(recordName: "orphan", zoneID: zone))
+        orphan[MessageKey.videoReference] = CKRecord.Reference(recordID: CKRecord.ID(recordName: "missing", zoneID: zone), action: .deleteSelf)
+
+        let plan = CKContainer.groupChildDeletionPlan(
+            records: [unrelatedMovie, orphan, movie, envelope, receipt], groupID: group.recordID
+        )
+        #expect(plan == [receipt.recordID, envelope.recordID, movie.recordID])
+        #expect(!plan.contains(orphan.recordID))
+        #expect(!plan.contains(unrelatedMovie.recordID))
+    }
 }
 
 @Suite("Camera group grid", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))

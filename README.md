@@ -86,7 +86,7 @@ A writable group uses one encrypted video when every recipient advertises versio
 
 The video record includes a signed manifest with the ciphertext digest and a separately wrapped content key for each member. Each packet also contains a random receipt ID. Only its hash appears in the manifest. The video record name commits to the entire manifest, so a shorter recipient list cannot authorize cleanup of the original record.
 
-A recipient posts its receipt after authenticating the movie and writing it atomically to the local inbox. Receipt retries reuse the original ID. A subsequent inbox sync removes the shared video only after every expected receipt is present. The receipts reference the video with `deleteSelf` so CloudKit removes them together. Delivery is per account, independent of viewing, hearting, or exporting to Photos. An offline or unreachable account can keep a video pending indefinitely. Resetting keys or leaving the share before downloading can prevent a member from completing delivery.
+A recipient posts its receipt after authenticating the movie and writing it atomically to the local inbox. Receipt retries reuse the original ID. CloudKit and the Firestore receipt lifecycle remove the shared video only after every expected receipt is present. CloudKit receipts reference the video with `deleteSelf`; Firestore cleanup deletes the parent before its receipts across batch boundaries. Delivery is per account, independent of viewing, hearting, or exporting to Photos. An offline or unreachable account can keep a video pending indefinitely. Resetting keys or leaving the share before downloading can prevent a member from completing delivery.
 
 ### CloudKit rollout
 

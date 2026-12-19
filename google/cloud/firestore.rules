@@ -25,6 +25,10 @@ service cloud.firestore {
       return /databases/$(database)/documents/groups/$(groupId)/members/$(uid);
     }
 
+    function inviteProofPath(groupId, uid) {
+      return /databases/$(database)/documents/groups/$(groupId)/members/$(uid)/inviteProof/current;
+    }
+
     function invitePath(token) {
       return /databases/$(database)/documents/invites/$(token);
     }
@@ -33,24 +37,45 @@ service cloud.firestore {
       return /databases/$(database)/documents/groups/$(groupId)/videoEnvelopes/$(envelopeId);
     }
 
+    function hasActiveGroup(groupId) {
+      return exists(groupPath(groupId));
+    }
+
     function isGroupOwner(groupId) {
       return isSignedIn()
-        && exists(groupPath(groupId))
+        && hasActiveGroup(groupId)
         && groupDoc(groupId).data.ownerUid == request.auth.uid;
     }
 
     function isGroupOwnerNowOrAfter(groupId) {
       return isSignedIn()
         && (
-          (exists(groupPath(groupId)) && groupDoc(groupId).data.ownerUid == request.auth.uid)
+          (hasActiveGroup(groupId) && groupDoc(groupId).data.ownerUid == request.auth.uid)
           || (existsAfter(groupPath(groupId)) && getAfter(groupPath(groupId)).data.ownerUid == request.auth.uid)
         );
     }
 
     function isAcceptedMember(groupId) {
       return isSignedIn()
+        && hasActiveGroup(groupId)
         && exists(memberPath(groupId, request.auth.uid))
-        && get(memberPath(groupId, request.auth.uid)).data.isAccepted == true;
+        && get(memberPath(groupId, request.auth.uid)).data.isAccepted == true
+        && groupDoc(groupId).data.memberUids is list
+        && request.auth.uid in groupDoc(groupId).data.memberUids;
+    }
+
+    function isGroupParticipant(groupId, uid) {
+      return hasActiveGroup(groupId)
+        && groupDoc(groupId).data.memberUids is list
+        && uid in groupDoc(groupId).data.memberUids
+        && (
+          groupDoc(groupId).data.ownerUid == uid
+          || (
+            exists(memberPath(groupId, uid))
+            && get(memberPath(groupId, uid)).data.uid == uid
+            && get(memberPath(groupId, uid)).data.isAccepted == true
+          )
+        );
     }
 
     function canReadGroup(groupId) {
@@ -62,14 +87,9 @@ service cloud.firestore {
         || (
           isAcceptedMember(groupId)
           && (
-            (exists(memberPath(groupId, request.auth.uid))
-              && 'permission' in get(memberPath(groupId, request.auth.uid)).data
-              && get(memberPath(groupId, request.auth.uid)).data.permission == 'readWrite')
-            || (exists(groupPath(groupId))
-              && (
-                ('publicPermission' in groupDoc(groupId).data && groupDoc(groupId).data.publicPermission == 'readWrite')
-                || ('isReadOnly' in groupDoc(groupId).data && groupDoc(groupId).data.isReadOnly == false)
-              ))
+            get(memberPath(groupId, request.auth.uid)).data.permission == 'readWrite'
+            || groupDoc(groupId).data.publicPermission == 'readWrite'
+            || groupDoc(groupId).data.isReadOnly == false
           )
         );
     }
@@ -78,14 +98,35 @@ service cloud.firestore {
       return inviteData.groupId == groupId
         && (!('revoked' in inviteData) || inviteData.revoked != true)
         && (
-          !('expiresAtEpochMs' in inviteData)
-          || inviteData.expiresAtEpochMs == null
-          || inviteData.expiresAtEpochMs > request.time.toMillis()
-        )
-        && (
-          !('expiresAt' in inviteData)
-          || inviteData.expiresAt == null
-          || inviteData.expiresAt > request.time
+          (
+            'createdAt' in inviteData
+            && inviteData.createdAt is timestamp
+            && 'lifetimeMs' in inviteData
+            && inviteData.lifetimeMs == 86400000
+            && inviteData.createdAt.toMillis() + inviteData.lifetimeMs > request.time.toMillis()
+          )
+          || (
+            !('createdAt' in inviteData)
+            && (
+              (
+                'expiresAtEpochMs' in inviteData
+                && inviteData.expiresAtEpochMs is int
+                && inviteData.expiresAtEpochMs > request.time.toMillis()
+              )
+              || (
+                'expiresAt' in inviteData
+                && inviteData.expiresAt is timestamp
+                && inviteData.expiresAt > request.time
+              )
+            )
+            && (
+              !('expiresAtEpochMs' in inviteData)
+              || !('expiresAt' in inviteData)
+              || inviteData.expiresAt == null
+              || inviteData.expiresAtEpochMs == null
+              || inviteData.expiresAt.toMillis() == inviteData.expiresAtEpochMs
+            )
+          )
         );
     }
 
@@ -103,19 +144,27 @@ service cloud.firestore {
       );
     }
 
+    function validGroupName(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() <= 120;
+    }
+
     function matchesCreator(data, uid) {
       return ('creatorUid' in data && data.creatorUid == uid)
         || ('creator' in data && data.creator == uid);
     }
 
+    function messageRecipientUid(data) {
+      return ('recipientUid' in data && data.recipientUid is string)
+        ? data.recipientUid
+        : (('recipientRecordName' in data && data.recipientRecordName is string) ? data.recipientRecordName : '');
+    }
+
     function isMessageRecipient(data) {
-      return ('recipientUid' in data && data.recipientUid == request.auth.uid)
-        || ('recipientRecordName' in data && data.recipientRecordName == request.auth.uid);
+      return isSignedIn() && messageRecipientUid(data) == request.auth.uid;
     }
 
     function hasNonEmptyRecipient(data) {
-      return ('recipientUid' in data && data.recipientUid is string && data.recipientUid.size() > 0)
-        || ('recipientRecordName' in data && data.recipientRecordName is string && data.recipientRecordName.size() > 0);
+      return messageRecipientUid(data).size() > 0;
     }
 
     function hasSenderSigningKey(data) {
@@ -136,9 +185,84 @@ service cloud.firestore {
             : (('videoReference' in data && data.videoReference is string) ? data.videoReference : ''));
     }
 
+    function hasVideoCiphertextPath(data, groupId, envelopeId) {
+      return (
+        'ciphertextStoragePath' in data
+        && data.ciphertextStoragePath is string
+        && (
+          data.ciphertextStoragePath.matches('^drive:.+')
+          || data.ciphertextStoragePath == 'groups/' + groupId + '/videoEnvelopes/' + envelopeId + '.bin'
+          || data.ciphertextStoragePath.matches('^groups/' + groupId + '/video-envelopes/' + envelopeId + '/.+$')
+        )
+      ) || (
+        'ciphertextPath' in data
+        && data.ciphertextPath is string
+        && (
+          data.ciphertextPath.matches('^drive:.+')
+          || data.ciphertextPath == 'groups/' + groupId + '/videoEnvelopes/' + envelopeId + '.bin'
+          || data.ciphertextPath.matches('^groups/' + groupId + '/video-envelopes/' + envelopeId + '/.+$')
+        )
+      );
+    }
+
+    function hasAlignedReceiptFields(data, envelopeId, groupId) {
+      return data.envelopeId is string
+        && data.videoReference is string
+        && data.envelopeId == envelopeId
+        && data.videoReference == envelopeId
+        && data.groupId == groupId;
+    }
+
+    function hasUniqueStrings(values) {
+      return values is list && values.size() == values.toSet().size();
+    }
+
+    function hasInitialRoster(data) {
+      return data.memberUids is list
+        && data.memberUids.size() == 1
+        && data.memberUids[0] == data.ownerUid
+        && data.members is list
+        && data.members.size() == 1
+        && data.members[0].uid == data.ownerUid
+        && data.members[0].isOwner == true
+        && data.members[0].isAccepted == true
+        && data.userCount == 1;
+    }
+
+    function hasConsistentRosterSize(data) {
+      return data.memberUids is list
+        && hasUniqueStrings(data.memberUids)
+        && data.members is list
+        && data.memberUids.size() == data.members.size()
+        && data.userCount == data.memberUids.size();
+    }
+
+    function addedOneRosterEntry(before, after, uid) {
+      return before.removeAll(after).size() == 0
+        && after.removeAll(before).size() == 1
+        && after.removeAll(before)[0].uid == uid
+        && after.removeAll(before)[0].isOwner == false
+        && after.removeAll(before)[0].isAccepted == true;
+    }
+
+    function removedOneRosterEntry(before, after, uid) {
+      return after.removeAll(before).size() == 0
+        && before.removeAll(after).size() == 1
+        && before.removeAll(after)[0].uid == uid;
+    }
+
+    function addedOneMemberId(before, after, uid) {
+      return before.removeAll(after).size() == 0
+        && after.removeAll(before) == [uid];
+    }
+
+    function removedOneMemberId(before, after, uid) {
+      return after.removeAll(before).size() == 0
+        && before.removeAll(after) == [uid];
+    }
+
     // -------------------------------------------------------------------------
     // Public User Profiles (mirrors CloudKit Public DB UserAlias)
-    // Deterministic document ID: users/{uid}
     // -------------------------------------------------------------------------
     match /users/{uid} {
       allow read: if isSignedIn();
@@ -148,7 +272,6 @@ service cloud.firestore {
         && validDisplayName(request.resource.data);
       allow delete: if isOwner(uid);
 
-      // Direct client registration & cleanup of FCM device tokens (strictly owner-only)
       match /devices/{tokenId} {
         allow read, delete: if isOwner(uid);
         allow create, update: if isOwner(uid)
@@ -159,18 +282,12 @@ service cloud.firestore {
           );
       }
 
-      // Legacy multi-device private PKI key backup: write-disabled (private keys stay device-local).
-      // Owner may still read once for local migration and delete legacy plaintext documents.
       match /privateKeys/{keyId} {
         allow read, delete: if isOwner(uid);
         allow create, update: if false;
       }
     }
 
-    // -------------------------------------------------------------------------
-    // Public Cryptographic Keys (mirrors CloudKit Public DB PublicKey)
-    // Anti-spoofing invariant: document ID binds strictly to auth.uid == creator
-    // -------------------------------------------------------------------------
     match /publicKeys/{docId} {
       allow read: if isSignedIn();
       allow create, update: if isSignedIn()
@@ -193,10 +310,6 @@ service cloud.firestore {
         && (docId == request.auth.uid || docId == ('flashpaper-public-key-' + request.auth.uid));
     }
 
-    // -------------------------------------------------------------------------
-    // Legacy Private Cryptographic Keys: write-disabled (private keys stay device-local).
-    // Owner may delete legacy records only.
-    // -------------------------------------------------------------------------
     match /privateKeys/{uid} {
       allow read, delete: if isOwner(uid);
       allow create, update: if false;
@@ -210,70 +323,83 @@ service cloud.firestore {
         && (resource.data.ownerUid == request.auth.uid || isAcceptedMember(groupId));
 
       allow create: if isSignedIn()
+        && groupId.matches('^[A-Za-z0-9_-]{1,128}$')
         && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.name is string
-        && request.resource.data.name.size() > 0
-        && request.resource.data.name.size() <= 120;
+        && validGroupName(request.resource.data)
+        && hasInitialRoster(request.resource.data)
+        && (!('hasActiveInvite' in request.resource.data) || request.resource.data.hasActiveInvite is bool);
 
       allow update: if isSignedIn() && (
-        // Owner updates group metadata while preserving immutable ownerUid
+        // Metadata edits cannot rewrite the roster or invitation lifecycle fields.
         (
-          resource.data.ownerUid == request.auth.uid
+          isGroupOwner(groupId)
           && request.resource.data.ownerUid == resource.data.ownerUid
-          && request.resource.data.name is string
-          && request.resource.data.name.size() > 0
-          && request.resource.data.name.size() <= 120
+          && validGroupName(request.resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'avatar', 'iconSpecJson', 'isReadOnly', 'publicPermission',
+            'ownerDriveEmail', 'updatedAtEpochMs', 'hasActiveInvite'
+          ])
+          && (!('hasActiveInvite' in request.resource.data) || request.resource.data.hasActiveInvite is bool)
         )
-        // Atomic invite join syncing group member list alongside verified new members/{uid} write.
-        // Strictly permits adding only request.auth.uid without removing or adding any other UID.
+        // The owner removes exactly one non-owner, its private proof, and its roster entries atomically.
         || (
-          !exists(memberPath(groupId, request.auth.uid))
-          && existsAfter(memberPath(groupId, request.auth.uid))
+          isGroupOwner(groupId)
           && request.resource.data.ownerUid == resource.data.ownerUid
-          && request.resource.data.diff(resource.data).affectedKeys()
-            .hasOnly(['memberUids', 'members', 'memberCount', 'userCount', 'updatedAtEpochMs'])
-          && request.resource.data.memberUids is list
-          && resource.data.memberUids is list
-          && request.auth.uid in request.resource.data.memberUids
-          && request.resource.data.memberUids.hasAll(resource.data.memberUids)
-          && request.resource.data.memberUids.size() <= resource.data.memberUids.size() + 1
-          && (!('members' in request.resource.data)
-              || !('members' in resource.data)
-              || (request.resource.data.members is list
-                  && resource.data.members is list
-                  && request.resource.data.members.size() <= resource.data.members.size() + 1))
+          && request.resource.data.rosterChangeUid is string
+          && request.resource.data.rosterChangeUid != resource.data.ownerUid
+          && exists(memberPath(groupId, request.resource.data.rosterChangeUid))
+          && get(memberPath(groupId, request.resource.data.rosterChangeUid)).data.isOwner != true
+          && !existsAfter(memberPath(groupId, request.resource.data.rosterChangeUid))
+          && !existsAfter(inviteProofPath(groupId, request.resource.data.rosterChangeUid))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'memberUids', 'members', 'userCount', 'updatedAtEpochMs', 'rosterChangeUid', 'hasActiveInvite'
+          ])
+          && hasConsistentRosterSize(request.resource.data)
+          && removedOneMemberId(resource.data.memberUids, request.resource.data.memberUids, request.resource.data.rosterChangeUid)
+          && removedOneRosterEntry(resource.data.members, request.resource.data.members, request.resource.data.rosterChangeUid)
         )
-        // Non-owner member leaving the group removes only themselves from roster fields.
+        // An invited user adds only their own accepted member, private proof, ID and roster entry.
+        || (
+          hasActiveGroup(groupId)
+          && !exists(memberPath(groupId, request.auth.uid))
+          && existsAfter(memberPath(groupId, request.auth.uid))
+          && existsAfter(inviteProofPath(groupId, request.auth.uid))
+          && hasValidInviteForGroup(getAfter(inviteProofPath(groupId, request.auth.uid)).data.inviteToken, groupId)
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.rosterChangeUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'memberUids', 'members', 'userCount', 'updatedAtEpochMs', 'rosterChangeUid'
+          ])
+          && hasConsistentRosterSize(request.resource.data)
+          && !(request.auth.uid in resource.data.memberUids)
+          && addedOneMemberId(resource.data.memberUids, request.resource.data.memberUids, request.auth.uid)
+          && addedOneRosterEntry(resource.data.members, request.resource.data.members, request.auth.uid)
+        )
+        // A member leaves by removing only their own member, proof, ID and roster entry.
         || (
           isAcceptedMember(groupId)
           && resource.data.ownerUid != request.auth.uid
           && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.rosterChangeUid == request.auth.uid
           && !existsAfter(memberPath(groupId, request.auth.uid))
-          && request.resource.data.diff(resource.data).affectedKeys()
-            .hasOnly(['memberUids', 'members', 'memberCount', 'userCount', 'updatedAtEpochMs'])
-          && request.resource.data.memberUids is list
-          && resource.data.memberUids is list
-          && !(request.auth.uid in request.resource.data.memberUids)
-          && resource.data.memberUids.hasAll(request.resource.data.memberUids)
-          && request.resource.data.memberUids.size() >= resource.data.memberUids.size() - 1
-          && (!('members' in request.resource.data)
-              || !('members' in resource.data)
-              || (request.resource.data.members is list
-                  && resource.data.members is list
-                  && request.resource.data.members.size() >= resource.data.members.size() - 1))
+          && !existsAfter(inviteProofPath(groupId, request.auth.uid))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'memberUids', 'members', 'userCount', 'updatedAtEpochMs', 'rosterChangeUid'
+          ])
+          && hasConsistentRosterSize(request.resource.data)
+          && removedOneMemberId(resource.data.memberUids, request.resource.data.memberUids, request.auth.uid)
+          && removedOneRosterEntry(resource.data.members, request.resource.data.members, request.auth.uid)
         )
       );
 
-      allow delete: if isSignedIn()
-        && resource.data.ownerUid == request.auth.uid;
+      allow delete: if isGroupOwner(groupId);
 
-      // Group Membership ACLs (mirrors CKShare.Participant)
       match /members/{memberUid} {
-        allow read: if canReadGroup(groupId);
+        // Legacy rows containing an invite bearer token are private to that member and the owner.
+        allow read: if isGroupOwner(groupId)
+          || isOwner(memberUid)
+          || (canReadGroup(groupId) && !('inviteToken' in resource.data));
 
-        // 1) Group owner bootstrapping their own owner membership on group creation.
-        // 2) Invited user atomically adding themselves by presenting a valid, unexpired,
-        //    non-revoked invite token in request.resource.data.inviteToken for this group.
         allow create: if (
           isGroupOwnerNowOrAfter(groupId)
           && memberUid == request.auth.uid
@@ -281,32 +407,32 @@ service cloud.firestore {
           && request.resource.data.isOwner == true
           && request.resource.data.isAccepted == true
           && request.resource.data.permission == 'readWrite'
+          && !('inviteToken' in request.resource.data)
         ) || (
-          isOwner(memberUid)
+          hasActiveGroup(groupId)
+          && isOwner(memberUid)
+          && !exists(memberPath(groupId, memberUid))
           && request.resource.data.uid == request.auth.uid
           && request.resource.data.isOwner == false
           && request.resource.data.isAccepted == true
-          && 'inviteToken' in request.resource.data
-          && hasValidInviteForGroup(request.resource.data.inviteToken, groupId)
+          && !('inviteToken' in request.resource.data)
+          && existsAfter(inviteProofPath(groupId, memberUid))
+          && hasValidInviteForGroup(getAfter(inviteProofPath(groupId, memberUid)).data.inviteToken, groupId)
+          && getAfter(groupPath(groupId)).data.rosterChangeUid == memberUid
           && (
             request.resource.data.permission == 'readOnly'
-            || (
-              request.resource.data.permission == 'readWrite'
-              && exists(groupPath(groupId))
-              && (
-                !('publicPermission' in groupDoc(groupId).data)
-                || groupDoc(groupId).data.publicPermission == 'readWrite'
-              )
-            )
+            || (request.resource.data.permission == 'readWrite' && groupDoc(groupId).data.publicPermission == 'readWrite')
           )
         );
 
-        // Owner may update member permissions without altering ownership;
-        // a member may update their own profile fields without escalating privileges.
         allow update: if (
           isGroupOwner(groupId)
           && request.resource.data.uid == resource.data.uid
           && request.resource.data.isOwner == resource.data.isOwner
+          && request.resource.data.isAccepted == resource.data.isAccepted
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'permission', 'displayName', 'avatarUrl', 'driveEmail', 'updatedAtEpochMs'
+          ])
         ) || (
           isOwner(memberUid)
           && resource.data.isAccepted == true
@@ -314,29 +440,47 @@ service cloud.firestore {
           && request.resource.data.isOwner == resource.data.isOwner
           && request.resource.data.isAccepted == resource.data.isAccepted
           && request.resource.data.permission == resource.data.permission
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'displayName', 'avatarUrl', 'driveEmail', 'updatedAtEpochMs'
+          ])
         );
 
-        // Owner can remove non-owner members, or a member can leave the group themselves.
-        allow delete: if (isGroupOwner(groupId) && resource.data.isOwner != true)
-          || (isOwner(memberUid) && resource.data.isOwner != true);
+        allow delete: if resource.data.isOwner != true
+          && !existsAfter(inviteProofPath(groupId, memberUid))
+          && existsAfter(groupPath(groupId))
+          && getAfter(groupPath(groupId)).data.rosterChangeUid == memberUid
+          && getAfter(groupPath(groupId)).data.memberUids is list
+          && !(memberUid in getAfter(groupPath(groupId)).data.memberUids)
+          && (
+            (isGroupOwner(groupId) && memberUid != groupDoc(groupId).data.ownerUid)
+            || (isOwner(memberUid) && groupDoc(groupId).data.ownerUid != memberUid)
+          );
+
+        match /inviteProof/current {
+          allow read: if isGroupOwner(groupId) || isOwner(memberUid);
+          allow create: if hasActiveGroup(groupId)
+            && isOwner(memberUid)
+            && hasValidInviteForGroup(request.resource.data.inviteToken, groupId)
+            && existsAfter(memberPath(groupId, memberUid))
+            && getAfter(memberPath(groupId, memberUid)).data.uid == memberUid
+            && getAfter(memberPath(groupId, memberUid)).data.isAccepted == true
+            && getAfter(groupPath(groupId)).data.rosterChangeUid == memberUid;
+          allow update: if false;
+          allow delete: if (isGroupOwner(groupId) || isOwner(memberUid))
+            && !existsAfter(memberPath(groupId, memberUid));
+        }
       }
 
-      // Individually Addressed Encrypted Messages (photos & legacy movie-* fallback)
       match /messages/{messageId} {
         allow read: if canReadGroup(groupId);
-
         allow create: if canWriteGroup(groupId)
           && request.resource.data.creatorUid == request.auth.uid
+          && request.resource.data.groupId == groupId
           && hasNonEmptyRecipient(request.resource.data)
+          && isGroupParticipant(groupId, messageRecipientUid(request.resource.data))
           && hasSenderSigningKey(request.resource.data)
           && hasCiphertextPath(request.resource.data);
-
-        // Encrypted messages are immutable once written.
         allow update: if false;
-
-        // Recipient may delete after decrypting & saving locally (including legacy movie-*).
-        // Client-side manual & 6-hour auto-flush may delete non-video messages ONLY;
-        // legacy movie-* records are unconditionally protected from non-recipient flush deletion.
         allow delete: if isSignedIn() && (
           isMessageRecipient(resource.data)
           || (
@@ -346,12 +490,8 @@ service cloud.firestore {
         );
       }
 
-      // Shared Group VideoEnvelope v1 (content-addressed immutable manifest)
-      // Mirrors Apple CloudKit client-side sync: members verify all capability receipts
-      // cryptographically against the signed manifest before deleting a completed envelope.
       match /videoEnvelopes/{envelopeId} {
         allow read: if canReadGroup(groupId);
-
         allow create: if canWriteGroup(groupId)
           && envelopeId.matches('^video-[0-9a-f]{64}$')
           && request.resource.data.creatorUid == request.auth.uid
@@ -365,101 +505,73 @@ service cloud.firestore {
             ('manifestSignature' in request.resource.data && (request.resource.data.manifestSignature is bytes || request.resource.data.manifestSignature is string))
             || ('manifestSignatureBase64' in request.resource.data && request.resource.data.manifestSignatureBase64 is string)
           )
-          && hasCiphertextPath(request.resource.data)
+          && hasVideoCiphertextPath(request.resource.data, groupId, envelopeId)
           && (
-            !('expectedReceiptHashes' in request.resource.data)
-            || (request.resource.data.expectedReceiptHashes is list && request.resource.data.expectedReceiptHashes.size() > 0)
+            (
+              request.resource.data.recipientUids is list
+              && hasUniqueStrings(request.resource.data.recipientUids)
+              && !(request.auth.uid in request.resource.data.recipientUids)
+              && request.resource.data.recipientUids.size() + 1 == groupDoc(groupId).data.memberUids.size()
+              && groupDoc(groupId).data.memberUids.hasAll(request.resource.data.recipientUids.concat([request.auth.uid]))
+              && request.resource.data.expectedReceiptHashes is list
+              && request.resource.data.expectedReceiptHashes.size() == request.resource.data.recipientUids.size()
+            )
+            || (
+              !('recipientUids' in request.resource.data)
+              && !('expectedReceiptHashes' in request.resource.data)
+            )
           );
-
-        // Manifests are strictly immutable so expected receipt hashes can never be tampered with.
         allow update: if false;
 
-        // Authorized readWrite group member deletes only once receipt cleanup conditions are met
-        // (verified client-side via VideoEnvelopeCodec.canCleanupEnvelope, mirroring CloudKit).
-        // Client manual/auto-flush never targets videoEnvelopes.
-        allow delete: if canWriteGroup(groupId);
+        // Delivery-gated deletion is performed by the trusted receipt lifecycle function.
+        allow delete: if false;
 
-        // Optional nested receipt subcollection layout
         match /receipts/{receiptId} {
           allow read: if canReadGroup(groupId);
-
-          allow create: if canWriteGroup(groupId)
+          allow create: if canReadGroup(groupId)
             && receiptId.matches('^receipt-.+')
             && exists(videoEnvelopePath(groupId, envelopeId))
-            && receiptEnvelopeId(request.resource.data) == envelopeId
-            && (
-              !('receiptHash' in request.resource.data)
-              || (request.resource.data.receiptHash is string && request.resource.data.receiptHash.size() == 64)
-            )
-            && (
-              !('receiptHashHex' in request.resource.data)
-              || (request.resource.data.receiptHashHex is string && request.resource.data.receiptHashHex.size() == 64)
-            );
-
+            && hasAlignedReceiptFields(request.resource.data, envelopeId, groupId);
           allow update: if false;
-
-          // Strictly blocks flushing or deleting receipts while their parent VideoEnvelope exists;
-          // permits cascade cleanup alongside or after parent VideoEnvelope deletion.
-          allow delete: if canWriteGroup(groupId)
-            && !existsAfter(videoEnvelopePath(groupId, envelopeId));
+          allow delete: if false;
         }
       }
 
-      // Idempotent Capability Receipts (mirrors CloudKit VideoReceipt sibling records)
       match /videoReceipts/{receiptId} {
         allow read: if canReadGroup(groupId);
-
-        allow create: if canWriteGroup(groupId)
+        allow create: if canReadGroup(groupId)
           && receiptId.matches('^receipt-.+')
           && receiptEnvelopeId(request.resource.data).size() > 0
           && exists(videoEnvelopePath(groupId, receiptEnvelopeId(request.resource.data)))
-          && (
-            !('receiptHash' in request.resource.data)
-            || (request.resource.data.receiptHash is string && request.resource.data.receiptHash.size() == 64)
-          )
-          && (
-            !('receiptHashHex' in request.resource.data)
-            || (request.resource.data.receiptHashHex is string && request.resource.data.receiptHashHex.size() == 64)
-          );
-
+          && hasAlignedReceiptFields(request.resource.data, receiptEnvelopeId(request.resource.data), groupId);
         allow update: if false;
-
-        // Unconditionally blocks flushing or deleting receipts while their parent VideoEnvelope
-        // still exists; allows atomic cascade cleanup when the parent VideoEnvelope is deleted.
-        allow delete: if canWriteGroup(groupId)
-          && !existsAfter(videoEnvelopePath(groupId, receiptEnvelopeId(resource.data)));
+        allow delete: if false;
       }
     }
 
-    // -------------------------------------------------------------------------
-    // Public Fallback Encrypted Messages (read-only group fallback; mirrors CloudKit Public DB)
-    // -------------------------------------------------------------------------
+    // Read-only group fallback still requires current sender and recipient membership.
     match /publicMessages/{messageId} {
       allow read: if isSignedIn()
         && (isMessageRecipient(resource.data) || resource.data.creatorUid == request.auth.uid);
-
       allow create: if isSignedIn()
         && request.resource.data.creatorUid == request.auth.uid
+        && request.resource.data.groupId is string
+        && request.resource.data.groupId.size() > 0
+        && isGroupParticipant(request.resource.data.groupId, request.auth.uid)
         && hasNonEmptyRecipient(request.resource.data)
+        && isGroupParticipant(request.resource.data.groupId, messageRecipientUid(request.resource.data))
         && hasSenderSigningKey(request.resource.data)
         && hasCiphertextPath(request.resource.data);
-
       allow update: if false;
-
       allow delete: if isSignedIn() && (
         isMessageRecipient(resource.data)
-        || (!messageId.matches('^movie-.*') && resource.data.creatorUid == request.auth.uid)
+        || (!messageId.matches('^movie-.*' ) && resource.data.creatorUid == request.auth.uid)
       );
     }
 
-    // -------------------------------------------------------------------------
-    // Group Invitations (Android App Links: https://flashpaper.app/invite/{token})
-    // Never listable (capability token required for get); direct client create/revoke/accept.
-    // -------------------------------------------------------------------------
     match /invites/{token} {
       allow get: if isSignedIn();
       allow list: if false;
-
       allow create: if isSignedIn()
         && token.matches('^[A-Za-z0-9_-]{6,128}$')
         && request.resource.data.groupId is string
@@ -468,21 +580,36 @@ service cloud.firestore {
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.ownerUid == getAfter(groupPath(request.resource.data.groupId)).data.ownerUid
         && (!('revoked' in request.resource.data) || request.resource.data.revoked != true)
-        && 'expiresAtEpochMs' in request.resource.data
-        && request.resource.data.expiresAtEpochMs is int
-        && request.resource.data.expiresAtEpochMs > request.time.toMillis()
-        && request.resource.data.expiresAtEpochMs <= request.time.toMillis() + 7 * 86400 * 1000;
+        && (
+          (
+            'createdAt' in request.resource.data
+            && request.resource.data.createdAt == request.time
+            && request.resource.data.lifetimeMs == 86400000
+            && !('expiresAtEpochMs' in request.resource.data)
+            && !('expiresAt' in request.resource.data)
+          )
+          || (
+            !('createdAt' in request.resource.data)
+            && 'expiresAtEpochMs' in request.resource.data
+            && request.resource.data.expiresAtEpochMs is int
+            && request.resource.data.expiresAtEpochMs > request.time.toMillis()
+            && request.resource.data.expiresAtEpochMs <= request.time.toMillis() + 7 * 86400 * 1000
+          )
+        );
 
+      // Invitations are one-way revocable. Metadata edits cannot extend expiry or resurrect them.
       allow update: if isSignedIn()
         && resource.data.ownerUid == request.auth.uid
         && request.resource.data.ownerUid == resource.data.ownerUid
-        && request.resource.data.groupId == resource.data.groupId;
+        && request.resource.data.groupId == resource.data.groupId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['revoked', 'updatedAtEpochMs'])
+        && (!('revoked' in resource.data) || resource.data.revoked != true)
+        && request.resource.data.revoked == true;
 
       allow delete: if isSignedIn()
         && resource.data.ownerUid == request.auth.uid;
     }
 
-    // Deny all other paths by default.
     match /{document=**} {
       allow read, write: if false;
     }
