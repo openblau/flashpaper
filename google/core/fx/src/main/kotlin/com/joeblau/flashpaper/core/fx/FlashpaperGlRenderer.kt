@@ -7,6 +7,8 @@ import android.graphics.PixelFormat
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -21,6 +23,99 @@ internal fun deviceSupportsGlEs3(context: Context): Boolean = runCatching {
 
 internal fun isTextureUploadSuccessful(textureId: Int, glError: Int): Boolean =
     textureId != 0 && glError == GLES30.GL_NO_ERROR
+
+/** Minimal GL texture surface used by [uploadGlTexture], so upload failures can be faked in tests. */
+internal interface GlTextureApi {
+    fun genTexture(): Int
+    fun bindTexture(textureId: Int)
+    fun texParameter(name: Int, value: Int)
+    fun texImage2D(bitmap: Bitmap)
+    fun getError(): Int
+    fun deleteTexture(textureId: Int)
+}
+
+internal object Gles30TextureApi : GlTextureApi {
+    override fun genTexture(): Int {
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        return ids[0]
+    }
+
+    override fun bindTexture(textureId: Int) = GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textureId)
+
+    override fun texParameter(name: Int, value: Int) =
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, name, value)
+
+    // GL_RGBA linear upload (no sRGB decode) matches Metal's `.SRGB = false`.
+    override fun texImage2D(bitmap: Bitmap) = GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+
+    override fun getError(): Int = GLES30.glGetError()
+
+    override fun deleteTexture(textureId: Int) =
+        GLES30.glDeleteTextures(1, intArrayOf(textureId), 0)
+}
+
+/** Upper bound on stale errors drained before an upload (a lost context can report forever). */
+private const val MAX_STALE_GL_ERRORS: Int = 16
+
+/**
+ * Uploads [bitmap] into a new 2D texture. Returns `0` (after deleting the texture) when the upload
+ * throws or reports a GL error. Errors left over from earlier calls are drained first so they are
+ * not mistaken for an upload failure.
+ */
+internal fun uploadGlTexture(api: GlTextureApi, bitmap: Bitmap, wrapS: Int, wrapT: Int): Int {
+    var drained = 0
+    while (drained < MAX_STALE_GL_ERRORS && api.getError() != GLES30.GL_NO_ERROR) drained++
+    val id = api.genTexture()
+    if (id == 0) return 0
+    api.bindTexture(id)
+    api.texParameter(GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+    api.texParameter(GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+    api.texParameter(GLES30.GL_TEXTURE_WRAP_S, wrapS)
+    api.texParameter(GLES30.GL_TEXTURE_WRAP_T, wrapT)
+    val uploadError = runCatching {
+        api.texImage2D(bitmap)
+        api.getError()
+    }.getOrDefault(GLES30.GL_INVALID_OPERATION)
+    api.bindTexture(0)
+    if (!isTextureUploadSuccessful(id, uploadError)) {
+        api.deleteTexture(id)
+        return 0
+    }
+    return id
+}
+
+/**
+ * Runs [release] on the GL thread and waits for it before [detachGlThread] (which, in
+ * `GLSurfaceView.onDetachedFromWindow`, exits the GL thread and destroys the EGL context).
+ * `GLThread` checks its exit flag before draining queued events, so anything queued after the
+ * detach starts would never run; releasing first keeps the context current for the deletes.
+ */
+internal fun releaseOnGlThreadThenDetach(
+    queueEvent: (Runnable) -> Unit,
+    release: () -> Unit,
+    detachGlThread: () -> Unit,
+    awaitMillis: Long = GL_RELEASE_AWAIT_MILLIS,
+): Boolean {
+    val released = CountDownLatch(1)
+    val queued = runCatching {
+        queueEvent(
+            Runnable {
+                try {
+                    release()
+                } finally {
+                    released.countDown()
+                }
+            },
+        )
+    }.isSuccess
+    val completed = queued &&
+        runCatching { released.await(awaitMillis, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+    detachGlThread()
+    return completed
+}
+
+internal const val GL_RELEASE_AWAIT_MILLIS: Long = 250L
 
 internal fun applyGlDrawableSize(
     width: Int,
@@ -74,13 +169,31 @@ internal fun teardownGlRenderer(
  * Also exposes [renderCardMrtPass] for offscreen FBO MRT rendering (`color(0)` = light,
  * `color(1)` = remaining mask, with Pass 2 writing only to `GL_COLOR_ATTACHMENT0`).
  */
-class FlashpaperGlRenderer(
+class FlashpaperGlRenderer internal constructor(
     private val paperBitmap: Bitmap?,
     private val fireBitmap: Bitmap,
-    private val cardSeed: Float? = null,
-    private val onFirstFrameRendered: (() -> Unit)? = null,
-    private val onGlFailure: (() -> Unit)? = null,
+    private val cardSeed: Float?,
+    private val onFirstFrameRendered: (() -> Unit)?,
+    private val onGlFailure: (() -> Unit)?,
+    private val textureApi: GlTextureApi,
+    private val programLinker: (vertexSource: String, fragmentSource: String) -> Int,
 ) : GLSurfaceView.Renderer {
+
+    constructor(
+        paperBitmap: Bitmap?,
+        fireBitmap: Bitmap,
+        cardSeed: Float? = null,
+        onFirstFrameRendered: (() -> Unit)? = null,
+        onGlFailure: (() -> Unit)? = null,
+    ) : this(
+        paperBitmap = paperBitmap,
+        fireBitmap = fireBitmap,
+        cardSeed = cardSeed,
+        onFirstFrameRendered = onFirstFrameRendered,
+        onGlFailure = onGlFailure,
+        textureApi = Gles30TextureApi,
+        programLinker = ::linkProgram,
+    )
 
     @Volatile
     private var currentTimeSec: Float = 0f
@@ -137,8 +250,8 @@ class FlashpaperGlRenderer(
             BurnShaderSource.CARD_OVERLAY_FRAGMENT_GLSL
         }
 
-        burnProgram = linkProgram(BurnShaderSource.BURN_VERTEX_GLSL, fragmentSource)
-        emberProgram = linkProgram(
+        burnProgram = programLinker(BurnShaderSource.BURN_VERTEX_GLSL, fragmentSource)
+        emberProgram = programLinker(
             BurnShaderSource.EMBER_VERTEX_GLSL,
             BurnShaderSource.EMBER_FRAGMENT_GLSL,
         )
@@ -168,13 +281,15 @@ class FlashpaperGlRenderer(
         emptyVaoId = vaos[0]
 
         paperBitmap?.let { bmp ->
-            paperTextureId = uploadTexture(
+            paperTextureId = uploadGlTexture(
+                api = textureApi,
                 bitmap = bmp,
                 wrapS = GLES30.GL_CLAMP_TO_EDGE,
                 wrapT = GLES30.GL_CLAMP_TO_EDGE,
             )
         }
-        fireTextureId = uploadTexture(
+        fireTextureId = uploadGlTexture(
+            api = textureApi,
             bitmap = fireBitmap,
             wrapS = GLES30.GL_MIRRORED_REPEAT,
             wrapT = GLES30.GL_CLAMP_TO_EDGE,
@@ -324,11 +439,11 @@ class FlashpaperGlRenderer(
             emberProgram = 0
         }
         if (paperTextureId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(paperTextureId), 0)
+            textureApi.deleteTexture(paperTextureId)
             paperTextureId = 0
         }
         if (fireTextureId != 0) {
-            GLES30.glDeleteTextures(1, intArrayOf(fireTextureId), 0)
+            textureApi.deleteTexture(fireTextureId)
             fireTextureId = 0
         }
         if (emptyVaoId != 0) {
@@ -379,29 +494,6 @@ class FlashpaperGlRenderer(
                 return 0
             }
             return program
-        }
-
-        private fun uploadTexture(bitmap: Bitmap, wrapS: Int, wrapT: Int): Int {
-            val ids = IntArray(1)
-            GLES30.glGenTextures(1, ids, 0)
-            val id = ids[0]
-            if (id == 0) return 0
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, id)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, wrapS)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, wrapT)
-            // GL_RGBA linear upload (no sRGB decode) matches Metal's `.SRGB = false`.
-            val uploadError = runCatching {
-                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
-                GLES30.glGetError()
-            }.getOrDefault(GLES30.GL_INVALID_OPERATION)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
-            if (!isTextureUploadSuccessful(id, uploadError)) {
-                GLES30.glDeleteTextures(1, intArrayOf(id), 0)
-                return 0
-            }
-            return id
         }
     }
 }
@@ -456,6 +548,16 @@ class FlashpaperGlSurfaceView(
     fun renderAt(burnTimeSec: Float) {
         burnRenderer.setBurnTimeSeconds(burnTimeSec)
         requestRender()
+    }
+
+    override fun onDetachedFromWindow() {
+        // Delete programs, textures, and the VAO on the GL thread while its context is still
+        // current; the super call then exits the GL thread and destroys the context.
+        releaseOnGlThreadThenDetach(
+            queueEvent = ::queueEvent,
+            release = burnRenderer::release,
+            detachGlThread = { super.onDetachedFromWindow() },
+        )
     }
 
     fun releaseRenderer() {

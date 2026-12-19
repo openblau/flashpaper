@@ -1316,7 +1316,7 @@ class EmberField(
             brightness: Float,
         ) -> Unit,
     ) {
-        val timeSec = progress.coerceIn(0f, 1f) * BurnChoreography.LAUNCH_DURATION_SEC
+        val timeSec = emberTimeSec(progress)
         if (timeSec < minBirth || timeSec >= maxEnd) return
         val n = birth.size
         val radToDeg = (180.0 / PI).toFloat()
@@ -1351,6 +1351,12 @@ class EmberField(
             val angleDeg = atan2(ty, tx) * radToDeg - 90f
             block(x, y, radiusPx, stretch[id], angleDeg, brightness, brightness)
         }
+    }
+
+    companion object {
+        /** Shader-domain time (`0..1.26s`) at which [forEachActive] evaluates sparks for [progress]. */
+        fun emberTimeSec(progress: Float): Float =
+            progress.coerceIn(0f, 1f) * BurnChoreography.LAUNCH_DURATION_SEC
     }
 }
 
