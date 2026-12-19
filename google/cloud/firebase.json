@@ -15,6 +15,9 @@
       "firebase.json",
       "**/node_modules/**"
     ],
+    "redirects": [
+      { "source": "/join/invite-31.jpg", "destination": "/join/card.jpg", "type": 301 }
+    ],
     "rewrites": [
       {
         "source": "/join{,/,/invite,/card.jpg}",

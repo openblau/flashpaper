@@ -8,9 +8,9 @@ Open [editor.html](editor.html) in a browser to change either name and export a 
 
 The [live invitation page](https://flashpaper-app.web.app/join/) and the [Open Graph image](https://flashpaper-app.web.app/join/card.jpg?group=Weekend%20Crew&admin=Joe%20Blau) use the same artwork as the offline editor. Try the [preview page](https://flashpaper-app.web.app/join/invite?group=Weekend%20Crew&admin=Joe%20Blau) without creating or consuming an invitation.
 
-New shares use `/join/invite?group=Weekend%20Crew&admin=Joe%20Blau#<invitation>`. Encode each parameter separately, including literal plus signs as `%2B`. Both labels are public and may appear in logs and cached previews. Omit `admin` to hide the byline. Never put the invitation in a query parameter. Only the fragment enables opening the app, and the group encoded there takes precedence over the preview. Older `/join/#<invitation>` links retain their [generic card](https://flashpaper-app.web.app/join/invite-31.jpg).
+New shares use `/join/invite?group=Weekend%20Crew&admin=Joe%20Blau#<invitation>`. Encode each parameter separately, including literal plus signs as `%2B`. Both labels are public and may appear in logs and cached previews. Omit `admin` to hide the byline. Never put the invitation in a query parameter. Only the fragment enables opening the app, and the group encoded there takes precedence over the preview. Older `/join/#<invitation>` links retain their [generic card](https://flashpaper-app.web.app/join/card.jpg).
 
-The `invitePreview` function returns HTML with Open Graph and Twitter metadata before JavaScript runs. The same function renders JPEGs at `/join/card.jpg`. Firebase predeploy hooks extract the drawing function, fonts, licenses and background assets from the offline editor into both bundles. Keep the template in `invites/index.html` so a static index cannot shadow the Hosting rewrite.
+The `invitePreview` function returns HTML with Open Graph and Twitter metadata before JavaScript runs. The same function renders generic and personalized JPEGs at `/join/card.jpg`. Old versioned card links redirect there. Keep only `group` and `admin` in shared card URLs. Firebase predeploy hooks extract the drawing function, fonts, licenses and background assets from the offline editor into both bundles. Keep the template in `invites/index.html` so a static index cannot shadow the Hosting rewrite.
 
 From `google/cloud`, use Node 22 and run
 
@@ -24,7 +24,7 @@ The renderer uses a dedicated service account with no project roles. The product
 
 ## Artwork
 
-The Flashpaper wordmark uses the same Newsreader font as [the website](https://flashpaper.joeblau.com/). The editor embeds a Newsreader subset containing the letters in “Flashpaper” from `@fontsource-variable/newsreader@5.2.10` (`newsreader-latin-standard-normal.woff2`). The subset fixes weight 405 and optical size 72 so browsers and the server use the same display glyphs. Use −0.03em tracking and an 11 px gap beside the icon. Center the capital F vertically on the icon so the two p descenders do not pull the text up. Keep the color at `#fff6e9`. When changing the artwork, export the default editor card to `preview.png` and the “A GROUP” version with an empty inviter to `google/cloud/hosting/public/join/invite-31.jpg`.
+The Flashpaper wordmark uses the same Newsreader font as [the website](https://flashpaper.joeblau.com/). The editor embeds a Newsreader subset containing the letters in “Flashpaper” from `@fontsource-variable/newsreader@5.2.10` (`newsreader-latin-standard-normal.woff2`). The subset fixes weight 405 and optical size 72 so browsers and the server use the same display glyphs. Use −0.03em tracking and an 11 px gap beside the icon. Center the capital F vertically on the icon so the two p descenders do not pull the text up. Keep the color at `#fff6e9`. When changing the artwork, export the default editor card to `preview.png`. Firebase generates the generic card from the same artwork with “A GROUP” and no inviter.
 
 Both passes used the built-in ImageGen tool. The Flashpaper ivory texture and app icon come from the app. The editor includes the font licenses.
 

@@ -23,8 +23,8 @@ test("previews expose only display labels, with no script or fragment required",
   assert.doesNotMatch(html, /private|secret|\{\{\w+}}/);
   const url = "https://flashpaper-app.web.app/join/";
   const escaped = query.replace("&", "&amp;");
-  const version = html.match(/open\.js\?v=(\d+)"/)[1];
-  const image = "card.jpg" + escaped + "&amp;v=" + version;
+  const image = "card.jpg" + escaped;
+  assert.ok(html.includes('src="/join/open.js"'));
   assert.ok(html.includes('src="/join/' + image + '"'));
   assert.ok(html.includes('property="og:url" content="' + url + "invite" + escaped + '"'));
   for (const tag of ["og:image", "twitter:image"]) {
@@ -35,15 +35,30 @@ test("previews expose only display labels, with no script or fragment required",
 
 test("legacy, group-only, and admin-only invitations have sensible defaults", async () => {
   const generic = await (await fetch(base + "/join/")).text();
-  assert.match(generic, /join\/invite-31.jpg/);
+  assert.ok(generic.includes('property="og:image" content="https://flashpaper-app.web.app/join/card.jpg"'));
   assert.doesNotMatch(generic, /Invited by/);
   assert.equal(generic, await (await fetch(base + "/join/?group=%20&admin=" + "a".repeat(110))).text());
   const group = await (await fetch(base + "/join/?group=Team")).text();
-  assert.match(group, /card.jpg\?group=Team&amp;v=\d+"/);
+  assert.match(group, /card.jpg\?group=Team"/);
   assert.doesNotMatch(group, /Invited by/);
   const by = await (await fetch(base + "/join/?admin=Ava")).text();
   assert.match(by, /Invited by Ava/);
   assert.match(by, /Join a group on Flashpaper/);
+});
+
+test("retired card URLs keep the labels and redirect to the single production image", async () => {
+  const query = "?group=Weekend%20%2B%20Crew&admin=Jo%20%26%20Zo%C3%AB";
+  for (let version = 1; version <= 7; version++) {
+    const old = query + "&v=" + version + "&token=secret";
+    const res = await fetch(base + "/join/card.jpg" + old, {redirect: "manual"});
+    assert.equal(res.status, 301);
+    assert.equal(res.headers.get("location"), "/join/card.jpg" + query);
+    const html = await (await fetch(base + "/join/invite" + old)).text();
+    assert.doesNotMatch(html, /[?&]v=|&amp;v=|secret/);
+  }
+  const generic = await fetch(base + "/join/card.jpg?v=7", {redirect: "manual"});
+  assert.equal(generic.headers.get("location"), "/join/card.jpg");
+  assert.equal((await fetch(base + "/join/card.jpg")).headers.get("content-type"), "image/jpeg");
 });
 
 test("labels cannot insert HTML, redirect image requests or inject bidi overrides", async () => {

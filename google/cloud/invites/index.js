@@ -15,21 +15,24 @@ function escapeHTML(value) {
     .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
-function page(group, admin) {
+function previewQuery(group, admin) {
   // Build URLs from the two display labels only. Never reflect the incoming host or other parameters.
   const params = new URLSearchParams();
   if (group) params.set("group", group);
   if (admin) params.set("admin", admin);
-  const query = params.toString().replaceAll("+", "%20");
+  return params.size ? "?" + params.toString().replaceAll("+", "%20") : "";
+}
+
+function page(group, admin) {
+  const query = previewQuery(group, admin);
   const title = "Join " + (group || "a group") + " on Flashpaper";
   const byline = admin ? "Invited by " + admin + ". " : "";
-  const version = "7";
-  const file = (query ? "card.jpg?" + query + "&" : "invite-31.jpg?") + "v=" + version;
+  const file = "card.jpg" + query;
   const fields = {
-    group, admin, title, version,
+    group, admin, title,
     description: byline + "Open the invitation on your phone to review the group before joining.",
     alt: (title + ". " + byline).trim(),
-    url: query ? base + "invite?" + query : base,
+    url: query ? base + "invite" + query : base,
     image: base + file,
     preview: "/join/" + file,
   };
@@ -54,6 +57,11 @@ export const invitePreview = onRequest({
   const admin = label(searchParams, "admin");
   res.set("X-Content-Type-Options", "nosniff");
   if (pathname === "/join/card.jpg") {
+    // Retire the old preview URLs without breaking cards already shared in messages.
+    if (searchParams.has("v")) {
+      res.redirect(301, "/join/card.jpg" + previewQuery(group, admin));
+      return;
+    }
     const { render } = await import("./render.js");
     const jpeg = await render(group || "A GROUP", admin);
     res.set("Cache-Control", "public, max-age=3600, s-maxage=86400").type("jpg").send(jpeg);

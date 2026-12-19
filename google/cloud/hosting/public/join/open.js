@@ -2,7 +2,6 @@
 const generic = document.getElementById('generic');
 const previewURL = generic.src;
 const previewAlt = generic.alt;
-const artworkVersion = new URL(document.currentScript.src).search;
 const card = document.getElementById('card');
 const actions = document.getElementById('actions');
 const message = document.getElementById('message');
@@ -10,7 +9,7 @@ const openLink = document.getElementById('open');
 
 async function showCard(token, name, admin) {
   const [{ draw }] = await Promise.all([
-    import('./art/card.js' + artworkVersion),
+    import('./art/card.js'),
     ...['Pen', 'Barlow', 'Body', 'Bold', 'Newsreader'].map(face => document.fonts.load('32px ' + face)),
     ...Array.from(document.querySelectorAll('img[data-src]'), img => {
       if (!img.src) img.src = img.dataset.src;
@@ -53,7 +52,7 @@ function showInvitation() {
     // The token decides the title. Ignore any byline from a mismatched preview.
     const matches = generic.dataset.group === name;
     if (!matches && (generic.dataset.group || generic.dataset.admin)) {
-      generic.src = '/join/invite-31.jpg' + artworkVersion;
+      generic.src = '/join/card.jpg';
       generic.alt = 'Join a group on Flashpaper';
     }
     showCard(token, name, matches ? generic.dataset.admin : '').catch(() => {});
