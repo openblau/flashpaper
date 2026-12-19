@@ -13,7 +13,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -52,6 +51,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.joeblau.flashpaper.core.design.isDeviceInDarkTheme
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -211,7 +211,8 @@ fun FlashpaperLaunchBurnOverlay(
     if (!visible) return
 
     val context = LocalContext.current
-    val systemDark = darkSheetOverride ?: if (followSystemAppearance) isSystemInDarkTheme() else true
+    // The device setting, not the enclosing forced-dark FlashpaperTheme's override.
+    val systemDark = darkSheetOverride ?: if (followSystemAppearance) isDeviceInDarkTheme() else true
     val reduceMotion = remember(context, reduceMotionOverride) {
         reduceMotionOverride ?: isReduceMotionEnabled(context)
     }

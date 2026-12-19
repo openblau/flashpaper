@@ -26,7 +26,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -293,72 +295,82 @@ fun TouchVisualizerOverlay(
     // Dialogs and bottom sheets are separate windows the pointer modifier below cannot see.
     VisualizeDialogWindowTouches(enabled)
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .pointerInput(enabled) {
-                if (!enabled) return@pointerInput
-                try {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                            var mutated = false
-                            for (change in event.changes) {
-                                if (change.pressed) {
-                                    pointerBuffer.upsert(
-                                        change.id.value,
-                                        change.position.x,
-                                        change.position.y,
-                                    )
-                                    mutated = true
-                                } else {
-                                    pointerBuffer.remove(change.id.value)
-                                    mutated = true
-                                }
-                            }
-                            if (mutated) {
-                                pointerVersion.intValue = pointerVersion.intValue + 1
-                            }
-                        }
-                    }
-                } finally {
-                    pointerBuffer.clear()
-                    pointerVersion.intValue = pointerVersion.intValue + 1
-                }
-            }
-            .drawWithCache {
-                val outerRadius = 26.dp.toPx()
-                val innerRadius = 11.dp.toPx()
-                val outerStroke = Stroke(width = 2.5.dp.toPx())
-                onDrawWithContent {
-                    drawContent()
-                    // Read version strictly in Draw phase so touch moves never trigger recomposition.
-                    val version = pointerVersion.intValue
-                    if (enabled && version >= 0) {
-                        val n = pointerBuffer.count
-                        for (i in 0 until n) {
-                            val center = Offset(pointerBuffer.xs[i], pointerBuffer.ys[i])
-                            drawCircle(
-                                color = TouchOuterFillColor,
-                                radius = outerRadius,
-                                center = center,
-                            )
-                            drawCircle(
-                                color = TouchOuterStrokeColor,
-                                radius = outerRadius,
-                                center = center,
-                                style = outerStroke,
-                            )
-                            drawCircle(
-                                color = TouchInnerFillColor,
-                                radius = innerRadius,
-                                center = center,
-                            )
-                        }
-                    }
-                }
-            },
-    ) {
-        content()
+    Box(modifier = modifier.fillMaxSize().touchRings(enabled, pointerBuffer, pointerVersion)) {
+        // Popups (DropdownMenu) have no Window to hook, so their content opts in through this local.
+        CompositionLocalProvider(LocalTouchVisualizerEnabled provides enabled) {
+            content()
+        }
     }
 }
+
+/**
+ * Records pressed pointers on the non-consuming Initial pass and draws Apple's touch rings over the
+ * content. Shared by [TouchVisualizerOverlay] and [visualizePopupTouches].
+ */
+internal fun Modifier.touchRings(
+    enabled: Boolean,
+    pointerBuffer: TouchPointerBuffer,
+    pointerVersion: MutableIntState,
+): Modifier = this
+    .pointerInput(enabled) {
+        if (!enabled) return@pointerInput
+        try {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                    var mutated = false
+                    for (change in event.changes) {
+                        if (change.pressed) {
+                            pointerBuffer.upsert(
+                                change.id.value,
+                                change.position.x,
+                                change.position.y,
+                            )
+                            mutated = true
+                        } else {
+                            pointerBuffer.remove(change.id.value)
+                            mutated = true
+                        }
+                    }
+                    if (mutated) {
+                        pointerVersion.intValue = pointerVersion.intValue + 1
+                    }
+                }
+            }
+        } finally {
+            pointerBuffer.clear()
+            pointerVersion.intValue = pointerVersion.intValue + 1
+        }
+    }
+    .drawWithCache {
+        val outerRadius = 26.dp.toPx()
+        val innerRadius = 11.dp.toPx()
+        val outerStroke = Stroke(width = 2.5.dp.toPx())
+        onDrawWithContent {
+            drawContent()
+            // Read version strictly in Draw phase so touch moves never trigger recomposition.
+            val version = pointerVersion.intValue
+            if (enabled && version >= 0) {
+                val n = pointerBuffer.count
+                for (i in 0 until n) {
+                    val center = Offset(pointerBuffer.xs[i], pointerBuffer.ys[i])
+                    drawCircle(
+                        color = TouchOuterFillColor,
+                        radius = outerRadius,
+                        center = center,
+                    )
+                    drawCircle(
+                        color = TouchOuterStrokeColor,
+                        radius = outerRadius,
+                        center = center,
+                        style = outerStroke,
+                    )
+                    drawCircle(
+                        color = TouchInnerFillColor,
+                        radius = innerRadius,
+                        center = center,
+                    )
+                }
+            }
+        }
+    }

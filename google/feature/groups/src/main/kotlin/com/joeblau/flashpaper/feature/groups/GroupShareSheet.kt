@@ -79,6 +79,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.design.visualizePopupTouches
 import com.joeblau.flashpaper.core.haptics.confirm
 import com.joeblau.flashpaper.core.metadata.GroupMemberGridLayout
 import com.joeblau.flashpaper.core.model.FlashGroup
@@ -643,7 +644,11 @@ private fun MemberOptions(
         IconButton(enabled = enabled, onClick = { expanded = true }) {
             Icon(Icons.Filled.MoreVert, contentDescription = "Options for ${member.displayName}")
         }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.visualizePopupTouches(),
+        ) {
             if (participant.phone != null && !member.isAccepted) {
                 DropdownMenuItem(
                     text = { Text("Resend Invitation") },

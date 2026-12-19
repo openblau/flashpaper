@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper.feature.groups
 
+import com.joeblau.flashpaper.core.design.visualizePopupTouches
 import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -1135,6 +1136,7 @@ private fun MyGroupRow(
             DropdownMenu(
                 expanded = contextMenuExpanded,
                 onDismissRequest = { contextMenuExpanded = false },
+                modifier = Modifier.visualizePopupTouches(),
                 containerColor = FlashpaperColors.SurfaceElevatedDark,
             ) {
                 if (group.isOwned) DropdownMenuItem(
