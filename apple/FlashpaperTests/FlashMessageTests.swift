@@ -61,6 +61,14 @@ struct FlashMessageTests {
         #expect(shutter.isHidden)
     }
 
+    @Test func cameraReadinessRechecksPermissionAndConfigurationChanges() {
+        #expect(FlashCamera.shouldReconfigure(authorization: .denied, configured: true))
+        #expect(FlashCamera.shouldReconfigure(authorization: .restricted, configured: true))
+        #expect(FlashCamera.shouldReconfigure(authorization: .notDetermined, configured: false))
+        #expect(FlashCamera.shouldReconfigure(authorization: .authorized, configured: false))
+        #expect(!FlashCamera.shouldReconfigure(authorization: .authorized, configured: true))
+    }
+
     @Test func sizeControlFollowsMessagesAndNeverInsertsACapture() throws {
         let host = MessageHost()
         let camera = try host.openCamera()
@@ -145,6 +153,17 @@ struct FlashMessageTests {
         host.willBecomeActive(with: host.chat)
         #expect(editor.watermark == nil)
         #expect(caption.text.isEmpty && music.selection == nil)
+    }
+
+    @Test func conversationIdentityUsesStableParticipants() {
+        let local = UUID()
+        let first = UUID()
+        let second = UUID()
+        let forward = TestConversation(local: local, remote: [first, second])
+        let reordered = TestConversation(local: local, remote: [second, first])
+        #expect(FlashThread(forward) == FlashThread(reordered))
+        #expect(FlashThread(forward) != FlashThread(TestConversation(local: UUID(), remote: [second, first])))
+        #expect(FlashThread(forward) != FlashThread(TestConversation(local: local, remote: [first])))
     }
 
     @Test func captionAllowsFourWrappedLinesAndRejectsFifthNewline() throws {
@@ -363,6 +382,37 @@ struct FlashMessageTests {
         #expect(host.view.descendant(UIButton.self, label: "Add to message") == nil)
     }
 
+    @Test func viewerAndCameraPresentationRemainSerialized() throws {
+        let host = MessageHost()
+        let camera = try host.openCamera()
+        let image = makeSolidImage(size: CGSize(width: 240, height: 320), color: .systemBlue)
+        let message = FlashMessage.make(.photo(image))
+        host.didSelect(message, conversation: host.chat)
+        let viewer = try #require(host.view.descendant(FlashViewer.self))
+        let expansions = host.expansions
+        host.didBecomeActive(with: host.chat)
+        #expect(host.view.descendant(FlashViewer.self) === viewer)
+        #expect(host.expansions == expansions)
+        #expect(camera.editor.watermark == nil)
+        host.didSelect(message, conversation: host.chat)
+        #expect(host.view.descendant(FlashViewer.self) === viewer)
+    }
+
+    @Test func extensionErrorsRequireAVisiblePresentationContext() throws {
+        let host = MessageHost()
+        let camera = try host.openCamera()
+        camera.onError?("Fixture error")
+        #expect(host.presentations == 0)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        camera.onError?("Fixture error")
+        #expect(host.presentations == 1)
+    }
+
     @Test func videoDraftKeepsOriginalRecordingUntilDiscarded() async throws {
         let host = MessageHost()
         let camera = try host.openCamera()
@@ -379,9 +429,11 @@ struct FlashMessageTests {
         #expect(!draft.hasImage)
         #expect(host.expansions == 1)
         #expect(FileManager.default.fileExists(atPath: url.path))
-        let cancelled = MSMessage()
-        cancelled.url = draft.url
-        host.didCancelSending(cancelled, conversation: host.chat)
+        let message = MSMessage()
+        message.url = draft.url
+        host.didStartSending(message, conversation: host.chat)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        host.didCancelSending(message, conversation: host.chat)
         #expect(!FileManager.default.fileExists(atPath: url.path))
     }
 
@@ -436,8 +488,15 @@ struct FlashMessageTests {
 
     @Test func rejectsUnexpectedMediaAndDestinations() async throws {
         let message = MSMessage()
-        for url in ["https://example.com/#flash/1/\(UUID())", "file:///private/video.mov",
-                    "https://flashpaper.joeblau.com/#flash/1/bad"] {
+        let id = UUID()
+        for url in ["https://example.com/#flash/1/\(id)", "file:///private/video.mov",
+                    "https://flashpaper.joeblau.com/#flash/1/bad", "http://flashpaper.joeblau.com/#flash/1/\(id)",
+                    "https://flashpaper.joeblau.com/?next=1#flash/1/\(id)",
+                    "https://flashpaper.joeblau.com/other#flash/1/\(id)",
+                    "https://flashpaper.joeblau.com/#flash/1/\(id)/extra",
+                    "https://flashpaper.joeblau.com/#flash/2/\(id)",
+                    "https://user@flashpaper.joeblau.com/#flash/1/\(id)",
+                    "https://flashpaper.joeblau.com:443/#flash/1/\(id)"] {
             message.url = URL(string: url)
             #expect(FlashMessage.identifier(message) == nil)
         }
@@ -460,8 +519,8 @@ struct FlashMessageTests {
 }
 
 nonisolated private final class TestConversation: MSConversation {
-    private let local = UUID()
-    private let remote = UUID()
+    private let local: UUID
+    private let remote: [UUID]
     struct Draft: Sendable {
         let hasImage: Bool
         let file: URL?
@@ -470,8 +529,14 @@ nonisolated private final class TestConversation: MSConversation {
 
     let drafts = Mutex<[Draft]>([])
 
+    init(local: UUID = UUID(), remote: [UUID] = [UUID()]) {
+        self.local = local
+        self.remote = remote
+        super.init()
+    }
+
     override var localParticipantIdentifier: UUID { local }
-    override var remoteParticipantIdentifiers: [UUID] { [remote] }
+    override var remoteParticipantIdentifiers: [UUID] { remote }
 
     override func insert(_ message: MSMessage, completionHandler: (@Sendable (Error?) -> Void)?) {
         let layout = message.layout as? MSMessageTemplateLayout
@@ -485,10 +550,15 @@ private final class MessageHost: MessagesViewController {
     var chat = TestConversation()
     var dismissed = false
     var expansions = 0
+    var presentations = 0
     var style: MSMessagesAppPresentationStyle = .compact
 
     override var presentationStyle: MSMessagesAppPresentationStyle { style }
     override var activeConversation: MSConversation? { chat }
+    override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool, completion: (() -> Void)? = nil) {
+        presentations += 1
+        completion?()
+    }
     override func requestPresentationStyle(_ style: MSMessagesAppPresentationStyle) {
         if style == .expanded { expansions += 1 }
         self.style = style

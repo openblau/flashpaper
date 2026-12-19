@@ -809,6 +809,19 @@ struct CameraOrientationAndZoomTests {
         }
     }
 
+    @Test("An empty imported soundtrack is rejected before creating cues")
+    @MainActor
+    func rejectEmptySoundtrack() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
+                                                channels: 1, interleaved: true))
+        _ = try AVAudioFile(forWriting: url, settings: format.settings)
+        await #expect(throws: OutgoingMovie.ValidationError.missingAudio) {
+            _ = try await SoundtrackSelection(pickerCopy: url)
+        }
+    }
+
     @Test("A movie without recorded sound cannot silently proceed to upload")
     func rejectMissingSound() async throws {
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
@@ -1125,6 +1138,20 @@ struct CameraOrientationAndZoomTests {
         // Video and audio tracks in the seamless loop composition are locked to the exact same duration!
         #expect(abs(compVideoRange.duration.seconds - compAudioRange.duration.seconds) < 0.01)
         #expect(abs(compVideoRange.duration.seconds - seamless.singleLoopRange.duration.seconds * Double(seamless.repeatCount)) < 0.02)
+    }
+
+    @Test("PlayerLooper uses the original asset when seamless composition fails")
+    func loopCompositionFailureFallsBackToOriginalAsset() async throws {
+        enum FixtureError: Error { case compositionFailed }
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeSyntheticPortraitMovie(to: url, metadata: [])
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let prepared = try #require(try await PlayerLooper.preparePlayback(from: asset) { _ in
+            throw FixtureError.compositionFailed
+        })
+        #expect(prepared.asset === asset)
+        #expect(prepared.loopRange.isValid)
     }
 }
 

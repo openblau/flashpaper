@@ -1117,11 +1117,21 @@ struct CloudKitBootstrapAndOnboardingTests {
 final class PreviewPlayer: NSObject, MusicPlaybackControlling {
     var nowPlayingItem: MPMediaItem? { nil }
     var playbackState = MPMusicPlaybackState.paused
-    var currentPlaybackTime: TimeInterval = 63
+    private var playbackTime = 63.0
+    private(set) var playbackTimeReads = 0
+    private(set) var notificationStartCount = 0
+    private(set) var notificationEndCount = 0
+    var currentPlaybackTime: TimeInterval {
+        get {
+            playbackTimeReads += 1
+            return playbackTime
+        }
+        set { playbackTime = newValue }
+    }
     func play() { playbackState = .playing }
     func pause() { playbackState = .paused }
-    func beginGeneratingPlaybackNotifications() {}
-    func endGeneratingPlaybackNotifications() {}
+    func beginGeneratingPlaybackNotifications() { notificationStartCount += 1 }
+    func endGeneratingPlaybackNotifications() { notificationEndCount += 1 }
 }
 
 

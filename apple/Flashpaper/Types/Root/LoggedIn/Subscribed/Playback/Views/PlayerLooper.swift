@@ -25,7 +25,7 @@ final class PlayerLooper {
         }
     }
 
-    private struct PreparedPlayback: @unchecked Sendable {
+    nonisolated struct PreparedPlayback: @unchecked Sendable {
         let asset: AVAsset
         let loopRange: CMTimeRange
     }
@@ -89,6 +89,27 @@ final class PlayerLooper {
         )
     }
 
+    nonisolated static func preparePlayback(
+        from asset: AVAsset,
+        buildLoop: (AVAsset) async throws -> SeamlessLoopComposition?
+    ) async throws -> PreparedPlayback? {
+        do {
+            if let seamless = try await buildLoop(asset) {
+                // The composition is already trimmed and repeated seamlessly, so loop its full range.
+                return PreparedPlayback(asset: seamless.composition, loopRange: .invalid)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            AppLogger.avFoundation.error("Failed building video loop, using original asset: \(error.localizedDescription, privacy: .public)")
+        }
+        let duration = try await asset.load(.duration)
+        guard duration.isNumeric, duration > .zero else { return nil }
+        let aligned = (try? await MovieTimelineAlignment.alignedTimeRange(for: asset)) ?? .invalid
+        let range = aligned.isValid ? aligned : .invalid
+        return PreparedPlayback(asset: asset, loopRange: range)
+    }
+
     /// Preloads asset timing and builds the seamless loop composition ahead of `viewDidAppear`.
     func prepare() {
         guard prepareTask == nil else { return }
@@ -96,17 +117,11 @@ final class PlayerLooper {
         prepareTask = Task {
             let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
             do {
-                if let seamless = try await Self.buildSeamlessLoopComposition(from: asset) {
-                    // The composition is already trimmed and repeated seamlessly, so loop its full range.
-                    return PreparedPlayback(asset: seamless.composition, loopRange: .invalid)
+                return try await Self.preparePlayback(from: asset) {
+                    try await Self.buildSeamlessLoopComposition(from: $0)
                 }
-                let duration = try await asset.load(.duration)
-                guard duration.isNumeric, duration > .zero else { return nil }
-                let aligned = (try? await MovieTimelineAlignment.alignedTimeRange(for: asset)) ?? .invalid
-                let range = aligned.isValid ? aligned : .invalid
-                return PreparedPlayback(asset: asset, loopRange: range)
             } catch {
-                AppLogger.avFoundation.error("Failed preparing video loop for playback: \(error.localizedDescription, privacy: .public)")
+                AppLogger.avFoundation.error("Failed preparing video for playback: \(error.localizedDescription, privacy: .public)")
                 return nil
             }
         }

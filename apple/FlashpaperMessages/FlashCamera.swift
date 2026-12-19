@@ -3,6 +3,7 @@
 
 import AVFoundation
 import Combine
+import Synchronization
 import UIKit
 #if FLASH_TEST_HOST
 @testable import Flashpaper
@@ -97,6 +98,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     private var configured = false
     private var generation: UUID?
     private var delay: Task<Void, Never>?
+    private let processedPhotos = Mutex<Set<Int64>>([])
     private var photoID: Int64? {
         didSet { editor.isUserInteractionEnabled = photoID == nil && !pressed }
     }
@@ -273,12 +275,24 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         setNeedsLayout()
     }
 
+    static func shouldReconfigure(authorization: AVAuthorizationStatus, configured: Bool) -> Bool {
+        authorization != .authorized || !configured
+    }
+
     func start() {
-        guard generation == nil else { return }
+        let access = AVCaptureDevice.authorizationStatus(for: .video)
+        if generation != nil {
+            if Self.shouldReconfigure(authorization: access, configured: configured) {
+                stop()
+                start()
+            } else {
+                camera.startRunningIfNeeded()
+            }
+            return
+        }
         generation = UUID()
         setReady(false)
         isUserInteractionEnabled = true
-        let access = AVCaptureDevice.authorizationStatus(for: .video)
         guard AVCaptureDevice.default(for: .video) != nil else {
             showOptions("This device needs a camera to create a flash.")
             return
@@ -344,6 +358,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         previewObservation = nil
         retryDelay?.cancel()
         photoID = nil
+        processedPhotos.withLock { $0.removeAll() }
         cancelPress()
         if configured { camera.stopRunning() }
         isUserInteractionEnabled = true
@@ -424,11 +439,13 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         }
         let settings = AVCapturePhotoSettings()
         photoID = settings.uniqueID
+        processedPhotos.withLock { $0.removeAll() }
         camera.photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         let id = photo.resolvedSettings.uniqueID
+        _ = processedPhotos.withLock { $0.insert(id) }
         let data = error == nil ? photo.fileDataRepresentation() : nil
         Task { @MainActor [weak self] in
             guard let self, id == photoID else { return }
@@ -447,8 +464,8 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings,
                                  error: Error?) {
-        guard error != nil else { return }
         let id = settings.uniqueID
+        guard processedPhotos.withLock({ !$0.contains(id) }) else { return }
         Task { @MainActor [weak self] in
             guard let self, photoID == id else { return }
             photoID = nil

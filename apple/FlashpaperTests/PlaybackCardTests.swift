@@ -148,7 +148,7 @@ struct PlaybackCardTests {
         try store.save(second)
         let items = try store.items()
         #expect(items.map(\.lastPathComponent) == [second.lastPathComponent, first.lastPathComponent])
-        let pager = SavedTapPager(items: items, startingAt: 1, store: store)
+        let pager = try #require(SavedTapPager(items: items, startingAt: 1, store: store))
         #expect(pager.navigationOrientation == .vertical)
         let current = try #require(pager.viewControllers?.first as? PlaybackViewController)
         #expect(current.messageURL == items[1])
@@ -163,6 +163,45 @@ struct PlaybackCardTests {
         #expect(next?.messageURL == items[1])
         current.dismissAction()
         #expect(try store.items() == items)
+    }
+
+    @Test("Saved media requires its account and rejects empty or out-of-range pages")
+    @MainActor
+    func savedStorageResolutionAndPageBounds() throws {
+        let previous = Current.cloudKitUserSubject.value
+        defer { Current.cloudKitUserSubject.send(previous) }
+        Current.cloudKitUserSubject.send(nil)
+        let source = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        try Data([1]).write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let unresolved = SavedTapStore.current
+        #expect(!unresolved.contains(source))
+        #expect(throws: SavedTapStore.ResolutionError.accountUnavailable) { try unresolved.save(source) }
+        #expect(throws: SavedTapStore.ResolutionError.accountUnavailable) { try unresolved.items() }
+
+        let firstID = CKRecord.ID(recordName: "fixture-a-" + UUID().uuidString)
+        Current.cloudKitUserSubject.send(CKRecord(recordType: "User", recordID: firstID))
+        let first = SavedTapStore.current
+        let secondID = CKRecord.ID(recordName: "fixture-b-" + UUID().uuidString)
+        Current.cloudKitUserSubject.send(CKRecord(recordType: "User", recordID: secondID))
+        #expect(first.directory != SavedTapStore.current.directory)
+        #expect(first.directory.lastPathComponent != "local")
+
+        let store = SavedTapStore(directory: source.deletingLastPathComponent())
+        #expect(SavedTapPager(items: [], startingAt: 0, store: store) == nil)
+        #expect(SavedTapPager(items: [source], startingAt: -1, store: store) == nil)
+        #expect(SavedTapPager(items: [source], startingAt: 1, store: store) == nil)
+        #expect(SavedTapPager(items: [source], startingAt: 0, store: store) != nil)
+    }
+
+    @Test("Saved media labels accept only finite, representable positive durations")
+    func savedMediaDurationLabels() {
+        #expect(MediaDuration.label(65.2, rounded: .up) == "1:06")
+        #expect(MediaDuration.label(65.2, rounded: .down) == "1:05")
+        for invalid in [0, -1, .nan, .infinity, -.infinity, .greatestFiniteMagnitude, Double(Int.max)] {
+            #expect(MediaDuration.valid(invalid) == nil)
+            #expect(MediaDuration.label(invalid, rounded: .up) == nil)
+        }
     }
 
     @Test("New arrivals join the end of the active movie queue without replacing the player or preview")

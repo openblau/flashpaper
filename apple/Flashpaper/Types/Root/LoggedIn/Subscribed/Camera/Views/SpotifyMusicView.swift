@@ -25,6 +25,7 @@ final class SpotifyMusicView: MusicCardPanel {
     private var position: TimeInterval = 0
     private var lastUpdate = ContinuousClock.now
     private var pendingStart: SpotifyClient.Command?
+    private var playbackRequest = SpotifyPlaybackRequest()
 
     init(keyboardHeight: CGFloat, client: SpotifyClient = .shared) {
         self.client = client
@@ -58,6 +59,7 @@ final class SpotifyMusicView: MusicCardPanel {
     }
 
     @objc private func stopObserving() {
+        playbackRequest.invalidate()
         nextCheck?.cancel()
         if client.previewID == nil { loading?.cancel() }
         imageLoad?.cancel()
@@ -69,20 +71,27 @@ final class SpotifyMusicView: MusicCardPanel {
 
     @objc private func checkPlayback() {
         guard client.isConnected, !client.isConnecting, !isScrubbing, phone == nil else { return }
+        let request = playbackRequest.begin()
         nextCheck?.cancel()
         loading?.cancel()
         if track == nil { title.text = "Checking Spotify…" }
         loading = Task { [weak self, client] in
             do {
                 let player = try await client.phonePlayer()
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.playbackRequest.isCurrent(request) else {
+                    player?.stop()
+                    return
+                }
                 guard let player else { self.refresh(); return }
                 self.phone = player
-                player.start { [weak self] event in self?.receive(event) }
+                player.start { [weak self, weak player] event in
+                    guard let self, self.phone === player else { return }
+                    self.receive(event)
+                }
             } catch {
-                guard !Task.isCancelled else { return }
-                self?.display(MusicProvider.attachedSpotify)
-                self?.showError(error)
+                guard !Task.isCancelled, let self, self.playbackRequest.isCurrent(request) else { return }
+                self.display(MusicProvider.attachedSpotify)
+                self.showError(error)
             }
         }
     }
@@ -394,7 +403,7 @@ final class SpotifyMusicView: MusicCardPanel {
         if playPause.isSelected && scrubber.value >= scrubber.maximumValue {
             clock?.invalidate()
             clock = nil
-            refresh()
+            if window != nil { refresh() }
         }
     }
 

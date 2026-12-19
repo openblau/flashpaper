@@ -85,6 +85,49 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
 struct SpotifyTests {
     private let id = "11dFghVXANMlKmJXsNCbNl"
 
+    @Test func retryDelaysUseBoundedWholeSeconds() {
+        #expect(SpotifyRetryPolicy.delay(from: nil) == 30)
+        #expect(SpotifyRetryPolicy.delay(from: "0") == 0)
+        #expect(SpotifyRetryPolicy.delay(from: " 12 ") == 12)
+        #expect(SpotifyRetryPolicy.delay(from: "300") == 300)
+        #expect(SpotifyRetryPolicy.delay(from: "301") == 300)
+        #expect(SpotifyRetryPolicy.delay(from: String(repeating: "9", count: 400)) == 300)
+        for invalid in ["", "-1", "+1", "1.5", "1e3", "NaN", "Wed, 21 Oct 2015 07:28:00 GMT"] {
+            #expect(SpotifyRetryPolicy.delay(from: invalid) == 30)
+        }
+    }
+
+    @Test func loginAttemptFinishesOnlyOnce() async throws {
+        let expected = try #require(URL(string: "com.joeblau.flashpaper.spotify://callback?code=fixture"))
+        let callback = try await withCheckedThrowingContinuation { continuation in
+            let attempt = SpotifyLoginAttempt(continuation)
+            attempt.finish(.success(expected))
+            attempt.finish(.failure(SpotifyError.signIn))
+        }
+        #expect(callback == expected)
+    }
+
+    @Test func playerUpdatesArriveOnTheMainActor() async {
+        let onMain = await withCheckedContinuation { continuation in
+            Task.detached {
+                SpotifyMainActor.deliver {
+                    continuation.resume(returning: Thread.isMainThread)
+                }
+            }
+        }
+        #expect(onMain)
+    }
+
+    @Test func onlyTheLatestPhonePlaybackRequestIsCurrent() {
+        var request = SpotifyPlaybackRequest()
+        let stale = request.begin()
+        let current = request.begin()
+        #expect(!request.isCurrent(stale))
+        #expect(request.isCurrent(current))
+        request.invalidate()
+        #expect(!request.isCurrent(current))
+    }
+
     @Test func providerSelectionRespectsOverridesAndPlayback() {
         func choose(_ selection: MusicProvider, apple: Bool, spotify: Bool, installed: Bool = true) -> MusicProvider {
             selection.resolve(applePlaying: apple, spotifyConnected: spotify,
@@ -336,6 +379,22 @@ struct SpotifyTests {
         let commands = SpotifyFixtureProtocol.commands.withLock { $0 }
         #expect(commands == ["start@21000", "pause phone"])
         #expect(client.previewID == nil)
+    }
+
+    @Test func spotifyProgressStopsWhenThePanelLeavesItsWindow() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: SpotifyClient(clientID: ""))
+        window.addSubview(panel)
+        panel.receive(.state(SpotifyPlayback(device: .init(is_private_session: false, is_restricted: false),
+                                            item: .init(id: id, name: "Live", type: "track", duration_ms: 120000,
+                                                        artists: nil, album: nil),
+                                            progress_ms: 1000, is_playing: true), canSeek: true))
+        panel.removeFromSuperview()
+        let position = panel.scrubber.value
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(panel.scrubber.value == position)
     }
 
     @Test func externalTrackChangesEndPreviewOwnershipAndCancelScrubs() throws {

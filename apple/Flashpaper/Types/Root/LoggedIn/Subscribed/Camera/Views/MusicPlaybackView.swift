@@ -156,7 +156,7 @@ final class MusicPlaybackView: MusicCardPanel {
             scrubber.cancelTracking(with: nil)
             isScrubbing = false
         }
-        songDuration = duration.flatMap { $0.isFinite && $0 > 0 && $0 < Double(Int.max) ? $0 : nil }
+        songDuration = duration.flatMap(MediaDuration.valid)
         transport.isHidden = title == nil && songDuration == nil
         setPlaying(!transport.isHidden && player.playbackState == .playing)
         if let songDuration {
