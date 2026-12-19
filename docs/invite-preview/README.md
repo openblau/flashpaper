@@ -6,11 +6,21 @@ Open [editor.html](editor.html) in a browser to change either name and export a 
 
 ## Firebase Hosting
 
-The [live invitation page](https://flashpaper-app.web.app/join/) uses the same artwork. Firebase runs `node hosting/prepare-invite.mjs` from `google/cloud` before deployment. It extracts the drawing function, fonts, licenses and background assets from the offline editor. Keep the editor and its example names outside the Hosting directory.
+The [live invitation page](https://flashpaper-app.web.app/join/) and the [Open Graph image](https://flashpaper-app.web.app/join/card.jpg?group=Weekend%20Crew&admin=Joe%20Blau) use the same artwork as the offline editor. Try the [preview page](https://flashpaper-app.web.app/join/invite?group=Weekend%20Crew&admin=Joe%20Blau) without creating or consuming an invitation.
 
-The page draws the group name from the URL fragment on the recipient’s device. Invitations do not carry an inviter name. Crawlers see the generic [Open Graph card](https://flashpaper-app.web.app/join/invite-31.jpg). To refresh it, render the editor with group name `A GROUP` and a blank inviter, export the 1200 × 630 canvas as a JPEG, and update the image URLs in `google/cloud/hosting/public/join/index.html`.
+New shares use `/join/invite?group=Weekend%20Crew&admin=Joe%20Blau#<invitation>`. Encode each parameter separately, including literal plus signs as `%2B`. Both labels are public and may appear in logs and cached previews. Omit `admin` to hide the byline. Never put the invitation in a query parameter. Only the fragment enables opening the app, and the group encoded there takes precedence over the preview. Older `/join/#<invitation>` links retain their [generic card](https://flashpaper-app.web.app/join/invite-31.jpg).
 
-From `google/cloud`, run `firebase deploy --project flashpaper-app --only hosting`. This deploys the Android association file with the invitation page. Check a synthetic invitation in Safari, then remove the fragment and confirm the group name and app link disappear.
+The `invitePreview` function returns HTML with Open Graph and Twitter metadata before JavaScript runs. The same function renders JPEGs at `/join/card.jpg`. Firebase predeploy hooks extract the drawing function, fonts, licenses and background assets from the offline editor into both bundles. Keep the template in `invites/index.html` so a static index cannot shadow the Hosting rewrite.
+
+From `google/cloud`, use Node 22 and run
+
+```sh
+npm --prefix invites ci --engine-strict
+npm --prefix invites test
+firebase deploy --project flashpaper-app --only functions:invites,hosting
+```
+
+The renderer uses a dedicated service account with no project roles. The production account already exists. When adopting it into a new Terraform state, import it as `google_service_account.invite_preview`. Test a synthetic invitation in Safari, then remove the fragment and confirm the preview remains visible and the app link disappears.
 
 ## Artwork
 

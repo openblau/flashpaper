@@ -121,6 +121,8 @@ google/captures/
 google/.cxx/
 google/cloud/functions/node_modules/
 google/cloud/functions/dist/
+google/cloud/invites/node_modules/
+google/cloud/invites/art/
 google/cloud/.firebase/
 google/cloud/firebase-debug.log
 google/cloud/hosting/public/join/art/

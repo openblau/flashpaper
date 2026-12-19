@@ -603,6 +603,24 @@ struct GroupIconTests {
 
 @Suite("Tap-to-Pair Proximity Pairing", .timeLimit(.minutes(2)))
 struct ProximityPairingTests {
+    @Test("Invite preview labels are public and never change the group opened by the app")
+    func phoneInvitePreview() throws {
+        let now: Int64 = 1_800_000_000_123
+        let offer = GroupSignal(action: .invite, group: UUID(), generation: now,
+                                title: "Weekend 🚀", sentAt: now / 1000)
+        let link = try PhoneGroupLink(owner: Data(0..<32), offer: offer)
+        let shared = link.sharingURL(admin: "Jo + Zoë & #1").absoluteString
+        let base = "https://flashpaper-app.web.app/join/invite?group=Weekend%20%F0%9F%9A%80"
+        #expect(shared == base + "&admin=Jo%20%2B%20Zo%C3%AB%20%26%20%231#" + link.bytes.pushBase64)
+        #expect(link.sharingURL(admin: "Flashpaper User").absoluteString == base + "#" + link.bytes.pushBase64)
+        let changed = shared.replacingOccurrences(of: "Weekend", with: "Other")
+        #expect(try PhoneGroupLink(changed, now: now).url == link.url)
+        #expect(try PhoneGroupLink(shared.replacingOccurrences(of: "invite?", with: "?"), now: now).route == link.route)
+        #expect(throws: PushError.self) {
+            try PhoneGroupLink(shared.replacingOccurrences(of: "web.app", with: "web.app.invalid"), now: now)
+        }
+    }
+
     @Test("Android profile replies and iOS rosters agree on the encrypted phone channel format")
     func phoneProfileWireFormat() throws {
         let now: Int64 = 1700000000123

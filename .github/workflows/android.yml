@@ -75,3 +75,6 @@ jobs:
         run: npm ci
       - name: Run Firebase push tests
         run: npm test
+      - name: Test Firebase invite previews
+        working-directory: google/cloud/invites
+        run: npm ci --engine-strict && npm test

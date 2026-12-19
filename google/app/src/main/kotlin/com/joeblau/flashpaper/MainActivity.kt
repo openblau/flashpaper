@@ -145,8 +145,9 @@ class MainActivity : ComponentActivity() {
 
         val dataUri = intent.dataString
         val inviteCandidate = intent.getStringExtra(NotificationHelper.EXTRA_INVITE_URL) ?: dataUri
-        if (inviteCandidate != null && container.cloud.peerPush.isPhoneLink(inviteCandidate)) {
-            savePhoneLink(inviteCandidate.take(321))
+        val invite = inviteCandidate?.let { container.cloud.peerPush.canonicalPhoneLink(it) }
+        if (invite != null) {
+            savePhoneLink(invite)
             intent.removeExtra(NotificationHelper.EXTRA_INVITE_URL)
             intent.data = null
             return

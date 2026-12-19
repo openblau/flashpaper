@@ -175,6 +175,16 @@ resource "google_storage_bucket" "envelopes" {
 # Least-Privilege IAM for Managed Firestore-to-FCM Push Trigger (Functions v2)
 # -----------------------------------------------------------------------------
 
+# The public preview renderer reads bundled artwork only. It needs no project roles.
+resource "google_service_account" "invite_preview" {
+  project      = var.project_id
+  account_id   = "flashpaper-${var.environment}-invites"
+  display_name = "Flashpaper Invite Previews (${var.environment})"
+  description  = "Public invitation metadata and card rendering. No project roles."
+
+  depends_on = [google_project_service.enabled]
+}
+
 resource "google_service_account" "push_trigger" {
   project      = var.project_id
   account_id   = "flashpaper-${var.environment}-push"

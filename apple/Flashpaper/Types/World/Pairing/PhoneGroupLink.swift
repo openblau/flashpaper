@@ -6,7 +6,8 @@ import UIKit
 /// Only its route digest reaches the relay. The redemption echoes the ID inside
 /// an authenticated peer box, binding the first valid request to one phone.
 nonisolated struct PhoneGroupLink {
-    static let web = "https://flashpaper-app.web.app/join/#"
+    private static let landing = "https://flashpaper-app.web.app/join/"
+    static let web = landing + "#"
     static let app = "com.joeblau.flashpaper.join://group/#"
     let owner: Data
     let offer: GroupSignal
@@ -14,6 +15,18 @@ nonisolated struct PhoneGroupLink {
 
     var url: URL { URL(string: Self.web + bytes.pushBase64)! }
     var route: String { Data(SHA256.hash(data: bytes)).pushBase64 }
+
+    // Only the public preview labels go before '#'. Keep stored links and app handoffs bare.
+    func sharingURL(admin: String?) -> URL {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard let title = offer.title.addingPercentEncoding(withAllowedCharacters: allowed) else { return url }
+        var preview = Self.landing + "invite?group=" + title
+        let name = FlashPreview(sender: ProfileName.sender(admin), type: 1).sender
+        if !name.isEmpty, let value = name.addingPercentEncoding(withAllowedCharacters: allowed) {
+            preview += "&admin=" + value
+        }
+        return URL(string: preview + "#" + bytes.pushBase64) ?? url
+    }
 
     init(owner: Data, offer: GroupSignal) throws {
         guard owner.count == 32, offer.action == .invite, offer.generation / 1000 == offer.sentAt,
@@ -24,8 +37,11 @@ nonisolated struct PhoneGroupLink {
     }
 
     init(_ text: String, now: Int64) throws {
-        guard let prefix = [Self.web, Self.app].first(where: { text.hasPrefix($0) }),
-              text.utf8.count <= 320, let raw = Data(pushBase64: String(text.dropFirst(prefix.count))),
+        guard text.utf8.count <= 1024, let separator = text.firstIndex(of: "#") else { throw PushError.invalid }
+        let path = text[..<separator].prefix { $0 != "?" }
+        let token = text[text.index(after: separator)...]
+        guard path == Self.landing || path == Self.landing + "invite" || text.hasPrefix(Self.app),
+              (115...259).contains(token.utf8.count), let raw = Data(pushBase64: String(token)),
               raw.count > 85 else { throw PushError.invalid }
         let signal = try GroupSignal.decode(Data(raw.dropFirst(32)), now: now / 1000)
         guard signal.generation > now - 86_400_000 else { throw PushError.invalid }
@@ -131,7 +147,9 @@ extension PeerPush {
         try await post(["action": "register", "token": token, "route": link.route, "owner": credential])
         guard identity()?.publicKey.rawRepresentation == owner, ownedRecord(group) != nil else { throw PushError.invalid }
         saveLink(link, credential: credential, now: linkTime)
-        return link.url
+        let admin = ProfileName.sender(Current.cloudKitUserSubject.value?[UserAliasKey.name] as? String)
+            ?? ProfileName.cachedSender()
+        return link.sharingURL(admin: admin)
     }
 
     func saveLink(_ link: PhoneGroupLink, credential: String, now: Int64) {

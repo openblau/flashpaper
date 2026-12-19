@@ -3,6 +3,8 @@ package com.joeblau.flashpaper.core.cloud
 import com.joeblau.flashpaper.core.crypto.AgreementKeyPair
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.senderDisplayName
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Base64
 
@@ -18,6 +20,15 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
     private val bytes = owner + offer.encode()
     val url = WEB + bytes.web64()
     val route = MessageDigest.getInstance("SHA-256").digest(bytes).web64()
+
+    // The separate path lets older Android apps open the browser fallback for query links.
+    fun sharingUrl(admin: String?): String {
+        fun encode(name: String) = URLEncoder.encode(name, "UTF-8")
+            .replace("+", "%20").replace("*", "%2A").replace("%7E", "~")
+        val name = FlashPreview.from(admin.senderDisplayName(), 1).sender
+        val byline = if (name.isEmpty()) "" else "&admin=" + encode(name)
+        return LANDING + "invite?group=" + encode(offer.title) + byline + "#" + bytes.web64()
+    }
 
     fun request(key: AgreementKeyPair): String {
         val channel = PeerChannel(key, owner)
@@ -92,14 +103,24 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
     )
 
     companion object {
-        const val WEB = "https://flashpaper-app.web.app/join/#"
+        private const val LANDING = "https://flashpaper-app.web.app/join/"
+        const val WEB = LANDING + "#"
         const val APP = "com.joeblau.flashpaper.join://group/#"
         private val LINK_JOIN_INFO = "flashpaper/link-join/v1".encodeToByteArray()
         private val LINK_PROOF_DOMAIN = "flashpaper/link-proof/v1".encodeToByteArray()
 
+        // Never persist or trust the public preview labels when opening an invite.
+        fun canonicalUrl(text: String): String? {
+            if (text.length > 1024) return null
+            val token = text.substringAfter('#', "")
+            if (token.length !in 115..259) return null
+            val path = text.substringBefore('#').substringBefore('?')
+            if (path != LANDING && path != LANDING + "invite" && !text.startsWith(APP)) return null
+            return WEB + token
+        }
+
         fun parse(text: String, now: Long = System.currentTimeMillis()): PhoneGroupLink {
-            require(text.length <= 320)
-            val token = text.removePrefix(listOf(WEB, APP).first { text.startsWith(it) })
+            val token = requireNotNull(canonicalUrl(text)).removePrefix(WEB)
             val raw = Base64.getUrlDecoder().decode(token)
             require(raw.size > 85 && raw.web64() == token)
             val signal = GroupSignal.decode(raw.copyOfRange(32, raw.size), now / 1000)

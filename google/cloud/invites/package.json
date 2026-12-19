@@ -1,0 +1,23 @@
+{
+  "name": "flashpaper-invite-preview",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "build": "node ../hosting/prepare-invite.mjs --server",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@fontsource/noto-color-emoji": "5.3.4",
+    "@napi-rs/canvas": "1.2.1",
+    "firebase-admin": "^14.7.0",
+    "firebase-functions": "^7.4.1"
+  },
+  "devDependencies": {
+    "express": "5.3.0"
+  }
+}

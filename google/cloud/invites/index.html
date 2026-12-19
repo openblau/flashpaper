@@ -6,28 +6,29 @@
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex,nofollow">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
-  <title>Group invitation · Flashpaper</title>
-  <meta name="description" content="You’re invited to a group on Flashpaper. Open the invitation on your phone to review it.">
+  <title>{{title}}</title>
+  <meta name="description" content="{{description}}">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Flashpaper">
-  <meta property="og:title" content="Join a group on Flashpaper">
-  <meta property="og:description" content="Open the invitation on your phone to review the group before joining.">
-  <meta property="og:url" content="https://flashpaper-app.web.app/join/">
-  <meta property="og:image" content="https://flashpaper-app.web.app/join/invite-31.jpg">
+  <meta property="og:title" content="{{title}}">
+  <meta property="og:description" content="{{description}}">
+  <meta property="og:url" content="{{url}}">
+  <meta property="og:image" content="{{image}}">
   <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Join a group on Flashpaper">
+  <meta property="og:image:alt" content="{{alt}}">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Join a group on Flashpaper">
-  <meta name="twitter:description" content="Open the invitation on your phone to review the group before joining.">
-  <meta name="twitter:image" content="https://flashpaper-app.web.app/join/invite-31.jpg">
-  <meta name="twitter:image:alt" content="Join a group on Flashpaper">
-  <link rel="icon" href="flashpaper.png">
+  <meta name="twitter:title" content="{{title}}">
+  <meta name="twitter:description" content="{{description}}">
+  <meta name="twitter:image" content="{{image}}">
+  <meta name="twitter:image:alt" content="{{alt}}">
+  <link rel="icon" href="/join/flashpaper.png">
   <style>
-    @font-face { font-family: Pen; src: url(art/Pen.woff2) }
-    @font-face { font-family: Barlow; src: url(art/Barlow.woff2) }
-    @font-face { font-family: Bold; src: url(art/Bold.woff2) }
+    @font-face { font-family: Pen; src: url(/join/art/Pen.woff2) }
+    @font-face { font-family: Barlow; src: url(/join/art/Barlow.woff2) }
+    @font-face { font-family: Body; src: url(/join/art/Body.woff2) }
+    @font-face { font-family: Bold; src: url(/join/art/Bold.woff2) }
     * { box-sizing: border-box }
     [hidden] { display: none }
     body { color-scheme: dark; color: #fff4e3; background: #0c0b0a; margin: 0;
@@ -42,11 +43,12 @@
     a:focus-visible { outline: 3px solid #ffad5f; outline-offset: 4px }
     small { color: #b6ada4; font-size: 14px }
   </style>
-  <script defer src="open.js"></script>
+  <script defer src="/join/open.js"></script>
 </head>
 <body>
   <main>
-    <img id="generic" width="1200" height="630" src="invite-31.jpg" alt="Join a group on Flashpaper">
+    <img id="generic" width="1200" height="630" src="/join/invite-31.jpg" alt="Join a group on Flashpaper"
+         data-group="{{group}}" data-admin="{{admin}}" data-preview="{{preview}}" data-alt="{{alt}}">
     <canvas id="card" hidden width="1200" height="630" role="img" dir="ltr"></canvas>
     <h1>Group invitation</h1>
     <p id="message" role="status">Open the complete invitation link you received from the group owner.</p>
@@ -55,8 +57,8 @@
       <small>Need the app? Install the latest Flashpaper beta on your phone, then tap the original link again.</small>
     </div>
   </main>
-  <img id="bg" hidden data-src="art/background.png" alt="">
-  <img id="paper" hidden data-src="art/paper.jpg" alt="">
-  <img id="icon" hidden data-src="flashpaper.png" alt="">
+  <img id="bg" hidden data-src="/join/art/background.png" alt="">
+  <img id="paper" hidden data-src="/join/art/paper.jpg" alt="">
+  <img id="icon" hidden data-src="/join/flashpaper.png" alt="">
 </body>
 </html>

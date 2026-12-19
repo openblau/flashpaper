@@ -1,21 +1,21 @@
-// The fragment stays on this device. Link previews only see the generic artwork.
+// Only the group and admin labels are public. The invitation stays in the fragment.
 const generic = document.getElementById('generic');
 const card = document.getElementById('card');
 const actions = document.getElementById('actions');
 const message = document.getElementById('message');
 const openLink = document.getElementById('open');
 
-async function showCard(token, name) {
+async function showCard(token, name, admin) {
   const [{ draw }] = await Promise.all([
     import('./art/card.js'),
-    ...['Pen', 'Barlow', 'Bold'].map(face => document.fonts.load('32px ' + face)),
+    ...['Pen', 'Barlow', 'Body', 'Bold'].map(face => document.fonts.load('32px ' + face)),
     ...Array.from(document.querySelectorAll('img[data-src]'), img => {
       if (!img.src) img.src = img.dataset.src;
       return img.decode();
     }),
   ]);
   if (location.hash !== '#' + token) return;
-  draw(card, name, '');
+  draw(card, name, admin);
   generic.hidden = true;
   card.hidden = false;
 }
@@ -24,6 +24,9 @@ function showInvitation() {
   const token = location.hash.slice(1);
   actions.hidden = true;
   generic.hidden = false;
+  const preview = !token && (generic.dataset.group || generic.dataset.admin);
+  generic.src = preview ? generic.dataset.preview : '/join/invite-31.jpg';
+  generic.alt = preview ? generic.dataset.alt : 'Join a group on Flashpaper';
   card.hidden = true;
   card.removeAttribute('aria-label');
   openLink.removeAttribute('href');
@@ -45,7 +48,9 @@ function showInvitation() {
     openLink.href = 'com.joeblau.flashpaper.join://group/#' + token;
     actions.hidden = false;
     // Artwork is optional. Even on a slow connection the link should work immediately.
-    showCard(token, name).catch(() => {});
+    // The token decides the title. Ignore any byline from a mismatched preview.
+    const admin = generic.dataset.group === name ? generic.dataset.admin : '';
+    showCard(token, name, admin).catch(() => {});
   } catch {
     message.textContent = 'This invitation is incomplete. Ask the group owner for a new link.';
   }

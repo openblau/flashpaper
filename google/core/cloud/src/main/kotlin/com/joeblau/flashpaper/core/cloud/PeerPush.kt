@@ -936,7 +936,8 @@ class PeerPush internal constructor(
         require(user == uid() && local(user)?.publicKey?.contentEquals(key.publicKey) == true)
         require(ownedGroup(group.id)?.ownerUid == user)
         saveLink(link, credential, System.currentTimeMillis())
-        link.url
+        val profile = (authState.value as? AuthState.SignedIn)?.user
+        link.sharingUrl(profile?.takeIf { it.uid == user }?.displayName)
     }
 
     @Synchronized
@@ -1046,7 +1047,7 @@ class PeerPush internal constructor(
         media.refresh()
     }
 
-    fun isPhoneLink(text: String) = text.startsWith(PhoneGroupLink.WEB) || text.startsWith(PhoneGroupLink.APP)
+    fun canonicalPhoneLink(text: String) = PhoneGroupLink.canonicalUrl(text)
     fun previewPhoneLink(text: String): String? = runCatching { PhoneGroupLink.parse(text).offer.title }.getOrNull()
 
     suspend fun joinPhoneLink(text: String) = withContext(Dispatchers.IO) {
