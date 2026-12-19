@@ -64,16 +64,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -641,10 +641,14 @@ interface SensorAccessProvider {
     fun isMotionHardwareAvailable(): Boolean
 }
 
+internal fun accessWithoutGrantedPermission(hasRequestedBefore: Boolean): SensorAccess =
+    if (hasRequestedBefore) SensorAccess.DENIED else SensorAccess.NOT_DETERMINED
+
 class AndroidSensorAccessProvider(
     context: Context,
     private val motionSensor: MotionSensor? = null,
     private val locationSensor: LocationSensor? = null,
+    private val hasRequestedBefore: (SensorSetting) -> Boolean = { false },
 ) : SensorAccessProvider {
     private val appContext: Context = context.applicationContext
 
@@ -663,7 +667,7 @@ class AndroidSensorAccessProvider(
                         Manifest.permission.ACCESS_COARSE_LOCATION,
                     ) == PackageManager.PERMISSION_GRANTED
                 )
-            if (granted) SensorAccess.AUTHORIZED else SensorAccess.NOT_DETERMINED
+            if (granted) SensorAccess.AUTHORIZED else accessWithoutGrantedPermission(hasRequestedBefore(setting))
         }
         SensorSetting.MOTION -> {
             if (!isMotionHardwareAvailable()) {
@@ -677,7 +681,7 @@ class AndroidSensorAccessProvider(
                 } else {
                     true
                 }
-                if (granted) SensorAccess.AUTHORIZED else SensorAccess.NOT_DETERMINED
+                if (granted) SensorAccess.AUTHORIZED else accessWithoutGrantedPermission(hasRequestedBefore(setting))
             }
         }
     }
@@ -792,11 +796,17 @@ class CameraViewModel(
         var didFinishUiTransition: Boolean = false,
     )
 
+    private data class PendingSensorEnable(
+        val accountUid: String,
+        val groupId: String,
+        val setting: SensorSetting,
+    )
+
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
-    private val _effects = MutableSharedFlow<CameraTransientEffect>(extraBufferCapacity = 16)
-    val effects: SharedFlow<CameraTransientEffect> = _effects.asSharedFlow()
+    private val _effects = Channel<CameraTransientEffect>(Channel.UNLIMITED)
+    val effects: Flow<CameraTransientEffect> = _effects.receiveAsFlow()
 
     private val cancelSendController: CancelSendController = CancelSendController(
         scope = viewModelScope,
@@ -815,6 +825,10 @@ class CameraViewModel(
     private var toastDismissJob: Job? = null
     private var sensorPrefsJob: Job? = null
     private var localSensorPrefs: GroupCapturePreferences = GroupCapturePreferences()
+    private var observedSensorAccountUid: String? = null
+    private var sensorPreferencesRevision = 0L
+    private var pendingSensorWrites = 0
+    private var pendingSensorEnable: PendingSensorEnable? = null
     @Volatile
     private var outboxDirectoryReady: Boolean = false
     private val flightBitmapLock = Any()
@@ -848,6 +862,8 @@ class CameraViewModel(
     }
 
     fun onPermissionResultChanged() {
+        locationSensor?.onPermissionStateChanged()
+        enablePendingSensorIfAuthorized()
         refreshSensorControls()
         if (isCameraForeground) {
             syncSensorMonitoring(isForeground = true)
@@ -1068,6 +1084,7 @@ class CameraViewModel(
         // Turning OFF an active toggle never requires a consent dialog.
         if (alreadyEnabled) {
             haptics?.play(HapticCue.SELECTION)
+            pendingSensorEnable = null
             applyGroupSettingChange(resolvedGroup.id, setting, enabled = false)
             return
         }
@@ -1101,40 +1118,27 @@ class CameraViewModel(
             }
         }
 
-        if (access == SensorAccess.DENIED) {
-            _effects.tryEmit(CameraTransientEffect.OpenAppSettings)
-            return
-        }
-
         haptics?.play(HapticCue.SELECTION)
-        applyGroupSettingChange(resolvedGroup.id, setting, enabled = true)
-        if (access == SensorAccess.NOT_DETERMINED) {
-            _effects.tryEmit(CameraTransientEffect.RequestSensorPermission(setting))
-        }
+        requestAccessAndEnable(setting = setting, groupId = resolvedGroup.id)
     }
 
     /**
-     * Confirms the active first-time sensor consent dialog: records explicit consent, unpauses
-     * the sensor globally, enables it for the chosen target group, and requests OS permission if needed.
+     * Records explicit consent, then enables the chosen group only after live OS authorization.
      */
     fun confirmSensorConsent() {
         val pending = _uiState.value.pendingSensorConsent ?: return
         _uiState.update { it.copy(pendingSensorConsent = null) }
         haptics?.play(HapticCue.SELECTION)
 
+        val accountUid = currentAccountUid()
         viewModelScope.launch {
-            grantConsentAndEnable(
-                setting = pending.setting,
-                groupId = pending.targetGroup.id,
-            )
-            when (pending.access) {
-                SensorAccess.NOT_DETERMINED -> {
-                    _effects.tryEmit(CameraTransientEffect.RequestSensorPermission(pending.setting))
-                }
-                SensorAccess.DENIED -> {
-                    _effects.tryEmit(CameraTransientEffect.OpenAppSettings)
-                }
-                SensorAccess.AUTHORIZED, SensorAccess.UNAVAILABLE -> Unit
+            if (currentAccountUid() != accountUid) return@launch
+            recordSensorConsent(pending.setting, accountUid)
+            if (currentAccountUid() == accountUid && _uiState.value.groups.any { it.id == pending.targetGroup.id }) {
+                requestAccessAndEnable(
+                    setting = pending.setting,
+                    groupId = pending.targetGroup.id,
+                )
             }
         }
     }
@@ -1271,7 +1275,7 @@ class CameraViewModel(
             )
         }
         haptics?.play(HapticCue.SHUTTER)
-        _effects.tryEmit(CameraTransientEffect.ScreenFlash)
+        _effects.trySend(CameraTransientEffect.ScreenFlash)
         cancelSendController.beginCountdown(
             sendId = sendId,
             group = group,
@@ -1510,7 +1514,7 @@ class CameraViewModel(
             musicCoordinator?.onRecordingFinished()
         }
         haptics?.play(HapticCue.RECORDING_STOPPED)
-        _effects.tryEmit(CameraTransientEffect.ScreenFlash)
+        _effects.trySend(CameraTransientEffect.ScreenFlash)
         cancelSendController.beginCountdown(
             sendId = session.sendId,
             group = session.group,
@@ -1707,6 +1711,7 @@ class CameraViewModel(
             }.collectLatest { (ordered, pages) ->
                 cancelActiveFlight()
                 val activeIds = ordered.map { it.id }.toSet()
+                if (pendingSensorEnable?.groupId !in activeIds) pendingSensorEnable = null
                 _uiState.update { state ->
                     val clampedPage = if (pages.isEmpty()) 0 else state.currentPage.coerceIn(0, pages.lastIndex)
                     state.copy(
@@ -1759,16 +1764,38 @@ class CameraViewModel(
             ) { user, pauses ->
                 (user?.uid ?: DEFAULT_ACCOUNT_UID) to pauses
             }.collectLatest { (accountUid, globalPauses) ->
+                val accountChanged = observedSensorAccountUid != accountUid
+                if (accountChanged) {
+                    observedSensorAccountUid = accountUid
+                    sensorPreferencesRevision++
+                    pendingSensorEnable = null
+                    localSensorPrefs = GroupCapturePreferences(
+                        accountUid = accountUid,
+                        globalPauses = globalPauses,
+                    )
+                    _uiState.update { it.copy(pendingSensorConsent = null) }
+                }
+
                 val store = sensorPreferencesStore
                 if (store != null) {
                     sensorPrefsJob?.cancel()
                     sensorPrefsJob = viewModelScope.launch {
                         store.observe(accountUid).collectLatest { persisted ->
+                            val groupBitmasks = if (pendingSensorWrites > 0 && localSensorPrefs.accountUid == accountUid) {
+                                localSensorPrefs.groupBitmasks
+                            } else {
+                                persisted.groupBitmasks
+                            }
                             val merged = persisted.copy(
-                                globalPauses = mergeGlobalPauses(persisted.globalPauses, globalPauses),
+                                groupBitmasks = groupBitmasks,
+                                globalPauses = globalPauses,
                             )
+                            val globalChanged = localSensorPrefs.globalPauses != merged.globalPauses
                             localSensorPrefs = merged
                             refreshSensorControls()
+                            if (globalChanged && isCameraForeground) {
+                                syncSensorMonitoring(isForeground = true)
+                            }
                         }
                     }
                 } else {
@@ -1778,6 +1805,12 @@ class CameraViewModel(
                         hasWeatherDecision = globalPauses.hasWeatherConsent || globalPauses.weatherPaused,
                     )
                     refreshSensorControls()
+                    if (!accountChanged && isCameraForeground) {
+                        syncSensorMonitoring(isForeground = true)
+                    }
+                }
+                if (accountChanged && isCameraForeground) {
+                    syncSensorMonitoring(isForeground = true)
                 }
             }
         }
@@ -1812,6 +1845,7 @@ class CameraViewModel(
 
     private fun syncSensorMonitoring(isForeground: Boolean) {
         val accountUid = currentAccountUid()
+        val revision = sensorPreferencesRevision
         val groupIds = _uiState.value.groups.map { it.id }
         viewModelScope.launch {
             val coordinator = sensorCoordinator
@@ -1821,8 +1855,10 @@ class CameraViewModel(
                     activeGroupIds = groupIds,
                     isForeground = isForeground,
                 )
-                localSensorPrefs = prefs
-                refreshSensorControls()
+                if (currentAccountUid() == accountUid && sensorPreferencesRevision == revision) {
+                    localSensorPrefs = prefs
+                    refreshSensorControls()
+                }
             } else {
                 val prefs = currentSensorPreferences()
                 val anyMotion = groupIds.any { prefs.isEnabled(it, SensorSetting.MOTION) }
@@ -1831,8 +1867,12 @@ class CameraViewModel(
                     isGloballyAllowed = prefs.isSharingAllowed(SensorSetting.MOTION),
                     hasEnabledTargetGroup = anyMotion,
                 )
-                val anyWeather = groupIds.any { prefs.isEnabled(it, SensorSetting.WEATHER) }
-                if (isForeground && prefs.isSharingAllowed(SensorSetting.WEATHER) && anyWeather) {
+                val anyLocation = groupIds.any { prefs.isEffectiveEnabled(it, SensorSetting.LOCATION) }
+                if (isForeground && anyLocation) {
+                    locationSensor?.refreshCurrentLocation(highAccuracy = true)
+                }
+                val anyWeather = groupIds.any { prefs.isEffectiveEnabled(it, SensorSetting.WEATHER) }
+                if (isForeground && anyWeather) {
                     locationSensor?.refreshWeatherLocationIfStale(epochClockMs())
                 }
             }
@@ -1846,41 +1886,61 @@ class CameraViewModel(
     ) {
         val accountUid = currentAccountUid()
         val activeGroupIds = _uiState.value.groups.map { it.id }
+        val revision = ++sensorPreferencesRevision
+        pendingSensorWrites++
 
-        // Optimistically update local state immediately so UI bounces crisply on the same frame.
         localSensorPrefs = localSensorPrefs.set(groupId, setting, enabled)
         refreshSensorControls()
 
         viewModelScope.launch {
-            val store = sensorPreferencesStore
-            if (store != null) {
-                val updated = store.setEnabled(accountUid, groupId, setting, enabled)
-                localSensorPrefs = updated.copy(
-                    globalPauses = mergeGlobalPauses(updated.globalPauses, localSensorPrefs.globalPauses),
-                )
-                refreshSensorControls()
-            }
-            if (isCameraForeground) {
-                val anyMotion = activeGroupIds.any { localSensorPrefs.isEnabled(it, SensorSetting.MOTION) }
-                motionSensor?.updateMonitoring(
-                    isForeground = true,
-                    isGloballyAllowed = localSensorPrefs.isSharingAllowed(SensorSetting.MOTION),
-                    hasEnabledTargetGroup = anyMotion,
-                )
-                if (enabled && setting == SensorSetting.WEATHER) {
-                    locationSensor?.refreshWeatherLocationIfStale(epochClockMs())
-                } else if (enabled && setting == SensorSetting.LOCATION) {
-                    locationSensor?.refreshCurrentLocation(highAccuracy = true)
+            try {
+                val coordinator = sensorCoordinator
+                val updated = when {
+                    coordinator != null -> coordinator.setGroupSetting(
+                        accountUid = accountUid,
+                        groupId = groupId,
+                        setting = setting,
+                        enabled = enabled,
+                        activeGroupIds = activeGroupIds,
+                        isForeground = isCameraForeground,
+                    )
+                    sensorPreferencesStore != null -> sensorPreferencesStore.setEnabled(
+                        accountUid = accountUid,
+                        groupId = groupId,
+                        setting = setting,
+                        enabled = enabled,
+                    )
+                    else -> null
                 }
+                val isCurrent = currentAccountUid() == accountUid && sensorPreferencesRevision == revision
+                if (updated != null && isCurrent) {
+                    localSensorPrefs = updated
+                    refreshSensorControls()
+                }
+                if (isCurrent && isCameraForeground && coordinator == null) {
+                    val anyMotion = activeGroupIds.any { localSensorPrefs.isEnabled(it, SensorSetting.MOTION) }
+                    motionSensor?.updateMonitoring(
+                        isForeground = true,
+                        isGloballyAllowed = localSensorPrefs.isSharingAllowed(SensorSetting.MOTION),
+                        hasEnabledTargetGroup = anyMotion,
+                    )
+                    if (enabled && localSensorPrefs.isEffectiveEnabled(groupId, setting)) {
+                        when (setting) {
+                            SensorSetting.WEATHER -> locationSensor?.refreshWeatherLocationIfStale(epochClockMs())
+                            SensorSetting.LOCATION -> locationSensor?.refreshCurrentLocation(highAccuracy = true)
+                            SensorSetting.MOTION, SensorSetting.LOCK -> Unit
+                        }
+                    }
+                }
+            } finally {
+                pendingSensorWrites--
             }
         }
     }
 
-    private suspend fun grantConsentAndEnable(
-        setting: SensorSetting,
-        groupId: String,
-    ) {
-        val accountUid = currentAccountUid()
+    private suspend fun recordSensorConsent(setting: SensorSetting, accountUid: String) {
+        sensorPreferencesStore?.setGlobalSharing(accountUid, setting, enabled = true)
+        if (currentAccountUid() != accountUid) return
         appPreferencesRepository.updateGlobalSensorPauses { current ->
             when (setting) {
                 SensorSetting.MOTION -> current.copy(motionPaused = false, hasMotionConsent = true)
@@ -1889,18 +1949,49 @@ class CameraViewModel(
                 SensorSetting.LOCK -> current
             }
         }
-        sensorPreferencesStore?.setGlobalSharing(setting, enabled = true)
+        if (currentAccountUid() != accountUid) return
         val updatedPauses = appPreferencesRepository.globalSensorPauses.value
-        localSensorPrefs = localSensorPrefs
-            .copy(
-                globalPauses = updatedPauses,
-                hasWeatherDecision = updatedPauses.hasWeatherConsent || updatedPauses.weatherPaused,
-            )
-            .set(groupId, setting, enabled = true)
-        sensorPreferencesStore?.setEnabled(accountUid, groupId, setting, enabled = true)
+        localSensorPrefs = localSensorPrefs.copy(
+            globalPauses = updatedPauses,
+            hasWeatherDecision = updatedPauses.hasWeatherConsent || updatedPauses.weatherPaused,
+        )
         refreshSensorControls()
-        if (isCameraForeground) {
-            syncSensorMonitoring(isForeground = true)
+    }
+
+    private fun requestAccessAndEnable(setting: SensorSetting, groupId: String) {
+        when (val access = sensorAccessProvider.accessFor(setting)) {
+            SensorAccess.AUTHORIZED -> {
+                pendingSensorEnable = null
+                applyGroupSettingChange(groupId, setting, enabled = true)
+            }
+            SensorAccess.NOT_DETERMINED, SensorAccess.DENIED -> {
+                pendingSensorEnable = PendingSensorEnable(
+                    accountUid = currentAccountUid(),
+                    groupId = groupId,
+                    setting = setting,
+                )
+                _effects.trySend(
+                    if (access == SensorAccess.DENIED) {
+                        CameraTransientEffect.OpenAppSettings
+                    } else {
+                        CameraTransientEffect.RequestSensorPermission(setting)
+                    },
+                )
+            }
+            SensorAccess.UNAVAILABLE -> pendingSensorEnable = null
+        }
+    }
+
+    private fun enablePendingSensorIfAuthorized() {
+        val pending = pendingSensorEnable ?: return
+        if (pending.accountUid != currentAccountUid() || _uiState.value.groups.none { it.id == pending.groupId }) {
+            pendingSensorEnable = null
+            return
+        }
+        when (sensorAccessProvider.accessFor(pending.setting)) {
+            SensorAccess.AUTHORIZED -> requestAccessAndEnable(pending.setting, pending.groupId)
+            SensorAccess.UNAVAILABLE -> pendingSensorEnable = null
+            SensorAccess.NOT_DETERMINED, SensorAccess.DENIED -> Unit
         }
     }
 
@@ -1961,16 +2052,9 @@ class CameraViewModel(
         }
         val selection = prefs.snapshotFor(groupId, prefs.globalPauses)
         val activity = if (selection.includeMotion) motionSensor?.current else null
-        val fix = if (selection.includeLocation && locationSensor?.hasLocationPermission == true) {
-            locationSensor.lastKnownLocation.value?.takeIf { it.isValidCoordinates && it.hasValidAccuracy }
-        } else {
-            null
-        }
-        val placeName = if (fix != null) {
-            locationSensor?.lastKnownPlaceName?.value?.trim()?.takeIf { it.isNotEmpty() }
-        } else {
-            null
-        }
+        val reading = if (selection.includeLocation) locationSensor?.currentLocation() else null
+        val fix = reading?.fix
+        val placeName = reading?.placeName?.trim()?.takeIf { it.isNotEmpty() }
         val weatherArea = if (selection.includeWeather) {
             locationSensor?.resolveWeatherArea(nowEpochMs)
         } else {
@@ -2247,17 +2331,6 @@ class CameraViewModel(
                 SensorSetting.LOCATION -> pauses.locationPaused
             }
 
-        private fun mergeGlobalPauses(
-            storePauses: GlobalSensorPauses,
-            appPauses: GlobalSensorPauses,
-        ): GlobalSensorPauses = GlobalSensorPauses(
-            motionPaused = appPauses.motionPaused,
-            weatherPaused = appPauses.weatherPaused,
-            locationPaused = appPauses.locationPaused,
-            hasMotionConsent = storePauses.hasMotionConsent || appPauses.hasMotionConsent,
-            hasWeatherConsent = storePauses.hasWeatherConsent || appPauses.hasWeatherConsent,
-            hasLocationConsent = storePauses.hasLocationConsent || appPauses.hasLocationConsent,
-        )
     }
 }
 

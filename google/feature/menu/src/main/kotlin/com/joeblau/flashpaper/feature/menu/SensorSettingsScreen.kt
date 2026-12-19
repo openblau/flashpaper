@@ -166,13 +166,14 @@ class GroupPreferencesSensorGlobalSharingStore(
     private val store: GroupCapturePreferencesStore,
     scope: CoroutineScope,
     initial: GlobalSensorPauses = GlobalSensorPauses(),
+    private val accountUid: String = "local",
 ) : SensorGlobalSharingStore {
     private val _globalPauses = MutableStateFlow(initial)
     override val globalPauses: StateFlow<GlobalSensorPauses> = _globalPauses.asStateFlow()
 
     init {
         scope.launch {
-            store.observeGlobalPauses().collectLatest { pauses ->
+            store.observeGlobalPauses(accountUid).collectLatest { pauses ->
                 _globalPauses.value = pauses
             }
         }
@@ -182,7 +183,7 @@ class GroupPreferencesSensorGlobalSharingStore(
         setting: SensorSetting,
         enabled: Boolean,
     ): GlobalSensorPauses {
-        val updated = store.setGlobalSharing(setting, enabled)
+        val updated = store.setGlobalSharing(accountUid, setting, enabled)
         _globalPauses.value = updated
         return updated
     }
@@ -274,6 +275,7 @@ class SensorSettingsController(
     private val onAction: (SensorSettingsAction) -> Unit = {},
     private val weatherAttribution: WeatherAttribution = WeatherAttribution(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    scope: CoroutineScope? = null,
 ) {
     private var pendingAccess: SensorSetting? = null
     private var consentDialog: SensorConsentDialogState? = null
@@ -282,6 +284,12 @@ class SensorSettingsController(
 
     private val _uiState = MutableStateFlow(buildUiState(sharingStore.globalPauses.value))
     val uiState: StateFlow<SensorSettingsUiState> = _uiState.asStateFlow()
+
+    init {
+        scope?.launch {
+            sharingStore.globalPauses.collectLatest { pauses -> publish(pauses) }
+        }
+    }
 
     /**
      * Handles a user switch toggle request for [setting].

@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -46,6 +47,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -547,6 +549,116 @@ class CameraFeatureTest {
         assertTrue(consent!!.prompt.formattedMessage(consent.access).contains("Android Settings"))
     }
 
+    @Test
+    fun undecidedPermissionQueuesRequestAndEnablesGroupOnlyAfterGrant() = runTest(testDispatcher) {
+        var access = SensorAccess.NOT_DETERMINED
+        val provider = object : SensorAccessProvider {
+            override fun accessFor(setting: SensorSetting): SensorAccess =
+                if (setting == SensorSetting.LOCK) SensorAccess.AUTHORIZED else access
+
+            override fun isMotionHardwareAvailable(): Boolean = true
+        }
+        val env = createEnvironment(this, sensorAccessProvider = provider)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+
+        env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
+        assertNotNull(env.viewModel.uiState.value.pendingSensorConsent)
+        env.viewModel.confirmSensorConsent()
+        runCurrent()
+
+        assertTrue(env.preferences.globalSensorPauses.value.hasMotionConsent)
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+        assertEquals(
+            CameraTransientEffect.RequestSensorPermission(SensorSetting.MOTION),
+            withTimeoutOrNull(1_000L) { env.viewModel.effects.first() },
+        )
+
+        access = SensorAccess.DENIED
+        env.viewModel.onPermissionResultChanged()
+        runCurrent()
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+        access = SensorAccess.AUTHORIZED
+        env.viewModel.onPermissionResultChanged()
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+    }
+
+    @Test
+    fun deniedConsentQueuesSettingsAndDoesNotEnableUntilAuthorization() = runTest(testDispatcher) {
+        var access = SensorAccess.DENIED
+        val provider = object : SensorAccessProvider {
+            override fun accessFor(setting: SensorSetting): SensorAccess =
+                if (setting == SensorSetting.LOCK) SensorAccess.AUTHORIZED else access
+
+            override fun isMotionHardwareAvailable(): Boolean = true
+        }
+        val env = createEnvironment(this, sensorAccessProvider = provider)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+
+        env.viewModel.onSensorControlTapped(SensorSetting.LOCATION, group)
+        env.viewModel.confirmSensorConsent()
+        runCurrent()
+
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.LOCATION))
+        assertEquals(
+            CameraTransientEffect.OpenAppSettings,
+            withTimeoutOrNull(1_000L) { env.viewModel.effects.first() },
+        )
+
+        access = SensorAccess.AUTHORIZED
+        env.viewModel.onPermissionResultChanged()
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.LOCATION))
+    }
+
+    @Test
+    fun deniedAndUndecidedAccessRemainDistinct() {
+        assertEquals(SensorAccess.NOT_DETERMINED, accessWithoutGrantedPermission(hasRequestedBefore = false))
+        assertEquals(SensorAccess.DENIED, accessWithoutGrantedPermission(hasRequestedBefore = true))
+    }
+
+    @Test
+    fun accountSwitchDropsPreviousAccountsSensorChoices() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        env.preferences.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) }
+        advanceUntilIdle()
+        env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+        env.users.setCurrentUser(FlashUser(uid = "user-2", displayName = "Bob"))
+        advanceUntilIdle()
+
+        assertEquals("user-2", env.viewModel.uiState.value.sensorPreferences.accountUid)
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.groupBitmasks.isEmpty())
+    }
+
+    @Test
+    fun accountChangeDuringConsentConfirmationDropsDelayedEnable() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+        env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, group)
+        assertNotNull(env.viewModel.uiState.value.pendingSensorConsent)
+
+        env.viewModel.confirmSensorConsent()
+        env.users.setCurrentUser(FlashUser(uid = "user-2", displayName = "Bob"))
+        advanceUntilIdle()
+
+        assertFalse(env.preferences.globalSensorPauses.value.hasWeatherConsent)
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.WEATHER))
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.groupBitmasks.isEmpty())
+    }
+
     // -------------------------------------------------------------------------
     // 5. Top-Left Nav Mode, Pagination, Flight Cancellation & Unread Badge
     // -------------------------------------------------------------------------
@@ -838,6 +950,10 @@ class CameraFeatureTest {
 
         private val _friends = MutableStateFlow<List<FlashUser>>(emptyList())
         override val friends: StateFlow<List<FlashUser>> = _friends.asStateFlow()
+
+        fun setCurrentUser(user: FlashUser?) {
+            _currentUser.value = user
+        }
 
         override suspend fun updateProfile(displayName: String, avatarBytes: ByteArray?): Result<FlashUser> =
             Result.success(_currentUser.value!!)

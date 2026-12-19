@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -67,17 +68,23 @@ class FlashpaperCloudContainer(
         isAppInForeground = isAppInForeground,
     )
 
-    val preferencesRepository: DataStoreAppPreferencesRepository = DataStoreAppPreferencesRepository(
-        dataStore = dataStore,
-        sensorPreferencesStore = sensorPreferencesStore,
-        scope = scope,
-    )
-
     val authRepository: GoogleAuthRepository = GoogleAuthRepository(
         dataStore = dataStore,
         context = appContext,
         scope = scope,
         httpClientProvider = { cloudHttpClient },
+    )
+
+    val preferencesRepository: DataStoreAppPreferencesRepository = DataStoreAppPreferencesRepository(
+        dataStore = dataStore,
+        sensorPreferencesStore = sensorPreferencesStore,
+        scope = scope,
+        accountUidFlow = authRepository.authState.map { state ->
+            (state as? AuthState.SignedIn)?.user?.uid ?: DataStoreAppPreferencesRepository.DEFAULT_ACCOUNT_UID
+        },
+        currentAccountUid = {
+            authRepository.currentUidOrNull() ?: DataStoreAppPreferencesRepository.DEFAULT_ACCOUNT_UID
+        },
     )
 
     private var peerPushRef: PeerPush? = null

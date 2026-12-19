@@ -2,6 +2,7 @@ package com.joeblau.flashpaper.core.cloud
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -14,22 +15,27 @@ import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.io.IOException
 
 /**
- * Jetpack DataStore Preferences implementation of [AppPreferencesRepository] preserving
- * exact key semantics from Apple's `Constants.swift` and mirroring [GlobalSensorPauses]
- * cleanly with `:core:sensors` [GroupCapturePreferencesStore] when supplied.
+ * Jetpack DataStore implementation of [AppPreferencesRepository] with per-account
+ * sensor pause and consent state mirrored through [GroupCapturePreferencesStore] when supplied.
  */
 class DataStoreAppPreferencesRepository(
     private val dataStore: DataStore<Preferences>,
     private val sensorPreferencesStore: GroupCapturePreferencesStore? = null,
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val accountUidFlow: Flow<String> = flowOf(DEFAULT_ACCOUNT_UID),
+    private val currentAccountUid: () -> String = { DEFAULT_ACCOUNT_UID },
 ) : AppPreferencesRepository {
 
     constructor(
@@ -56,28 +62,31 @@ class DataStoreAppPreferencesRepository(
 
     private val _globalSensorPauses = MutableStateFlow(GlobalSensorPauses())
     override val globalSensorPauses: StateFlow<GlobalSensorPauses> = _globalSensorPauses.asStateFlow()
+    private val sensorUpdateLock = Any()
+    private var sensorUpdateRevision = 0L
+
+    private val safeData: Flow<Preferences> = dataStore.data.catch { error ->
+        if (error is IOException) emit(emptyPreferences()) else throw error
+    }
 
     init {
         scope.launch {
-            dataStore.data
-                .catch { error ->
-                    if (error is IOException) emit(emptyPreferences()) else throw error
-                }
-                .collect { prefs ->
-                    _autoSaveEnabled.value = prefs[KEY_AUTO_SAVE] ?: false
-                    _visualizerEnabled.value = prefs[KEY_SHOW_VISUALIZER] ?: false
-                    _onboardingCompleted.value = prefs[KEY_ONBOARDING_COMPLETE] ?: false
-                    _musicProvider.value = MusicProviderType.fromRaw(prefs[KEY_MUSIC_PROVIDER])
-                    if (sensorPreferencesStore == null) {
-                        _globalSensorPauses.value = prefs.toGlobalSensorPauses()
-                    }
-                }
+            safeData.collect { prefs ->
+                _autoSaveEnabled.value = prefs[KEY_AUTO_SAVE] ?: false
+                _visualizerEnabled.value = prefs[KEY_SHOW_VISUALIZER] ?: false
+                _onboardingCompleted.value = prefs[KEY_ONBOARDING_COMPLETE] ?: false
+                _musicProvider.value = MusicProviderType.fromRaw(prefs[KEY_MUSIC_PROVIDER])
+            }
         }
 
-        if (sensorPreferencesStore != null) {
-            scope.launch {
-                sensorPreferencesStore.observeGlobalPauses().collect { pauses ->
-                    _globalSensorPauses.value = pauses
+        scope.launch {
+            accountUidFlow.collectLatest { accountUid ->
+                val pausesFlow = sensorPreferencesStore?.observeGlobalPauses(accountUid)
+                    ?: safeData.map { prefs -> prefs.toGlobalSensorPauses(accountUid) }
+                pausesFlow.collect { pauses ->
+                    if (currentAccountUid() == accountUid) {
+                        _globalSensorPauses.value = pauses
+                    }
                 }
             }
         }
@@ -114,47 +123,53 @@ class DataStoreAppPreferencesRepository(
     override suspend fun updateGlobalSensorPauses(
         transform: (GlobalSensorPauses) -> GlobalSensorPauses,
     ) {
-        if (sensorPreferencesStore != null) {
-            val updated = sensorPreferencesStore.updateGlobalPauses(transform)
-            _globalSensorPauses.value = updated
+        val accountUid = currentAccountUid()
+        val revision = synchronized(sensorUpdateLock) {
+            sensorUpdateRevision++
+            sensorUpdateRevision
+        }
+        val store = sensorPreferencesStore
+        val updated = if (store != null) {
+            store.updateGlobalPauses(accountUid, transform)
+        } else {
+            var result = GlobalSensorPauses()
             dataStore.edit { prefs ->
-                writeGlobalPauses(prefs, updated)
+                val current = prefs.toGlobalSensorPauses(accountUid)
+                result = transform(current)
+                writeGlobalPauses(prefs, accountUid, result)
             }
-            return
+            result
         }
-
-        var updated = _globalSensorPauses.value
-        dataStore.edit { prefs ->
-            val current = prefs.toGlobalSensorPauses()
-            updated = transform(current)
-            writeGlobalPauses(prefs, updated)
+        if (currentAccountUid() == accountUid && synchronized(sensorUpdateLock) { sensorUpdateRevision == revision }) {
+            _globalSensorPauses.value = updated
         }
-        _globalSensorPauses.value = updated
     }
 
-    private fun Preferences.toGlobalSensorPauses(): GlobalSensorPauses = GlobalSensorPauses(
-        motionPaused = this[KEY_MOTION_PAUSED] ?: false,
-        weatherPaused = this[KEY_WEATHER_PAUSED] ?: false,
-        locationPaused = this[KEY_LOCATION_PAUSED] ?: false,
-        hasMotionConsent = this[KEY_HAS_MOTION_CONSENT] ?: false,
-        hasWeatherConsent = this[KEY_HAS_WEATHER_CONSENT] ?: false,
-        hasLocationConsent = this[KEY_HAS_LOCATION_CONSENT] ?: false,
+    private fun Preferences.toGlobalSensorPauses(accountUid: String): GlobalSensorPauses = GlobalSensorPauses(
+        motionPaused = this[globalKey(accountUid, "motionPaused")] ?: false,
+        weatherPaused = this[globalKey(accountUid, "weatherPaused")] ?: false,
+        locationPaused = this[globalKey(accountUid, "locationPaused")] ?: false,
+        hasMotionConsent = this[globalKey(accountUid, "hasMotionConsent")] ?: false,
+        hasWeatherConsent = this[globalKey(accountUid, "hasWeatherConsent")] ?: false,
+        hasLocationConsent = this[globalKey(accountUid, "hasLocationConsent")] ?: false,
     )
 
     private fun writeGlobalPauses(
-        prefs: androidx.datastore.preferences.core.MutablePreferences,
+        prefs: MutablePreferences,
+        accountUid: String,
         pauses: GlobalSensorPauses,
     ) {
-        prefs[KEY_MOTION_PAUSED] = pauses.motionPaused
-        prefs[KEY_WEATHER_PAUSED] = pauses.weatherPaused
-        prefs[KEY_LOCATION_PAUSED] = pauses.locationPaused
-        prefs[KEY_HAS_MOTION_CONSENT] = pauses.hasMotionConsent
-        prefs[KEY_HAS_WEATHER_CONSENT] = pauses.hasWeatherConsent
-        prefs[KEY_HAS_LOCATION_CONSENT] = pauses.hasLocationConsent
+        prefs[globalKey(accountUid, "motionPaused")] = pauses.motionPaused
+        prefs[globalKey(accountUid, "weatherPaused")] = pauses.weatherPaused
+        prefs[globalKey(accountUid, "locationPaused")] = pauses.locationPaused
+        prefs[globalKey(accountUid, "hasMotionConsent")] = pauses.hasMotionConsent
+        prefs[globalKey(accountUid, "hasWeatherConsent")] = pauses.hasWeatherConsent
+        prefs[globalKey(accountUid, "hasLocationConsent")] = pauses.hasLocationConsent
     }
 
     companion object {
-        // Exact Apple parity key names from Constants.swift & GroupCapturePreferencesStore
+        const val DEFAULT_ACCOUNT_UID = "local"
+
         val KEY_AUTO_SAVE: Preferences.Key<Boolean> =
             booleanPreferencesKey("automatically_save_sent_taps_to_camera_roll")
         val KEY_SHOW_VISUALIZER: Preferences.Key<Boolean> =
@@ -164,11 +179,7 @@ class DataStoreAppPreferencesRepository(
         val KEY_MUSIC_PROVIDER: Preferences.Key<String> =
             stringPreferencesKey("music_provider_preference")
 
-        private val KEY_MOTION_PAUSED = booleanPreferencesKey("camera.sharing.motionPaused")
-        private val KEY_WEATHER_PAUSED = booleanPreferencesKey("camera.sharing.weatherPaused")
-        private val KEY_LOCATION_PAUSED = booleanPreferencesKey("camera.sharing.locationPaused")
-        private val KEY_HAS_MOTION_CONSENT = booleanPreferencesKey("camera.sharing.hasMotionConsent")
-        private val KEY_HAS_WEATHER_CONSENT = booleanPreferencesKey("camera.sharing.hasWeatherConsent")
-        private val KEY_HAS_LOCATION_CONSENT = booleanPreferencesKey("camera.sharing.hasLocationConsent")
+        private fun globalKey(accountUid: String, suffix: String): Preferences.Key<Boolean> =
+            booleanPreferencesKey("camera.sharing.$accountUid.$suffix")
     }
 }

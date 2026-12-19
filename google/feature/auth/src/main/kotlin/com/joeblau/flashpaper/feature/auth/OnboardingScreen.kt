@@ -422,6 +422,7 @@ fun OnboardingScreen(
         val slideOffsetPx = remember(density) { with(density) { 24.dp.roundToPx() } }
         val latestEnvironmentOverride by rememberUpdatedState(environmentOverride)
         val globalSensorPauses by preferencesRepository.globalSensorPauses.collectAsStateWithLifecycle()
+        val onboardingUser by userRepository.currentUser.collectAsStateWithLifecycle()
 
         var currentStep by remember { mutableStateOf(initialStep) }
         var isLoading by remember { mutableStateOf(false) }
@@ -454,8 +455,9 @@ fun OnboardingScreen(
             )
         }
 
-        LaunchedEffect(groupCapturePreferencesStore, preferencesRepository) {
-            val storeDecision = groupCapturePreferencesStore?.hasWeatherDecision() ?: false
+        LaunchedEffect(groupCapturePreferencesStore, preferencesRepository, onboardingUser?.uid) {
+            val accountUid = onboardingUser?.uid ?: "local"
+            val storeDecision = groupCapturePreferencesStore?.hasWeatherDecision(accountUid) ?: false
             val pauses = preferencesRepository.globalSensorPauses.value
             if (storeDecision || pauses.hasWeatherConsent || pauses.weatherPaused) {
                 weatherDecisionMade = true
