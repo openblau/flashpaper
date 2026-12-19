@@ -322,8 +322,8 @@ fun CameraScreen(
             // Bottom 4x2 paginated group shutter tile grid (hidden while editing,
             // reserving its slot so the preview and caption never jump when toggling the keyboard)
             if (!uiState.editState.isEditing) {
-                val previewWidthPx = previewRectInRoot.width.roundToInt().coerceAtLeast(1080)
-                val previewHeightPx = previewRectInRoot.height.roundToInt().coerceAtLeast(1920)
+                val previewWidthPx = previewRectInRoot.width.roundToInt().takeIf { it > 0 } ?: 1080
+                val previewHeightPx = previewRectInRoot.height.roundToInt().takeIf { it > 0 } ?: 1920
                 val previewWidthDp = with(density) { previewRectInRoot.width.toDp().value }
                     .takeIf { it > 0f } ?: 390f
 
@@ -511,6 +511,7 @@ fun CameraScreen(
             targetRect = targetTileRect?.let(::toRootLocal),
             reduceMotion = reduceMotion,
             onFlightFinished = viewModel::onFlightAnimationFinished,
+            onFlightRenderingChanged = viewModel::onFlightRenderingChanged,
         )
 
         // First-time explicit sensor sharing confirmation dialog
