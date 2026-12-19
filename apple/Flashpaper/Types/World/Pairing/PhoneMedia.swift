@@ -553,6 +553,62 @@ final class PhoneMedia {
     }
 }
 
+/// One media session's roster bookkeeping (#85 C0124). A member asks for a refresh once per UI
+/// request and keeps only newer responses for the generation it asked about. An owner answers each
+/// member's request time once and sends at most one snapshot per session every 5 s.
+nonisolated struct PhoneRosterExchange {
+    static let interval: Duration = .seconds(5)
+    /// Member rows whose roster the UI asked to refresh, at the generation it asked about.
+    private var refreshes = [PhoneMembership.ID: Int64]()
+    private var refreshesSent = [PhoneMembership.ID: Int64]()
+    private var received = [PhoneMembership.ID: Int64]()
+    private var requestsReceived = [PhoneMembership.ID: Int64]()
+    private var lastAnswered: ContinuousClock.Instant?
+
+    /// The UI wants a fresh roster for a member row. Returns false for rows that never get one.
+    mutating func requestRefresh(_ row: PhoneMembership) -> Bool {
+        guard !row.owned, row.state == .member else { return false }
+        refreshes[row.id] = row.generation
+        refreshesSent[row.id] = nil
+        return true
+    }
+
+    /// The roster request still owed to the owner for `row`, if any.
+    func refreshRequest(for row: PhoneMembership, now: Int64 = MediaFrame.now) -> MediaFrame? {
+        guard !row.owned, refreshes[row.id] == row.generation, refreshesSent[row.id] == nil else { return nil }
+        return MediaFrame.rosterRequest(for: row, now: now)
+    }
+
+    mutating func refreshSent(_ request: MediaFrame, for row: PhoneMembership) {
+        refreshesSent[row.id] = request.sent
+    }
+
+    /// Member side: keeps a roster only for a requested generation and never an older one.
+    mutating func admitRoster(_ frame: MediaFrame, for row: PhoneMembership) -> Bool {
+        guard frame.isRoster, !row.owned, frame.matches(row, inbound: true), refreshes[row.id] == row.generation,
+              frame.sent > (received[row.id] ?? 0) else { return false }
+        received[row.id] = frame.sent
+        return true
+    }
+
+    /// Owner side: a request time must advance, and the session answers once per `interval`.
+    mutating func admitRequest(_ frame: MediaFrame, id: PhoneMembership.ID,
+                               now: ContinuousClock.Instant = .now) -> Bool {
+        guard frame.isRosterRequest, frame.sent > (requestsReceived[id] ?? 0) else { return false }
+        if let lastAnswered, lastAnswered.duration(to: now) < Self.interval { return false }
+        requestsReceived[id] = frame.sent
+        lastAnswered = now
+        return true
+    }
+
+    /// A reconnect starts a new exchange. The UI's refresh requests and the newest roster seen survive it.
+    mutating func reset() {
+        refreshesSent.removeAll()
+        requestsReceived.removeAll()
+        lastAnswered = nil
+    }
+}
+
 @MainActor
 private final class MediaConnection {
     let local: Data
@@ -580,11 +636,7 @@ private final class MediaConnection {
     private var subscribers = [PhoneMembership.ID: Int64]()
     private var profileSubscriptions = [PhoneMembership.ID: MediaFrame]()
     private var lastProfileRequestReceived = [PhoneMembership.ID: Int64]()
-    private var lastRosterRequest: ContinuousClock.Instant?
-    private var lastRosterRequestSent = [PhoneMembership.ID: Int64]()
-    private var lastRosterReceived = [PhoneMembership.ID: Int64]()
-    private var rosterRefreshes = [PhoneMembership.ID: Int64]()
-    private var lastRosterRefreshSent = [PhoneMembership.ID: Int64]()
+    private var rosters = PhoneRosterExchange()
     private var lastProfileSent = [PhoneMembership.ID: Int64]()
 
     init(
@@ -602,9 +654,7 @@ private final class MediaConnection {
     }
 
     func requestRoster(_ row: PhoneMembership) {
-        guard !row.owned, row.state == .member else { return }
-        rosterRefreshes[row.id] = row.generation
-        lastRosterRefreshSent[row.id] = nil
+        guard rosters.requestRefresh(row) else { return }
         syncMembers()
     }
 
@@ -657,9 +707,7 @@ private final class MediaConnection {
         subscribers.removeAll()
         profileSubscriptions.removeAll()
         lastProfileRequestReceived.removeAll()
-        lastRosterRequest = nil
-        lastRosterRequestSent.removeAll()
-        lastRosterRefreshSent.removeAll()
+        rosters.reset()
         lastProfileSent.removeAll()
         timeout?.cancel()
         idleTimer?.cancel()
@@ -707,11 +755,10 @@ private final class MediaConnection {
                         let box = try ChaChaPoly.seal(response, using: channel.mediaSend)
                         try await socket.send(.data(box.combined))
                     }
-                    if !row.owned, rosterRefreshes[row.id] == row.generation, lastRosterRefreshSent[row.id] == nil {
-                        let request = MediaFrame.rosterRequest(for: row)
+                    if let request = rosters.refreshRequest(for: row) {
                         let box = try ChaChaPoly.seal(request.encode(), using: channel.mediaSend)
                         try await socket.send(.data(box.combined))
-                        lastRosterRefreshSent[row.id] = request.sent
+                        rosters.refreshSent(request, for: row)
                     }
                     guard row.owned, subscribers[row.id] == row.generation,
                           let roster = await PhoneRoster.snapshot(for: row) else { continue }
@@ -758,10 +805,8 @@ private final class MediaConnection {
                           let row = push.memberships().first(where: {
                               $0.peer == peer && !$0.owned && frame.matches($0, inbound: true) && ownsSession($0)
                           }),
-                          rosterRefreshes[row.id] == row.generation,
-                          frame.sent > (lastRosterReceived[row.id] ?? 0), PhoneRoster.decode(plain.dropFirst(58)) != nil
+                          PhoneRoster.decode(plain.dropFirst(58)) != nil, rosters.admitRoster(frame, for: row)
                     else { continue }
-                    lastRosterReceived[row.id] = frame.sent
                     push.storeRoster(plain.dropFirst(58), sent: frame.sent, for: row, local: local)
                     continue
                 }
@@ -792,12 +837,9 @@ private final class MediaConnection {
                 if frame.isRosterRequest {
                     let id = PhoneMembership.ID(group: frame.group, peer: peer, owned: true)
                     guard ready, subscribers[id] == frame.generation,
-                          frame.sent > (lastRosterRequestSent[id] ?? 0),
-                          push.memberships().contains(where: { $0.id == id && frame.matches($0, inbound: true) && ownsSession($0) })
+                          push.memberships().contains(where: { $0.id == id && frame.matches($0, inbound: true) && ownsSession($0) }),
+                          rosters.admitRequest(frame, id: id)
                     else { continue }
-                    if let lastRosterRequest, lastRosterRequest.duration(to: .now) < .seconds(5) { continue }
-                    lastRosterRequestSent[id] = frame.sent
-                    lastRosterRequest = .now
                     syncMembers()
                     continue
                 }

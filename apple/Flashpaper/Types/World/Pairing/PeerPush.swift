@@ -1014,8 +1014,9 @@ final class PeerPush: NSObject, MessagingDelegate {
                 for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
                     guard !Task.isCancelled, self.token == token,
                           identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
+                    // Stored links were minted here, so a wall-clock rollback must not skip them (#85 C0136).
                     guard let stored = storedCredential(for: slot), stored.count >= 2,
-                          let link = try? PhoneGroupLink(stored[0], now: now) else { continue }
+                          let link = try? PhoneGroupLink(stored[0], now: now, ownerMinted: true) else { continue }
                     let keyStamp = stamp(token, route: link.route)
                     guard WallClock.isDue(defaults.double(forKey: keyStamp), now: Date().timeIntervalSince1970, interval: 86400) else {
                         continue
