@@ -86,6 +86,30 @@ class PersonalDriveTest {
         assertEquals("DELETE", server.takeRequest().method)
     }
 
+    @Test fun duplicatePrivateFilesKeepNewestAndRemoveOlderCopies() = withDrive { drive, server ->
+        server.enqueue(MockResponse().setBody(
+            """{"files":[{"id":"newest","name":"owner-group-id"},{"id":"older","name":"owner-group-id"}]}""",
+        ))
+        server.enqueue(MockResponse().setBody("{}"))
+        server.enqueue(MockResponse().setResponseCode(204))
+        drive.put("owner", "group-id", byteArrayOf(9))
+        server.takeRequest()
+        val cleanup = server.takeRequest()
+        assertEquals("DELETE", cleanup.method)
+        assertEquals("/drive/v3/files/older", cleanup.requestUrl!!.encodedPath)
+        assertEquals("/upload/drive/v3/files/newest", server.takeRequest().requestUrl!!.encodedPath)
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test fun deliveryRejectsUnsupportedGroupIdBeforeUpload() = withDrive { drive, server ->
+        val groupId = "g".repeat(129)
+        val result = runCatching {
+            drive.deliver("owner", setOf("one@example.com"), byteArrayOf(5), "groups/$groupId/messages/a") {}
+        }
+        assertTrue(result.isFailure)
+        assertEquals(0, server.requestCount)
+    }
+
     @Test fun privateKeysRoundTripAndTruncationFailsClosed() {
         val keys = RemotePrivateKeyRecord("owner", ByteArray(32) { 42 }, ByteArray(32) { 10 }, 1234L)
         val backup = PrivateKeyBackup.encode(keys)

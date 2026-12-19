@@ -16,6 +16,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.google.firebase.firestore.Blob
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import com.google.firebase.storage.FirebaseStorage
 import com.google.firebase.storage.StorageException
 import com.joeblau.flashpaper.core.crypto.DeliveryPlan
@@ -35,6 +36,7 @@ import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.InboxTap
 import com.joeblau.flashpaper.core.model.MessageRepository
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -113,9 +115,67 @@ data class RemoteVideoReceiptRecord(
     )
 }
 
-/**
- * Scan result returned by a single remote group / public inbox scan pass.
- */
+internal fun remoteVideoReceiptPayload(receipt: RemoteVideoReceiptRecord): Map<String, Any> = mapOf(
+    "receiptId" to receipt.receiptId,
+    "recordType" to CloudRecordType.VIDEO_RECEIPT,
+    "envelopeId" to receipt.envelopeId,
+    CloudSchema.MessageKey.VIDEO_REFERENCE.rawValue to receipt.envelopeId,
+    "groupId" to receipt.groupId,
+    "createdAtEpochMs" to receipt.createdAtEpochMs,
+)
+
+internal suspend fun persistVideoReceiptBatches(
+    receipts: List<RemoteVideoReceiptRecord>,
+    exists: suspend (RemoteVideoReceiptRecord) -> Boolean,
+    writeBatch: suspend (List<RemoteVideoReceiptRecord>) -> Unit,
+) {
+    val unique = LinkedHashMap<Pair<String, String>, RemoteVideoReceiptRecord>()
+    for (receipt in receipts) {
+        val key = receipt.groupId to receipt.receiptId
+        val previous = unique.putIfAbsent(key, receipt)
+        require(previous == null || previous == receipt) { "Conflicting video receipt references." }
+    }
+    for (chunk in unique.values.chunked(50)) {
+        val missing = chunk.filterNot { exists(it) }
+        if (missing.isEmpty()) continue
+        try {
+            writeBatch(missing)
+        } catch (batchError: Throwable) {
+            if (batchError is CancellationException) throw batchError
+            for (receipt in missing) {
+                if (exists(receipt)) continue
+                try {
+                    writeBatch(listOf(receipt))
+                } catch (writeError: Throwable) {
+                    if (writeError is CancellationException) throw writeError
+                    if (!exists(receipt)) throw writeError
+                }
+            }
+        }
+    }
+}
+
+internal suspend fun collectOrphanedDriveDeliveries(
+    deliveries: List<PersonalDrive.Entry>,
+    currentUid: String,
+    nowEpochMs: Long,
+    liveStoragePaths: suspend (String) -> Set<String>?,
+    delete: suspend (String) -> Unit,
+) {
+    val eligible = deliveries.filter { entry ->
+        val created = entry.properties["created"]?.toLongOrNull()
+        created != null && nowEpochMs - created > 60_000 && entry.properties["sender"] == currentUid
+    }
+    for ((folder, files) in eligible.groupBy { it.properties["folder"] }) {
+        if (folder == null || !CloudSchema.isSupportedDeliveryFolder(folder)) continue
+        val live = liveStoragePaths(folder) ?: continue
+        for (file in files) {
+            if ("drive:${file.id}" !in live) delete(file.id)
+        }
+    }
+}
+
+/** Scan result returned by a single remote group / public inbox scan pass. */
 data class RemoteInboxScanResult(
     val messages: List<RemoteEncryptedMessage> = emptyList(),
     val videoEnvelopeHeaders: List<RemoteVideoEnvelopeRecord> = emptyList(),
@@ -357,27 +417,30 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
     // Only the Drive owner can remove a delivery. Confirm receipt cleanup against the server,
     // never a stale offline cache, and only consider files this app created for this account.
     suspend fun collectDeliveredFiles(uid: String, deletedGroupId: String? = null) {
-        val deliveries = auth.drive.deliveries(uid)
-        for ((folder, files) in deliveries.groupBy { it.properties["folder"] }) {
-            if (folder == null || !Regex("groups/[A-Za-z0-9_-]+/(messages|videoEnvelopes)|publicMessages").matches(folder)) continue
-            val pending = runCatching {
-                db.collection(folder).whereEqualTo("creatorUid", uid)
-                    .get(com.google.firebase.firestore.Source.SERVER).await()
-            }.getOrNull()
-            if (pending == null) {
-                if (deletedGroupId != null && folder.startsWith("groups/$deletedGroupId/")) {
-                    val orphaned = DeliveredMediaCleanup.orphanedDeliveryIds(files, uid, emptySet(), System.currentTimeMillis())
-                    for (id in orphaned) auth.drive.delete(uid, id)
+        collectOrphanedDriveDeliveries(
+            deliveries = auth.drive.deliveries(uid),
+            currentUid = uid,
+            nowEpochMs = System.currentTimeMillis(),
+            liveStoragePaths = { folder ->
+                val pending = runCatching {
+                    db.collection(folder).whereEqualTo("creatorUid", uid).get(Source.SERVER).await()
+                }.getOrNull()
+                if (pending == null) {
+                    if (deletedGroupId != null && folder.startsWith("groups/$deletedGroupId/")) {
+                        emptySet()
+                    } else {
+                        null
+                    }
+                } else if (pending.metadata.hasPendingWrites() || pending.metadata.isFromCache) {
+                    null
+                } else {
+                    pending.documents.flatMap {
+                        listOfNotNull(it.getString("ciphertextStoragePath"), it.getString("ciphertextPath"))
+                    }.toSet()
                 }
-                continue
-            }
-            if (pending.metadata.hasPendingWrites() || pending.metadata.isFromCache) continue
-            val live = pending.documents.flatMap {
-                listOfNotNull(it.getString("ciphertextStoragePath"), it.getString("ciphertextPath"))
-            }.toSet()
-            val orphaned = DeliveredMediaCleanup.orphanedDeliveryIds(files, uid, live, System.currentTimeMillis())
-            for (id in orphaned) auth.drive.delete(uid, id)
-        }
+            },
+            delete = { auth.drive.delete(uid, it) },
+        )
     }
 
     override suspend fun uploadEncryptedMessages(messages: List<RemoteEncryptedMessage>) {
@@ -550,25 +613,32 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         }.getOrNull()
 
     override suspend fun saveVideoReceipts(receipts: List<RemoteVideoReceiptRecord>) {
-        for (chunk in receipts.chunked(BATCH_CHUNK_SIZE)) {
-            val batch = db.batch()
-            for (receipt in chunk) {
-                val payload = hashMapOf<String, Any>(
-                    "receiptId" to receipt.receiptId,
-                    "recordType" to CloudRecordType.VIDEO_RECEIPT,
-                    "envelopeId" to receipt.envelopeId,
-                    CloudSchema.MessageKey.VIDEO_REFERENCE.rawValue to receipt.envelopeId,
-                    "groupId" to receipt.groupId,
-                    "createdAtEpochMs" to receipt.createdAtEpochMs,
-                )
-                val docRef = db.collection(CloudSchema.COLLECTION_GROUPS)
-                    .document(receipt.groupId)
-                    .collection(CloudSchema.SUBCOLLECTION_VIDEO_RECEIPTS)
-                    .document(receipt.receiptId)
-                batch.set(docRef, payload, SetOptions.merge())
-            }
-            batch.commit().await()
-        }
+        fun reference(receipt: RemoteVideoReceiptRecord) = db.collection(CloudSchema.COLLECTION_GROUPS)
+            .document(receipt.groupId)
+            .collection(CloudSchema.SUBCOLLECTION_VIDEO_RECEIPTS)
+            .document(receipt.receiptId)
+
+        persistVideoReceiptBatches(
+            receipts = receipts,
+            exists = { receipt ->
+                val document = reference(receipt).get(Source.SERVER).await()
+                if (!document.exists()) {
+                    false
+                } else {
+                    val envelopeId = document.getString("envelopeId")
+                        ?: document.getString(CloudSchema.MessageKey.VIDEO_REFERENCE.rawValue)
+                    check(envelopeId == receipt.envelopeId) { "Conflicting video receipt reference." }
+                    true
+                }
+            },
+            writeBatch = { chunk ->
+                val batch = db.batch()
+                for (receipt in chunk) {
+                    batch.set(reference(receipt), remoteVideoReceiptPayload(receipt), SetOptions.merge())
+                }
+                batch.commit().await()
+            },
+        )
     }
 
     override suspend fun deleteMessages(
@@ -576,9 +646,10 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         groupId: String?,
         recordIds: List<String>,
     ): Int = coroutineScope {
+        val currentUid = auth.currentUidOrNull() ?: throw CloudSyncError.AccountUnavailable()
         var deleted = 0
         for (chunk in recordIds.chunked(BATCH_CHUNK_SIZE)) {
-            val docRefs = chunk.map { id ->
+            val candidates = chunk.map { id ->
                 id to if (groupId != null && scope != CloudDatabaseScope.PUBLIC) {
                     db.collection(CloudSchema.COLLECTION_GROUPS)
                         .document(groupId)
@@ -588,12 +659,19 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
                     db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES).document(id)
                 }
             }
-            val deletableRefs = docRefs.mapNotNull { (id, docRef) ->
+            val docRefs = candidates.map { (id, docRef) ->
                 async {
-                    val clean = runCatching {
-                        val snapshot = docRef.get(com.google.firebase.firestore.Source.SERVER).await()
-                        val pointer = snapshot.getString("ciphertextStoragePath")
-                            ?: snapshot.getString("ciphertextPath")
+                    runCatching {
+                        val document = docRef.get(Source.SERVER).await()
+                        val recipientUid = document.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue)
+                            ?: document.getString("recipientUid")
+                        if (document.exists() && id.startsWith(MessageRoutingHelper.LEGACY_MOVIE_PREFIX) &&
+                            recipientUid != currentUid
+                        ) {
+                            return@runCatching null
+                        }
+                        val pointer = document.getString("ciphertextStoragePath")
+                            ?: document.getString("ciphertextPath")
                             ?: CloudSchema.messageAssetStoragePath(groupId ?: "public", id, "ciphertext")
                         if (!pointer.startsWith("drive:")) {
                             try {
@@ -602,23 +680,22 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
                                 if (error.errorCode != StorageException.ERROR_OBJECT_NOT_FOUND) throw error
                             }
                         }
-                    }.isSuccess
-                    docRef.takeIf { clean }
+                        docRef
+                    }.getOrNull()
                 }
             }.awaitAll().filterNotNull()
 
-            if (deletableRefs.isNotEmpty()) {
-                val batchOk = runCatching {
-                    val batch = db.batch()
-                    for (docRef in deletableRefs) batch.delete(docRef)
-                    batch.commit().await()
-                }.isSuccess
-                if (batchOk) {
-                    deleted += deletableRefs.size
-                } else {
-                    for (docRef in deletableRefs) {
-                        if (runCatching { docRef.delete().await() }.isSuccess) deleted += 1
-                    }
+            if (docRefs.isEmpty()) continue
+            val batchOk = runCatching {
+                val batch = db.batch()
+                for (docRef in docRefs) batch.delete(docRef)
+                batch.commit().await()
+            }.isSuccess
+            if (batchOk) {
+                deleted += docRefs.size
+            } else {
+                for (docRef in docRefs) {
+                    if (runCatching { docRef.delete().await() }.isSuccess) deleted += 1
                 }
             }
         }

@@ -74,6 +74,27 @@ object CloudSchema {
     const val SUBCOLLECTION_DEVICES: String = "devices"
     const val SUBCOLLECTION_DEVICE_TOKENS: String = SUBCOLLECTION_DEVICES
 
+    const val MAX_GROUP_ID_LENGTH: Int = 128
+    private val GROUP_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,$MAX_GROUP_ID_LENGTH}")
+    private val MEMBER_UID_PATTERN = Regex("[A-Za-z0-9._-]{1,128}")
+
+    fun isValidGroupId(id: String): Boolean = GROUP_ID_PATTERN.matches(id)
+
+    fun isUsableMemberUid(uid: String): Boolean = uid != "." && uid != ".." && MEMBER_UID_PATTERN.matches(uid)
+
+    fun isSupportedDeliveryFolder(folder: String): Boolean {
+        if (folder == COLLECTION_PUBLIC_MESSAGES) return true
+        val parts = folder.split('/')
+        return parts.size == 3 && parts[0] == COLLECTION_GROUPS && isValidGroupId(parts[1]) &&
+            (parts[2] == SUBCOLLECTION_MESSAGES || parts[2] == SUBCOLLECTION_VIDEO_ENVELOPES)
+    }
+
+    fun deliveryFolderForDocumentPath(documentPath: String): String? {
+        val folder = documentPath.substringBeforeLast('/', missingDelimiterValue = "")
+        val recordId = documentPath.substringAfterLast('/', missingDelimiterValue = "")
+        return folder.takeIf { recordId.isNotEmpty() && isSupportedDeliveryFolder(it) }
+    }
+
     const val PRIVATE_KEY_DOCUMENT_ID: String = "flashpaper-private-key"
 
     fun userDeviceDocumentPath(uid: String, deviceId: String): String =

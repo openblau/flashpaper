@@ -472,7 +472,8 @@ service cloud.firestore {
       }
 
       match /messages/{messageId} {
-        allow read: if canReadGroup(groupId);
+        allow read: if canReadGroup(groupId)
+          || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
         allow create: if canWriteGroup(groupId)
           && request.resource.data.creatorUid == request.auth.uid
           && request.resource.data.groupId == groupId
@@ -491,7 +492,8 @@ service cloud.firestore {
       }
 
       match /videoEnvelopes/{envelopeId} {
-        allow read: if canReadGroup(groupId);
+        allow read: if canReadGroup(groupId)
+          || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
         allow create: if canWriteGroup(groupId)
           && envelopeId.matches('^video-[0-9a-f]{64}$')
           && request.resource.data.creatorUid == request.auth.uid
