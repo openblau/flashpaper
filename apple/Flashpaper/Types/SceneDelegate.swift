@@ -53,7 +53,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         Current.cloudKitGroupsSubject
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] groups in
+                PeerPush.shared.syncGroupTitles(groups)
                 self?.showPhoneLink()
                 Task { await PeerPush.shared.checkDeliveredGroups() }
             }

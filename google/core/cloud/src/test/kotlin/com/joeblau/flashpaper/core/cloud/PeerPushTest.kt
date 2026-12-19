@@ -7,6 +7,7 @@ import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
 
 class PeerPushTest {
     private fun makePair(start: Int): AgreementKeyPair {
@@ -97,6 +98,10 @@ class PeerPushTest {
         assertArrayEquals(photo, request.profileResponse("Doodle", photo, now).takeLast(3).toByteArray())
         assertArrayEquals(expected, request.profileResponse("Doodle", ByteArray(32769), now))
         assertEquals(0, request.profileResponse("Flashpaper User", null, now).last().toInt())
+        val profile = MediaFrame.decode(expected, now)
+        assertTrue(profile.isProfile)
+        assertEquals("Doodle", decodePeerProfile(expected.copyOfRange(MediaFrame.HEADER, expected.size), now)?.name)
+        assertTrue(refresh.isRosterRequest)
 
         val bytes = decode.decode("BxI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAmAAAAAAEABANKb2UAAAZKb24gQy4AAAhQcmFzYW50aAAABkVsbGlucwAA")
         val frame = MediaFrame.decode(bytes, now)
@@ -108,6 +113,7 @@ class PeerPushTest {
         assertTrue(roster.showMembers)
         assertEquals(listOf("Joe", "Jon C.", "Prasanth", "Ellins"), roster.people.map { it.displayName })
         assertEquals("Joe", roster.people.single { it.isOwner }.displayName)
+        assertArrayEquals(body, encodePhoneRoster(roster))
         val group = FlashGroup(membership.cameraId, "Content", "owner", false, phoneRoster = roster)
         assertTrue(MessageRoutingHelper.recipientUids(group, "viewer").isEmpty())
         assertTrue(runCatching { decodePhoneRoster(body.copyOf(body.size - 1)) }.isFailure)
@@ -130,7 +136,7 @@ class PeerPushTest {
         val member = com.joeblau.flashpaper.core.model.PhoneMembership(f.group, "Media", "peer", true, now,
             com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER)
         val other = member.copy(peer = "other", generation = now - 1)
-        val rows = listOf(member, other, other.copy(peer = "new", generation = now + 1),
+        val rows = listOf(member, other, other.copy(peer = "new", generation = now + MediaFrame.DAY + 1),
             other.copy(group = java.util.UUID.randomUUID().toString()),
             other.copy(state = com.joeblau.flashpaper.core.model.PhoneMembership.State.INVITED))
         assertEquals(listOf(other), f.forwardingTargets(member, rows))
@@ -164,5 +170,66 @@ class PeerPushTest {
         assertTrue(runCatching { PeerChannel(makePair(64), a.publicKey).open(fixture, 1700000000) }.isFailure)
         assertTrue(runCatching { PeerChannel(a, a.publicKey) }.isFailure)
         assertTrue(runCatching { PeerChannel(a, ByteArray(32)) }.isFailure)
+    }
+
+    @Test fun queuedMediaMigrationReencryptsChunksAndPreservesDeliveryIdentity() {
+        val root = java.nio.file.Files.createTempDirectory("peer-media-migration").toFile()
+        try {
+            val c = makePair(64)
+            val old = PeerChannel(a, b.publicKey)
+            val new = PeerChannel(a, c.publicKey)
+            val id = java.util.UUID.randomUUID()
+            val now = System.currentTimeMillis()
+            val frame = MediaFrame(3, "12345678-abcd-4000-8000-000000000002", now, false, id, now + 600_000, 3)
+            val source = File(root, "old").resolve(id.toString()).apply { mkdirs() }
+            val plain = frame.encode(byteArrayOf(1, 2, 3))
+            File(source, "0").writeBytes(PublicKeyCryptography.sealSymmetric(plain, old.mediaSend))
+
+            assertEquals(1, migrateQueuedMedia(File(root, "old"), File(root, "new"), old, new))
+            val migrated = File(root, "new").resolve(id.toString()).resolve("0").readBytes()
+            val decoded = PublicKeyCryptography.openSymmetric(migrated, new.mediaSend)
+            assertArrayEquals(plain, decoded)
+            assertEquals(frame, MediaFrame.decode(decoded, now))
+            assertTrue(runCatching { PublicKeyCryptography.openSymmetric(migrated, old.mediaSend) }.isFailure)
+            assertFalse(File(root, "old").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun maximumSizeFileStagingKeepsHeapGrowthBounded() {
+        val root = java.nio.file.Files.createTempDirectory("peer-media-large").toFile()
+        try {
+            val source = File(root, "source.mov")
+            source.outputStream().use { output ->
+                val buffer = ByteArray(MediaFrame.CHUNK)
+                repeat(MediaFrame.MAX / MediaFrame.CHUNK) { output.write(buffer) }
+            }
+            val channel = PeerChannel(a, b.publicKey)
+            val row = PhoneMembership("12345678-abcd-4000-8000-000000000002", "Media", b.publicKey.web64(),
+                true, 1, State.MEMBER)
+            val id = java.util.UUID.randomUUID()
+            val sent = System.currentTimeMillis() + 600_000
+            val runtime = Runtime.getRuntime()
+            fun usedMemory(): Long {
+                repeat(3) { System.gc(); Thread.sleep(20) }
+                return runtime.totalMemory() - runtime.freeMemory()
+            }
+            val before = usedMemory()
+            stageMediaFile(source, File(root, "queue"), 3, listOf(row), listOf(channel), id, sent)
+            val growth = usedMemory() - before
+            assertTrue("Staging retained $growth bytes", growth < 32L * 1024L * 1024L)
+            val chunks = File(root, "queue").resolve(channel.incoming).resolve(id.toString()).listFiles().orEmpty()
+            assertEquals(MediaFrame.MAX / MediaFrame.CHUNK, chunks.size)
+            val lastOffset = (chunks.size - 1) * MediaFrame.CHUNK
+            val sealed = chunks.single { it.name == lastOffset.toString() }.readBytes()
+            val frame = MediaFrame.decode(PublicKeyCryptography.openSymmetric(sealed, channel.mediaSend))
+            assertEquals(id, frame.id)
+            assertEquals(sent, frame.sent)
+            assertEquals(MediaFrame.MAX, frame.size)
+            assertEquals(lastOffset, frame.offset)
+        } finally {
+            root.deleteRecursively()
+        }
     }
 }

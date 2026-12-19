@@ -675,7 +675,7 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         private const val BATCH_CHUNK_SIZE = 50
         private const val FIRESTORE_BATCH_LIMIT = 450
         private const val MAX_MEDIA_DOWNLOAD_BYTES = 50L * 1024L * 1024L
-        private const val MAX_VIDEO_DOWNLOAD_BYTES = 100L * 1024L * 1024L
+        private const val MAX_VIDEO_DOWNLOAD_BYTES = VideoEnvelopeCodec.MAX_VIDEO_BYTES + 28L
     }
 }
 

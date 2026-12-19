@@ -3,6 +3,7 @@
 
 import CloudKit
 import CryptoKit
+import Darwin
 import Foundation
 import Testing
 @testable import Flashpaper
@@ -31,6 +32,41 @@ struct VideoEnvelopeTests {
         copy.setParent(group)
         for key in VideoEnvelope.routingKeys { copy[key] = record[key] }
         return copy
+    }
+
+    private func memoryHighWater() -> UInt64 {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        return status == KERN_SUCCESS ? info.resident_size_max : 0
+    }
+
+    @Test("A maximum-size movie has bounded peak memory and exact receipt identifiers")
+    func maximumMovieMemoryAndReceiptFormat() throws {
+        let maximum = Data(count: VideoEnvelope.maximumMovieBytes)
+        let record = try VideoEnvelope.seal(maximum, in: group, recipients: ["alice": alice.publicKey],
+                                            signedBy: sender, notification: "Large")
+        let encrypted = try asset(record)
+        let output = URL.randomURL
+        defer {
+            try? FileManager.default.removeItem(at: encrypted)
+            try? FileManager.default.removeItem(at: output)
+        }
+        let envelope = try VideoEnvelope(record, expectedSigner: sender.publicKey)
+        let before = memoryHighWater()
+        let (receipt, written) = try envelope.receive(for: "alice", using: alice, processed: [], destination: output)
+        let peakGrowth = memoryHighWater() - before
+        #expect(peakGrowth < 320 * 1024 * 1024)
+        #expect(written == output)
+        #expect(try output.resourceValues(forKeys: [.fileSizeKey]).fileSize == maximum.count)
+        #expect(VideoEnvelope.isValidReceiptName(receipt.recordID.recordName))
+        #expect(VideoEnvelope.isValidReceiptName(receipt.recordID.recordName.lowercased()))
+        #expect(!VideoEnvelope.isValidReceiptName("receipt-not-a-uuid"))
+        #expect(!VideoEnvelope.isValidReceiptName(receipt.recordID.recordName + "0"))
     }
 
     @Test("One video asset opens for each intended recipient, with no access for an unrelated key")

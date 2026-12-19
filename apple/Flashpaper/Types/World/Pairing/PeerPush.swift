@@ -77,7 +77,7 @@ nonisolated struct PeerChannel {
 
     func parseTap(_ data: Data, now: Int) throws -> PeerNotice {
         let notice = try JSONDecoder().decode(PeerNotice.self, from: data)
-        guard notice.v == 1, (now - 86400...now + 300).contains(notice.sentAt) else { throw PushError.invalid }
+        guard notice.v == 1, (now - 86400...now + Int(phoneClockSkewSeconds)).contains(notice.sentAt) else { throw PushError.invalid }
         return notice
     }
 }
@@ -131,7 +131,7 @@ nonisolated struct PeerKeyRotate: Equatable, Sendable {
                                 now: Int64) throws -> Self {
         guard data.count == 76, data.prefix(4) == magic else { throw PushError.invalid }
         let sentAt = data.withUnsafeBytes { Int64(bigEndian: $0.loadUnaligned(fromByteOffset: 4, as: Int64.self)) }
-        guard (now - 86_400...now + 300).contains(sentAt) else { throw PushError.invalid }
+        guard (now - 86_400...now + phoneClockSkewSeconds).contains(sentAt) else { throw PushError.invalid }
         let id = data.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(fromByteOffset: 12, as: uuid_t.self)) }
         let idData = Data(data[12..<28])
         let newPub = Data(data[28..<60])
@@ -160,7 +160,7 @@ nonisolated struct PeerKeyRotate: Equatable, Sendable {
     static func decodeAck(_ data: Data, expectedOldPublicKey: Data, now: Int64) throws -> UUID {
         guard data.count == 60, data.prefix(4) == ackMagic else { throw PushError.invalid }
         let sentAt = data.withUnsafeBytes { Int64(bigEndian: $0.loadUnaligned(fromByteOffset: 4, as: Int64.self)) }
-        guard (now - 86_400...now + 300).contains(sentAt) else { throw PushError.invalid }
+        guard (now - 86_400...now + phoneClockSkewSeconds).contains(sentAt) else { throw PushError.invalid }
         let id = data.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(fromByteOffset: 12, as: uuid_t.self)) }
         let oldPub = Data(data[28..<60])
         guard oldPub == expectedOldPublicKey else { throw PushError.invalid }
@@ -323,6 +323,17 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
     }
 
+    private func removeRetiredContact(_ peer: Data, key: Curve25519.KeyAgreement.PrivateKey) {
+        discardGroups(with: peer, key: key)
+        defaults.removeObject(forKey: "pairedPhones." + key.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString())
+        defaults.removeObject(forKey: scope(key) + peer.pushBase64)
+        if var lists = defaults.dictionary(forKey: scope(key) + "lists") as? [String: [Data]] {
+            for name in lists.keys { lists[name] = lists[name]?.filter { $0 != peer } }
+            defaults.set(lists, forKey: scope(key) + "lists")
+        }
+        if let channel = try? PeerChannel(local: key, peer: peer) { PhoneMedia.shared.retireChannel(channel) }
+    }
+
     /// Revokes any remaining legacy-key routes once the grace window ends.
     func revokeLegacyRoutes() async {
         guard let legacy = try? GenericPasswordStore().readKey(account: Constant.legacyPrivateEncryptionKey) as Curve25519.KeyAgreement.PrivateKey? else { return }
@@ -331,8 +342,7 @@ final class PeerPush: NSObject, MessagingDelegate {
                 if let token { defaults.removeObject(forKey: stamp(token, channel)) }
                 try? await post(["action": "revoke", "route": channel.incoming, "owner": channel.owner])
             }
-            discardGroups(with: peer, key: legacy)
-            defaults.removeObject(forKey: "pairedPhones." + legacy.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString())
+            removeRetiredContact(peer, key: legacy)
         }
         let prefix = "peer.invite." + legacy.publicKey.rawRepresentation.pushBase64 + "."
         for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
@@ -354,6 +364,7 @@ final class PeerPush: NSObject, MessagingDelegate {
                 guard let channel = try? PeerChannel(local: key, peer: peer) else { continue }
                 if let token { defaults.removeObject(forKey: stamp(token, channel)) }
                 try? await post(["action": "revoke", "route": channel.incoming, "owner": channel.owner])
+                removeRetiredContact(peer, key: key)
             }
             let prefix = "peer.invite." + ownerPub.pushBase64 + "."
             for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
@@ -363,6 +374,11 @@ final class PeerPush: NSObject, MessagingDelegate {
                 }
                 defaults.removeObject(forKey: slot)
             }
+        }
+        PhoneMedia.shared.reset()
+        for slot in defaults.dictionaryRepresentation().keys where
+            slot.hasPrefix("peer.received.") || slot.hasPrefix("peer.registration.") || slot.hasPrefix("peer.rotate.sent.") {
+            defaults.removeObject(forKey: slot)
         }
     }
 
@@ -391,24 +407,23 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
         let localPub = localKey.publicKey.rawRepresentation
         let existing = rows(localKey)
-        var migrated = [PhoneMembership]()
-        var seenIDs = Set<PhoneMembership.ID>()
-        for row in existing {
-            if row.peer == oldPeer {
-                let updated = PhoneMembership(
-                    group: row.group, title: row.title, peer: newPeer, owned: row.owned,
-                    generation: row.generation, state: row.state, viaLink: row.viaLink
-                )
-                if let cached = profiles.read(row, local: localPub) {
-                    _ = profiles.update(cached, row: updated, local: localPub)
-                    profiles.remove(row, local: localPub)
-                }
-                if seenIDs.insert(updated.id).inserted { migrated.append(updated) }
-            } else if seenIDs.insert(row.id).inserted {
-                migrated.append(row)
+        let migrated = existing.map { row -> PhoneMembership in
+            guard row.peer == oldPeer else { return row }
+            let updated = PhoneMembership(
+                group: row.group, title: row.title, peer: newPeer, owned: row.owned,
+                generation: row.generation, state: row.state, viaLink: row.viaLink
+            )
+            if let cached = profiles.read(row, local: localPub) {
+                _ = profiles.update(cached, row: updated, local: localPub)
+                profiles.remove(row, local: localPub)
             }
+            return updated
         }
-        replaceRows(migrated, key: localKey)
+        replaceRows(mergeMembershipHistory(migrated), key: localKey)
+        if let oldChannel = try? PeerChannel(local: localKey, peer: oldPeer),
+           let newChannel = try? PeerChannel(local: localKey, peer: newPeer) {
+            PhoneMedia.shared.migrateChannel(from: oldChannel, to: newChannel)
+        }
     }
 
     /// Migrates a peer from our archived `legacyKey` to our `currentKey` after verifying `FPK2`.
@@ -452,16 +467,19 @@ final class PeerPush: NSObject, MessagingDelegate {
         let moving = oldRows.filter { $0.peer == peer }
         let staying = oldRows.filter { $0.peer != peer }
         var targetRows = rows(currentKey)
-        var targetIDs = Set(targetRows.map(\.id))
         for row in moving {
             if let cached = profiles.read(row, local: legacyPub) {
                 _ = profiles.update(cached, row: row, local: currentPub)
                 profiles.remove(row, local: legacyPub)
             }
-            if targetIDs.insert(row.id).inserted { targetRows.append(row) }
+            targetRows.append(row)
         }
-        replaceRows(targetRows, key: currentKey)
+        replaceRows(mergeMembershipHistory(targetRows), key: currentKey)
         replaceRows(staying, key: legacyKey)
+        if let oldChannel = try? PeerChannel(local: legacyKey, peer: peer),
+           let newChannel = try? PeerChannel(local: currentKey, peer: peer) {
+            PhoneMedia.shared.migrateChannel(from: oldChannel, to: newChannel)
+        }
         defaults.removeObject(forKey: "peer.rotate.sent." + peer.pushBase64)
     }
 
@@ -534,6 +552,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         defaults.removeObject(forKey: scope(key) + peer.pushBase64)
         defaults.set(contacts().lists, forKey: scope(key) + "lists")
         guard let channel = try? PeerChannel(local: key, peer: peer) else { return }
+        PhoneMedia.shared.retireChannel(channel)
         if let token { defaults.removeObject(forKey: stamp(token, channel)) }
         Task {
             do { try await post(["action": "revoke", "route": channel.incoming, "owner": channel.owner]) }
@@ -553,7 +572,37 @@ final class PeerPush: NSObject, MessagingDelegate {
         log.info("Peer push route registered")
     }
 
+    func pruneRouteMetadata(now: Int64 = Int64(Date().timeIntervalSince1970)) {
+        let cutoff = now - 2 * 86_400
+        for (slot, value) in defaults.dictionaryRepresentation() {
+            if slot.hasPrefix("peer.received."), let history = value as? [String: Int64] {
+                let active = history.filter { $0.value >= cutoff }
+                if active.isEmpty { defaults.removeObject(forKey: slot) }
+                else if active.count != history.count { defaults.set(active, forKey: slot) }
+            } else if slot.hasPrefix("media.seen.updated."), let updated = value as? NSNumber,
+                      updated.int64Value < now * 1000 - 2 * MediaFrame.day {
+                let route = String(slot.dropFirst("media.seen.updated.".count))
+                defaults.removeObject(forKey: slot)
+                defaults.removeObject(forKey: "media.seen." + route)
+            } else if slot.hasPrefix("peer.registration."), let stamp = value as? NSNumber,
+                      stamp.doubleValue < Double(now - 31 * 86_400) {
+                defaults.removeObject(forKey: slot)
+            } else if slot.hasPrefix("peer.rotate.sent."), let stamp = value as? NSNumber,
+                      stamp.doubleValue < Double(now) - CKContainer.legacyKeyMaxGraceSeconds {
+                defaults.removeObject(forKey: slot)
+            } else if slot.hasPrefix("peer.invite."), let stored = value as? [String], stored.count >= 2 {
+                let nowMS = now * 1000
+                if (try? PhoneGroupLink(stored[0], now: nowMS)) == nil {
+                    let route = String(slot.split(separator: ".").last ?? "")
+                    defaults.removeObject(forKey: slot)
+                    Task { try? await self.post(["action": "revoke", "route": route, "owner": stored[1]]) }
+                }
+            }
+        }
+    }
+
     func refresh() {
+        pruneRouteMetadata()
         PhoneMedia.shared.refresh()
         registration?.cancel()
         guard let token, let current = identity() else { return }
@@ -800,7 +849,7 @@ final class PeerPush: NSObject, MessagingDelegate {
     }
 
     private func recordReplayID(_ id: String, historyKey: String, now: Int64) -> Bool {
-        let cutoff = now - 86_400
+        let cutoff = now - 2 * 86_400
         let storedHistory = defaults.dictionary(forKey: historyKey) as? [String: Int64] ?? [:]
         var activeHistory = storedHistory.filter { $0.value >= cutoff }
         let legacyIds = defaults.stringArray(forKey: historyKey) ?? []

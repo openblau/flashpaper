@@ -107,11 +107,12 @@ class FlashpaperCloudContainer(
         onNotificationsChanged = { uid, alertNewArrival ->
             messageRepositoryRef?.reconcileInboxNotifications(alertNewArrival = alertNewArrival, uid = uid)
         },
-    ) {
-        if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
-            com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
-        } else null
-    }.also {
+        uid = {
+            if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
+                com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+            } else null
+        },
+    ).also {
         peerPushRef = it
     }
 
@@ -237,6 +238,7 @@ class FlashpaperCloudContainer(
 
         scope.launch {
             groupRepository.groups.collect { groups ->
+                peerPush.syncGroupTitles(groups)
                 if (groups.any { it.isOwned }) peerPush.retryLinkRequests()
             }
         }

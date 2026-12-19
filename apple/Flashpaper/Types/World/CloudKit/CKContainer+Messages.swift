@@ -634,6 +634,8 @@ extension CKContainer {
                                 sender: AuthoritativeSender) async -> (title: String, outputURL: URL)? {
         guard let ciphertextAsset = message[MessageKey.ciphertext] as? CKAsset,
               let ciphertextURL = ciphertextAsset.fileURL,
+              let ciphertextSize = try? ciphertextURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              ciphertextSize <= VideoEnvelope.maximumMovieBytes + 28,
               let ciphertextData = try? Data(contentsOf: ciphertextURL),
 
               let signatureAsset = message[MessageKey.signature] as? CKAsset,
