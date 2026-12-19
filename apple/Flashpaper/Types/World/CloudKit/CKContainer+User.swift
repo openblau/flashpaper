@@ -56,6 +56,12 @@ extension CKContainer {
         Current.outboxRecordsSubject.send(nil)
         Current.loadingInitialGroups.send(true)
         Current.identityConflictSubject.send(false)
+        await scopeAccountServices(account: account, notifications: notifications)
+    }
+
+    /// Points the account-keyed stores (pending invitations, notification state) at `account`.
+    @MainActor
+    static func scopeAccountServices(account: String?, notifications: InboxNotificationReconciler = .shared) async {
         await GroupInvitationInbox.shared.switchAccount(to: account)
         await notifications.switchAccount(to: account)
     }
@@ -79,15 +85,20 @@ extension CKContainer {
         establishedAccount: String?,
         defaults: UserDefaults = .standard,
         migrate: (String?) -> Void = migrateLegacyAccountData,
-        resetServices: (String?) async -> Void = { await resetAccountServices(account: $0) }
+        resetServices: (String?) async -> Void = { await resetAccountServices(account: $0) },
+        scopeServices: (String?) async -> Void = { await scopeAccountServices(account: $0) }
     ) async {
         let previous = establishedAccount
             ?? defaults.string(forKey: Constant.currentUserRecordName)
             ?? defaults.string(forKey: Constant.previousUserRecordName)
         guard previous != recordID.recordName else {
+            // `clearAccountSession` scoped the services to no account. When the same account comes back
+            // (an iCloud status change, not a switch), point them at it again instead of leaving them unscoped.
+            let sessionCleared = defaults.string(forKey: Constant.currentUserRecordName) == nil
             migrate(previous)
             defaults.set(recordID.recordName, forKey: Constant.previousUserRecordName)
             defaults.set(recordID.recordName, forKey: Constant.currentUserRecordName)
+            if sessionCleared { await scopeServices(recordID.recordName) }
             return
         }
 
