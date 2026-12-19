@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 import { describe, it } from "node:test";
 
-// Register a minimal in-memory ESM hook so unit tests run with zero external dependencies
-// and never touch real GCP/Firebase services.
+// Mock the trigger entry point's direct imports only. The Functions SDK also
+// imports firebase-admin/app internally and needs its complete ESM exports.
 const virtualFirebaseLoader = `
 export async function resolve(specifier, context, nextResolve) {
+  if (context.parentURL !== ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)}) {
+    return nextResolve(specifier, context);
+  }
   if (specifier === "firebase-functions/v2/firestore" || ["firebase-admin/app", "firebase-admin/firestore", "firebase-admin/messaging"].includes(specifier)) {
     return { shortCircuit: true, url: "virtual:" + specifier };
   }
