@@ -10,6 +10,24 @@ internal fun newOwnedGroupId(): String = UUID.randomUUID().toString().uppercase(
 
 internal fun canonicalOwnedGroupId(id: String): String = UUID.fromString(id).toString().uppercase(Locale.US)
 
+/**
+ * Group id used by peer membership rows. [GroupSignal] carries the UUID as 16 bytes and decodes it
+ * as lowercase text, while a [com.joeblau.flashpaper.core.model.FlashGroup] id is Apple uppercase
+ * (new groups) or lowercase (legacy groups). Rows always use this lowercase form, and every
+ * FlashGroup id is mapped through it before it is compared with a row or a signal.
+ */
+internal fun membershipGroupId(id: String): String =
+    runCatching { UUID.fromString(id).toString() }.getOrElse { id.lowercase(Locale.US) }
+
+/** Finds the owned group for a row or signal id regardless of the stored id's letter case. */
+internal fun findOwnedGroup(
+    groups: List<com.joeblau.flashpaper.core.model.FlashGroup>,
+    id: String,
+): com.joeblau.flashpaper.core.model.FlashGroup? {
+    val wanted = membershipGroupId(id)
+    return groups.singleOrNull { it.isOwned && membershipGroupId(it.id) == wanted }
+}
+
 /** Encrypted media hint. One byte for photo/video leaves 109 UTF-8 bytes for the original sender. */
 internal data class FlashPreview(val sender: String, val video: Boolean) {
     fun encode(): String = (if (video) "V" else "P") + sender

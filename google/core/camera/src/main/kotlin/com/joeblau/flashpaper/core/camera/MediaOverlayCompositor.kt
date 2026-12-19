@@ -29,6 +29,7 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
 import com.google.common.collect.ImmutableList
+import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
 import com.joeblau.flashpaper.core.model.MusicTrack
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -482,6 +483,31 @@ object MediaOverlayCompositor {
         musicTrack: MusicTrack? = null,
         soundtrack: VideoSoundtrack? = null,
         cropToOverlay: Boolean = false,
+    ): Result<File> = compositeVideoFile(
+        context = context,
+        inputVideoFile = inputVideoFile,
+        outputVideoFile = outputVideoFile,
+        drawingBitmap = drawingBitmap,
+        textBitmap = textBitmap,
+        musicBadgeBitmap = musicBadgeBitmap,
+        musicTrack = musicTrack,
+        soundtrack = soundtrack,
+        cropToOverlay = cropToOverlay,
+        transform = ::runMedia3OverlayTransform,
+    )
+
+    /** [transform] is the Media3 pass; tests substitute it to exercise failure and cancellation. */
+    internal suspend fun compositeVideoFile(
+        context: Context,
+        inputVideoFile: File,
+        outputVideoFile: File,
+        drawingBitmap: Bitmap?,
+        textBitmap: Bitmap?,
+        musicBadgeBitmap: Bitmap?,
+        musicTrack: MusicTrack?,
+        soundtrack: VideoSoundtrack?,
+        cropToOverlay: Boolean,
+        transform: VideoOverlayTransform,
     ): Result<File> {
         val inputExists = withContext(Dispatchers.IO) { inputVideoFile.exists() }
         if (!inputExists) {
@@ -533,6 +559,10 @@ object MediaOverlayCompositor {
                     )
                 }
                 combinedOverlay = overlay
+                // Media3 writes a fresh container, which drops an app envelope already on the input.
+                val inputMetadata = withContext(Dispatchers.IO) {
+                    FlashpaperMetadataCodec.readEmbeddedVideoMetadataOrNull(inputVideoFile)
+                }
                 val gains = if (soundtrack != null) withContext(Dispatchers.IO) {
                     MusicDucking.analyze(inputVideoFile)
                 } else null
@@ -542,7 +572,7 @@ object MediaOverlayCompositor {
                     if (outputVideoFile.exists()) outputVideoFile.delete()
                 }
                 val result = withContext(Dispatchers.Main) {
-                    runMedia3OverlayTransform(
+                    transform.run(
                         musicGains = gains,
                         context = context.applicationContext,
                         inputVideoFile = inputVideoFile,
@@ -554,7 +584,15 @@ object MediaOverlayCompositor {
                     )
                 }
                 val finalMovie = withContext(Dispatchers.IO) {
-                    result.mapCatching { holdPictureThroughAudio(it, outputVideoFile) }
+                    result.mapCatching { transformed ->
+                        holdPictureThroughAudio(transformed, outputVideoFile).also { movie ->
+                            if (inputMetadata != null &&
+                                FlashpaperMetadataCodec.readEmbeddedVideoMetadataOrNull(movie) == null
+                            ) {
+                                FlashpaperMetadataCodec.writeVideoMetadata(movie, inputMetadata)
+                            }
+                        }
+                    }
                 }
                 succeeded = finalMovie.isSuccess
                 finalMovie
@@ -610,13 +648,12 @@ object MediaOverlayCompositor {
             .addListener(
                 object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, result: ExportResult) {
-                        val failure = when {
-                            soundtrack != null && result.audioMimeType == null ->
-                                IllegalStateException("Missing exported audio")
-                            soundtrackProgress?.hasProcessedAudio == false ->
-                                IllegalStateException("Requested soundtrack was not processed")
-                            else -> null
-                        }
+                        val failure = soundtrackExportFailure(
+                            soundtrack = soundtrack,
+                            movieDurationMs = durationMs,
+                            audioMimeType = result.audioMimeType,
+                            processedSoundtrackMs = soundtrackProgress?.processedDurationMs ?: 0L,
+                        )
                         exportResult.complete(
                             if (failure == null) Result.success(outputVideoFile) else Result.failure(failure),
                         )
@@ -633,30 +670,23 @@ object MediaOverlayCompositor {
             )
             .build()
 
-        var started = false
-        try {
-            if (soundtrack == null) {
-                transformer.start(editedMediaItem, outputVideoFile.absolutePath)
-            } else {
-                val composition = soundtrack.mixWith(
-                    camera = editedMediaItem,
-                    movieDurationMs = durationMs,
-                    gains = requireNotNull(musicGains),
-                    onFramesProcessed = requireNotNull(soundtrackProgress)::recordFrames,
-                )
-                transformer.start(composition, outputVideoFile.absolutePath)
-            }
-            started = true
-            return exportResult.await()
-        } catch (cancelled: CancellationException) {
-            if (started && !exportResult.isCompleted) {
-                withContext(NonCancellable) {
-                    transformer.cancel()
-                    exportResult.await()
+        return awaitCancellableExport(
+            result = exportResult,
+            start = {
+                if (soundtrack == null) {
+                    transformer.start(editedMediaItem, outputVideoFile.absolutePath)
+                } else {
+                    val composition = soundtrack.mixWith(
+                        camera = editedMediaItem,
+                        movieDurationMs = durationMs,
+                        gains = requireNotNull(musicGains),
+                        onFramesProcessed = requireNotNull(soundtrackProgress)::recordFrames,
+                    )
+                    transformer.start(composition, outputVideoFile.absolutePath)
                 }
-            }
-            throw cancelled
-        }
+            },
+            cancel = transformer::cancel,
+        )
     }
 
     private fun inspectVideoLayout(videoFile: File): UprightVideoLayout {
@@ -783,6 +813,66 @@ internal fun replaceFileAtomically(outputFile: File, writeTempFile: (File) -> Un
     } finally {
         if (!committed) tempFile.delete()
     }
+}
+
+/** The Media3 overlay/soundtrack pass of [MediaOverlayCompositor.compositeVideoFile]. */
+internal fun interface VideoOverlayTransform {
+    suspend fun run(
+        context: Context,
+        inputVideoFile: File,
+        outputVideoFile: File,
+        combinedOverlay: Bitmap?,
+        soundtrack: VideoSoundtrack?,
+        musicGains: FloatArray?,
+        durationMs: Long,
+        outputSize: VideoOutputSize?,
+    ): Result<File>
+}
+
+/**
+ * Starts an export and waits for its listener to complete [result].
+ *
+ * Media3 `Transformer.cancel()` is synchronous and terminal: it never calls `onCompleted` or
+ * `onError`. On coroutine cancellation, cancel the export and rethrow straight away instead of
+ * awaiting a callback that will never come, so callers' cleanup (`finally`) always runs.
+ */
+internal suspend fun <T> awaitCancellableExport(
+    result: CompletableDeferred<T>,
+    start: () -> Unit,
+    cancel: () -> Unit,
+): T {
+    start()
+    try {
+        return result.await()
+    } catch (cancelled: CancellationException) {
+        if (!result.isCompleted) {
+            withContext(NonCancellable) { runCatching(cancel) }
+        }
+        throw cancelled
+    }
+}
+
+/**
+ * Decides whether a finished soundtrack export really carries the requested song. The song's
+ * processor must have seen at least half of the requested range
+ * (`startMs ..< startMs + movieDurationMs`, cut at the song's end), not just any frame.
+ */
+internal fun soundtrackExportFailure(
+    soundtrack: VideoSoundtrack?,
+    movieDurationMs: Long,
+    audioMimeType: String?,
+    processedSoundtrackMs: Long,
+): Throwable? {
+    if (soundtrack == null) return null
+    if (audioMimeType == null) return IllegalStateException("Missing exported audio")
+    if (processedSoundtrackMs <= 0L) return IllegalStateException("Requested soundtrack was not processed")
+    val requestedMs = soundtrack.requestedRangeMs(movieDurationMs)
+    if (processedSoundtrackMs * 2 < requestedMs) {
+        return IllegalStateException(
+            "Only $processedSoundtrackMs of $requestedMs ms of the requested soundtrack reached the mix",
+        )
+    }
+    return null
 }
 
 internal fun validateMovieExportPaths(inputVideoFile: File, outputVideoFile: File) {

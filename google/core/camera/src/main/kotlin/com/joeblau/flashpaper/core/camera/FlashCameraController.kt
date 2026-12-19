@@ -117,6 +117,26 @@ data class CameraState(
     val errorMessage: String? = null,
 )
 
+/** Prepares and starts a CameraX recording into [outputOptions]. */
+internal fun interface RecordingLauncher {
+    fun launch(
+        videoCapture: VideoCapture<Recorder>,
+        outputOptions: FileOutputOptions,
+        withAudio: Boolean,
+        executor: Executor,
+        listener: androidx.core.util.Consumer<VideoRecordEvent>,
+    ): Recording
+}
+
+/** Camera availability and binding behind [FlashCameraController.setCamera]. */
+internal interface CameraSwitchBackend {
+    /** Whether [facing] exists, or null when the camera provider is unavailable. */
+    suspend fun hasCamera(facing: CameraFacing): Boolean?
+
+    /** Binds every use case to [facing]; throws when binding fails. */
+    suspend fun bind(owner: LifecycleOwner, view: PreviewView, facing: CameraFacing, reuseVideoCapture: Boolean)
+}
+
 internal fun CameraState.resetForUnbind(facing: CameraFacing): CameraState = CameraState(facing = facing)
 
 internal fun CameraState.resetAfterRecordingStartFailure(message: String): CameraState = copy(
@@ -196,6 +216,28 @@ class FlashCameraController(
     private var videoCaptureUseCase: VideoCapture<Recorder>? = null
 
     private var activeRecording: Recording? = null
+
+    /** Prepares and starts a CameraX recording; tests substitute a launcher that fails. */
+    @SuppressLint("MissingPermission")
+    @OptIn(ExperimentalPersistentRecording::class)
+    internal var recordingLauncher: RecordingLauncher = RecordingLauncher { videoCapture, outputOptions, withAudio, executor, listener ->
+        var pending = videoCapture.output.prepareRecording(appContext, outputOptions)
+        if (withAudio) pending = pending.withAudioEnabled()
+        pending.asPersistentRecording().start(executor, listener)
+    }
+
+    /** Camera availability and binding used by [setCamera]; tests substitute a fake. */
+    internal var switchBackend: CameraSwitchBackend = object : CameraSwitchBackend {
+        override suspend fun hasCamera(facing: CameraFacing): Boolean? =
+            runCatching { ensureCameraProvider() }.getOrNull()?.let { hasCamera(it, facing) }
+
+        override suspend fun bind(owner: LifecycleOwner, view: PreviewView, facing: CameraFacing, reuseVideoCapture: Boolean) {
+            val provider = ensureCameraProvider()
+            withContext(Dispatchers.Main.immediate) {
+                bindInternal(provider, owner, view, facing, reuseVideoCapture)
+            }
+        }
+    }
     private var recordingCountdownJob: Job? = null
     private var zoomRampJob: Job? = null
     private var isSuspended: Boolean = false
@@ -288,31 +330,36 @@ class FlashCameraController(
 
         val switchedFacing = sessionMutex.withLock {
             val desired = requestedFacing.get()
-            if (_state.value.facing == desired && boundCamera != null) {
+            val actual = _state.value.facing
+            if (actual == desired && boundCamera != null) {
                 return@withLock desired
             }
-            val provider = runCatching { ensureCameraProvider() }.getOrNull()
-                ?: return@withLock _state.value.facing
-            if (!hasCamera(provider, desired)) {
-                haptics?.play(HapticCue.WARNING)
-                return@withLock _state.value.facing
+            val available = switchBackend.hasCamera(desired)
+            if (available != true) {
+                if (available == false) haptics?.play(HapticCue.WARNING)
+                // Keep the request in step with the lens actually in use, so the next toggle
+                // targets the opposite of what is on screen. A newer request wins.
+                requestedFacing.compareAndSet(desired, actual)
+                return@withLock actual
             }
 
             _state.update { it.copy(isFlipping = true) }
             val recordingActive = activeRecording != null
 
             try {
-                withContext(Dispatchers.Main.immediate) {
-                    bindInternal(
-                        provider = provider,
-                        owner = owner,
-                        view = view,
-                        facing = desired,
-                        reuseVideoCapture = recordingActive,
-                    )
-                }
+                switchBackend.bind(owner, view, desired, reuseVideoCapture = recordingActive)
             } catch (error: Throwable) {
                 haptics?.play(HapticCue.WARNING)
+                requestedFacing.compareAndSet(desired, actual)
+                // The failed bind may already have unbound the old session. Rebind the previous
+                // lens; if that fails too, publish an unbound state instead of a stale bound one.
+                val restored = boundCamera != null && runCatching {
+                    switchBackend.bind(owner, view, actual, reuseVideoCapture = recordingActive)
+                }.isSuccess
+                if (!restored) {
+                    stopRecording()
+                    withContext(Dispatchers.Main.immediate) { unbindInternal() }
+                }
                 _state.update {
                     it.copy(
                         isFlipping = false,
@@ -476,7 +523,8 @@ class FlashCameraController(
             return false
         }
 
-        if (withAudio && _state.value.microphoneDetached) {
+        val microphoneWasDetached = _state.value.microphoneDetached
+        if (withAudio && microphoneWasDetached) {
             restoreMicrophone()
         } else if (withAudio) {
             configureMusicSyncSafeAudioRoute()
@@ -490,16 +538,10 @@ class FlashCameraController(
                 .setDurationLimitMillis(Constants.MAX_VIDEO_DURATION_MS)
                 .build()
 
-            var pending = videoCapture.output.prepareRecording(appContext, outputOptions)
             val hasRecordAudioPermission = ContextCompat.checkSelfPermission(
                 appContext,
                 Manifest.permission.RECORD_AUDIO,
             ) == PackageManager.PERMISSION_GRANTED
-
-            if (withAudio && hasRecordAudioPermission) {
-                pending = pending.withAudioEnabled()
-            }
-            pending = pending.asPersistentRecording()
 
             val countdownTracker = RecordingCountdownTracker(startedAtMs = startMs)
 
@@ -511,7 +553,12 @@ class FlashCameraController(
                 )
             }
 
-            val recording = pending.start(mainExecutor) { event ->
+            val recording = recordingLauncher.launch(
+                videoCapture = videoCapture,
+                outputOptions = outputOptions,
+                withAudio = withAudio && hasRecordAudioPermission,
+                executor = mainExecutor,
+            ) { event ->
                 when (event) {
                     is VideoRecordEvent.Start -> {
                         startCountdownLoop(countdownTracker, onWarningTick)
@@ -565,6 +612,7 @@ class FlashCameraController(
             activeRecording = null
             _state.update {
                 it.resetAfterRecordingStartFailure(error.message ?: "Failed to start recording")
+                    .copy(microphoneDetached = microphoneWasDetached)
             }
             onFinalized(Result.failure(error))
             return false
@@ -783,18 +831,17 @@ class FlashCameraController(
             val logicalChars = cameraManager.getCameraCharacteristics(logicalId)
             val physicalIds = logicalChars.physicalCameraIds
             if (physicalIds.isNotEmpty()) {
-                for (physicalId in physicalIds) {
-                    val physChars = runCatching {
-                        cameraManager.getCameraCharacteristics(physicalId)
-                    }.getOrNull() ?: continue
-                    val focals = physChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    if (focals != null && focals.isNotEmpty()) {
-                        discovered.add(focals[0])
-                    }
+                // Each physical lens has its own sensor, so compare field of view (35 mm
+                // equivalents), never raw focal lengths.
+                val lenses = physicalIds.mapNotNull { physicalId ->
+                    runCatching { cameraManager.getCameraCharacteristics(physicalId) }.getOrNull()
+                        ?.let(::physicalLensCharacteristics)
                 }
+                discovered.addAll(equivalentFocalLengthsMm(lenses))
             }
         }
         if (discovered.isEmpty()) {
+            // A single logical camera's focal lengths share one sensor, so their ratios are zoom ratios.
             val logicalFocals = camera2Info.getCameraCharacteristic(
                 CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
             )
@@ -804,6 +851,28 @@ class FlashCameraController(
         }
         discovered
     }.getOrDefault(emptyList())
+
+    private fun physicalLensCharacteristics(chars: CameraCharacteristics): PhysicalLensCharacteristics? {
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val physical = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        val pixels = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+        val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val widthFraction = if (pixels != null && active != null && pixels.width > 0) {
+            (active.width().toFloat() / pixels.width).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+        val heightFraction = if (pixels != null && active != null && pixels.height > 0) {
+            (active.height().toFloat() / pixels.height).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+        return PhysicalLensCharacteristics(
+            focalLengthMm = focal,
+            activeSensorWidthMm = physical.width * widthFraction,
+            activeSensorHeightMm = physical.height * heightFraction,
+        )
+    }
 
     // MARK: - Smooth Multi-Lens Zoom Application
 

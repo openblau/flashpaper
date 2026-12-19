@@ -458,7 +458,10 @@ fun CameraScreen(
                         SoundtrackCard(
                             file = file,
                             onCue = viewModel::cueSoundtrack,
-                            onRemove = { viewModel.selectSoundtrack(null) },
+                            onRemove = {
+                                VideoSoundtrack.releaseAccess(context, file.uri)
+                                viewModel.selectSoundtrack(null)
+                            },
                             modifier = cardModifier,
                         )
                     } else {

@@ -350,6 +350,37 @@ class CameraZoomProfile(
 }
 
 /**
+ * One physical lens of a logical multi-camera, with the sensor area its images actually use.
+ * Each lens sits on its own sensor, so raw focal lengths are not comparable between lenses.
+ */
+internal data class PhysicalLensCharacteristics(
+    val focalLengthMm: Float,
+    /** `SENSOR_INFO_PHYSICAL_SIZE`, scaled to the active array when that is known. */
+    val activeSensorWidthMm: Float,
+    val activeSensorHeightMm: Float,
+)
+
+/** Full-frame (36x24 mm) diagonal used to express each lens as a 35 mm-equivalent focal length. */
+internal const val FULL_FRAME_DIAGONAL_MM: Float = 43.2666f
+
+/**
+ * Converts each lens to its 35 mm-equivalent focal length, so ratios between entries are
+ * field-of-view (zoom) ratios that [CameraZoomProfile.fromCameraX] can use as switch-overs.
+ * Returns an empty list when any lens lacks usable sensor geometry, because mixing raw and
+ * equivalent focal lengths would produce phantom or misplaced presets.
+ */
+internal fun equivalentFocalLengthsMm(lenses: List<PhysicalLensCharacteristics>): List<Float> {
+    val equivalents = lenses.map { lens ->
+        val diagonal = kotlin.math.hypot(lens.activeSensorWidthMm, lens.activeSensorHeightMm)
+        if (!lens.focalLengthMm.isFinite() || lens.focalLengthMm <= 0f || !diagonal.isFinite() || diagonal <= 0f) {
+            return emptyList()
+        }
+        lens.focalLengthMm * FULL_FRAME_DIAGONAL_MM / diagonal
+    }
+    return equivalents
+}
+
+/**
  * Exact 1:1 mirror of `CameraZoomCommand` in `AVCaptureSession+Extensions.swift`.
  */
 sealed interface CameraZoomCommand {

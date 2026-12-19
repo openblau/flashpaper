@@ -609,6 +609,65 @@ class MetadataAndGroupIconTest {
         assertTrue(GroupIconCodec.validatePngChunks(fullyCleaned.readBytes()))
     }
 
+    @Test
+    fun heicExportRemovesLegacyMusicAndDeviceMetadataInPlace() {
+        val legacyJson = """{"group":"Weekend","author":"Joe","songTitle":"Title","musicArtist":"Artist"}"""
+        val original = buildMinimalHeic(
+            make = "Apple",
+            model = "iPhone 15 Pro",
+            lensModel = "iPhone 15 Pro back triple camera",
+            userComment = "ASCII\u0000\u0000\u0000$legacyJson".toByteArray(StandardCharsets.UTF_8),
+        )
+
+        // AndroidX ExifInterface cannot save HEIF, so this used to throw and fail the export.
+        val exported = FlashpaperMetadataCodec.stripPhotoMetadataForExport(original)
+        assertEquals(original.size, exported.size)
+        assertEquals("ftyp", String(exported, 4, 4, StandardCharsets.US_ASCII))
+        assertArrayEquals(HEIC_IMAGE_DATA, exported.copyOfRange(exported.size - HEIC_IMAGE_DATA.size, exported.size))
+        val exportedTiff = heicTiffTags(exported)
+        assertFalse(0x010F in exportedTiff) // Make
+        assertFalse(0x0110 in exportedTiff) // Model
+        assertFalse(0xA434 in exportedTiff) // LensModel
+        assertEquals("2026:12:01 10:00:00", exportedTiff[0x9003]?.trimEnd('\u0000'))
+        val exportedComment = Json.parseToJsonElement(
+            FlashpaperMetadataCodec.decodeExifUserCommentBytes(exportedTiff.getValue(0x9286).toByteArray(Charsets.ISO_8859_1))!!,
+        ) as JsonObject
+        assertEquals("Weekend", (exportedComment["group"] as JsonPrimitive).content)
+        assertEquals("Joe", (exportedComment["author"] as JsonPrimitive).content)
+        assertFalse("songTitle" in exportedComment)
+        assertFalse("musicArtist" in exportedComment)
+        for (secret in listOf("Apple", "iPhone", "songTitle", "Artist")) {
+            assertFalse(secret, String(exported, Charsets.ISO_8859_1).contains(secret))
+        }
+
+        // Music-only stripping keeps device tags; an already-clean file is returned unchanged.
+        val musicOnly = FlashpaperMetadataCodec.stripLegacyPhotoMusic(original)
+        val musicOnlyTiff = heicTiffTags(musicOnly)
+        assertEquals("Apple", musicOnlyTiff[0x010F]?.trimEnd('\u0000'))
+        assertFalse(musicOnlyTiff.getValue(0x9286).contains("songTitle"))
+        assertArrayEquals(exported, FlashpaperMetadataCodec.stripPhotoMetadataForExport(exported))
+
+        // Base64 and UTF-16 comments keep their encoding after cleaning.
+        val base64 = Base64.getEncoder().encodeToString(legacyJson.toByteArray(StandardCharsets.UTF_8))
+        val unicode = byteArrayOf(0x55, 0x4E, 0x49, 0x43, 0x4F, 0x44, 0x45, 0x00) +
+            byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + legacyJson.toByteArray(StandardCharsets.UTF_16BE)
+        for (comment in listOf("ASCII\u0000\u0000\u0000$base64".toByteArray(StandardCharsets.UTF_8), unicode)) {
+            val cleaned = FlashpaperMetadataCodec.stripLegacyPhotoMusic(buildMinimalHeic("Apple", "iPhone", "Lens", comment))
+            val decoded = FlashpaperMetadataCodec.decodeExifUserCommentBytes(
+                heicTiffTags(cleaned).getValue(0x9286).toByteArray(Charsets.ISO_8859_1),
+            )!!
+            val text = if (decoded.startsWith("{")) decoded else String(Base64.getDecoder().decode(decoded), StandardCharsets.UTF_8)
+            val obj = Json.parseToJsonElement(text) as JsonObject
+            assertEquals("Weekend", (obj["group"] as JsonPrimitive).content)
+            assertFalse("songTitle" in obj)
+        }
+
+        // A HEIF without an Exif item has nothing to strip and is returned as-is.
+        val noExif = buildIsoBox("ftyp", "heic".toByteArray() + ByteArray(4) + "mif1heic".toByteArray()) +
+            buildIsoBox("mdat", HEIC_IMAGE_DATA)
+        assertArrayEquals(noExif, FlashpaperMetadataCodec.stripPhotoMetadataForExport(noExif))
+    }
+
     // =========================================================================
     // 5. MP4 Container UUID Atom & QuickTime/ISO Atom Codec
     // =========================================================================
@@ -937,26 +996,51 @@ class MetadataAndGroupIconTest {
         assertTrue(parsed.capturedAtEpochMs > 1_700_000_000_000L)
         assertNull(parsed.latitude)
         assertNull(parsed.longitude)
+
+        // When both carry a value, the app envelope wins for every text field and the date.
+        val envelopeCapturedAt = 1_600_000_000_000L
+        val conflicting = FlashpaperMetadataCodec.writeVideoMetadataToBytes(
+            movie,
+            PlaybackMetadata(
+                senderName = "App Author",
+                groupName = "App Group",
+                musicTitle = "App Song",
+                musicArtist = "App Artist",
+                capturedAtEpochMs = envelopeCapturedAt,
+            ),
+        )
+        val appWins = FlashpaperMetadataCodec.readVideoMetadata(conflicting, fallbackCapturedAtEpochMs = 42L)
+        assertEquals("App Author", appWins.senderName)
+        assertEquals("App Group", appWins.groupName)
+        assertEquals("App Song", appWins.musicTitle)
+        assertEquals("App Artist", appWins.musicArtist)
+        assertEquals(envelopeCapturedAt, appWins.capturedAtEpochMs)
+        assertNull(appWins.latitude)
     }
 
     @Test
     fun oversizedQuickTimeKeyEntriesAreRejectedWithoutLosingAppMetadata() {
-        val keysBody = ByteArray(4) +
-            ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(1).array() +
-            ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(-1).array() +
-            "mdta".toByteArray(StandardCharsets.US_ASCII)
-        val malformedMeta = buildIsoBox(
-            "meta",
-            ByteArray(4) + buildIsoBox("keys", keysBody) + buildIsoBox("ilst", ByteArray(0)),
-        )
-        val movie = buildIsoBox("moov", malformedMeta) +
-            FlashpaperMetadataCodec.buildFlashpaperUuidBox(
-                PlaybackMetadata(senderName = "Safe", capturedAtEpochMs = 1_797_085_413_000L),
+        // 0x7FFFFFF0 is positive as an Int, so `pos + keySize` used to overflow past the
+        // bounds check and String(...) threw, discarding the app envelope. 0xFFFFFFFF covers
+        // the unsigned case where a signed read goes negative.
+        for ((index, rawKeySize) in listOf(0x7FFFFFF0, 0x7FFFFFFF, -1).withIndex()) {
+            val keysBody = ByteArray(4) +
+                ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(1).array() +
+                ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(rawKeySize).array() +
+                "mdta".toByteArray(StandardCharsets.US_ASCII)
+            val malformedMeta = buildIsoBox(
+                "meta",
+                ByteArray(4) + buildIsoBox("keys", keysBody) + buildIsoBox("ilst", ByteArray(0)),
             )
+            val movie = buildIsoBox("moov", malformedMeta) +
+                FlashpaperMetadataCodec.buildFlashpaperUuidBox(
+                    PlaybackMetadata(senderName = "Safe", capturedAtEpochMs = 1_797_085_413_000L),
+                )
 
-        assertEquals("Safe", FlashpaperMetadataCodec.readVideoMetadata(movie).senderName)
-        val file = tempFolder.newFile("oversized_key.mov").apply { writeBytes(movie) }
-        assertEquals("Safe", FlashpaperMetadataCodec.readVideoMetadata(file).senderName)
+            assertEquals("Safe", FlashpaperMetadataCodec.readVideoMetadata(movie).senderName)
+            val file = tempFolder.newFile("oversized_key_$index.mov").apply { writeBytes(movie) }
+            assertEquals("Safe", FlashpaperMetadataCodec.readVideoMetadata(file).senderName)
+        }
     }
 
     @Test
@@ -1137,6 +1221,11 @@ class MetadataAndGroupIconTest {
         assertEquals("A", GroupMemberGridLayout.initials("Ada"))
         assertEquals("🌍J", GroupMemberGridLayout.initials("🌍 Joe"))
         assertEquals("ÉM", GroupMemberGridLayout.initials("Émilie 🌍 Moon"))
+        // Whole grapheme clusters, matching Swift `Character` in GroupMemberGrid.swift.
+        assertEquals("\uD83C\uDDFA\uD83C\uDDF8S", GroupMemberGridLayout.initials("\uD83C\uDDFA\uD83C\uDDF8 Sam"))
+        assertEquals("\uD83D\uDC69\u200D\uD83D\uDCBB", GroupMemberGridLayout.initials("\uD83D\uDC69\u200D\uD83D\uDCBB"))
+        assertEquals("\uD83D\uDC4D\uD83C\uDFFDA", GroupMemberGridLayout.initials("\uD83D\uDC4D\uD83C\uDFFD Ana"))
+        assertEquals("E\u0301B", GroupMemberGridLayout.initials("e\u0301mile Blau"))
         assertEquals("", GroupMemberGridLayout.initials("   "))
         assertEquals("", GroupMemberGridLayout.initials(null))
     }
@@ -1204,6 +1293,82 @@ class MetadataAndGroupIconTest {
             }
         }
         error("SOS marker not found in JPEG")
+    }
+
+    private val HEIC_IMAGE_DATA = "HEVC-IMAGE-DATA-UNCHANGED".toByteArray(StandardCharsets.US_ASCII)
+
+    /** Minimal HEIC: ftyp + meta(hdlr, iinf, iloc) + mdat holding a big-endian EXIF item. */
+    private fun buildMinimalHeic(make: String, model: String, lensModel: String, userComment: ByteArray): ByteArray {
+        fun ascii(value: String) = (value + "\u0000").toByteArray(StandardCharsets.UTF_8)
+        val dateTime = ascii("2026:12:01 10:00:00")
+        val makeBytes = ascii(make)
+        val modelBytes = ascii(model)
+        val lensBytes = ascii(lensModel)
+        val ifd0 = 8
+        val exifIfd = ifd0 + 2 + 3 * 12 + 4
+        var dataPos = exifIfd + 2 + 3 * 12 + 4
+        val tiff = ByteBuffer.allocate(dataPos + makeBytes.size + modelBytes.size + dateTime.size + userComment.size + lensBytes.size)
+            .order(ByteOrder.BIG_ENDIAN)
+        tiff.put("MM".toByteArray()).putShort(42).putInt(ifd0)
+        fun entry(at: Int, tag: Int, type: Int, count: Int, value: Int) {
+            tiff.putShort(at, tag.toShort()).putShort(at + 2, type.toShort()).putInt(at + 4, count).putInt(at + 8, value)
+        }
+        fun data(bytes: ByteArray): Int {
+            val offset = dataPos
+            bytes.forEachIndexed { i, b -> tiff.put(offset + i, b) }
+            dataPos += bytes.size
+            return offset
+        }
+        tiff.putShort(ifd0, 3)
+        entry(ifd0 + 2, 0x010F, 2, makeBytes.size, data(makeBytes))
+        entry(ifd0 + 14, 0x0110, 2, modelBytes.size, data(modelBytes))
+        entry(ifd0 + 26, 0x8769, 4, 1, exifIfd)
+        tiff.putInt(ifd0 + 38, 0)
+        tiff.putShort(exifIfd, 3)
+        entry(exifIfd + 2, 0x9003, 2, dateTime.size, data(dateTime))
+        entry(exifIfd + 14, 0x9286, 7, userComment.size, data(userComment))
+        entry(exifIfd + 26, 0xA434, 2, lensBytes.size, data(lensBytes))
+        tiff.putInt(exifIfd + 38, 0)
+        val exifItem = ByteBuffer.allocate(4).putInt(6).array() + "Exif\u0000\u0000".toByteArray() + tiff.array()
+
+        fun u16(v: Int) = ByteBuffer.allocate(2).putShort(v.toShort()).array()
+        fun u32(v: Int) = ByteBuffer.allocate(4).putInt(v).array()
+        fun infe(id: Int, type: String) = buildIsoBox("infe", byteArrayOf(2, 0, 0, 0) + u16(id) + u16(0) + type.toByteArray() + byteArrayOf(0))
+        fun meta(exifOffset: Int, imageOffset: Int): ByteArray {
+            val hdlr = buildIsoBox("hdlr", ByteArray(8) + "pict".toByteArray() + ByteArray(13))
+            val iinf = buildIsoBox("iinf", ByteArray(4) + u16(2) + infe(1, "hvc1") + infe(2, "Exif"))
+            val iloc = buildIsoBox(
+                "iloc",
+                ByteArray(4) + byteArrayOf(0x44, 0x00) + u16(2) +
+                    u16(1) + u16(0) + u16(1) + u32(imageOffset) + u32(HEIC_IMAGE_DATA.size) +
+                    u16(2) + u16(0) + u16(1) + u32(exifOffset) + u32(exifItem.size),
+            )
+            return buildIsoBox("meta", ByteArray(4) + hdlr + iinf + iloc)
+        }
+        val ftyp = buildIsoBox("ftyp", "heic".toByteArray() + ByteArray(4) + "mif1heic".toByteArray())
+        val mdatStart = ftyp.size + meta(0, 0).size + 8
+        return ftyp + meta(mdatStart, mdatStart + exifItem.size) + buildIsoBox("mdat", exifItem + HEIC_IMAGE_DATA)
+    }
+
+    /** Tag -> raw value (ISO-8859-1) for IFD0 and the Exif IFD of a big-endian HEIC fixture. */
+    private fun heicTiffTags(heic: ByteArray): Map<Int, String> {
+        val range = requireNotNull(HeifExifEditor.locateExifTiff(heic))
+        val tiff = ByteBuffer.wrap(heic, range.first, range.last + 1 - range.first).slice().order(ByteOrder.BIG_ENDIAN)
+        val tags = LinkedHashMap<Int, String>()
+        fun readIfd(ifd: Int): Int? {
+            var exif: Int? = null
+            repeat(tiff.getShort(ifd).toInt()) { i ->
+                val at = ifd + 2 + 12 * i
+                val tag = tiff.getShort(at).toInt() and 0xffff
+                val count = tiff.getInt(at + 4)
+                if (tag == 0x8769) exif = tiff.getInt(at + 8)
+                val offset = if (count <= 4) at + 8 else tiff.getInt(at + 8)
+                tags[tag] = String(ByteArray(count) { tiff.get(offset + it) }, Charsets.ISO_8859_1)
+            }
+            return exif
+        }
+        readIfd(tiff.getInt(4))?.let { readIfd(it) }
+        return tags
     }
 
     private fun buildIsoBox(type: String, payload: ByteArray): ByteArray {

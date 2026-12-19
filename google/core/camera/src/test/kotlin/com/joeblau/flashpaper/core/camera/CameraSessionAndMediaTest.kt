@@ -1,6 +1,5 @@
 package com.joeblau.flashpaper.core.camera
 
-import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.runtime.MonotonicFrameClock
@@ -208,12 +207,14 @@ class CameraSessionAndMediaTest {
     fun soundtrackSelectionRetainsReadAccessForLaterProcessing() {
         val context = RuntimeEnvironment.getApplication()
         val uri = Uri.parse("content://synthetic.test/audio/1")
+        registerPlayableAudio(context, uri)
 
-        runCatching { VideoSoundtrack.open(context, uri) }
+        VideoSoundtrack.open(context, uri)
 
         val grants = context.contentResolver.persistedUriPermissions
         assertTrue(grants.any { it.uri == uri && it.isReadPermission })
-        context.contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        VideoSoundtrack.releaseAccess(context, uri)
+        assertTrue(context.contentResolver.persistedUriPermissions.none { it.uri == uri })
     }
 
     @Test
