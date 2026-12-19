@@ -20,7 +20,7 @@ npm --prefix invites test
 firebase deploy --project flashpaper-app --only functions:invites,hosting
 ```
 
-The renderer uses a dedicated service account with no project roles. The production account already exists. When adopting it into a new Terraform state, import it as `google_service_account.invite_preview`. Test a synthetic invitation in Safari, then remove the fragment and confirm the preview remains visible and the app link disappears.
+The renderer uses a dedicated service account with no project roles. Functions derive `flashpaper-${FLASHPAPER_ENVIRONMENT}-invites@${PROJECT_ID}.iam.gserviceaccount.com`, matching Terraform; the default environment is `prod`. Set `FLASHPAPER_ENVIRONMENT` in the codebase's Firebase `.env.<project-id>` file for another environment. Metadata URLs default to that project's `https://<project-id>.web.app/join/`; set `INVITE_BASE_URL` to use a verified custom Hosting domain. The production account already exists. When adopting it into a new Terraform state, import it as `google_service_account.invite_preview`. Test a synthetic invitation in Safari, then remove the fragment and confirm the preview remains visible and the app link disappears.
 
 ## Artwork
 
