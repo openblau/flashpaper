@@ -117,13 +117,19 @@ internal object MusicDucking {
 }
 
 internal class SoundtrackProcessingTracker {
-    private val frames = AtomicLong()
+    private val processedMicros = AtomicLong()
 
     val hasProcessedAudio: Boolean
-        get() = frames.get() > 0L
+        get() = processedMicros.get() > 0L
 
-    fun recordFrames(count: Long) {
-        if (count > 0L) frames.addAndGet(count)
+    /** Song audio that has passed through the soundtrack processor. */
+    val processedDurationMs: Long
+        get() = processedMicros.get() / 1_000L
+
+    fun recordFrames(count: Long, sampleRate: Int) {
+        if (count > 0L && sampleRate > 0) {
+            processedMicros.addAndGet(maxOf(1L, count * 1_000_000L / sampleRate))
+        }
     }
 }
 
@@ -131,7 +137,7 @@ internal class SoundtrackProcessingTracker {
 @OptIn(UnstableApi::class)
 internal class SoundtrackGain(
     private val gains: FloatArray,
-    private val onFramesProcessed: (Long) -> Unit = {},
+    private val onFramesProcessed: (frames: Long, sampleRate: Int) -> Unit = { _, _ -> },
 ) : BaseAudioProcessor() {
     private var position = 0L
 
@@ -167,6 +173,6 @@ internal class SoundtrackGain(
             }
         }
         output.flip()
-        onFramesProcessed(processedFrames)
+        onFramesProcessed(processedFrames, format.sampleRate)
     }
 }

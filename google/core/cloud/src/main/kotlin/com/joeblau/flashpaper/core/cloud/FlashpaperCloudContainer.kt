@@ -109,9 +109,7 @@ class FlashpaperCloudContainer(
         keyStore = secretKeyStore,
         notifications = notificationHelper,
         scope = scope,
-        ownedGroup = { id ->
-            groupRepository.groups.value.singleOrNull { it.id == id && it.isOwned }
-        },
+        ownedGroup = { id -> findOwnedGroup(groupRepository.groups.value, id) },
         onInbox = { uid -> messageRepositoryRef?.loadLocalInbox(uid) },
         httpClientProvider = { cloudHttpClient },
         onNotificationsChanged = { uid, alertNewArrival ->

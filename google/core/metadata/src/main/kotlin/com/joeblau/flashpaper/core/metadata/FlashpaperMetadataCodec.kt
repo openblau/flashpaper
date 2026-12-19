@@ -290,6 +290,20 @@ object FlashpaperMetadataCodec {
         ExifInterface.TAG_DEVICE_SETTING_DESCRIPTION,
     )
 
+    /** TIFF tag numbers of [DEVICE_FINGERPRINT_EXIF_TAGS], for formats edited without ExifInterface. */
+    private val DEVICE_FINGERPRINT_TIFF_TAGS: Set<Int> = setOf(
+        0x010F, // Make
+        0x0110, // Model
+        0x0131, // Software
+        0xA433, // LensMake
+        0xA434, // LensModel
+        0xA435, // LensSerialNumber
+        0xA431, // BodySerialNumber
+        0xA430, // CameraOwnerName
+        0x927C, // MakerNote
+        0xA40B, // DeviceSettingDescription
+    )
+
     private val ALL_GPS_EXIF_TAGS: List<String> = listOf(
         ExifInterface.TAG_GPS_LATITUDE,
         ExifInterface.TAG_GPS_LATITUDE_REF,
@@ -622,6 +636,9 @@ object FlashpaperMetadataCodec {
         removeDeviceMetadata: Boolean,
     ): ByteArray {
         if (photoBytes.isEmpty()) return photoBytes
+        if (HeifExifEditor.isIsoBmffImage(photoBytes)) {
+            return sanitizeHeifPhotoMetadata(photoBytes, removeMusic, removeDeviceMetadata)
+        }
         val exifRead = runCatching { ExifInterface(ByteArrayInputStream(photoBytes)) }.getOrNull()
             ?: return photoBytes
         val rawComment = extractExifUserCommentString(exifRead)
@@ -672,6 +689,59 @@ object FlashpaperMetadataCodec {
         } finally {
             tempFile.delete()
         }
+    }
+
+    /**
+     * `ExifInterface.saveAttributes()` cannot write HEIF, so HEIC/HEIF photos are edited in
+     * place by [HeifExifEditor]: device tags are removed and the comment is rewritten without
+     * legacy song keys, keeping the format and image data byte-identical. A HEIF without an
+     * editable `Exif` item has nothing to strip and is returned unchanged.
+     */
+    private fun sanitizeHeifPhotoMetadata(
+        photoBytes: ByteArray,
+        removeMusic: Boolean,
+        removeDeviceMetadata: Boolean,
+    ): ByteArray = HeifExifEditor.sanitize(
+        bytes = photoBytes,
+        removeTags = if (removeDeviceMetadata) DEVICE_FINGERPRINT_TIFF_TAGS else emptySet(),
+        rewriteUserComment = if (removeMusic) ::userCommentWithoutLegacyMusic else null,
+    ) ?: photoBytes
+
+    /** Re-encodes a cleaned comment in the charset of [raw], or null when it has no song keys. */
+    private fun userCommentWithoutLegacyMusic(raw: ByteArray): ByteArray? {
+        val decoded = decodeExifUserCommentBytes(raw) ?: return null
+        val (commentObj, wasBase64) = decodeCommentJsonObject(decoded) ?: return null
+        if (LEGACY_PHOTO_MUSIC_KEYS.none { it in commentObj }) return null
+        val cleanedJson = buildJsonObject {
+            for ((key, value) in commentObj) {
+                if (key !in LEGACY_PHOTO_MUSIC_KEYS) put(key, value)
+            }
+        }.toString()
+        val cleaned = if (wasBase64) {
+            Base64.getEncoder().encodeToString(cleanedJson.toByteArray(StandardCharsets.UTF_8))
+        } else {
+            cleanedJson
+        }
+        if (raw.size < 8 || !(raw.startsWith(EXIF_ASCII_PREFIX) || raw.startsWith(EXIF_JIS_PREFIX) ||
+                raw.startsWith(EXIF_UNDEFINED_PREFIX) || raw.startsWith(EXIF_UNICODE_PREFIX))
+        ) {
+            return cleaned.toByteArray(StandardCharsets.UTF_8)
+        }
+        val prefix = raw.copyOfRange(0, 8)
+        if (!raw.startsWith(EXIF_UNICODE_PREFIX)) return prefix + cleaned.toByteArray(StandardCharsets.UTF_8)
+        val content = raw.copyOfRange(8, raw.size)
+        val encoded = when {
+            content.size >= 2 && content[0] == 0xFE.toByte() && content[1] == 0xFF.toByte() ->
+                byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + cleaned.toByteArray(StandardCharsets.UTF_16BE)
+            content.size >= 2 && content[0] == 0xFF.toByte() && content[1] == 0xFE.toByte() ->
+                byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + cleaned.toByteArray(StandardCharsets.UTF_16LE)
+            content.size >= 2 && content.size % 2 == 0 && content[0] == 0.toByte() && content[1] != 0.toByte() ->
+                cleaned.toByteArray(StandardCharsets.UTF_16BE)
+            content.size >= 2 && content.size % 2 == 0 && content[0] != 0.toByte() && content[1] == 0.toByte() ->
+                cleaned.toByteArray(StandardCharsets.UTF_16LE)
+            else -> cleaned.toByteArray(StandardCharsets.UTF_8)
+        }
+        return prefix + encoded
     }
 
     private fun photoTempSuffix(bytes: ByteArray): String = when {

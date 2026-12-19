@@ -1191,9 +1191,10 @@ class PeerPush internal constructor(
             val token = requireNotNull(CloudPushBridge.latestFcmToken)
             val current = requireNotNull(ownedGroup(group.id))
             require(current.isOwned && current.ownerUid == user)
-            val generation = nextInvitationGeneration(key, current.id, clockMs())
+            val groupId = membershipGroupId(current.id)
+            val generation = nextInvitationGeneration(key, groupId, clockMs())
             val name = normalizeGroupTitle(current.name)
-            val offer = GroupSignal(GroupSignal.Action.INVITE, current.id, generation, name, generation / 1000)
+            val offer = GroupSignal(GroupSignal.Action.INVITE, groupId, generation, name, generation / 1000)
             val link = PhoneGroupLink(key.publicKey, offer)
             val credential = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }.web64()
             post(user, mapOf("action" to "register", "token" to token, "route" to link.route, "owner" to credential))
@@ -1239,7 +1240,7 @@ class PeerPush internal constructor(
             for ((slot, value) in prefs.all) {
                 if (!slot.startsWith(prefix) || value !is String) continue
                 val parsed = runCatching { PhoneGroupLink.parse(value.substringBefore(' '), now) }.getOrNull()
-                if (parsed != null && parsed.offer.group != group) continue
+                if (parsed != null && membershipGroupId(parsed.offer.group) != membershipGroupId(group)) continue
                 val route = slot.removePrefix(prefix)
                 val cred = value.substringAfter(' ', "")
                 if (cred.isNotEmpty()) toRevoke.add(route to cred)
@@ -1528,11 +1529,12 @@ class PeerPush internal constructor(
     private fun makeOffer(group: FlashGroup, peer: String, key: AgreementKeyPair, user: String): PhoneMembership {
         val current = requireNotNull(ownedGroup(group.id))
         require(current.isOwned && current.ownerUid == user)
-        val id = canonicalOwnedGroupId(current.id)
+        // Rows use the same lowercase id that incoming JOIN/LEAVE signals decode to.
+        val id = membershipGroupId(current.id)
         val title = normalizeGroupTitle(current.name)
         val invite = synchronized(this@PeerPush) {
             require(peers(key).any { it.web64() == peer })
-            val prior = rows(key).singleOrNull { it.group.equals(id, ignoreCase = true) && it.peer == peer && it.owned }
+            val prior = rows(key).singleOrNull { it.group == id && it.peer == peer && it.owned }
             if (prior?.state == State.MEMBER) return prior
             val now = System.currentTimeMillis()
             if (prior?.state == State.INVITED && !prior.expired(now)) prior
@@ -1565,8 +1567,9 @@ class PeerPush internal constructor(
         revokeRouteIfUnused(user, key, closed.peer)
     }
 
-    internal fun deleted(user: String, group: String) {
+    internal fun deleted(user: String, deletedGroupId: String) {
         if (user != uid()) return
+        val group = membershipGroupId(deletedGroupId)
         for (key in activeIdentities(user)) {
             revokeLinksForGroup(user, key.publicKey, group)
             val closed = synchronized(this) {
@@ -1589,7 +1592,7 @@ class PeerPush internal constructor(
 
     internal fun syncGroupTitles(groups: List<FlashGroup>) {
         val user = uid() ?: return
-        val owned = groups.filter { it.isOwned && it.ownerUid == user }.associateBy { it.id }
+        val owned = groups.filter { it.isOwned && it.ownerUid == user }.associateBy { membershipGroupId(it.id) }
         for (key in activeIdentities(user)) {
             val changed = mutableListOf<PhoneMembership>()
             val updated = rows(key).map { row ->

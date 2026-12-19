@@ -74,12 +74,26 @@ object GroupMemberGridLayout {
     fun initials(displayName: String?): String {
         val parts = displayName?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() }.orEmpty()
         if (parts.isEmpty()) return ""
-        val firstChar = String(Character.toChars(parts.first().codePointAt(0)))
-        val lastChar = if (parts.size > 1) String(Character.toChars(parts.last().codePointAt(0))) else null
+        val firstChar = firstGraphemeCluster(parts.first())
+        val lastChar = if (parts.size > 1) firstGraphemeCluster(parts.last()) else null
         return buildString {
             append(firstChar)
             if (lastChar != null) append(lastChar)
         }.uppercase(Locale.US)
+    }
+
+    /**
+     * Swift's `Substring.first` is a whole `Character` (extended grapheme cluster), so flags,
+     * ZWJ sequences, skin-tone modifiers, and combining accents must stay intact.
+     */
+    private fun firstGraphemeCluster(word: String): String {
+        val iterator = runCatching { BreakIterator.getCharacterInstance(Locale.ROOT) }.getOrNull()
+        if (iterator != null) {
+            iterator.setText(word)
+            val end = iterator.following(0)
+            if (end != BreakIterator.DONE && end in 1..word.length) return word.substring(0, end)
+        }
+        return String(Character.toChars(word.codePointAt(0)))
     }
 }
 
