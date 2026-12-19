@@ -149,16 +149,23 @@ data class SpotifyTrack(
 ) {
     fun toMusicTrack(
         positionMs: Long = 0L,
-    ): MusicTrack = MusicTrack(
-        title = title,
-        artist = artist.orEmpty(),
-        album = album,
-        artworkUrl = artworkUrl,
-        externalUrl = id.url,
-        provider = MusicProviderType.SPOTIFY,
-        durationMs = durationMs?.coerceAtLeast(0L) ?: 0L,
-        positionMs = positionMs.coerceAtLeast(0L),
-    )
+    ): MusicTrack {
+        val safeDurationMs = durationMs?.coerceAtLeast(0L) ?: 0L
+        return MusicTrack(
+            title = title,
+            artist = artist.orEmpty(),
+            album = album,
+            artworkUrl = artworkUrl?.takeIf(MusicUrlSecurity::isAllowedSpotifyArtworkUrl),
+            externalUrl = id.url,
+            provider = MusicProviderType.SPOTIFY,
+            durationMs = safeDurationMs,
+            positionMs = if (safeDurationMs > 0L) {
+                positionMs.coerceIn(0L, safeDurationMs)
+            } else {
+                positionMs.coerceAtLeast(0L)
+            },
+        )
+    }
 }
 
 /**
@@ -222,7 +229,11 @@ data class PlaybackSong(
             val cleanArtist = artist?.trim()?.takeIf { it.isNotEmpty() }
             val numericAppleId = cleanSongRef?.toLongOrNull()?.takeIf { it > 0L }
             val safeArtwork = artworkUrl?.trim()?.takeIf {
-                MusicUrlSecurity.isAllowedArtworkUrl(it)
+                if (parsedSpotify != null) {
+                    MusicUrlSecurity.isAllowedSpotifyArtworkUrl(it)
+                } else {
+                    MusicUrlSecurity.isAllowedYouTubeArtworkUrl(it)
+                }
             }
 
             return PlaybackSong(
@@ -291,14 +302,27 @@ object MusicUrlSecurity {
     fun isAllowedYouTubeArtworkUrl(url: String?): Boolean {
         val uri = parseStrictHttpsUri(url ?: return false) ?: return false
         val host = uri.host?.lowercase() ?: return false
-        return host in YOUTUBE_ARTWORK_HOSTS ||
-            host.endsWith(".ytimg.com") ||
-            host.endsWith(".googleusercontent.com") ||
-            host.endsWith(".ggpht.com")
+        return host in YOUTUBE_ARTWORK_HOSTS || NUMBERED_YOUTUBE_ARTWORK_HOST.matches(host)
     }
 
     fun isAllowedArtworkUrl(url: String?): Boolean =
         isAllowedSpotifyArtworkUrl(url) || isAllowedYouTubeArtworkUrl(url)
+
+    fun isAllowedYouTubeDestinationUrl(url: String?): Boolean {
+        val text = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val uri = parseStrictHttpsUri(text) ?: return false
+        if (uri.rawFragment != null) return false
+        if (YouTubeMusicTrackId.fromLink(text) != null) return true
+        if (!uri.host.equals("music.youtube.com", ignoreCase = true)) return false
+        when (uri.rawPath.orEmpty()) {
+            "", "/" -> return uri.rawQuery == null
+            "/search" -> {
+                val query = parseRawQuery(uri.rawQuery)
+                return query.size == 1 && query[0].first == "q" && query[0].second.isNotBlank()
+            }
+        }
+        return false
+    }
 
     /**
      * RFC 3986 percent-encoding of query values (spaces become %20, '+' becomes %2B).
@@ -356,6 +380,10 @@ object MusicUrlSecurity {
             }
         }
     }
+
+    private val NUMBERED_YOUTUBE_ARTWORK_HOST = Regex(
+        "(?:i[0-9]*\\.ytimg\\.com|lh[0-9]+\\.googleusercontent\\.com|yt[0-9]+\\.ggpht\\.com)",
+    )
 
     private val HEX_DIGITS = charArrayOf(
         '0', '1', '2', '3', '4', '5', '6', '7',

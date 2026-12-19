@@ -64,6 +64,9 @@ class FlashpaperMusicNotificationListenerService : NotificationListenerService()
 /**
  * Snapshot of active YouTube Music playback derived from [MediaController] metadata & state.
  */
+internal fun shouldRelinquishYouTubePreview(previousSessionToken: Any?, newSessionToken: Any?): Boolean =
+    previousSessionToken != null && previousSessionToken != newSessionToken
+
 data class YouTubeMusicNowPlaying(
     val track: MusicTrack? = null,
     val artworkBitmap: Bitmap? = null,
@@ -205,6 +208,7 @@ class YouTubeMusicController(
         }
 
         override fun onSessionDestroyed() {
+            _previewStartedByFlashpaper = false
             unbindController()
             refreshNowPlaying()
         }
@@ -354,6 +358,9 @@ class YouTubeMusicController(
             publishFromController(controller)
             return
         }
+        if (shouldRelinquishYouTubePreview(activeController?.sessionToken, controller?.sessionToken)) {
+            _previewStartedByFlashpaper = false
+        }
         activeController?.unregisterCallback(controllerCallback)
         activeController = controller
         if (controller != null) {
@@ -409,7 +416,8 @@ class YouTubeMusicController(
             ?: metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
 
         val isPlaying = playbackState?.state == PlaybackState.STATE_PLAYING
-        val basePositionMs = (playbackState?.position ?: 0L).coerceAtLeast(0L)
+        val rawPositionMs = (playbackState?.position ?: 0L).coerceAtLeast(0L)
+        val basePositionMs = if (durationMs > 0L) rawPositionMs.coerceAtMost(durationMs) else rawPositionMs
         val lastUpdateTime = playbackState?.lastPositionUpdateTime?.takeIf { it > 0L }
             ?: elapsedRealtimeProvider()
         val speed = playbackState?.playbackSpeed ?: 1f
@@ -481,6 +489,7 @@ class YouTubeMusicController(
             }.getOrDefault(false)
 
         fun openInYouTubeMusic(context: Context, canonicalUrl: String): Boolean {
+            if (!MusicUrlSecurity.isAllowedYouTubeDestinationUrl(canonicalUrl)) return false
             val uri = runCatching { Uri.parse(canonicalUrl) }.getOrNull() ?: return false
             if (isYouTubeMusicInstalled(context)) {
                 val appIntent = Intent(Intent.ACTION_VIEW, uri).apply {
@@ -525,6 +534,8 @@ internal class HttpResponseData(
 
 internal fun defaultMusicHttpClient(): OkHttpClient =
     OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)

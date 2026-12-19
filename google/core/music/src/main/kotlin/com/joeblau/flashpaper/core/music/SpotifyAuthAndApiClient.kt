@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import androidx.browser.customtabs.CustomTabsIntent
 import com.joeblau.flashpaper.core.model.Constants
@@ -107,6 +108,15 @@ data class SpotifyAuthorization(
         return codes.first()
     }
 
+    fun hasMatchingCallbackState(callbackUri: String): Boolean {
+        if (!isCallbackUri(callbackUri)) return false
+        val uri = runCatching { URI(callbackUri) }.getOrNull() ?: return false
+        val states = MusicUrlSecurity.parseRawQuery(uri.rawQuery)
+            .filter { it.first == "state" }
+            .map { it.second }
+        return states == listOf(state)
+    }
+
     companion object {
         const val SCHEME = Constants.SPOTIFY_CALLBACK_SCHEME
         const val REDIRECT_URI = Constants.SPOTIFY_CALLBACK_URI
@@ -194,6 +204,22 @@ class InMemorySpotifyTokenStore : SpotifyTokenStore {
     }
 }
 
+internal inline fun <T> recoverSpotifyTokenRead(reset: () -> Unit, operation: () -> T): T? =
+    try {
+        operation()
+    } catch (_: KeyPermanentlyInvalidatedException) {
+        reset()
+        null
+    }
+
+internal inline fun <T> recoverSpotifyTokenWrite(reset: () -> Unit, operation: () -> T): T =
+    try {
+        operation()
+    } catch (_: KeyPermanentlyInvalidatedException) {
+        reset()
+        operation()
+    }
+
 /**
  * Hardware-backed Android Keystore (AES-256-GCM) refresh token store.
  * Encrypts the Spotify refresh token before persisting in private SharedPreferences.
@@ -210,25 +236,29 @@ class KeystoreSpotifyTokenStore(
     override fun readRefreshToken(accountKey: String): String? {
         val encoded = prefs.getString(accountKey, null) ?: return null
         return runCatching {
-            val combined = Base64.getDecoder().decode(encoded)
-            if (combined.size <= GCM_IV_BYTES) return null
-            val iv = combined.copyOfRange(0, GCM_IV_BYTES)
-            val ciphertext = combined.copyOfRange(GCM_IV_BYTES, combined.size)
-            val cipher = initDecryptCipher(iv)
-            cipher.doFinal(ciphertext).toString(Charsets.UTF_8).takeIf { it.isNotEmpty() }
+            recoverSpotifyTokenRead(reset = ::resetInvalidatedKeyStorage) {
+                val combined = Base64.getDecoder().decode(encoded)
+                if (combined.size <= GCM_IV_BYTES) return@recoverSpotifyTokenRead null
+                val iv = combined.copyOfRange(0, GCM_IV_BYTES)
+                val ciphertext = combined.copyOfRange(GCM_IV_BYTES, combined.size)
+                val cipher = initDecryptCipher(iv)
+                cipher.doFinal(ciphertext).toString(Charsets.UTF_8).takeIf { it.isNotEmpty() }
+            }
         }.getOrNull()
     }
 
     @Synchronized
     override fun writeRefreshToken(accountKey: String, refreshToken: String) {
-        val cipher = initEncryptCipher()
-        val iv = cipher.iv
-        val ciphertext = cipher.doFinal(refreshToken.toByteArray(Charsets.UTF_8))
-        val combined = ByteArray(iv.size + ciphertext.size)
-        System.arraycopy(iv, 0, combined, 0, iv.size)
-        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
-        val encoded = Base64.getEncoder().encodeToString(combined)
-        prefs.edit().putString(accountKey, encoded).apply()
+        recoverSpotifyTokenWrite(reset = ::resetInvalidatedKeyStorage) {
+            val cipher = initEncryptCipher()
+            val iv = cipher.iv
+            val ciphertext = cipher.doFinal(refreshToken.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + ciphertext.size)
+            System.arraycopy(iv, 0, combined, 0, iv.size)
+            System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+            val encoded = Base64.getEncoder().encodeToString(combined)
+            prefs.edit().putString(accountKey, encoded).apply()
+        }
     }
 
     @Synchronized
@@ -237,36 +267,29 @@ class KeystoreSpotifyTokenStore(
     }
 
     private fun initEncryptCipher(): Cipher {
-        val hadCachedKey = cachedSecretKey != null
         val key = getOrCreateSecretKey()
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        return try {
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            cipher
-        } catch (e: Throwable) {
-            if (!hadCachedKey) throw e
-            cachedSecretKey = null
-            Cipher.getInstance(TRANSFORMATION).apply {
-                init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-            }
+        return Cipher.getInstance(TRANSFORMATION).apply {
+            init(Cipher.ENCRYPT_MODE, key)
         }
     }
 
     private fun initDecryptCipher(iv: ByteArray): Cipher {
-        val hadCachedKey = cachedSecretKey != null
         val key = getOrCreateSecretKey()
         val spec = GCMParameterSpec(GCM_TAG_BITS, iv)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        return try {
-            cipher.init(Cipher.DECRYPT_MODE, key, spec)
-            cipher
-        } catch (e: Throwable) {
-            if (!hadCachedKey) throw e
-            cachedSecretKey = null
-            Cipher.getInstance(TRANSFORMATION).apply {
-                init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), spec)
+        return Cipher.getInstance(TRANSFORMATION).apply {
+            init(Cipher.DECRYPT_MODE, key, spec)
+        }
+    }
+
+    private fun resetInvalidatedKeyStorage() {
+        cachedSecretKey = null
+        runCatching {
+            KeyStore.getInstance(ANDROID_KEYSTORE).apply {
+                load(null)
+                deleteEntry(KEY_ALIAS)
             }
         }
+        prefs.edit().clear().apply()
     }
 
     private fun getOrCreateSecretKey(): SecretKey {
@@ -417,7 +440,7 @@ interface SpotifyAppRemoteBridge {
     fun start(listener: (Event) -> Unit)
     fun stop()
     fun refreshState()
-    fun send(command: SpotifyCommand)
+    fun send(command: SpotifyCommand): Boolean
     fun fetchCredits(trackId: SpotifyTrackId, onResult: (title: String, artist: String) -> Unit)
     fun watchPreview(onEnd: () -> Unit)
     fun pauseAndDisconnect(ifPlaying: SpotifyTrackId)
@@ -496,19 +519,29 @@ class LocalMediaControllerSpotifyBridge(
         emitCurrentState()
     }
 
-    override fun send(command: SpotifyCommand) {
+    override fun send(command: SpotifyCommand): Boolean {
         val active = controller
         if (active == null) {
             listener?.invoke(SpotifyAppRemoteBridge.Event.Unavailable)
-            return
+            return false
         }
-        when (command) {
-            SpotifyCommand.Play -> active.transportControls.play()
-            SpotifyCommand.Pause -> active.transportControls.pause()
-            is SpotifyCommand.Seek -> active.transportControls.seekTo(command.positionMs.coerceAtLeast(0L))
+        return when (command) {
+            SpotifyCommand.Play -> {
+                active.transportControls.play()
+                true
+            }
+            SpotifyCommand.Pause -> {
+                active.transportControls.pause()
+                true
+            }
+            is SpotifyCommand.Seek -> {
+                active.transportControls.seekTo(command.positionMs.coerceAtLeast(0L))
+                true
+            }
             is SpotifyCommand.Start -> {
                 // MediaController cannot start an arbitrary track URI; fall back to Web API.
                 listener?.invoke(SpotifyAppRemoteBridge.Event.Unavailable)
+                false
             }
         }
     }
@@ -560,7 +593,7 @@ class LocalMediaControllerSpotifyBridge(
         _playingTrackId = if (isPlaying) trackId else null
 
         val playback = SpotifyPlayback(
-            device = SpotifyDevice(isPrivateSession = false, isRestricted = false, id = null),
+            device = SpotifyDevice(isPrivateSession = null, isRestricted = false, id = null),
             item = SpotifyTrackItem(
                 id = trackId.value,
                 name = title,
@@ -630,10 +663,16 @@ class SpotifyAuthAndApiClient(
         ignoreUnknownKeys = true
         isLenient = true
     }
+    private val secureHttpClient = httpClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
 
     private val accountKey: String = "com.joeblau.flashpaper.spotify.refresh.$clientId"
     private val refreshMutex = Mutex()
     private val tokenStoreMutex = Mutex()
+    private val authorizationCompletionMutex = Mutex()
+    private val sessionLock = Any()
     private val generation = AtomicInteger(0)
     private val initialLoadDeferred = CompletableDeferred<Unit>()
 
@@ -691,9 +730,11 @@ class SpotifyAuthAndApiClient(
                     val stored = tokenStoreMutex.withLock {
                         runCatching { tokenStore.readRefreshToken(accountKey) }.getOrNull()
                     }
-                    if (generation.get() == expectedGen && refreshToken == null && !stored.isNullOrEmpty()) {
-                        refreshToken = stored
-                        _connectedState.value = true
+                    synchronized(sessionLock) {
+                        if (generation.get() == expectedGen && refreshToken == null && !stored.isNullOrEmpty()) {
+                            refreshToken = stored
+                            _connectedState.value = true
+                        }
                     }
                     initialLoadDeferred.complete(Unit)
                 }
@@ -703,11 +744,12 @@ class SpotifyAuthAndApiClient(
         }
     }
 
+    @Synchronized
     fun beginAuthorization(
         scopes: String = SpotifyAuthorization.DEFAULT_SCOPES,
     ): SpotifyAuthorization {
         if (isConnected) throw SpotifyError.SignIn
-        if (!isConfigured || _isConnecting.value) throw SpotifyError.SignIn
+        if (!isConfigured || _isConnecting.value || pendingAuthorization != null) throw SpotifyError.SignIn
         val currentGen = generation.get()
         val auth = SpotifyAuthorization(
             clientId = clientId,
@@ -723,9 +765,12 @@ class SpotifyAuthAndApiClient(
         context: Context,
         authorization: SpotifyAuthorization,
     ): Boolean {
+        synchronized(this) {
+            if (pendingAuthorization?.second != authorization) return false
+        }
         val url = authorization.buildAuthorizeUrl()
-        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
-        return runCatching {
+        val uri = runCatching { Uri.parse(url) }.getOrNull()
+        val launched = uri != null && runCatching {
             val customTabsIntent = CustomTabsIntent.Builder()
                 .setShowTitle(true)
                 .build()
@@ -735,62 +780,83 @@ class SpotifyAuthAndApiClient(
             customTabsIntent.launchUrl(context, uri)
             true
         }.getOrDefault(false)
+        if (!launched) cancelAuthorization(authorization)
+        return launched
     }
 
-    fun cancelAuthorization() {
+    @Synchronized
+    fun cancelAuthorization(authorization: SpotifyAuthorization? = null) {
+        val pending = pendingAuthorization
+        if (authorization != null && pending?.second != authorization) return
+        val hadActiveAttempt = pending != null || _isConnecting.value
         pendingAuthorization = null
         _isConnecting.value = false
+        if (hadActiveAttempt) generation.incrementAndGet()
     }
 
     suspend fun completeAuthorization(
         callbackUri: String,
         authorization: SpotifyAuthorization? = null,
-    ): Result<Unit> = withContext(ioDispatcher) {
-        val pending = pendingAuthorization
+    ): Result<Unit> = authorizationCompletionMutex.withLock {
+        val pending = synchronized(this) { pendingAuthorization }
         val activeAuth = authorization ?: pending?.second
-        val expectedGen = pending?.first ?: generation.get()
-        if (activeAuth == null) {
-            _isConnecting.value = false
-            return@withContext Result.failure(SpotifyError.SignIn)
+        if (pending == null || activeAuth == null || activeAuth != pending.second ||
+            !activeAuth.hasMatchingCallbackState(callbackUri)
+        ) {
+            return@withLock Result.failure(SpotifyError.SignIn)
         }
-        try {
-            val code = activeAuth.extractCodeFromCallback(callbackUri)
-            exchangeToken(
-                fields = mapOf(
-                    "grant_type" to "authorization_code",
-                    "code" to code,
-                    "redirect_uri" to SpotifyAuthorization.REDIRECT_URI,
-                    "code_verifier" to activeAuth.verifier,
-                ),
-                expectedGeneration = expectedGen,
-            )
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            Result.failure(t as? SpotifyError ?: SpotifyError.SignIn)
-        } finally {
+        withContext(ioDispatcher) {
+            try {
+                val code = activeAuth.extractCodeFromCallback(callbackUri)
+                exchangeToken(
+                    fields = mapOf(
+                        "grant_type" to "authorization_code",
+                        "code" to code,
+                        "redirect_uri" to SpotifyAuthorization.REDIRECT_URI,
+                        "code_verifier" to activeAuth.verifier,
+                    ),
+                    expectedGeneration = pending.first,
+                )
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Result.failure(t as? SpotifyError ?: SpotifyError.SignIn)
+            } finally {
+                synchronized(this@SpotifyAuthAndApiClient) {
+                    if (pendingAuthorization?.second == activeAuth) {
+                        pendingAuthorization = null
+                        _isConnecting.value = false
+                    }
+                }
+            }
+        }
+    }
+
+    private fun markDisconnected(): Int {
+        releasePreview()
+        synchronized(this) {
             pendingAuthorization = null
             _isConnecting.value = false
+        }
+        return synchronized(sessionLock) {
+            val nextGeneration = generation.incrementAndGet()
+            refreshToken = null
+            cachedAccess = null
+            _connectedState.value = false
+            nextGeneration
         }
     }
 
     fun disconnect() {
-        releasePreview()
-        val disconnectGen = generation.incrementAndGet()
-        pendingAuthorization = null
-        _isConnecting.value = false
-        refreshToken = null
-        cachedAccess = null
-        _connectedState.value = false
+        val disconnectGen = markDisconnected()
         if (tokenStore is InMemorySpotifyTokenStore) {
             tokenStore.deleteRefreshToken(accountKey)
-        } else {
-            scope.launch(ioDispatcher) {
-                tokenStoreMutex.withLock {
-                    if (generation.get() == disconnectGen && refreshToken == null) {
-                        runCatching { tokenStore.deleteRefreshToken(accountKey) }
-                    }
+        }
+        scope.launch(ioDispatcher) {
+            tokenStoreMutex.withLock {
+                if (generation.get() == disconnectGen && refreshToken == null) {
+                    runCatching { tokenStore.deleteRefreshToken(accountKey) }
                 }
             }
         }
@@ -798,13 +864,7 @@ class SpotifyAuthAndApiClient(
     }
 
     private suspend fun disconnectOnIo() {
-        releasePreview()
-        val disconnectGen = generation.incrementAndGet()
-        pendingAuthorization = null
-        _isConnecting.value = false
-        refreshToken = null
-        cachedAccess = null
-        _connectedState.value = false
+        val disconnectGen = markDisconnected()
         withContext(ioDispatcher) {
             tokenStoreMutex.withLock {
                 if (generation.get() == disconnectGen && refreshToken == null) {
@@ -848,6 +908,7 @@ class SpotifyAuthAndApiClient(
         val id = _previewTrackId
         if (id == null || remote.playingTrackId != id) {
             remote.stop()
+            if (id != null) releasePreview()
             return
         }
         previewRemote = remote
@@ -929,7 +990,7 @@ class SpotifyAuthAndApiClient(
         if (!MusicUrlSecurity.isAllowedSpotifyArtworkUrl(url)) return null
         val request = Request.Builder().url(url).get().build()
         val response = try {
-            executeHttpCall(httpClient, request)
+            executeHttpCall(secureHttpClient, request)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -964,6 +1025,7 @@ class SpotifyAuthAndApiClient(
         if (retryAfterEpochMs > clockMs()) throw SpotifyError.Busy
         val expectedGen = generation.get()
         val token = getValidAccessToken()
+        if (generation.get() != expectedGen) throw CancellationException("Spotify session disconnected")
 
         val builder = Request.Builder()
             .url(url)
@@ -985,7 +1047,7 @@ class SpotifyAuthAndApiClient(
         }
 
         val response = try {
-            executeHttpCall(httpClient, builder.build())
+            executeHttpCall(secureHttpClient, builder.build())
         } catch (e: IOException) {
             throw SpotifyError.Unavailable
         }
@@ -1015,7 +1077,7 @@ class SpotifyAuthAndApiClient(
 
     private suspend fun getValidAccessToken(): String {
         initialLoadDeferred.await()
-        val currentRefresh = refreshToken ?: throw SpotifyError.SignIn
+        refreshToken ?: throw SpotifyError.SignIn
         val existing = cachedAccess
         if (existing != null && existing.expiresAtEpochMs > clockMs()) {
             return existing.token
@@ -1025,7 +1087,7 @@ class SpotifyAuthAndApiClient(
             if (latest != null && latest.expiresAtEpochMs > clockMs()) {
                 return@withLock latest.token
             }
-            val tokenToUse = refreshToken ?: currentRefresh
+            val tokenToUse = refreshToken ?: throw SpotifyError.SignIn
             val expectedGen = generation.get()
             exchangeToken(
                 fields = mapOf(
@@ -1034,7 +1096,12 @@ class SpotifyAuthAndApiClient(
                 ),
                 expectedGeneration = expectedGen,
             )
-            cachedAccess?.token ?: throw SpotifyError.SignIn
+            synchronized(sessionLock) {
+                if (generation.get() != expectedGen) {
+                    throw CancellationException("Spotify session changed during token exchange")
+                }
+                cachedAccess?.token ?: throw SpotifyError.SignIn
+            }
         }
     }
 
@@ -1051,7 +1118,7 @@ class SpotifyAuthAndApiClient(
             accountsBaseUrl = accountsBaseUrl,
         )
         val response = try {
-            executeHttpCall(httpClient, request)
+            executeHttpCall(secureHttpClient, request)
         } catch (e: IOException) {
             throw SpotifyError.Unavailable
         }
@@ -1088,27 +1155,40 @@ class SpotifyAuthAndApiClient(
 
         val rotatedRefresh = tokenPayload.refreshToken
         if (rotatedRefresh != null) {
-            saveRefreshToken(rotatedRefresh)
+            saveRefreshToken(rotatedRefresh, expectedGeneration)
         }
-        if (refreshToken == null) throw SpotifyError.SignIn
 
         val expiresInMs = ((tokenPayload.expiresIn - 60L).coerceAtLeast(1L)) * 1_000L
-        cachedAccess = CachedAccessToken(
-            token = tokenPayload.accessToken,
-            expiresAtEpochMs = clockMs() + expiresInMs,
-        )
-        _connectedState.value = isConnected
+        synchronized(sessionLock) {
+            if (generation.get() != expectedGeneration) {
+                throw CancellationException("Spotify session changed during token exchange")
+            }
+            if (refreshToken == null) throw SpotifyError.SignIn
+            cachedAccess = CachedAccessToken(
+                token = tokenPayload.accessToken,
+                expiresAtEpochMs = clockMs() + expiresInMs,
+            )
+            _connectedState.value = isConnected
+        }
     }
 
-    private suspend fun saveRefreshToken(token: String) {
+    private suspend fun saveRefreshToken(token: String, expectedGeneration: Int) {
         if (token.isEmpty()) throw SpotifyError.SignIn
         withContext(ioDispatcher) {
             tokenStoreMutex.withLock {
+                if (generation.get() != expectedGeneration) {
+                    throw CancellationException("Spotify session changed before credential write")
+                }
                 tokenStore.writeRefreshToken(accountKey, token)
             }
         }
-        refreshToken = token
-        _connectedState.value = isConnected
+        synchronized(sessionLock) {
+            if (generation.get() != expectedGeneration) {
+                throw CancellationException("Spotify session changed during credential write")
+            }
+            refreshToken = token
+            _connectedState.value = isConnected
+        }
     }
 
     companion object {
