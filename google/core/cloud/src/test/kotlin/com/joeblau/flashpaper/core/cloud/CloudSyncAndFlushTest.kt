@@ -28,11 +28,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -624,6 +627,8 @@ class CloudSyncAndFlushTest {
             assertTrue(bobMessages.consumeLocalTap(tap.id).isSuccess)
             assertFalse(File(tap.filePath).exists())
             assertTrue(bobMessages.inboxTaps.value.isEmpty())
+            assertTrue(bobMessages.loadLocalInbox(bobUid).isEmpty())
+            assertTrue(bobMessages.inboxTaps.value.isEmpty())
             assertTrue(savedHardLink.exists())
             assertArrayEquals(receivedBytes, savedHardLink.readBytes())
         } finally {
@@ -1187,6 +1192,47 @@ class CloudSyncAndFlushTest {
             assertEquals(InboxSyncOutcome.NEW_DATA, firstCall.await())
             assertEquals(InboxSyncOutcome.NEW_DATA, pushCall.await())
             assertEquals(2, scanCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun inboxCoordinatorReleasesCancelledWorkerBeforeContendedRefresh() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val coordinator = InboxRefreshCoordinator(scope)
+            val workerStarted = CompletableDeferred<Unit>()
+            val cancelled = async {
+                coordinator.request(triggeredByPush = false) {
+                    workerStarted.complete(Unit)
+                    currentCoroutineContext().cancel()
+                    awaitCancellation()
+                }
+            }
+            workerStarted.await()
+            assertEquals(InboxSyncOutcome.FAILED, withTimeout(5_000) { cancelled.await() })
+
+            val scanCount = AtomicInteger(0)
+            val scanStarted = CompletableDeferred<Unit>()
+            val releaseScan = CompletableDeferred<Unit>()
+            val waiting = (1..24).map {
+                async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    withTimeout(5_000) {
+                        coordinator.request(triggeredByPush = false) {
+                            if (scanCount.incrementAndGet() == 1) {
+                                scanStarted.complete(Unit)
+                                releaseScan.await()
+                            }
+                            InboxSyncOutcome.NO_DATA
+                        }
+                    }
+                }
+            }
+            scanStarted.await()
+            releaseScan.complete(Unit)
+            assertEquals(List(24) { InboxSyncOutcome.NO_DATA }, waiting.map { it.await() })
+            assertEquals(1, scanCount.get())
         } finally {
             scope.cancel()
         }

@@ -9,10 +9,12 @@ import com.joeblau.flashpaper.core.model.FlashGroup
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.ListSerializer
@@ -353,11 +355,13 @@ class InboxRefreshCoordinator(
                     }
                     created.complete(result)
                 } catch (t: Throwable) {
-                    mutex.withLock {
-                        active = null
-                        needsRefresh = false
+                    withContext(NonCancellable) {
+                        mutex.withLock {
+                            active = null
+                            needsRefresh = false
+                        }
+                        created.complete(InboxSyncOutcome.FAILED)
                     }
-                    created.complete(InboxSyncOutcome.FAILED)
                 }
             }
             created

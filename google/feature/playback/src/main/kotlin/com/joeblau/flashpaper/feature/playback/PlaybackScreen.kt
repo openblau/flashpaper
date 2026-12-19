@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper.feature.playback
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -116,6 +117,7 @@ fun PlaybackScreen(
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    BackHandler(enabled = !uiState.shouldExitSession) { viewModel.onBackPressed() }
     // Pre-warms textures/Fire.png immediately on session creation (exact Apple parity).
     val dissolveState = rememberFlashpaperCardDissolveState()
     val cardStackController = rememberPlaybackCardStackController()
@@ -213,6 +215,14 @@ private fun InboxPlaybackContent(
     sharedExoPlayer: ExoPlayer?,
 ) {
     val activeCard = uiState.activeCard
+    if (activeCard == null && uiState.isLoading) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(FlashpaperColors.BackgroundDark),
+        )
+        return
+    }
     if (activeCard == null) {
         EmptyDataView(
             icon = Icons.Rounded.PhotoLibrary,

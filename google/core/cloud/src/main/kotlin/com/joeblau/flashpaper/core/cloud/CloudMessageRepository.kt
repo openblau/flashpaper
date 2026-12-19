@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -758,6 +759,7 @@ class CloudMessageRepository(
     // Ephemeral in-memory tap -> group metadata for notification copy without ever writing IDs into EXIF/MP4.
     private val tapGroupNameById = ConcurrentHashMap<String, String>()
     private val tapGroupIdById = ConcurrentHashMap<String, String>()
+    private val consumedTapIds = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var loadedInboxUid: String? = null
@@ -793,6 +795,7 @@ class CloudMessageRepository(
                     parsedInboxTapCache.clear()
                     tapGroupNameById.clear()
                     tapGroupIdById.clear()
+                    consumedTapIds.clear()
                     _inboxTaps.value = emptyList()
                     notificationHelper?.reconcileInboxNotifications(emptyList(), alertNewArrival = false)
                 } else {
@@ -1029,30 +1032,33 @@ class CloudMessageRepository(
     }
 
     /**
-     * Deletes the inbox media file after the user swipes away a tap.
+     * Suppresses the tap immediately, then deletes the inbox media file after the user swipes it away.
      * Any hard-linked or copied Saved Tap entry in the separate Saved Taps directory remains intact.
      */
-    override suspend fun consumeLocalTap(tapId: String): Result<Unit> = withContext(ioDispatcher) {
-        runCatching {
-            val uid = authRepository.currentUidOrNull()
-            val current = _inboxTaps.value
-            val target = current.firstOrNull { it.id == tapId }
-            if (target != null) {
-                parsedInboxTapCache.keys.removeIf { it.filePath == target.filePath }
-                val mediaFile = File(target.filePath)
-                if (mediaFile.exists()) {
-                    mediaFile.delete()
+    override suspend fun consumeLocalTap(tapId: String): Result<Unit> {
+        consumedTapIds.add(tapId)
+        val target = _inboxTaps.value.firstOrNull { it.id == tapId }
+        _inboxTaps.update { taps -> taps.filterNot { it.id == tapId } }
+        return withContext(ioDispatcher) {
+            runCatching {
+                val uid = authRepository.currentUidOrNull()
+                if (target != null) {
+                    parsedInboxTapCache.keys.removeIf { it.filePath == target.filePath }
+                    val mediaFile = File(target.filePath)
+                    if (mediaFile.exists()) {
+                        mediaFile.delete()
+                    }
                 }
+                tapGroupNameById.remove(tapId)
+                tapGroupIdById.remove(tapId)
+                if (uid != null) {
+                    loadLocalInbox(uid)
+                } else {
+                    _inboxTaps.update { taps -> taps.filterNot { it.id == tapId } }
+                }
+                reconcileInboxNotifications(alertNewArrival = false, uid = uid)
+                Unit
             }
-            tapGroupNameById.remove(tapId)
-            tapGroupIdById.remove(tapId)
-            if (uid != null) {
-                loadLocalInbox(uid)
-            } else {
-                _inboxTaps.value = current.filterNot { it.id == tapId }
-            }
-            reconcileInboxNotifications(alertNewArrival = false, uid = uid)
-            Unit
         }
     }
 
@@ -1201,7 +1207,7 @@ class CloudMessageRepository(
             )
             activeKeys.add(key)
             parsedInboxTapCache.computeIfAbsent(key) { buildInboxTapFromFile(file) }
-        }
+        }.filterNot { it.id in consumedTapIds }
 
         val dirPrefix = inboxDir.absolutePath + File.separator
         parsedInboxTapCache.keys.removeIf { key ->
