@@ -659,7 +659,15 @@ class CryptoAndVideoEnvelopeTest {
 
         // Bob (late offline reader) STILL sees the envelope queued for download.
         val bobAfterPartial = VideoEnvelopeCodec.planInbox(listOf(header), partialReceipts, "bob", emptySet())
-        assertEquals(listOf(envelope.envelopeId), bobAfterPartial.downloads)
+        assertEquals(listOf(VideoEnvelopeKey("group-sync", envelope.envelopeId)), bobAfterPartial.downloads)
+        // A copy of the same record ID stored under another group is never planned for this group.
+        val copiedPlan = VideoEnvelopeCodec.planInbox(
+            listOf(header, header.copy(groupId = "other-group")),
+            partialReceipts,
+            "bob",
+            emptySet(),
+        )
+        assertEquals(listOf(VideoEnvelopeKey("group-sync", envelope.envelopeId)), copiedPlan.downloads)
         assertTrue(bobAfterPartial.receiptRetries.isEmpty())
         assertTrue(bobAfterPartial.completed.isEmpty())
 
@@ -675,7 +683,7 @@ class CryptoAndVideoEnvelopeTest {
 
         val completeReceipts = partialReceipts + VideoReceiptHeader(bobOpened.receiptId, envelope.envelopeId, "group-sync")
         val donePlan = VideoEnvelopeCodec.planInbox(listOf(header), completeReceipts, "alice", emptySet())
-        assertEquals(listOf(envelope.envelopeId), donePlan.completed)
+        assertEquals(listOf(VideoEnvelopeKey("group-sync", envelope.envelopeId)), donePlan.completed)
         assertTrue(donePlan.downloads.isEmpty())
         assertTrue(donePlan.receiptRetries.isEmpty())
 

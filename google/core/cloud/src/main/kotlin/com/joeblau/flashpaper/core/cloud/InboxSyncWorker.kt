@@ -32,9 +32,12 @@ class InboxSyncWorker(
         )
     }
 
+    // Work is enqueued with APPEND_OR_REPLACE so a newer push's sync queues behind a running one
+    // instead of replacing it. WorkManager fails every appended request when its prerequisite
+    // fails, so a finished attempt ends in success, never failure, and later syncs still run.
     override suspend fun doWork(): Result {
         (applicationContext as? CloudPushHost)?.preparePushDelivery()
-        val delegate = CloudPushBridge.currentDelegate() ?: return Result.failure()
+        val delegate = CloudPushBridge.currentDelegate() ?: return Result.success()
 
         val mode = inputData.getString(KEY_MODE) ?: MODE_INBOX_SYNC
         return when (mode) {
@@ -82,7 +85,7 @@ class InboxSyncWorker(
                     Result.retry()
                 } else {
                     delegate.onSyncFallbackExhausted()
-                    Result.failure()
+                    Result.success()
                 }
             }
         }

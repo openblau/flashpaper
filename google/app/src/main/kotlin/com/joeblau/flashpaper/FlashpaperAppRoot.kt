@@ -32,6 +32,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.joeblau.flashpaper.core.camera.FlashCameraController
 import com.joeblau.flashpaper.core.cloud.AutoFlushPolicy as CloudAutoFlushPolicy
+import com.joeblau.flashpaper.core.cloud.CloudMessageRepository
 import com.joeblau.flashpaper.core.cloud.DriveAccess
 import com.joeblau.flashpaper.core.cloud.MediaStoragePaths
 import com.joeblau.flashpaper.core.cloud.MessageFlushWindow as CloudMessageFlushWindow
@@ -656,9 +657,7 @@ private fun FlashpaperMenu(
                             }
                         },
                         onManualFlush = { window ->
-                            container.cloud.messageRepository.flushUndownloadedMessages(
-                                window = window.toCloudMessageFlushWindow(),
-                            ).map { it.deletedCount }
+                            container.cloud.messageRepository.flushForMenu(window)
                         },
                         onDeleteAccount = {
                             val reauth: (suspend () -> Result<Unit>)? =
@@ -1035,6 +1034,10 @@ private fun permissionsForSensor(setting: SensorSetting): Array<String> = when (
     )
     SensorSetting.LOCK -> emptyArray()
 }
+
+/** Menu flush: a partial deletion is a failure, never a success toast with only the deleted count. */
+internal suspend fun CloudMessageRepository.flushForMenu(window: MenuMessageFlushWindow): Result<Int> =
+    flushUndownloadedMessagesCompletely(window.toCloudMessageFlushWindow())
 
 private fun MenuMessageFlushWindow.toCloudMessageFlushWindow(): CloudMessageFlushWindow = when (this) {
     MenuMessageFlushWindow.ONE_WEEK -> CloudMessageFlushWindow.ONE_WEEK
