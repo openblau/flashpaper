@@ -854,6 +854,53 @@ struct CloudKitIdentityTransitionTests {
         await GroupInvitationInbox.shared.switchAccount(to: restoreAccount)
     }
 
+    @Test @MainActor func `an iCloud change that keeps the same account scopes its services back to it`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let restoreAccount = AccountScope.current()?.recordName
+        defaults.set("_A", forKey: Constant.currentUserRecordName)
+        let bridge = NotificationCenterBridge(
+            add: { _ in }, setBadgeCount: { _ in }, deliveredRequests: { [] }, removeDelivered: { _ in }
+        )
+        let notifications = InboxNotificationReconciler(defaults: defaults, bridge: bridge, account: "_A")
+        notifications.recordPendingPeerMedia("account-a-media")
+        var resets = [String?]()
+        var scopes = [String?]()
+        let reset: (String?) async -> Void = {
+            resets.append($0)
+            await CKContainer.resetAccountServices(account: $0, notifications: notifications)
+        }
+        let scope: (String?) async -> Void = {
+            scopes.append($0)
+            await CKContainer.scopeAccountServices(account: $0, notifications: notifications)
+        }
+
+        // CKAccountChanged fires (e.g. temporarily unavailable, then available again): the session is cleared...
+        await CKContainer.clearAccountSession(defaults: defaults, migrate: { _ in }, resetServices: reset)
+        #expect(notifications.pendingPeerMediaIDs().isEmpty)
+
+        // ...and the refresh reads the same account back from CloudKit.
+        await CKContainer.prepareAccountScope(
+            for: CKRecord.ID(recordName: "_A"), establishedAccount: CKContainer.establishedAccount(defaults: defaults),
+            defaults: defaults, migrate: { _ in }, resetServices: reset, scopeServices: scope
+        )
+        #expect(resets == [nil])
+        #expect(scopes == ["_A"])
+        #expect(AccountScope.current(defaults: defaults)?.recordName == "_A")
+        #expect(notifications.pendingPeerMediaIDs() == ["account-a-media"])
+
+        // A later sign-in for the already scoped account leaves the services alone.
+        await CKContainer.prepareAccountScope(
+            for: CKRecord.ID(recordName: "_A"), establishedAccount: CKContainer.establishedAccount(defaults: defaults),
+            defaults: defaults, migrate: { _ in }, resetServices: reset, scopeServices: scope
+        )
+        #expect(resets == [nil])
+        #expect(scopes == ["_A"])
+
+        await GroupInvitationInbox.shared.switchAccount(to: restoreAccount)
+    }
+
     @Test func `an interrupted upgrade rotation resumes on the next sync instead of locking out`() async throws {
         let directory = FakePublicKeyDirectory()
         let phone = try IdentityDevice(account: "_A", directory: directory)
