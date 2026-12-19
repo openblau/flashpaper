@@ -117,7 +117,7 @@ nonisolated struct PhonePayload: Sendable {
 // at zero, and the final authenticated ACK is what retires the sender's copy.
 private actor MediaFiles {
     static let shared = MediaFiles()
-    private let root = URL.inboxURL.deletingLastPathComponent().appendingPathComponent("peer-media")
+    private var root: URL { URL.inboxURL.deletingLastPathComponent().appendingPathComponent("peer-media") }
     private let fm = FileManager.default
     private func folder(_ channel: PeerChannel) -> URL { root.appendingPathComponent(channel.incoming) }
 
@@ -189,8 +189,8 @@ private actor MediaFiles {
         }
     }
 
-    func commit(_ frame: MediaFrame, file: URL) throws -> URL {
-        var dir = URL.inboxURL
+    func commit(_ frame: MediaFrame, file: URL, account: String?) throws -> URL {
+        var dir = URL.inboxURL(account: account)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         var flags = URLResourceValues()
         flags.isExcludedFromBackup = true
@@ -580,8 +580,10 @@ private final class MediaConnection {
                 id: frame.id, sent: frame.sent
             )
         }
-        guard !Task.isCancelled, push.memberships().contains(sender) else { throw PushError.invalid }
-        let committedURL = try await files.commit(frame, file: partial)
+        guard !Task.isCancelled, push.memberships().contains(sender),
+              push.identity()?.publicKey.rawRepresentation == local,
+              let account = AccountScope.current()?.recordName else { throw PushError.invalid }
+        let committedURL = try await files.commit(frame, file: partial, account: account)
         push.defaults.set(Array((seen + [frame.id.uuidString]).suffix(2048)), forKey: history)
         let wasPending = InboxNotificationReconciler.shared.markPendingPeerMediaResolved(frame.id.uuidString)
         await CKContainer.flashpaper.loadInbox().value

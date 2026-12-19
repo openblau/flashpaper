@@ -1,7 +1,33 @@
 // Constants.swift
 // Copyright (c) 2020 Flashpaper, LLC
 
+import CryptoKit
 import Foundation
+
+nonisolated struct AccountScope: Hashable, Sendable {
+    let recordName: String
+
+    init?(recordName: String?) {
+        guard let recordName, !recordName.isEmpty else { return nil }
+        self.recordName = recordName
+    }
+
+    static func current(defaults: UserDefaults = .standard) -> AccountScope? {
+        AccountScope(recordName: defaults.string(forKey: Constant.currentUserRecordName))
+    }
+
+    var identifier: String {
+        SHA256.hash(data: Data(recordName.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func key(_ base: String) -> String {
+        "icloud.\(identifier).\(base)"
+    }
+
+    static func key(_ base: String, account: String?) -> String {
+        AccountScope(recordName: account)?.key(base) ?? base
+    }
+}
 
 nonisolated struct ConstantsKeys: Sendable {
     func profileSetupKey(for recordName: String) -> String { "profile_setup.\(recordName)" }
@@ -9,6 +35,7 @@ nonisolated struct ConstantsKeys: Sendable {
     let currentUserName = "current_user_name"
     let currentUserAvatar = "current_user_avatar"
     let currentUserRecordName = "current_user_cloudkit_record_name"
+    let previousUserRecordName = "previous_user_cloudkit_record_name"
 
     let privateEncryptionKey = "private_encryption_key"
     let publicEncryptionKey = "public_encryption_key"

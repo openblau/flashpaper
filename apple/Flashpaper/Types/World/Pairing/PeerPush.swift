@@ -219,18 +219,21 @@ final class PeerPush: NSObject, MessagingDelegate {
     }
 
     func identity() -> Curve25519.KeyAgreement.PrivateKey? {
-        guard Current.cloudKitUserSubject.value != nil else { return nil }
-        return try? GenericPasswordStore().readKey(account: Constant.privateEncryptionKey)
+        guard Current.cloudKitUserSubject.value != nil,
+              let store = IdentityKeyStore.current(defaults: defaults),
+              !store.hasPendingIdentityUpdate else { return nil }
+        return try? store.readKey(Constant.privateEncryptionKey)
     }
 
     /// Archived pre-rotation X25519 key kept locally during the rolling migration grace window.
     func legacyIdentity() -> Curve25519.KeyAgreement.PrivateKey? {
         guard Current.cloudKitUserSubject.value != nil else { return nil }
-        let rotatedAt = defaults.double(forKey: Constant.legacyEncryptionKeyRotatedAt)
+        guard let store = IdentityKeyStore.current(defaults: defaults) else { return nil }
+        let rotatedAt = store.rotatedAt
         if rotatedAt > 0, Date().timeIntervalSince1970 - rotatedAt >= CKContainer.legacyKeyMaxGraceSeconds {
             return nil
         }
-        guard let legacy: Curve25519.KeyAgreement.PrivateKey = try? GenericPasswordStore().readKey(account: Constant.legacyPrivateEncryptionKey) else {
+        guard let legacy: Curve25519.KeyAgreement.PrivateKey = try? store.readKey(Constant.legacyPrivateEncryptionKey) else {
             return nil
         }
         if let current = identity(), legacy.publicKey.rawRepresentation == current.publicKey.rawRepresentation {
@@ -325,7 +328,8 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     /// Revokes any remaining legacy-key routes once the grace window ends.
     func revokeLegacyRoutes() async {
-        guard let legacy = try? GenericPasswordStore().readKey(account: Constant.legacyPrivateEncryptionKey) as Curve25519.KeyAgreement.PrivateKey? else { return }
+        guard let store = IdentityKeyStore.current(defaults: defaults),
+              let legacy = try? store.readKey(Constant.legacyPrivateEncryptionKey) as Curve25519.KeyAgreement.PrivateKey? else { return }
         for peer in deliveryPeers(legacy) {
             if let channel = try? PeerChannel(local: legacy, peer: peer) {
                 if let token { defaults.removeObject(forKey: stamp(token, channel)) }
@@ -344,26 +348,46 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
     }
 
-    /// Stops live media sessions and revokes all active peer and invite-link push routes before key rotation.
-    func revokeAllForKeyReset() async {
+    /// Stops live media sessions, revokes old routes and removes all pairings tied to the retired keys.
+    func revokeAllForKeyReset(using identities: [Curve25519.KeyAgreement.PrivateKey]? = nil) async {
         PhoneMedia.shared.stop()
         registration?.cancel()
-        for key in activeIdentities() {
+        registration = nil
+        for key in identities ?? activeIdentities() {
             let ownerPub = key.publicKey.rawRepresentation
             for peer in deliveryPeers(key) {
                 guard let channel = try? PeerChannel(local: key, peer: peer) else { continue }
                 if let token { defaults.removeObject(forKey: stamp(token, channel)) }
                 try? await post(["action": "revoke", "route": channel.incoming, "owner": channel.owner])
             }
-            let prefix = "peer.invite." + ownerPub.pushBase64 + "."
-            for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+            let invitePrefix = "peer.invite." + ownerPub.pushBase64 + "."
+            for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(invitePrefix) {
                 if let stored = value as? [String], stored.count >= 2 {
-                    let route = String(slot.dropFirst(prefix.count))
+                    let route = String(slot.dropFirst(invitePrefix.count))
                     try? await post(["action": "revoke", "route": route, "owner": stored[1]])
                 }
+            }
+            for row in rows(key) {
+                profiles.remove(row, local: ownerPub)
+            }
+            let prefixes = [
+                scope(key),
+                "pairedPhones." + ownerPub.base64EncodedString() + ".",
+                invitePrefix,
+            ]
+            for slot in defaults.dictionaryRepresentation().keys where prefixes.contains(where: { slot.hasPrefix($0) }) {
                 defaults.removeObject(forKey: slot)
             }
+            defaults.removeObject(forKey: "peer.groups." + ownerPub.pushBase64)
         }
+        groupChanges.send()
+    }
+
+    func resetForAccountChange() {
+        registration?.cancel()
+        registration = nil
+        PhoneMedia.shared.stop()
+        groupChanges.send()
     }
 
     /// Migrates a remote peer's local pairing, label, lists, groups, and profile cache after verifying `FPK1`.

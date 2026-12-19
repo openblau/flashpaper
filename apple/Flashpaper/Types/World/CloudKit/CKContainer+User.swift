@@ -5,7 +5,111 @@ import CloudKit
 import os
 import UIKit
 
+nonisolated extension CKRecord {
+    func isValidUserAlias(for userID: CKRecord.ID, currentUserID: CKRecord.ID?) -> Bool {
+        Self.validUserAliasMetadata(
+            creatorRecordName: creatorUserRecordID?.recordName,
+            referenceRecordName: (self[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName,
+            expectedUserID: userID,
+            currentUserID: currentUserID
+        )
+    }
+
+    static func validUserAliasMetadata(creatorRecordName: String?, referenceRecordName: String?,
+                                       expectedUserID: CKRecord.ID, currentUserID: CKRecord.ID?) -> Bool {
+        referenceRecordName == expectedUserID.recordName &&
+            matchesCreatorRecordName(creatorRecordName, expectedUserID: expectedUserID, currentUserID: currentUserID)
+    }
+}
+
 extension CKContainer {
+    @MainActor private static let accountChangeRefresh = RefreshCoordinator()
+
+    private func migrateLegacyAccountData(_ recordName: String?) {
+        guard let store = IdentityKeyStore(recordName: recordName) else { return }
+        do {
+            try store.migrateLegacyStorage()
+            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            try URL.migrateLegacyInbox(base: base, account: store.scope.recordName)
+        } catch {
+            AppLogger.cryptoKit.error("Legacy account migration is pending: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    private func clearCachedProfile() {
+        for key in [Constant.userAccount, Constant.currentUserName, Constant.currentUserAvatar] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    private func resetAccountServices(account: String?) async {
+        PeerPush.shared.resetForAccountChange()
+        MovieSender.resetAccount()
+        Current.cloudKitUserSubject.send(nil)
+        Current.cloudKitGroupsSubject.send(nil)
+        Current.cloudKitFriendsSubject.send(nil)
+        Current.cloudKitSelectedGroupSubject.send(nil)
+        Current.inboxURLsSubject.send(.idle)
+        Current.outboxRecordsSubject.send(nil)
+        Current.loadingInitialGroups.send(true)
+        await GroupInvitationInbox.shared.switchAccount(to: account)
+        await InboxNotificationReconciler.shared.switchAccount(to: account)
+    }
+
+    private func prepareAccountScope(for recordID: CKRecord.ID, establishedAccount: String?) async {
+        let defaults = UserDefaults.standard
+        let previous = establishedAccount
+            ?? defaults.string(forKey: Constant.currentUserRecordName)
+            ?? defaults.string(forKey: Constant.previousUserRecordName)
+        guard previous != recordID.recordName else {
+            migrateLegacyAccountData(previous)
+            defaults.set(recordID.recordName, forKey: Constant.previousUserRecordName)
+            defaults.set(recordID.recordName, forKey: Constant.currentUserRecordName)
+            return
+        }
+
+        migrateLegacyAccountData(previous)
+        await resetAccountServices(account: nil)
+        clearCachedProfile()
+        if let previous { defaults.set(previous, forKey: Constant.previousUserRecordName) }
+        defaults.set(recordID.recordName, forKey: Constant.currentUserRecordName)
+        await resetAccountServices(account: recordID.recordName)
+    }
+
+    private func clearAccountSession() async {
+        let defaults = UserDefaults.standard
+        let previous = defaults.string(forKey: Constant.currentUserRecordName)
+            ?? defaults.string(forKey: Constant.previousUserRecordName)
+        migrateLegacyAccountData(previous)
+        await resetAccountServices(account: nil)
+        clearCachedProfile()
+        if let previous { defaults.set(previous, forKey: Constant.previousUserRecordName) }
+        defaults.removeObject(forKey: Constant.currentUserRecordName)
+    }
+
+    func handleAccountChange() async {
+        await Self.accountChangeRefresh.request(afterChange: true) {
+            await self.refreshAccountAfterChange()
+        }.value
+    }
+
+    private func refreshAccountAfterChange() async {
+        await clearAccountSession()
+        do {
+            let status = try await accountStatus()
+            guard status == .available else { return }
+            _ = try await ensureCurrentUser(refresh: true)
+            await bootstrapKeys()
+            async let groups: Void = fetchAllGroups(afterChange: true)
+            async let subscriptions: Void = subscribeToInbox(forceRefresh: true)
+            _ = await (groups, subscriptions)
+            await fetchUnreadMessages(silent: true, triggeredByPush: true)
+        } catch {
+            AppLogger.cloudKit.error("Failed refreshing iCloud account: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
     /// Keep a single sign-in in flight while honoring short backoffs from CloudKit.
     @discardableResult
     func signIn() async throws -> CKRecord {
@@ -49,13 +153,22 @@ extension CKContainer {
             throw CloudKitSyncError.accountUnavailable(status)
         }
 
-        let recordID: CKRecord.ID
-        if refresh {
-            recordID = try await userRecordID()
-            UserDefaults.standard.set(recordID.recordName, forKey: Constant.currentUserRecordName)
-        } else {
-            recordID = try await resolveUserRecordID()
+        let defaults = UserDefaults.standard
+        var cachedOwner: String?
+        if let data = defaults.data(forKey: Constant.userAccount),
+           let cached = try? CKRecord.unarchive(data: data),
+           let owner = cached[UserAliasKey.creator] as? CKRecord.Reference {
+            cachedOwner = owner.recordID.recordName
         }
+        let establishedAccount = defaults.string(forKey: Constant.currentUserRecordName)
+            ?? defaults.string(forKey: Constant.previousUserRecordName)
+            ?? cachedOwner
+        let recordID: CKRecord.ID = if refresh {
+            try await userRecordID()
+        } else {
+            try await resolveUserRecordID()
+        }
+        await prepareAccountScope(for: recordID, establishedAccount: establishedAccount)
         let creatorReference = CKRecord.Reference(recordID: recordID, action: .none)
 
         // If we already have a cached record matching this iCloud user, emit it immediately.
@@ -71,8 +184,7 @@ extension CKContainer {
         // 1. Direct lookup by deterministic record ID (must be owned by this iCloud user to prevent pre-squatting).
         let aliasRecordID = Self.userAliasRecordID(for: recordID)
         if let existing = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase),
-           existing.isCreatedBy(recordID, currentUserID: recordID),
-           (existing[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == recordID.recordName {
+           existing.isValidUserAlias(for: recordID, currentUserID: recordID) {
             cacheUserRecord(existing)
             return existing
         }
@@ -82,10 +194,7 @@ extension CKContainer {
             let predicate = NSPredicate(format: "creator == %@", creatorReference)
             let query = CKQuery(recordType: .userAlias, predicate: predicate)
             let existingRecords = try await fetchAllRecords(matching: query, in: publicCloudDatabase)
-                .filter {
-                    $0.isCreatedBy(recordID, currentUserID: recordID) &&
-                    ($0[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == recordID.recordName
-                }
+                .filter { $0.isValidUserAlias(for: recordID, currentUserID: recordID) }
             if let existing = existingRecords
                 .sorted(by: { ($0.modificationDate ?? .distantPast) > ($1.modificationDate ?? .distantPast) })
                 .first {
@@ -108,12 +217,12 @@ extension CKContainer {
             return saved
         } catch let ckError as CKError where ckError.code == .serverRecordChanged {
             if let serverRecord = ckError.userInfo[CKRecordChangedErrorServerRecordKey] as? CKRecord,
-               serverRecord.isCreatedBy(recordID, currentUserID: recordID) {
+               serverRecord.isValidUserAlias(for: recordID, currentUserID: recordID) {
                 cacheUserRecord(serverRecord)
                 return serverRecord
             }
             if let fetched = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase),
-               fetched.isCreatedBy(recordID, currentUserID: recordID) {
+               fetched.isValidUserAlias(for: recordID, currentUserID: recordID) {
                 cacheUserRecord(fetched)
                 return fetched
             }
@@ -244,9 +353,7 @@ extension CKContainer {
         let direct = (try? await fetchRecordsIfPresent(for: Array(ids.keys), in: publicCloudDatabase)) ?? [:]
         var aliases = [CKRecord.ID: CKRecord]()
         for (id, record) in direct {
-            guard let userID = ids[id],
-                  record.isCreatedBy(userID, currentUserID: currentUserID),
-                  (record[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == userID.recordName else { continue }
+            guard let userID = ids[id], record.isValidUserAlias(for: userID, currentUserID: currentUserID) else { continue }
             aliases[userID] = record
         }
 
@@ -259,7 +366,7 @@ extension CKContainer {
             for record in records {
                 guard let creator = record[UserAliasKey.creator] as? CKRecord.Reference,
                       missing.contains(creator.recordID),
-                      record.isCreatedBy(creator.recordID, currentUserID: currentUserID) else { continue }
+                      record.isValidUserAlias(for: creator.recordID, currentUserID: currentUserID) else { continue }
                 aliases[creator.recordID] = record
             }
         }
@@ -269,6 +376,9 @@ extension CKContainer {
     func fetchUser(with recordID: CKRecord.ID) async -> (username: String, avatar: UIImage?)? {
         do {
             let userRecord = try await publicCloudDatabase.record(for: recordID)
+            let currentUserID = try await userRecordID()
+            guard let owner = userRecord[UserAliasKey.creator] as? CKRecord.Reference,
+                  userRecord.isValidUserAlias(for: owner.recordID, currentUserID: currentUserID) else { return nil }
             let username = ProfileName.usable(userRecord[UserAliasKey.name] as? String) ?? ProfileName.placeholder
 
             var image: UIImage?

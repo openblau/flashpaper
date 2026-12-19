@@ -18,7 +18,6 @@ struct GroupInvitation {
         return name.flatMap { $0.isEmpty ? nil : $0 } ?? "Group"
     }
 
-    // Group links already open the cross-platform landing page.
     init(group: (name: String, url: URL)? = nil,
          publicLink: String? = Bundle.main.object(forInfoDictionaryKey: "TestFlightPublicLink") as? String) {
         if let group {
@@ -40,19 +39,26 @@ struct GroupInvitation {
     }
 }
 
-/// Only iOS-delivered shares enter this queue. Hold them through iCloud sign-in
-/// and interrupted onboarding, including a relaunch before sign-in finishes.
-/// Isolate secure archiving and file I/O from the main thread. Serialize writes
-/// with incoming links, including links received during an acceptance request.
+/// Invitations received while signed out are claimed once by the first verified account.
+/// Subsequent retries and relaunches remain in that account's private persistence slot.
 actor GroupInvitationInbox {
     static let shared = GroupInvitationInbox()
     @MainActor static let errorMessage = CurrentValueSubject<String?, Never>(nil)
-    private let file = URL.applicationSupportDirectory.appendingPathComponent("PendingGroupInvites")
+    private var account: String?
+    private var file: URL { Self.storageURL(account: account) }
     private var pending: [CKShare.Metadata] = []
     private var restored = false
     private var processing = false
+    private var generation = 0
 
     private init() {}
+
+    static func storageURL(base: URL = .applicationSupportDirectory, account: String?) -> URL {
+        guard let scope = AccountScope(recordName: account) else {
+            return base.appendingPathComponent("PendingGroupInvites")
+        }
+        return base.appendingPathComponent("PendingGroupInvites.\(scope.identifier)")
+    }
 
     private func restoreIfNeeded() {
         guard !restored else { return }
@@ -61,6 +67,16 @@ actor GroupInvitationInbox {
            let shares = try? NSKeyedUnarchiver.unarchivedArrayOfObjects(ofClass: CKShare.Metadata.self, from: data) {
             pending = shares.filter { $0.containerIdentifier == CKContainer.flashpaperContainerIdentifier }
         }
+    }
+
+    func switchAccount(to account: String?) async {
+        guard self.account != account else { return }
+        generation += 1
+        self.account = account
+        pending = []
+        restored = false
+        processing = false
+        await MainActor.run { Self.errorMessage.send(nil) }
     }
 
     nonisolated func receive(_ metadata: CKShare.Metadata) {
@@ -74,16 +90,35 @@ actor GroupInvitationInbox {
 
     private func process(receiving metadata: CKShare.Metadata? = nil) async {
         restoreIfNeeded()
+        let activeAccount = await MainActor.run { AccountScope.current()?.recordName }
+        if account == nil, let activeAccount {
+            let unassigned = pending
+            account = activeAccount
+            pending = []
+            restored = false
+            restoreIfNeeded()
+            for invite in unassigned where !pending.contains(where: { $0.share.recordID == invite.share.recordID }) {
+                pending.append(invite)
+            }
+            if !unassigned.isEmpty, persist() {
+                try? FileManager.default.removeItem(at: Self.storageURL(account: nil))
+            }
+        } else if account != activeAccount {
+            return
+        }
+
         if let metadata, !pending.contains(where: { $0.share.recordID == metadata.share.recordID }) {
             pending.append(metadata)
             persist()
         }
         guard !pending.isEmpty, !processing else { return }
+        let run = generation
         processing = true
-        defer { processing = false }
+        defer { if generation == run { processing = false } }
         var attempted = Set<CKRecord.ID>()
         while let metadata = pending.first(where: { !attempted.contains($0.share.recordID) }) {
-            guard await MainActor.run(body: { Current.cloudKitUserSubject.value != nil }) else { return }
+            guard run == generation,
+                  await MainActor.run(body: { Current.cloudKitUserSubject.value != nil }) else { return }
             let id = metadata.share.recordID
             attempted.insert(id)
             do {
@@ -96,6 +131,7 @@ actor GroupInvitationInbox {
                 }
                 await MainActor.run { Self.errorMessage.send("Couldn’t join the group. Ask for a new invite.") }
             }
+            guard run == generation else { return }
             pending.removeAll { $0.share.recordID == id }
             persist()
         }
@@ -112,11 +148,14 @@ actor GroupInvitationInbox {
         }
     }
 
-    private func persist() {
+    @discardableResult
+    private func persist() -> Bool {
         do {
             if pending.isEmpty {
-                try FileManager.default.removeItem(at: file)
-                return
+                if FileManager.default.fileExists(atPath: file.path) {
+                    try FileManager.default.removeItem(at: file)
+                }
+                return true
             }
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try NSKeyedArchiver.archivedData(withRootObject: pending, requiringSecureCoding: true)
@@ -125,8 +164,10 @@ actor GroupInvitationInbox {
             var flags = URLResourceValues()
             flags.isExcludedFromBackup = true
             try localFile.setResourceValues(flags)
+            return true
         } catch {
             AppLogger.cloudKit.error("Could not update pending group invitations")
+            return false
         }
     }
 }
