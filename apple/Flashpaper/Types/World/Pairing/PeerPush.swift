@@ -190,11 +190,15 @@ final class PeerPush: NSObject, MessagingDelegate {
     let defaults: UserDefaults
     typealias Transport = @MainActor ([String: String]) async throws -> Void
     typealias IdentityProvider = @MainActor () -> Curve25519.KeyAgreement.PrivateKey?
+    typealias ApplicationState = @MainActor () -> UIApplication.State
+    typealias RemoveDelivered = @MainActor ([String]) -> Void
 
     private let endpoint = URL(string: "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush")!
     private let transport: Transport?
     private let identityProvider: IdentityProvider?
     private let legacyIdentityProvider: IdentityProvider?
+    private let applicationState: ApplicationState
+    private let removeDelivered: RemoveDelivered
     let credentials: PeerCredentialStore
     private(set) var token: String?
     var hasAPNSToken = false
@@ -208,7 +212,9 @@ final class PeerPush: NSObject, MessagingDelegate {
         transport: Transport? = nil,
         identity: IdentityProvider? = nil,
         legacyIdentity: IdentityProvider? = nil,
-        token: String? = nil
+        token: String? = nil,
+        applicationState: ApplicationState? = nil,
+        removeDelivered: RemoveDelivered? = nil
     ) {
         self.defaults = defaults
         self.credentials = credentials
@@ -216,7 +222,25 @@ final class PeerPush: NSObject, MessagingDelegate {
         identityProvider = identity
         legacyIdentityProvider = legacyIdentity
         self.token = token
+        self.applicationState = applicationState ?? { UIApplication.shared.applicationState }
+        self.removeDelivered = removeDelivered ?? {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: $0)
+        }
         super.init()
+    }
+
+    /// Key bootstrap is what makes `identity()` available, so routes register right after it.
+    func refreshAfterKeyBootstrap(_ bootstrap: () async -> Void) async {
+        await bootstrap()
+        refresh()
+    }
+
+    /// Signing in can make a stored identity readable again; register its routes then.
+    func refreshOnSignIn<Users: Publisher>(_ users: Users) -> AnyCancellable
+        where Users.Output == CKRecord?, Users.Failure == Never {
+        users.compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refresh() }
     }
 
     func configure() {
@@ -902,13 +926,18 @@ final class PeerPush: NSObject, MessagingDelegate {
                 let isTapSignal = signal == nil || signal?.action == .sendTap || signal?.action == .groupTap
                 let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
                 func reconcileRemoteCard() {
-                    guard let deliveredIdentifier, UIApplication.shared.applicationState == .active else { return }
-                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [deliveredIdentifier])
+                    guard let deliveredIdentifier, applicationState() == .active else { return }
+                    removeDelivered([deliveredIdentifier])
                 }
                 let effect: GroupEffect?
                 if let signal {
                     let isPaired = peers(key).contains(peer)
-                    guard let update = applyGroup(signal, peer: peer, key: key, allowPreemptiveRemove: isPaired) else { return .noData }
+                    // An authenticated signal that changes nothing (a replay, or one for a group that is
+                    // already closed) still leaves its remote card behind unless it is removed here too.
+                    guard let update = applyGroup(signal, peer: peer, key: key, allowPreemptiveRemove: isPaired) else {
+                        reconcileRemoteCard()
+                        return .noData
+                    }
                     reconcileRemoteCard()
                     guard recordReplayID(id, historyKey: history, now: Int64(now)) else { return .noData }
                     effect = update
@@ -919,7 +948,7 @@ final class PeerPush: NSObject, MessagingDelegate {
                 }
                 if let effect { await sendReplies(effect, key: key) }
 
-                let isBackground = UIApplication.shared.applicationState == .background
+                let isBackground = applicationState() == .background
                 let label = contacts().names[peer] ?? "A paired phone"
 
                 if let signal, signal.action.isMedia {

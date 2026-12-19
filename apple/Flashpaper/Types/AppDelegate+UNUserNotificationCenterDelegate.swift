@@ -6,15 +6,34 @@ import UIKit
 import UserNotifications
 
 nonisolated enum NotificationCallbackBudget {
+    @MainActor private final class Once {
+        var continuation: CheckedContinuation<Void, Never>?
+        var deadline: Task<Void, Never>?
+        func resume() {
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    /// Returns when `work` finishes or the budget runs out, whichever is first. The work keeps
+    /// running past the deadline: much of it awaits unstructured tasks that cancellation never
+    /// reaches, so waiting for it to honour cancellation would not bound the callback.
     @MainActor
     static func run(seconds: TimeInterval = 10, work: @escaping @MainActor () async -> Void) async {
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { await work() }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(seconds))
+        let once = Once()
+        await withCheckedContinuation { continuation in
+            once.continuation = continuation
+            let job = Task { @MainActor in
+                await work()
+                once.deadline?.cancel()
+                once.resume()
             }
-            await group.next()
-            group.cancelAll()
+            once.deadline = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(seconds))
+                guard !Task.isCancelled else { return }
+                job.cancel()
+                once.resume()
+            }
         }
     }
 }
@@ -60,15 +79,17 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         let isInboxTap = payload["tapID"] != nil
 
         Task { @MainActor in
-            defer { completionHandler() }
-            if let peer {
-                _ = await PeerPush.shared.receiveAlert(route: peer.route, box: peer.box)
+            await NotificationCallbackBudget.run {
+                if let peer {
+                    _ = await PeerPush.shared.receiveAlert(route: peer.route, box: peer.box)
+                }
+                if refreshMedia {
+                    PhoneMedia.shared.refresh()
+                } else if isInboxTap {
+                    await CKContainer.flashpaper.loadInbox().value
+                }
             }
-            if refreshMedia {
-                PhoneMedia.shared.refresh()
-            } else if isInboxTap {
-                await CKContainer.flashpaper.loadInbox().value
-            }
+            completionHandler()
         }
     }
 

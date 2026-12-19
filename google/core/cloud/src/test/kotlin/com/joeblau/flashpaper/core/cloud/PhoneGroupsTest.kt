@@ -6,7 +6,13 @@ import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
 import com.joeblau.flashpaper.core.cloud.GroupSignal.Action
 import org.junit.Assert.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Test
+import java.io.File
 import java.util.UUID
 
 class PhoneGroupsTest {
@@ -72,6 +78,20 @@ class PhoneGroupsTest {
         assertEquals(longName, GroupSignal.decode(longName.encode(), now / 1000))
         val legacy = signal.copy(preview = null)
         assertEquals(legacy, GroupSignal.decode(legacy.encode(), now / 1000))
+    }
+
+    /** The same vector runs in the iOS PairedReliabilityTests, so both platforms name senders identically. */
+    @Test fun senderNamesMatchTheSharedCrossPlatformVector() {
+        var directory: File? = File("").absoluteFile
+        while (directory != null && !File(directory, "fixtures/sender-names.json").isFile) directory = directory.parentFile
+        val fixture = File(requireNotNull(directory) { "fixtures/sender-names.json not found" }, "fixtures/sender-names.json")
+        val cases = Json.parseToJsonElement(fixture.readText()).jsonObject.getValue("cases").jsonArray
+        assertTrue(cases.size > 20)
+        for (case in cases) {
+            val input = case.jsonObject.getValue("input").let { if (it is JsonNull) null else it.jsonPrimitive.content }
+            val expected = case.jsonObject.getValue("expected").jsonPrimitive.content
+            assertEquals("input: $input", expected, FlashPreview.from(input, 1).sender)
+        }
     }
 
     @Test fun ownerMustInviteAndMemberMustAccept() {

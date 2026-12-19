@@ -126,15 +126,26 @@ nonisolated struct PhoneGroupLink {
 nonisolated enum PeerDataProtection {
     static let writingOption: Data.WritingOptions = .completeFileProtectionUntilFirstUserAuthentication
     static let fileProtection: FileProtectionType = .completeUntilFirstUserAuthentication
+
+    /// Every protected write reports what it applied. The simulator never reports a file's
+    /// protection class back, so tests audit these events instead of reading attributes.
+    enum Event: Equatable, @unchecked Sendable {
+        case write(URL, Data.WritingOptions)
+        case protect(URL, FileProtectionType)
+    }
+
+    typealias Audit = @Sendable (Event) -> Void
 }
 
 nonisolated struct PeerCredentialStore: Sendable {
     static let shared = PeerCredentialStore()
 
     let directory: URL
+    private let audit: PeerDataProtection.Audit?
 
-    init(directory: URL? = nil) {
+    init(directory: URL? = nil, audit: PeerDataProtection.Audit? = nil) {
         self.directory = directory ?? URL.applicationSupportDirectory.appendingPathComponent("peer-credentials", isDirectory: true)
+        self.audit = audit
     }
 
     private func url(for account: String) -> URL {
@@ -152,14 +163,15 @@ nonisolated struct PeerCredentialStore: Sendable {
         var flags = URLResourceValues()
         flags.isExcludedFromBackup = true
         try? protectedDirectory.setResourceValues(flags)
-        try? FileManager.default.setAttributes(
+        if (try? FileManager.default.setAttributes(
             [.protectionKey: PeerDataProtection.fileProtection],
             ofItemAtPath: directory.path
-        )
-        try JSONEncoder().encode(values).write(
-            to: url(for: account),
-            options: [.atomic, PeerDataProtection.writingOption]
-        )
+        )) != nil {
+            audit?(.protect(directory, PeerDataProtection.fileProtection))
+        }
+        let options: Data.WritingOptions = [.atomic, PeerDataProtection.writingOption]
+        try JSONEncoder().encode(values).write(to: url(for: account), options: options)
+        audit?(.write(url(for: account), options))
     }
 
     func remove(_ account: String) {
@@ -264,11 +276,10 @@ extension PeerPush {
             try await post(["action": "group", "route": link.route, "box": box])
         } catch {
             if error is CancellationError { throw error }
-            // A failed response cannot prove that the owner did not consume the link.
-            // Keep the joining row and use the direct owner route for confirmation.
-            if old == nil || old == waiting { return try await joinGroup(waiting) }
-            if rows(key).contains(waiting), let old { put(old, key: key) }
-            throw error
+            // A failed response cannot prove that the owner did not consume the link, even when an
+            // older invite or tombstone existed. Keep the joining row; the owner confirms this
+            // generation, and the direct owner route retries the join.
+            return try await joinGroup(waiting)
         }
     }
 

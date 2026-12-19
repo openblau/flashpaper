@@ -2662,4 +2662,15 @@ struct NotificationDelegateTests {
         }
         #expect(start.duration(to: .now) < .seconds(1))
     }
+
+    // Real callback work awaits unstructured tasks that never observe cancellation.
+    @Test func foregroundNotificationBudgetDoesNotWaitForWorkThatIgnoresCancellation() async {
+        let start = ContinuousClock.now
+        await NotificationCallbackBudget.run(seconds: 0.05) {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { continuation.resume() }
+            }
+        }
+        #expect(start.duration(to: .now) < .seconds(1))
+    }
 }

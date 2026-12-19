@@ -3,6 +3,7 @@
 
 import AVFoundation
 import CloudKit
+import Combine
 import Contacts
 import ContactsUI
 import CoreHaptics
@@ -14,6 +15,7 @@ import ImageIO
 import MapKit
 import MediaPlayer
 import Metal
+import NearbyConnections
 import PencilKit
 import Synchronization
 import Testing
@@ -757,6 +759,26 @@ struct CameraGroupGridTests {
         renamed[GroupKey.name] = "Renamed"
         #expect(grid.showGroups([renamed]) == 1)
         #expect(applications == 2)
+
+        // Phone groups are rebuilt as new record objects on every membership change. Equal values
+        // must not reapply the snapshot, yet visible tiles still receive the newest objects.
+        let phone = PhoneMembership(group: UUID(), title: "Phone", peer: Data(repeating: 7, count: 32),
+                                    owned: false, generation: 1, state: .member)
+        #expect(grid.showGroups([renamed, phone.displayRecord]) == 1)
+        #expect(applications == 3)
+        grid.layoutIfNeeded()
+        var latest = (renamed, phone.displayRecord)
+        for _ in 0 ..< 3 {
+            let fresh = CKRecord(recordType: .group, recordID: group.recordID)
+            fresh[GroupKey.name] = "Renamed"
+            latest = (fresh, phone.displayRecord)
+            #expect(grid.showGroups([latest.0, latest.1]) == 1)
+        }
+        #expect(applications == 3)
+        let cloudTile = try #require(grid.cellForItem(at: IndexPath(item: 0, section: 0)) as? ContactCollectionViewCell)
+        let phoneTile = try #require(grid.cellForItem(at: IndexPath(item: 1, section: 0)) as? ContactCollectionViewCell)
+        #expect(cloudTile.record === latest.0)
+        #expect(phoneTile.record === latest.1)
     }
 
     @Test("Loading never adds capture targets or covers existing groups")
@@ -2391,6 +2413,381 @@ struct PairedReliabilityTests {
         session.stop()
         #expect(defaults.object(forKey: entry) == nil)
         #expect(session.pendingEntry == nil)
+    }
+
+    // OptionSet.intersection drops these bits, so mask the raw protection class explicitly.
+    private func protectionClass(_ options: Data.WritingOptions) -> Data.WritingOptions {
+        Data.WritingOptions(rawValue: options.rawValue & Data.WritingOptions.fileProtectionMask.rawValue)
+    }
+
+    @Test("Staged, migrated and incoming media use background-readable protection, and unreadable copies are kept")
+    func mediaProtectionAndUnreadableCopies() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let remote = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let channel = try PeerChannel(local: local, peer: remote)
+        let rotated = try PeerChannel(local: Curve25519.KeyAgreement.PrivateKey(), peer: remote)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: scratch)
+        }
+        let events = Mutex([PeerDataProtection.Event]())
+        let files = MediaFiles(root: root, audit: { event in events.withLock { $0.append(event) } })
+        let row = member(local, peer: remote)
+        let bytes = Data(repeating: 0x5a, count: MediaFrame.chunk * 2 + 17)
+        let payload = PhonePayload(bytes: bytes, type: 1, targets: [row], sender: nil)
+        let sent = MediaFrame.now
+        let first = UUID(), second = UUID()
+        try await files.stage(payload, channels: [channel], id: first, sent: sent)
+        let source = scratch.appendingPathComponent("source.jpg")
+        try bytes.write(to: source)
+        try await files.stage(file: source, type: 1, targets: [row], channels: [channel], id: second, sent: sent)
+        try await files.migrate(from: channel, to: rotated)
+        let partial = scratch.appendingPathComponent("partial")
+        let incoming = MediaFrame(type: 1, group: row.group, generation: row.generation, toOwner: true,
+                                  id: UUID(), sent: sent, size: MediaFrame.chunk + 5)
+        try await files.append(incoming, payload: Data(count: MediaFrame.chunk), at: partial)
+        try await files.append(try #require(incoming.next), payload: Data(count: 5), at: partial)
+
+        func audit() -> (writes: [(URL, Data.WritingOptions)], protections: [(URL, FileProtectionType)]) {
+            let recorded = events.withLock { $0 }
+            return (recorded.compactMap { if case let .write(url, options) = $0 { (url, options) } else { nil } },
+                    recorded.compactMap { if case let .protect(url, type) = $0 { (url, type) } else { nil } })
+        }
+        let staged = audit()
+        // Three chunks per staged copy, six re-sealed chunks during migration, and the incoming partial.
+        #expect(staged.writes.count == 13)
+        #expect(staged.writes.allSatisfy { protectionClass($0.1) == .completeFileProtectionUntilFirstUserAuthentication })
+        #expect(staged.writes.contains { $0.0 == partial })
+        // Each stage protects its route folder and temporary directory, as does each migrated item.
+        #expect(staged.protections.count == 8)
+        #expect(staged.protections.allSatisfy { $0.1 == .completeUntilFirstUserAuthentication })
+
+        // Chunks staged under class A by older builds move to the background-readable class.
+        let folder = root.appendingPathComponent(rotated.incoming)
+        let chunks = try [first, second].flatMap { id in
+            try FileManager.default.contentsOfDirectory(at: folder.appendingPathComponent(id.uuidString),
+                                                        includingPropertiesForKeys: nil)
+        }
+        #expect(chunks.count == 6)
+        for chunk in chunks {
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: chunk.path)
+        }
+        events.withLock { $0.removeAll() }
+        await files.prune()
+        let upgraded = audit().protections
+        #expect(chunks.allSatisfy { chunk in
+            upgraded.contains { $0.0.standardizedFileURL == chunk.standardizedFileURL && $0.1 == .completeUntilFirstUserAuthentication }
+        })
+
+        // A protection or permission failure hides intact bytes. Skip the copy and keep it for later.
+        let hidden = folder.appendingPathComponent(first.uuidString)
+        let locked = hidden.appendingPathComponent("0")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+        let available = try #require(try await files.next(rotated, cursor: nil))
+        #expect(available.0.id == second)
+        #expect(FileManager.default.fileExists(atPath: locked.path))
+        try await files.remove(rotated, id: second)
+        #expect(try await files.next(rotated, cursor: nil) == nil)
+        #expect(FileManager.default.fileExists(atPath: locked.path))
+        // Restaging the same ID keeps the hidden copy instead of replacing it.
+        try await files.stage(payload, channels: [rotated], id: first, sent: sent)
+        #expect((try FileManager.default.attributesOfItem(atPath: locked.path)[.posixPermissions] as? NSNumber)?.intValue == 0)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: locked.path)
+        let restored = try #require(try await files.next(rotated, cursor: nil))
+        #expect(restored.0.id == first && restored.0.size == bytes.count)
+
+        let credentialEvents = Mutex([PeerDataProtection.Event]())
+        let directory = scratch.appendingPathComponent("credentials")
+        let store = PeerCredentialStore(directory: directory, audit: { event in credentialEvents.withLock { $0.append(event) } })
+        try store.write(["synthetic"], for: "slot")
+        let recorded = credentialEvents.withLock { $0 }
+        #expect(recorded.contains(.protect(directory, .completeUntilFirstUserAuthentication)))
+        #expect(recorded.contains {
+            if case let .write(_, options) = $0 {
+                protectionClass(options) == .completeFileProtectionUntilFirstUserAuthentication
+            } else { false }
+        })
+    }
+
+    @Test("A joined row that exists only under the legacy identity keeps its roster when the peer is also paired under the current one")
+    func legacyRowRoster() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = Curve25519.KeyAgreement.PrivateKey()
+        let legacy = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: current, peer: peer)
+        pair(defaults, local: legacy, peer: peer)
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { current }, legacyIdentity: { legacy })
+        let row = member(legacy, peer: peer, owned: false)
+        _ = push.put(row, key: legacy)
+        defer { PhoneRosterCache().remove(row, local: legacy.publicKey.rawRepresentation) }
+        #expect(push.localKey(for: peer)?.publicKey.rawRepresentation == current.publicKey.rawRepresentation)
+        #expect(push.localKey(for: row)?.publicKey.rawRepresentation == legacy.publicKey.rawRepresentation)
+        let roster = Data([1, 0, 1, 1, 0x41, 0, 0])
+        #expect(PhoneRoster.decode(roster) != nil)
+        push.storeRoster(roster, sent: 10, for: row, local: current.publicKey.rawRepresentation)
+        #expect(push.roster(for: row) == nil)
+        push.storeRoster(roster, sent: 10, for: row, local: legacy.publicKey.rawRepresentation)
+        #expect(push.roster(for: row)?.people.first?.name == "A")
+    }
+
+    @Test("Media hints are posted before enqueue returns")
+    func mediaHintsCompleteBeforeEnqueueReturns() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, transport: { body in
+            await Task.yield()
+            requests.append(body)
+        }, identity: { local })
+        let row = member(local, peer: peer)
+        _ = push.put(row, key: local)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let media = PhoneMedia(push: push, files: MediaFiles(root: root))
+        defer { media.stop() }
+        try await media.enqueue(PhonePayload(bytes: Data(repeating: 1, count: 64), type: 1, targets: [row], sender: "Ann"))
+        let destination = try PeerChannel(local: local, peer: peer).destination
+        #expect(requests.contains { $0["action"] == "notify" && $0["route"] == destination })
+    }
+
+    @Test("Forwarding targets are read from membership after the local commit")
+    func forwardingUsesMembershipAfterCommit() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let sender = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let leaving = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let joining = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        for peer in [sender, leaving, joining] { pair(defaults, local: local, peer: peer) }
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, transport: { requests.append($0) }, identity: { local })
+        let group = UUID()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let from = member(local, peer: sender, group: group, generation: now)
+        let departing = member(local, peer: leaving, group: group, generation: now)
+        _ = push.put(from, key: local)
+        _ = push.put(departing, key: local)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let committed = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: committed)
+        }
+        let media = PhoneMedia(push: push, files: MediaFiles(root: root))
+        defer { media.stop() }
+        let frame = MediaFrame(type: 1, group: group, generation: now, toOwner: true, id: UUID(), sent: MediaFrame.now, size: 64)
+        let (url, verified) = try await media.commitAndForward(frame, from: sender, local: local.publicKey.rawRepresentation) {
+            try Data(repeating: 3, count: 64).write(to: committed)
+            var left = departing
+            left.state = .closed
+            _ = push.put(left, key: local)
+            _ = push.put(member(local, peer: joining, group: group, generation: now), key: local)
+            return committed
+        }
+        #expect(url == committed && verified == from)
+        let toLeaving = try PeerChannel(local: local, peer: leaving)
+        let toJoining = try PeerChannel(local: local, peer: joining)
+        #expect(requests.contains { $0["action"] == "notify" && $0["route"] == toJoining.destination })
+        #expect(!requests.contains { $0["route"] == toLeaving.destination })
+        let staged = { (channel: PeerChannel) in
+            FileManager.default.fileExists(atPath: root.appendingPathComponent(channel.incoming)
+                .appendingPathComponent(frame.id.uuidString).path)
+        }
+        #expect(staged(toJoining))
+        #expect(!staged(toLeaving))
+    }
+
+    @Test("Finishing key bootstrap or signing in registers routes once the identity is ready")
+    func refreshAfterBootstrapAndSignIn() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var requests = [[String: String]]()
+        var current: Curve25519.KeyAgreement.PrivateKey?
+        let push = PeerPush(defaults: defaults, transport: { requests.append($0) }, identity: { current }, token: "synthetic-fcm")
+        await push.refreshAfterKeyBootstrap { current = local }
+        await push.registration?.value
+        #expect(requests.contains { $0["action"] == "register" })
+
+        let (signedIn, signedInSuite) = try isolatedDefaults()
+        defer { signedIn.removePersistentDomain(forName: signedInSuite) }
+        pair(signedIn, local: local, peer: peer)
+        var signInRequests = [[String: String]]()
+        let signInPush = PeerPush(defaults: signedIn, transport: { signInRequests.append($0) },
+                                  identity: { local }, token: "synthetic-fcm")
+        let users = PassthroughSubject<CKRecord?, Never>()
+        let subscription = signInPush.refreshOnSignIn(users)
+        defer { subscription.cancel() }
+        users.send(nil)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(signInPush.registration == nil)
+        users.send(CKRecord(recordType: "Users"))
+        for _ in 0 ..< 100 where signInPush.registration == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await signInPush.registration?.value
+        #expect(signInRequests.contains { $0["action"] == "register" })
+    }
+
+    private func deliverOffer(to session: PhonePairingSession, own: Data, peer: Data) throws -> ConnectionManager {
+        let manager = ConnectionManager(serviceID: "com.joeblau.flashpaper.test", strategy: .pointToPoint)
+        session.attach(endpoint: "endpoint", ownKey: own)
+        session.connectionManager(manager, didReceive: "1234", from: "endpoint", verificationHandler: { _ in })
+        session.confirm()
+        session.connectionManager(manager, didChangeTo: .connected, for: "endpoint")
+        session.connectionManager(manager, didReceive: PhonePairingWire.identity(peer), withID: 1, from: "endpoint")
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let offer = GroupSignal(action: .invite, group: UUID(), generation: now, title: "Synthetic", sentAt: now / 1000)
+        session.connectionManager(manager, didReceive: PhonePairingWire.receipt(own) + (try offer.encode()), withID: 2, from: "endpoint")
+        return manager
+    }
+
+    @Test("The discoverer stays paired when the advertiser disconnects before the receipt send completes")
+    func pairingSurvivesEarlyDisconnect() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let own = local.publicKey.rawRepresentation
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { local })
+        var sent = [(Data, @Sendable (Error?) -> Void)]()
+        var states = [PhonePairingSession.State]()
+        let session = PhonePairingSession(defaults: defaults, push: push, link: .init(
+            send: { data, _, done in sent.append((data, done)) }, disconnect: { _ in }
+        )) { states.append($0) }
+        let entry = "pairedPhones." + own.base64EncodedString() + "." + peer.base64EncodedString()
+        let manager = try deliverOffer(to: session, own: own, peer: peer)
+        #expect(sent.count == 2)
+        #expect(sent.last?.0 == PhonePairingWire.receipt(peer))
+        #expect(session.pendingEntry == entry)
+        #expect(!states.contains(.paired(known: false)))
+        session.connectionManager(manager, didChangeTo: .disconnected, for: "endpoint")
+        #expect(!states.contains { if case .failed = $0 { true } else { false } })
+        #expect(defaults.bool(forKey: entry))
+        sent[1].1(nil)
+        for _ in 0 ..< 100 where states.last != .paired(known: false) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(states.last == .paired(known: false))
+        #expect(defaults.bool(forKey: entry))
+        #expect(session.pendingEntry == nil)
+        #expect(push.rows(local).count == 1)
+    }
+
+    @Test("Cancelling while the receipt is in flight removes the provisional pairing and its invitation")
+    func pairingCancellationRollsBackOffer() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let own = local.publicKey.rawRepresentation
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { local })
+        var sent = 0
+        let session = PhonePairingSession(defaults: defaults, push: push, link: .init(
+            send: { _, _, _ in sent += 1 }, disconnect: { _ in }
+        )) { _ in }
+        let entry = "pairedPhones." + own.base64EncodedString() + "." + peer.base64EncodedString()
+        _ = try deliverOffer(to: session, own: own, peer: peer)
+        #expect(sent == 2)
+        #expect(session.pendingEntry == entry && defaults.bool(forKey: entry))
+        #expect(push.rows(local).count == 1)
+        session.stop()
+        #expect(defaults.object(forKey: entry) == nil)
+        #expect(session.pendingEntry == nil)
+        #expect(push.rows(local).isEmpty)
+    }
+
+    @Test("An uncertain link response keeps the join when an older row for the same group exists")
+    func uncertainJoinOverOlderRow() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = credentials()
+        defer { try? FileManager.default.removeItem(at: store.1) }
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let group = UUID()
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: group, generation: now, title: "Synthetic", sentAt: now / 1000
+        ))
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, credentials: store.0, transport: {
+            requests.append($0)
+            if $0["action"] == "group" { throw PushError.rejected(503) }
+        }, identity: { local }, token: "synthetic-fcm")
+        for state in [PhoneMembership.State.closed, .invited] {
+            let older = PhoneMembership(group: group, title: "Synthetic", peer: owner.publicKey.rawRepresentation,
+                                        owned: false, generation: now - 60_000, state: state, viaLink: true)
+            push.replaceRows([older], key: local)
+            requests.removeAll()
+            await #expect(throws: PushError.self) {
+                try await push.joinLink(link.url.absoluteString)
+            }
+            let waiting = try #require(push.rows(local).first { $0.group == group })
+            #expect(waiting.state == .joining && waiting.generation == now && waiting.viaLink == true)
+            #expect(requests.filter { $0["action"] == "group" }.count == 2)
+        }
+    }
+
+    @Test("Authenticated remote cards are removed after processed, replayed and no-op group signals")
+    func remoteCardsReconcile() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let remote = Curve25519.KeyAgreement.PrivateKey()
+        let peer = remote.publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var removed = [String]()
+        let state = Mutex(UIApplication.State.active)
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { local },
+                            applicationState: { state.withLock { $0 } }, removeDelivered: { removed += $0 })
+        let invite = member(local, peer: peer, generation: Int64(Date().timeIntervalSince1970 * 1000), state: .invited)
+        _ = push.put(invite, key: local)
+        let sender = try PeerChannel(local: remote, peer: local.publicKey.rawRepresentation)
+        func payload(_ action: GroupSignal.Action) throws -> [AnyHashable: Any] {
+            ["route": sender.destination, "box": try sender.sealBytes(invite.signal(action).encode())]
+        }
+        let join = try payload(.join)
+        #expect(await push.receive(join, systemAlert: true, deliveredIdentifier: "join") == .newData)
+        #expect(await push.receive(join, systemAlert: true, deliveredIdentifier: "replay") == .noData)
+        #expect(await push.receive(try payload(.leave), systemAlert: true, deliveredIdentifier: "leave") == .newData)
+        #expect(push.rows(local).first?.state == .closed)
+        // A later leave for the closed group changes nothing, but its card is still stale.
+        #expect(await push.receive(try payload(.leave), systemAlert: true, deliveredIdentifier: "closed") == .noData)
+        #expect(removed == ["join", "replay", "leave", "closed"])
+        state.withLock { $0 = .background }
+        #expect(await push.receive(try payload(.leave), systemAlert: true, deliveredIdentifier: "background") == .noData)
+        #expect(removed.count == 4)
+    }
+
+    @Test("Sender names follow the vector shared with the Android unit tests")
+    func senderNamesMatchSharedVector() throws {
+        struct Vector: Decodable {
+            struct Case: Decodable {
+                let input: String?
+                let expected: String
+            }
+            let cases: [Case]
+        }
+        let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let data = try Data(contentsOf: repository.appendingPathComponent("fixtures/sender-names.json"))
+        let vector = try JSONDecoder().decode(Vector.self, from: data)
+        #expect(vector.cases.count > 20)
+        for item in vector.cases {
+            let sender = FlashPreview(sender: item.input, type: 1).sender
+            #expect(Array(sender.unicodeScalars) == Array(item.expected.unicodeScalars), "\(String(describing: item.input))")
+        }
     }
 
     @Test("Photos rejects a damaged movie and accepts a synthetic playable container")
