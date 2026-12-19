@@ -205,6 +205,53 @@ class CloudGroupRepository(
     }
 
     /**
+     * Reads `invites/{token}` from the server, or `null` when it is gone (for example after another
+     * owner device rotated or removed it). Replaceable so tests can model missing or foreign invites.
+     */
+    @Volatile
+    internal var serverInviteLookup: suspend (token: String) -> ServerInvite? = { token ->
+        val invite = FirebaseFirestore.getInstance()
+            .collection(CloudSchema.COLLECTION_INVITES)
+            .document(token)
+            .get(Source.SERVER)
+            .await()
+        if (invite.exists()) {
+            ServerInvite(
+                revoked = invite.get("revoked") as? Boolean,
+                groupId = invite.get("groupId") as? String,
+                ownerUid = invite.get("ownerUid") as? String,
+                expiresAtEpochMs = (invite.get("expiresAtEpochMs") as? Number)?.toLong(),
+                createdAtEpochMs = invite.getTimestamp("createdAt")?.toDate()?.time,
+                lifetimeMs = invite.getLong("lifetimeMs"),
+                legacyExpiresAtTimestampMs = invite.getTimestamp("expiresAt")?.toDate()?.time,
+            )
+        } else {
+            null
+        }
+    }
+
+    /** Commits a new invitation batch. Replaceable so tests can check which superseded tokens it deletes. */
+    @Volatile
+    internal var inviteIssuer: suspend (group: FlashGroup, inviteToken: String, invalidateTokens: List<String>) -> Unit =
+        { group, inviteToken, invalidateTokens -> issueInviteInFirestore(group, inviteToken, invalidateTokens) }
+
+    /**
+     * Superseded tokens that can go in the invite batch. The delete rule denies a missing or foreign
+     * invite and would fail the whole batch, so only invites this owner still holds are listed.
+     */
+    private suspend fun deletableSupersededInvites(
+        uid: String,
+        previousToken: String?,
+        newToken: String,
+        knownPrevious: ServerInvite? = null,
+        previousKnown: Boolean = false,
+    ): List<String> {
+        val token = previousToken?.takeIf { it != newToken } ?: return emptyList()
+        val invite = if (previousKnown) knownPrevious else serverInviteLookup(token)
+        return if (invite?.ownerUid == uid) listOf(token) else emptyList()
+    }
+
+    /**
      * Synchronously hydrates persisted groups for [uid] from DataStore if the in-memory cache has
      * not yet loaded (for example during a cold-start FCM push wakeup).
      */
@@ -576,11 +623,7 @@ class CloudGroupRepository(
                     )
 
                     if (useFirebase()) {
-                        issueInviteInFirestore(
-                            rotated,
-                            inviteToken = newToken,
-                            invalidateTokens = listOfNotNull(previousToken).filter { it != newToken },
-                        )
+                        inviteIssuer(rotated, newToken, deletableSupersededInvites(uid, previousToken, newToken))
                         savePersonalGroup(rotated)
                     }
                     previousToken?.let(localInviteRegistry::remove)
@@ -613,6 +656,8 @@ class CloudGroupRepository(
                 val firebase = useFirebase()
                 val existingCanonical = InviteLinkParser.canonicalizeInviteUrl(existing.shareUrl)
                 val previousToken = InviteLinkParser.parseInviteToken(existingCanonical)
+                var previousInvite: ServerInvite? = null
+                var previousInviteRead = false
 
                 if (existingCanonical != null && previousToken != null && existing.hasActiveInvite != false &&
                     (!existing.isOwned || !existing.isReadOnly)
@@ -620,23 +665,21 @@ class CloudGroupRepository(
                     val fresh = if (!firebase) {
                         true
                     } else {
-                        val invite = FirebaseFirestore.getInstance()
-                            .collection(CloudSchema.COLLECTION_INVITES)
-                            .document(previousToken)
-                            .get(Source.SERVER)
-                            .await()
+                        val invite = serverInviteLookup(previousToken)
+                        previousInvite = invite
+                        previousInviteRead = true
                         InviteFreshness.isUsable(
-                            exists = invite.exists(),
-                            revoked = invite.get("revoked") as? Boolean,
-                            groupId = invite.get("groupId") as? String,
-                            ownerUid = invite.get("ownerUid") as? String,
-                            expiresAtEpochMs = (invite.get("expiresAtEpochMs") as? Number)?.toLong(),
+                            exists = invite != null,
+                            revoked = invite?.revoked,
+                            groupId = invite?.groupId,
+                            ownerUid = invite?.ownerUid,
+                            expiresAtEpochMs = invite?.expiresAtEpochMs,
                             expectedGroupId = existing.id,
                             expectedOwnerUid = existing.ownerUid,
                             nowEpochMs = clockMs(),
-                            createdAtEpochMs = invite.getTimestamp("createdAt")?.toDate()?.time,
-                            lifetimeMs = invite.getLong("lifetimeMs"),
-                            legacyExpiresAtTimestampMs = invite.getTimestamp("expiresAt")?.toDate()?.time,
+                            createdAtEpochMs = invite?.createdAtEpochMs,
+                            lifetimeMs = invite?.lifetimeMs,
+                            legacyExpiresAtTimestampMs = invite?.legacyExpiresAtTimestampMs,
                         )
                     }
                     if (fresh) {
@@ -666,10 +709,10 @@ class CloudGroupRepository(
                 )
 
                 if (firebase) {
-                    issueInviteInFirestore(
+                    inviteIssuer(
                         upgraded,
-                        inviteToken = finalToken,
-                        invalidateTokens = listOfNotNull(previousToken).filter { it != finalToken },
+                        finalToken,
+                        deletableSupersededInvites(uid, previousToken, finalToken, previousInvite, previousInviteRead),
                     )
                     savePersonalGroup(upgraded)
                 }
@@ -1157,6 +1200,17 @@ class CloudGroupRepository(
 }
 
 internal data class ServerGroupOwner(val ownerUid: String?)
+
+/** The fields of a server `invites/{token}` document that freshness and invalidation read. */
+internal data class ServerInvite(
+    val revoked: Boolean? = null,
+    val groupId: String? = null,
+    val ownerUid: String? = null,
+    val expiresAtEpochMs: Long? = null,
+    val createdAtEpochMs: Long? = null,
+    val lifetimeMs: Long? = null,
+    val legacyExpiresAtTimestampMs: Long? = null,
+)
 
 internal class PerAccountGroupLocks {
     private val locks = ConcurrentHashMap<String, Mutex>()
