@@ -104,13 +104,18 @@ data class WeatherGridCell(
         fun fromLocationFix(
             fix: LocationFix,
             nowEpochMs: Long = System.currentTimeMillis(),
-        ): WeatherGridCell? = fromCoordinates(
-            latitude = fix.latitude,
-            longitude = fix.longitude,
-            fixTimestampEpochMs = fix.timestampEpochMs,
-            nowEpochMs = nowEpochMs,
-            horizontalAccuracyMeters = fix.horizontalAccuracyMeters,
-        )
+            nowElapsedRealtimeNanos: Long? = null,
+        ): WeatherGridCell? {
+            // Age uses the fix's monotonic clock when available (#101 C0477).
+            if (fix.ageMs(nowEpochMs, nowElapsedRealtimeNanos) > MAX_LOCATION_AGE_MS) return null
+            return fromCoordinates(
+                latitude = fix.latitude,
+                longitude = fix.longitude,
+                fixTimestampEpochMs = null,
+                nowEpochMs = nowEpochMs,
+                horizontalAccuracyMeters = fix.horizontalAccuracyMeters,
+            )
+        }
 
         /**
          * Decodes an encoded `"v1/<row>/<column>"` string with exact Apple bounds validation.

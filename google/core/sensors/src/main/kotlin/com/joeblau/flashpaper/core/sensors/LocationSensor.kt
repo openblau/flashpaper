@@ -8,6 +8,7 @@ import android.location.Address
 import android.location.Geocoder
 import android.location.Location
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.CurrentLocationRequest
 import com.google.android.gms.location.FusedLocationProviderClient
@@ -40,6 +41,13 @@ data class LocationFix(
     val altitudeMeters: Double? = null,
     val horizontalAccuracyMeters: Float = 0f,
     val timestampEpochMs: Long,
+    /**
+     * Monotonic fix time from `Location.getElapsedRealtimeNanos()` (#101 C0477). When present,
+     * fix age is measured against the device's elapsed-realtime clock so a wrong or changed
+     * wall clock cannot make a fresh fix look expired or a stale fix look fresh.
+     * [timestampEpochMs] stays the provider's UTC time for display and weather lookups.
+     */
+    val elapsedRealtimeNanos: Long? = null,
 ) {
     val isValidCoordinates: Boolean
         get() = latitude.isFinite() &&
@@ -50,16 +58,25 @@ data class LocationFix(
     val hasValidAccuracy: Boolean
         get() = horizontalAccuracyMeters.isFinite() && horizontalAccuracyMeters >= 0f
 
-    /** Absolute time delta from [nowEpochMs], guarding against both stale fixes and clock skew. */
-    fun ageMs(nowEpochMs: Long): Long = abs(nowEpochMs - timestampEpochMs)
+    /**
+     * Absolute fix age, guarding against both stale fixes and clock skew. Uses the monotonic
+     * clock when both this fix and the caller supply it; otherwise falls back to epoch time.
+     */
+    fun ageMs(nowEpochMs: Long, nowElapsedRealtimeNanos: Long? = null): Long {
+        val fixElapsed = elapsedRealtimeNanos
+        if (fixElapsed != null && nowElapsedRealtimeNanos != null) {
+            return abs(nowElapsedRealtimeNanos - fixElapsed) / NANOS_PER_MILLI
+        }
+        return abs(nowEpochMs - timestampEpochMs)
+    }
 
     /**
      * Resolves a coarse ~11 km [WeatherArea] if coordinates and accuracy are valid and
-     * the fix is at most 15 minutes (`900_000 ms`) from [nowEpochMs].
+     * the fix is at most 15 minutes (`900_000 ms`) old.
      */
-    fun toWeatherArea(nowEpochMs: Long): WeatherArea? {
+    fun toWeatherArea(nowEpochMs: Long, nowElapsedRealtimeNanos: Long? = null): WeatherArea? {
         if (!isValidCoordinates || !hasValidAccuracy) return null
-        if (ageMs(nowEpochMs) > Constants.WEATHER_LOCATION_MAX_AGE_MS) return null
+        if (ageMs(nowEpochMs, nowElapsedRealtimeNanos) > Constants.WEATHER_LOCATION_MAX_AGE_MS) return null
         return WeatherArea.fromCoordinates(latitude = latitude, longitude = longitude)
     }
 
@@ -67,8 +84,12 @@ data class LocationFix(
      * Resolves an Apple 1:1 `v1/<row>/<col>` [WeatherGridCell] enforcing the same
      * 15-minute staleness ceiling.
      */
-    fun toWeatherGridCell(nowEpochMs: Long): WeatherGridCell? =
-        WeatherGridCell.fromLocationFix(fix = this, nowEpochMs = nowEpochMs)
+    fun toWeatherGridCell(nowEpochMs: Long, nowElapsedRealtimeNanos: Long? = null): WeatherGridCell? =
+        WeatherGridCell.fromLocationFix(
+            fix = this,
+            nowEpochMs = nowEpochMs,
+            nowElapsedRealtimeNanos = nowElapsedRealtimeNanos,
+        )
 
     companion object {
         fun fromAndroidLocation(location: Location): LocationFix = LocationFix(
@@ -77,7 +98,10 @@ data class LocationFix(
             altitudeMeters = if (location.hasAltitude()) location.altitude else null,
             horizontalAccuracyMeters = if (location.hasAccuracy()) location.accuracy else -1f,
             timestampEpochMs = location.time,
+            elapsedRealtimeNanos = location.elapsedRealtimeNanos,
         )
+
+        private const val NANOS_PER_MILLI = 1_000_000L
     }
 }
 
@@ -320,6 +344,8 @@ class LocationSensor(
     private val backend: LocationBackend,
     private val geocoder: LocationGeocoder,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    /** Monotonic clock in the same base as [LocationFix.elapsedRealtimeNanos] (#101 C0477). */
+    private val elapsedRealtimeNanos: () -> Long = { SystemClock.elapsedRealtimeNanos() },
 ) {
     constructor(context: Context) : this(
         backend = PlayServicesLocationBackend(context.applicationContext),
@@ -367,7 +393,7 @@ class LocationSensor(
      */
     fun isWeatherLocationStale(nowEpochMs: Long = clockMs()): Boolean {
         val fix = currentLocation()?.fix ?: return true
-        return fix.ageMs(nowEpochMs) >= Constants.WEATHER_LOCATION_REFRESH_MS
+        return fix.ageMs(nowEpochMs, nowElapsedFor(fix)) >= Constants.WEATHER_LOCATION_REFRESH_MS
     }
 
     /** Refreshes a missing or stale weather fix when location access is granted. */
@@ -393,17 +419,25 @@ class LocationSensor(
         val requestId = nextRequestId()
         val cached = backend.getLastKnownLocation() ?: return null
         val existing = currentLocation()?.fix
-        if (existing != null && cached.timestampEpochMs <= existing.timestampEpochMs) return existing
+        if (existing != null && !cached.isNewerThan(existing)) return existing
         return if (acceptLocationFix(cached, reverseGeocode = true, requestId = requestId)) cached else null
     }
 
     /** Resolves a coarse weather area only from a valid, permitted, non-expired fix. */
-    fun resolveWeatherArea(nowEpochMs: Long = clockMs()): WeatherArea? =
-        currentLocation()?.fix?.toWeatherArea(nowEpochMs)
+    fun resolveWeatherArea(nowEpochMs: Long = clockMs()): WeatherArea? {
+        val fix = currentLocation()?.fix ?: return null
+        return fix.toWeatherArea(nowEpochMs, nowElapsedFor(fix))
+    }
 
     /** Resolves a weather grid cell with the same permission and freshness checks. */
-    fun resolveWeatherGridCell(nowEpochMs: Long = clockMs()): WeatherGridCell? =
-        currentLocation()?.fix?.toWeatherGridCell(nowEpochMs)
+    fun resolveWeatherGridCell(nowEpochMs: Long = clockMs()): WeatherGridCell? {
+        val fix = currentLocation()?.fix ?: return null
+        return fix.toWeatherGridCell(nowEpochMs, nowElapsedFor(fix))
+    }
+
+    /** Reads the monotonic clock only for fixes that carry a monotonic timestamp. */
+    private fun nowElapsedFor(fix: LocationFix): Long? =
+        if (fix.elapsedRealtimeNanos != null) elapsedRealtimeNanos() else null
 
     /** Seeds a known location fix and its own place name, replacing any previous pairing. */
     fun seedLocation(fix: LocationFix, placeName: String? = null) {
@@ -438,41 +472,53 @@ class LocationSensor(
         requestId: Long,
     ): Boolean {
         if (!fix.isValidCoordinates || !fix.hasValidAccuracy || !backend.hasLocationPermission()) return false
-        val shouldGeocode = synchronized(lock) {
-            if (!canCommitLocked(fix, requestId)) return false
-            reverseGeocode && shouldReverseGeocodeLocked(fix)
-        }
-        val resolvedPlace = if (shouldGeocode) {
-            geocoder.reverseGeocode(fix.latitude, fix.longitude)
+        var geocodedPlace: String? = null
+        var didGeocode = false
+        while (true) {
+            // #101 C0474: decide and commit in one critical section so a reused place name always
+            // belongs to the anchor it was resolved for, as the cache stands at commit time.
+            val committed = synchronized(lock) {
+                if (!canCommitLocked(fix, requestId)) return false
+                when {
+                    !reverseGeocode -> commitLocked(LocationReading(fix, null), geocodedFix = null)
+                    didGeocode -> commitLocked(
+                        reading = LocationReading(fix, geocodedPlace),
+                        geocodedFix = fix.takeIf { geocodedPlace != null },
+                    )
+                    // Within range of the fix the name was resolved for: reuse the name but keep
+                    // that fix as the anchor so small steps cannot drift the label away.
+                    !shouldReverseGeocodeLocked(fix) -> commitLocked(
+                        reading = LocationReading(fix, cache.reading?.placeName),
+                        geocodedFix = cache.geocodedFix,
+                    )
+                    else -> return@synchronized false
+                }
+                newestCommittedRequestId = maxOf(newestCommittedRequestId, requestId)
+                true
+            }
+            if (committed) return true
+            geocodedPlace = geocoder.reverseGeocode(fix.latitude, fix.longitude)
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
-        } else {
-            null
-        }
-        if (!backend.hasLocationPermission()) {
-            clear()
-            return false
-        }
-        return synchronized(lock) {
-            if (!canCommitLocked(fix, requestId)) return false
-            val placeName = when {
-                !reverseGeocode -> null
-                shouldGeocode -> resolvedPlace
-                else -> cache.reading?.placeName
+            didGeocode = true
+            if (!backend.hasLocationPermission()) {
+                clear()
+                return false
             }
-            commitLocked(
-                reading = LocationReading(fix, placeName),
-                geocodedFix = fix.takeIf { placeName != null },
-            )
-            newestCommittedRequestId = maxOf(newestCommittedRequestId, requestId)
-            true
         }
     }
 
     private fun canCommitLocked(fix: LocationFix, requestId: Long): Boolean {
         if (requestId < newestCommittedRequestId) return false
         val existing = cache.reading?.fix ?: return true
-        return fix.timestampEpochMs >= existing.timestampEpochMs
+        return !existing.isNewerThan(fix)
+    }
+
+    /** Orders fixes on the monotonic clock when both carry it, else on provider epoch time. */
+    private fun LocationFix.isNewerThan(other: LocationFix): Boolean {
+        val mine = elapsedRealtimeNanos
+        val theirs = other.elapsedRealtimeNanos
+        return if (mine != null && theirs != null) mine > theirs else timestampEpochMs > other.timestampEpochMs
     }
 
     private fun commitLocked(reading: LocationReading, geocodedFix: LocationFix?) {

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import com.joeblau.flashpaper.core.crypto.InMemorySecretKeyStore
 import com.joeblau.flashpaper.core.crypto.KeyStoreAliases
 import com.joeblau.flashpaper.core.crypto.KeyStoreException
@@ -28,6 +29,7 @@ import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
+import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,11 +38,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -1487,6 +1491,76 @@ class CloudSyncAndFlushTest {
             assertFalse(restored.weatherPaused)
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun overlappingGlobalSensorPauseUpdatesKeepEveryFieldWhenOneFinishesLate() = runBlocking {
+        // #101 C0573: production wiring (authState + sensor store); update A's mirror write is
+        // held until update B has had every chance to finish first.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val cloudStore = GatedPreferencesDataStore(createDataStore(scope))
+            val sensorStore = GroupCapturePreferencesStore(createDataStore(scope))
+            val authState = MutableStateFlow<AuthState>(
+                AuthState.SignedIn(FlashUser(uid = "alice", displayName = "Alice"), needsProfileSetup = false),
+            )
+            val prefs = DataStoreAppPreferencesRepository(
+                dataStore = cloudStore,
+                sensorPreferencesStore = sensorStore,
+                scope = scope,
+                authState = authState,
+            )
+            withTimeout(5_000L) { prefs.isHydrated.first { it } }
+
+            cloudStore.holdNextUpdate()
+            val first = async { prefs.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) } }
+            withTimeout(5_000L) { cloudStore.heldUpdateStarted.await() }
+            val second = async { prefs.updateGlobalSensorPauses { it.copy(hasLocationConsent = true) } }
+            withTimeoutOrNull(500L) { second.await() }
+            cloudStore.releaseHeldUpdate()
+            withTimeout(5_000L) {
+                first.await()
+                second.await()
+            }
+
+            val expected = GlobalSensorPauses(hasMotionConsent = true, hasLocationConsent = true)
+            assertEquals(expected, sensorStore.readGlobalPauses("alice"))
+            val mirrored = cloudStore.data.first()
+            assertEquals(true, mirrored[booleanPreferencesKey("camera.sharing.hasMotionConsent.alice")])
+            assertEquals(true, mirrored[booleanPreferencesKey("camera.sharing.hasLocationConsent.alice")])
+            assertEquals(expected, prefs.globalSensorPauses.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    /** Delegating DataStore that can hold one update until released. */
+    private class GatedPreferencesDataStore(
+        private val delegate: DataStore<Preferences>,
+    ) : DataStore<Preferences> {
+        @Volatile private var hold: CompletableDeferred<Unit>? = null
+        val heldUpdateStarted = CompletableDeferred<Unit>()
+
+        override val data: Flow<Preferences> = delegate.data
+
+        fun holdNextUpdate() {
+            hold = CompletableDeferred()
+        }
+
+        fun releaseHeldUpdate() {
+            hold?.complete(Unit)
+        }
+
+        override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+            val gate = synchronized(this) {
+                if (heldUpdateStarted.isCompleted) null else hold
+            }
+            if (gate != null) {
+                heldUpdateStarted.complete(Unit)
+                gate.await()
+            }
+            return delegate.updateData(transform)
         }
     }
 
