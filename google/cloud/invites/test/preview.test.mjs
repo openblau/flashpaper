@@ -25,7 +25,7 @@ test("previews expose only display labels, with no script or fragment required",
   const url = "https://flashpaper-app.web.app/join/";
   const escaped = query.replace("&", "&amp;");
   const image = "card.jpg" + escaped;
-  assert.match(html, /src="\/join\/open\.js\?assets=[0-9a-f]{16}"/);
+  assert.match(html, /src="\/join\/assets\/[0-9a-f]{16}\/open\.js"/);
   assert.ok(html.includes('src="/join/' + image + '"'));
   assert.ok(html.includes('property="og:url" content="' + url + "invite" + escaped + '"'));
   for (const tag of ["og:image", "twitter:image"]) {
@@ -134,7 +134,7 @@ test("web and server bundles contain identical extracted artwork", async () => {
   const web = new URL("../../hosting/public/join/art/", import.meta.url);
   const server = new URL("../art/", import.meta.url);
   assert.deepEqual((await readdir(web)).sort(), names);
-  assert.deepEqual((await readdir(server)).sort(), [...names, "assets.json", "flashpaper.png"].sort());
+  assert.deepEqual((await readdir(server)).sort(), [...names, "assets.json", "flashpaper.png", "open.js"].sort());
   for (const name of names) {
     assert.deepEqual(await readFile(new URL(name, web)), await readFile(new URL(name, server)), name);
   }
