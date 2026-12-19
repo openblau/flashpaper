@@ -1529,3 +1529,60 @@ struct InboxNotificationReconcilerTests {
         #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 3)
     }
 }
+
+// MARK: - Notification delegate callbacks
+
+@Suite("Notification delegate completions", .serialized, .simulatorExclusive, .timeLimit(.minutes(1)))
+struct NotificationDelegateTests {
+    // These system types have no public initializer. Use their coding initializers
+    // so the test exercises the same Objective-C delegate callbacks as UIKit.
+    private nonisolated static func fixture<T: NSObject & NSSecureCoding>(
+        _ type: T.Type, fields: [String: NSObject]
+    ) throws -> T {
+        let archive = NSKeyedArchiver(requiringSecureCoding: true)
+        for (key, value) in fields { archive.encode(value, forKey: key) }
+        archive.finishEncoding()
+        let decoder = try NSKeyedUnarchiver(forReadingFrom: archive.encodedData)
+        defer { decoder.finishDecoding() }
+        return try #require(T(coder: decoder))
+    }
+
+    nonisolated enum Scenario: CaseIterable { case unknown, inbox, peerMedia, peerSync, offlineWarning }
+
+    @Test(arguments: Scenario.allCases)
+    func notificationCompletionsRunOnMain(_ scenario: Scenario) async throws {
+        let app = AppDelegate()
+        try await Task.detached {
+            let delegate: any UNUserNotificationCenterDelegate = app
+            let content = UNMutableNotificationContent()
+            var trigger: UNNotificationTrigger?
+            switch scenario {
+            case .unknown: break
+            case .inbox: content.userInfo = ["tapID": "test.jpg"]
+            case .peerMedia: content.userInfo = ["isPeerMedia": true]
+            case .peerSync: content.userInfo = ["type": "peer_sync_v1", "route": "test", "box": "test"]
+            case .offlineWarning: trigger = UNTimeIntervalNotificationTrigger(timeInterval: 60, repeats: false)
+            }
+            let request = UNNotificationRequest(identifier: "test", content: content, trigger: trigger)
+            let notification = try Self.fixture(UNNotification.self, fields: ["request": request, "date": NSDate()])
+            let response = try Self.fixture(UNNotificationResponse.self, fields: [
+                "notification": notification, "actionIdentifier": UNNotificationDefaultActionIdentifier as NSString,
+            ])
+            try #require(response.notification.request.identifier == request.identifier)
+            let tapOnMain: Bool = await withCheckedContinuation { continuation in
+                delegate.userNotificationCenter?(.current(), didReceive: response, withCompletionHandler: {
+                    continuation.resume(returning: Thread.isMainThread)
+                })
+            }
+            #expect(tapOnMain)
+
+            let (foregroundOnMain, options): (Bool, UNNotificationPresentationOptions) = await withCheckedContinuation { continuation in
+                delegate.userNotificationCenter?(.current(), willPresent: notification, withCompletionHandler: { options in
+                    continuation.resume(returning: (Thread.isMainThread, options))
+                })
+            }
+            #expect(foregroundOnMain)
+            #expect(options == (scenario == .offlineWarning ? [.banner, .list, .sound] : []))
+        }.value
+    }
+}
