@@ -21,6 +21,31 @@ internal data class FlashPreview(val sender: String, val video: Boolean) {
     }
 }
 
+internal const val CLOCK_SKEW_SECONDS = 86_400L
+
+internal fun normalizeGroupTitle(value: String?): String {
+    val clean = value.orEmpty().filterNot { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }.trim()
+    val bytes = clean.encodeToByteArray()
+    var end = minOf(110, bytes.size)
+    while (end < bytes.size && end > 0 && bytes[end].toInt() and 0xc0 == 0x80) end--
+    return bytes.decodeToString(endIndex = end).trim().ifEmpty { "Group" }
+}
+
+internal fun mergeMembershipHistory(rows: List<PhoneMembership>): List<PhoneMembership> {
+    val merged = LinkedHashMap<Triple<String, String, Boolean>, PhoneMembership>()
+    for (row in rows) {
+        val id = Triple(row.group, row.peer, row.owned)
+        val old = merged[id]
+        merged[id] = when {
+            old == null || row.generation > old.generation -> row
+            row.generation < old.generation -> old
+            row.state == State.CLOSED || old.state != State.CLOSED && row.state == State.MEMBER -> row
+            else -> old
+        }
+    }
+    return merged.values.toList()
+}
+
 /** FPG1 is inside the same authenticated box as a tap. All integers are big endian. */
 internal data class GroupSignal(
     val action: Action,
@@ -33,14 +58,15 @@ internal data class GroupSignal(
 ) {
     enum class Action(val code: Int, val toOwner: Boolean) {
         INVITE(1, false), JOIN(2, true), CONFIRM(3, false), LEAVE(4, true),
-        REMOVE(5, false), SEND_TAP(6, true), GROUP_TAP(7, false), SEND_MEDIA(8, true), GROUP_MEDIA(9, false);
+        REMOVE(5, false), SEND_TAP(6, true), GROUP_TAP(7, false), SEND_MEDIA(8, true), GROUP_MEDIA(9, false),
+        UPDATE(10, false);
 
         val isMedia: Boolean get() = this == SEND_MEDIA || this == GROUP_MEDIA
         val delivery: String get() = if (isMedia || this == SEND_TAP || this == GROUP_TAP) "notify" else "group"
     }
 
     fun encode(): ByteArray {
-        require(if (action == Action.INVITE) title.isNotBlank() else title.isEmpty())
+        require(if (action == Action.INVITE || action == Action.UPDATE) title.isNotBlank() else title.isEmpty())
         require(preview == null || action.isMedia)
         val name = (preview?.encode() ?: title).encodeToByteArray()
         require(name.size <= 110)
@@ -61,11 +87,11 @@ internal data class GroupSignal(
             val code = data.get().toInt()
             val action = Action.entries.single { it.code == code }
             val sent = data.long
-            require(sent in now - 86400..now + 300)
+            require(sent in now - 86400..now + CLOCK_SKEW_SECONDS)
             val id = UUID(data.long, data.long)
             val group = UUID(data.long, data.long).toString()
             val generation = data.long
-            require(generation in 1..(now + 301) * 1000)
+            require(generation > 0)
             val name = bytes.decodeToString(53, throwOnInvalidSequence = true)
             if (action.isMedia && name.isNotEmpty()) {
                 val type = when (name.first()) {
@@ -75,14 +101,15 @@ internal data class GroupSignal(
                 }
                 return GroupSignal(action, group, generation, sentAt = sent, id = id, preview = FlashPreview.from(name.drop(1), type))
             }
-            require(if (action == Action.INVITE) name.isNotBlank() else name.isEmpty())
+            require(if (action == Action.INVITE || action == Action.UPDATE) name.isNotBlank() else name.isEmpty())
+            if (action == Action.INVITE || action == Action.UPDATE) require(name == normalizeGroupTitle(name))
             return GroupSignal(action, group, generation, name, sent, id)
         }
     }
 }
 
 internal fun PhoneMembership.signal(action: GroupSignal.Action) = GroupSignal(
-    action, group, generation, if (action == GroupSignal.Action.INVITE) title else "",
+    action, group, generation, if (action == GroupSignal.Action.INVITE || action == GroupSignal.Action.UPDATE) title else "",
 )
 
 internal data class GroupEffect(
@@ -134,6 +161,7 @@ internal fun applyGroupSignal(
             GroupEffect(row.copy(state = State.MEMBER), message = "confirmed your membership.")
         } else null
         GroupSignal.Action.LEAVE, GroupSignal.Action.REMOVE -> GroupEffect(row.copy(state = State.CLOSED))
+        GroupSignal.Action.UPDATE -> if (row.state == State.MEMBER) GroupEffect(row.copy(title = signal.title)) else null
         GroupSignal.Action.SEND_MEDIA, GroupSignal.Action.GROUP_MEDIA ->
             if (row.state == State.MEMBER) {
                 val message = when (signal.preview?.video) {

@@ -64,12 +64,13 @@ struct NotificationCenterBridge {
 /// - Consuming taps immediately removes their delivered Notification Center cards and decrements the badge.
 /// - Downloading a pending cross-platform media item deduplicates it against the newly committed inbox file.
 final class InboxNotificationReconciler {
-    static let shared = InboxNotificationReconciler()
+    static let shared = InboxNotificationReconciler(account: AccountScope.current()?.recordName)
 
     static let tapIdentifierPrefix = "flashpaper-tap-"
     static let peerMediaIdentifierPrefix = "flashpaper-peer-media-"
     static let defaultThreadIdentifier = "flashpaper-inbox"
     static let maxBatchNotifications = 15
+    static let maxPendingPeerMedia = 128
     static let pendingTTL: TimeInterval = 86_400
 
     private static let pendingMediaKey = "inbox.pending.peer.media.v1"
@@ -80,18 +81,33 @@ final class InboxNotificationReconciler {
     private let defaults: UserDefaults
     private let bridge: NotificationCenterBridge
     private let now: () -> TimeInterval
+    private var account: String?
+    private var pendingMediaStorageKey: String { AccountScope.key(Self.pendingMediaKey, account: account) }
+    private var acknowledgedMediaStorageKey: String { AccountScope.key(Self.acknowledgedMediaKey, account: account) }
     private var ephemeralPeerTapIDs = Set<String>()
     private var latestUnreadInboxCount = 0
+    private var latestUnreadFileNames = Set<String>()
+    private var snapshotRevision = 0
 
     init(
         defaults: UserDefaults = .standard,
         bridge: NotificationCenterBridge = .live,
-        now: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 }
+        now: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
+        account: String? = nil
     ) {
         self.defaults = defaults
         self.bridge = bridge
         self.now = now
+        self.account = account
         pendingMediaCount = prunedPendingPeerMedia().count
+    }
+
+    func switchAccount(to account: String?) async {
+        self.account = account
+        ephemeralPeerTapIDs.removeAll()
+        latestUnreadInboxCount = 0
+        pendingMediaCount = prunedPendingPeerMedia().count
+        await reconcile(unreadURLs: [])
     }
 
     static func tapNotificationIdentifier(for tapID: String) -> String {
@@ -105,7 +121,9 @@ final class InboxNotificationReconciler {
     func recordPendingPeerMedia(_ mediaID: String, foreground: Bool = false) {
         var active = prunedPendingPeerMedia()
         active[mediaID] = now()
-        savePendingPeerMedia(active)
+        let bounded = Dictionary(uniqueKeysWithValues: active.sorted { $0.value > $1.value }
+            .prefix(Self.maxPendingPeerMedia).map { ($0.key, $0.value) })
+        savePendingPeerMedia(bounded)
         if foreground { acknowledgePeerAlerts() }
     }
 
@@ -115,6 +133,19 @@ final class InboxNotificationReconciler {
         guard active.removeValue(forKey: mediaID) != nil else { return false }
         savePendingPeerMedia(active)
         return true
+    }
+
+    func resolvePendingPeerMedia(
+        _ mediaID: String,
+        deliveredTap: DeliveredTapNotification,
+        unreadURLs: [URL],
+        postDeliveryAlert: Bool
+    ) async {
+        markPendingPeerMediaResolved(mediaID)
+        if postDeliveryAlert, unreadURLs.contains(where: { $0.lastPathComponent == deliveredTap.tapID }) {
+            await postDeliveredTaps([deliveredTap], totalUnreadInboxCount: unreadURLs.count)
+        }
+        await reconcile(unreadURLs: unreadURLs)
     }
 
     func pendingPeerMediaIDs() -> Set<String> {
@@ -140,12 +171,12 @@ final class InboxNotificationReconciler {
         ephemeralPeerTapIDs.removeAll()
         let active = pendingPeerMediaIDs()
         if !active.isEmpty {
-            defaults.set(Array(active), forKey: Self.acknowledgedMediaKey)
+            defaults.set(Array(active), forKey: acknowledgedMediaStorageKey)
         }
     }
 
     private func unacknowledgedMediaIDs() -> Set<String> {
-        pendingPeerMediaIDs().subtracting(defaults.stringArray(forKey: Self.acknowledgedMediaKey) ?? [])
+        pendingPeerMediaIDs().subtracting(defaults.stringArray(forKey: acknowledgedMediaStorageKey) ?? [])
     }
 
     func totalBadgeCount(unreadInboxCount: Int) -> Int {
@@ -161,8 +192,10 @@ final class InboxNotificationReconciler {
     /// single-chime batch alerting, and an explicit cumulative `badge` count.
     func postDeliveredTaps(_ taps: [DeliveredTapNotification], totalUnreadInboxCount: Int) async {
         guard !taps.isEmpty else { return }
+        snapshotRevision += 1
         latestUnreadInboxCount = max(totalUnreadInboxCount, taps.count)
         let batch = Array(taps.suffix(Self.maxBatchNotifications))
+        latestUnreadFileNames.formUnion(batch.map(\.tapID))
         let lastIndex = batch.count - 1
 
         for (index, tap) in batch.enumerated() {
@@ -184,13 +217,13 @@ final class InboxNotificationReconciler {
                 "tapID": tap.tapID,
                 "groupID": tap.groupID ?? "",
             ]
-            let request = UNNotificationRequest(
-                identifier: Self.tapNotificationIdentifier(for: tap.tapID),
-                content: content,
-                trigger: nil
-            )
+            let identifier = Self.tapNotificationIdentifier(for: tap.tapID)
+            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
             do {
                 try await bridge.add(request)
+                if !latestUnreadFileNames.contains(tap.tapID) {
+                    bridge.removeDelivered([identifier])
+                }
             } catch {
                 AppLogger.userNotification.error("Failed posting tap notification: \(error.localizedDescription, privacy: .public)")
             }
@@ -212,6 +245,7 @@ final class InboxNotificationReconciler {
         unreadInboxCount: Int,
         silent: Bool
     ) async {
+        snapshotRevision += 1
         latestUnreadInboxCount = unreadInboxCount
         if let route = replacingRemoteRoute, let box = replacingRemoteBox {
             let delivered = await bridge.deliveredRequests()
@@ -259,17 +293,24 @@ final class InboxNotificationReconciler {
 
     /// Removes the delivered notification for a single consumed tap file immediately.
     func removeDeliveredTap(fileName: String) {
+        snapshotRevision += 1
+        latestUnreadFileNames.remove(fileName)
         bridge.removeDelivered([Self.tapNotificationIdentifier(for: fileName)])
     }
 
     /// Reconciles Notification Center delivered cards and the app icon badge from the authoritative
     /// unread inbox file list on disk plus any unresolved cross-platform peer media hints.
     func reconcile(unreadURLs: [URL]) async {
+        snapshotRevision += 1
+        let revision = snapshotRevision
         let unreadFileNames = Set(unreadURLs.map(\.lastPathComponent))
+        latestUnreadFileNames = unreadFileNames
         latestUnreadInboxCount = unreadURLs.count
         await updateBadgeCount()
+        guard revision == snapshotRevision else { return }
 
         let delivered = await bridge.deliveredRequests()
+        guard revision == snapshotRevision else { return }
         let activePendingMedia = unacknowledgedMediaIDs()
         var staleIdentifiers = [String]()
         for item in delivered {
@@ -313,26 +354,33 @@ final class InboxNotificationReconciler {
     }
 
     private func prunedPendingPeerMedia() -> [String: TimeInterval] {
-        let stored = defaults.dictionary(forKey: Self.pendingMediaKey) as? [String: TimeInterval] ?? [:]
-        let cutoff = now() - Self.pendingTTL
-        let active = stored.filter { $0.value >= cutoff }
-        if active.count != stored.count {
-            savePendingPeerMedia(active)
+        let stored = defaults.dictionary(forKey: pendingMediaStorageKey) as? [String: TimeInterval] ?? [:]
+        let current = now()
+        var active = [String: TimeInterval]()
+        var normalized = false
+        for (id, timestamp) in stored {
+            let clamped = min(timestamp, current)
+            normalized = normalized || clamped != timestamp
+            if current - clamped < Self.pendingTTL { active[id] = clamped }
         }
-        return active
+        let bounded = Dictionary(uniqueKeysWithValues: active.sorted { $0.value > $1.value }
+            .prefix(Self.maxPendingPeerMedia).map { ($0.key, $0.value) })
+        if normalized || bounded.count != stored.count || bounded != active {
+            savePendingPeerMedia(bounded)
+        }
+        return bounded
     }
 
     private func savePendingPeerMedia(_ map: [String: TimeInterval]) {
         if map.isEmpty {
-            defaults.removeObject(forKey: Self.pendingMediaKey)
-            defaults.removeObject(forKey: Self.acknowledgedMediaKey)
+            defaults.removeObject(forKey: pendingMediaStorageKey)
+            defaults.removeObject(forKey: acknowledgedMediaStorageKey)
         } else {
-            defaults.set(map, forKey: Self.pendingMediaKey)
-            if let acknowledged = defaults.stringArray(forKey: Self.acknowledgedMediaKey) {
-                let remaining = acknowledged.filter { map[$0] != nil }
-                if remaining.count != acknowledged.count {
-                    defaults.set(remaining, forKey: Self.acknowledgedMediaKey)
-                }
+            defaults.set(map, forKey: pendingMediaStorageKey)
+            let acknowledged = defaults.stringArray(forKey: acknowledgedMediaStorageKey) ?? []
+            let remaining = Array(Set(acknowledged).filter { map[$0] != nil }.prefix(Self.maxPendingPeerMedia))
+            if remaining != acknowledged {
+                defaults.set(remaining, forKey: acknowledgedMediaStorageKey)
             }
         }
         if pendingMediaCount != map.count { pendingMediaCount = map.count }

@@ -9,6 +9,7 @@ import CoreHaptics
 import CoreImage
 import CoreLocation
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import MapKit
@@ -638,12 +639,20 @@ struct ProximityPairingTests {
         var bytes = try #require(Data(pushBase64: "BhI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAHAAAAAAZEb29kbGU"))
         let frame = try MediaFrame.decode(bytes, now: now)
         #expect(frame.type == MediaFrame.profile && frame.matches(row, inbound: true))
+        #expect(frame.isProfile)
         #expect(PhoneProfile(payload: bytes.dropFirst(58), sent: frame.sent)?.name == "Doodle")
+        #expect(request.profileResponse(name: "  Doodle\n", jpeg: nil, now: now) == bytes)
+        #expect(PhoneProfile(name: "Flashpaper User").name == nil)
         bytes[26] ^= 1
         #expect(throws: (any Error).self) { try MediaFrame.decode(bytes, now: now) }
         #expect(PhoneProfile(payload: Data([110]), sent: now) == nil)
         #expect(PhoneProfile(payload: Data([1, 0xff]), sent: now) == nil)
         #expect(PhoneProfile(name: "Flashpaper User", jpeg: Data([1, 2, 3])).jpeg == nil)
+        for placeholder in ["Flashpaper User", "flashpaper", "Flashpaper Member", "Android", "iPhone", "-"] {
+            #expect(FlashPreview(sender: placeholder, type: 1).sender.isEmpty)
+            #expect(PhoneProfile(name: placeholder).name == nil)
+        }
+        #expect(FlashPreview.groupTitle("Android") == "Android")
         let jon = CKRecord.ID(recordName: "jon")
         let alias = CKRecord(recordType: .userAlias)
         alias[UserAliasKey.name] = "Jon C."
@@ -661,6 +670,8 @@ struct ProximityPairingTests {
         let response = MediaFrame(type: MediaFrame.roster, group: group, generation: now, toOwner: false,
                                   id: MediaFrame.profileID, sent: now, size: body.count)
         #expect(response.encode(body).pushBase64 == "BxI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAmAAAAAAEABANKb2UAAAZKb24gQy4AAAhQcmFzYW50aAAABkVsbGlucwAA")
+        #expect(response.isRoster)
+        #expect(PhoneRoster.decode(body)?.people.map(\.name) == ["Joe", "Jon C.", "Prasanth", "Ellins"])
     }
 
     @MainActor @Test("Phone names and photos survive reopening and stay scoped to the exact membership")
@@ -721,7 +732,7 @@ struct ProximityPairingTests {
         let other = PhoneMembership(group: f.group, title: "Media", peer: Data(64..<96),
                                     owned: true, generation: now - 1, state: .member)
         let newer = PhoneMembership(group: f.group, title: "Media", peer: Data(96..<128),
-                                    owned: true, generation: now + 1, state: .member)
+                                    owned: true, generation: now + MediaFrame.day + 1, state: .member)
         let wrong = PhoneMembership(group: UUID(), title: "Media", peer: Data(128..<160),
                                     owned: true, generation: now, state: .member)
         #expect(f.forwardingTargets(from: row, members: [other, newer, row, wrong]) == [other])
@@ -732,6 +743,29 @@ struct ProximityPairingTests {
         #expect(throws: (any Error).self) { try MediaFrame.decode(bytes, now: now + MediaFrame.day + 1) }
         box[10] ^= 1
         #expect(throws: (any Error).self) { try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: box), using: channel.mediaReceive) }
+    }
+
+    @Test("Paired media commits are idempotent when a retry follows an interrupted receipt")
+    func interruptedMediaCommit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let inbox = root.appendingPathComponent("inbox", isDirectory: true)
+        let files = MediaFiles(inbox: inbox)
+        let frame = MediaFrame(type: 1, group: UUID(), generation: 123, toOwner: true,
+                               id: UUID(), sent: 1_700_000_000_123, size: 4)
+        let firstPartial = root.appendingPathComponent("first")
+        try Data([1, 2, 3, 4]).write(to: firstPartial)
+        let first = try await files.commit(frame, file: firstPartial)
+        #expect(try Data(contentsOf: first) == Data([1, 2, 3, 4]))
+
+        let retryPartial = root.appendingPathComponent("retry")
+        try Data([1, 2, 3, 4]).write(to: retryPartial)
+        let repeated = try await files.commit(frame, file: retryPartial)
+        #expect(repeated == first)
+        #expect(!FileManager.default.fileExists(atPath: retryPartial.path))
+        #expect(try FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil).count == 1)
+        #expect(try inbox.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
     }
 
     @Test("Incoming media notices use the confirmed group and original sender")
@@ -782,10 +816,10 @@ struct ProximityPairingTests {
         let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
         let sender = try PeerChannel(local: a, peer: b.publicKey.rawRepresentation)
         let receiver = try PeerChannel(local: b, peer: a.publicKey.rawRepresentation)
-        for code: UInt8 in 1...7 {
+        for code: UInt8 in 1...10 {
             let action = try #require(GroupSignal.Action(rawValue: code))
             let frame = GroupSignal(action: action, group: id, generation: signal.generation,
-                                    title: action == .invite ? String(repeating: "a", count: 110) : "",
+                                    title: action == .invite || action == .update ? String(repeating: "a", count: 110) : "",
                                     sentAt: signal.sentAt, id: notice)
             let box = try sender.sealBytes(frame.encode())
             #expect(box.count <= 256)
@@ -839,6 +873,123 @@ struct ProximityPairingTests {
         let remaining = [second, other, leave.entry]
         #expect(GroupEffect.apply(tap, from: android, rows: remaining, now: now) == nil)
         #expect(GroupEffect.apply(other.signal(.sendTap), from: android, rows: remaining, now: now) != nil)
+    }
+
+    @Test("Title updates, repeated history and clock skew preserve phone membership compatibility")
+    func titleClockAndHistory() throws {
+        let title = normalizeGroupTitle("  " + String(repeating: "🌎", count: 40))
+        #expect(title.utf8.count <= 110 && !title.contains("\u{FFFD}"))
+        #expect(normalizeGroupTitle(" Flashpaper ") == "Flashpaper")
+        let now: Int64 = 1_700_000_000_123
+        let row = PhoneMembership(group: UUID(), title: "Old", peer: Data(0..<32), owned: false,
+                                  generation: now, state: .member)
+        let update = GroupSignal(action: .update, group: row.group, generation: row.generation,
+                                 title: title, sentAt: now / 1000 + 600)
+        let decoded = try GroupSignal.decode(update.encode(), now: now / 1000)
+        #expect(GroupEffect.apply(decoded, from: row.peer, rows: [row], now: now)?.entry.title == title)
+        #expect(throws: (any Error).self) { try GroupSignal.decode(update.encode(), now: now / 1000 + 90_000) }
+        let rollback = GroupSignal(action: .update, group: row.group, generation: now + 200_000_000,
+                                   title: title, sentAt: now / 1000)
+        #expect(try GroupSignal.decode(rollback.encode(), now: now / 1000) == rollback)
+        let closed = PhoneMembership(group: row.group, title: title, peer: row.peer, owned: false,
+                                     generation: now - 1, state: .closed)
+        #expect(mergeMembershipHistory([closed, row]) == [row])
+        var sameGenerationClosed = row
+        sameGenerationClosed.state = .closed
+        let merged = mergeMembershipHistory([row, sameGenerationClosed])
+        #expect(merged.count == 1 && merged.first?.state == .closed)
+        let rejoin = GroupSignal(action: .invite, group: row.group, generation: now + 1, title: title,
+                                 sentAt: now / 1000)
+        #expect(GroupEffect.apply(rejoin, from: row.peer, rows: [closed], now: now) != nil)
+    }
+
+    @MainActor @Test("Invitation generations increase across wall clock rollback")
+    func invitationGenerationRollback() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let push = PeerPush(defaults: defaults)
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        let group = UUID()
+        let first = push.nextInvitationGeneration(for: group, key: key, now: 1_800_000_000_123)
+        let second = push.nextInvitationGeneration(for: group, key: key, now: 1_700_000_000_123)
+        #expect(second > first)
+        let link = try PhoneGroupLink(owner: key.publicKey.rawRepresentation,
+            offer: GroupSignal(action: .invite, group: group, generation: second, title: "Group", sentAt: second / 1000))
+        #expect(link.offer.generation == second)
+    }
+
+    @Test("Queued media is re-encrypted for its new channel without changing ID or send time")
+    func queuedMediaMigration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let c = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(64..<96))
+        let old = try PeerChannel(local: a, peer: b.publicKey.rawRepresentation)
+        let new = try PeerChannel(local: a, peer: c.publicKey.rawRepresentation)
+        let files = MediaFiles(root: root)
+        let id = UUID(), sent = MediaFrame.now + 600_000
+        let row = PhoneMembership(group: UUID(), title: "Media", peer: b.publicKey.rawRepresentation,
+                                  owned: true, generation: 1, state: .member)
+        let source = root.appendingPathComponent("source.mov")
+        try Data([1, 2, 3]).write(to: source)
+        try await files.stage(file: source, type: 3, targets: [row], channels: [old], id: id, sent: sent)
+        try await files.migrate(from: old, to: new)
+        let next = try #require(await files.next(new, cursor: nil))
+        #expect(next.0.id == id && next.0.sent == sent)
+        let plain = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: next.1), using: new.mediaSend)
+        #expect(plain.suffix(3) == Data([1, 2, 3]))
+        #expect(throws: (any Error).self) {
+            _ = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: next.1), using: old.mediaSend)
+        }
+    }
+
+    private func memoryHighWater() -> UInt64 {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        return status == KERN_SUCCESS ? info.resident_size_max : 0
+    }
+
+    @Test("Maximum-size file staging stays within a bounded memory budget")
+    func maximumMediaStagingMemory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("maximum.mov")
+        FileManager.default.createFile(atPath: source.path, contents: nil)
+        let output = try FileHandle(forWritingTo: source)
+        do {
+            let zeros = Data(count: MediaFrame.chunk)
+            for _ in 0..<(MediaFrame.maximum / MediaFrame.chunk) { try output.write(contentsOf: zeros) }
+            try output.close()
+        }
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let channel = try PeerChannel(local: a, peer: b.publicKey.rawRepresentation)
+        let row = PhoneMembership(group: UUID(), title: "Media", peer: b.publicKey.rawRepresentation,
+                                  owned: true, generation: 1, state: .member)
+        let files = MediaFiles(root: root.appendingPathComponent("queue"))
+        let id = UUID(), sent = MediaFrame.now + 600_000
+        let before = memoryHighWater()
+        try await files.stage(file: source, type: 3, targets: [row], channels: [channel], id: id, sent: sent)
+        let peakGrowth = memoryHighWater() - before
+        #expect(peakGrowth < 320 * 1024 * 1024, "Peak growth was \(peakGrowth) bytes")
+        let directory = root.appendingPathComponent("queue").appendingPathComponent(channel.incoming)
+            .appendingPathComponent(id.uuidString)
+        let chunks = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        #expect(chunks.count == MediaFrame.maximum / MediaFrame.chunk)
+        let lastOffset = (chunks.count - 1) * MediaFrame.chunk
+        let sealed = try Data(contentsOf: directory.appendingPathComponent(String(lastOffset)))
+        let plain = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: sealed), using: channel.mediaSend)
+        let frame = try MediaFrame.decode(plain)
+        #expect(frame.id == id && frame.sent == sent && frame.size == MediaFrame.maximum && frame.offset == lastOffset)
     }
 
     #if FLASHPAPER_NEARBY_TESTS
@@ -934,6 +1085,22 @@ struct ProximityPairingTests {
         #expect(vc.actionButton.configuration?.title == "Codes Match")
         vc.renderPhone(.failed("Try again"))
         #expect(vc.actionButton.configuration?.title == "Try Again")
+    }
+
+    @Test("Pairing cleanup recognizes dismissal by a parent controller")
+    @MainActor
+    func parentDismissalStopsPairing() {
+        final class DismissingParent: UIViewController {
+            override var isBeingDismissed: Bool { true }
+        }
+        let parent = DismissingParent()
+        let child = ProximityPairingViewController()
+        parent.addChild(child)
+        #expect(ProximityPairingViewController.isDismissing(child))
+        let presenter = UIViewController()
+        let other = ProximityPairingViewController()
+        presenter.addChild(other)
+        #expect(!ProximityPairingViewController.isDismissing(other))
     }
 }
 
@@ -1032,6 +1199,32 @@ struct ServerMessageFlushTests {
             now: now,
             calendar: calendar
         ))
+    }
+
+    @Test("Legacy public cleanup is limited to the sender or addressed recipient")
+    func publicCleanupPermissions() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: now, recipientRecordName: "me", creatorRecordName: "other",
+            scope: .public, currentUserRecordName: "me", window: .all, now: now
+        ))
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: now, recipientRecordName: "other", creatorRecordName: "me",
+            scope: .public, currentUserRecordName: "me", window: .all, now: now
+        ))
+        #expect(!MessageRoutingHelper.shouldFlush(
+            creationDate: now, recipientRecordName: "other", creatorRecordName: "someone-else",
+            scope: .public, currentUserRecordName: "me", window: .all, now: now
+        ))
+    }
+
+    @Test("Persisted timers recover from backward wall-clock changes")
+    func wallClockRecovery() {
+        #expect(WallClock.isDue(nil, now: 1_000, interval: 10))
+        #expect(!WallClock.isDue(995, now: 1_000, interval: 10))
+        #expect(WallClock.isDue(990, now: 1_000, interval: 10))
+        #expect(WallClock.isDue(1_100, now: 1_000, interval: 10))
+        #expect(WallClock.elapsed(since: 1_100, now: 1_000) == 0)
     }
 
     @Test("AutoFlushPolicy persists selected retention window cleanly")

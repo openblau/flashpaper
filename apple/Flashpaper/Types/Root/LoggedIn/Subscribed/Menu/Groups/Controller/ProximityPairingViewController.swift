@@ -217,10 +217,19 @@ final class ProximityPairingViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if isBeingDismissed || navigationController?.isBeingDismissed == true {
+        if Self.isDismissing(self) {
             stopIdlePulse()
             phonePairing?.stop()
         }
+    }
+
+    static func isDismissing(_ controller: UIViewController) -> Bool {
+        var current: UIViewController? = controller
+        while let item = current {
+            if item.isBeingDismissed || item.isMovingFromParent { return true }
+            current = item.parent
+        }
+        return false
     }
 
     // MARK: - Mode Management

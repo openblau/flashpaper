@@ -65,7 +65,6 @@ test('invalid actions, versions and credentials cannot start an edit', async () 
 });
 
 for (const [name, options, message] of [
-  ['existing draft', { releases: [{ status: 'draft', versionCodes: ['19'] }] }, /existing Open testing/],
   ['version reuse', { releases: [{ status: 'completed', versionCodes: ['20'] }] }, /newer one/],
   ['version mismatch', { metadata: { ...uploaded, versionCode: 21 } }, /different build/],
   ['bundle mismatch', { metadata: { ...uploaded, sha256: 'bad' } }, /bundle hash/],
@@ -79,5 +78,19 @@ for (const [name, options, message] of [
     assert.equal(calls.filter(call => call.includes(':commit')).length, options.rejectCommit ? 1 : 0);
     if (options.releases) assert.equal(calls.length, 3);
     if (options.metadata) assert.ok(!calls.some(call => call.startsWith('PUT ')));
+  });
+}
+
+for (const [status, message] of [
+  ['draft', /draft/],
+  ['inProgress', /inProgress/],
+  ['halted', /halted/],
+  ['statusUnspecified', /unspecified/],
+  ['futureState', /unsupported/],
+]) {
+  test(status + ' release state aborts before upload without being mistaken for completed', async () => {
+    const { calls, request } = mockPlay({ releases: [{ status, versionCodes: ['19'] }] });
+    await assert.rejects(publish({ ...input, request }), message);
+    assert.deepEqual(calls, ['POST ' + app, 'GET ' + beta, 'DELETE ' + app + '/123']);
   });
 }

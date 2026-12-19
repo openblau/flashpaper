@@ -26,6 +26,11 @@ enum MovieSender {
         }
     }
 
+    static func resetAccount() {
+        names.removeAll()
+        viewer = nil
+    }
+
     static func remember(_ contacts: [FriendContact], viewer account: String) {
         if viewer != account { names.removeAll() }
         viewer = account

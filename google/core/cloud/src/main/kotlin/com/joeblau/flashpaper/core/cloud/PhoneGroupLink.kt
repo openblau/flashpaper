@@ -14,7 +14,7 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
     init {
         require(owner.size == 32 && offer.action == GroupSignal.Action.INVITE)
         require(offer.generation / 1000 == offer.sentAt)
-        require(offer.title == FlashPreview.from(offer.title, 1).sender)
+        require(offer.title == normalizeGroupTitle(offer.title))
     }
 
     private val bytes = owner + offer.encode()

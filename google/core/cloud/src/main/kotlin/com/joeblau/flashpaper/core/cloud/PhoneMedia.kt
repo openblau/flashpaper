@@ -36,7 +36,9 @@ internal data class MediaFrame(
     // requester that knows this protocol can receive a standalone profile frame.
     val isProfileRequest get() = type == ACK && id == PROFILE_ID && size == 1 && offset == 0
 
+    val isProfile get() = type == PROFILE && id == PROFILE_ID && offset == 0 && size <= PROFILE_MAX
     val isRoster get() = type == ROSTER && id == PROFILE_ID && offset == 0 && size <= CHUNK && !toOwner
+    val isRosterRequest get() = type == ACK && id == PROFILE_ID && size == 2 && offset == 0 && toOwner
 
     fun profileResponse(displayName: String?, jpeg: ByteArray?, now: Long): ByteArray {
         require(isProfileRequest)
@@ -49,7 +51,7 @@ internal data class MediaFrame(
     fun forwardingTargets(sender: PhoneMembership, members: List<PhoneMembership>): List<PhoneMembership> {
         if (!sender.owned || !matches(sender, true)) return emptyList()
         return members.filter {
-            it.owned && it.peer != sender.peer && it.group == group && it.state == MEMBER && it.generation <= sent
+            it.owned && it.peer != sender.peer && it.group == group && it.state == MEMBER && it.generation <= sent + DAY
         }
     }
 
@@ -64,12 +66,19 @@ internal data class MediaFrame(
     companion object {
         private val PROFILE_ID = UUID.fromString("46505031-0000-0000-0000-000000000000")
         const val ACK = 5
+        const val PROFILE = 6
         const val ROSTER = 7
+        const val PROFILE_MAX = 32_878
         const val HEADER = 58
         const val CHUNK = 131072
         const val MAX = 64 * 1024 * 1024
         const val DAY = 86_400_000L
         val extensions = listOf("", "jpg", "heic", "mp4", "mov")
+
+        fun profileRequest(row: PhoneMembership, now: Long): MediaFrame {
+            require(row.state == MEMBER)
+            return MediaFrame(ACK, row.group, row.generation, !row.owned, PROFILE_ID, now, size = 1)
+        }
 
         fun rosterRequest(row: PhoneMembership, now: Long): MediaFrame {
             require(!row.owned && row.state == MEMBER)
@@ -84,7 +93,8 @@ internal data class MediaFrame(
             val generation = buf.long
             val owner = buf.get().toInt()
             val frame = MediaFrame(type, group, generation, owner == 1, UUID(buf.long, buf.long), buf.long, buf.int, buf.int)
-            require((type in 1..ACK || frame.isRoster) && owner in 0..1 && frame.sent in now - DAY..now + 300000)
+            require((type in 1..ACK || frame.isProfile || frame.isRoster) && owner in 0..1 &&
+                frame.sent in now - DAY..now + DAY)
             require(frame.size in 1..MAX && frame.offset in 0 until frame.size && frame.offset % CHUNK == 0)
             require(buf.remaining() == if (type == ACK) 0 else frame.end - frame.offset)
             return frame
@@ -121,6 +131,13 @@ internal class PhoneMedia(
         if (!row.owned && row.state == MEMBER) eventsByPeer[row.peer]?.trySend(row)
     }
 
+    @Synchronized fun reset() {
+        sessions.values.forEach { it.cancel() }
+        sessions.clear()
+        root.deleteRecursively()
+        history.edit().clear().commit()
+    }
+
     @Synchronized fun foreground(value: Boolean) {
         active = value
         if (!value) {
@@ -129,7 +146,13 @@ internal class PhoneMedia(
         } else refresh()
     }
 
+    @Synchronized fun stop() {
+        sessions.values.forEach { it.cancel() }
+        sessions.clear()
+    }
+
     fun refresh() {
+        pruneRouteMetadata(System.currentTimeMillis())
         scope.launch(Dispatchers.IO) {
             val user = uid()
             val members = if (user != null) push.memberships().filter { it.state == MEMBER } else emptyList()
@@ -170,6 +193,45 @@ internal class PhoneMedia(
     }
 
     fun alreadyReceived(route: String, id: String): Boolean = id in readOrderedReceipts(route)
+
+    internal fun retireChannel(channel: PeerChannel) {
+        File(root, channel.incoming).deleteRecursively()
+        history.edit().remove("ids.${channel.incoming}").remove(channel.incoming)
+            .remove("updated.${channel.incoming}").apply()
+        refresh()
+    }
+
+    internal fun migrateChannel(old: PeerChannel, new: PeerChannel) {
+        if (old.incoming == new.incoming) return
+        runCatching { migrateQueuedMedia(File(root, old.incoming), File(root, new.incoming), old, new) }
+        synchronized(history) {
+            val migrated = LinkedHashSet<String>()
+            migrated.addAll(readOrderedReceipts(old.incoming))
+            migrated.addAll(readOrderedReceipts(new.incoming))
+            val change = history.edit()
+                .putString("ids.${new.incoming}", migrated.toList().takeLast(2048).joinToString(","))
+                .remove("ids.${old.incoming}").remove(old.incoming)
+            val updated = history.getLong("updated.${old.incoming}", 0L)
+            if (updated > history.getLong("updated.${new.incoming}", 0L)) {
+                change.putLong("updated.${new.incoming}", updated)
+            }
+            change.remove("updated.${old.incoming}").commit()
+        }
+        refresh()
+    }
+
+    internal fun pruneRouteMetadata(now: Long) {
+        synchronized(history) {
+            val changes = history.edit()
+            for (key in history.all.keys) {
+                if (key.startsWith("updated.") && history.getLong(key, 0L) < now - 2 * MediaFrame.DAY) {
+                    val route = key.removePrefix("updated.")
+                    changes.remove(key).remove("ids.$route").remove(route)
+                }
+            }
+            changes.apply()
+        }
+    }
 
     /**
      * Runs a bounded background transfer burst when woken by an incoming `peer_sync_v1` media push
@@ -243,8 +305,29 @@ internal class PhoneMedia(
     }
 
     suspend fun enqueue(bytes: ByteArray, type: Int, targets: List<PhoneMembership>, id: UUID = UUID.randomUUID(),
+                        sent: Long = System.currentTimeMillis(), sender: String? = null) =
+        enqueueInternal(bytes.size, type, targets, id, sent, sender) { offset, size -> bytes.copyOfRange(offset, offset + size) }
+
+    suspend fun enqueue(file: File, type: Int, targets: List<PhoneMembership>, id: UUID = UUID.randomUUID(),
                         sent: Long = System.currentTimeMillis(), sender: String? = null) = withContext(Dispatchers.IO) {
-        require(bytes.size in 1..MediaFrame.MAX && type in 1..4)
+        val user = requireNotNull(uid())
+        val current = push.memberships()
+        require(targets.all { it.state == MEMBER && it in current })
+        val channels = targets.map { push.channel(user, it.peer) }
+        val touchedRoutes = stageMediaFile(file, root, type, targets, channels, id, sent)
+        check(user == uid())
+        for (route in touchedRoutes) outboundSignals[route]?.trySend(Unit)
+        refresh()
+        val preview = FlashPreview.from(sender, type)
+        for (row in targets) scope.launch(Dispatchers.IO) { runCatching { push.mediaPending(row, id, preview) } }
+        Unit
+    }
+
+    private suspend fun enqueueInternal(
+        size: Int, type: Int, targets: List<PhoneMembership>, id: UUID, sent: Long, sender: String?,
+        read: (Int, Int) -> ByteArray,
+    ) = withContext(Dispatchers.IO) {
+        require(size in 1..MediaFrame.MAX && type in 1..4)
         val user = requireNotNull(uid())
         val current = push.memberships()
         require(targets.all { it.state == MEMBER && it in current })
@@ -260,9 +343,9 @@ internal class PhoneMedia(
                 val tmp = File(directory, "." + UUID.randomUUID())
                 check(tmp.mkdirs())
                 staged.add(tmp to final)
-                for (offset in bytes.indices step MediaFrame.CHUNK) {
-                    val header = MediaFrame(type, row.group, row.generation, !row.owned, id, sent, bytes.size, offset)
-                    val plain = header.encode(bytes.copyOfRange(offset, header.end))
+                for (offset in 0 until size step MediaFrame.CHUNK) {
+                    val header = MediaFrame(type, row.group, row.generation, !row.owned, id, sent, size, offset)
+                    val plain = header.encode(read(offset, header.end - offset))
                     File(tmp, offset.toString()).writeBytes(PublicKeyCryptography.sealSymmetric(plain, channel.mediaSend))
                 }
             }
@@ -345,6 +428,9 @@ internal class PhoneMedia(
         }
         val profiles = mutableMapOf<Pair<String, Boolean>, Job>()
         val lastProfileRequestSent = mutableMapOf<Pair<String, Boolean>, Long>()
+        val requestedProfiles = mutableMapOf<Pair<String, Boolean>, Long>()
+        val lastProfileReceived = mutableMapOf<Pair<String, Boolean>, Long>()
+        val lastRosterRequests = mutableMapOf<String, Long>()
         val lastRosterSent = mutableMapOf<String, Long>()
         fun stopProfiles() {
             profiles.values.forEach { it.cancel() }
@@ -436,9 +522,7 @@ internal class PhoneMedia(
 
                 when (val data = event) {
                     is PhoneMembership -> {
-                        if (!ready || data.peer != peer || profiles[data.group to false]?.isActive != true ||
-                            data !in members() || user != uid()
-                        ) continue
+                        if (!ready || data.peer != peer || data.owned || data !in members() || user != uid()) continue
                         val frame = MediaFrame.rosterRequest(data, System.currentTimeMillis())
                         check(socket.send(PublicKeyCryptography.sealSymmetric(frame.encode(), channel.mediaSend).toByteString()))
                     }
@@ -450,12 +534,21 @@ internal class PhoneMedia(
                         cursor = null
                         receiving = null
                         partial.delete()
+                        requestedProfiles.clear()
+                        if (ready) {
+                            for (row in members().filter { it.peer == peer }) {
+                                val request = MediaFrame.profileRequest(row, System.currentTimeMillis())
+                                val bytes = PublicKeyCryptography.sealSymmetric(request.encode(), channel.mediaSend)
+                                check(socket.send(bytes.toByteString()))
+                                requestedProfiles[row.group to request.toOwner] = row.generation
+                            }
+                        }
                     }
                     is ByteString -> {
                         val plain = PublicKeyCryptography.openSymmetric(data.toByteArray(), channel.mediaReceive)
                         if (plain.firstOrNull()?.toInt() == MediaFrame.ROSTER) {
                             val frame = runCatching { MediaFrame.decode(plain) }.getOrNull() ?: continue
-                            if (!ready || profiles[frame.group to false]?.isActive != true) continue
+                            if (!ready || requestedProfiles[frame.group to !frame.toOwner] != frame.generation) continue
                             val prevSent = lastRosterSent[frame.group]
                             if (prevSent != null && frame.sent <= prevSent) continue
                             val owner = members().singleOrNull { it.peer == peer && frame.matches(it, true) } ?: continue
@@ -464,7 +557,24 @@ internal class PhoneMedia(
                             continue
                         }
                         val frame = MediaFrame.decode(plain)
-                        if (frame.isProfileRequest) {
+                        if (frame.isProfile) {
+                            val key = frame.group to !frame.toOwner
+                            if (!ready || requestedProfiles[key] != frame.generation ||
+                                frame.sent <= (lastProfileReceived[key] ?: 0L)) continue
+                            val row = members().singleOrNull { it.peer == peer && frame.matches(it, true) } ?: continue
+                            val profile = decodePeerProfile(plain.copyOfRange(MediaFrame.HEADER, plain.size), frame.sent) ?: continue
+                            lastProfileReceived[key] = frame.sent
+                            push.storePeerProfile(user, row, profile)
+                        } else if (frame.isRosterRequest) {
+                            if (!ready) continue
+                            val owner = members().singleOrNull { it.peer == peer && frame.matches(it, true) } ?: continue
+                            if (frame.sent <= (lastRosterRequests[frame.group] ?: 0L)) continue
+                            lastRosterRequests[frame.group] = frame.sent
+                            val payload = push.rosterSnapshot(user, owner) ?: continue
+                            val response = MediaFrame(MediaFrame.ROSTER, frame.group, frame.generation, false,
+                                frame.id, System.currentTimeMillis(), payload.size)
+                            check(socket.send(PublicKeyCryptography.sealSymmetric(response.encode(payload), channel.mediaSend).toByteString()))
+                        } else if (frame.isProfileRequest) {
                             if (!ready || members().none {
                                 it.peer == peer && it.group == frame.group && it.generation == frame.generation &&
                                     it.owned == frame.toOwner && it.state == MEMBER
@@ -506,7 +616,7 @@ internal class PhoneMedia(
                                         // Never trust unverified EXIF author strings when forwarding notifications;
                                         // use only the owner's local peer label if assigned.
                                         val verifiedSender = push.labelForPeer(user, peer)
-                                        enqueue(partial.readBytes(), frame.type, others, frame.id, frame.sent, sender = verifiedSender)
+                                        enqueue(partial, frame.type, others, frame.id, frame.sent, sender = verifiedSender)
                                     }
                                     check(user == uid() && owner in push.memberships())
                                     val inbox = MediaStoragePaths.inboxDirectory(files, user).apply { mkdirs() }
@@ -518,6 +628,7 @@ internal class PhoneMedia(
                                     receipts.addAll(trimmed)
                                     history.edit()
                                         .putString("ids.${channel.incoming}", trimmed.joinToString(","))
+                                        .putLong("updated.${channel.incoming}", System.currentTimeMillis())
                                         .remove(channel.incoming)
                                         .commit()
                                     val wasPending = push.markPendingPeerMediaResolved(user, frame.id.toString())

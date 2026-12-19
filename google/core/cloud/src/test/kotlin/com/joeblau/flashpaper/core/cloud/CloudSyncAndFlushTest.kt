@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import com.joeblau.flashpaper.core.crypto.InMemorySecretKeyStore
+import com.joeblau.flashpaper.core.crypto.KeyStoreAliases
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.crypto.RecipientPublicKey
 import com.joeblau.flashpaper.core.crypto.VideoEnvelopeCodec
@@ -119,6 +120,87 @@ class CloudSyncAndFlushTest {
         assertEquals(5, push.memberships().size)
     }
 
+    @Test fun remoteIdentityMigrationPreservesContactLabelsAndLists() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val current = PublicKeyCryptography.generateAgreementKeyPair()
+        val oldPeer = PublicKeyCryptography.generateAgreementKeyPair()
+        val newPeer = PublicKeyCryptography.generateAgreementKeyPair()
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(current)
+            storeKey("pairing.owner", current.publicKey)
+        }
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() }, ownedGroup = { null }, onInbox = {}, uid = { "owner" },
+        )
+        val ownerId = current.publicKey.web64()
+        val oldId = oldPeer.publicKey.web64()
+        val newId = newPeer.publicKey.web64()
+        val pairSlot = java.util.Base64.getEncoder().encodeToString(current.publicKey) + "." +
+            java.util.Base64.getEncoder().encodeToString(oldPeer.publicKey)
+        app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(pairSlot, true).commit()
+        val prefs = app.getSharedPreferences("peer_push_v1", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putString("name.$ownerId.$oldId", "Kitchen phone")
+            .putStringSet("list.$ownerId.Family", setOf(oldId)).commit()
+
+        push.migrateRemotePeer(oldPeer.publicKey, newPeer.publicKey, current)
+        val contacts = push.contacts()
+        assertEquals("Kitchen phone", contacts.names[newId])
+        assertEquals(setOf(newId), contacts.lists["Family"])
+        assertFalse(contacts.names.containsKey(oldId))
+    }
+
+    @Test fun invitationGenerationTransitionWindowAndRouteRetentionStayBounded() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val current = PublicKeyCryptography.generateAgreementKeyPair()
+        val legacy = PublicKeyCryptography.generateAgreementKeyPair()
+        val peer = PublicKeyCryptography.generateAgreementKeyPair()
+        val now = 1_800_000_000_123L
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(current)
+            storeKey("pairing.owner", current.publicKey)
+            storeKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, legacy.privateKey)
+            storeKey("legacyPairing.owner", legacy.publicKey)
+            storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:${now - CloudPkiRepository.LEGACY_KEY_MAX_GRACE_MS + 1_000}")
+        }
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() }, ownedGroup = { null }, onInbox = {}, uid = { "owner" }, clockMs = { now },
+        )
+        val group = UUID.randomUUID().toString()
+        val first = push.nextInvitationGeneration(current, group, now)
+        val second = push.nextInvitationGeneration(current, group, now - 100_000_000L)
+        assertTrue(second > first)
+
+        val pairSlot = java.util.Base64.getEncoder().encodeToString(legacy.publicKey) + "." +
+            java.util.Base64.getEncoder().encodeToString(peer.publicKey)
+        app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(pairSlot, true).commit()
+        assertTrue(push.hasLegacyPeers())
+        keys.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:${now - CloudPkiRepository.LEGACY_KEY_MAX_GRACE_MS - 1}")
+        assertFalse(push.hasLegacyPeers())
+
+        val prefs = app.getSharedPreferences("peer_push_v1", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putString("received.expired", "id:1")
+            .putLong("registered.expired", now - 32L * 86_400_000L)
+            .putLong("rotate.sent.expired", now - 31L * 86_400_000L).commit()
+        push.pruneRouteMetadata(now)
+        assertFalse(prefs.contains("received.expired"))
+        assertFalse(prefs.contains("registered.expired"))
+        assertFalse(prefs.contains("rotate.sent.expired"))
+
+        keys.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:$now")
+        val ownerId = current.publicKey.web64()
+        val peerId = peer.publicKey.web64()
+        prefs.edit().putString("name.$ownerId.$peerId", "Phone")
+            .putStringSet("list.$ownerId.Family", setOf(peerId)).commit()
+        push.revokeAllForKeyReset()
+        assertFalse(prefs.contains("name.$ownerId.$peerId"))
+        assertFalse(prefs.contains("list.$ownerId.Family"))
+        assertFalse(app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE).contains(pairSlot))
+    }
+
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test fun phoneRosterDecodesInlineAvatarAndKeepsNamesWhenPhotosAreMissing() {
         val image = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
@@ -225,6 +307,53 @@ class CloudSyncAndFlushTest {
         )
         assertTrue(formatted.startsWith("Join \u201CWeekend Crew\u201D on Flashpaper\nhttps://flashpaper.app/invite/AbCd123456"))
         assertTrue(formatted.contains("https://play.google.com/store/apps/details?id=com.joeblau.flashpaper"))
+    }
+
+    @Test
+    fun cloudNameLimitsAndLegacySenderMembershipMatchServerPolicy() {
+        val longest = "a".repeat(Constants.MAX_CLOUD_NAME_LENGTH)
+        assertEquals(longest, ProfileName.usable(longest))
+        assertEquals(longest, GroupName.usable(longest))
+        assertNull(ProfileName.usable(longest + "x"))
+        assertNull(GroupName.usable(longest + "x"))
+        assertEquals("🌎".repeat(60), ProfileName.usable("🌎".repeat(60)))
+        assertNull(GroupName.usable("🌎".repeat(61)))
+        assertNull(GroupName.usable(" \n"))
+
+        val accepted = mapOf(
+            "group-a" to setOf("owner-a", "alice"),
+            "group-b" to setOf("owner-b", "bob"),
+        )
+        assertTrue(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.PUBLIC, null, "alice", accepted))
+        assertFalse(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.PUBLIC, null, "mallory", accepted))
+        assertTrue(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.SHARED, "group-a", "alice", accepted))
+        assertFalse(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.SHARED, "group-a", "bob", accepted))
+        assertFalse(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.PRIVATE, null, "alice", accepted))
+    }
+
+    @Test
+    fun deliveredDriveFilesAreReclaimedOnlyAfterTheirMessageDisappears() {
+        val now = 1_800_000_000_000L
+        fun file(id: String, created: Long, sender: String = "alice") = PersonalDrive.Entry(
+            id = id,
+            name = "Flashpaper encrypted message",
+            properties = mapOf("created" to created.toString(), "sender" to sender),
+        )
+        val files = listOf(
+            file("orphaned", now - 120_000),
+            file("still-live", now - 120_000),
+            file("too-new", now - 1_000),
+            file("other-sender", now - 120_000, sender = "mallory"),
+        )
+        assertEquals(
+            listOf("orphaned"),
+            DeliveredMediaCleanup.orphanedDeliveryIds(
+                files = files,
+                senderUid = "alice",
+                liveStoragePaths = setOf("drive:still-live"),
+                nowEpochMs = now,
+            ),
+        )
     }
 
     @Test
@@ -531,6 +660,14 @@ class CloudSyncAndFlushTest {
             val aliceUid = aliceAuth.currentUidOrNull()!!
             bobAuth.signInWithGoogle("token-bob", "Bob", "bob@flashpaper.app", null).getOrThrow()
             val bobUid = bobAuth.currentUidOrNull()!!
+            var refreshedRecipients = false
+            val refreshingBackend = object : RemoteMessageStoreBackend by sharedMessageBackend {
+                override suspend fun refreshRecipientUids(group: FlashGroup, senderUid: String): Set<String> {
+                    refreshedRecipients = true
+                    assertEquals(aliceUid, senderUid)
+                    return setOf(bobUid)
+                }
+            }
 
             val alicePki = CloudPkiRepository(InMemorySecretKeyStore(), { aliceUid }, remoteBackendOverride = sharedPkiBackend)
             val bobPki = CloudPkiRepository(InMemorySecretKeyStore(), { bobUid }, remoteBackendOverride = sharedPkiBackend)
@@ -546,6 +683,7 @@ class CloudSyncAndFlushTest {
                 members = listOf(
                     GroupMember(uid = aliceUid, displayName = "Alice", isOwner = true, isAccepted = true),
                     GroupMember(uid = bobUid, displayName = "Bob", isOwner = false, isAccepted = true),
+                    GroupMember(uid = "stale-member", displayName = "Removed", isOwner = false, isAccepted = true),
                 ),
             )
             val bobGroup = group.copy(isOwned = false)
@@ -557,7 +695,7 @@ class CloudSyncAndFlushTest {
                 authRepository = aliceAuth,
                 pkiRepository = alicePki,
                 groupsProvider = { listOf(group) },
-                remoteBackendOverride = sharedMessageBackend,
+                remoteBackendOverride = refreshingBackend,
                 scope = scope,
             )
             val bobMessages = CloudMessageRepository(
@@ -587,6 +725,7 @@ class CloudSyncAndFlushTest {
                 ),
             )
             assertTrue("Send failed: ${sendResult.exceptionOrNull()}", sendResult.isSuccess)
+            assertTrue(refreshedRecipients)
             assertArrayEquals(originalBytes, sourcePhoto.readBytes())
             assertEquals(1, sharedMessageBackend.allMessageIds().size)
             assertTrue(sharedMessageBackend.allVideoEnvelopeIds().isEmpty())
@@ -720,6 +859,15 @@ class CloudSyncAndFlushTest {
             assertTrue(sharedMessageBackend.allMessageIds().isEmpty())
             val envelopeId = sharedMessageBackend.allVideoEnvelopeIds().first()
             assertTrue(envelopeId.startsWith(VideoEnvelopeCodec.ENVELOPE_ID_PREFIX))
+            val uploaded = sharedMessageBackend.videoEnvelopeRecordForTesting(envelopeId)!!
+            assertEquals(setOf(bobUid, carolUid), uploaded.recipientUids.toSet())
+            val uploadedManifest = VideoEnvelopeCodec.decodeManifest(uploaded.manifestBytes)
+            assertEquals(
+                uploadedManifest.packets.values.map {
+                    java.util.HexFormat.of().formatHex(it.receiptHash)
+                }.toSet(),
+                uploaded.expectedReceiptHashes.toSet(),
+            )
 
             // Bob receives: decrypts video (+ embedded Flashpaper MP4 metadata atom), writes Bob's receipt; envelope MUST stay alive for Carol!
             val bobTaps = bobMessages.syncInbox().getOrThrow()
@@ -1402,18 +1550,27 @@ class CloudSyncAndFlushTest {
     @Test
     fun directFcmDeviceTokenRegistrationHashesTokenAndFormatsNotifications() = runBlocking {
         val recorded = mutableListOf<RecordedFcmDevice>()
+        val revoked = mutableListOf<String>()
         val fixedNow = 1_750_000_000_000L
+        CloudPushBridge.recordToken("fcm-token-abc")
         val container = FlashpaperCloudContainer(
             context = RuntimeEnvironment.getApplication(),
             secretKeyStore = InMemorySecretKeyStore(),
-            fcmTokenRegistrar = FcmDeviceTokenRegistrar { uid, deviceId, fcmToken, updatedAtEpochMs ->
-                recorded.add(RecordedFcmDevice(uid, deviceId, fcmToken, updatedAtEpochMs))
+            fcmTokenRegistrar = object : FcmDeviceTokenRegistrar {
+                override suspend fun registerDeviceToken(uid: String, deviceId: String, fcmToken: String, updatedAtEpochMs: Long) {
+                    recorded.add(RecordedFcmDevice(uid, deviceId, fcmToken, updatedAtEpochMs))
+                }
+
+                override suspend fun unregisterDeviceToken(uid: String, deviceId: String) {
+                    revoked.add("$uid/$deviceId")
+                }
             },
             clockMs = { fixedNow },
         )
         try {
             // Ensure deterministic signed-out baseline before testing auth guard.
             container.authRepository.signOut()
+            revoked.clear()
 
             val expectedDeviceId = FlashpaperCloudContainer.fcmDeviceDocumentId("fcm-token-abc")
             assertEquals(expectedDeviceId, FlashpaperCloudContainer.fcmDeviceDocumentId("  fcm-token-abc  "))
@@ -1461,6 +1618,10 @@ class CloudSyncAndFlushTest {
                 "3 New Taps",
                 NotificationHelper.formatInboxSummaryTitle(listOf("Photo from A", "Video from B", "Photo from C")),
             )
+
+            container.authRepository.signOut()
+            assertEquals(listOf("${user.uid}/$expectedDeviceId"), revoked)
+            assertEquals(1, recorded.size)
         } finally {
             container.authRepository.signOut()
             container.close()

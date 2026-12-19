@@ -83,6 +83,13 @@ class GoogleAuthRepository(
     @Volatile
     internal var accountDeletionHandler: (suspend () -> Result<Unit>)? = null
 
+    @Volatile
+    internal var accountIdentityChangeHandler: (suspend () -> Unit)? = null
+
+    private suspend fun retirePreviousIdentity() {
+        if (currentUserOrNull() != null) runCatching { accountIdentityChangeHandler?.invoke() }
+    }
+
     init {
         scope.launch {
             restorePersistedSessionIfLoading()
@@ -262,6 +269,7 @@ class GoogleAuthRepository(
         suggestedNameCache = ProfileName.usable(displayName)
 
         stateMutex.withLock {
+            retirePreviousIdentity()
             runCatching {
                 try {
                     performGoogleSignInAttempt(idToken, displayName, email, photoUrl)
@@ -283,6 +291,7 @@ class GoogleAuthRepository(
     override suspend fun signInDemoOffline(displayName: String): Result<FlashUser> =
         withContext(ioDispatcher) {
             stateMutex.withLock {
+                retirePreviousIdentity()
                 runCatching {
                     val now = clockMs()
                     val usableName = ProfileName.usable(displayName)
@@ -362,6 +371,7 @@ class GoogleAuthRepository(
     override suspend fun signOut() {
         withContext(ioDispatcher) {
             stateMutex.withLock {
+                retirePreviousIdentity()
                 if (isFirebaseAvailable) {
                     runCatching { FirebaseAuth.getInstance().signOut() }
                 }

@@ -53,7 +53,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         Current.cloudKitGroupsSubject
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] groups in
+                PeerPush.shared.syncGroupTitles(groups)
                 self?.showPhoneLink()
                 Task { await PeerPush.shared.checkDeliveredGroups() }
             }
@@ -109,17 +110,43 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     // Both cold starts and openURLContexts must survive onboarding and key setup.
-    static func queuePhoneLink(_ urls: [URL], defaults: UserDefaults = .standard) -> Bool {
+    static func queuePhoneLink(
+        _ urls: [URL],
+        defaults: UserDefaults = .standard,
+        credentials: PeerCredentialStore = .shared
+    ) -> Bool {
         guard let url = urls.first(where: { $0.absoluteString.hasPrefix(PhoneGroupLink.app) }) else { return false }
-        defaults.set(String(url.absoluteString.prefix(321)), forKey: Self.pendingLink)
-        return true
+        do {
+            try credentials.write([
+                String(url.absoluteString.prefix(321)),
+                Current.cloudKitUserSubject.value?.recordID.recordName ?? "",
+            ], for: Self.pendingLink)
+            defaults.set(true, forKey: Self.pendingLink)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func scopedPhoneLink(_ stored: [String]?, account: String) -> [String]? {
+        guard let text = stored?.first, !text.isEmpty else { return nil }
+        let owner = stored?.count == 1 ? "" : stored?[1] ?? ""
+        guard owner.isEmpty || owner == account else { return nil }
+        return [text, account]
     }
 
     private func showPhoneLink() {
         guard !presentingLink, window?.windowScene?.activationState == .foregroundActive,
-              Current.cloudKitUserSubject.value != nil, Current.cloudKitGroupsSubject.value != nil,
-              let text = UserDefaults.standard.string(forKey: Self.pendingLink),
-              var presenter = window?.rootViewController else { return }
+              let account = Current.cloudKitUserSubject.value?.recordID.recordName,
+              Current.cloudKitGroupsSubject.value != nil else { return }
+        let stored = PeerCredentialStore.shared.read(Self.pendingLink)
+            ?? UserDefaults.standard.string(forKey: Self.pendingLink).map { [$0] }
+        guard let scoped = Self.scopedPhoneLink(stored, account: account),
+              let text = scoped.first, var presenter = window?.rootViewController else { return }
+        if scoped != stored, (try? PeerCredentialStore.shared.write(scoped, for: Self.pendingLink)) != nil,
+           UserDefaults.standard.object(forKey: Self.pendingLink) is String {
+            UserDefaults.standard.removeObject(forKey: Self.pendingLink)
+        }
         while let next = presenter.presentedViewController { presenter = next }
         guard !(presenter is UIAlertController) else { return }
         let link = try? PhoneGroupLink(text, now: Int64(Date().timeIntervalSince1970 * 1000))
@@ -131,7 +158,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let finish = { [weak self] in
             guard let self else { return }
             presentingLink = false
-            if UserDefaults.standard.string(forKey: Self.pendingLink) == text {
+            let current = PeerCredentialStore.shared.read(Self.pendingLink)?.first
+                ?? UserDefaults.standard.string(forKey: Self.pendingLink)
+            if current == text {
+                PeerCredentialStore.shared.remove(Self.pendingLink)
                 UserDefaults.standard.removeObject(forKey: Self.pendingLink)
             }
         }
@@ -172,11 +202,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             return
         }
         Task {
+            _ = try? await CKContainer.flashpaper.ensureCurrentUser(refresh: true)
+            guard Current.cloudKitUserSubject.value != nil else { return }
             await CKContainer.flashpaper.bootstrapKeys()
+            PeerPush.shared.refresh()
             await CKContainer.flashpaper.fetchAllGroups()
-            if !UserDefaults.standard.bool(forKey: Constant.databaseSubscriptionsCached) {
-                await CKContainer.flashpaper.subscribeToInbox()
-            }
+            await CKContainer.flashpaper.subscribeToInbox()
             await CKContainer.flashpaper.fetchUnreadMessages(silent: true)
             await CKContainer.flashpaper.autoFlushExpiredMessagesIfEnabled()
         }

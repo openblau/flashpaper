@@ -200,6 +200,384 @@ struct PublicKeyCryptographyTests {
     }
 }
 
+// MARK: - CloudKit Identity and Account Transitions
+
+@Suite("CloudKit Identity and Account Transitions", .timeLimit(.minutes(3)))
+struct CloudKitIdentityTransitionTests {
+    @Test func `account namespaces isolate keys inbox invitations and processed deliveries`() throws {
+        let a = try #require(AccountScope(recordName: "_accountA"))
+        let b = try #require(AccountScope(recordName: "_accountB"))
+        #expect(a.identifier != b.identifier)
+        #expect(a.key(Constant.privateEncryptionKey) != b.key(Constant.privateEncryptionKey))
+        #expect(!a.key(Constant.privateEncryptionKey).contains(a.recordName))
+
+        let base = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let legacy = base.appendingPathComponent("inbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("account-a".utf8).write(to: legacy.appendingPathComponent("a.heic"))
+        try URL.migrateLegacyInbox(base: base, account: a.recordName)
+        let inboxA = URL.inboxURL(base: base, account: a.recordName)
+        let inboxB = URL.inboxURL(base: base, account: b.recordName)
+        #expect(inboxA != inboxB)
+        #expect(try Data(contentsOf: inboxA.appendingPathComponent("a.heic")) == Data("account-a".utf8))
+
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("account-b".utf8).write(to: legacy.appendingPathComponent("b.heic"))
+        try URL.migrateLegacyInbox(base: base, account: b.recordName)
+        #expect(try Data(contentsOf: inboxB.appendingPathComponent("b.heic")) == Data("account-b".utf8))
+        #expect(try Data(contentsOf: inboxA.appendingPathComponent("a.heic")) == Data("account-a".utf8))
+        #expect(GroupInvitationInbox.storageURL(base: base, account: a.recordName)
+            != GroupInvitationInbox.storageURL(base: base, account: b.recordName))
+
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        ProcessedMessageStore(account: a.recordName).markProcessed(["same-record"], defaults: defaults)
+        #expect(ProcessedMessageStore(account: a.recordName).contains("same-record", defaults: defaults))
+        #expect(!ProcessedMessageStore(account: b.recordName).contains("same-record", defaults: defaults))
+        #expect(AccountScope.key(Constant.databaseSubscriptionsCached, account: a.recordName)
+            != AccountScope.key(Constant.databaseSubscriptionsCached, account: b.recordName))
+    }
+
+    @Test func `failed keychain replacement never deletes or replaces the old item`() {
+        let operations = Mutex<[String]>([])
+        let client = KeychainClient(
+            add: { _ in
+                operations.withLock { $0.append("add") }
+                return errSecSuccess
+            },
+            copy: { _, _ in errSecItemNotFound },
+            update: { _, _ in
+                operations.withLock { $0.append("update") }
+                return errSecAuthFailed
+            },
+            delete: { _ in
+                operations.withLock { $0.append("delete") }
+                return errSecSuccess
+            }
+        )
+        let store = GenericPasswordStore(client: client)
+        #expect(throws: KeyStoreError.self) {
+            try store.storeKey(Curve25519.KeyAgreement.PrivateKey(), account: "synthetic")
+        }
+        #expect(operations.withLock { $0 } == ["update"])
+    }
+
+    @Test func `temporary keychain read failure is not an absent identity`() throws {
+        let client = KeychainClient(
+            add: { _ in errSecSuccess },
+            copy: { _, _ in errSecInteractionNotAllowed },
+            update: { _, _ in errSecSuccess },
+            delete: { _ in errSecSuccess }
+        )
+        let passwords = GenericPasswordStore(client: client)
+        let store = try #require(IdentityKeyStore(recordName: "_locked", passwords: passwords))
+        #expect(throws: KeyStoreError.self) {
+            let _: Curve25519.KeyAgreement.PrivateKey? = try store.readKey(Constant.privateEncryptionKey)
+        }
+        #expect(throws: KeyStoreError.self) {
+            _ = try IdentityKeySet.load(from: store)
+        }
+    }
+
+    @Test func `staged identity and generation metadata recover without touching active keys`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = try #require(IdentityKeyStore(recordName: "_\(UUID().uuidString)", defaults: defaults))
+        let other = try #require(IdentityKeyStore(recordName: "_other", defaults: defaults))
+        let active = IdentityKeySet()
+        let candidate = IdentityKeySet()
+        try store.storeKey(active.encryption, base: Constant.privateEncryptionKey)
+        try store.storeKey(active.signing, base: Constant.privateSigningKey)
+        try active.repairCachedPublicKeys(in: store)
+        let journal = IdentityUpdateJournal(
+            keys: candidate,
+            previousSigning: active.publicSigning,
+            generation: CKContainer.currentKeyGeneration,
+            rotatedAt: 123,
+            reset: false
+        )
+        defer {
+            for base in IdentityKeyStore.storageBases {
+                try? store.deleteKey(base)
+                try? store.deleteStagedKey(base, update: journal.id)
+            }
+        }
+
+        try await candidate.stage(in: store, update: journal.id)
+        #expect(try IdentityKeySet.load(from: store) == active)
+        #expect(try IdentityKeySet.load(from: store, update: journal.id) == candidate)
+        #expect(journal.previousSigning == active.publicSigning.rawRepresentation)
+        let encoded = try JSONEncoder().encode(journal)
+        #expect(try JSONDecoder().decode(IdentityUpdateJournal.self, from: encoded) == journal)
+        defaults.set(encoded, forKey: store.account("identity_update_journal_v1"))
+        #expect(store.hasPendingIdentityUpdate)
+        defaults.removeObject(forKey: store.account("identity_update_journal_v1"))
+        #expect(!store.hasPendingIdentityUpdate)
+
+        store.setKeyGeneration(2)
+        store.setRotatedAt(123)
+        #expect(store.keyGeneration == 2)
+        #expect(store.rotatedAt == 123)
+        #expect(other.keyGeneration == 0)
+        #expect(other.rotatedAt == 0)
+    }
+
+    @Test func `publication readback requires current keys crypto version and previous signer`() {
+        let keys = IdentityKeySet()
+        let previous = Curve25519.Signing.PrivateKey().publicKey
+        let record = CKRecord(recordType: .publicKey)
+        record[CryptoKey.encryption] = keys.publicEncryption.rawRepresentation
+        record[CryptoKey.signing] = keys.publicSigning.rawRepresentation
+        record[CryptoKey.previousSigning] = previous.rawRepresentation
+        record[CryptoKey.cryptoVersion] = NSNumber(value: CKContainer.currentCryptoProtocolVersion)
+        record[CryptoKey.videoEnvelopeVersion] = NSNumber(value: VideoEnvelope.version)
+        #expect(CKContainer.publicationFieldsMatch(
+            record,
+            encryption: keys.publicEncryption.rawRepresentation,
+            signing: keys.publicSigning.rawRepresentation,
+            previousSigning: previous.rawRepresentation
+        ))
+        record[CryptoKey.previousSigning] = nil
+        #expect(!CKContainer.publicationFieldsMatch(
+            record,
+            encryption: keys.publicEncryption.rawRepresentation,
+            signing: keys.publicSigning.rawRepresentation,
+            previousSigning: previous.rawRepresentation
+        ))
+        record[CryptoKey.cryptoVersion] = nil
+        #expect(!CKContainer.publicationFieldsMatch(
+            record,
+            encryption: keys.publicEncryption.rawRepresentation,
+            signing: keys.publicSigning.rawRepresentation,
+            previousSigning: nil
+        ))
+    }
+
+    @Test func `public key and alias records require matching CloudKit ownership`() {
+        let me = CKRecord.ID(recordName: "_me")
+        let other = CKRecord.ID(recordName: "_other")
+        #expect(CKRecord.validPublicKeyMetadata(
+            creatorRecordName: CKCurrentUserDefaultName,
+            referenceRecordName: me.recordName,
+            expectedUserID: me,
+            currentUserID: me
+        ))
+        #expect(!CKRecord.validPublicKeyMetadata(
+            creatorRecordName: other.recordName,
+            referenceRecordName: me.recordName,
+            expectedUserID: me,
+            currentUserID: me
+        ))
+        #expect(!CKRecord.validPublicKeyMetadata(
+            creatorRecordName: CKCurrentUserDefaultName,
+            referenceRecordName: other.recordName,
+            expectedUserID: me,
+            currentUserID: me
+        ))
+        #expect(CKRecord.validUserAliasMetadata(
+            creatorRecordName: me.recordName,
+            referenceRecordName: me.recordName,
+            expectedUserID: me,
+            currentUserID: other
+        ))
+        #expect(!CKRecord.validUserAliasMetadata(
+            creatorRecordName: other.recordName,
+            referenceRecordName: me.recordName,
+            expectedUserID: me,
+            currentUserID: me
+        ))
+    }
+
+    @Test func `legacy grace retirement waits for peers and preserves missing timestamps`() {
+        let now: TimeInterval = 1_800_000_000
+        let min = CKContainer.legacyKeyMinGraceSeconds
+        let max = CKContainer.legacyKeyMaxGraceSeconds
+        #expect(!LegacyKeyGrace.shouldRetire(rotatedAt: now - min + 1, hasLegacyPeers: false, now: now, minimum: min, maximum: max))
+        #expect(LegacyKeyGrace.shouldRetire(rotatedAt: now - min, hasLegacyPeers: false, now: now, minimum: min, maximum: max))
+        #expect(!LegacyKeyGrace.shouldRetire(rotatedAt: now - min, hasLegacyPeers: true, now: now, minimum: min, maximum: max))
+        #expect(LegacyKeyGrace.shouldRetire(rotatedAt: now - max, hasLegacyPeers: true, now: now, minimum: min, maximum: max))
+        #expect(!LegacyKeyGrace.shouldRetire(rotatedAt: 0, hasLegacyPeers: false, now: now, minimum: min, maximum: max))
+        #expect(LegacyKeyGrace.includesLegacyKey(rotatedAt: 0, now: now, maximum: max))
+        #expect(!LegacyKeyGrace.includesLegacyKey(rotatedAt: now - max, now: now, maximum: max))
+    }
+
+    @Test func `mixed version messages authenticate in both directions with consistent context`() throws {
+        let pki = PublicKeyCryptography()
+        let sender = Curve25519.Signing.PrivateKey()
+        let recipient = Curve25519.KeyAgreement.PrivateKey()
+        let payload = Data("mixed-version".utf8)
+        let legacyAAD = MessageCryptoPolicy.aad(
+            recipientCryptoVersion: 1,
+            scope: .private,
+            groupRecordName: "group",
+            recipientRecordName: "recipient"
+        )
+        #expect(legacyAAD.isEmpty)
+        let legacy = try pki.encrypt(payload, to: recipient.publicKey, signedBy: sender, authenticating: legacyAAD)
+        #expect(try pki.decrypt(legacy, using: recipient, from: sender.publicKey, authenticating: legacyAAD) == payload)
+
+        let currentAAD = MessageCryptoPolicy.aad(
+            recipientCryptoVersion: CKContainer.currentCryptoProtocolVersion,
+            scope: .private,
+            groupRecordName: "group",
+            recipientRecordName: "recipient"
+        )
+        #expect(currentAAD == CKContainer.messageContextAAD(groupRecordName: "group", recipientRecordName: "recipient"))
+        let current = try pki.encrypt(payload, to: recipient.publicKey, signedBy: sender, authenticating: currentAAD)
+        #expect(try pki.decrypt(current, using: recipient, from: sender.publicKey, authenticating: currentAAD) == payload)
+        #expect(throws: PublicKeyCryptography.DecryptionErrors.authenticationError) {
+            _ = try pki.decrypt(current, using: recipient, from: sender.publicKey, authenticating: Data())
+        }
+        #expect(MessageCryptoPolicy.allowsLegacyUnbound(senderCryptoVersion: 1, usedPreviousSigning: false))
+        #expect(MessageCryptoPolicy.allowsLegacyUnbound(senderCryptoVersion: 2, usedPreviousSigning: true))
+        #expect(!MessageCryptoPolicy.allowsLegacyUnbound(senderCryptoVersion: 2, usedPreviousSigning: false))
+        #expect(MessageCryptoPolicy.aad(
+            recipientCryptoVersion: 2,
+            scope: .public,
+            groupRecordName: "not-used",
+            recipientRecordName: "recipient"
+        ) == CKContainer.messageContextAAD(groupRecordName: nil, recipientRecordName: "recipient"))
+    }
+
+    @Test func `nonpublic deliveries require exact group parent zone and scope`() {
+        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+        let group = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "group", zoneID: zone))
+        let message = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "message", zoneID: zone))
+        message.setParent(group)
+        #expect(MessageCryptoPolicy.hasValidParent(message, group: group, scope: .private))
+        #expect(!MessageCryptoPolicy.hasValidParent(message, group: group, scope: .shared))
+        #expect(!MessageCryptoPolicy.hasValidParent(message, group: group, scope: .public))
+
+        let withoutParent = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "other", zoneID: zone))
+        #expect(!MessageCryptoPolicy.hasValidParent(withoutParent, group: group, scope: .private))
+        let otherZone = CKRecordZone.ID(zoneName: "OtherZone", ownerName: CKCurrentUserDefaultName)
+        let otherGroup = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "other-group", zoneID: otherZone))
+        let wrongZone = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "wrong", zoneID: otherZone))
+        wrongZone.setParent(otherGroup)
+        #expect(!MessageCryptoPolicy.hasValidParent(wrongZone, group: group, scope: .private))
+    }
+
+    @Test func `group identity includes database scope as well as zone and record name`() {
+        let id = CKRecord.ID(recordName: "same", zoneID: CKRecordZone.ID(zoneName: "SharedZone", ownerName: "_owner"))
+        let privateRecord = CKRecord(recordType: .group, recordID: id)
+        let sharedRecord = CKRecord(recordType: .group, recordID: id)
+        let both = CKContainer.deduplicatedSortedGroups([privateRecord, sharedRecord], scopes: [.private, .shared])
+        #expect(both.count == 2)
+        let one = CKContainer.deduplicatedSortedGroups([privateRecord, sharedRecord], scopes: [.private, .private])
+        #expect(one.count == 1)
+        #expect(ScopedCloudKitRecordID(scope: .private, recordID: id)
+            != ScopedCloudKitRecordID(scope: .shared, recordID: id))
+    }
+
+    @Test func `owner actions require verified zone creator and group reference`() {
+        let me = CKRecord.ID(recordName: "_me")
+        #expect(CKRecord.matchesGroupOwnership(
+            zoneOwnerName: CKCurrentUserDefaultName,
+            creatorRecordName: CKCurrentUserDefaultName,
+            referenceRecordName: me.recordName,
+            currentUserID: me
+        ))
+        #expect(!CKRecord.matchesGroupOwnership(
+            zoneOwnerName: CKCurrentUserDefaultName,
+            creatorRecordName: CKCurrentUserDefaultName,
+            referenceRecordName: "_other",
+            currentUserID: me
+        ))
+        #expect(!CKRecord.matchesGroupOwnership(
+            zoneOwnerName: "_other",
+            creatorRecordName: me.recordName,
+            referenceRecordName: me.recordName,
+            currentUserID: me
+        ))
+        #expect(!CKRecord.matchesGroupOwnership(
+            zoneOwnerName: me.recordName,
+            creatorRecordName: "_other",
+            referenceRecordName: me.recordName,
+            currentUserID: me
+        ))
+    }
+
+    @Test func `subscription reset restores both required server registrations`() {
+        for id in [CKContainer.privateDBSubscriptionID, CKContainer.sharedDBSubscriptionID] {
+            #expect(CKContainer.subscriptionIsRequired(id, existing: []))
+            #expect(!CKContainer.subscriptionIsRequired(id, existing: [id]))
+            #expect(CKContainer.subscriptionIsRequired(id, existing: []))
+        }
+    }
+
+    @Test func `interrupted update resumes only for the same remote identity`() {
+        let candidate = IdentityKeySet()
+        let other = IdentityKeySet()
+        let journal = IdentityUpdateJournal(
+            keys: candidate,
+            previousSigning: nil,
+            generation: CKContainer.currentKeyGeneration,
+            rotatedAt: nil,
+            reset: true
+        )
+        #expect(IdentityRemoteReconciliation.canResume(journal, encryption: nil, signing: nil))
+        #expect(IdentityRemoteReconciliation.canResume(
+            journal,
+            encryption: candidate.publicEncryption.rawRepresentation,
+            signing: candidate.publicSigning.rawRepresentation
+        ))
+        #expect(!IdentityRemoteReconciliation.canResume(
+            journal,
+            encryption: other.publicEncryption.rawRepresentation,
+            signing: other.publicSigning.rawRepresentation
+        ))
+        #expect(!IdentityRemoteReconciliation.matches(
+            localEncryption: candidate.publicEncryption.rawRepresentation,
+            localSigning: candidate.publicSigning.rawRepresentation,
+            encryption: other.publicEncryption.rawRepresentation,
+            signing: other.publicSigning.rawRepresentation
+        ))
+    }
+
+    @Test @MainActor func `key reset removes dependent pairing and notification state`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let push = PeerPush(defaults: defaults)
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let row = PhoneMembership(
+            group: UUID(), title: "Synthetic", peer: peer, owned: false,
+            generation: 1, state: .member, viaLink: false
+        )
+        push.replaceRows([row], key: local)
+        let localKey = local.publicKey.rawRepresentation.pushBase64
+        let pairedKey = "pairedPhones." + local.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString()
+        let labelKey = "peerPush." + localKey + "." + peer.pushBase64
+        defaults.set(false, forKey: pairedKey)
+        defaults.set("Phone", forKey: labelKey)
+        #expect(push.rows(local).count == 1)
+
+        await push.revokeAllForKeyReset(using: [local])
+        #expect(push.rows(local).isEmpty)
+        #expect(defaults.object(forKey: pairedKey) == nil)
+        #expect(defaults.object(forKey: labelKey) == nil)
+
+        let bridge = NotificationCenterBridge(
+            add: { _ in },
+            setBadgeCount: { _ in },
+            deliveredRequests: { [] },
+            removeDelivered: { _ in }
+        )
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: bridge, account: "A")
+        reconciler.recordPendingPeerMedia("account-a-media")
+        #expect(reconciler.pendingPeerMediaIDs() == ["account-a-media"])
+        await reconciler.switchAccount(to: "B")
+        #expect(reconciler.pendingPeerMediaIDs().isEmpty)
+        #expect(reconciler.totalBadgeCount(unreadInboxCount: 0) == 0)
+        await reconciler.switchAccount(to: "A")
+        #expect(reconciler.pendingPeerMediaIDs() == ["account-a-media"])
+    }
+}
+
 // MARK: - Timestamps, EXIF, and QuickTime Metadata
 
 @Suite("Timestamps & Media Metadata", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
@@ -612,6 +990,132 @@ struct CloudKitRoutingTests {
         let emptyMessage = CKRecord(recordType: .message)
         #expect(MessageRoutingHelper.targetRecipientRecordName(for: emptyMessage) == nil)
     }
+
+    @Test("Processed IDs remain through cleanup retries and are removed only after acknowledgement")
+    func processedIDsFollowRemoteCleanup() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ProcessedMessageStore(key: "test_processed_messages")
+        let ids = (0..<600).map { "message-\($0)" } + ["me/video-1"]
+        store.markProcessed(ids, defaults: defaults)
+        #expect(store.recordNames(defaults: defaults).count == 601)
+        #expect(store.contains("message-0", defaults: defaults))
+        store.markCleanedUp(["message-0", "me/video-1"], defaults: defaults)
+        #expect(!store.contains("message-0", defaults: defaults))
+        #expect(!store.contains("me/video-1", defaults: defaults))
+        #expect(store.contains("message-599", defaults: defaults))
+    }
+
+    @Test("Zone snapshots and opaque change cursors survive reloads and are account scoped")
+    func zoneCheckpointPersistence() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ZoneChangeStore(root: root, key: "checkpoint")
+        let record = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "pending"))
+        record[MessageKey.recipientRecordName] = "me"
+        let token = Data([0x01, 0x02, 0x03, 0x04])
+        try store.save(records: [record], tokenData: token)
+        let restored = try #require(ZoneChangeStore(root: root, key: "checkpoint").load())
+        #expect(restored.records.map(\.recordID) == [record.recordID])
+        #expect(restored.records.first?[MessageKey.recipientRecordName] as? String == "me")
+        #expect(restored.tokenData == token)
+        store.clear()
+        #expect(ZoneChangeStore(root: root, key: "checkpoint").load() == nil)
+
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+        func key(for account: String) -> String {
+            defaults.set(account, forKey: Constant.currentUserRecordName)
+            return ZoneChangeStore.make(
+                zoneID: zone, in: CKContainer.flashpaper.privateCloudDatabase,
+                recordType: .message, including: [.videoEnvelope], desiredKeys: ["recipientRecordName"], defaults: defaults
+            ).key
+        }
+        #expect(key(for: "account-a") != key(for: "account-b"))
+    }
+
+    @Test("Asset reads reject oversized files and inbox names are idempotent and excluded from backup")
+    func boundedAssetsAndInboxCommitNames() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let asset = root.appendingPathComponent("asset")
+        try Data([1, 2, 3, 4]).write(to: asset)
+        #expect(try CKContainer.readAssetData(at: asset, maximumBytes: 4) == Data([1, 2, 3, 4]))
+        #expect(throws: (any Error).self) { try CKContainer.readAssetData(at: asset, maximumBytes: 3) }
+
+        let inbox = root.appendingPathComponent("inbox", isDirectory: true)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = URL.inboxSaveURL(in: inbox, deduplicationID: "record-1", pathExtension: "mov", date: date)
+        let repeated = URL.inboxSaveURL(in: inbox, deduplicationID: "record-1", pathExtension: "mov", date: date)
+        let other = URL.inboxSaveURL(in: inbox, deduplicationID: "record-2", pathExtension: "mov", date: date)
+        #expect(first == repeated)
+        #expect(first != other)
+        #expect(try inbox.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+    }
+
+    @Test("Mixed delivery reports partial success and large uploads use bounded chunks")
+    func mixedDeliveryOutcome() {
+        let error = NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "offline"])
+        #expect(SendUploadResult.outcome(deliveredCount: 3, expectedCount: 3, groupName: "Group", error: nil)
+            == .sent(count: 3, groupName: "Group"))
+        #expect(SendUploadResult.outcome(deliveredCount: 2, expectedCount: 3, groupName: "Group", error: error)
+            == .partial(deliveredCount: 2, expectedCount: 3, groupName: "Group", message: "offline"))
+        #expect(SendUploadResult.outcome(deliveredCount: 0, expectedCount: 3, groupName: "Group", error: error)
+            == .failed("offline"))
+        #expect(Array(0..<123).chunked(into: 50).map(\.count) == [50, 50, 23])
+    }
+
+    @Test("Local rescans cannot end the last remote inbox refresh")
+    @MainActor
+    func inboxLoadState() {
+        let state = InboxLoadState()
+        #expect(state.canPublishLocalSnapshot)
+        state.beginRemoteRefresh()
+        state.beginRemoteRefresh()
+        #expect(!state.canPublishLocalSnapshot)
+        state.endRemoteRefresh()
+        #expect(!state.canPublishLocalSnapshot)
+        state.endRemoteRefresh()
+        #expect(state.canPublishLocalSnapshot)
+    }
+
+    @Test("Manual and automatic cloud flushes are serialized")
+    @MainActor
+    func cloudFlushSerialization() async throws {
+        let coordinator = CloudFlushCoordinator()
+        var active = 0
+        var maximum = 0
+        var events = [String]()
+        let first = Task { @MainActor in
+            try await coordinator.run {
+                active += 1
+                maximum = max(maximum, active)
+                events.append("first-start")
+                try await Task.sleep(for: .milliseconds(30))
+                events.append("first-end")
+                active -= 1
+                return 1
+            }
+        }
+        await Task.yield()
+        let second = Task { @MainActor in
+            await coordinator.run {
+                active += 1
+                maximum = max(maximum, active)
+                events.append("second")
+                active -= 1
+                return 2
+            }
+        }
+        #expect(try await first.value == 1)
+        #expect(await second.value == 2)
+        #expect(maximum == 1)
+        #expect(events == ["first-start", "first-end", "second"])
+    }
 }
 
 // MARK: - Pending Send & Cancel Countdown State Machine
@@ -876,6 +1380,44 @@ struct ProfileSetupTests {
             #expect(ProfileName.usable(name) == nil)
         }
         #expect(ProfileName.usable("  Jo 🌍\n") == "Jo 🌍")
+        let longest = String(repeating: "a", count: 120)
+        #expect(ProfileName.usable(longest) == longest)
+        #expect(ProfileName.usable(longest + "x") == nil)
+        #expect(ProfileName.usable(String(repeating: "🌍", count: 60)) != nil)
+        #expect(ProfileName.usable(String(repeating: "🌍", count: 61)) == nil)
+    }
+
+    @Test("A reused profile cell ignores the previous account's avatar")
+    func reusedAvatarCell() async throws {
+        let previous = Current.cloudKitUserSubject.value
+        defer { Current.cloudKitUserSubject.send(previous) }
+        let first = CKRecord(recordType: .userAlias)
+        let second = CKRecord(recordType: .userAlias)
+        let oldAvatar = makeSolidImage(size: CGSize(width: 24, height: 24), color: .red)
+        let newAvatar = makeSolidImage(size: CGSize(width: 24, height: 24), color: .blue)
+        var continuation: CheckedContinuation<(username: String, avatar: UIImage?)?, Never>?
+        let cell = AvatarNameTableViewCell(style: .default, reuseIdentifier: "profile")
+        cell.fetchProfile = { id in
+            if id == first.recordID {
+                return await withCheckedContinuation { continuation = $0 }
+            }
+            return ("Second", newAvatar)
+        }
+        Current.cloudKitUserSubject.send(first)
+        cell.configure()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while continuation == nil && ContinuousClock.now < deadline { await Task.yield() }
+        let pending = try #require(continuation)
+        cell.prepareForReuse()
+        Current.cloudKitUserSubject.send(second)
+        cell.configure()
+        pending.resume(returning: ("First", oldAvatar))
+        while cell.avatarView.image(for: .normal) !== newAvatar && ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        #expect(cell.avatarView.image(for: .normal) === newAvatar)
+        await Task.yield()
+        #expect(cell.avatarView.image(for: .normal) === newAvatar)
     }
 
     @Test("Profile photos use a centered, square thumbnail that fits in photo metadata")
@@ -1626,6 +2168,42 @@ struct InboxNotificationReconcilerTests {
         #expect(center.delivered.isEmpty)
     }
 
+    @Test func `a tap notification finishing after a newer snapshot cannot remain delivered`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var bridge = center.makeBridge()
+        let add = bridge.add
+        var onAdd: (@MainActor () async -> Void)?
+        bridge.add = { request in
+            await onAdd?()
+            try await add(request)
+            center.badgeHistory.append(request.content.badge?.intValue ?? 0)
+        }
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: bridge)
+        onAdd = { [weak inbox] in await inbox?.reconcile(unreadURLs: []) }
+        await inbox.postDeliveredTaps(
+            [.init(tapID: "late.mov", title: "New Video", groupID: "group", groupName: "Group")],
+            totalUnreadInboxCount: 1
+        )
+        #expect(center.badgeHistory == [0, 1, 0])
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test func `pending timers survive a backward wall-clock change without living forever`() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var time: TimeInterval = 10_000
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: MockNotificationCenter().makeBridge(), now: { time })
+        inbox.recordPendingPeerMedia("media")
+        time = 100
+        #expect(inbox.pendingPeerMediaIDs() == ["media"])
+        time += InboxNotificationReconciler.pendingTTL - 1
+        #expect(inbox.pendingPeerMediaIDs() == ["media"])
+        time += 1
+        #expect(inbox.pendingPeerMediaIDs().isEmpty)
+    }
+
     @Test @MainActor func `settings clears seven pending alerts and offers a badge reset when empty`() async {
         let (defaults, suite) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1704,18 +2282,51 @@ struct InboxNotificationReconcilerTests {
         #expect(upgraded?.content.badge == 3)
         #expect(center.badgeHistory.last == 3)
 
-        // Once PhoneMedia commits the file to inbox/ (now 3 local files), resolving the pending ID must keep badge at 3 (no double count).
-        #expect(reconciler.markPendingPeerMediaResolved(mediaID) == true)
+        // Once PhoneMedia commits the file to inbox/ (now 3 local files), replace the pending card
+        // with its delivered-media card without changing the badge or dropping the alert.
         let localThree = (1 ... 3).map { URL(fileURLWithPath: "/tmp/inbox/file-\($0).jpg") }
-        await reconciler.reconcile(unreadURLs: localThree)
+        await reconciler.resolvePendingPeerMedia(
+            mediaID,
+            deliveredTap: DeliveredTapNotification(
+                tapID: localThree[2].lastPathComponent,
+                title: "Photo from Alice",
+                groupID: "group-cross-1",
+                groupName: "Cross-Platform Crew"
+            ),
+            unreadURLs: localThree,
+            postDeliveryAlert: true
+        )
         #expect(center.badgeHistory.last == 3)
         #expect(center.delivered.contains { $0.identifier == InboxNotificationReconciler.peerMediaNotificationIdentifier(for: mediaID) } == false)
+        #expect(center.delivered.contains { $0.identifier == InboxNotificationReconciler.tapNotificationIdentifier(for: localThree[2].lastPathComponent) })
 
         // Ephemeral tap-only notifications clear on foreground without disturbing unread inbox file counts.
         reconciler.recordEphemeralPeerTap("tap-ephemeral-1")
         #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 4)
         reconciler.acknowledgePeerAlerts()
         #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 3)
+    }
+
+    @Test func `pending peer media is bounded and acknowledgements reconcile to surviving IDs`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var time: TimeInterval = 1_000
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge(), now: { time })
+        for index in 0..<(InboxNotificationReconciler.maxPendingPeerMedia + 5) {
+            time += 1
+            reconciler.recordPendingPeerMedia("media-\(index)")
+        }
+        #expect(reconciler.pendingPeerMediaIDs().count == InboxNotificationReconciler.maxPendingPeerMedia)
+        #expect(!reconciler.pendingPeerMediaIDs().contains("media-0"))
+        let newest = "media-\(InboxNotificationReconciler.maxPendingPeerMedia + 4)"
+        #expect(reconciler.pendingPeerMediaIDs().contains(newest))
+        reconciler.acknowledgePeerAlerts()
+        #expect(reconciler.totalBadgeCount(unreadInboxCount: 0) == 0)
+        #expect(reconciler.markPendingPeerMediaResolved(newest))
+        #expect(!reconciler.pendingPeerMediaIDs().contains(newest))
+        await reconciler.reconcile(unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
     }
 }
 
@@ -1773,5 +2384,13 @@ struct NotificationDelegateTests {
             #expect(foregroundOnMain)
             #expect(options == (scenario == .offlineWarning ? [.banner, .list, .sound] : []))
         }.value
+    }
+
+    @Test func foregroundNotificationWorkIsBounded() async {
+        let start = ContinuousClock.now
+        await NotificationCallbackBudget.run(seconds: 0.05) {
+            try? await Task.sleep(for: .seconds(5))
+        }
+        #expect(start.duration(to: .now) < .seconds(1))
     }
 }

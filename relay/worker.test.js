@@ -145,3 +145,79 @@ test("build 29 keeps working on both platforms while the verifier rolls out", as
     assert.equal((await worker.fetch(request, env, ctx)).status, 401);
   }
 });
+
+test("waiting and expired-peer frames still persist per-connection usage", () => {
+  const live = new Live();
+  let other;
+  live.ctx = {getWebSockets: side => side === "b" && other ? [other] : []};
+  let stored = {side:"a", expires:Date.now()+10000, frames:0, bytes:0};
+  const sent = [];
+  const socket = {
+    send: message => sent.push(message),
+    close: code => sent.push(code),
+    deserializeAttachment: () => ({...stored}),
+    serializeAttachment: state => { stored = {...state}; },
+  };
+  const chunk = new ArrayBuffer(86);
+  live.webSocketMessage(socket, chunk);
+  assert.deepEqual(sent, ["wait"]);
+  assert.equal(stored.frames, 1);
+  assert.equal(stored.bytes, chunk.byteLength);
+
+  other = {readyState:1, send: message => sent.push(message), deserializeAttachment: () => ({expires:Date.now()+10000})};
+  live.webSocketMessage(socket, chunk);
+  assert.equal(sent.at(-1), chunk);
+  assert.equal(stored.frames, 2);
+  assert.equal(stored.bytes, chunk.byteLength * 2);
+});
+
+test("same-side replacement preserves readiness and later closure notifies the peer", t => {
+  const originalPair = globalThis.WebSocketPair;
+  const originalResponse = globalThis.Response;
+  t.after(() => {
+    if (originalPair === undefined) delete globalThis.WebSocketPair;
+    else globalThis.WebSocketPair = originalPair;
+    globalThis.Response = originalResponse;
+  });
+  globalThis.WebSocketPair = class {
+    constructor() { this.client = {}; this.server = {}; }
+  };
+  globalThis.Response = class {
+    constructor(body, init) { this.body = body; Object.assign(this, init); }
+  };
+
+  const live = new Live();
+  const sockets = {a:[], b:[]};
+  const sent = {a:[], b:[]};
+  function install(socket, side) {
+    socket.readyState = 1;
+    socket.send = message => sent[side].push(message);
+    socket.close = code => {
+      socket.readyState = 3;
+      sockets[side] = sockets[side].filter(candidate => candidate !== socket);
+      sent[side].push(code);
+    };
+    socket.serializeAttachment = state => { socket.state = state; };
+    socket.deserializeAttachment = () => socket.state;
+    return socket;
+  }
+  const old = install({state:{side:"a"}}, "a");
+  const peer = install({state:{side:"b"}}, "b");
+  sockets.a.push(old);
+  sockets.b.push(peer);
+  live.ctx = {
+    getWebSockets: side => sockets[side],
+    acceptWebSocket(socket, [side]) { sockets[side].push(install(socket, side)); },
+  };
+
+  assert.equal(live.fetch(new Request("https://live/a")).status, 101);
+  const replacement = sockets.a.at(-1);
+  assert.deepEqual(sent.a, [4000, "ready"]);
+  assert.deepEqual(sent.b, ["ready"]);
+  assert.equal(replacement.state.side, "a");
+
+  live.webSocketClose(old);
+  assert.deepEqual(sent.b, ["ready"], "an old connection's close event must not disconnect its replacement");
+  live.webSocketClose(replacement);
+  assert.deepEqual(sent.b, ["ready", "wait"]);
+});

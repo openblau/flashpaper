@@ -83,6 +83,38 @@ resource "google_firestore_database" "default" {
   depends_on = [google_project_service.enabled]
 }
 
+resource "google_firestore_field" "push_routes_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "pushRoutes"
+  field      = "expiresAt"
+  ttl_config {}
+}
+
+resource "google_firestore_field" "push_limits_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "pushLimits"
+  field      = "expiresAt"
+  ttl_config {}
+}
+
+resource "google_firestore_field" "push_route_limits_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "pushRouteLimits"
+  field      = "expiresAt"
+  ttl_config {}
+}
+
+resource "google_firestore_field" "stream_tickets_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "streamTickets"
+  field      = "expiresAt"
+  ttl_config {}
+}
+
 # -----------------------------------------------------------------------------
 # Cloud Storage Buckets (Replaces CloudKit CKAsset)
 # -----------------------------------------------------------------------------
@@ -161,7 +193,8 @@ resource "google_storage_bucket" "envelopes" {
   lifecycle_rule {
     condition {
       age            = var.orphaned_envelope_retention_days
-      matches_prefix = ["messages/"]
+      matches_prefix = ["groups/"]
+      matches_suffix = [".dat"]
     }
     action {
       type = "Delete"

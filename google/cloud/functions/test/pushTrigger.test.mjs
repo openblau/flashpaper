@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { register } from "node:module";
 import { describe, it } from "node:test";
 
@@ -9,7 +10,7 @@ export async function resolve(specifier, context, nextResolve) {
   if (context.parentURL !== ${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)}) {
     return nextResolve(specifier, context);
   }
-  if (specifier === "firebase-functions/v2/firestore" || ["firebase-admin/app", "firebase-admin/firestore", "firebase-admin/messaging"].includes(specifier)) {
+  if (specifier === "firebase-functions/v2/firestore" || ["firebase-admin/app", "firebase-admin/firestore", "firebase-admin/messaging", "firebase-admin/storage"].includes(specifier)) {
     return { shortCircuit: true, url: "virtual:" + specifier };
   }
   return nextResolve(specifier, context);
@@ -19,7 +20,7 @@ export async function load(url, context, nextLoad) {
     return {
       shortCircuit: true,
       format: "module",
-      source: "export const onDocumentCreated = (document, run) => ({ document, run });",
+      source: "const options = (value) => typeof value === 'string' ? value : value.document; export const onDocumentCreated = (document, run) => ({ document: options(document), run }); export const onDocumentDeleted = (document, run) => ({ document: options(document), run });",
     };
   }
   if (url === "virtual:firebase-admin/app") {
@@ -43,13 +44,35 @@ export async function load(url, context, nextLoad) {
       source: "export const getMessaging = () => globalThis.__fpAdminMock.messaging;",
     };
   }
+  if (url === "virtual:firebase-admin/storage") {
+    return {
+      shortCircuit: true,
+      format: "module",
+      source: "export const getStorage = () => globalThis.__fpAdminMock.storage;",
+    };
+  }
   return nextLoad(url, context);
 }
 `;
 
 register(`data:text/javascript,${encodeURIComponent(virtualFirebaseLoader)}`);
 
-const { dispatchSilentPushForRecord, onMessageCreated, onPublicMessageCreated, onVideoEnvelopeCreated } = await import("../dist/index.js");
+const {
+  cleanupCompletedVideoEnvelope,
+  cleanupDeletedGroup,
+  dispatchSilentPushForRecord,
+  expectedReceiptHashes,
+  onGroupDeleted,
+  onMessageCreated,
+  onNestedVideoReceiptCreated,
+  onPublicMessageCreated,
+  onVideoEnvelopeCreated,
+  onVideoReceiptCreated,
+  ownedLegacyVideoPath,
+  parentFirstCleanupBatches,
+  resolveGroupParticipantIds,
+  validatedNotificationRecipients,
+} = await import("../dist/index.js");
 
 describe("Firestore-to-FCM silent push trigger", () => {
   it("sends strictly data-only high-priority silent push on Message creation", async () => {
@@ -237,6 +260,7 @@ describe("Firestore-to-FCM silent push trigger", () => {
 
     const deletedDevices = [];
     const sent = [];
+    let aliceDeadToken = "tok-alice-dead";
 
     const deviceDocsByUid = {
       owner: [
@@ -244,7 +268,8 @@ describe("Firestore-to-FCM silent push trigger", () => {
       ],
       alice: [
         { id: "dev-good", get: (k) => (k === "fcmToken" ? "tok-alice-good" : undefined) },
-        { id: "dev-dead", get: (k) => (k === "fcmToken" ? "tok-alice-dead" : undefined) },
+        { id: "dev-dead", get: (k) => (k === "fcmToken" ? aliceDeadToken : undefined) },
+        { id: "dev-expired", get: (k) => (k === "fcmToken" ? "tok-alice-expired" : undefined) },
       ],
       charlie: [
         { id: "tok-charlie-id", get: () => undefined },
@@ -254,22 +279,47 @@ describe("Firestore-to-FCM silent push trigger", () => {
     globalThis.__fpAdminMock = {
       apps: [{}],
       db: {
+        runTransaction: async (run) => run({
+          get: async (ref) => ref.get(),
+          delete: async (ref) => ref.delete(),
+        }),
         collection: (col) => ({
           doc: (id) => ({
             get: async () => ({
+              exists: true,
               get: (field) => {
                 if (col === "groups" && field === "ownerUid") return "owner";
                 if (col === "groups" && field === "memberUids") return ["owner", "bob", "alice", "charlie"];
+                if (col === "groups" && field === "userCount") return 4;
+                if (col === "groups" && field === "members") {
+                  return ["owner", "bob", "alice", "charlie"].map((uid) => ({
+                    uid,
+                    isOwner: uid === "owner",
+                    isAccepted: true,
+                  }));
+                }
                 return undefined;
               },
             }),
             collection: (sub) => {
               if (col === "users" && sub === "devices") {
                 return {
-                  get: async () => ({ docs: deviceDocsByUid[id] ?? [] }),
+                  get: async () => ({
+                    docs: (deviceDocsByUid[id] ?? []).filter((doc) => !deletedDevices.includes(`${id}/${doc.id}`)),
+                  }),
                   doc: (tokenId) => ({
+                    id: tokenId,
+                    get: async () => ({
+                      id: tokenId,
+                      exists: !deletedDevices.includes(`${id}/${tokenId}`),
+                      get: (field) => {
+                        if (deletedDevices.includes(`${id}/${tokenId}`)) return undefined;
+                        return deviceDocsByUid[id]?.find((doc) => doc.id === tokenId)?.get(field);
+                      },
+                    }),
                     delete: async () => {
-                      deletedDevices.push(`${id}/${tokenId}`);
+                      const path = `${id}/${tokenId}`;
+                      if (!deletedDevices.includes(path)) deletedDevices.push(path);
                     },
                   }),
                 };
@@ -278,7 +328,13 @@ describe("Firestore-to-FCM silent push trigger", () => {
                 return {
                   where: () => ({
                     // Mirror production: ownerUid is on the group doc, NOT in /members.
-                    get: async () => ({ docs: [{ id: "bob" }, { id: "alice" }, { id: "charlie" }] }),
+                    get: async () => ({
+                      docs: ["bob", "alice", "charlie"].map((uid) => ({
+                        id: uid,
+                        exists: true,
+                        get: (field) => field === "uid" ? uid : undefined,
+                      })),
+                    }),
                   }),
                 };
               }
@@ -290,13 +346,13 @@ describe("Firestore-to-FCM silent push trigger", () => {
       messaging: {
         sendEachForMulticast: async (message) => {
           sent.push(message);
-          return {
-            responses: message.tokens.map((t) =>
-              t === "tok-alice-dead"
-                ? { success: false, error: { code: "messaging/registration-token-not-registered" } }
-                : { success: true },
-            ),
-          };
+          const responses = message.tokens.map((t) =>
+            t === "tok-alice-dead" || t === "tok-alice-expired"
+              ? { success: false, error: { code: "messaging/registration-token-not-registered" } }
+              : { success: true },
+          );
+          if (message.tokens.includes("tok-alice-dead")) aliceDeadToken = "tok-alice-new";
+          return { responses };
         },
       },
     };
@@ -308,7 +364,7 @@ describe("Firestore-to-FCM silent push trigger", () => {
 
     await onVideoEnvelopeCreated.run({
       params: { groupId: "g-1", envelopeId: "video-" + "c".repeat(64) },
-      data: { data: () => ({ creatorUid: "bob" }) },
+      data: { data: () => ({ creatorUid: "bob", groupId: "g-1" }) },
     });
 
     await onPublicMessageCreated.run({
@@ -325,7 +381,7 @@ describe("Firestore-to-FCM silent push trigger", () => {
     });
     assert.deepEqual(sent[0].android, { priority: "high", collapseKey: "inbox_sync", ttl: 86_400_000 });
     // Group owner + accepted members (excluding sender bob) ALL receive the VideoEnvelope push!
-    assert.deepEqual(sent[1].tokens, ["tok-alice-good", "tok-alice-dead", "tok-charlie-id", "tok-owner-1"]);
+    assert.deepEqual(sent[1].tokens, ["tok-owner-1", "tok-alice-good", "tok-alice-new", "tok-charlie-id"]);
     assert.deepEqual(sent[1].data, {
       type: "inbox_sync",
       groupId: "g-1",
@@ -339,6 +395,262 @@ describe("Firestore-to-FCM silent push trigger", () => {
       recordType: "Message",
       recordId: "pub-1",
     });
-    assert.deepEqual(deletedDevices, ["alice/dev-dead", "alice/dev-dead"]);
+    assert.deepEqual(deletedDevices, ["alice/dev-expired"]);
+    assert.equal(aliceDeadToken, "tok-alice-new");
+  });
+
+  it("bounds fan-out batches and emits the same coalesced wakeup on trigger retries", async () => {
+    const devices = Array.from({ length: 501 }, (_, i) => ({
+      uid: "alice", tokenId: `device-${i}`, token: `token-${i}`,
+    }));
+    const sent = [];
+    const params = {
+      groupId: "group-capacity",
+      recordType: "Message",
+      recordId: "message-retry",
+      recipientUids: ["alice"],
+      senderUid: "bob",
+      loadDeviceTokens: async () => devices,
+      sendMulticast: async (message) => {
+        sent.push(message);
+        return { responses: message.tokens.map(() => ({ success: true })) };
+      },
+      pruneTokens: async () => assert.fail("successful deliveries must not prune tokens"),
+    };
+
+    const result = await dispatchSilentPushForRecord(params);
+    assert.equal(result.deliveredCount, 501);
+    assert.deepEqual(sent.map((message) => message.tokens.length), [500, 1]);
+    assert.ok(sent.every((message) => message.android.collapseKey === "inbox_sync"));
+    assert.deepEqual(sent[0].data, sent[1].data);
+
+    await dispatchSilentPushForRecord(params);
+    assert.equal(sent.length, 4);
+    assert.deepEqual(sent[2], sent[0]);
+    assert.deepEqual(sent[3], sent[1]);
+  });
+});
+
+
+describe("Group roster and recipient validation", () => {
+  const snap = (id, fields, exists = true) => ({ id, exists, get: (field) => fields[field] });
+  const group = snap("g-1", {
+    ownerUid: "owner",
+    memberUids: ["owner", "alice", "bob"],
+    userCount: 3,
+    members: ["owner", "alice", "bob"].map((uid) => ({ uid, isOwner: uid === "owner", isAccepted: true })),
+  });
+  const members = ["alice", "bob"].map((uid) => snap(uid, { uid }));
+
+  it("requires accepted member documents, roster entries and member IDs to agree", () => {
+    assert.deepEqual(resolveGroupParticipantIds(group, members).sort(), ["alice", "bob", "owner"]);
+    assert.throws(() => resolveGroupParticipantIds(group, members.slice(0, 1)), /differ/);
+    const changedRoster = snap("g-1", {
+      ...Object.fromEntries(["ownerUid", "memberUids", "userCount"].map((key) => [key, group.get(key)])),
+      members: [
+        { uid: "owner", isOwner: true, isAccepted: true },
+        { uid: "alice", isOwner: false, isAccepted: true },
+        { uid: "someone-else", isOwner: false, isAccepted: true },
+      ],
+    });
+    assert.throws(() => resolveGroupParticipantIds(changedRoster, members), /differ/);
+    assert.throws(() => resolveGroupParticipantIds(snap("g-1", {}, false), members), /active/);
+  });
+
+  it("rejects non-member senders and delivery addresses before push dispatch", () => {
+    assert.deepEqual(validatedNotificationRecipients({
+      participants: ["owner", "alice", "bob"], senderUid: "alice", requestedUids: ["owner", "bob"],
+    }), ["owner", "bob"]);
+    assert.throws(() => validatedNotificationRecipients({
+      participants: ["owner", "alice"], senderUid: "mallory", requestedUids: ["owner"],
+    }), /Sender/);
+    assert.throws(() => validatedNotificationRecipients({
+      participants: ["owner", "alice"], senderUid: "alice", requestedUids: ["mallory"],
+    }), /Recipient/);
+  });
+});
+
+describe("Delivery-gated media cleanup", () => {
+  function manifestFor(receiptIds) {
+    return Buffer.from(JSON.stringify({
+      packets: Object.fromEntries(receiptIds.map((id, index) => [index === 0 ? "alice" : `member-${index}`, {
+        receiptHash: createHash("sha256").update(id).digest().toString("base64"),
+      }])),
+    }));
+  }
+
+  function fixture({ parentExists = true, receiptIds = ["receipt-alice"], deliveredReceiptIds = receiptIds } = {}) {
+    const manifest = manifestFor(receiptIds);
+    const envelopeId = "video-" + createHash("sha256").update(manifest).digest("hex");
+    const envelopeRef = {
+      id: envelopeId,
+      kind: "envelope",
+      get: async () => ({
+        exists: parentExists,
+        data: () => ({
+          videoManifest: manifest,
+          expectedReceiptHashes: receiptIds.map((id) => createHash("sha256").update(id).digest("hex")),
+          ciphertextStoragePath: `groups/g-1/video-envelopes/${envelopeId}/custom-location.bin`,
+        }),
+      }),
+      collection: (name) => {
+        assert.equal(name, "receipts");
+        return { get: async () => ({ docs: [] }) };
+      },
+    };
+    const receiptRefs = deliveredReceiptIds.map((id) => ({ id, path: `groups/g-1/videoReceipts/${id}`, kind: "receipt" }));
+    const receiptDocs = receiptRefs.map((ref) => ({
+      id: ref.id,
+      ref,
+      data: () => ({ envelopeId, videoReference: envelopeId, groupId: "g-1" }),
+    }));
+    const commits = [];
+    const deletedFiles = [];
+    const groupRef = {
+      collection: (name) => {
+        if (name === "videoEnvelopes") {
+          return { doc: () => envelopeRef };
+        }
+        if (name === "videoReceipts") {
+          return {
+            where: () => ({
+              get: async () => ({ docs: receiptDocs }),
+            }),
+          };
+        }
+        throw new Error(`Unexpected collection ${name}`);
+      },
+    };
+    const db = {
+      collection: (name) => {
+        assert.equal(name, "groups");
+        return { doc: (id) => {
+          assert.equal(id, "g-1");
+          return groupRef;
+        } };
+      },
+      batch: () => {
+        const refs = [];
+        return {
+          delete: (ref) => refs.push(ref),
+          commit: async () => { commits.push(refs); },
+        };
+      },
+    };
+    const bucket = {
+      file: (path) => ({
+        delete: async (options) => {
+          assert.deepEqual(options, { ignoreNotFound: true });
+          deletedFiles.push(path);
+        },
+      }),
+    };
+    return { db, bucket, envelopeRef, receiptRefs, envelopeId, commits, deletedFiles, manifest };
+  }
+
+  it("derives expected hashes from a content-addressed signed manifest", () => {
+    const manifest = manifestFor(["receipt-alice", "receipt-bob"]);
+    const envelopeId = "video-" + createHash("sha256").update(manifest).digest("hex");
+    const expected = expectedReceiptHashes(envelopeId, { videoManifest: manifest });
+    assert.deepEqual([...expected].sort(), ["receipt-alice", "receipt-bob"].map((id) => createHash("sha256").update(id).digest("hex")).sort());
+    assert.equal(expectedReceiptHashes("video-" + "0".repeat(64), { videoManifest: manifest }), null);
+    assert.equal(expectedReceiptHashes(envelopeId, {
+      videoManifest: manifest,
+      expectedReceiptHashes: ["0".repeat(64)],
+    }), null);
+  });
+
+  it("confines legacy deletion to the envelope's own group and record", () => {
+    assert.equal(ownedLegacyVideoPath("g-1", "video-1", "groups/g-1/video-envelopes/video-1/asset.bin"),
+      "groups/g-1/video-envelopes/video-1/asset.bin");
+    assert.equal(ownedLegacyVideoPath("g-1", "video-1", "drive:synthetic"), null);
+    assert.equal(ownedLegacyVideoPath("g-1", "video-1", "groups/other/videoEnvelopes/video-1.bin"), undefined);
+    assert.equal(ownedLegacyVideoPath("g-1", "video-1", "groups/g-1/videoEnvelopes/video-2.bin"), undefined);
+  });
+
+  it("places the parent in the first batch before receipts across batch boundaries", () => {
+    const receipts = Array.from({ length: 452 }, (_, index) => `receipt-${index}`);
+    const batches = parentFirstCleanupBatches("video-parent", receipts);
+    assert.equal(batches.length, 2);
+    assert.equal(batches[0][0], "video-parent");
+    assert.equal(batches[0].length, 450);
+    assert.deepEqual(batches[1], receipts.slice(449));
+  });
+
+  it("deletes only the matching receipt set and actual legacy blob after complete delivery", async () => {
+    const f = fixture();
+    const result = await cleanupCompletedVideoEnvelope({ db: f.db, groupId: "g-1", envelopeId: f.envelopeId, bucket: f.bucket });
+    assert.deepEqual(result, { status: "deleted", deletedReceipts: 1 });
+    assert.deepEqual(f.deletedFiles, [`groups/g-1/video-envelopes/${f.envelopeId}/custom-location.bin`]);
+    assert.equal(f.commits.length, 1);
+    assert.deepEqual(f.commits[0], [f.envelopeRef, ...f.receiptRefs]);
+  });
+
+  it("preserves media when any expected receipt is absent", async () => {
+    const f = fixture({ receiptIds: ["receipt-alice", "receipt-bob"], deliveredReceiptIds: ["receipt-alice"] });
+    const pending = await cleanupCompletedVideoEnvelope({
+      db: f.db,
+      groupId: "g-1",
+      envelopeId: f.envelopeId,
+      bucket: f.bucket,
+    });
+    assert.equal(pending.status, "pending");
+    assert.equal(f.commits.length, 0);
+    assert.equal(f.deletedFiles.length, 0);
+  });
+
+  it("cleans only receipts for a missing parent and leaves unrelated receipts untouched", async () => {
+    const f = fixture({ parentExists: false, receiptIds: ["receipt-orphan"] });
+    const result = await cleanupCompletedVideoEnvelope({ db: f.db, groupId: "g-1", envelopeId: f.envelopeId, bucket: f.bucket });
+    assert.deepEqual(result, { status: "missingParent", deletedReceipts: 1 });
+    assert.deepEqual(f.commits, [[f.receiptRefs[0]]]);
+    assert.equal(f.deletedFiles.length, 0);
+  });
+
+  it("recursively removes dependent group records, invitations, public messages and legacy blobs", async () => {
+    const calls = [];
+    const groupRef = { path: "groups/g-1" };
+    const inviteRef = { path: "invites/invite-1" };
+    const messageRef = { path: "publicMessages/public-1" };
+    const db = {
+      collection: (name) => ({
+        where: (field, operator, groupId) => ({
+          get: async () => {
+            assert.equal(field, "groupId");
+            assert.equal(operator, "==");
+            assert.equal(groupId, "g-1");
+            return {
+              docs: name === "invites"
+                ? [{ id: "invite-1", ref: inviteRef, data: () => ({}) }]
+                : [{ id: "public-1", ref: messageRef, data: () => ({
+                  ciphertextStoragePath: "groups/public/messages/public-1/custom.dat",
+                }) }],
+            };
+          },
+        }),
+      }),
+      batch: () => {
+        const refs = [];
+        return {
+          delete: (ref) => refs.push(ref),
+          commit: async () => calls.push(["delete", refs]),
+        };
+      },
+      recursiveDelete: async (ref) => calls.push(["records", ref]),
+    };
+    const bucket = {
+      deleteFiles: async (options) => calls.push(["files", options.prefix]),
+      file: (path) => ({ delete: async () => calls.push(["blob", path]) }),
+    };
+    await cleanupDeletedGroup({ db, groupRef, groupId: "g-1", bucket });
+    assert.deepEqual(calls, [
+      ["files", "groups/g-1/"],
+      ["blob", "groups/public/messages/public-1/custom.dat"],
+      ["delete", [inviteRef, messageRef]],
+      ["records", groupRef],
+    ]);
+    assert.equal(onGroupDeleted.document, "groups/{groupId}");
+    assert.equal(onVideoReceiptCreated.document, "groups/{groupId}/videoReceipts/{receiptId}");
+    assert.equal(onNestedVideoReceiptCreated.document, "groups/{groupId}/videoEnvelopes/{envelopeId}/receipts/{receiptId}");
   });
 });

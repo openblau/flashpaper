@@ -39,7 +39,7 @@ variable "invite_host" {
 }
 
 variable "orphaned_envelope_retention_days" {
-  description = "Safety-net GCS lifecycle age (days) for orphaned encrypted blobs under stale messages/."
+  description = "Safety-net GCS lifecycle age (days) for orphaned encrypted .dat message blobs under groups/."
   type        = number
   default     = 365
 

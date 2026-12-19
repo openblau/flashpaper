@@ -412,9 +412,9 @@ class ProximityPairingTest {
     fun qrCodecValidatesInviteUrlsStrictly() {
         val validUrls = listOf(
             "https://flashpaper.app/invite/abc123XYZ",
-            "https://flashpaper.app/invite/tok_01.23-45~67",
+            "https://flashpaper.app/invite/tok_0123-45_67",
             "https://FLASHPAPER.APP/invite/CaseToken99",
-            "https://flashpaper.app:443/invite/port443token",
+            "https://flashpaper.joeblau.com/invite/legacyHost99",
             "https://flashpaper.app/invite/trailingSlashToken/",
         )
         for (url in validUrls) {
@@ -431,6 +431,9 @@ class ProximityPairingTest {
             "https://flashpaper.app.evil.com/invite/abc123",
             "https://flashpaper.app@evil.com/invite/abc123",
             "https://flashpaper.app:8443/invite/abc123",
+            "https://flashpaper.app:443/invite/port443token",
+            "https://flashpaper.app/invite/tok_01.23-45~67",
+            "https://flashpaper.app/invite/short",
             "https://flashpaper.app/flash/abc123",
             "https://flashpaper.app/invite/",
             "https://flashpaper.app/invite/..",

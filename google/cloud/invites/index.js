@@ -1,8 +1,19 @@
 import { readFileSync } from "node:fs";
 import { onRequest } from "firebase-functions/v2/https";
+import { defineString, expr, projectID } from "firebase-functions/params";
 
 const template = readFileSync(new URL("index.html", import.meta.url), "utf8");
-const base = "https://flashpaper-app.web.app/join/";
+const environment = defineString("FLASHPAPER_ENVIRONMENT", { default: "prod" });
+const configuredBase = defineString("INVITE_BASE_URL", { default: "" });
+
+function baseURL() {
+  const base = new URL(configuredBase.value().trim() ||
+    `https://${projectID.value() || "flashpaper-app"}.web.app/join/`);
+  base.search = "";
+  base.hash = "";
+  if (!base.pathname.endsWith("/")) base.pathname += "/";
+  return base.href;
+}
 
 function label(params, key) {
   const value = (params.get(key) ?? "").replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, "").trim();
@@ -23,7 +34,7 @@ function previewQuery(group, admin) {
   return params.size ? "?" + params.toString().replaceAll("+", "%20") : "";
 }
 
-function page(group, admin) {
+function page(group, admin, base) {
   const query = previewQuery(group, admin);
   const title = "Join " + (group || "a group") + " on Flashpaper";
   const byline = admin ? "Invited by " + admin + ". " : "";
@@ -39,11 +50,12 @@ function page(group, admin) {
   return template.replace(/{{(\w+)}}/g, (_, field) => escapeHTML(fields[field]));
 }
 
-export const invitePreview = onRequest({
-  region: "us-central1", invoker: "public", maxInstances: 3, concurrency: 4,
-  memory: "512MiB", timeoutSeconds: 15,
-  serviceAccount: "flashpaper-prod-invites@flashpaper-app.iam.gserviceaccount.com",
-}, async (req, res) => {
+async function renderCard(group, admin) {
+  const { render } = await import("./render.js");
+  return render(group, admin);
+}
+
+export async function handleInvitePreview(req, res, render = renderCard) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.set("Allow", "GET, HEAD").sendStatus(405);
     return;
@@ -52,22 +64,33 @@ export const invitePreview = onRequest({
     res.sendStatus(414);
     return;
   }
-  const { pathname, searchParams } = new URL(req.originalUrl, base);
+  const base = baseURL();
+  const { pathname, search, searchParams } = new URL(req.originalUrl, base);
   const group = label(searchParams, "group");
   const admin = label(searchParams, "admin");
   res.set("X-Content-Type-Options", "nosniff");
   if (pathname === "/join/card.jpg") {
-    // Retire the old preview URLs without breaking cards already shared in messages.
-    if (searchParams.has("v")) {
-      res.redirect(301, "/join/card.jpg" + previewQuery(group, admin));
+    const query = previewQuery(group, admin);
+    if (search !== query) {
+      res.redirect(301, "/join/card.jpg" + query);
       return;
     }
-    const { render } = await import("./render.js");
+    res.set("Cache-Control", "public, max-age=3600, s-maxage=86400").type("jpg");
+    if (req.method === "HEAD") {
+      res.status(200).end();
+      return;
+    }
     const jpeg = await render(group || "A GROUP", admin);
-    res.set("Cache-Control", "public, max-age=3600, s-maxage=86400").type("jpg").send(jpeg);
+    res.send(jpeg);
   } else if (["/join", "/join/", "/join/invite"].includes(pathname)) {
-    res.set("Cache-Control", "public, max-age=60, s-maxage=300").type("html").send(page(group, admin));
+    res.set("Cache-Control", "public, max-age=60, s-maxage=300").type("html").send(page(group, admin, base));
   } else {
     res.sendStatus(404);
   }
-});
+}
+
+export const invitePreview = onRequest({
+  region: "us-central1", invoker: "public", maxInstances: 3, concurrency: 4,
+  memory: "512MiB", timeoutSeconds: 15,
+  serviceAccount: expr`flashpaper-${environment}-invites@${projectID}.iam.gserviceaccount.com`,
+}, handleInvitePreview);

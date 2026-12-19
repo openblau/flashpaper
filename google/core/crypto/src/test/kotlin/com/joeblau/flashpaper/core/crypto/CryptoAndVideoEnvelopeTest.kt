@@ -758,6 +758,56 @@ class CryptoAndVideoEnvelopeTest {
         assertTrue(legacyClientPlan is DeliveryPlan.LegacyPerRecipient)
     }
 
+    @Test
+    fun videoEnvelopeMaximumSizeDurableOpenKeepsHeapGrowthBounded() {
+        val sender = pki.generateSigningKeyPair()
+        val alice = pki.generateAgreementKeyPair()
+        val movie = ByteArray(VideoEnvelopeCodec.MAX_VIDEO_BYTES) { (it * 31).toByte() }
+        val expectedDigest = java.security.MessageDigest.getInstance("SHA-256").digest(movie)
+        val envelope = VideoEnvelopeCodec.seal(movie, mapOf("alice" to alice.publicKey), sender.privateKey, "group-large")
+        val destination = tempFolder.newFolder("large-inbox").resolve("movie.mp4")
+        val runtime = Runtime.getRuntime()
+        fun usedMemory(): Long {
+            repeat(3) { System.gc(); Thread.sleep(20) }
+            return runtime.totalMemory() - runtime.freeMemory()
+        }
+
+        val before = usedMemory()
+        val opened = VideoEnvelopeCodec.openToFile(envelope, "alice", alice.privateKey, destination, sender.publicKey)
+        val growth = usedMemory() - before
+        assertTrue("Durable open retained $growth bytes", growth < 32L * 1024L * 1024L)
+        assertTrue(VideoEnvelopeCodec.isValidReceiptId(opened.receiptId))
+        assertEquals(movie.size, destination.length().toInt())
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        destination.inputStream().use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        assertArrayEquals(expectedDigest, digest.digest())
+    }
+
+    @Test
+    fun videoReceiptIdentifiersRequireExactCanonicalUuidBoundary() {
+        val valid = "receipt-CAFEBABE-0000-4000-8000-000000000042"
+        assertTrue(VideoEnvelopeCodec.isValidReceiptId(valid))
+        assertTrue(VideoEnvelopeCodec.isValidReceiptId(valid.lowercase()))
+        for (invalid in listOf("receipt-", "receipt-not-a-uuid", valid + "0", "Receipt-" + valid.drop(8))) {
+            assertFalse(VideoEnvelopeCodec.isValidReceiptId(invalid))
+        }
+        val sender = pki.generateSigningKeyPair()
+        val alice = pki.generateAgreementKeyPair()
+        val sealed = VideoEnvelopeCodec.seal(byteArrayOf(1, 2, 3), mapOf("alice" to alice.publicKey), sender.privateKey)
+        val packet = sealed.manifest.packets.getValue("alice")
+        val malformed = sealed.manifest.copy(
+            packets = mapOf("alice" to packet.copy(receiptHash = VideoEnvelopeCodec.receiptHash("receipt-not-a-uuid"))),
+        )
+        assertFalse(VideoEnvelopeCodec.canCleanupEnvelope(malformed, listOf("receipt-not-a-uuid")))
+    }
+
     // MARK: - Helpers
 
     private inline fun <reified T : Throwable> assertThrows(block: () -> Unit): T {

@@ -119,6 +119,7 @@ data class FlashGroup(
     val shareUrl: String? = null,
     val createdAtEpochMs: Long = 0L,
     val updatedAtEpochMs: Long = 0L,
+    @kotlinx.serialization.Transient val hasActiveInvite: Boolean? = null,
     @kotlinx.serialization.Transient val phoneRoster: PhoneRoster? = null,
 ) {
     val otherMembers: List<GroupMember>

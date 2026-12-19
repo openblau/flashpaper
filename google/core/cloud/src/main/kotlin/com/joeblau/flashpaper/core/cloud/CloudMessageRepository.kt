@@ -17,6 +17,7 @@ import com.google.firebase.firestore.Blob
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.storage.FirebaseStorage
+import com.google.firebase.storage.StorageException
 import com.joeblau.flashpaper.core.crypto.DeliveryPlan
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.crypto.SealedPayload
@@ -85,6 +86,7 @@ data class RemoteVideoEnvelopeRecord(
     val createdAtEpochMs: Long,
     val ciphertext: ByteArray? = null,
     val recipientUids: List<String> = emptyList(),
+    val expectedReceiptHashes: List<String> = emptyList(),
 ) {
     fun toHeader(): VideoEnvelopeHeader = VideoEnvelopeHeader(
         envelopeId = envelopeId,
@@ -125,6 +127,9 @@ data class RemoteInboxScanResult(
  * and [InMemoryMessageStoreBackend] for offline/demo/emulator/JVM unit tests.
  */
 interface RemoteMessageStoreBackend {
+    suspend fun refreshRecipientUids(group: FlashGroup, senderUid: String): Set<String> =
+        MessageRoutingHelper.recipientUids(group, senderUid).toSet()
+
     suspend fun uploadEncryptedMessages(messages: List<RemoteEncryptedMessage>)
     suspend fun uploadVideoEnvelope(record: RemoteVideoEnvelopeRecord, ciphertext: ByteArray)
     suspend fun scanInbox(groups: List<FlashGroup>, recipientUid: String): RemoteInboxScanResult
@@ -259,7 +264,21 @@ class InMemoryMessageStoreBackend : RemoteMessageStoreBackend {
     fun allMessageIds(): Set<String> = messages.keys.toSet()
     fun allVideoEnvelopeIds(): Set<String> = videoEnvelopes.keys.toSet()
     fun allVideoReceiptIds(): Set<String> = videoReceipts.keys.toSet()
+    fun videoEnvelopeRecordForTesting(envelopeId: String): RemoteVideoEnvelopeRecord? = videoEnvelopes[envelopeId]
     fun hasVideoCiphertext(envelopeId: String): Boolean = videoCiphertexts.containsKey(envelopeId)
+}
+
+internal object DeliveredMediaCleanup {
+    fun orphanedDeliveryIds(
+        files: List<PersonalDrive.Entry>,
+        senderUid: String,
+        liveStoragePaths: Set<String>,
+        nowEpochMs: Long,
+    ): List<String> = files.mapNotNull { file ->
+        val created = file.properties["created"]?.toLongOrNull() ?: return@mapNotNull null
+        val eligible = nowEpochMs - created > 60_000 && file.properties["sender"] == senderUid
+        file.id.takeIf { eligible && "drive:${file.id}" !in liveStoragePaths }
+    }
 }
 
 /**
@@ -271,23 +290,59 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
     private val storage: FirebaseStorage
         get() = FirebaseStorage.getInstance()
 
+    private suspend fun activeRoster(groupId: String): Pair<com.google.firebase.firestore.DocumentSnapshot, Set<String>> {
+        val group = db.collection(CloudSchema.COLLECTION_GROUPS).document(groupId)
+            .get(com.google.firebase.firestore.Source.SERVER).await()
+        if (!group.exists()) throw CloudSyncError.PermissionDenied("The group is no longer active.")
+        val ownerUid = group.getString("ownerUid")?.takeIf { it.isNotBlank() }
+            ?: throw CloudSyncError.PermissionDenied("The group owner is unavailable.")
+        val memberUids = (group.get("memberUids") as? List<*>)?.map {
+            it as? String ?: throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
+        } ?: throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
+        val rawMembers = group.get("members") as? List<*>
+            ?: throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
+        val rosterUids = rawMembers.map { entry ->
+            val member = entry as? Map<*, *> ?: throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
+            val uid = member["uid"] as? String ?: throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
+            val accepted = member["isAccepted"] == true || member["isOwner"] == true
+            if (!accepted || (uid == ownerUid) != (member["isOwner"] == true)) {
+                throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
+            }
+            uid
+        }
+        if (ownerUid !in memberUids || memberUids.size != memberUids.toSet().size ||
+            rosterUids.size != rosterUids.toSet().size || memberUids.toSet() != rosterUids.toSet() ||
+            group.getLong("userCount")?.toInt()?.let { it != memberUids.size } == true
+        ) {
+            throw CloudSyncError.PermissionDenied("The group membership changed. Refresh the group and try again.")
+        }
+        return group to memberUids.toSet()
+    }
+
+    override suspend fun refreshRecipientUids(group: FlashGroup, senderUid: String): Set<String> {
+        val (_, participants) = activeRoster(group.id)
+        if (senderUid !in participants) throw CloudSyncError.PermissionDenied("You are no longer a member of this group.")
+        return participants - senderUid
+    }
+
     private suspend fun addresses(groupId: String?, uids: List<String>): Set<String> {
-        val group = groupId?.let { db.collection(CloudSchema.COLLECTION_GROUPS).document(it) }
-        val server = com.google.firebase.firestore.Source.SERVER
-        val roster = group?.get(server)?.await()
+        val id = groupId ?: throw CloudSyncError.PermissionDenied("The group is unavailable.")
+        val groupRef = db.collection(CloudSchema.COLLECTION_GROUPS).document(id)
+        val (roster, participants) = activeRoster(id)
         return uids.distinct().map { uid ->
-            if (roster != null && uid !in (roster.get("memberUids") as? List<*>).orEmpty()) {
+            if (uid !in participants) {
                 throw CloudSyncError.PermissionDenied("The group membership changed. Refresh the group and try again.")
             }
-            val ownerEmail = roster?.takeIf { it.getString("ownerUid") == uid }?.getString("ownerDriveEmail")
-            val member = if (ownerEmail == null) group?.collection("members")?.document(uid)?.get(server)?.await() else null
-            val address = ownerEmail ?: if (member != null && member.exists()) {
-                member.takeIf { it.getBoolean("isAccepted") == true && it.getString("uid") == uid }
+            val ownerEmail = roster.takeIf { it.getString("ownerUid") == uid }?.getString("ownerDriveEmail")
+            val member = if (ownerEmail == null) {
+                runCatching { groupRef.collection("members").document(uid).get(com.google.firebase.firestore.Source.SERVER).await() }
+                    .getOrNull()
+            } else null
+            val address = ownerEmail
+                ?: member?.takeIf { it.exists() && it.getBoolean("isAccepted") == true && it.getString("uid") == uid }
                     ?.getString("driveEmail")
-            } else {
-                // Older accounts only have a delivery address in their original profile.
-                db.collection(CloudSchema.COLLECTION_USERS).document(uid).get(server).await().getString("email")
-            }
+                ?: db.collection(CloudSchema.COLLECTION_USERS).document(uid)
+                    .get(com.google.firebase.firestore.Source.SERVER).await().getString("email")
             address?.trim()?.takeIf { it.isNotEmpty() }
                 ?: throw CloudSyncError.PermissionDenied("A recipient needs to reconnect their Google account.")
         }.toSet()
@@ -301,22 +356,27 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
 
     // Only the Drive owner can remove a delivery. Confirm receipt cleanup against the server,
     // never a stale offline cache, and only consider files this app created for this account.
-    suspend fun collectDeliveredFiles(uid: String) {
-        val deliveries = auth.drive.deliveries(uid).filter {
-            val created = it.properties["created"]?.toLongOrNull() ?: return@filter false
-            System.currentTimeMillis() - created > 60_000 && it.properties["sender"] == uid
-        }
+    suspend fun collectDeliveredFiles(uid: String, deletedGroupId: String? = null) {
+        val deliveries = auth.drive.deliveries(uid)
         for ((folder, files) in deliveries.groupBy { it.properties["folder"] }) {
             if (folder == null || !Regex("groups/[A-Za-z0-9_-]+/(messages|videoEnvelopes)|publicMessages").matches(folder)) continue
             val pending = runCatching {
                 db.collection(folder).whereEqualTo("creatorUid", uid)
                     .get(com.google.firebase.firestore.Source.SERVER).await()
-            }.getOrNull() ?: continue
-            if (pending.metadata.hasPendingWrites() || pending.metadata.isFromCache) continue
-            val live = pending.documents.mapNotNull { it.getString("ciphertextStoragePath") }.toSet()
-            for (file in files) {
-                if ("drive:${file.id}" !in live) auth.drive.delete(uid, file.id)
+            }.getOrNull()
+            if (pending == null) {
+                if (deletedGroupId != null && folder.startsWith("groups/$deletedGroupId/")) {
+                    val orphaned = DeliveredMediaCleanup.orphanedDeliveryIds(files, uid, emptySet(), System.currentTimeMillis())
+                    for (id in orphaned) auth.drive.delete(uid, id)
+                }
+                continue
             }
+            if (pending.metadata.hasPendingWrites() || pending.metadata.isFromCache) continue
+            val live = pending.documents.flatMap {
+                listOfNotNull(it.getString("ciphertextStoragePath"), it.getString("ciphertextPath"))
+            }.toSet()
+            val orphaned = DeliveredMediaCleanup.orphanedDeliveryIds(files, uid, live, System.currentTimeMillis())
+            for (id in orphaned) auth.drive.delete(uid, id)
         }
     }
 
@@ -362,6 +422,9 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
             "creatorUid" to record.senderUid,
             CloudSchema.MessageKey.VIDEO_MANIFEST.rawValue to Blob.fromBytes(record.manifestBytes),
             CloudSchema.MessageKey.MANIFEST_SIGNATURE.rawValue to Blob.fromBytes(record.manifestSignature),
+            "recipientUids" to record.recipientUids,
+            "expectedReceiptHashes" to record.expectedReceiptHashes,
+            "version" to 1,
             "createdAtEpochMs" to record.createdAtEpochMs,
         )
         val doc = db.collection(CloudSchema.COLLECTION_GROUPS)
@@ -525,31 +588,36 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
                     db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES).document(id)
                 }
             }
-            docRefs.map { (id, docRef) ->
+            val deletableRefs = docRefs.mapNotNull { (id, docRef) ->
                 async {
-                    runCatching {
-                        val pointer = docRef.get().await().getString("ciphertextStoragePath")
-                        if (pointer != null && !pointer.startsWith("drive:")) {
-                            val legacy = CloudSchema.messageAssetStoragePath(groupId ?: "public", id, "ciphertext")
-                            runCatching { storage.reference.child(legacy).delete().await() }
+                    val clean = runCatching {
+                        val snapshot = docRef.get(com.google.firebase.firestore.Source.SERVER).await()
+                        val pointer = snapshot.getString("ciphertextStoragePath")
+                            ?: snapshot.getString("ciphertextPath")
+                            ?: CloudSchema.messageAssetStoragePath(groupId ?: "public", id, "ciphertext")
+                        if (!pointer.startsWith("drive:")) {
+                            try {
+                                storage.reference.child(pointer).delete().await()
+                            } catch (error: StorageException) {
+                                if (error.errorCode != StorageException.ERROR_OBJECT_NOT_FOUND) throw error
+                            }
                         }
-                    }
+                    }.isSuccess
+                    docRef.takeIf { clean }
                 }
-            }.awaitAll()
+            }.awaitAll().filterNotNull()
 
-            val batchOk = runCatching {
-                val batch = db.batch()
-                for ((_, docRef) in docRefs) {
-                    batch.delete(docRef)
-                }
-                batch.commit().await()
-            }.isSuccess
-            if (batchOk) {
-                deleted += chunk.size
-            } else {
-                for ((_, docRef) in docRefs) {
-                    if (runCatching { docRef.delete().await() }.isSuccess) {
-                        deleted += 1
+            if (deletableRefs.isNotEmpty()) {
+                val batchOk = runCatching {
+                    val batch = db.batch()
+                    for (docRef in deletableRefs) batch.delete(docRef)
+                    batch.commit().await()
+                }.isSuccess
+                if (batchOk) {
+                    deleted += deletableRefs.size
+                } else {
+                    for (docRef in deletableRefs) {
+                        if (runCatching { docRef.delete().await() }.isSuccess) deleted += 1
                     }
                 }
             }
@@ -561,29 +629,12 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         scope: CloudDatabaseScope,
         groupId: String,
         envelopeId: String,
-    ): Boolean = runCatching {
-        val groupRef = db.collection(CloudSchema.COLLECTION_GROUPS).document(groupId)
-        val receiptsSnap = groupRef.collection(CloudSchema.SUBCOLLECTION_VIDEO_RECEIPTS)
-            .whereEqualTo("envelopeId", envelopeId)
-            .get()
-            .await()
-        val envelope = groupRef.collection(CloudSchema.SUBCOLLECTION_VIDEO_ENVELOPES).document(envelopeId)
-        val pointer = envelope.get().await().getString("ciphertextStoragePath")
-        if (pointer != null && !pointer.startsWith("drive:")) {
-            runCatching {
-                storage.reference.child(CloudSchema.videoEnvelopeStoragePath(groupId, envelopeId)).delete().await()
-            }
-        }
-        val refsToDelete = receiptsSnap.documents.map { it.reference } + envelope
-        for (chunk in refsToDelete.chunked(FIRESTORE_BATCH_LIMIT)) {
-            val batch = db.batch()
-            for (ref in chunk) {
-                batch.delete(ref)
-            }
-            batch.commit().await()
-        }
-        true
-    }.getOrDefault(false)
+    ): Boolean {
+        // This method is called only after the signed manifest has a complete receipt set.
+        // The retried receipt trigger performs the authoritative parent-first Firestore and
+        // legacy Storage cleanup; direct clients cannot delete a shared envelope early.
+        return true
+    }
 
     override suspend fun scanFlushableHeaders(
         groups: List<FlashGroup>,
@@ -673,9 +724,8 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
 
     companion object {
         private const val BATCH_CHUNK_SIZE = 50
-        private const val FIRESTORE_BATCH_LIMIT = 450
         private const val MAX_MEDIA_DOWNLOAD_BYTES = 50L * 1024L * 1024L
-        private const val MAX_VIDEO_DOWNLOAD_BYTES = 100L * 1024L * 1024L
+        private const val MAX_VIDEO_DOWNLOAD_BYTES = VideoEnvelopeCodec.MAX_VIDEO_BYTES + 28L
     }
 }
 
@@ -692,9 +742,9 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
  *   (`ProcessedMessageStore`) + atomic inbox persistence (`filesDir/inbox/<uid>/`).
  * - Fires [HapticCue.TAP] once per delivery batch when foregrounded (suppressed on retries & empty refreshes)
  *   and posts localized notifications (`"Photo from %s"` / `"Video from %s"` / `"%d New Taps"`) when backgrounded.
- * - Direct Firestore persistence of `VideoEnvelope` & `VideoReceipt` records and
- *   client-side collective cleanup once every expected receipt hash in the signed manifest is present
- *   (exact 1:1 mirror of Apple's `CKContainer+Messages.swift`).
+ * - Direct Firestore persistence of `VideoEnvelope` & `VideoReceipt` records and trusted,
+ *   retried server cleanup once every expected receipt hash in the signed manifest is present.
+ *   The in-memory backend mirrors the same delivery gate for local tests.
  * - Silent FCM push delivery triggered automatically by the Firestore `onDocumentCreated` Cloud Function.
  * - Manual flush & 6-hour throttled auto-flush unconditionally protecting `VideoEnvelope`,
  *   `VideoReceipt`, and legacy `"movie-*"` records.
@@ -802,9 +852,9 @@ class CloudMessageRepository(
         }
     }
 
-    suspend fun collectDeliveredFiles(uid: String) = withContext(ioDispatcher) {
+    suspend fun collectDeliveredFiles(uid: String, deletedGroupId: String? = null) = withContext(ioDispatcher) {
         if (!authRepository.isDemoSession() && authRepository.currentUidOrNull() == uid) {
-            firestoreBackend.collectDeliveredFiles(uid)
+            firestoreBackend.collectDeliveredFiles(uid, deletedGroupId)
         }
     }
 
@@ -835,7 +885,8 @@ class CloudMessageRepository(
             runCatching {
                 val user = authRepository.currentUserOrNull()
                     ?: throw CloudSyncError.AccountUnavailable()
-                val recipientUids = MessageRoutingHelper.recipientUids(group, user.uid)
+                val backend = activeBackend()
+                val recipientUids = backend.refreshRecipientUids(group, user.uid)
                 val groupName = group.name.trim().ifEmpty { "Group" }
                 val phones = peerPush?.memberships().orEmpty().filter {
                     it.state == com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER &&
@@ -871,7 +922,7 @@ class CloudMessageRepository(
 
                 val signingPair = pkiRepository.localSigningKeyPair()
                     ?: throw CloudSyncError.MissingSigningKeys()
-                val recipientKeys = pkiRepository.fetchRecipientPublicKeys(recipientUids)
+                val recipientKeys = pkiRepository.fetchRecipientPublicKeys(recipientUids.toList())
                 val plan = videoEnvelopeCodec.planDelivery(
                     captureMediaType = mediaType,
                     isReadOnly = group.isReadOnly,
@@ -894,7 +945,6 @@ class CloudMessageRepository(
                     else -> CloudDatabaseScope.SHARED
                 }
 
-                val backend = activeBackend()
                 val now = clockMs()
                 val recipientCryptoVersions = recipientKeys.associate { it.uid to (it.cryptoVersion ?: 1) }
                 val allSupportContextAad = recipientKeys.isNotEmpty() &&
@@ -930,6 +980,11 @@ class CloudMessageRepository(
                             manifestBytes = sealed.manifestBytes,
                             manifestSignature = sealed.manifestSignature,
                             recipientUids = recipientUids.toList(),
+                            expectedReceiptHashes = sealed.manifest.packets.values.map { packet ->
+                                packet.receiptHash.joinToString("") { byte ->
+                                    "%02x".format(Locale.US, byte.toInt() and 0xff)
+                                }
+                            },
                             createdAtEpochMs = now,
                         )
                         backend.uploadVideoEnvelope(record, sealed.ciphertext)
@@ -1425,10 +1480,13 @@ class CloudMessageRepository(
             val matchedSigner = senderKey.validSigningKeys.firstOrNull {
                 java.security.MessageDigest.isEqual(msg.senderSigningPublicKey, it)
             } ?: continue
-            if (msg.scope != CloudDatabaseScope.PUBLIC || msg.groupId != null) {
-                val allowedSenders = msg.groupId?.let { authorizedMembersByGroup[it] } ?: continue
-                if (msg.senderUid !in allowedSenders) continue
-            }
+            if (!MessageRoutingHelper.isAuthorizedSender(
+                    scope = msg.scope,
+                    groupId = msg.groupId,
+                    senderUid = msg.senderUid,
+                    acceptedMembersByGroup = authorizedMembersByGroup,
+                )
+            ) continue
 
             runCatching {
                 val sealed = SealedPayload(

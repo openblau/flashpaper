@@ -25,8 +25,11 @@ service firebase.storage {
 
     function isAcceptedMember(groupId) {
       return isSignedIn()
+        && firestore.exists(groupPath(groupId))
         && firestore.exists(memberPath(groupId, request.auth.uid))
-        && firestore.get(memberPath(groupId, request.auth.uid)).data.isAccepted == true;
+        && firestore.get(memberPath(groupId, request.auth.uid)).data.isAccepted == true
+        && firestore.get(groupPath(groupId)).data.memberUids is list
+        && request.auth.uid in firestore.get(groupPath(groupId)).data.memberUids;
     }
 
     function canWriteGroup(groupId) {
@@ -144,18 +147,17 @@ service firebase.storage {
     }
 
     // -------------------------------------------------------------------------
-    // Legacy VideoEnvelope Ciphertexts (new uploads use Drive or live relay)
+    // Legacy VideoEnvelope Ciphertexts (new uploads use Drive or live relay).
+    // Trusted receipt lifecycle code deletes blobs only after the complete delivery proof.
     // -------------------------------------------------------------------------
     match /groups/{groupId}/videoEnvelopes/{envelopeFile} {
       allow read: if isGroupOwner(groupId) || isAcceptedMember(groupId);
-      allow create, update: if false;
-      allow delete: if canWriteGroup(groupId);
+      allow create, update, delete: if false;
     }
 
     match /groups/{groupId}/video-envelopes/{envelopeId}/{assetName} {
       allow read: if isGroupOwner(groupId) || isAcceptedMember(groupId);
-      allow create, update: if false;
-      allow delete: if canWriteGroup(groupId);
+      allow create, update, delete: if false;
     }
 
     // Deny everything else by default.

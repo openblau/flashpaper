@@ -6,6 +6,9 @@ import UIKit
 
 final class ContactsCollectionView: UICollectionView {
     private lazy var groupsDataSource = CameraGroupsDiffableDataSource(collectionView: self)
+    lazy var snapshotApplier: (NSDiffableDataSourceSnapshot<Int, GroupValue>, Bool) -> Void = { [weak self] snapshot, animated in
+        self?.groupsDataSource.apply(snapshot, animatingDifferences: animated)
+    }
     private let emptySlots = CAShapeLayer()
 
     init() {
@@ -49,7 +52,10 @@ final class ContactsCollectionView: UICollectionView {
         snapshot.appendItems(groups.map { GroupValue(record: $0) })
         let revealing = backgroundView != nil
         setLoading(false)
-        groupsDataSource.apply(snapshot, animatingDifferences: !revealing && window != nil)
+        let current = groupsDataSource.snapshot()
+        if current.sectionIdentifiers != snapshot.sectionIdentifiers || current.itemIdentifiers != snapshot.itemIdentifiers {
+            snapshotApplier(snapshot, !revealing && window != nil)
+        }
         layoutEmptySlots(groupCount: groups.count)
         if revealing { layoutIfNeeded() }
         let pageSize = GroupPages.capacity

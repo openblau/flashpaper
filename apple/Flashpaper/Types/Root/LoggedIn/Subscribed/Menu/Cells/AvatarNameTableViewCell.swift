@@ -5,6 +5,12 @@ import CloudKit
 import UIKit
 
 final class AvatarNameTableViewCell: UITableViewCell {
+    var fetchProfile: (CKRecord.ID) async -> (username: String, avatar: UIImage?)? = {
+        await CKContainer.flashpaper.fetchUser(with: $0)
+    }
+    private var profileTask: Task<Void, Never>?
+    private var representedRecordID: CKRecord.ID?
+
     lazy var avatarView: UIButton = {
         let v = UIButton(type: .custom)
         v.translatesAutoresizingMaskIntoConstraints = false
@@ -43,7 +49,18 @@ final class AvatarNameTableViewCell: UITableViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        profileTask?.cancel()
+        profileTask = nil
+        representedRecordID = nil
+        nameView.text = "Flashpaper User"
+        avatarView.setImage(UIImage(systemName: "person.crop.circle.fill"), for: .normal)
+    }
+
     func configure() {
+        profileTask?.cancel()
+        representedRecordID = nil
         let cachedName = UserDefaults.standard.string(forKey: Constant.currentUserName)
         nameView.text = (cachedName?.isEmpty == false) ? cachedName : "Flashpaper User"
 
@@ -56,12 +73,18 @@ final class AvatarNameTableViewCell: UITableViewCell {
 
         guard let userRecord = Current.cloudKitUserSubject.value else { return }
         let recordID = userRecord.recordID
-        Task { [weak self] in
-            guard let fetched = await CKContainer.flashpaper.fetchUser(with: recordID),
-                  let self else { return }
+        representedRecordID = recordID
+        let fetchProfile = self.fetchProfile
+        profileTask = Task { [weak self] in
+            guard let fetched = await fetchProfile(recordID),
+                  !Task.isCancelled, let self,
+                  self.representedRecordID == recordID,
+                  Current.cloudKitUserSubject.value?.recordID == recordID else { return }
             self.nameView.text = fetched.username
             if let avatar = fetched.avatar {
                 self.avatarView.setImage(avatar, for: .normal)
+            } else {
+                self.avatarView.setImage(UIImage(systemName: "person.crop.circle.fill"), for: .normal)
             }
         }
     }

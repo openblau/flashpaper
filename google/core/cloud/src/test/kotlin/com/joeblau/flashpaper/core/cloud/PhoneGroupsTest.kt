@@ -30,7 +30,7 @@ class PhoneGroupsTest {
         val sender = PeerChannel(a, b.publicKey)
         val receiver = PeerChannel(b, a.publicKey)
         for (action in Action.entries) {
-            val frame = signal.copy(action = action, title = if (action == Action.INVITE) "a".repeat(110) else "")
+            val frame = signal.copy(action = action, title = if (action == Action.INVITE || action == Action.UPDATE) "a".repeat(110) else "")
             val box = sender.sealBytes(frame.encode())
             assertTrue(box.length <= 256)
             assertEquals(frame, GroupSignal.decode(receiver.decrypt(box), now / 1000))
@@ -108,5 +108,27 @@ class PhoneGroupsTest {
         val remaining = roster - one + closed
         assertNull(applyGroupSignal(remaining, "android", tap, now))
         assertNotNull(applyGroupSignal(remaining, "android", other.signal(Action.SEND_TAP), now))
+    }
+
+    @Test fun titleUpdatesClockSkewAndRepeatedHistoryRemainCompatible() {
+        val title = normalizeGroupTitle("  " + "🌎".repeat(40))
+        assertTrue(title.encodeToByteArray().size <= 110)
+        assertFalse(title.contains('\uFFFD'))
+        assertEquals("Flashpaper", normalizeGroupTitle(" Flashpaper "))
+        val row = invite.copy(owned = false, state = State.MEMBER)
+        val update = row.signal(Action.UPDATE).copy(title = title, sentAt = now / 1000 + 600)
+        val decoded = GroupSignal.decode(update.encode(), now / 1000)
+        assertEquals(title, applyGroupSignal(listOf(row), row.peer, decoded, now)!!.entry.title)
+        assertTrue(runCatching { GroupSignal.decode(update.encode(), now / 1000 + 90_000) }.isFailure)
+        val rollback = update.copy(generation = now + 200_000_000L, sentAt = now / 1000)
+        assertEquals(rollback, GroupSignal.decode(rollback.encode(), now / 1000))
+
+        val old = row.copy(generation = now - 2, state = State.MEMBER)
+        val closed = row.copy(generation = now - 1, state = State.CLOSED)
+        val current = row.copy(state = State.MEMBER)
+        assertEquals(listOf(current), mergeMembershipHistory(listOf(closed, old, current)))
+        assertEquals(State.CLOSED, mergeMembershipHistory(listOf(current, current.copy(state = State.CLOSED))).single().state)
+        val rejoined = current.signal(Action.INVITE).copy(generation = now + 1, title = title)
+        assertNotNull(applyGroupSignal(listOf(closed), row.peer, rejoined, now))
     }
 }
