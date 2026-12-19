@@ -31,8 +31,10 @@ import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -43,6 +45,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
@@ -835,6 +839,49 @@ class CloudSyncAndFlushTest {
             assertTrue(bobMessages.inboxTaps.value.isEmpty())
             assertTrue(savedHardLink.exists())
             assertArrayEquals(receivedBytes, savedHardLink.readBytes())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun consumedTapStaysHiddenBeforeDeletionRunsAndWhileItsFileStillExists() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val ioGate = StandardTestDispatcher()
+        try {
+            val store = createDataStore(scope)
+            val root = tempFolder.newFolder("consume-gate")
+            val auth = GoogleAuthRepository(store, scope = scope)
+            val uid = auth.signInDemoOffline().getOrThrow().uid
+            val messages = CloudMessageRepository(
+                dataStore = store,
+                rootDir = root,
+                authRepository = auth,
+                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { uid }),
+                groupsProvider = { emptyList() },
+                ioDispatcher = ioGate,
+                scope = scope,
+            )
+            val photo = MediaStoragePaths.nextInboxFile(root, uid, CaptureMediaType.PHOTO)
+            createJpeg(photo)
+            val tap = messages.loadLocalInbox(uid).single()
+            assertEquals(listOf(tap.id), messages.inboxTaps.value.map { it.id })
+
+            // Not a runBlocking child, so a failed assertion cancels it with the scope instead of hanging.
+            val consume = scope.async(start = CoroutineStart.UNDISPATCHED) { messages.consumeLocalTap(tap.id) }
+            // The IO block is parked on the gate, so nothing has been deleted yet, but the tap is
+            // already gone from the published inbox the next playback session collects.
+            assertFalse(consume.isCompleted)
+            assertTrue(photo.exists())
+            assertTrue(messages.inboxTaps.value.none { it.id == tap.id })
+            // Reloading from disk while the consumed file still exists keeps the tap hidden.
+            assertTrue(messages.loadLocalInbox(uid).isEmpty())
+            assertTrue(messages.inboxTaps.value.isEmpty())
+
+            ioGate.scheduler.advanceUntilIdle()
+            assertTrue(withTimeout(5_000) { consume.await() }.isSuccess)
+            assertFalse(photo.exists())
+            assertTrue(messages.loadLocalInbox(uid).isEmpty())
         } finally {
             scope.cancel()
         }
@@ -1651,6 +1698,82 @@ class CloudSyncAndFlushTest {
             scanStarted.await()
             releaseScan.complete(Unit)
             assertEquals(List(24) { InboxSyncOutcome.NO_DATA }, waiting.map { it.await() })
+            assertEquals(1, scanCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun inboxCoordinatorCompletesWaitersWhenWorkerIsCancelledWhileMutexIsContended() = runBlocking {
+        val workerDispatcher = StandardTestDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
+        try {
+            val coordinator = InboxRefreshCoordinator(scope)
+            val mutex = InboxRefreshCoordinator::class.java.getDeclaredField("mutex")
+                .apply { isAccessible = true }
+                .get(coordinator) as Mutex
+            val scanCount = AtomicInteger(0)
+            val waiter = async(start = CoroutineStart.UNDISPATCHED) {
+                coordinator.requestResult(accountUid = "bob", triggeredByPush = false) {
+                    scanCount.incrementAndGet()
+                    awaitCancellation()
+                }
+            }
+            workerDispatcher.scheduler.runCurrent()
+            assertEquals(1, scanCount.get())
+
+            // Another coroutine holds the coordinator lock when the worker is cancelled, so every
+            // cleanup lock acquisition must suspend instead of taking the uncontended fast path.
+            mutex.lock()
+            scope.coroutineContext[Job]!!.children.single().cancel()
+            workerDispatcher.scheduler.runCurrent()
+            assertFalse(waiter.isCompleted)
+            mutex.unlock()
+            workerDispatcher.scheduler.runCurrent()
+
+            val result = withTimeout(5_000) { waiter.await() }
+            assertEquals(InboxSyncOutcome.FAILED, result.outcome)
+
+            val fresh = async(start = CoroutineStart.UNDISPATCHED) {
+                coordinator.requestResult(accountUid = "bob", triggeredByPush = false) {
+                    scanCount.incrementAndGet()
+                    InboxSyncResult(InboxSyncOutcome.NO_DATA)
+                }
+            }
+            workerDispatcher.scheduler.advanceUntilIdle()
+            assertEquals(InboxSyncOutcome.NO_DATA, withTimeout(5_000) { fresh.await() }.outcome)
+            assertEquals(2, scanCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cancelledInboxWorkerStopsInsteadOfRunningCoalescedRefreshPasses() = runBlocking {
+        val workerDispatcher = StandardTestDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
+        try {
+            val coordinator = InboxRefreshCoordinator(scope)
+            val scanCount = AtomicInteger(0)
+            val first = async(start = CoroutineStart.UNDISPATCHED) {
+                coordinator.requestResult(accountUid = "bob", triggeredByPush = false) {
+                    scanCount.incrementAndGet()
+                    awaitCancellation()
+                }
+            }
+            workerDispatcher.scheduler.runCurrent()
+            // A push arrives mid-scan and marks the active request for one more pass.
+            val push = async(start = CoroutineStart.UNDISPATCHED) {
+                coordinator.requestResult(accountUid = "bob", triggeredByPush = true) {
+                    error("coalesced push must reuse the active worker")
+                }
+            }
+            scope.coroutineContext[Job]!!.children.single().cancel()
+            workerDispatcher.scheduler.advanceUntilIdle()
+
+            assertEquals(InboxSyncOutcome.FAILED, withTimeout(5_000) { first.await() }.outcome)
+            assertEquals(InboxSyncOutcome.FAILED, withTimeout(5_000) { push.await() }.outcome)
             assertEquals(1, scanCount.get())
         } finally {
             scope.cancel()
