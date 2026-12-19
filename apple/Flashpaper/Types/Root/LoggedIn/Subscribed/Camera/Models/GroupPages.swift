@@ -39,6 +39,24 @@ final class GroupPages {
         changes.send(())
     }
 
+    /// Renames tiles in `account`'s saved order (#85 C0123). A tile already saved under its new id
+    /// keeps its place and the old entry is dropped; running it again changes nothing.
+    func renameTiles(_ renames: [String: String], account: String) {
+        guard let ids = defaults.array(forKey: orderKey(account)) as? [[String]] else { return }
+        let present = Set(ids.compactMap { $0.count > 2 ? $0[2] : nil })
+        var seen = Set<[String]>()
+        let updated = ids.compactMap { saved -> [String]? in
+            guard saved.count > 2, let target = renames[saved[2]] else { return saved }
+            if present.contains(target) { return nil }
+            var renamed = saved
+            renamed[2] = target
+            return renamed
+        }.filter { seen.insert($0).inserted }
+        guard updated != ids else { return }
+        defaults.set(updated, forKey: orderKey(account))
+        changes.send(())
+    }
+
     func ordered(_ input: [CKRecord], account: String?, legacyAccount: String? = nil) -> [CKRecord] {
         let records = Self.uniqueRecords(input)
         guard let account else { return records }

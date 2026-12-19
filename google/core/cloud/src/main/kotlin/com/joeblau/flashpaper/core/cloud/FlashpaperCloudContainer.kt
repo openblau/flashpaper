@@ -146,7 +146,9 @@ class FlashpaperCloudContainer(
             messageRepositoryRef?.syncInbox(silent = true, triggeredByPush = false)
         },
         scope = scope,
-    )
+    ).also {
+        wireCameraTileRenames(peerPush, sensorPreferencesStore, it)
+    }
 
     val userRepository: CloudUserRepository = CloudUserRepository(
         authRepository = authRepository,

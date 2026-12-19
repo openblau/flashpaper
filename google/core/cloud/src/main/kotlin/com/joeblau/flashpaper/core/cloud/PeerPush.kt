@@ -585,6 +585,7 @@ class PeerPush internal constructor(
         }
         changes.apply()
         val existingRows = rows(localKey)
+        uid()?.let { user -> journalCameraTileRenames(user, phoneTileRenames(existingRows, oldId, newId)) }
         val updated = existingRows.map { row ->
             if (row.peer == oldId) {
                 val migrated = row.copy(peer = newId)
@@ -603,6 +604,50 @@ class PeerPush internal constructor(
             media.migrateChannel(PeerChannel(localKey, oldPeer), PeerChannel(localKey, newPeer))
             migratePendingMediaRoute(user = requireNotNull(uid()), old = PeerChannel(localKey, oldPeer).incoming,
                 new = PeerChannel(localKey, newPeer).incoming)
+        }
+    }
+
+    private val cameraTileRenameListeners = java.util.concurrent.CopyOnWriteArrayList<CameraTileRenameListener>()
+    private val cameraTileRenameLock = Mutex()
+
+    /** Registers a layer whose saved state is keyed by camera tile id (#85 C0123). */
+    fun addCameraTileRenameListener(listener: CameraTileRenameListener) {
+        cameraTileRenameListeners += listener
+    }
+
+    private fun cameraTileRenameSlot(user: String) = "tiles.renamed.$user"
+
+    private fun pendingCameraTileRenames(user: String): Map<String, String> =
+        prefs.getString(cameraTileRenameSlot(user), null)
+            ?.let { runCatching { Json.decodeFromString<Map<String, String>>(it) }.getOrNull() }
+            .orEmpty()
+
+    /** Durably records tile renames before the rows move, so a crash cannot orphan saved state. */
+    private fun journalCameraTileRenames(user: String, renames: Map<String, String>) {
+        if (renames.isEmpty()) return
+        synchronized(cameraTileRenameListeners) {
+            val merged = mergeTileRenames(pendingCameraTileRenames(user), renames)
+            prefs.edit().putString(cameraTileRenameSlot(user), Json.encodeToString(merged)).commit()
+        }
+    }
+
+    /**
+     * Hands journaled tile renames to every listener, then clears the entries they applied.
+     * Runs after a remote key rotation and on every [refresh], so a failed or interrupted pass is retried.
+     */
+    internal suspend fun applyPendingCameraTileRenames(user: String? = uid()) {
+        if (user == null || cameraTileRenameListeners.isEmpty()) return
+        cameraTileRenameLock.withLock {
+            val renames = pendingCameraTileRenames(user)
+            if (renames.isEmpty()) return
+            for (listener in cameraTileRenameListeners) listener.renameCameraTiles(user, renames)
+            synchronized(cameraTileRenameListeners) {
+                val remaining = pendingCameraTileRenames(user).filter { (old, new) -> renames[old] != new }
+                val changes = prefs.edit()
+                if (remaining.isEmpty()) changes.remove(cameraTileRenameSlot(user))
+                else changes.putString(cameraTileRenameSlot(user), Json.encodeToString(remaining))
+                changes.commit()
+            }
         }
     }
 
@@ -991,6 +1036,7 @@ class PeerPush internal constructor(
         membershipsCache = null
         groupChanges.update { it + 1 }
         media.refresh()
+        runCatching { applyPendingCameraTileRenames() }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
         var rateLimited = false
         registration.withLock {
             runCatching { retryPendingRevocations() }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
@@ -1930,6 +1976,7 @@ class PeerPush internal constructor(
                     if (uid() != user) return result()
                     if (!recordReplayId(rotate.id.toString(), history, now)) return result()
                     migrateRemotePeer(oldPeer = peer, newPeer = rotate.newPublicKey, localKey = key)
+                    followUps.add { applyPendingCameraTileRenames(user) }
                     if (runCatching { PeerChannel(key, rotate.newPublicKey) }.isSuccess) {
                         savePendingHandoff(key, peer, rotate.newPublicKey, rotate.id)
                         val fcmToken = CloudPushBridge.latestFcmToken

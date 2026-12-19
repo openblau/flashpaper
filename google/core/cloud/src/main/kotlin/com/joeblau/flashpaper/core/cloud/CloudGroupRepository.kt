@@ -529,6 +529,29 @@ class CloudGroupRepository(
     }
 
     /**
+     * Renames camera tile ids in [uid]'s saved group order (#85 C0123). An id already saved under
+     * its new name keeps its place and the old entry is dropped; running it again changes nothing.
+     */
+    internal suspend fun renameGroupOrderIds(uid: String, renames: Map<String, String>) {
+        if (renames.isEmpty()) return
+        withContext(ioDispatcher) {
+            serializeAccount(uid) {
+                groupsMutex.withLock {
+                    var renamed: List<String>? = null
+                    dataStore.edit { prefs ->
+                        val raw = prefs[groupOrderKey(uid)] ?: return@edit
+                        val saved = runCatching { json.decodeFromString(orderSerializer, raw) }.getOrNull() ?: return@edit
+                        val updated = renameGroupOrder(saved, renames)
+                        if (updated != saved) prefs[groupOrderKey(uid)] = json.encodeToString(orderSerializer, updated)
+                        renamed = updated
+                    }
+                    if (loadedAccountUid == uid) renamed?.let { _groupOrderIds.value = it }
+                }
+            }
+        }
+    }
+
+    /**
      * Strictly non-mutating share-sheet URL lookup mirroring Apple's `CKContainer.invitationURL(for:)`.
      * Preparing a share sheet must never modify who can access a group.
      */

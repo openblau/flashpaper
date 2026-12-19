@@ -278,6 +278,24 @@ struct GroupCapturePreferences {
         return prefix + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
     }
 
+    /// The key a phone tile's choices use: its `displayRecord` id is `cameraID` in the default zone.
+    static func phoneTileKey(account: String, cameraID: String) -> String {
+        key(account: account, group: CKRecord.ID(recordName: cameraID))
+    }
+
+    /// Moves `account`'s phone tile choices from old camera ids to new ones (#85 C0123), e.g. after a
+    /// remote peer's key rotation. A choice already saved under the new id wins; the old key is
+    /// always removed, so running it again changes nothing.
+    func renamePhoneTiles(_ renames: [String: String], account: String) {
+        for (old, new) in renames where old != new {
+            let oldKey = Self.phoneTileKey(account: account, cameraID: old)
+            guard let value = defaults.object(forKey: oldKey) else { continue }
+            let newKey = Self.phoneTileKey(account: account, cameraID: new)
+            if defaults.object(forKey: newKey) == nil { defaults.set(value, forKey: newKey) }
+            defaults.removeObject(forKey: oldKey)
+        }
+    }
+
     subscript(_ setting: Setting, _ key: String) -> Bool {
         get {
             let choices = defaults.integer(forKey: key)
