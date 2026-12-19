@@ -3,6 +3,7 @@ package com.joeblau.flashpaper.feature.groups
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.database.Cursor
 import android.provider.ContactsContract
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -334,7 +335,7 @@ class ContactSearchViewModel(
         _uiState.update { it.copy(isPreparingInvite = true, errorMessage = null) }
         viewModelScope.launch {
             try {
-                val url = canonicalGroupInviteUrl(createInviteLink(targetGroup), canonicalPhoneLink)
+                val url = validatedGroupInviteUrl(createInviteLink(targetGroup), canonicalPhoneLink)
                     ?: error("The invitation could not be validated.")
                 onInviteReady(targetGroup.name.ifBlank { "Flashpaper Group" }, url)
             } catch (cancelled: CancellationException) {
@@ -1059,7 +1060,6 @@ fun FloatingCryingEmptyView(
 }
 
 private fun loadAndroidContacts(context: Context): List<DeviceContact> = runCatching {
-    val result = LinkedHashMap<String, DeviceContact>()
     val projection = arrayOf(
         ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
         ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY,
@@ -1072,27 +1072,34 @@ private fun loadAndroidContacts(context: Context): List<DeviceContact> = runCatc
         null,
         null,
         "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY} ASC",
-    )?.use { cursor ->
-        val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
-        val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY)
-        val phoneIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-        val photoIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
-
-        while (cursor.moveToNext()) {
-            val id = if (idIdx >= 0) cursor.getString(idIdx) else null
-            val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim() else null
-            if (id.isNullOrBlank() || name.isNullOrBlank()) continue
-            if (id in result) continue
-
-            val number = if (phoneIdx >= 0) cursor.getString(phoneIdx)?.trim()?.ifEmpty { null } else null
-            val photoUri = if (photoIdx >= 0) cursor.getString(photoIdx)?.trim()?.ifEmpty { null } else null
-            result[id] = DeviceContact(
-                id = id,
-                displayName = name,
-                detail = number,
-                photoUri = photoUri,
-            )
-        }
-    }
-    result.values.toList()
+    )?.use(::readDeviceContacts).orEmpty()
 }.getOrDefault(emptyList())
+
+/**
+ * Reads every phone row (no result cap) into one [DeviceContact] per contact ID, keeping the first
+ * row for each contact. Expects the Phone projection used by [loadAndroidContacts].
+ */
+internal fun readDeviceContacts(cursor: Cursor): List<DeviceContact> {
+    val result = LinkedHashMap<String, DeviceContact>()
+    val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
+    val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY)
+    val phoneIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+    val photoIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
+
+    while (cursor.moveToNext()) {
+        val id = if (idIdx >= 0) cursor.getString(idIdx) else null
+        val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim() else null
+        if (id.isNullOrBlank() || name.isNullOrBlank()) continue
+        if (id in result) continue
+
+        val number = if (phoneIdx >= 0) cursor.getString(phoneIdx)?.trim()?.ifEmpty { null } else null
+        val photoUri = if (photoIdx >= 0) cursor.getString(photoIdx)?.trim()?.ifEmpty { null } else null
+        result[id] = DeviceContact(
+            id = id,
+            displayName = name,
+            detail = number,
+            photoUri = photoUri,
+        )
+    }
+    return result.values.toList()
+}

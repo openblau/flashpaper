@@ -203,11 +203,142 @@ class ProximityPairingViewModelTest {
         }
     }
 
+    @Test
+    fun linkJoinStaysVisibleWithNearbyDeniedAndRetryResendsTheJoin() = runTest(dispatcher) {
+        val fixture = Fixture(ByteArray(32) { 1 })
+        try {
+            fixture.viewModel.updateNearbyAccess(false)
+            advanceUntilIdle()
+            assertTrue(fixture.deviceFactory.devices.isEmpty())
+
+            assertTrue(fixture.viewModel.acceptScannedInvite(FakePeerNotifications.LINK))
+            advanceUntilIdle()
+            assertEquals(listOf(FakePeerNotifications.CANONICAL), fixture.phones.linkJoins)
+            val paired = fixture.viewModel.phone.value as PhonePairingState.Paired
+            assertEquals(PhoneMembership.State.JOINING, paired.membership?.state)
+
+            val shown = fixture.presentation(nearbyDenied = true)
+            assertEquals("Weekend", shown.title)
+            assertEquals(PairingPrimaryAction.JOIN_GROUP, shown.primaryAction)
+            assertEquals("Retry", shown.primaryActionLabel)
+
+            fixture.phones.joinFailure = IllegalStateException("offline")
+            fixture.viewModel.joinGroup()
+            advanceUntilIdle()
+            assertEquals(listOf(fixture.phones.row), fixture.phones.joins)
+            val failed = fixture.viewModel.phone.value as PhonePairingState.Paired
+            assertTrue(failed.failed)
+            assertTrue(fixture.presentation(nearbyDenied = true).subtitle.contains("try again"))
+
+            fixture.phones.joinFailure = null
+            fixture.viewModel.joinGroup()
+            advanceUntilIdle()
+            assertEquals(2, fixture.phones.joins.size)
+            assertFalse((fixture.viewModel.phone.value as PhonePairingState.Paired).failed)
+        } finally {
+            fixture.close()
+            advanceUntilIdle()
+        }
+    }
+
+    @Test
+    fun exchangingLinkJoinIsShownInsteadOfNearbyOffPrompt() {
+        val shown = ProximityPairingPresenter.screen(
+            phone = PhonePairingState.Exchanging,
+            snapshot = com.joeblau.flashpaper.core.pairing.PairingUiSnapshot(
+                mode = com.joeblau.flashpaper.core.pairing.PairingMode.JOIN,
+                state = PairingState.IDLE,
+            ),
+            selectedMode = com.joeblau.flashpaper.core.pairing.PairingMode.JOIN,
+            hasSelectedGroup = false,
+            hasAvailableGroups = false,
+            nearbyDenied = true,
+        )
+        assertTrue(shown.showSpinner)
+        assertFalse(shown.primaryAction == PairingPrimaryAction.OPEN_SETTINGS)
+
+        val idle = ProximityPairingPresenter.screen(
+            phone = PhonePairingState.Discovering,
+            snapshot = com.joeblau.flashpaper.core.pairing.PairingUiSnapshot(
+                mode = com.joeblau.flashpaper.core.pairing.PairingMode.JOIN,
+                state = PairingState.IDLE,
+            ),
+            selectedMode = com.joeblau.flashpaper.core.pairing.PairingMode.JOIN,
+            hasSelectedGroup = false,
+            hasAvailableGroups = false,
+            nearbyDenied = true,
+        )
+        assertEquals(PairingPrimaryAction.OPEN_SETTINGS, idle.primaryAction)
+    }
+
+    @Test
+    fun unusableLinkInvitationFailsWithFreshInvitationGuidance() = runTest(dispatcher) {
+        val fixture = Fixture(ByteArray(32) { 1 })
+        try {
+            fixture.viewModel.updateNearbyAccess(true)
+            advanceUntilIdle()
+            fixture.phones.linkFailure = IllegalArgumentException("expired")
+
+            assertTrue(fixture.viewModel.acceptScannedInvite(FakePeerNotifications.LINK))
+            advanceUntilIdle()
+            val failed = fixture.viewModel.phone.value as PhonePairingState.Failed
+            assertTrue(failed.reason.contains("new invitation"))
+            val shown = fixture.presentation(nearbyDenied = true)
+            assertEquals(PairingPrimaryAction.RETRY, shown.primaryAction)
+            assertTrue(shown.subtitle.contains("new invitation"))
+        } finally {
+            fixture.close()
+            advanceUntilIdle()
+        }
+    }
+
+    @Test
+    fun phonePairingPreparationFailuresBecomeActionableErrors() = runTest(dispatcher) {
+        val group = FlashGroup("g1", "Weekend", "me", isOwned = true)
+        suspend fun failure(phones: FakePeerNotifications, key: ByteArray?): String {
+            val error = runCatching {
+                preparePhonePairing(phones, FakePkiRepository(key), group)
+            }.exceptionOrNull()
+            assertTrue("Expected a preparation failure, got $error", error is PhonePairingPreparationException)
+            return error!!.message!!
+        }
+        val valid = ByteArray(32) { 1 }
+
+        assertTrue(failure(FakePeerNotifications().apply { refreshFailure = IllegalStateException() }, valid)
+            .contains("try again"))
+        assertTrue(failure(FakePeerNotifications(), null).contains("Unlock your account"))
+        assertTrue(failure(FakePeerNotifications(), ByteArray(32)).contains("Unlock your account"))
+        assertTrue(failure(FakePeerNotifications().apply { createFailure = IllegalStateException() }, valid)
+            .contains("try again"))
+        assertTrue(failure(FakePeerNotifications().apply { created = "https://evil.example/#token" }, valid)
+            .contains("could not be validated"))
+
+        val fixture = Fixture(valid)
+        try {
+            fixture.phones.refreshFailure = IllegalStateException("offline")
+            fixture.viewModel.updateNearbyAccess(true)
+            advanceUntilIdle()
+            val failed = fixture.viewModel.phone.value as PhonePairingState.Failed
+            assertTrue(failed.reason.contains("try again"))
+            assertTrue(fixture.deviceFactory.devices.isEmpty())
+            assertEquals(PairingPrimaryAction.RETRY, ProximityPairingPresenter.phone(failed).primaryAction)
+
+            fixture.phones.refreshFailure = null
+            fixture.viewModel.startActiveMode()
+            advanceUntilIdle()
+            assertEquals(1, fixture.deviceFactory.devices.size)
+        } finally {
+            fixture.close()
+            advanceUntilIdle()
+        }
+    }
+
     private inner class Fixture(key: ByteArray) {
         val pki = FakePkiRepository(key)
         val cloud = FakePairingCloud()
         val deviceFactory = FakeDeviceFactory()
-        val push = FakePeerNotifications()
+        val phones = FakePeerNotifications()
+        val push get() = phones
         private val groupRepository = FakeGroupRepository()
         val coordinator = ProximityPairingCoordinator(
             pairingCloudRepository = cloud,
@@ -221,8 +352,17 @@ class ProximityPairingViewModelTest {
             groupRepository = groupRepository,
             appContext = RuntimeEnvironment.getApplication(),
             pkiRepository = pki,
-            peerNotifications = push,
+            peerNotifications = phones,
             phoneSessionFactory = deviceFactory,
+        )
+
+        fun presentation(nearbyDenied: Boolean) = ProximityPairingPresenter.screen(
+            phone = viewModel.phone.value,
+            snapshot = viewModel.pairingState.value,
+            selectedMode = viewModel.screenState.value.selectedMode,
+            hasSelectedGroup = viewModel.screenState.value.selectedGroup != null,
+            hasAvailableGroups = viewModel.screenState.value.availableGroups.isNotEmpty(),
+            nearbyDenied = nearbyDenied,
         )
 
         fun close() {
@@ -294,8 +434,24 @@ class ProximityPairingViewModelTest {
     }
 
     private class FakePeerNotifications : PeerNotifications {
+        companion object {
+            const val LINK = "https://flashpaper-app.web.app/join/invite?group=Weekend&admin=Sam#synthetic-token"
+            const val CANONICAL = "https://flashpaper-app.web.app/join/#synthetic-token"
+        }
+
+        val row = PhoneMembership(
+            "group", "Weekend", "owner", false, 7, PhoneMembership.State.JOINING, viaLink = true,
+        )
+        var refreshFailure: Exception? = null
+        var createFailure: Exception? = null
+        var created: String = LINK
+        var linkFailure: Exception? = null
+        var joinFailure: Exception? = null
+        val linkJoins = mutableListOf<String>()
+        val joins = mutableListOf<PhoneMembership>()
+
         override val groupChanges: StateFlow<Long> = MutableStateFlow(0L)
-        val joinedLinks = mutableListOf<String>()
+        val joinedLinks get() = linkJoins
         var cancelledJoins = 0
         var joinGate: CompletableDeferred<Unit>? = null
         val linkMembership = PhoneMembership(
@@ -307,22 +463,33 @@ class ProximityPairingViewModelTest {
             PhoneMembership.State.JOINING,
             viaLink = true,
         )
+        private val joinedMemberships = mutableListOf<PhoneMembership>()
 
-        override fun canonicalPhoneLink(text: String): String? = text.takeIf { it == SYNTHETIC_PHONE_LINK }
+        override suspend fun memberships(): List<PhoneMembership> = joinedMemberships.distinct()
+        override suspend fun createPhoneLink(group: FlashGroup): String {
+            createFailure?.let { throw it }
+            return created
+        }
+
+        override fun canonicalPhoneLink(text: String): String? = when (text) {
+            SYNTHETIC_PHONE_LINK -> text
+            LINK, CANONICAL -> CANONICAL
+            else -> null
+        }
 
         override suspend fun joinPhoneLink(text: String): PhoneMembership {
-            joinedLinks += text
+            linkFailure?.let { throw it }
+            linkJoins += text
             try {
                 joinGate?.await()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 cancelledJoins += 1
                 throw cancelled
             }
-            linkJoined = true
-            return linkMembership
+            val joined = if (text == SYNTHETIC_PHONE_LINK) linkMembership else row
+            joinedMemberships += joined
+            return joined
         }
-        private var linkJoined = false
-        override suspend fun memberships(): List<PhoneMembership> = listOfNotNull(linkMembership.takeIf { linkJoined })
         override suspend fun invitePhone(group: FlashGroup, peer: String) = Unit
         override suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray): NearbyPairingOffer =
             error("Unexpected offer")
@@ -330,14 +497,19 @@ class ProximityPairingViewModelTest {
         override suspend fun receiveOffer(bytes: ByteArray, peer: ByteArray): PhoneMembership =
             error("Unexpected offer")
 
-        override suspend fun joinGroup(membership: PhoneMembership) = Unit
+        override suspend fun joinGroup(membership: PhoneMembership) {
+            joins += membership
+            joinFailure?.let { throw it }
+        }
         override suspend fun endMembership(membership: PhoneMembership) = Unit
         override suspend fun tapGroup(membership: PhoneMembership) = Unit
         override suspend fun contacts(): PairedContacts = PairedContacts()
         override suspend fun saveList(name: String, selection: Set<String>) = Unit
         override suspend fun renamePhone(id: String, name: String) = Unit
         override suspend fun unpair(id: String) = Unit
-        override suspend fun refresh() = Unit
+        override suspend fun refresh() {
+            refreshFailure?.let { throw it }
+        }
         override suspend fun sendTap(peer: ByteArray) = Unit
     }
 

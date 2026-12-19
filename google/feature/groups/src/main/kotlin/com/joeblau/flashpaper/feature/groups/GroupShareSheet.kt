@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -53,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
@@ -67,6 +71,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -94,6 +99,15 @@ internal fun canonicalGroupInviteUrl(
     rawUrl: String,
     canonicalPhoneLink: ((String) -> String?)? = null,
 ): String? = canonicalPhoneLink?.invoke(rawUrl) ?: PairingQrCodec.parseScannedPayload(rawUrl)
+
+/**
+ * Validates a newly created invitation and returns it unchanged, so the group and admin
+ * preview labels on direct phone links survive Copy and Share. Canonicalization is only a gate.
+ */
+internal fun validatedGroupInviteUrl(
+    rawUrl: String,
+    canonicalPhoneLink: ((String) -> String?)? = null,
+): String? = rawUrl.takeIf { canonicalGroupInviteUrl(it, canonicalPhoneLink) != null }
 
 object GroupShareLinkFormatter {
 
@@ -165,6 +179,11 @@ fun GroupShareSheet(
             if (!busy.value) {
                 haptics?.play(HapticCue.CANCEL)
                 onDismiss()
+            } else {
+                // Material may already have animated the sheet away (e.g. its own API 33+ back
+                // callback ignores confirmValueChange). Bring it back rather than leaving an
+                // invisible dialog window that swallows touches.
+                scope.launch { sheetState.show() }
             }
         },
         sheetState = sheetState,
@@ -183,6 +202,25 @@ fun GroupShareSheet(
             onDeletedGroup = { target -> hideAndThen { onDeletedGroup(target) } },
             onLeftGroup = { target -> hideAndThen { onLeftGroup(target) } },
         )
+    }
+}
+
+/**
+ * Swallows Back while [enabled]. Inside a Material3 ModalBottomSheet on API 33+, the sheet's own
+ * OnBackInvokedCallback is registered after the dialog's OnBackPressedDispatcher, so a plain
+ * BackHandler never sees Back there; an overlay-priority callback runs before both.
+ */
+@Composable
+internal fun BlockBackWhile(enabled: Boolean) {
+    BackHandler(enabled = enabled) { }
+    if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val dispatcher = view.findOnBackInvokedDispatcher()
+            val callback = OnBackInvokedCallback { }
+            dispatcher?.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback)
+            onDispose { dispatcher?.unregisterOnBackInvokedCallback(callback) }
+        }
     }
 }
 
@@ -215,7 +253,7 @@ fun GroupShareSheetContent(
     var removing by remember(group.id) { mutableStateOf<GroupParticipant?>(null) }
     var feedback by remember(group.id) { mutableStateOf<String?>(null) }
 
-    BackHandler(enabled = isMutating) { }
+    BlockBackWhile(isMutating)
 
     if (phones != null) {
         val revision by phones.groupChanges.collectAsStateWithLifecycle()
@@ -529,6 +567,8 @@ fun GroupShareSheetContent(
                                 val result = leaveGroupFromSheet(groupRepository, group.id)
                                 haptics?.confirm(result.isSuccess)
                                 result.onSuccess {
+                                    // Clear busy first so the sheet is allowed to close before the callback runs.
+                                    isMutating = false
                                     onLeftGroup(group)
                                 }.onFailure { err ->
                                     actionError = err.localizedMessage ?: "Couldn't leave group."
@@ -575,6 +615,8 @@ fun GroupShareSheetContent(
                         val result = deleteGroupFromSheet(groupRepository, group.id)
                         haptics?.confirm(result.isSuccess)
                         result.onSuccess {
+                            // Clear busy first so the sheet is allowed to close before the callback runs.
+                            isMutating = false
                             onDeletedGroup(group)
                         }.onFailure { err ->
                             actionError = err.localizedMessage ?: "Couldn't delete group."
@@ -769,7 +811,7 @@ internal fun GroupInviteLink(
                 scope.launch {
                     try {
                         val createdUrl = createInviteLink(group)
-                        invitation = canonicalGroupInviteUrl(createdUrl, canonicalPhoneLink)
+                        invitation = validatedGroupInviteUrl(createdUrl, canonicalPhoneLink)
                             ?: error("The invitation could not be validated.")
                     } catch (cancelled: CancellationException) {
                         throw cancelled
