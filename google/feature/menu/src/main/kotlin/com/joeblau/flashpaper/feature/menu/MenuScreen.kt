@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.haptics.confirm
 import com.joeblau.flashpaper.core.model.AppPreferencesRepository
@@ -167,6 +168,9 @@ enum class AutoFlushPolicy(
         flushWindow = MessageFlushWindow.ONE_YEAR,
     ),
 }
+
+internal fun profileAvatarCacheKey(user: FlashUser): String =
+    "${user.uid}:${user.updatedAtEpochMs}:${user.localAvatarPath.orEmpty()}:${user.avatarUrl.orEmpty()}"
 
 /**
  * Pure invitation message builder mirroring `apple/Flashpaper/Types/World/CloudKit/GroupInvitation.swift`.
@@ -1513,10 +1517,12 @@ private fun ProfileHeaderRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val context = LocalContext.current
         val avatarModel: Any? by produceState<Any?>(
             initialValue = user?.avatarUrl?.takeIf { it.isNotBlank() },
             user?.localAvatarPath,
             user?.avatarUrl,
+            user?.updatedAtEpochMs,
         ) {
             value = withContext(Dispatchers.IO) {
                 val localFile = user?.localAvatarPath?.takeIf { it.isNotBlank() }?.let(::File)
@@ -1525,6 +1531,17 @@ private fun ProfileHeaderRow(
                     !user?.avatarUrl.isNullOrBlank() -> user?.avatarUrl
                     else -> null
                 }
+            }
+        }
+
+        val avatarCacheKey = user?.let(::profileAvatarCacheKey)
+        val avatarRequest = remember(context, avatarModel, avatarCacheKey) {
+            avatarModel?.let { model ->
+                ImageRequest.Builder(context)
+                    .data(model)
+                    .memoryCacheKey(avatarCacheKey)
+                    .diskCacheKey(avatarCacheKey)
+                    .build()
             }
         }
 
@@ -1537,9 +1554,9 @@ private fun ProfileHeaderRow(
                 .semantics { contentDescription = "Change profile photo" },
             contentAlignment = Alignment.Center,
         ) {
-            if (avatarModel != null) {
+            if (avatarRequest != null) {
                 AsyncImage(
-                    model = avatarModel,
+                    model = avatarRequest,
                     contentDescription = "Profile avatar",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),

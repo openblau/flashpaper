@@ -11,10 +11,12 @@ import com.joeblau.flashpaper.core.model.SavedTapRepository
 import com.joeblau.flashpaper.core.model.WeatherArea
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -488,6 +490,76 @@ class SavedTapsAndEditModeTest {
     }
 
     @Test
+    fun reloadTaps_staleResultCannotUndoNewerSavedTapChanges() = runTest {
+        val root = tempFolder.newFolder("reload_race")
+        val original = File(root, "0001-original.jpg")
+        val replacement = File(root, "0002-replacement.jpg")
+        val firstLoadGate = CompletableDeferred<Unit>()
+        var backingItems = listOf(original)
+        var loadCount = 0
+        val repo = object : SavedTapRepository {
+            override suspend fun save(source: File): Result<File> = Result.success(source)
+            override suspend fun contains(source: File): Boolean = source in backingItems
+            override suspend fun remove(source: File): Result<Unit> = Result.success(Unit)
+            override suspend fun removeAll(sources: List<File>): Result<Unit> = Result.success(Unit)
+            override suspend fun listItems(): Result<List<File>> {
+                val call = loadCount++
+                if (call == 0) {
+                    val staleSnapshot = backingItems.toList()
+                    firstLoadGate.await()
+                    return Result.success(staleSnapshot)
+                }
+                return Result.success(backingItems.toList())
+            }
+        }
+        val vm = SavedTapsViewModel(repo, RecordingHapticsEngine(), customScope = this)
+
+        val staleReload = vm.reload()
+        testScheduler.runCurrent()
+        backingItems = listOf(replacement)
+        vm.reloadTaps()
+        assertEquals(listOf(replacement), vm.uiState.value.photos)
+
+        firstLoadGate.complete(Unit)
+        staleReload.join()
+
+        assertEquals(listOf(replacement), vm.uiState.value.photos)
+        assertEquals(2, loadCount)
+    }
+
+    @Test
+    fun deleteTaps_cancellationResetsDeletionProgress() = runTest {
+        val target = File(tempFolder.root, "cancel-delete.jpg")
+        val removalStarted = CompletableDeferred<Unit>()
+        val removalGate = CompletableDeferred<Unit>()
+        val repo = object : SavedTapRepository {
+            override suspend fun save(source: File): Result<File> = Result.success(source)
+            override suspend fun contains(source: File): Boolean = true
+            override suspend fun remove(source: File): Result<Unit> = Result.success(Unit)
+            override suspend fun removeAll(sources: List<File>): Result<Unit> {
+                removalStarted.complete(Unit)
+                removalGate.await()
+                return Result.success(Unit)
+            }
+
+            override suspend fun listItems(): Result<List<File>> {
+                yield()
+                return Result.success(listOf(target))
+            }
+        }
+        val vm = SavedTapsViewModel(repo, RecordingHapticsEngine(), customScope = this)
+        vm.reloadTaps()
+
+        val job = launch { vm.deleteTaps(listOf(target)) }
+        removalStarted.await()
+        assertTrue(vm.uiState.value.isDeleting)
+        job.cancelAndJoin()
+
+        assertFalse(vm.uiState.value.isDeleting)
+        assertTrue(vm.uiState.value.isGridInteractionEnabled)
+    }
+
+    @Test
     fun loadFailure_showsLoadErrorStateAndHidesControls() = runTest {
         val failingRepo = object : SavedTapRepository {
             override suspend fun save(source: File): Result<File> = Result.failure(IOException())
@@ -645,6 +717,75 @@ class SavedTapsAndEditModeTest {
         assertEquals(listOf(HapticCue.WARNING, HapticCue.SELECTION), haptics.playedCues)
         assertFalse(store.contains(videoSrc))
         assertTrue(videoSrc.exists())
+    }
+
+    @Test
+    fun pagerSessions_startAtEachRequestedCard() = runTest {
+        val items = listOf(File("0003.jpg"), File("0002.jpg"), File("0001.jpg"))
+        val repo = object : SavedTapRepository {
+            override suspend fun save(source: File): Result<File> = Result.success(source)
+            override suspend fun contains(source: File): Boolean = source in items
+            override suspend fun remove(source: File): Result<Unit> = Result.success(Unit)
+            override suspend fun removeAll(sources: List<File>): Result<Unit> = Result.success(Unit)
+            override suspend fun listItems(): Result<List<File>> = Result.success(items)
+        }
+        val haptics = RecordingHapticsEngine()
+        val vm = SavedTapsViewModel(repo, haptics, customScope = this)
+        vm.reloadTaps()
+
+        vm.onCardClick(items[2])
+        val firstSession = vm.uiState.value.activePager
+        assertNotNull(firstSession)
+        assertEquals(2, firstSession!!.initialIndex)
+        assertEquals(
+            items[2],
+            SavedTapPagerController(
+                items = firstSession.items,
+                initialIndex = firstSession.initialIndex,
+                store = repo,
+                exporter = FakeMediaExporter(),
+                haptics = haptics,
+            ).currentItem,
+        )
+
+        vm.dismissPager(shouldReload = false)
+        vm.onCardClick(items[1])
+        val secondSession = vm.uiState.value.activePager
+        assertNotNull(secondSession)
+        assertEquals(1, secondSession!!.initialIndex)
+        assertEquals(items[1], secondSession.items[secondSession.initialIndex])
+    }
+
+    @Test
+    fun pagerRemoval_updatesTheSameAccountScopedGallery() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val baseDir = tempFolder.newFolder("shared_account_store")
+        val aliceStore = SavedTapStore.forBaseDirectory(baseDir, "alice", dispatcher)
+        val bobStore = SavedTapStore.forBaseDirectory(baseDir, "bob", dispatcher)
+        val sourceDir = tempFolder.newFolder("shared_account_sources")
+        val aliceSource = File(sourceDir, "0002-alice.jpg").apply { writeText("alice") }
+        val bobSource = File(sourceDir, "0001-bob.jpg").apply { writeText("bob") }
+        val savedAlice = aliceStore.save(aliceSource).getOrThrow()
+        bobStore.save(bobSource).getOrThrow()
+        val haptics = RecordingHapticsEngine()
+        val vm = SavedTapsViewModel(aliceStore, haptics, customScope = this)
+        vm.reloadTaps()
+        val pager = SavedTapPagerController(
+            items = vm.uiState.value.visibleItems,
+            initialIndex = 0,
+            store = aliceStore,
+            exporter = FakeMediaExporter(),
+            haptics = haptics,
+        )
+
+        pager.requestRemove(savedAlice)
+        assertEquals(savedAlice, pager.confirmRemove())
+        vm.dismissPager(shouldReload = false)
+        vm.reloadTaps()
+
+        assertTrue(vm.uiState.value.visibleItems.isEmpty())
+        assertEquals(listOf("0001-bob.jpg"), bobStore.listItems().getOrThrow().map { it.name })
+        assertTrue(aliceSource.exists())
     }
 
     // -------------------------------------------------------------------------

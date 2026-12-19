@@ -27,6 +27,12 @@ import com.joeblau.flashpaper.core.sensors.GroupCapturePreferences
 import com.joeblau.flashpaper.core.sensors.SensorAccess
 import com.joeblau.flashpaper.core.sensors.SensorSettingsMetadata
 import com.joeblau.flashpaper.core.sensors.SensorSharingPrompt
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,10 +40,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -583,6 +591,51 @@ class MenuAndSettingsTest {
     }
 
     @Test
+    fun menuController_ownedGroupsFollowRepositoryEmissions() = runTest {
+        val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val groups = FakeGroupRepository()
+            val controller = MenuController(
+                createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
+                appPreferences = FakeAppPreferencesRepository(),
+                userRepository = FakeUserRepository(),
+                groupRepository = groups,
+                messageRepository = FakeMessageRepository(),
+                authRepository = FakeAuthRepository(),
+                scope = controllerScope,
+            )
+            val member = FlashGroup(id = "member", name = "Member", ownerUid = "other", isOwned = false)
+            val owned = FlashGroup(id = "owned", name = "Owned", ownerUid = "u1", isOwned = true)
+
+            groups.setGroups(listOf(member))
+            assertTrue(controller.uiState.value.ownedGroups.isEmpty())
+
+            groups.setGroups(listOf(member, owned))
+            assertEquals(listOf(member, owned), controller.uiState.value.groups)
+            assertEquals(listOf(owned), controller.uiState.value.ownedGroups)
+
+            groups.setGroups(listOf(member))
+            assertTrue(controller.uiState.value.ownedGroups.isEmpty())
+        } finally {
+            controllerScope.cancel()
+        }
+    }
+
+    @Test
+    fun profileAvatarCacheKey_changesWhenPhotoIsReplacedAtTheSamePath() {
+        val original = FlashUser(
+            uid = "u1",
+            displayName = "Alex",
+            localAvatarPath = "/avatars/u1.jpg",
+            updatedAtEpochMs = 100L,
+        )
+        val replaced = original.copy(updatedAtEpochMs = 101L)
+
+        assertNotEquals(profileAvatarCacheKey(original), profileAvatarCacheKey(replaced))
+        assertEquals(profileAvatarCacheKey(replaced), profileAvatarCacheKey(replaced.copy()))
+    }
+
+    @Test
     fun menuController_flushPendingCloudMessagesAndAutoFlushPolicy() = runTest {
         val haptics = RecordingHapticsEngine()
         val messages = FakeMessageRepository(flushResult = Result.success(4))
@@ -753,6 +806,38 @@ class MenuAndSettingsTest {
         assertEquals("", controller.uiState.value.deleteAccountInput)
         assertNull(controller.uiState.value.deleteAccountError)
         assertEquals(2, auth.deleteAccountCount)
+    }
+
+    @Test
+    fun deleteAccountFlow_cancellationResetsProgressAndAllowsRetry() = runTest {
+        val deletionStarted = CompletableDeferred<Unit>()
+        val deletionGate = CompletableDeferred<Unit>()
+        val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
+            appPreferences = FakeAppPreferencesRepository(),
+            userRepository = FakeUserRepository(),
+            groupRepository = FakeGroupRepository(),
+            messageRepository = FakeMessageRepository(),
+            authRepository = FakeAuthRepository(),
+            onDeleteAccount = {
+                deletionStarted.complete(Unit)
+                deletionGate.await()
+                Result.success(Unit)
+            },
+        )
+        controller.requestDeleteAccount()
+        controller.updateDeleteAccountInput("DELETE")
+
+        val job = launch { controller.confirmDeleteAccount() }
+        deletionStarted.await()
+        assertTrue(controller.uiState.value.isDeletingAccount)
+        assertFalse(controller.uiState.value.canConfirmDeleteAccount)
+
+        job.cancelAndJoin()
+
+        assertFalse(controller.uiState.value.isDeletingAccount)
+        assertTrue(controller.uiState.value.canConfirmDeleteAccount)
+        assertTrue(controller.uiState.value.showDeleteAccountConfirm)
     }
 
     private class FakeAppPreferencesRepository : AppPreferencesRepository {
