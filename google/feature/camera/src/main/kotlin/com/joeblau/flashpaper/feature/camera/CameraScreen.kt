@@ -96,6 +96,7 @@ import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.editor.CameraEditorDock
 import com.joeblau.flashpaper.core.editor.CameraEditorToolOrdering
 import com.joeblau.flashpaper.core.editor.CameraInputPanelContainer
+import com.joeblau.flashpaper.core.editor.DEFAULT_DRAWING_REFERENCE_WIDTH_DP
 import com.joeblau.flashpaper.core.editor.DrawingCanvasView
 import com.joeblau.flashpaper.core.editor.TextOverlayCanvas
 import com.joeblau.flashpaper.core.model.CameraEditorTool
@@ -282,6 +283,12 @@ fun CameraScreen(
                             onStrokeCompleted = viewModel::addDrawingStroke,
                             onStrokeStarted = viewModel::onDrawingStrokeStarted,
                             onStrokeCancelled = viewModel::onDrawingStrokeCancelled,
+                            // Same reference width the photo/video/flight export uses, so stroke
+                            // thickness relative to the image matches what was drawn.
+                            referenceWidthDp = cameraEditorReferenceWidthDp(
+                                previewWidthPx = previewRectInRoot.width,
+                                density = density.density,
+                            ),
                         )
 
                         TextOverlayCanvas(
@@ -326,8 +333,10 @@ fun CameraScreen(
             if (!uiState.editState.isEditing) {
                 val previewWidthPx = previewRectInRoot.width.roundToInt().takeIf { it > 0 } ?: 1080
                 val previewHeightPx = previewRectInRoot.height.roundToInt().takeIf { it > 0 } ?: 1920
-                val previewWidthDp = with(density) { previewRectInRoot.width.toDp().value }
-                    .takeIf { it > 0f } ?: 390f
+                val previewWidthDp = cameraEditorReferenceWidthDp(
+                    previewWidthPx = previewRectInRoot.width,
+                    density = density.density,
+                )
 
                 CameraGroupPagerGrid(
                     pages = uiState.groupPages,
@@ -946,6 +955,18 @@ private fun rememberSystemReduceMotion(context: Context): Boolean = remember(con
             1f,
         ) <= 0f
     }.getOrDefault(false)
+}
+
+/**
+ * Width in dp of the Camera preview, used as the editor reference width by BOTH the live
+ * [DrawingCanvasView] and the photo/video/flight watermark export. Sharing one value keeps exported
+ * stroke and caption sizes proportional to what was shown in the preview.
+ */
+internal fun cameraEditorReferenceWidthDp(previewWidthPx: Float, density: Float): Float {
+    if (!previewWidthPx.isFinite() || previewWidthPx <= 0f || !density.isFinite() || density <= 0f) {
+        return DEFAULT_DRAWING_REFERENCE_WIDTH_DP
+    }
+    return previewWidthPx / density
 }
 
 private fun openApplicationDetailsSettings(context: Context) {

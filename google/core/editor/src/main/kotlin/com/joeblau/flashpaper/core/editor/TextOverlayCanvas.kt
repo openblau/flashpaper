@@ -140,6 +140,32 @@ internal fun isCaptionWithinLineLimit(
 ): Boolean = maxLines == Int.MAX_VALUE ||
     (text.count { it == '\n' } < maxLines && renderedLineCount in 1..maxLines)
 
+/**
+ * Whether a caption edit may be applied. An edit within the line limit is always allowed. A caption
+ * that already renders past the limit (for example after the viewport narrowed or the font scale
+ * grew) may still be shortened, as long as the edit removes text and adds no rendered lines or
+ * hard line breaks, so the user is never stuck unable to delete.
+ */
+internal fun isCaptionEditAllowed(
+    proposedText: String,
+    proposedRenderedLineCount: Int,
+    currentText: String,
+    currentRenderedLineCount: () -> Int,
+    maxLines: Int,
+): Boolean {
+    if (isCaptionWithinLineLimit(proposedText, maxLines, proposedRenderedLineCount)) return true
+    if (proposedText.length >= currentText.length) return false
+    if (proposedText.count { it == '\n' } > currentText.count { it == '\n' }) return false
+    return proposedRenderedLineCount in 1..currentRenderedLineCount()
+}
+
+/**
+ * Font padding for exported caption and song badge [StaticLayout]s. The on-screen preview is drawn
+ * by Compose `Text`/`BasicTextField` without a `PlatformTextStyle`, so it uses Compose's default
+ * (`includeFontPadding = false`). Exports must match, or captions render taller and shifted down.
+ */
+internal const val EXPORT_TEXT_INCLUDE_FONT_PADDING: Boolean = false
+
 internal fun captionLineProbe(text: String): String = if (text.endsWith('\n')) "$text " else text
 
 internal fun captionTextWidthBoundsPx(
@@ -408,9 +434,20 @@ fun TextOverlayCanvas(
                                 constraints = Constraints(maxWidth = innerMaxWidthPx),
                             )
                             renderedLineCount = measured.lineCount
-                            if (!isCaptionWithinLineLimit(proposed.text, maxLines, renderedLineCount)) {
-                                return@BasicTextField
-                            }
+                            val allowed = isCaptionEditAllowed(
+                                proposedText = proposed.text,
+                                proposedRenderedLineCount = renderedLineCount,
+                                currentText = textFieldValue.text,
+                                currentRenderedLineCount = {
+                                    textMeasurer.measure(
+                                        text = captionLineProbe(textFieldValue.text),
+                                        style = captionTextStyle,
+                                        constraints = Constraints(maxWidth = innerMaxWidthPx),
+                                    ).lineCount
+                                },
+                                maxLines = maxLines,
+                            )
+                            if (!allowed) return@BasicTextField
                         }
                         textFieldValue = proposed
                         if (textChanged) {
@@ -515,7 +552,7 @@ fun renderTextOntoCanvas(
     val layout = StaticLayout.Builder
         .obtain(clamped.text, 0, clamped.text.length, textPaint, maxTextWidthPx)
         .setAlignment(Layout.Alignment.ALIGN_CENTER)
-        .setIncludePad(true)
+        .setIncludePad(EXPORT_TEXT_INCLUDE_FONT_PADDING)
         .build()
 
     var maxLineWidth = 0f
@@ -532,7 +569,7 @@ fun renderTextOntoCanvas(
         StaticLayout.Builder
             .obtain(clamped.text, 0, clamped.text.length, textPaint, effectiveLayoutWidth)
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
-            .setIncludePad(true)
+            .setIncludePad(EXPORT_TEXT_INCLUDE_FONT_PADDING)
             .build()
     } else {
         layout
@@ -666,7 +703,7 @@ private fun renderSongBadgeOntoCanvas(
         .setAlignment(Layout.Alignment.ALIGN_CENTER)
         .setMaxLines(SongBadgeMetrics.MAX_LINES)
         .setEllipsize(TextUtils.TruncateAt.END)
-        .setIncludePad(true)
+        .setIncludePad(EXPORT_TEXT_INCLUDE_FONT_PADDING)
         .build()
 
     val marginY = SongBadgeMetrics.EDGE_INSET_DP * pxPerDp

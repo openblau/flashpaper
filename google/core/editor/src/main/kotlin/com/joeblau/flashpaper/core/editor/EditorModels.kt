@@ -121,6 +121,15 @@ data class DrawingState(
     val selectedColorArgb: Long = EditorSwatchColors.WHITE,
     val strokeWidthDp: Float = DEFAULT_STROKE_WIDTH_DP,
 ) {
+    /**
+     * True when no stroke could leave visible ink: invalid strokes and eraser strokes never count.
+     *
+     * Known approximation: a pen stroke that a later eraser stroke fully covers still counts as ink.
+     * Strokes are stored as normalized points with widths relative to the canvas width, so whether an
+     * eraser covers a pen stroke depends on the canvas aspect ratio at render time (which changes,
+     * for example, between the compact and expanded Messages preview) and is not knowable here.
+     * Erring towards "not empty" never hides or drops ink that is actually visible.
+     */
     val isEmpty: Boolean
         get() = strokes.none { it.isValid && it.tool != InkBrushTool.ERASER }
 
