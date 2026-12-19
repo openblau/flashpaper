@@ -370,11 +370,11 @@ fun CameraScreen(
                             reduceMotion = reduceMotion,
                         )
                     },
-                    onEndVideoRecording = {
-                        viewModel.stopVideoRecording(cameraController)
+                    onEndVideoRecording = { group ->
+                        viewModel.stopVideoRecording(cameraController, groupId = group.id)
                     },
-                    onVerticalDragZoom = { deltaYDp ->
-                        viewModel.onVideoVerticalDragZoom(cameraController, deltaYDp)
+                    onVerticalDragZoom = { group, deltaYDp ->
+                        viewModel.onVideoVerticalDragZoom(cameraController, deltaYDp, groupId = group.id)
                     },
                     onCreateGroupClick = {
                         if (viewModel.onMenuTapped()) {

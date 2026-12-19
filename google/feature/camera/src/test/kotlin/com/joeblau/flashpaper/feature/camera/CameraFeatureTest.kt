@@ -888,6 +888,62 @@ class CameraFeatureTest {
     }
 
     @Test
+    fun renderingFlightKeepsResourcesUntilOverlayStopsRenderingThenReleasesOnce() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+        val captureFlight: () -> CaptureFlightEvent = {
+            val sendId = env.viewModel.capturePhotoWithCaptureBlock(group = group) { rawFile ->
+                rawFile.writeBytes(byteArrayOf(1, 2, 3))
+                Result.success(rawFile)
+            }
+            runCurrent()
+            val flight = requireNotNull(env.viewModel.uiState.value.activeFlight)
+            assertEquals(sendId, flight.sendId)
+            flight
+        }
+
+        // A new capture displaces a flight the overlay is still drawing: keep its bitmaps.
+        val first = captureFlight()
+        env.viewModel.onFlightRenderingChanged(first, true)
+        val second = captureFlight()
+        assertFalse(first.resourceLease.isReleased)
+        assertFalse(second.resourceLease.isReleased)
+
+        // Cancelling a flight that never started rendering releases it right away.
+        env.viewModel.cancelActiveFlight()
+        assertNull(env.viewModel.uiState.value.activeFlight)
+        assertTrue(second.resourceLease.isReleased)
+        assertFalse(first.resourceLease.isReleased)
+
+        // Cancelling a flight that is rendering defers release to the overlay leaving.
+        val third = captureFlight()
+        env.viewModel.onFlightRenderingChanged(third, true)
+        env.viewModel.cancelActiveFlight()
+        assertNull(env.viewModel.uiState.value.activeFlight)
+        assertFalse(third.resourceLease.isReleased)
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertFalse(first.resourceLease.isReleased)
+        assertFalse(third.resourceLease.isReleased)
+
+        env.viewModel.onFlightRenderingChanged(first, false)
+        env.viewModel.onFlightRenderingChanged(third, false)
+        assertTrue(first.resourceLease.isReleased)
+        assertTrue(third.resourceLease.isReleased)
+
+        // Late cancels after the overlay left are no-ops on the already-released lease.
+        env.viewModel.cancelActiveFlight(first.sendId)
+        env.viewModel.cancelActiveFlight()
+        assertTrue(first.resourceLease.isReleased)
+        assertTrue(third.resourceLease.isReleased)
+        env.viewModel.onCameraForegroundChanged(false)
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS)
+        advanceUntilIdle()
+    }
+
+    @Test
     fun offscreenWatermarkSizingPreservesAspectRatioAndMinimumDimensions() {
         assertEquals(1080 to 1920, CameraViewModel.computeOffscreenWatermarkSize(720, 1280))
         assertEquals(1296 to 1920, CameraViewModel.computeOffscreenWatermarkSize(1080, 1600))
@@ -1061,6 +1117,52 @@ class CameraFeatureTest {
         runCurrent()
         env.viewModel.onCameraForegroundChanged(false)
         assertEquals(1, env.messages.sentCalls.size)
+    }
+
+    @Test
+    fun staleHoldAfterAutoStopCannotZoomOrStopTheNextTilesRecording() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val firstController = FakeVideoCaptureController()
+        val secondController = FakeVideoCaptureController()
+        val groupA = sampleGroup("gA", "Alpha")
+        val groupB = sampleGroup("gB", "Beta")
+        env.viewModel.onCameraForegroundChanged(true)
+        runCurrent()
+
+        try {
+            // Finger A holds tile A; the recording hits the duration cap and finalizes on its own
+            // while finger A is still down.
+            assertTrue(startVideo(env, groupA, firstController))
+            firstController.finalizeSuccess()
+            runCurrent()
+            assertFalse(env.viewModel.uiState.value.isRecordingVideo)
+
+            // Finger B holds tile B and starts the next recording.
+            assertTrue(startVideo(env, groupB, secondController))
+            assertEquals(groupB.id, env.viewModel.uiState.value.recordingGroupId)
+
+            // Finger A's stale hold moves and lifts: it must neither zoom nor stop B's recording.
+            env.viewModel.onVideoVerticalDragZoom(secondController, -20f, groupId = groupA.id)
+            env.viewModel.stopVideoRecording(secondController, groupId = groupA.id)
+            assertTrue(secondController.zoomCommands.isEmpty())
+            assertEquals(0, secondController.stopCalls)
+            assertTrue(env.viewModel.uiState.value.isRecordingVideo)
+            assertEquals(groupB.id, env.viewModel.uiState.value.recordingGroupId)
+
+            // Finger B still drives and ends its own recording.
+            env.viewModel.onVideoVerticalDragZoom(secondController, -20f, groupId = groupB.id)
+            assertEquals(1, secondController.zoomCommands.size)
+            env.viewModel.stopVideoRecording(secondController, groupId = groupB.id)
+            assertEquals(1, secondController.stopCalls)
+            assertFalse(env.viewModel.uiState.value.isRecordingVideo)
+            secondController.finalizeSuccess()
+            advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS)
+            runCurrent()
+            assertEquals(2, env.messages.sentCalls.size)
+        } finally {
+            // Stop the foreground inbox poll so a failed assertion cannot hang runTest.
+            env.viewModel.onCameraForegroundChanged(false)
+        }
     }
 
     // -------------------------------------------------------------------------
