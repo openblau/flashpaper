@@ -55,7 +55,10 @@ class FlashpaperAppContainer(context: Context) {
             .build()
     }
 
-    val haptics: AndroidHapticsEngine = AndroidHapticsEngine(context = appContext)
+    val haptics: AndroidHapticsEngine = AndroidHapticsEngine(
+        context = appContext,
+        initiallyForegroundActive = foregroundState.get(),
+    )
 
     val secretKeyStore: AndroidKeyStoreSecretKeyStore = AndroidKeyStoreSecretKeyStore(context = appContext)
 
@@ -184,6 +187,9 @@ class FlashpaperAppContainer(context: Context) {
                 }
                 spotifyClient.disconnect()
                 sensorPreferencesStore.clearAccount(uid)
+                // #95 (G1_113): per-account app settings and auto-flush policy are removed too.
+                cloud.preferencesRepository.clearAccount(uid)
+                cloud.messageRepository.clearAutoFlushPolicy(uid)
             },
         ).onSuccess {
             bootstrapCoordinator.reset()

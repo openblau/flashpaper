@@ -23,6 +23,7 @@ import com.joeblau.flashpaper.core.pairing.PairingUiSnapshot
 import com.joeblau.flashpaper.core.pairing.PhonePairingState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +33,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -660,6 +662,89 @@ class GroupsAndPairingUiTest {
         assertEquals(listOf("1", "4", "2", "3"), sorted.map { it.uid })
     }
 
+    @Test
+    fun groupSheetSelectionIsRetainedOnlyWhileGroupExists() {
+        val first = sampleGroup(id = "g1", name = "First", isOwned = true)
+        val second = sampleGroup(id = "g2", name = "Second", isOwned = false)
+
+        assertEquals("g1", retainedGroupSheetId("g1", listOf(first, second)))
+        assertNull(retainedGroupSheetId("g1", listOf(second)))
+        assertNull(retainedGroupSheetId(null, listOf(first, second)))
+    }
+
+    @Test
+    fun confirmedMembershipTerminationCompletesAfterSheetScopeCancellation() = runTest(testDispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        var completedOperations = 0
+        val operation = launch {
+            completeMembershipOperation {
+                gate.await()
+                completedOperations += 1
+            }
+        }
+        runCurrent()
+
+        operation.cancel()
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, completedOperations)
+    }
+
+    @Test
+    fun leaveAndDeleteIgnoreRepeatSubmissionsWhileInFlight() = runTest(testDispatcher) {
+        val group = sampleGroup(id = "g1", name = "Crew", isOwned = true)
+        val deleteGate = CompletableDeferred<Unit>()
+        val deleteRepo = FakeGroupRepository(initialGroups = listOf(group), terminationGate = deleteGate)
+        val deleteVm = MyGroupsViewModel(deleteRepo)
+        advanceUntilIdle()
+
+        assertTrue(deleteVm.deleteGroup("g1", "CONFIRM"))
+        assertFalse(deleteVm.deleteGroup("g1", "CONFIRM"))
+        runCurrent()
+        assertEquals(1, deleteRepo.deleteAttempts)
+        assertEquals(setOf("g1"), deleteVm.uiState.value.terminatingGroupIds)
+        deleteGate.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(deleteVm.uiState.value.terminatingGroupIds.isEmpty())
+
+        val memberGroup = sampleGroup(id = "g2", name = "Member", isOwned = false)
+        val leaveGate = CompletableDeferred<Unit>()
+        val leaveRepo = FakeGroupRepository(initialGroups = listOf(memberGroup), terminationGate = leaveGate)
+        val leaveVm = MyGroupsViewModel(leaveRepo)
+        advanceUntilIdle()
+
+        leaveVm.leaveGroup("g2")
+        leaveVm.leaveGroup("g2")
+        runCurrent()
+        assertEquals(1, leaveRepo.leaveAttempts)
+        leaveGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf("g2"), leaveRepo.leftGroupIds)
+    }
+
+    @Test
+    fun rapidMoveOperationsSerializeAgainstLatestPersistedOrder() = runTest(testDispatcher) {
+        val groups = (1..3).map { sampleGroup(id = "g$it", name = "Group $it", isOwned = true) }
+        val saveGate = CompletableDeferred<Unit>()
+        val repo = FakeGroupRepository(initialGroups = groups, saveOrderGate = saveGate)
+        val vm = MyGroupsViewModel(repo)
+        advanceUntilIdle()
+
+        vm.moveGroupDown(0)
+        runCurrent()
+        vm.moveGroupDown(0)
+        runCurrent()
+        assertEquals(1, repo.saveOrderAttempts)
+
+        saveGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(2, repo.saveOrderAttempts)
+        assertEquals(listOf("g2", "g1", "g3"), repo.savedOrdersHistory[0])
+        assertEquals(listOf("g1", "g2", "g3"), repo.savedOrdersHistory[1])
+    }
+
     // -------------------------------------------------------------------------
     // Test Doubles
     // -------------------------------------------------------------------------
@@ -682,6 +767,8 @@ class GroupsAndPairingUiTest {
         initialOrderIds: List<String> = emptyList(),
         private val failDelete: Boolean = false,
         private val fetchGate: CompletableDeferred<Unit>? = null,
+        private val terminationGate: CompletableDeferred<Unit>? = null,
+        private val saveOrderGate: CompletableDeferred<Unit>? = null,
     ) : GroupRepository {
         private val _groups = MutableStateFlow(initialGroups)
         override val groups: StateFlow<List<FlashGroup>> = _groups.asStateFlow()
@@ -696,6 +783,9 @@ class GroupsAndPairingUiTest {
         val savedOrdersHistory = mutableListOf<List<String>>()
         val deletedGroupIds = mutableListOf<String>()
         val leftGroupIds = mutableListOf<String>()
+        var deleteAttempts = 0
+        var leaveAttempts = 0
+        var saveOrderAttempts = 0
 
         override suspend fun fetchAllGroups(): Result<List<FlashGroup>> {
             fetchGate?.await()
@@ -732,6 +822,8 @@ class GroupsAndPairingUiTest {
         }
 
         override suspend fun deleteGroup(groupId: String): Result<Unit> {
+            deleteAttempts += 1
+            terminationGate?.await()
             if (failDelete) return Result.failure(IllegalStateException("Delete failed"))
             deletedGroupIds.add(groupId)
             _groups.value = _groups.value.filterNot { it.id == groupId }
@@ -740,12 +832,16 @@ class GroupsAndPairingUiTest {
 
         override suspend fun removeMember(groupId: String, memberUid: String): Result<Unit> = error("Unexpected removal")
         override suspend fun leaveGroup(groupId: String): Result<Unit> {
+            leaveAttempts += 1
+            terminationGate?.await()
             leftGroupIds.add(groupId)
             _groups.value = _groups.value.filterNot { it.id == groupId }
             return Result.success(Unit)
         }
 
         override suspend fun saveGroupOrder(orderIds: List<String>) {
+            saveOrderAttempts += 1
+            saveOrderGate?.await()
             savedOrdersHistory.add(orderIds)
             _groupOrderIds.value = orderIds
         }

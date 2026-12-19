@@ -85,6 +85,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.design.FlashpaperTheme
 import com.joeblau.flashpaper.core.model.AppPreferencesRepository
+import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.AuthRepository
 import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.HapticCue
@@ -455,7 +456,12 @@ fun OnboardingScreen(
         }
 
         LaunchedEffect(groupCapturePreferencesStore, preferencesRepository) {
-            val storeDecision = groupCapturePreferencesStore?.hasWeatherDecision() ?: false
+            val accountUid = (authRepository.authState.value as? AuthState.SignedIn)?.user?.uid
+            val storeDecision = if (accountUid == null) {
+                false
+            } else {
+                groupCapturePreferencesStore?.hasWeatherDecision(accountUid) ?: false
+            }
             val pauses = preferencesRepository.globalSensorPauses.value
             if (storeDecision || pauses.hasWeatherConsent || pauses.weatherPaused) {
                 weatherDecisionMade = true

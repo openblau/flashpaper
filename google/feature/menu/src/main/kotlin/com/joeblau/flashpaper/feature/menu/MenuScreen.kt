@@ -100,6 +100,7 @@ import com.joeblau.flashpaper.core.music.ProviderBadgeIcon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -261,7 +262,9 @@ class MenuController(
     private val haptics: HapticsEngine? = null,
     private val resolvedMusicProviderFlow: StateFlow<MusicProviderType>? = null,
     initialAutoFlushPolicy: AutoFlushPolicy = AutoFlushPolicy.OFF,
+    private val autoFlushPolicyFlow: StateFlow<AutoFlushPolicy>? = null,
     private val onAutoFlushPolicyChanged: ((AutoFlushPolicy) -> Unit)? = null,
+    private val onManualFlush: (suspend (MessageFlushWindow) -> Result<Int>)? = null,
     private val playStoreInviteUrl: String? = null,
     private val onDeleteAccount: (suspend () -> Result<Unit>)? = null,
     scope: CoroutineScope? = null,
@@ -319,6 +322,13 @@ class MenuController(
                 }
             }
         }
+        if (autoFlushPolicyFlow != null && scope != null) {
+            scope.launch {
+                autoFlushPolicyFlow.collectLatest { policy ->
+                    _uiState.update { it.copy(autoFlushPolicy = policy) }
+                }
+            }
+        }
     }
 
     fun refreshDynamicState() {
@@ -335,6 +345,7 @@ class MenuController(
                 visualizerEnabled = appPreferences.visualizerEnabled.value,
                 musicPreference = pref,
                 resolvedMusicProvider = resolved,
+                autoFlushPolicy = autoFlushPolicyFlow?.value ?: it.autoFlushPolicy,
             )
         }
     }
@@ -459,7 +470,8 @@ class MenuController(
         }
 
         return try {
-            val result = messageRepository.flushUndownloadedMessages(manual = true)
+            val result = onManualFlush?.invoke(window)
+                ?: messageRepository.flushUndownloadedMessages(manual = true)
             result.fold(
                 onSuccess = { deletedCount ->
                     haptics?.confirm(true)
@@ -592,7 +604,9 @@ class MenuController(
         _uiState.update { it.copy(isDeletingAccount = true, deleteAccountError = null) }
 
         return try {
-            val result = (onDeleteAccount ?: authRepository::deleteAccount).invoke()
+            val result = withContext(NonCancellable) {
+                (onDeleteAccount ?: authRepository::deleteAccount).invoke()
+            }
             result.fold(
                 onSuccess = {
                     haptics?.confirm(true)

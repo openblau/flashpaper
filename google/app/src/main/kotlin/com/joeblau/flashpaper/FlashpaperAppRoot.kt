@@ -34,6 +34,7 @@ import com.joeblau.flashpaper.core.camera.FlashCameraController
 import com.joeblau.flashpaper.core.cloud.AutoFlushPolicy as CloudAutoFlushPolicy
 import com.joeblau.flashpaper.core.cloud.DriveAccess
 import com.joeblau.flashpaper.core.cloud.MediaStoragePaths
+import com.joeblau.flashpaper.core.cloud.MessageFlushWindow as CloudMessageFlushWindow
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.FlashGroup
@@ -63,6 +64,7 @@ import com.joeblau.flashpaper.feature.menu.AppPreferencesSensorGlobalSharingStor
 import com.joeblau.flashpaper.feature.menu.AutoFlushPolicy as MenuAutoFlushPolicy
 import com.joeblau.flashpaper.feature.menu.MenuController
 import com.joeblau.flashpaper.feature.menu.MenuScreen
+import com.joeblau.flashpaper.feature.menu.MessageFlushWindow as MenuMessageFlushWindow
 import com.joeblau.flashpaper.feature.menu.MusicSettingsController
 import com.joeblau.flashpaper.feature.menu.MusicSettingsScreen
 import com.joeblau.flashpaper.feature.menu.ResetKeysController
@@ -592,12 +594,18 @@ private fun FlashpaperMenu(
                             initialValue = container.musicCoordinator.state.value.activeProvider,
                         )
                 }
-                val initialAutoFlush = remember(container.cloud.messageRepository) {
-                    container.cloud.messageRepository.autoFlushPolicy.value.toMenuAutoFlushPolicy()
+                val autoFlushPolicyFlow = remember(container.cloud.messageRepository, menuScope) {
+                    container.cloud.messageRepository.autoFlushPolicy
+                        .map { it.toMenuAutoFlushPolicy() }
+                        .stateIn(
+                            scope = menuScope,
+                            started = SharingStarted.Eagerly,
+                            initialValue = container.cloud.messageRepository.autoFlushPolicy.value.toMenuAutoFlushPolicy(),
+                        )
                 }
                 val hostActivity = remember(context) { context.findHostActivity() }
                 val googleWebClientId = remember(context) { resolveGoogleWebClientId(context) }
-                val menuController = remember(container, resolvedMusicProviderFlow, menuScope, hostActivity, googleWebClientId) {
+                val menuController = remember(container, resolvedMusicProviderFlow, autoFlushPolicyFlow, menuScope, hostActivity, googleWebClientId) {
                     MenuController(
                         createInviteLink = container.cloud.peerPush::createPhoneLink,
                         appPreferences = container.cloud.preferencesRepository,
@@ -607,7 +615,8 @@ private fun FlashpaperMenu(
                         authRepository = container.cloud.authRepository,
                         haptics = container.haptics,
                         resolvedMusicProviderFlow = resolvedMusicProviderFlow,
-                        initialAutoFlushPolicy = initialAutoFlush,
+                        initialAutoFlushPolicy = autoFlushPolicyFlow.value,
+                        autoFlushPolicyFlow = autoFlushPolicyFlow,
                         onAutoFlushPolicyChanged = { policy ->
                             menuScope.launch {
                                 container.cloud.messageRepository.setAutoFlushPolicy(
@@ -617,6 +626,11 @@ private fun FlashpaperMenu(
                                     container.cloud.messageRepository.autoFlushExpiredMessagesIfEnabled()
                                 }
                             }
+                        },
+                        onManualFlush = { window ->
+                            container.cloud.messageRepository.flushUndownloadedMessages(
+                                window = window.toCloudMessageFlushWindow(),
+                            ).map { it.deletedCount }
                         },
                         onDeleteAccount = {
                             val reauth: (suspend () -> Result<Unit>)? =
@@ -990,6 +1004,13 @@ private fun permissionsForSensor(setting: SensorSetting): Array<String> = when (
         Manifest.permission.ACCESS_COARSE_LOCATION,
     )
     SensorSetting.LOCK -> emptyArray()
+}
+
+private fun MenuMessageFlushWindow.toCloudMessageFlushWindow(): CloudMessageFlushWindow = when (this) {
+    MenuMessageFlushWindow.ONE_WEEK -> CloudMessageFlushWindow.ONE_WEEK
+    MenuMessageFlushWindow.ONE_MONTH -> CloudMessageFlushWindow.ONE_MONTH
+    MenuMessageFlushWindow.ONE_YEAR -> CloudMessageFlushWindow.ONE_YEAR
+    MenuMessageFlushWindow.ALL -> CloudMessageFlushWindow.ALL
 }
 
 private fun CloudAutoFlushPolicy.toMenuAutoFlushPolicy(): MenuAutoFlushPolicy = when (this) {

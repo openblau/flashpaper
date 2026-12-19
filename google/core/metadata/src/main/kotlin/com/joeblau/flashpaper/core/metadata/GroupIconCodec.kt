@@ -74,8 +74,8 @@ object GroupMemberGridLayout {
     fun initials(displayName: String?): String {
         val parts = displayName?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() }.orEmpty()
         if (parts.isEmpty()) return ""
-        val firstChar = parts.first().first()
-        val lastChar = if (parts.size > 1) parts.last().first() else null
+        val firstChar = String(Character.toChars(parts.first().codePointAt(0)))
+        val lastChar = if (parts.size > 1) String(Character.toChars(parts.last().codePointAt(0))) else null
         return buildString {
             append(firstChar)
             if (lastChar != null) append(lastChar)
@@ -402,8 +402,8 @@ object GroupIconCodec {
                 throw IllegalArgumentException("Corrupt PNG chunk length at offset $pos.")
             }
             val dataLen = length.toInt()
-            val chunkTotal = 12 + dataLen
-            if (pos + chunkTotal > pngBytes.size) {
+            val chunkTotal = 12L + dataLen
+            if (chunkTotal > (pngBytes.size - pos).toLong()) {
                 throw IllegalArgumentException("Truncated PNG chunk at offset $pos.")
             }
 
@@ -412,7 +412,7 @@ object GroupIconCodec {
 
             if (chunkType == "IEND") {
                 out.write(textChunk)
-                out.write(pngBytes, pos, chunkTotal)
+                out.write(pngBytes, pos, chunkTotal.toInt())
                 foundIend = true
                 break
             }
@@ -421,10 +421,10 @@ object GroupIconCodec {
                 extractChunkKeyword(pngBytes, dataStart, dataLen) == keyword
 
             if (!isDuplicateKeyword) {
-                out.write(pngBytes, pos, chunkTotal)
+                out.write(pngBytes, pos, chunkTotal.toInt())
             }
 
-            pos += chunkTotal
+            pos += chunkTotal.toInt()
         }
 
         require(foundIend) { "Input PNG is missing terminating IEND chunk." }
@@ -445,8 +445,8 @@ object GroupIconCodec {
             val length = readUInt32BE(pngBytes, pos)
             if (length < 0L || length > Int.MAX_VALUE.toLong()) return pngBytes
             val dataLen = length.toInt()
-            val chunkTotal = 12 + dataLen
-            if (pos + chunkTotal > pngBytes.size) return pngBytes
+            val chunkTotal = 12L + dataLen
+            if (chunkTotal > (pngBytes.size - pos).toLong()) return pngBytes
 
             val chunkType = String(pngBytes, pos + 4, 4, StandardCharsets.ISO_8859_1)
             val dataStart = pos + 8
@@ -454,13 +454,13 @@ object GroupIconCodec {
             val matchesKeyword = (chunkType == "tEXt" || chunkType == "iTXt" || chunkType == "zTXt") &&
                 extractChunkKeyword(pngBytes, dataStart, dataLen) == keyword
             if (!matchesKeyword) {
-                out.write(pngBytes, pos, chunkTotal)
+                out.write(pngBytes, pos, chunkTotal.toInt())
             }
             if (chunkType == "IEND") {
                 foundIend = true
                 break
             }
-            pos += chunkTotal
+            pos += chunkTotal.toInt()
         }
         return if (foundIend) out.toByteArray() else pngBytes
     }
@@ -478,8 +478,8 @@ object GroupIconCodec {
             val length = readUInt32BE(pngBytes, pos)
             if (length < 0L || length > Int.MAX_VALUE.toLong()) return null
             val dataLen = length.toInt()
-            val chunkTotal = 12 + dataLen
-            if (pos + chunkTotal > pngBytes.size) return null
+            val chunkTotal = 12L + dataLen
+            if (chunkTotal > (pngBytes.size - pos).toLong()) return null
 
             val chunkType = String(pngBytes, pos + 4, 4, StandardCharsets.ISO_8859_1)
             val dataStart = pos + 8
@@ -500,7 +500,7 @@ object GroupIconCodec {
             }
 
             if (chunkType == "IEND") break
-            pos += chunkTotal
+            pos += chunkTotal.toInt()
         }
         return null
     }
@@ -520,8 +520,8 @@ object GroupIconCodec {
             val length = readUInt32BE(pngBytes, pos)
             if (length < 0L || length > Int.MAX_VALUE.toLong()) return false
             val dataLen = length.toInt()
-            val chunkTotal = 12 + dataLen
-            if (pos + chunkTotal > pngBytes.size) return false
+            val chunkTotal = 12L + dataLen
+            if (chunkTotal > (pngBytes.size - pos).toLong()) return false
 
             val chunkType = String(pngBytes, pos + 4, 4, StandardCharsets.ISO_8859_1)
             val storedCrc = readInt32BE(pngBytes, pos + 8 + dataLen)
@@ -534,9 +534,9 @@ object GroupIconCodec {
             }
             if (chunkType == "IEND") {
                 sawIend = true
-                return sawIhdr && dataLen == 0 && (pos + chunkTotal == pngBytes.size)
+                return sawIhdr && dataLen == 0 && (pos.toLong() + chunkTotal == pngBytes.size.toLong())
             }
-            pos += chunkTotal
+            pos += chunkTotal.toInt()
             chunkIndex++
         }
         return sawIhdr && sawIend

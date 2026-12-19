@@ -338,14 +338,18 @@ class FlashMessagesActivity : ComponentActivity() {
                             referenceWidthDp = referenceWidthDp,
                         )
                     }
-                    try {
-                        FlashMediaCompositor.applyWatermark(
-                            context = this@FlashMessagesActivity,
-                            media = rawMedia,
-                            watermarkBitmap = watermarkBitmap,
-                        )
-                    } finally {
-                        watermarkBitmap?.recycle()
+                    if (editorSnapshot.hasAnyEdits && watermarkBitmap == null) {
+                        Result.failure(IllegalArgumentException("Unable to allocate the editor overlay."))
+                    } else {
+                        try {
+                            FlashMediaCompositor.applyWatermark(
+                                context = this@FlashMessagesActivity,
+                                media = rawMedia,
+                                watermarkBitmap = watermarkBitmap,
+                            )
+                        } finally {
+                            watermarkBitmap?.recycle()
+                        }
                     }
                 },
                 deliveryHandler = { payload ->

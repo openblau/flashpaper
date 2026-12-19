@@ -1524,11 +1524,11 @@ class PeerPush internal constructor(
     private fun makeOffer(group: FlashGroup, peer: String, key: AgreementKeyPair, user: String): PhoneMembership {
         val current = requireNotNull(ownedGroup(group.id))
         require(current.isOwned && current.ownerUid == user)
-        val id = UUID.fromString(current.id).toString()
+        val id = canonicalOwnedGroupId(current.id)
         val title = normalizeGroupTitle(current.name)
         val invite = synchronized(this@PeerPush) {
             require(peers(key).any { it.web64() == peer })
-            val prior = rows(key).singleOrNull { it.group == id && it.peer == peer && it.owned }
+            val prior = rows(key).singleOrNull { it.group.equals(id, ignoreCase = true) && it.peer == peer && it.owned }
             if (prior?.state == State.MEMBER) return prior
             val now = System.currentTimeMillis()
             if (prior?.state == State.INVITED && !prior.expired(now)) prior

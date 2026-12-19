@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -70,6 +71,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -96,6 +98,7 @@ import com.joeblau.flashpaper.core.camera.RecordingMeterBar
 import com.joeblau.flashpaper.core.camera.rememberCameraPreviewState
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.editor.CameraEditorDock
+import com.joeblau.flashpaper.core.editor.CameraEditorPanelMetrics
 import com.joeblau.flashpaper.core.editor.CameraEditorToolOrdering
 import com.joeblau.flashpaper.core.editor.DEFAULT_DRAWING_REFERENCE_WIDTH_DP
 import com.joeblau.flashpaper.core.editor.DrawingCanvasView
@@ -181,6 +184,7 @@ fun MessagesCompanionScreen(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
@@ -192,6 +196,7 @@ fun MessagesCompanionScreen(
     val lastViewportWidthDp = remember { floatArrayOf(DEFAULT_DRAWING_REFERENCE_WIDTH_DP) }
     var measuredImeHeightDp by remember { mutableStateOf<Float?>(null) }
     var measuredImeWidthDp by remember { mutableStateOf<Float?>(null) }
+    var measuredImeViewportHeightDp by remember { mutableStateOf<Float?>(null) }
     var musicPanelState by remember {
         mutableStateOf(
             FlashMusicPanelUiState(
@@ -204,22 +209,8 @@ fun MessagesCompanionScreen(
     val latestHasAudioPermission by rememberUpdatedState(hasAudioPermission)
     val latestCreateDraftFiles by rememberUpdatedState(createDraftFiles)
 
-    // Observe IME height via snapshotFlow inside LaunchedEffect (never reading WindowInsets.ime in
-    // root composition) so keyboard open/close animations never recompose the camera tree per frame.
     val imeInsets = WindowInsets.ime
-    LaunchedEffect(uiState.editor.activeTool, imeInsets, density) {
-        if (uiState.editor.activeTool != CameraEditorTool.TEXT) return@LaunchedEffect
-        snapshotFlow {
-            with(density) { imeInsets.getBottom(this).toDp().value }
-        }
-            .distinctUntilChanged()
-            .collect { imeBottomDp ->
-                if (imeBottomDp > 100f) {
-                    measuredImeHeightDp = imeBottomDp
-                    measuredImeWidthDp = lastViewportWidthDp[0]
-                }
-            }
-    }
+    val navBarInsets = WindowInsets.navigationBars
 
     // Sync live CameraX binding availability into coordinator state machine
     LaunchedEffect(cameraState.isBound, uiState.cameraSessionActive) {
@@ -423,12 +414,53 @@ fun MessagesCompanionScreen(
                     lastViewportWidthDp[0] = viewportWidthDp
                 }
 
+                LaunchedEffect(
+                    uiState.editor.activeTool,
+                    imeInsets,
+                    density,
+                    layoutDirection,
+                    viewportWidthDp,
+                    viewportHeightDp,
+                ) {
+                    if (uiState.editor.activeTool != CameraEditorTool.TEXT) return@LaunchedEffect
+                    snapshotFlow {
+                        with(density) {
+                            val imeLeftDp = imeInsets.getLeft(this, layoutDirection).toDp().value
+                            val imeRightDp = imeInsets.getRight(this, layoutDirection).toDp().value
+                            Triple(
+                                CameraEditorPanelMetrics.usableKeyboardWidthDp(
+                                    viewportWidthDp = viewportWidthDp,
+                                    imeLeftDp = imeLeftDp,
+                                    imeRightDp = imeRightDp,
+                                ),
+                                imeInsets.getBottom(this).toDp().value,
+                                navBarInsets.getBottom(this).toDp().value,
+                            )
+                        }
+                    }
+                        .distinctUntilChanged()
+                        .collect { (imeWidthDp, imeHeightDp, navDp) ->
+                            if (imeWidthDp != null && CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
+                                    viewportWidthDp = viewportWidthDp,
+                                    imeWidthDp = imeWidthDp,
+                                    imeHeightDp = imeHeightDp,
+                                    bottomInsetDp = navDp,
+                                )
+                            ) {
+                                measuredImeHeightDp = imeHeightDp
+                                measuredImeWidthDp = imeWidthDp
+                                measuredImeViewportHeightDp = viewportHeightDp
+                            }
+                        }
+                }
+
                 val previewHeightDp = if (uiState.isExpanded) {
                     FlashMediaGeometry.computeExpandedPreviewHeightDp(
                         totalHeightDp = viewportHeightDp,
                         viewportWidthDp = viewportWidthDp,
                         measuredImeHeightDp = measuredImeHeightDp,
                         measuredImeWidthDp = measuredImeWidthDp,
+                        measuredImeViewportHeightDp = measuredImeViewportHeightDp,
                     ).dp
                 } else {
                     maxHeight
@@ -534,6 +566,7 @@ fun MessagesCompanionScreen(
                                 onTextChanged = coordinator::updateCaption,
                                 onTransformChanged = coordinator::updateCaptionTransform,
                                 maxLines = FlashEditorDraftState.MAX_CAPTION_LINES,
+                                captionResetRevision = uiState.editor.editState.captionResetRevision,
                                 modifier = Modifier.fillMaxSize(),
                             )
 
@@ -739,30 +772,28 @@ fun MessagesCompanionScreen(
                         }
 
                         // Layer 3: Docked CameraEditorBar + Draw / Music / Text IME Panel
-                        if (uiState.editor.isEditing) {
-                            CameraEditorDock(
-                                editState = uiState.editor.editState,
-                                onSelectTool = coordinator::showEditorTool,
-                                onDone = { coordinator.showEditorTool(CameraEditorTool.NONE) },
-                                onDrawingStateChange = coordinator::updateDrawingState,
-                                musicLabel = CameraEditorToolOrdering.MESSAGES_MUSIC_LABEL,
-                                haptics = haptics,
-                                musicPanelContent = { panelHeightDp ->
-                                    FlashMusicPanel(
-                                        state = musicPanelState,
-                                        panelHeightDp = panelHeightDp,
-                                        onSelectSong = { song ->
-                                            coordinator.selectSong(song)
-                                            musicPanelState = musicPanelState.copy(selectedSong = song)
-                                        },
-                                        onRequestMusicAccess = onOpenMusicAccessSettings,
-                                        onRefresh = { refreshNowPlayingAsync() },
-                                        haptics = haptics,
-                                    )
-                                },
-                                modifier = Modifier.align(Alignment.BottomCenter),
-                            )
-                        }
+                        CameraEditorDock(
+                            editState = uiState.editor.editState,
+                            onSelectTool = coordinator::showEditorTool,
+                            onDone = { coordinator.showEditorTool(CameraEditorTool.NONE) },
+                            onDrawingStateChange = coordinator::updateDrawingState,
+                            musicLabel = CameraEditorToolOrdering.MESSAGES_MUSIC_LABEL,
+                            haptics = haptics,
+                            musicPanelContent = { panelHeightDp ->
+                                FlashMusicPanel(
+                                    state = musicPanelState,
+                                    panelHeightDp = panelHeightDp,
+                                    onSelectSong = { song ->
+                                        coordinator.selectSong(song)
+                                        musicPanelState = musicPanelState.copy(selectedSong = song)
+                                    },
+                                    onRequestMusicAccess = onOpenMusicAccessSettings,
+                                    onRefresh = { refreshNowPlayingAsync() },
+                                    haptics = haptics,
+                                )
+                            },
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        )
                     }
                 }
             }

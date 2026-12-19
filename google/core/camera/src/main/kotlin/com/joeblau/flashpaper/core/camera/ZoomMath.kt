@@ -286,8 +286,8 @@ class CameraZoomProfile(
          *
          * On Android, CameraX `zoomRatio` is already expressed in user-facing magnification space
          * (e.g., `0.5f` or `0.6f` for Ultra Wide, `1.0f` for Wide, `5.0f` for Telephoto).
-         * Mapping `displayMultiplier = safeMinRatio` when `safeMinRatio < 0.99f` normalizes
-         * Android multi-lens devices onto the exact same mathematical scale as Apple's `CameraZoomProfile`.
+         * Mapping non-default minimum ratios into `displayMultiplier` also handles devices whose
+         * hardware starts above 1x without ever requesting an unsupported ratio below that minimum.
          */
         fun fromCameraX(
             minZoomRatio: Float,
@@ -301,7 +301,7 @@ class CameraZoomProfile(
             )
 
             val hasUltraWide = safeMinRatio < 0.99f
-            val multiplier = if (hasUltraWide) safeMinRatio else 1.0f
+            val multiplier = if (abs(safeMinRatio - 1.0f) > 0.01f) safeMinRatio else 1.0f
             val rawMin = 1.0f
             val rawMax = max(1.0f, safeMaxRatio / multiplier)
 

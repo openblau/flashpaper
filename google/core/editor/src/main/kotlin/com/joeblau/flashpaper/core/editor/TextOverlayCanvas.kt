@@ -7,6 +7,7 @@ import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.text.TextUtils
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -94,8 +95,12 @@ private object SuppressingTextToolbar : TextToolbar {
  * fast or bilingual IME composition is never clobbered by stale echoes, while genuine external
  * updates (Clear edits, Lock restore) synchronize immediately.
  */
-internal class CaptionTextSyncBuffer(initialText: String) {
+internal class CaptionTextSyncBuffer(
+    initialText: String,
+    initialResetRevision: Int = 0,
+) {
     private var lastObservedExternal: String = initialText
+    private var lastObservedResetRevision: Int = initialResetRevision
     private val pendingDispatched = ArrayDeque<String>()
 
     fun recordLocalEdit(text: String) {
@@ -105,7 +110,17 @@ internal class CaptionTextSyncBuffer(initialText: String) {
         }
     }
 
-    fun reconcileExternal(externalText: String, currentLocalText: String): String? {
+    fun reconcileExternal(
+        externalText: String,
+        currentLocalText: String,
+        externalResetRevision: Int = lastObservedResetRevision,
+    ): String? {
+        if (externalResetRevision != lastObservedResetRevision) {
+            lastObservedResetRevision = externalResetRevision
+            lastObservedExternal = externalText
+            pendingDispatched.clear()
+            return if (externalText != currentLocalText) externalText else null
+        }
         if (externalText == lastObservedExternal) return null
         lastObservedExternal = externalText
         val idx = pendingDispatched.lastIndexOf(externalText)
@@ -117,6 +132,42 @@ internal class CaptionTextSyncBuffer(initialText: String) {
         return if (externalText != currentLocalText) externalText else null
     }
 }
+
+internal fun isCaptionWithinLineLimit(
+    text: String,
+    maxLines: Int,
+    renderedLineCount: Int,
+): Boolean = maxLines == Int.MAX_VALUE ||
+    (text.count { it == '\n' } < maxLines && renderedLineCount in 1..maxLines)
+
+internal fun captionLineProbe(text: String): String = if (text.endsWith('\n')) "$text " else text
+
+internal fun captionTextWidthBoundsPx(
+    widthPx: Int,
+    referenceWidthDp: Float,
+): Pair<Int, Int> {
+    val safeRefWidth = if (referenceWidthDp.isFinite() && referenceWidthDp > 0f) {
+        referenceWidthDp
+    } else {
+        DEFAULT_DRAWING_REFERENCE_WIDTH_DP
+    }
+    val pxPerDp = widthPx.toFloat() / safeRefWidth
+    val maxTextWidth = ((TextOverlayState.maxBoxWidthDp(safeRefWidth) - 16f).coerceAtLeast(1f) * pxPerDp)
+        .roundToInt()
+        .coerceIn(1, widthPx)
+    val minTextWidth = ((TextOverlayState.MIN_BOX_WIDTH_DP - 16f).coerceAtLeast(1f) * pxPerDp)
+        .roundToInt()
+        .coerceIn(1, maxTextWidth)
+    return minTextWidth to maxTextWidth
+}
+
+internal fun fitCaptionTextWidthPx(
+    maxLineWidthPx: Float,
+    minTextWidthPx: Int,
+    maxTextWidthPx: Int,
+): Int = ceil(maxLineWidthPx.coerceAtLeast(0f))
+    .toInt()
+    .coerceIn(minTextWidthPx, maxTextWidthPx)
 
 /**
  * Pass-through, dynamically auto-sizing, draggable, pinch-scalable, two-finger rotatable
@@ -135,7 +186,7 @@ internal class CaptionTextSyncBuffer(initialText: String) {
 fun TextOverlayCanvas(
     state: TextOverlayState,
     isEditingText: Boolean,
-    onTextChanged: (String) -> Unit,
+    onTextChanged: (String, Int) -> Unit,
     onTransformChanged: (
         deltaNormalizedX: Float,
         deltaNormalizedY: Float,
@@ -144,6 +195,7 @@ fun TextOverlayCanvas(
     ) -> Unit,
     modifier: Modifier = Modifier,
     maxLines: Int = Int.MAX_VALUE,
+    captionResetRevision: Int = 0,
     onBackgroundTap: (() -> Unit)? = null,
 ) {
     if (!isEditingText && !state.hasText) return
@@ -178,7 +230,7 @@ fun TextOverlayCanvas(
 
     val transformAndTapModifier = if (isEditingText) {
         Modifier
-            .pointerInput(Unit) {
+            .pointerInput(captionResetRevision) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     var zoom = 1f
@@ -186,13 +238,18 @@ fun TextOverlayCanvas(
                     var pan = Offset.Zero
                     var pastTouchSlop = false
                     var didTransform = false
+                    var completedGesture = false
+                    var canceledGesture = false
                     val touchSlop = viewConfiguration.touchSlop
 
                     try {
                         do {
                             val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                             val canceled = event.changes.any { it.isConsumed }
-                            if (canceled) break
+                            if (canceled) {
+                                canceledGesture = true
+                                break
+                            }
 
                             val zoomChange = event.calculateZoom()
                             val rotationChange = event.calculateRotation()
@@ -235,8 +292,9 @@ fun TextOverlayCanvas(
                                 }
                             }
                         } while (event.changes.any { it.pressed })
+                        completedGesture = !canceledGesture
                     } finally {
-                        if (didTransform) {
+                        if (completedGesture && didTransform) {
                             val dx = liveDeltaNormX.floatValue
                             val dy = liveDeltaNormY.floatValue
                             val scaleMul = liveScaleMul.floatValue
@@ -308,7 +366,7 @@ fun TextOverlayCanvas(
             val focusRequester = remember { FocusRequester() }
             val keyboardController = LocalSoftwareKeyboardController.current
             val textMeasurer = rememberTextMeasurer()
-            val syncBuffer = remember { CaptionTextSyncBuffer(state.text) }
+            val syncBuffer = remember { CaptionTextSyncBuffer(state.text, captionResetRevision) }
             var textFieldValue by remember {
                 mutableStateOf(
                     TextFieldValue(
@@ -317,7 +375,11 @@ fun TextOverlayCanvas(
                     ),
                 )
             }
-            val externalUpdate = syncBuffer.reconcileExternal(state.text, textFieldValue.text)
+            val externalUpdate = syncBuffer.reconcileExternal(
+                externalText = state.text,
+                currentLocalText = textFieldValue.text,
+                externalResetRevision = captionResetRevision,
+            )
             if (externalUpdate != null) {
                 textFieldValue = TextFieldValue(
                     text = externalUpdate,
@@ -338,20 +400,22 @@ fun TextOverlayCanvas(
                     value = textFieldValue,
                     onValueChange = { proposed ->
                         val textChanged = proposed.text != textFieldValue.text
-                        if (textChanged && maxLines != Int.MAX_VALUE && proposed.text.length > textFieldValue.text.length) {
-                            if (proposed.text.count { it == '\n' } >= maxLines) return@BasicTextField
-                            val probe = if (proposed.text.endsWith('\n')) "${proposed.text} " else proposed.text
+                        var renderedLineCount = proposed.text.count { it == '\n' } + 1
+                        if (textChanged && maxLines != Int.MAX_VALUE) {
                             val measured = textMeasurer.measure(
-                                text = probe,
+                                text = captionLineProbe(proposed.text),
                                 style = captionTextStyle,
                                 constraints = Constraints(maxWidth = innerMaxWidthPx),
                             )
-                            if (measured.lineCount > maxLines) return@BasicTextField
+                            renderedLineCount = measured.lineCount
+                            if (!isCaptionWithinLineLimit(proposed.text, maxLines, renderedLineCount)) {
+                                return@BasicTextField
+                            }
                         }
                         textFieldValue = proposed
                         if (textChanged) {
                             syncBuffer.recordLocalEdit(proposed.text)
-                            onTextChanged(proposed.text)
+                            onTextChanged(proposed.text, renderedLineCount)
                         }
                     },
                     textStyle = captionTextStyle,
@@ -400,7 +464,7 @@ fun renderTextToBitmap(
     heightPx: Int,
     referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
 ): Bitmap? {
-    if (!state.hasText || widthPx <= 0 || heightPx <= 0) return null
+    if (!state.hasText || !areEditorBitmapDimensionsValid(widthPx, heightPx)) return null
     val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
     val canvas = android.graphics.Canvas(bitmap)
     renderTextOntoCanvas(
@@ -446,31 +510,29 @@ fun renderTextOntoCanvas(
         )
     }
 
-    val maxBoxWidthPx = ((TextOverlayState.maxBoxWidthDp(safeRefWidth) - 16f).coerceAtLeast(1f) * pxPerDp)
-        .roundToInt()
-        .coerceIn(1, widthPx)
+    val (minTextWidthPx, maxTextWidthPx) = captionTextWidthBoundsPx(widthPx, safeRefWidth)
 
     val layout = StaticLayout.Builder
-        .obtain(clamped.text, 0, clamped.text.length, textPaint, maxBoxWidthPx)
+        .obtain(clamped.text, 0, clamped.text.length, textPaint, maxTextWidthPx)
         .setAlignment(Layout.Alignment.ALIGN_CENTER)
-        .setIncludePad(false)
+        .setIncludePad(true)
         .build()
 
-    // Shrink layout width to longest measured line so centered transforms match Compose's wrap width.
     var maxLineWidth = 0f
     for (line in 0 until layout.lineCount) {
         maxLineWidth = maxOf(maxLineWidth, layout.getLineWidth(line))
     }
-    val effectiveLayoutWidth = maxOf(
-        TextOverlayState.MIN_BOX_WIDTH_DP * pxPerDp,
-        minOf(maxBoxWidthPx.toFloat(), ceil(maxLineWidth) + 16f * pxPerDp),
-    ).roundToInt().coerceIn(1, maxBoxWidthPx)
+    val effectiveLayoutWidth = fitCaptionTextWidthPx(
+        maxLineWidthPx = maxLineWidth,
+        minTextWidthPx = minTextWidthPx,
+        maxTextWidthPx = maxTextWidthPx,
+    )
 
-    val fittedLayout = if (effectiveLayoutWidth < maxBoxWidthPx) {
+    val fittedLayout = if (effectiveLayoutWidth < maxTextWidthPx) {
         StaticLayout.Builder
             .obtain(clamped.text, 0, clamped.text.length, textPaint, effectiveLayoutWidth)
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
-            .setIncludePad(false)
+            .setIncludePad(true)
             .build()
     } else {
         layout
@@ -506,7 +568,7 @@ fun renderWatermarkToBitmap(
     songAtBottom: Boolean = false,
 ): Bitmap? {
     val cleanSong = songBadgeText?.trim()?.takeIf { it.isNotEmpty() }
-    if ((editState.isWatermarkClean && cleanSong == null) || widthPx <= 0 || heightPx <= 0) {
+    if ((editState.isWatermarkClean && cleanSong == null) || !areEditorBitmapDimensionsValid(widthPx, heightPx)) {
         return null
     }
 
@@ -590,29 +652,31 @@ private fun renderSongBadgeOntoCanvas(
     val pxPerDp = widthPx.toFloat() / safeRefWidth
     val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
         color = android.graphics.Color.WHITE
-        textSize = 16f * pxPerDp
+        textSize = SongBadgeMetrics.FONT_SIZE_SP * pxPerDp
         typeface = Typeface.create(Typeface.DEFAULT, 600, false)
-        setShadowLayer(3f * pxPerDp, 0f, 0f, android.graphics.Color.BLACK)
+        setShadowLayer(SongBadgeMetrics.SHADOW_RADIUS_DP * pxPerDp, 0f, 0f, android.graphics.Color.BLACK)
     }
 
-    val maxWidthPx = ((safeRefWidth - 136f).coerceAtLeast(120f) * pxPerDp)
+    val maxWidthPx = (SongBadgeMetrics.maxTextWidthDp(safeRefWidth) * pxPerDp)
         .roundToInt()
         .coerceIn(1, widthPx)
 
     val layout = StaticLayout.Builder
         .obtain(songText, 0, songText.length, paint, maxWidthPx)
         .setAlignment(Layout.Alignment.ALIGN_CENTER)
-        .setMaxLines(2)
-        .setIncludePad(false)
+        .setMaxLines(SongBadgeMetrics.MAX_LINES)
+        .setEllipsize(TextUtils.TruncateAt.END)
+        .setIncludePad(true)
         .build()
 
-    val marginY = 18f * pxPerDp
+    val marginY = SongBadgeMetrics.EDGE_INSET_DP * pxPerDp
     val left = (widthPx - layout.width) * 0.5f
-    val top = if (atBottom) {
-        (heightPx - marginY - layout.height).coerceAtLeast(0f)
-    } else {
-        marginY
-    }
+    val top = SongBadgeMetrics.topYPx(
+        canvasHeightPx = heightPx.toFloat(),
+        labelHeightPx = layout.height.toFloat(),
+        edgeInsetPx = marginY,
+        atBottom = atBottom,
+    )
 
     canvas.save()
     canvas.translate(left, top)

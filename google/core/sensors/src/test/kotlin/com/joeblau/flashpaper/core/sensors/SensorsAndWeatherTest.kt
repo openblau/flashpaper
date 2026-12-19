@@ -108,8 +108,8 @@ class SensorsAndWeatherTest {
         assertTrue(afterMigration.snapshotFor("friends").includeWeather)
 
         // Pause location and motion globally: per-group bits stay set, effective selection turns off.
-        store.setGlobalSharing(SensorSetting.LOCATION, enabled = false)
-        store.setGlobalSharing(SensorSetting.MOTION, enabled = false)
+        store.setGlobalSharing(SensorSetting.LOCATION, enabled = false, accountUid = "alice")
+        store.setGlobalSharing(SensorSetting.MOTION, enabled = false, accountUid = "alice")
 
         val pausedLocationAndMotion = store.read("alice")
         assertTrue(pausedLocationAndMotion.isEnabled("friends", SensorSetting.LOCATION))
@@ -121,7 +121,7 @@ class SensorsAndWeatherTest {
         assertTrue(weatherOnly.keepEdits)
 
         // Pause weather globally: decision stays recorded so legacy migration will NOT re-enable it.
-        store.setGlobalSharing(SensorSetting.WEATHER, enabled = false)
+        store.setGlobalSharing(SensorSetting.WEATHER, enabled = false, accountUid = "alice")
         assertFalse(store.migrateLegacyWeatherConsentIfNeeded("alice", listOf("friends")))
 
         val pausedWeather = store.read("alice")
@@ -130,15 +130,36 @@ class SensorsAndWeatherTest {
         assertFalse(pausedWeather.snapshotFor("friends").includeWeather)
 
         // Unpausing restores all saved per-group choices without re-selecting groups.
-        store.setGlobalSharing(SensorSetting.LOCATION, enabled = true)
-        store.setGlobalSharing(SensorSetting.MOTION, enabled = true)
-        store.setGlobalSharing(SensorSetting.WEATHER, enabled = true)
+        store.setGlobalSharing(SensorSetting.LOCATION, enabled = true, accountUid = "alice")
+        store.setGlobalSharing(SensorSetting.MOTION, enabled = true, accountUid = "alice")
+        store.setGlobalSharing(SensorSetting.WEATHER, enabled = true, accountUid = "alice")
 
         val restored = store.read("alice").snapshotFor("friends")
         assertTrue(restored.includeLocation)
         assertTrue(restored.includeMotion)
         assertTrue(restored.includeWeather)
         assertTrue(restored.keepEdits)
+    }
+
+    @Test
+    fun globalSharingAndConsentRemainSeparateAcrossAccounts() = runTest {
+        val store = createTestStore(newPreferencesFile(), backgroundScope)
+
+        store.setGlobalSharing(SensorSetting.WEATHER, enabled = true, accountUid = "alice")
+        store.setGlobalSharing(SensorSetting.LOCATION, enabled = false, accountUid = "alice")
+
+        val alice = store.readGlobalPauses("alice")
+        val bob = store.readGlobalPauses("bob")
+        assertTrue(alice.hasWeatherConsent)
+        assertTrue(alice.locationPaused)
+        assertFalse(bob.hasWeatherConsent)
+        assertFalse(bob.locationPaused)
+
+        store.setGlobalSharing(SensorSetting.MOTION, enabled = false, accountUid = "bob")
+        assertTrue(store.readGlobalPauses("bob").motionPaused)
+        assertFalse(store.readGlobalPauses("alice").motionPaused)
+        assertTrue(store.read("alice").globalPauses.hasWeatherConsent)
+        assertFalse(store.read("bob").globalPauses.hasWeatherConsent)
     }
 
     // -------------------------------------------------------------------------

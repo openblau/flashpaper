@@ -53,4 +53,5 @@ dependencies {
     implementation(libs.androidx.media3.common)
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.robolectric)
 }

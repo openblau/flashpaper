@@ -128,7 +128,7 @@ private class CompletedStrokeCache {
     }
 }
 
-private class LiveStrokeBuffer {
+internal class LiveStrokeBuffer {
     val path: Path = Path()
     val points: ArrayList<NormalizedPoint> = ArrayList(64)
     var colorArgb: Long = EditorSwatchColors.WHITE
@@ -174,8 +174,14 @@ private class LiveStrokeBuffer {
         alpha = snapshotState.selectedTool.defaultAlpha
         isActive = true
 
-        val normX = (xPx / widthPx).coerceIn(-0.05f, 1.05f)
-        val normY = (yPx / heightPx).coerceIn(-0.05f, 1.05f)
+        val normX = (xPx / widthPx).coerceIn(
+            InkStroke.MIN_NORMALIZED_COORDINATE,
+            InkStroke.MAX_NORMALIZED_COORDINATE,
+        )
+        val normY = (yPx / heightPx).coerceIn(
+            InkStroke.MIN_NORMALIZED_COORDINATE,
+            InkStroke.MAX_NORMALIZED_COORDINATE,
+        )
         val safePressure = if (pressure.isFinite() && pressure > 0f) pressure else 1f
         points.add(NormalizedPoint(normX, normY, safePressure, timeMs))
 
@@ -206,8 +212,14 @@ private class LiveStrokeBuffer {
         if (hypot(xPx - prevX, yPx - prevY) < MIN_POINT_DISTANCE_PX) {
             return false
         }
-        val normX = (xPx / widthPx).coerceIn(-0.05f, 1.05f)
-        val normY = (yPx / heightPx).coerceIn(-0.05f, 1.05f)
+        val normX = (xPx / widthPx).coerceIn(
+            InkStroke.MIN_NORMALIZED_COORDINATE,
+            InkStroke.MAX_NORMALIZED_COORDINATE,
+        )
+        val normY = (yPx / heightPx).coerceIn(
+            InkStroke.MIN_NORMALIZED_COORDINATE,
+            InkStroke.MAX_NORMALIZED_COORDINATE,
+        )
         val safePressure = if (pressure.isFinite() && pressure > 0f) pressure else 1f
         points.add(NormalizedPoint(normX, normY, safePressure, timeMs))
 
@@ -267,8 +279,8 @@ private class LiveStrokeBuffer {
         return created
     }
 
-    fun finishAndReset(): InkStroke? {
-        val result = if (isActive && points.isNotEmpty() && widthDp > 0f && widthDp.isFinite()) {
+    fun finishAndReset(completed: Boolean): InkStroke? {
+        val result = if (completed && isActive && points.isNotEmpty() && widthDp > 0f && widthDp.isFinite()) {
             InkStroke(
                 points = points.toList(),
                 colorArgb = colorArgb,
@@ -312,11 +324,13 @@ fun DrawingCanvasView(
     onStrokeCompleted: (InkStroke) -> Unit,
     modifier: Modifier = Modifier,
     onStrokeStarted: (() -> Unit)? = null,
+    onStrokeCancelled: (() -> Unit)? = null,
     referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
 ) {
     val currentState by rememberUpdatedState(state)
     val currentOnStrokeCompleted by rememberUpdatedState(onStrokeCompleted)
     val currentOnStrokeStarted by rememberUpdatedState(onStrokeStarted)
+    val currentOnStrokeCancelled by rememberUpdatedState(onStrokeCancelled)
 
     val liveBuffer = remember { LiveStrokeBuffer() }
     val strokeCache = remember { CompletedStrokeCache() }
@@ -327,12 +341,14 @@ fun DrawingCanvasView(
         if (!isDrawingEnabled && liveBuffer.isActive) {
             liveBuffer.reset()
             activeStrokeTool = null
+            currentOnStrokeCancelled?.invoke()
             drawTick.intValue++
         }
         onDispose {
             if (liveBuffer.isActive) {
                 liveBuffer.reset()
                 activeStrokeTool = null
+                currentOnStrokeCancelled?.invoke()
             }
         }
     }
@@ -372,10 +388,12 @@ fun DrawingCanvasView(
                 activeStrokeTool = snapshotState.selectedTool
                 drawTick.intValue++
 
+                var completedGesture = false
                 try {
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Main)
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (change.isConsumed) break
                         val historical = change.historical
                         var addedAny = false
                         for (index in historical.indices) {
@@ -408,14 +426,19 @@ fun DrawingCanvasView(
                         if (addedAny) {
                             drawTick.intValue++
                         }
-                        if (!change.pressed) break
+                        if (!change.pressed) {
+                            completedGesture = true
+                            break
+                        }
                     }
                 } finally {
-                    val finished = liveBuffer.finishAndReset()
+                    val finished = liveBuffer.finishAndReset(completedGesture)
                     activeStrokeTool = null
                     drawTick.intValue++
                     if (finished != null && finished.isValid) {
                         currentOnStrokeCompleted(finished)
+                    } else {
+                        currentOnStrokeCancelled?.invoke()
                     }
                 }
             }
@@ -566,35 +589,47 @@ fun computeEffectiveStrokeWidthPx(
     return maxOf(1f, basePx * responseFactor)
 }
 
+internal inline fun traceSmoothStroke(
+    points: List<NormalizedPoint>,
+    widthPx: Float,
+    heightPx: Float,
+    moveTo: (Float, Float) -> Unit,
+    quadraticTo: (Float, Float, Float, Float) -> Unit,
+    lineTo: (Float, Float) -> Unit,
+) {
+    if (points.isEmpty()) return
+    var prevX = points[0].x * widthPx
+    var prevY = points[0].y * heightPx
+    moveTo(prevX, prevY)
+
+    for (index in 1 until points.size) {
+        val currentX = points[index].x * widthPx
+        val currentY = points[index].y * heightPx
+        val midX = (prevX + currentX) * 0.5f
+        val midY = (prevY + currentY) * 0.5f
+        quadraticTo(prevX, prevY, midX, midY)
+        prevX = currentX
+        prevY = currentY
+    }
+    if (points.size > 1) {
+        lineTo(prevX, prevY)
+    }
+}
+
 private fun buildComposeSmoothPath(
     points: List<NormalizedPoint>,
     widthPx: Float,
     heightPx: Float,
 ): Path {
     val path = Path()
-    val startX = points[0].x * widthPx
-    val startY = points[0].y * heightPx
-    path.moveTo(startX, startY)
-
-    if (points.size == 2) {
-        path.lineTo(points[1].x * widthPx, points[1].y * heightPx)
-        return path
-    }
-
-    var prevX = startX
-    var prevY = startY
-    for (i in 1 until points.size - 1) {
-        val currX = points[i].x * widthPx
-        val currY = points[i].y * heightPx
-        val midX = (prevX + currX) * 0.5f
-        val midY = (prevY + currY) * 0.5f
-        path.quadraticTo(prevX, prevY, midX, midY)
-        prevX = currX
-        prevY = currY
-    }
-    val endX = points.last().x * widthPx
-    val endY = points.last().y * heightPx
-    path.quadraticTo(prevX, prevY, endX, endY)
+    traceSmoothStroke(
+        points = points,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        moveTo = path::moveTo,
+        quadraticTo = path::quadraticTo,
+        lineTo = path::lineTo,
+    )
     return path
 }
 
@@ -608,7 +643,7 @@ fun renderDrawingToBitmap(
     heightPx: Int,
     referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
 ): Bitmap? {
-    if (state.isEmpty || widthPx <= 0 || heightPx <= 0) return null
+    if (state.isEmpty || !areEditorBitmapDimensionsValid(widthPx, heightPx)) return null
     val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
     val canvas = android.graphics.Canvas(bitmap)
     renderDrawingOntoCanvas(
@@ -691,26 +726,14 @@ fun renderDrawingOntoCanvas(
             }
 
             path.reset()
-            val startX = pts[0].x * widthF
-            val startY = pts[0].y * heightF
-            path.moveTo(startX, startY)
-
-            if (pts.size == 2) {
-                path.lineTo(pts[1].x * widthF, pts[1].y * heightF)
-            } else {
-                var prevX = startX
-                var prevY = startY
-                for (i in 1 until pts.size - 1) {
-                    val currX = pts[i].x * widthF
-                    val currY = pts[i].y * heightF
-                    val midX = (prevX + currX) * 0.5f
-                    val midY = (prevY + currY) * 0.5f
-                    path.quadTo(prevX, prevY, midX, midY)
-                    prevX = currX
-                    prevY = currY
-                }
-                path.quadTo(prevX, prevY, pts.last().x * widthF, pts.last().y * heightF)
-            }
+            traceSmoothStroke(
+                points = pts,
+                widthPx = widthF,
+                heightPx = heightF,
+                moveTo = path::moveTo,
+                quadraticTo = path::quadTo,
+                lineTo = path::lineTo,
+            )
             canvas.drawPath(path, strokePaint)
         }
     } finally {

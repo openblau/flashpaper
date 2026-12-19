@@ -46,6 +46,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -203,9 +204,9 @@ fun CameraEditorBar(
  * Unified single-host docked editor container matching Apple's `CameraViewController` +
  * `CameraOverlayView` keyboard-height panel switching engine:
  *
- * - Measures the user's real IME height when Text editing is open and reuses that exact height
- *   for Draw and Music panels (falling back to Apple's `347dp`/`328dp` 50%-capped formula if Draw
- *   or Music is opened directly before the IME appears).
+ * - Measures a docked IME's usable bounds when Text editing is open and reuses that height for
+ *   Draw and Music panels while the viewport is unchanged (falling back to Apple's `347dp`/`328dp`
+ *   50%-capped formula if Draw or Music is opened directly before the IME appears).
  * - Invokes [onLeaveMusicPanel] before leaving [CameraEditorTool.MUSIC] so any active song preview
  *   pauses cleanly.
  * - Keeps [CameraEditorBar] anchored `10dp` above the active IME or docked input panel with zero
@@ -229,6 +230,7 @@ fun CameraEditorDock(
 
     var measuredImeHeightDp by remember { mutableStateOf<Float?>(null) }
     var measuredImeWidthDp by remember { mutableStateOf<Float?>(null) }
+    var measuredImeViewportHeightDp by remember { mutableStateOf<Float?>(null) }
     var previousTool by remember { mutableStateOf(editState.activeTool) }
     var brushOptionsVisible by remember(editState.activeTool) { mutableStateOf(false) }
 
@@ -245,6 +247,7 @@ fun CameraEditorDock(
     if (!editState.isEditing) return
 
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val imeInsets = WindowInsets.ime
     val navBarInsets = WindowInsets.navigationBars
 
@@ -278,26 +281,36 @@ fun CameraEditorDock(
 
         // Observe settled IME height via snapshotFlow off composition so keyboard animations
         // never recompose CameraEditorDock per frame.
-        LaunchedEffect(editState.activeTool, viewportWidthDp, density) {
+        LaunchedEffect(editState.activeTool, viewportWidthDp, viewportHeightDp, density, layoutDirection) {
             if (editState.activeTool != CameraEditorTool.TEXT) return@LaunchedEffect
             snapshotFlow {
                 with(density) {
-                    imeInsets.getBottom(this).toDp().value to
-                        navBarInsets.getBottom(this).toDp().value
+                    val imeLeftDp = imeInsets.getLeft(this, layoutDirection).toDp().value
+                    val imeRightDp = imeInsets.getRight(this, layoutDirection).toDp().value
+                    Triple(
+                        CameraEditorPanelMetrics.usableKeyboardWidthDp(
+                            viewportWidthDp = viewportWidthDp,
+                            imeLeftDp = imeLeftDp,
+                            imeRightDp = imeRightDp,
+                        ),
+                        imeInsets.getBottom(this).toDp().value,
+                        navBarInsets.getBottom(this).toDp().value,
+                    )
                 }
             }
                 .distinctUntilChanged()
-                .collectLatest { (imeDp, navDp) ->
-                    if (CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
+                .collectLatest { (imeWidthDp, imeHeightDp, navDp) ->
+                    if (imeWidthDp != null && CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
                             viewportWidthDp = viewportWidthDp,
-                            imeWidthDp = viewportWidthDp,
-                            imeHeightDp = imeDp,
+                            imeWidthDp = imeWidthDp,
+                            imeHeightDp = imeHeightDp,
                             bottomInsetDp = navDp,
                         )
                     ) {
                         delay(80L)
-                        measuredImeHeightDp = imeDp
-                        measuredImeWidthDp = viewportWidthDp
+                        measuredImeHeightDp = imeHeightDp
+                        measuredImeWidthDp = imeWidthDp
+                        measuredImeViewportHeightDp = viewportHeightDp
                     }
                 }
         }
@@ -307,6 +320,7 @@ fun CameraEditorDock(
             viewportHeightDp = viewportHeightDp,
             measuredImeHeightDp = measuredImeHeightDp,
             measuredImeWidthDp = measuredImeWidthDp,
+            measuredImeViewportHeightDp = measuredImeViewportHeightDp,
         )
 
         Column(

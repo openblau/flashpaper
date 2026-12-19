@@ -197,8 +197,23 @@ class CameraFeatureTest {
         assertEquals(1, env.haptics.countOf(HapticCue.SUCCESS))
         assertEquals(1, env.autoSaver.savedMediaTypes.size)
         assertEquals(CaptureMediaType.PHOTO, env.autoSaver.savedMediaTypes.single())
+        assertTrue(env.autoSaver.savedFileNames.single().startsWith("1750000000.000000-photo_out_"))
         assertNull(env.viewModel.uiState.value.cancelSendWindow)
         assertFalse(env.viewModel.uiState.value.isUploading)
+    }
+
+    @Test
+    fun outboxFilenamesPreserveChronologicalOrderAcrossMediaPrefixes() {
+        val olderPhoto = cameraOutboxFileName("photo_out", "jpg", 1_750_000_000_000L, "photo-id")
+        val newerVideo = cameraOutboxFileName("video_out", "mp4", 1_750_000_001_000L, "video-id")
+
+        assertTrue(olderPhoto < newerVideo)
+        assertEquals(
+            listOf(newerVideo, olderPhoto),
+            listOf(olderPhoto, newerVideo).sortedDescending(),
+        )
+        assertTrue(olderPhoto.startsWith("1750000000.000000-photo_out_"))
+        assertTrue(newerVideo.startsWith("1750000001.000000-video_out_"))
     }
 
     @Test
@@ -578,6 +593,11 @@ class CameraFeatureTest {
         assertEquals(TopLeftNavMode.NONE, env.viewModel.uiState.value.topLeftNavMode)
         env.viewModel.onDrawingStrokeStarted()
         assertEquals(TopLeftNavMode.CLEAR, env.viewModel.uiState.value.topLeftNavMode)
+        env.viewModel.onDrawingStrokeCancelled()
+        assertEquals(TopLeftNavMode.NONE, env.viewModel.uiState.value.topLeftNavMode)
+        assertTrue(env.viewModel.uiState.value.editState.drawing.isEmpty)
+        assertFalse(env.viewModel.uiState.value.editState.hasWatermark)
+        env.viewModel.onDrawingStrokeStarted()
         env.viewModel.addDrawingStroke(
             InkStroke(
                 points = listOf(NormalizedPoint(0.1f, 0.1f)),
@@ -759,8 +779,10 @@ class CameraFeatureTest {
 
     private class RecordingAutoSaver : CaptureAutoSaver {
         val savedMediaTypes = mutableListOf<CaptureMediaType>()
+        val savedFileNames = mutableListOf<String>()
         override suspend fun autoSave(file: File, mediaType: CaptureMediaType): Result<Unit> {
             savedMediaTypes.add(mediaType)
+            savedFileNames.add(file.name)
             return Result.success(Unit)
         }
     }

@@ -13,6 +13,7 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.joeblau.flashpaper.core.camera.MediaOverlayCompositor
 import com.joeblau.flashpaper.core.editor.CameraEditorPanelMetrics
+import com.joeblau.flashpaper.core.editor.SongBadgeMetrics
 import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.music.MusicUrlSecurity
@@ -431,10 +432,10 @@ enum class SongPlacementEdge {
 }
 
 object FlashSongPlacement {
-    const val EDGE_INSET_DP: Float = 18f
-    const val HORIZONTAL_MARGIN_TOTAL_DP: Float = 136f
-    const val SONG_FONT_SIZE_SP: Float = 16f
-    const val SONG_MAX_LINES: Int = 2
+    const val EDGE_INSET_DP: Float = SongBadgeMetrics.EDGE_INSET_DP
+    const val HORIZONTAL_MARGIN_TOTAL_DP: Float = SongBadgeMetrics.HORIZONTAL_MARGIN_TOTAL_DP
+    const val SONG_FONT_SIZE_SP: Float = SongBadgeMetrics.FONT_SIZE_SP
+    const val SONG_MAX_LINES: Int = SongBadgeMetrics.MAX_LINES
     const val SONG_PREFIX: String = "♫  "
 
     fun edgeFor(mediaType: CaptureMediaType): SongPlacementEdge = when (mediaType) {
@@ -469,10 +470,12 @@ object FlashSongPlacement {
         labelHeightPx: Float,
         edgeInsetPx: Float,
         mediaType: CaptureMediaType,
-    ): Float = when (mediaType) {
-        CaptureMediaType.PHOTO -> edgeInsetPx.coerceIn(0f, max(0f, canvasHeightPx - labelHeightPx))
-        CaptureMediaType.VIDEO -> (canvasHeightPx - edgeInsetPx - labelHeightPx).coerceAtLeast(0f)
-    }
+    ): Float = SongBadgeMetrics.topYPx(
+        canvasHeightPx = canvasHeightPx,
+        labelHeightPx = labelHeightPx,
+        edgeInsetPx = edgeInsetPx,
+        atBottom = isSongAtBottom(mediaType),
+    )
 }
 
 /**
@@ -556,6 +559,7 @@ object FlashMediaGeometry {
         editorBarHeightDp: Float = CameraEditorPanelMetrics.EDITOR_BAR_HEIGHT_DP,
         measuredImeHeightDp: Float? = null,
         measuredImeWidthDp: Float? = null,
+        measuredImeViewportHeightDp: Float? = null,
     ): Float {
         if (!totalHeightDp.isFinite() || totalHeightDp <= 0f) return 0f
         val panelHeight = CameraEditorPanelMetrics.panelHeightDp(
@@ -563,6 +567,7 @@ object FlashMediaGeometry {
             viewportHeightDp = totalHeightDp,
             measuredImeHeightDp = measuredImeHeightDp,
             measuredImeWidthDp = measuredImeWidthDp,
+            measuredImeViewportHeightDp = measuredImeViewportHeightDp,
         )
         val controlsHeight = panelHeight + editorBarHeightDp + EXPANDED_CONTROLS_EXTRA_GAP_DP
         return max(totalHeightDp * EXPANDED_MIN_PREVIEW_FRACTION, totalHeightDp - controlsHeight)

@@ -37,6 +37,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -58,6 +60,31 @@ class PlaybackPhysicsAndFooterTest {
         assertNull(unknown.metadata.senderName)
     }
 
+    @Test
+    fun failedMovieSnapshotCreationDeletesPartialCopyAndPreservesSource() {
+        val directory = Files.createTempDirectory("movie_snapshot_test").toFile()
+        val source = File(directory, "source.mov").apply { writeText("original movie") }
+        val target = File(directory, "snapshot.mov")
+        try {
+            val result = runCatching {
+                materializeMovieExportSnapshot(
+                    source = source,
+                    target = target,
+                    link = { _, _ -> throw IOException("hard links unavailable") },
+                    copy = { _, destination ->
+                        destination.writeText("partial")
+                        throw IOException("synthetic copy failure")
+                    },
+                )
+            }
+
+            assertTrue(result.isFailure)
+            assertFalse(target.exists())
+            assertEquals("original movie", source.readText())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
 
     @Test
     fun firstMovieUpdatesWhenTheMatchingRosterArrives() = runTest(testDispatcher) {
@@ -632,6 +659,23 @@ class PlaybackPhysicsAndFooterTest {
         assertEquals("t3", queue.advance()?.id)
         assertNull(queue.previewTap)
         assertNull(queue.advance())
+    }
+
+    @Test
+    fun `session queue verifies preview media before promotion and skips evicted cards`() {
+        val queue = PlaybackSessionQueue()
+        queue.enqueue(listOf(sampleTap("t3"), sampleTap("t2"), sampleTap("t1")))
+        assertEquals("t1", queue.activeTap?.id)
+        assertEquals("t2", queue.previewTap?.id)
+
+        val promoted = queue.promotePreviewToActive { path -> !path.contains("t2") }
+
+        assertEquals("t3", promoted?.id)
+        assertEquals("t3", queue.activeTap?.id)
+        assertNull(queue.previewTap)
+
+        assertNull(queue.promotePreviewToActive { false })
+        assertNull(queue.activeTap)
     }
 
     // -------------------------------------------------------------------------
