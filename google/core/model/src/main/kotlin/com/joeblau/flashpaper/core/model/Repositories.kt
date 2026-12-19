@@ -24,6 +24,7 @@ interface AuthRepository {
     val authState: StateFlow<AuthState>
     suspend fun signInWithGoogle(idToken: String, displayName: String?, email: String?, photoUrl: String?): Result<FlashUser>
     suspend fun signInDemoOffline(displayName: String = "Flashpaper User"): Result<FlashUser>
+    suspend fun hasCompletedProfileSetup(uid: String): Boolean = false
     suspend fun refreshSession(): AuthState
     suspend fun signOut()
     suspend fun deleteAccount(): Result<Unit> =

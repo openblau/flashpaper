@@ -125,7 +125,7 @@ fun FlashpaperAppRoot(
     modifier: Modifier = Modifier,
     openInboxRequestCount: Int = 0,
     phoneLink: String? = null,
-    onDismissPhoneLink: () -> Unit = {},
+    onDismissPhoneLink: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -257,6 +257,13 @@ fun FlashpaperAppRoot(
                 haptics = container.haptics,
                 onOnboardingComplete = { hasSeenOnboarding = true },
                 modifier = modifier,
+                suggestedProfileName = container.cloud.authRepository::suggestedProfileName,
+                onProfileSetupSkipped = { user ->
+                    container.cloud.authRepository.updateCachedUser(
+                        user = user,
+                        markProfileSetupComplete = true,
+                    )
+                },
                 groupCapturePreferencesStore = container.sensorPreferencesStore,
                 requestGoogleSignIn = requestGoogleSignIn,
                 enableDemoSignInFallback = !openedInvite,
@@ -306,7 +313,12 @@ fun FlashpaperAppRoot(
             val user = signedInState?.user
             if (user != null) {
                 if (phoneLink != null && bootstrap.bootstrappedUid == user.uid) {
-                    PhoneLinkDialog(container, phoneLink, onDismissPhoneLink)
+                    PhoneLinkDialog(
+                        text = phoneLink,
+                        previewPhoneLink = container.cloud.peerPush::previewPhoneLink,
+                        joinPhoneLink = container.cloud.peerPush::joinPhoneLink,
+                        dismiss = { onDismissPhoneLink(phoneLink) },
+                    )
                 }
                 FlashpaperMainNavHost(
                     container = container,
@@ -361,8 +373,15 @@ private fun FlashpaperMainNavHost(
 
     var menuVisible by rememberSaveable(signedInUser.uid) { mutableStateOf(false) }
 
+    val sensorPermissionRequests = remember(appContext) {
+        SensorPermissionRequestTracker(
+            appContext.getSharedPreferences(SensorPermissionRequestTracker.PREFERENCES_NAME, Context.MODE_PRIVATE),
+        )
+    }
     var requestedSensorPermissions by rememberSaveable(signedInUser.uid) {
-        mutableStateOf<List<String>>(emptyList())
+        mutableStateOf(
+            SensorSetting.entries.filter(sensorPermissionRequests::hasRequested).map { it.name },
+        )
     }
     var pendingPermissionCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
 
@@ -375,13 +394,19 @@ private fun FlashpaperMainNavHost(
     }
 
     val requestSensorPermission: (SensorSetting, () -> Unit) -> Unit = { setting, onResult ->
-        requestedSensorPermissions = (requestedSensorPermissions + setting.name).distinct()
         val permissions = permissionsForSensor(setting)
         if (permissions.isEmpty()) {
             onResult()
         } else {
             pendingPermissionCallback = onResult
-            sensorPermissionLauncher.launch(permissions)
+            try {
+                sensorPermissionLauncher.launch(permissions)
+                sensorPermissionRequests.recordLaunch(setting, permissions)
+                requestedSensorPermissions = (requestedSensorPermissions + setting.name).distinct()
+            } catch (error: Exception) {
+                pendingPermissionCallback = null
+                throw error
+            }
         }
     }
 
@@ -1004,10 +1029,14 @@ private fun MenuAutoFlushPolicy.toCloudAutoFlushPolicy(): CloudAutoFlushPolicy =
 }
 
 @Composable
-private fun PhoneLinkDialog(container: FlashpaperAppContainer, text: String, dismiss: () -> Unit) {
-    val push = container.cloud.peerPush
+internal fun PhoneLinkDialog(
+    text: String,
+    previewPhoneLink: (String) -> String?,
+    joinPhoneLink: suspend (String) -> Unit,
+    dismiss: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
-    val title = remember(text) { push.previewPhoneLink(text) }
+    val title = remember(text, previewPhoneLink) { previewPhoneLink(text) }
     var busy by remember(text) { mutableStateOf(false) }
     var result by remember(text) { mutableStateOf<String?>(null) }
     val canJoin = title != null && result == null
@@ -1027,8 +1056,8 @@ private fun PhoneLinkDialog(container: FlashpaperAppContainer, text: String, dis
                     busy = true
                     scope.launch {
                         try {
-                            push.joinPhoneLink(text)
-                            result = "Check My Groups for confirmation from the owner’s phone."
+                            joinPhoneLink(text)
+                            dismiss()
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {

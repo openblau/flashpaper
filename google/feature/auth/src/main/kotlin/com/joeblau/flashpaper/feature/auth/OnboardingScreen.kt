@@ -10,6 +10,7 @@ import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -58,6 +59,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -386,6 +389,36 @@ private fun openAppSettings(context: Context) {
     runCatching { context.startActivity(intent) }
 }
 
+private val PendingProfileUserSaver = Saver<FlashUser?, Bundle>(
+    save = { user ->
+        user?.let {
+            Bundle().apply {
+                putString("uid", it.uid)
+                putString("displayName", it.displayName)
+                putString("email", it.email)
+                putString("avatarUrl", it.avatarUrl)
+                putString("localAvatarPath", it.localAvatarPath)
+                putLong("updatedAtEpochMs", it.updatedAtEpochMs)
+            }
+        }
+    },
+    restore = { bundle ->
+        FlashUser(
+            uid = bundle.getString("uid").orEmpty(),
+            displayName = bundle.getString("displayName").orEmpty(),
+            email = bundle.getString("email"),
+            avatarUrl = bundle.getString("avatarUrl"),
+            localAvatarPath = bundle.getString("localAvatarPath"),
+            updatedAtEpochMs = bundle.getLong("updatedAtEpochMs"),
+        ).takeIf { it.uid.isNotEmpty() }
+    },
+)
+
+private val PromptedPermissionsSaver = Saver<Set<String>, ArrayList<String>>(
+    save = { ArrayList(it) },
+    restore = { it.toSet() },
+)
+
 /**
  * Complete 7-step Onboarding flow (`Step 1 of 7` through `Step 7 of 7`) with 1:1 Apple parity:
  * 1. Google Account sign-in (with inline Profile Setup sheet + offline demo fallback on emulator)
@@ -407,35 +440,58 @@ fun OnboardingScreen(
     haptics: HapticsEngine,
     onOnboardingComplete: () -> Unit,
     modifier: Modifier = Modifier,
+    suggestedProfileName: () -> String? = { null },
+    onProfileSetupSkipped: suspend (FlashUser) -> Unit = {},
+    profileSetupContent: @Composable (
+        user: FlashUser,
+        suggestedName: String?,
+        onComplete: (FlashUser) -> Unit,
+        onDismiss: () -> Unit,
+    ) -> Unit = { user, suggestedName, onComplete, onDismiss ->
+        ProfileSetupSheet(
+            user = user,
+            userRepository = userRepository,
+            haptics = haptics,
+            mode = ProfileSetupMode.SETUP,
+            suggestedName = suggestedName,
+            onComplete = onComplete,
+            onDismiss = onDismiss,
+        )
+    },
     groupCapturePreferencesStore: GroupCapturePreferencesStore? = null,
     requestGoogleSignIn: (suspend () -> Result<FlashUser>)? = null,
     enableDemoSignInFallback: Boolean = true,
     initialStep: OnboardingStep = OnboardingStep.GOOGLE_ACCOUNT,
     environmentOverride: OnboardingEnvironment? = null,
+    reduceMotionOverride: Boolean? = null,
 ) {
     FlashpaperTheme(followSystemTheme = true) {
         val context = LocalContext.current
         val density = LocalDensity.current
         val lifecycleOwner = LocalLifecycleOwner.current
         val scope = rememberCoroutineScope()
-        val reduceMotion = remember(context) { isSystemReduceMotionEnabled(context) }
+        val reduceMotion = reduceMotionOverride ?: remember(context) { isSystemReduceMotionEnabled(context) }
         val slideOffsetPx = remember(density) { with(density) { 24.dp.roundToPx() } }
         val latestEnvironmentOverride by rememberUpdatedState(environmentOverride)
         val globalSensorPauses by preferencesRepository.globalSensorPauses.collectAsStateWithLifecycle()
         val onboardingUser by userRepository.currentUser.collectAsStateWithLifecycle()
 
-        var currentStep by remember { mutableStateOf(initialStep) }
+        var currentStep by rememberSaveable(initialStep) { mutableStateOf(initialStep) }
         var isLoading by remember { mutableStateOf(false) }
-        var errorMessage by remember { mutableStateOf<String?>(null) }
-        var promptedPermissions by remember { mutableStateOf(emptySet<String>()) }
-        var awaitingSettingsReturnForStep by remember { mutableStateOf<OnboardingStep?>(null) }
-        var weatherDecisionMade by remember { mutableStateOf(false) }
-        var showWeatherConsentDialog by remember { mutableStateOf(false) }
-        var pendingProfileUser by remember { mutableStateOf<FlashUser?>(null) }
-        var cameraDeniedButtonOverride by remember { mutableStateOf(false) }
-        var micDeniedButtonOverride by remember { mutableStateOf(false) }
+        var errorMessage by rememberSaveable { mutableStateOf<String?>(null) }
+        var promptedPermissions by rememberSaveable(stateSaver = PromptedPermissionsSaver) {
+            mutableStateOf(emptySet<String>())
+        }
+        var awaitingSettingsReturnForStep by rememberSaveable { mutableStateOf<OnboardingStep?>(null) }
+        var weatherDecisionMade by rememberSaveable { mutableStateOf(false) }
+        var showWeatherConsentDialog by rememberSaveable { mutableStateOf(false) }
+        var pendingProfileUser by rememberSaveable(stateSaver = PendingProfileUserSaver) {
+            mutableStateOf<FlashUser?>(null)
+        }
+        var cameraDeniedButtonOverride by rememberSaveable { mutableStateOf(false) }
+        var micDeniedButtonOverride by rememberSaveable { mutableStateOf(false) }
         var completionTriggered by remember { mutableStateOf(false) }
-        var resumeRefreshTick by remember { mutableIntStateOf(0) }
+        var resumeRefreshTick by rememberSaveable { mutableIntStateOf(0) }
 
         val liveEnv = remember(
             environmentOverride,
@@ -518,17 +574,19 @@ fun OnboardingScreen(
         }
 
         fun finishSharingStep(step: OnboardingStep, approved: Boolean) {
-            if (!approved && step != OnboardingStep.WEATHER) {
-                advanceAfter(step)
-                return
-            }
             isLoading = true
             scope.launch {
                 try {
                     preferencesRepository.updateGlobalSensorPauses { current ->
                         when (step) {
-                            OnboardingStep.LOCATION -> current.copy(hasLocationConsent = true, locationPaused = false)
-                            OnboardingStep.MOTION -> current.copy(hasMotionConsent = true, motionPaused = false)
+                            OnboardingStep.LOCATION -> current.copy(
+                                hasLocationConsent = approved,
+                                locationPaused = !approved,
+                            )
+                            OnboardingStep.MOTION -> current.copy(
+                                hasMotionConsent = approved,
+                                motionPaused = !approved,
+                            )
                             OnboardingStep.WEATHER -> current.copy(hasWeatherConsent = approved, weatherPaused = !approved)
                             else -> error("Unexpected sharing step: $step")
                         }
@@ -661,12 +719,12 @@ fun OnboardingScreen(
             finishWeather(approved = granted)
         }
 
-        fun handleSignedInUser(user: FlashUser) {
+        suspend fun handleSignedInUser(user: FlashUser) {
             haptics.play(HapticCue.SELECTION)
             val needsSetup = ProfileSetupPolicy.shouldPresent(
                 user = user,
                 duringOnboarding = true,
-                hasCompletedProfileSetup = false,
+                hasCompletedProfileSetup = authRepository.hasCompletedProfileSetup(user.uid),
             )
             if (needsSetup) {
                 pendingProfileUser = user
@@ -681,11 +739,9 @@ fun OnboardingScreen(
             scope.launch {
                 val result = SignInRetryPolicy.executeWithSingleRetry {
                     runCatching {
-                        if (requestGoogleSignIn != null) {
-                            requestGoogleSignIn.invoke()
-                        } else {
-                            authRepository.signInDemoOffline()
-                        }
+                        requestGoogleSignIn?.invoke() ?: Result.failure(
+                            IllegalStateException("Google Sign-In is unavailable on this device."),
+                        )
                     }.getOrElse { Result.failure(it) }
                 }
                 isLoading = false
@@ -797,10 +853,11 @@ fun OnboardingScreen(
             haptics.play(HapticCue.TAP)
             when (currentStep) {
                 OnboardingStep.WEATHER -> finishWeather(approved = false)
-                OnboardingStep.NOTIFICATIONS,
                 OnboardingStep.LOCATION,
                 OnboardingStep.MOTION,
-                -> advanceAfter(currentStep)
+                -> finishSharingStep(currentStep, approved = false)
+
+                OnboardingStep.NOTIFICATIONS -> advanceAfter(currentStep)
 
                 OnboardingStep.GOOGLE_ACCOUNT,
                 OnboardingStep.CAMERA,
@@ -859,19 +916,27 @@ fun OnboardingScreen(
 
         // Inline Profile Setup sheet right after Step 0 sign-in (1:1 RootViewController.swift:46-50).
         pendingProfileUser?.let { signedInUser ->
-            ProfileSetupSheet(
-                user = signedInUser,
-                userRepository = userRepository,
-                haptics = haptics,
-                mode = ProfileSetupMode.SETUP,
-                suggestedName = ProfileName.usable(signedInUser.displayName),
-                onComplete = {
+            profileSetupContent(
+                signedInUser,
+                suggestedProfileName(),
+                {
                     pendingProfileUser = null
                     advanceAfter(OnboardingStep.GOOGLE_ACCOUNT)
                 },
-                onDismiss = {
-                    pendingProfileUser = null
-                    advanceAfter(OnboardingStep.GOOGLE_ACCOUNT)
+                {
+                    if (!isLoading) {
+                        isLoading = true
+                        scope.launch {
+                            try {
+                                onProfileSetupSkipped(signedInUser)
+                                pendingProfileUser = null
+                                advanceAfter(OnboardingStep.GOOGLE_ACCOUNT)
+                            } catch (_: java.io.IOException) {
+                                isLoading = false
+                                showError("Couldn’t save your profile choice. Please try again.")
+                            }
+                        }
+                    }
                 },
             )
         }
@@ -1090,8 +1155,7 @@ fun OnboardingScreen(
                                     }
                                 } else if (
                                     currentStep == OnboardingStep.GOOGLE_ACCOUNT &&
-                                    enableDemoSignInFallback &&
-                                    requestGoogleSignIn != null
+                                    enableDemoSignInFallback
                                 ) {
                                     TextButton(
                                         onClick = ::triggerDemoOfflineSignIn,
