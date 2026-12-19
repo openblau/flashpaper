@@ -155,6 +155,7 @@ private data class PendingInviteEntry(
     val token: String,
     val canonicalUrl: String,
     val receivedAtEpochMs: Long,
+    val opened: Boolean = false,
 )
 
 /**
@@ -197,6 +198,14 @@ class GroupInvitationInbox(
     private val _pendingUrls = MutableStateFlow<List<String>>(emptyList())
     val pendingUrls: StateFlow<List<String>> = _pendingUrls.asStateFlow()
 
+    private val _hasOpenedInvite = MutableStateFlow(false)
+    val hasOpenedInvite: StateFlow<Boolean> = _hasOpenedInvite.asStateFlow()
+
+    private fun publishPendingLocked() {
+        _pendingUrls.value = pending.map { it.canonicalUrl }
+        _hasOpenedInvite.value = pending.any { it.opened }
+    }
+
     init {
         scope?.launch(ioDispatcher) {
             queueMutex.withLock {
@@ -209,23 +218,30 @@ class GroupInvitationInbox(
      * Validates, deduplicates, and atomically persists an incoming invite URL.
      * Returns `true` if the URL was a valid Flashpaper App Link (whether newly queued or already queued).
      */
-    suspend fun enqueue(inviteUrl: String): Boolean {
+    suspend fun enqueue(inviteUrl: String, opened: Boolean = false): Boolean {
         val token = InviteLinkParser.parseInviteToken(inviteUrl) ?: return false
         val canonical = InviteLinkParser.buildInviteUrl(token)
         withContext(ioDispatcher) {
             queueMutex.withLock {
                 ensureLoadedLocked()
-                if (pending.none { it.token == token }) {
+                val index = pending.indexOfFirst { it.token == token }
+                if (index < 0) {
                     pending.add(
                         PendingInviteEntry(
                             token = token,
                             canonicalUrl = canonical,
                             receivedAtEpochMs = clockMs(),
+                            opened = opened,
                         ),
                     )
-                    persistLocked()
-                    _pendingUrls.value = pending.map { it.canonicalUrl }
+                } else if (opened && !pending[index].opened) {
+                    // A notification can arrive before the user taps it.
+                    pending[index] = pending[index].copy(opened = true)
+                } else {
+                    return@withLock
                 }
+                persistLocked()
+                publishPendingLocked()
             }
         }
         return true
@@ -294,7 +310,7 @@ class GroupInvitationInbox(
             ensureLoadedLocked()
             pending.removeAll { it.token == token }
             persistLocked()
-            _pendingUrls.value = pending.map { it.canonicalUrl }
+            publishPendingLocked()
         }
     }
 
@@ -320,7 +336,7 @@ class GroupInvitationInbox(
 
         pending.clear()
         pending.addAll(loaded)
-        _pendingUrls.value = pending.map { it.canonicalUrl }
+        publishPendingLocked()
     }
 
     private fun persistLocked() {
