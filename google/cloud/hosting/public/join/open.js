@@ -1,5 +1,7 @@
 // Only the group and admin labels are public. The invitation stays in the fragment.
 const generic = document.getElementById('generic');
+const previewURL = generic.src;
+const previewAlt = generic.alt;
 const card = document.getElementById('card');
 const actions = document.getElementById('actions');
 const message = document.getElementById('message');
@@ -24,9 +26,8 @@ function showInvitation() {
   const token = location.hash.slice(1);
   actions.hidden = true;
   generic.hidden = false;
-  const preview = !token && (generic.dataset.group || generic.dataset.admin);
-  generic.src = preview ? generic.dataset.preview : '/join/invite-31.jpg';
-  generic.alt = preview ? generic.dataset.alt : 'Join a group on Flashpaper';
+  if (generic.src !== previewURL) generic.src = previewURL;
+  generic.alt = previewAlt;
   card.hidden = true;
   card.removeAttribute('aria-label');
   openLink.removeAttribute('href');
@@ -49,8 +50,12 @@ function showInvitation() {
     actions.hidden = false;
     // Artwork is optional. Even on a slow connection the link should work immediately.
     // The token decides the title. Ignore any byline from a mismatched preview.
-    const admin = generic.dataset.group === name ? generic.dataset.admin : '';
-    showCard(token, name, admin).catch(() => {});
+    const matches = generic.dataset.group === name;
+    if (!matches && (generic.dataset.group || generic.dataset.admin)) {
+      generic.src = '/join/invite-31.jpg';
+      generic.alt = 'Join a group on Flashpaper';
+    }
+    showCard(token, name, matches ? generic.dataset.admin : '').catch(() => {});
   } catch {
     message.textContent = 'This invitation is incomplete. Ask the group owner for a new link.';
   }

@@ -43,12 +43,12 @@
     a:focus-visible { outline: 3px solid #ffad5f; outline-offset: 4px }
     small { color: #b6ada4; font-size: 14px }
   </style>
-  <script defer src="/join/open.js"></script>
+  <script defer src="/join/open.js?v=2"></script>
 </head>
 <body>
   <main>
-    <img id="generic" width="1200" height="630" src="/join/invite-31.jpg" alt="Join a group on Flashpaper"
-         data-group="{{group}}" data-admin="{{admin}}" data-preview="{{preview}}" data-alt="{{alt}}">
+    <img id="generic" width="1200" height="630" src="{{preview}}" alt="{{alt}}"
+         data-group="{{group}}" data-admin="{{admin}}">
     <canvas id="card" hidden width="1200" height="630" role="img" dir="ltr"></canvas>
     <h1>Group invitation</h1>
     <p id="message" role="status">Open the complete invitation link you received from the group owner.</p>

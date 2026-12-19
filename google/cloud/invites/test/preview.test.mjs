@@ -23,6 +23,7 @@ test("previews expose only display labels, with no script or fragment required",
   assert.doesNotMatch(html, /private|secret|\{\{\w+}}/);
   const url = "https://flashpaper-app.web.app/join/";
   const escaped = query.replace("&", "&amp;");
+  assert.ok(html.includes('src="/join/card.jpg' + escaped + '"'));
   assert.ok(html.includes('property="og:url" content="' + url + "invite" + escaped + '"'));
   for (const tag of ["og:image", "twitter:image"]) {
     assert.ok(html.includes(tag + '" content="' + url + "card.jpg" + escaped + '"'));
