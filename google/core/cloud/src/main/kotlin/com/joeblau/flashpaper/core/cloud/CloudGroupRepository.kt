@@ -204,6 +204,7 @@ class CloudGroupRepository(
 
     override suspend fun fetchAllGroups(): Result<List<FlashGroup>> = withContext(ioDispatcher) {
         runCatching {
+            authRepository.awaitSessionRestored()
             val uid = authRepository.currentUidOrNull()
                 ?: throw CloudSyncError.AccountUnavailable()
             serializeAccount(uid) {

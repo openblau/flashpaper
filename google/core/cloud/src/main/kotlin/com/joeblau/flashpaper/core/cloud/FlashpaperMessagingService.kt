@@ -262,7 +262,10 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
                 cachedGroups.none { it.id == targetGroupId }
 
             if (cachedGroups.isEmpty() || missingTargetGroup) {
-                runCatching { groupRepository.fetchAllGroups() }
+                val groupsResult = groupRepository.fetchAllGroups()
+                if (groupsResult.isFailure) {
+                    return@coroutineScope Result.failure(groupsResult.exceptionOrNull()!!)
+                }
                 return@coroutineScope messageRepository.syncInbox(silent = true, triggeredByPush = true)
             }
 

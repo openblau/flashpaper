@@ -213,7 +213,7 @@ data class SealedVideoEnvelope(
     )
 
     fun processedId(recipientUid: String): String =
-        VideoEnvelopeCodec.processedId(recipientUid, envelopeId)
+        VideoEnvelopeCodec.processedId(recipientUid, envelopeId, groupId)
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -765,9 +765,8 @@ class VideoEnvelopeCodec(
         fun envelopeIdFor(manifestBytes: ByteArray): String =
             ENVELOPE_ID_PREFIX + PublicKeyCryptography.sha256Hex(manifestBytes)
 
-        /** Local processed-delivery key matching Apple's `"\(recipient)/\(record.recordID.recordName)"`. */
-        fun processedId(recipientUid: String, envelopeId: String): String =
-            "$recipientUid/$envelopeId"
+        fun processedId(recipientUid: String, envelopeId: String, groupId: String? = null): String =
+            if (groupId == null) "$recipientUid/$envelopeId" else "$recipientUid/$groupId/$envelopeId"
 
         /** SHA-256 digest of a capability receipt ID (`SHA256(UTF8(receiptId))`, 32 bytes). */
         fun receiptHash(receiptId: String): ByteArray =
@@ -985,7 +984,7 @@ class VideoEnvelopeCodec(
                     .mapTo(HashSet(validReceiptIds.size)) { ByteArrayKey(receiptHash(it)) }
 
                 if (ByteArrayKey(packet.receiptHash) !in deliveredHashes) {
-                    if (processedId(recipientUid, header.envelopeId) in processedIds) {
+                    if (processedId(recipientUid, header.envelopeId, header.groupId) in processedIds) {
                         receiptRetries.add(header)
                     } else {
                         downloads.add(header.envelopeId)

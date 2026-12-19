@@ -11,6 +11,7 @@ import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
@@ -92,6 +93,8 @@ internal data class MediaFrame(
     }
 }
 
+internal typealias PeerMediaConnector = suspend (user: String, peer: String, channel: PeerChannel, idleShutdownMs: Long?) -> Unit
+
 internal class PhoneMedia(
     private val context: Context,
     private val scope: CoroutineScope,
@@ -99,6 +102,7 @@ internal class PhoneMedia(
     private val uid: () -> String?,
     private val onInbox: (String) -> Unit,
     private val httpClientProvider: (() -> OkHttpClient)? = null,
+    private val backgroundConnector: PeerMediaConnector? = null,
 ) {
     private val root = File(context.noBackupFilesDir, "peer-media")
     private val files = context.filesDir
@@ -206,27 +210,37 @@ internal class PhoneMedia(
 
         if (active) {
             refresh()
-            if (expectedMediaId == null) return@withContext true
-            val waiter = backgroundWaiters.computeIfAbsent(expectedMediaId) { CompletableDeferred() }
-            return@withContext withTimeoutOrNull(timeoutMs) { waiter.await(); true } ?: false
+            if (expectedMediaId != null) {
+                val waiter = backgroundWaiters.computeIfAbsent(expectedMediaId) { CompletableDeferred() }
+                return@withContext try {
+                    withTimeoutOrNull(timeoutMs) { waiter.await(); true } ?: false
+                } finally {
+                    backgroundWaiters.remove(expectedMediaId, waiter)
+                }
+            }
         }
 
         val waiter = expectedMediaId?.let { id ->
             backgroundWaiters.computeIfAbsent(id) { CompletableDeferred() }
         }
         try {
+            val failedConnections = AtomicInteger(0)
             withTimeoutOrNull(timeoutMs) {
                 coroutineScope {
                     val jobs = channels.map { (peer, channel) ->
                         launch {
                             runCatching {
-                                connect(
-                                    user = user,
-                                    peer = peer,
-                                    channel = channel,
-                                    idleShutdownMs = BACKGROUND_IDLE_SHUTDOWN_MS,
-                                )
-                            }
+                                if (backgroundConnector != null) {
+                                    backgroundConnector(user, peer, channel, BACKGROUND_IDLE_SHUTDOWN_MS)
+                                } else {
+                                    connect(
+                                        user = user,
+                                        peer = peer,
+                                        channel = channel,
+                                        idleShutdownMs = BACKGROUND_IDLE_SHUTDOWN_MS,
+                                    )
+                                }
+                            }.onFailure { failedConnections.incrementAndGet() }
                         }
                     }
                     if (waiter != null) {
@@ -238,7 +252,7 @@ internal class PhoneMedia(
                         jobs.joinAll()
                     }
                 }
-                true
+                waiter != null || failedConnections.get() == 0
             } ?: false
         } finally {
             if (expectedMediaId != null && waiter != null) {

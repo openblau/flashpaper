@@ -253,9 +253,12 @@ class PeerPush internal constructor(
     onInbox: (String) -> Unit,
     private val httpClientProvider: (() -> OkHttpClient)? = null,
     private val onNotificationsChanged: ((uid: String, alertNewArrival: Boolean) -> Unit)? = null,
+    private val mediaBackgroundConnector: PeerMediaConnector? = null,
     private val uid: () -> String?,
 ) : PeerNotifications {
-    internal val media = PhoneMedia(context, scope, this, uid, onInbox, httpClientProvider)
+    internal val media = PhoneMedia(
+        context, scope, this, uid, onInbox, httpClientProvider, mediaBackgroundConnector,
+    )
     private val ephemeralPeerTaps = java.util.concurrent.ConcurrentHashMap<String, InboxNotificationItem>()
     private val pendingMediaLock = Any()
 
@@ -847,6 +850,8 @@ class PeerPush internal constructor(
                 completePendingHandoffs(user, token)
             }
         }
+        media.syncInBackground(peerId = null)
+        Unit
     }
 
     override suspend fun sendTap(peer: ByteArray) = withContext(Dispatchers.IO) {
@@ -1196,7 +1201,9 @@ class PeerPush internal constructor(
         if (previous != null && (previous.state == State.MEMBER || previous.generation >= entry.generation)) return true
         if (ownedGroup(entry.group)?.ownerUid != user) {
             // A background push may arrive before the owner's roster has loaded.
-            if (!prefs.contains("deferred." + slot)) prefs.edit().putString("deferred." + slot, box).apply()
+            if (!prefs.contains("deferred." + slot)) {
+                check(prefs.edit().putString("deferred." + slot, box).commit())
+            }
             return true
         }
         val effect = applyGroupSignal(listOf(entry), entry.peer, entry.signal(GroupSignal.Action.JOIN), now) ?: return true
