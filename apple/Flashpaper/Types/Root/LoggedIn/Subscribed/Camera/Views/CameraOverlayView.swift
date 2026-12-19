@@ -112,7 +112,7 @@ final class CameraOverlayView: UIView {
     private var annotationTextViewWidth: NSLayoutConstraint!
     private var annotationTextViewHeight: NSLayoutConstraint!
     private var lastLayoutWidth: CGFloat = 0
-    private let recordingProgressView = RecordProgressView()
+    let recordingProgressView = RecordProgressView()
     private var measuredKeyboard: CGSize?
 
     private lazy var settingsStack = controlStack([sensors.sensorsButton])

@@ -6,7 +6,7 @@ import type { Message } from "firebase-admin/messaging";
 export type RequestBody =
   | { action: "register"; route: string; owner: string; token: string }
   | { action: "revoke"; route: string; owner: string }
-  | { action: "notify" | "group"; route: string; box: string };
+  | { action: "notify" | "group" | "silent"; route: string; box: string };
 
 export class Rejected extends Error {
   readonly status: number;
@@ -27,7 +27,7 @@ export function parseBody(input: unknown): RequestBody {
   const { action, route, owner, token, box } = input as Record<string, unknown>;
   const fields = Object.keys(input).length;
   if (!key(route)) throw new Rejected(400);
-  if ((action === "notify" || action === "group") && fields === 3 && typeof box === "string"
+  if ((action === "notify" || action === "group" || action === "silent") && fields === 3 && typeof box === "string"
       && /^[A-Za-z0-9_-]{64,256}$/.test(box) && Buffer.from(box, "base64url").toString("base64url") === box) {
     return { action, route, box };
   }
@@ -39,13 +39,34 @@ export function parseBody(input: unknown): RequestBody {
   throw new Rejected(400);
 }
 
+export interface StreamTicket {
+  room: string;
+  side: "a" | "b";
+  expiresAt: Date;
+}
+
+export const STREAM_TICKET_TTL_MS = 60_000;
+
 export function streamSession(input: unknown, incoming: Route | undefined, outgoing: Route | undefined, now: number) {
   const { action, route, owner, peer } = input as Record<string, unknown>;
   if (action !== "stream" || Object.keys(input as object).length !== 4 ||
       !key(route) || !key(peer) || peer === route || !key(owner)) throw new Rejected(400);
   if (!incoming || !outgoing || incoming.expiresAt.getTime() <= now || outgoing.expiresAt.getTime() <= now ||
       incoming.ownerHash !== digest(owner)) throw new Rejected(403);
-  return { room: digest("live/v1/" + [route, peer].sort().join("/")), side: route < peer ? "a" : "b" };
+  return { room: digest("live/v1/" + [route, peer].sort().join("/")), side: (route < peer ? "a" : "b") as "a" | "b" };
+}
+
+export function parseRedeem(input: unknown): string {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Rejected(400);
+  const { action, ticket } = input as Record<string, unknown>;
+  if (action !== "redeem" || Object.keys(input).length !== 2 || !key(ticket)) throw new Rejected(400);
+  return ticket;
+}
+
+export function redeemTicket(record: StreamTicket | undefined, now: number): { room: string; side: "a" | "b" } {
+  if (!record || record.expiresAt.getTime() <= now || !key(record.room) ||
+      (record.side !== "a" && record.side !== "b")) throw new Rejected(403);
+  return { room: record.room, side: record.side };
 }
 
 export interface Route {
@@ -56,12 +77,14 @@ export interface Route {
   count: number;
 }
 
+export const MAX_PUSHES_PER_MINUTE = 60;
+
 export function transition(input: RequestBody, current: Route | undefined, now: number): Route | null {
   if ("box" in input) {
     if (!current || current.expiresAt.getTime() <= now) throw new Rejected(404);
     const window = Math.floor(now / 60_000);
     const count = current.window === window ? current.count + 1 : 1;
-    if (count > 12) throw new Rejected(429);
+    if (count > MAX_PUSHES_PER_MINUTE) throw new Rejected(429);
     return { ...current, count, window };
   }
   const ownerHash = digest(input.owner);
@@ -74,23 +97,38 @@ export function transition(input: RequestBody, current: Route | undefined, now: 
 }
 
 export function peerMessage(input: Extract<RequestBody, {box: string}>, token: string, now: number): Message {
-  // A group handshake needs both phones to process the change. The system alert lets
-  // the recipient open the app when iOS defers background delivery. No custom text.
+  // User-visible taps, media hints (`notify`), and group handshakes (`group`) must use alert-priority
+  // APNs so iOS never throttles or drops bursts in Low Power Mode. Generic privacy-safe copy only —
+  // never put sender names or titles on the wire. Silent maintenance (`silent`, e.g. key rotation)
+  // stays background-only so it never surfaces a user-visible alert.
+  const silent = input.action === "silent";
   const group = input.action === "group";
+  const aps = silent
+    ? { contentAvailable: true }
+    : group
+      ? {
+          contentAvailable: true,
+          sound: "default",
+          alert: { title: "Flashpaper", body: "Open My Groups to check a paired phone’s update." },
+          threadId: "phone-groups",
+        }
+      : {
+          contentAvailable: true,
+          sound: "default",
+          alert: { title: "Flashpaper", body: "New Flash" },
+          threadId: "flashpaper-peer",
+        };
   return {
     token,
     data: { type: "peer_sync_v1", route: input.route, box: input.box },
     android: { priority: "high", ttl: 86400_000 },
     apns: {
       headers: {
-        "apns-priority": group ? "10" : "5", "apns-push-type": group ? "alert" : "background",
+        "apns-priority": silent ? "5" : "10",
+        "apns-push-type": silent ? "background" : "alert",
         "apns-expiration": String(Math.floor(now / 1000) + 86400),
       },
-      payload: { aps: group ? {
-        contentAvailable: true,
-        alert: { title: "Flashpaper", body: "Open My Groups to check a paired phone’s update." },
-        threadId: "phone-groups",
-      } : { contentAvailable: true } },
+      payload: { aps },
     },
   };
 }

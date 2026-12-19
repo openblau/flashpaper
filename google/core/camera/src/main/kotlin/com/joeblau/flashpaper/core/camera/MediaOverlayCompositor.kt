@@ -456,18 +456,15 @@ object MediaOverlayCompositor {
         }
         val hasOverlay = hasEdits(drawingBitmap, textBitmap, musicBadgeBitmap, musicTrack)
         if (!hasOverlay && soundtrack == null) {
-            return Result.success(inputVideoFile)
+            return withContext(Dispatchers.IO) {
+                runCatching { holdPictureThroughAudio(inputVideoFile, outputVideoFile) }
+            }
         }
 
         val (durationMs, combinedOverlay) = withContext(Dispatchers.IO) {
             outputVideoFile.parentFile?.mkdirs()
             if (outputVideoFile.exists()) outputVideoFile.delete()
-            val duration = if (soundtrack != null) {
-                MediaMetadataRetriever().use { reader ->
-                    reader.setDataSource(inputVideoFile.absolutePath)
-                    requireNotNull(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull())
-                }
-            } else 0L
+            val duration = if (soundtrack != null) movieDurationMs(inputVideoFile) else 0L
             if (!hasOverlay) return@withContext duration to null
             val layout = inspectVideoLayout(inputVideoFile)
             val width = layout.renderWidth.takeIf { it > 0 } ?: 1080
@@ -484,8 +481,12 @@ object MediaOverlayCompositor {
 
         var succeeded = false
         return try {
+            val gains = if (soundtrack != null) withContext(Dispatchers.IO) {
+                MusicDucking.analyze(inputVideoFile)
+            } else null
             val result = withContext(Dispatchers.Main) {
                 runMedia3OverlayTransform(
+                    musicGains = gains,
                     context = context.applicationContext,
                     inputVideoFile = inputVideoFile,
                     outputVideoFile = outputVideoFile,
@@ -494,8 +495,11 @@ object MediaOverlayCompositor {
                     durationMs = durationMs,
                 )
             }
-            succeeded = result.isSuccess
-            result
+            val finalMovie = withContext(Dispatchers.IO) {
+                result.mapCatching { holdPictureThroughAudio(it, outputVideoFile) }
+            }
+            succeeded = finalMovie.isSuccess
+            finalMovie
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -519,10 +523,11 @@ object MediaOverlayCompositor {
         outputVideoFile: File,
         combinedOverlay: Bitmap?,
         soundtrack: VideoSoundtrack?,
+        musicGains: FloatArray?,
         durationMs: Long,
     ): Result<File> = suspendCancellableCoroutine { continuation ->
         val effects = Effects(
-            if (soundtrack != null) listOf(halfVolume()) else emptyList(),
+            if (soundtrack != null) listOf(SoundtrackGain(floatArrayOf(MusicDucking.MICROPHONE_GAIN))) else emptyList(),
             listOfNotNull(combinedOverlay?.let { buildVideoOverlayEffect(it) }),
         )
         val editedMediaItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(inputVideoFile)))
@@ -562,7 +567,7 @@ object MediaOverlayCompositor {
         if (soundtrack == null) {
             transformer.start(editedMediaItem, outputVideoFile.absolutePath)
         } else {
-            transformer.start(soundtrack.mixWith(editedMediaItem, durationMs), outputVideoFile.absolutePath)
+            transformer.start(soundtrack.mixWith(editedMediaItem, durationMs, requireNotNull(musicGains)), outputVideoFile.absolutePath)
         }
     }
 

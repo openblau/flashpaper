@@ -3,7 +3,6 @@
 
 import Combine
 import UIKit
-import UniformTypeIdentifiers
 
 /// Manual playback is independent of whether the song link is shared.
 final class SpotifyMusicView: MusicCardPanel {
@@ -15,13 +14,9 @@ final class SpotifyMusicView: MusicCardPanel {
     private let client: SpotifyClient
     private let openButton = UIButton(configuration: .glass())
     private var nextCheck: Task<Void, Never>?
-    private var latestPlayer: (state: SpotifyPlayback, canSeek: Bool)?
-    private var latestCover: UIImage?
     private let hint = UILabel()
     private var loading: Task<Void, Never>?
     private var webCommand: Task<Void, Error>?
-    private var lookup: Task<Void, Never>?
-    private var requestedCredits: SpotifyTrackID?
     private var imageLoad: Task<Void, Never>?
     private var clock: Timer?
     private var track: SpotifyTrack?
@@ -34,7 +29,6 @@ final class SpotifyMusicView: MusicCardPanel {
     init(keyboardHeight: CGFloat, client: SpotifyClient = .shared) {
         self.client = client
         super.init(keyboardHeight: keyboardHeight, provider: .spotify)
-        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [UTType.url.identifier, UTType.plainText.identifier])
         configure()
         display(MusicProvider.attachedSpotify)
         connectionObserver = client.connectionChanged.sink { [weak self] in
@@ -65,15 +59,12 @@ final class SpotifyMusicView: MusicCardPanel {
 
     @objc private func stopObserving() {
         nextCheck?.cancel()
-        latestPlayer = nil
-        latestCover = nil
         if client.previewID == nil { loading?.cancel() }
         imageLoad?.cancel()
         clock?.invalidate()
         clock = nil
         if let phone { client.detachPlayer(phone) }
         phone = nil
-        requestedCredits = nil
     }
 
     @objc private func checkPlayback() {
@@ -101,7 +92,6 @@ final class SpotifyMusicView: MusicCardPanel {
         case let .state(state, canSeek):
             showNowPlaying(state, canSeek: canSeek)
         case let .artwork(id, image):
-            if latestPlayer?.state.track?.id == id { latestCover = image }
             if track?.id == id { showArtwork(image) }
         case .unavailable:
             phone = nil
@@ -182,42 +172,20 @@ final class SpotifyMusicView: MusicCardPanel {
     }
 
     private func updateOptions() {
-        let pinned = MusicProvider.pastedLink
         var items: [UIMenuElement] = []
-        if pinned || client.isConnected {
-            let title = pinned ? "Use Now Playing" : "Refresh Now Playing"
-            items.append(UIAction(title: title, image: UIImage(systemName: "waveform")) { [weak self] _ in
+        if client.isConnected {
+            items.append(UIAction(title: "Refresh Now Playing", image: UIImage(systemName: "waveform")) { [weak self] _ in
                 self?.useNowPlaying()
             })
         }
-        // Access the pasteboard only when the user explicitly picks Paste.
-        items.append(UIAction(title: "Paste Song Link", image: UIImage(systemName: "doc.on.clipboard"),
-                              identifier: .paste) { [weak self] _ in
-            self?.paste(itemProviders: UIPasteboard.general.itemProviders)
-        })
         items.append(importAction())
         options.menu = UIMenu(children: items)
     }
 
     func useNowPlaying() {
         Haptics.play(.selection)
-        if MusicProvider.pastedLink { unpinSong(keepSharing: true) }
         if let phone { phone.refreshState() }
         else if window != nil { checkPlayback() }
-    }
-
-    private func unpinSong(keepSharing: Bool) {
-        lookup?.cancel()
-        lookup = nil
-        requestedCredits = nil
-        pendingStart = nil
-        if keepSharing, let song = latestPlayer?.state.track {
-            MusicProvider.attach(song)
-        } else {
-            MusicProvider.clearAttachment()
-        }
-        display(latestPlayer?.state.track, playback: latestPlayer?.state, canSeek: latestPlayer?.canSeek ?? false)
-        if let latestCover { showArtwork(latestCover) }
     }
 
     private func updateAccount() {
@@ -267,86 +235,11 @@ final class SpotifyMusicView: MusicCardPanel {
         Haptics.play(.selection)
         setSync(toggle.isOn, animated: true)
         if toggle.isOn, let track {
-            MusicProvider.attach(track, pasted: playback == nil)
-        } else if MusicProvider.pastedLink {
-            unpinSong(keepSharing: false)
+            MusicProvider.attach(track)
         } else {
             MusicProvider.clearAttachment()
         }
         updateOptions()
-    }
-
-    override func paste(itemProviders: [NSItemProvider]) {
-        guard let provider = itemProviders.first(where: {
-            $0.canLoadObject(ofClass: NSURL.self) || $0.canLoadObject(ofClass: NSString.self)
-        }) else {
-            showError(SpotifyError.invalidLink)
-            Haptics.play(.warning)
-            return
-        }
-        if provider.canLoadObject(ofClass: NSURL.self) {
-            provider.loadObject(ofClass: NSURL.self) { [weak self] value, _ in
-                let link = (value as? URL)?.absoluteString ?? ""
-                Task { @MainActor in self?.pasteLink(link) }
-            }
-        } else {
-            provider.loadObject(ofClass: NSString.self) { [weak self] value, _ in
-                let link = value as? String ?? ""
-                Task { @MainActor in self?.pasteLink(link) }
-            }
-        }
-    }
-
-    func pasteLink(_ text: String) {
-        guard let id = SpotifyTrackID(link: text) else {
-            showError(SpotifyError.invalidLink)
-            Haptics.play(.warning)
-            return
-        }
-        lookup?.cancel()
-        requestedCredits = nil
-        pendingStart = nil
-        if let current = playback?.track, current.id == id {
-            MusicProvider.attach(current, pasted: true)
-            updateOptions()
-            setSync(true, animated: true)
-            return
-        }
-        // Keep the canonical link even if the user immediately closes the panel
-        // or the preview service is offline.
-        let link = SpotifyTrack(id: id, title: "Spotify track", artist: nil, artworkURL: nil)
-        MusicProvider.attach(link, pasted: true)
-        display(link)
-        Haptics.play(.selection)
-        // This lookup is independent of playback requests and keyboard lifetime.
-        // Closing the editor immediately must still enrich the selected link.
-        lookup = Task { [weak self, client] in
-            let song = try? await client.preview(id)
-            guard !Task.isCancelled else { return }
-            self?.lookup = nil
-            if let song { Self.updateSelection(with: song, panel: self) }
-            self?.loadMissingCredits()
-        }
-    }
-
-    private func loadMissingCredits() {
-        guard lookup == nil, let track, track.artist == nil, let phone, phone.isConnected,
-              requestedCredits != track.id else { return }
-        requestedCredits = track.id
-        phone.fetchCredits(for: track.id) { [weak self] title, artist in
-            let credited = SpotifyTrack(id: track.id, title: title, artist: artist,
-                                        artworkURL: track.artworkURL, durationMS: track.durationMS)
-            Self.updateSelection(with: credited, panel: self)
-        }
-    }
-
-    private static func updateSelection(with song: SpotifyTrack, panel: SpotifyMusicView?) {
-        if let selected = MusicProvider.attachedSpotify, selected.id == song.id,
-           MusicProvider.pastedLink, selected.artist == nil {
-            MusicProvider.attach(song, pasted: true)
-        }
-        guard let panel, panel.track?.id == song.id, panel.playback == nil else { return }
-        panel.display(song)
     }
 
     // App Remote pushes changes. The Web API only returns a snapshot, so
@@ -410,23 +303,11 @@ final class SpotifyMusicView: MusicCardPanel {
 
     private func showNowPlaying(_ state: SpotifyPlayback?, canSeek: Bool) {
         let song = state?.track
-        if song?.id != latestPlayer?.state.track?.id { latestCover = nil }
-        latestPlayer = state.map { ($0, canSeek) }
         if case let .start(id, _) = pendingStart, song?.id == id { pendingStart = nil }
         if pendingStart == nil { client.observePreview(state) }
-        if let attached = MusicProvider.attachedSpotify {
-            // A pasted link stays pinned. Only an explicitly enabled Now Playing
-            // selection follows track changes while the panel is open.
-            if MusicProvider.pastedLink && attached.id != song?.id {
-                display(attached)
-                loadMissingCredits()
-                return
-            }
-            if let song {
-                MusicProvider.attach(song, pasted: MusicProvider.pastedLink)
-            } else {
-                MusicProvider.clearAttachment()
-            }
+        if MusicProvider.attachedSpotify != nil {
+            if let song { MusicProvider.attach(song) }
+            else { MusicProvider.clearAttachment() }
         }
         display(song, playback: state, canSeek: canSeek)
         if song == nil { onNoTrack?() }
@@ -573,8 +454,6 @@ final class SpotifyMusicView: MusicCardPanel {
         position = min(scrubberPosition, max(0, Double(scrubber.maximumValue) - 0.001))
         lastUpdate = .now
         updateLabels()
-        // A pasted song may not be the current song. Stage its start position
-        // locally until Play so editing never moves another track's playhead.
         guard let playback else { return }
         if playback.is_playing { client.beginPreview(track.id, device: playback.device?.id) }
         refresh(.seek(Int((position * 1000).rounded())))

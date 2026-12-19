@@ -80,11 +80,17 @@ class FlashpaperCloudContainer(
         httpClientProvider = { cloudHttpClient },
     )
 
+    private var peerPushRef: PeerPush? = null
+
     val pkiRepository: CloudPkiRepository = CloudPkiRepository(
         secretKeyStore = secretKeyStore,
         currentUidProvider = { authRepository.currentUidOrNull() },
         isDemoSessionProvider = { authRepository.isDemoSession() },
         context = appContext,
+        onBeforeKeysReset = { peerPushRef?.revokeAllForKeyReset() },
+        hasLegacyPeerRoutes = { peerPushRef?.hasLegacyPeers() == true },
+        onGraceRotationCompleted = { peerPushRef?.refresh() },
+        onLegacyGraceExpired = { peerPushRef?.revokeLegacyRoutes() },
     )
 
     val peerPush = PeerPush(
@@ -98,10 +104,15 @@ class FlashpaperCloudContainer(
         },
         onInbox = { uid -> messageRepositoryRef?.loadLocalInbox(uid) },
         httpClientProvider = { cloudHttpClient },
+        onNotificationsChanged = { uid, alertNewArrival ->
+            messageRepositoryRef?.reconcileInboxNotifications(alertNewArrival = alertNewArrival, uid = uid)
+        },
     ) {
         if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
             com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
         } else null
+    }.also {
+        peerPushRef = it
     }
 
     // Wire circular callback safely via lambda indirection.
@@ -162,27 +173,56 @@ class FlashpaperCloudContainer(
     )
 
     private val pushDelegate = object : CloudPushSyncDelegate {
-        override fun onPeerPushReceived(payload: Map<String, String>) = peerPush.receive(payload)
+        override fun isAppInForeground(): Boolean = isAppInForeground.invoke()
+
+        override fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult =
+            peerPush.receive(payload)
+
+        override suspend fun onPeerMediaBackgroundSyncRequested(
+            peerId: String?,
+            expectedMediaId: String?,
+            timeoutMs: Long,
+        ): Boolean {
+            authRepository.awaitSessionRestored()
+            return peerPush.syncMediaInBackground(
+                peerId = peerId,
+                expectedMediaId = expectedMediaId,
+                timeoutMs = timeoutMs,
+            )
+        }
 
         override suspend fun onFcmTokenRefreshed(token: String) {
-            if (authRepository.currentUidOrNull() != null) {
+            val state = authRepository.awaitSessionRestored()
+            if (state is AuthState.SignedIn) {
                 registerFcmDeviceToken(token)
                 peerPush.refresh()
             }
         }
 
-        override suspend fun onSilentInboxSyncRequested(payload: Map<String, String>) {
-            FlashpaperMessagingService.runConcurrentPushSync(
+        override suspend fun onSilentInboxSyncRequested(payload: Map<String, String>): Boolean {
+            val result = FlashpaperMessagingService.runConcurrentPushSync(
+                authRepository = authRepository,
                 groupRepository = groupRepository,
                 messageRepository = messageRepository,
+                targetGroupId = payload[FlashpaperMessagingService.KEY_GROUP_ID],
             )
+            return result.isSuccess
         }
 
         override suspend fun onInvitePushReceived(groupName: String, inviteUrl: String) {
+            authRepository.awaitSessionRestored()
             groupRepository.enqueuePendingInvite(inviteUrl)
             if (!isAppInForeground()) {
                 notificationHelper.showInviteNotification(groupName = groupName, inviteUrl = inviteUrl)
             }
+        }
+
+        override fun onSyncFallbackPlaceholderRequested(recordType: String?) {
+            notificationHelper.showPendingSyncPlaceholder(recordType)
+        }
+
+        override fun onSyncFallbackExhausted() {
+            notificationHelper.clearPendingSyncPlaceholder()
         }
     }
 
@@ -288,7 +328,7 @@ class FlashpaperCloudContainer(
                     }
                 }
 
-                // 2. Clear undownloaded messages and revoke paired-phone push routes.
+                // 2. Clear undownloaded messages and revoke all paired-phone & link push routes.
                 runCatching { messageRepository.flushUndownloadedMessages(manual = true) }
                 runCatching {
                     val peerIds = peerPush.contacts().names.keys.toList()
@@ -296,6 +336,7 @@ class FlashpaperCloudContainer(
                         runCatching { peerPush.unpair(peerId) }
                     }
                 }
+                runCatching { peerPush.revokeAllForKeyReset() }
 
                 // 3. Delete cloud and local PKI keys.
                 pkiRepository.deleteKeysForAccount(uid)
@@ -322,6 +363,15 @@ class FlashpaperCloudContainer(
                             if (!doc.id.startsWith("movie-")) {
                                 runCatching { doc.reference.delete().await() }
                             }
+                        }
+                    }
+                    runCatching {
+                        val receivedByRecordName = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
+                            .whereEqualTo(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue, uid)
+                            .get()
+                            .await()
+                        for (doc in receivedByRecordName.documents) {
+                            runCatching { doc.reference.delete().await() }
                         }
                     }
                     runCatching {

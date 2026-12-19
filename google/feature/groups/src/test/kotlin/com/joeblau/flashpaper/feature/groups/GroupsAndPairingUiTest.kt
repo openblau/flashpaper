@@ -366,8 +366,16 @@ class GroupsAndPairingUiTest {
             currentUser = FlashUser(uid = "me", displayName = "Me"),
             friends = emptyList(),
         )
-        val vm = ContactSearchViewModel(userRepository = userRepo, groupRepository = groupRepo)
+        val vm = ContactSearchViewModel(
+            userRepository = userRepo, groupRepository = groupRepo,
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
+        )
         advanceUntilIdle()
+
+        var invite: String? = null
+        vm.prepareGroupInvite(group) { _, url -> invite = url }
+        advanceUntilIdle()
+        assertEquals("https://flashpaper-app.web.app/join/#g1", invite)
 
         assertEquals(2, vm.uiState.value.filteredFriends.size)
         assertFalse(vm.uiState.value.isEmptyVisible)

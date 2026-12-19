@@ -1046,10 +1046,6 @@ class CameraViewModel(
         }
     }
 
-    fun pasteMusicLink(rawLink: String) {
-        musicCoordinator?.pinSongLinkAsync(rawLink)
-    }
-
     fun useMusicNowPlaying() {
         musicCoordinator?.useNowPlaying()
     }
@@ -1477,6 +1473,9 @@ class CameraViewModel(
             showStatusToast("Couldn’t record video.", feedback = HapticCue.ERROR)
             return
         }
+        if (activeRecording === session && !session.didFinishUiTransition) {
+            musicCoordinator?.onRecordingStarted(session.musicTrack)
+        }
         haptics?.play(HapticCue.RECORDING_STARTED)
     }
 
@@ -1531,7 +1530,7 @@ class CameraViewModel(
                 activeRecording = null
             }
             _uiState.update { it.copy(isRecordingVideo = false, recordingGroupId = null) }
-            viewModelScope.launch { musicCoordinator?.onRecordingFinished() }
+            if (wasStillActive) viewModelScope.launch { musicCoordinator?.onRecordingFinished() }
             if (!wasStillActive) {
                 cancelSendController.failSend(session.sendId)
             }

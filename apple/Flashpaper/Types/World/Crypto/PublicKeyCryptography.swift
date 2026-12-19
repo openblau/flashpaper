@@ -16,11 +16,14 @@ nonisolated struct PublicKeyCryptography: Sendable {
         case invalidCiphertext
     }
 
+    private static let aadSignatureDomain = Data("Flashpaper/aad/v2".utf8)
+
     /// Generates an ephemeral key agreement key, derives a shared symmetric key via HKDF-SHA256,
-    /// seals the payload with ChaCha20-Poly1305, and signs the ciphertext + ephemeral key + recipient public key.
+    /// seals the payload with ChaCha20-Poly1305 (binding optional AAD), and signs the ciphertext + context.
     func encrypt(_ data: Data,
                  to theirEncryptionKey: Curve25519.KeyAgreement.PublicKey,
-                 signedBy ourSigningKey: Curve25519.Signing.PrivateKey) throws -> SealedMessage {
+                 signedBy ourSigningKey: Curve25519.Signing.PrivateKey,
+                 authenticating additionalData: Data = Data()) throws -> SealedMessage {
         let ephemeralKey = Curve25519.KeyAgreement.PrivateKey()
         let ephemeralPublicKey = ephemeralKey.publicKey.rawRepresentation
 
@@ -35,10 +38,16 @@ nonisolated struct PublicKeyCryptography: Sendable {
             outputByteCount: 32
         )
 
-        let ciphertext = try ChaChaPoly.seal(data, using: symmetricKey).combined
-        let signature = try ourSigningKey.signature(
-            for: ciphertext + ephemeralPublicKey + theirEncryptionKey.rawRepresentation
-        )
+        let ciphertext = try (additionalData.isEmpty
+            ? ChaChaPoly.seal(data, using: symmetricKey)
+            : ChaChaPoly.seal(data, using: symmetricKey, authenticating: additionalData)).combined
+        let signedPayload: Data = if additionalData.isEmpty {
+            ciphertext + ephemeralPublicKey + theirEncryptionKey.rawRepresentation
+        } else {
+            Self.aadSignatureDomain + protocolSalt + additionalData +
+                ciphertext + ephemeralPublicKey + theirEncryptionKey.rawRepresentation
+        }
+        let signature = try ourSigningKey.signature(for: signedPayload)
 
         return SealedMessage(
             ephemeralPublicKeyData: ephemeralPublicKey,
@@ -51,10 +60,18 @@ nonisolated struct PublicKeyCryptography: Sendable {
     /// public key and our private key agreement key, and opens the ChaCha20-Poly1305 sealed box.
     func decrypt(_ sealedMessage: SealedMessage,
                  using ourKeyEncryptionKey: Curve25519.KeyAgreement.PrivateKey,
-                 from theirSigningKey: Curve25519.Signing.PublicKey) throws -> Data {
-        let authenticatedData = sealedMessage.ciphertextData +
-            sealedMessage.ephemeralPublicKeyData +
-            ourKeyEncryptionKey.publicKey.rawRepresentation
+                 from theirSigningKey: Curve25519.Signing.PublicKey,
+                 authenticating additionalData: Data = Data()) throws -> Data {
+        let authenticatedData: Data = if additionalData.isEmpty {
+            sealedMessage.ciphertextData +
+                sealedMessage.ephemeralPublicKeyData +
+                ourKeyEncryptionKey.publicKey.rawRepresentation
+        } else {
+            Self.aadSignatureDomain + protocolSalt + additionalData +
+                sealedMessage.ciphertextData +
+                sealedMessage.ephemeralPublicKeyData +
+                ourKeyEncryptionKey.publicKey.rawRepresentation
+        }
 
         guard theirSigningKey.isValidSignature(sealedMessage.signatureData, for: authenticatedData) else {
             throw DecryptionErrors.authenticationError
@@ -81,6 +98,8 @@ nonisolated struct PublicKeyCryptography: Sendable {
             throw DecryptionErrors.invalidCiphertext
         }
 
-        return try ChaChaPoly.open(sealedBox, using: symmetricKey)
+        return try additionalData.isEmpty
+            ? ChaChaPoly.open(sealedBox, using: symmetricKey)
+            : ChaChaPoly.open(sealedBox, using: symmetricKey, authenticating: additionalData)
     }
 }

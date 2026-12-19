@@ -144,6 +144,17 @@ fun FlashpaperAppRoot(
     val signedInState = authState as? AuthState.SignedIn
     val signedInUid = signedInState?.user?.uid
     val auth = container.cloud.authRepository
+    val openedLegacyInvite by container.cloud.groupRepository.invitationInbox.hasOpenedInvite
+        .collectAsStateWithLifecycle()
+    val validPhoneInvite = remember(phoneLink) {
+        phoneLink != null && container.cloud.peerPush.previewPhoneLink(phoneLink) != null
+    }
+    val openedInvite = validPhoneInvite || openedLegacyInvite
+    if (openedInvite && signedInState != null && auth.isDemoSession()) {
+        DemoInviteWarning(onLogOut = auth::signOut, modifier = modifier)
+        return
+    }
+
     var driveReady by remember(signedInUid) { mutableStateOf(false) }
     var driveError by remember(signedInUid) { mutableStateOf(false) }
     var driveAttempt by remember(signedInUid) { mutableStateOf(0) }
@@ -207,7 +218,7 @@ fun FlashpaperAppRoot(
     val hostActivity = remember(context) { context.findHostActivity() }
     val googleWebClientId = remember(context) { resolveGoogleWebClientId(context) }
     val requestGoogleSignIn: (suspend () -> Result<FlashUser>)? =
-        remember(hostActivity, googleWebClientId, container.cloud.authRepository) {
+        remember(hostActivity, googleWebClientId, container.cloud.authRepository, openedInvite) {
             if (hostActivity != null && !googleWebClientId.isNullOrBlank()) {
                 {
                     container.cloud.authRepository.signInWithCredentialManager(
@@ -215,6 +226,9 @@ fun FlashpaperAppRoot(
                         serverClientId = googleWebClientId,
                     )
                 }
+            } else if (openedInvite) {
+                // A null callback would sign in to the offline demo automatically.
+                { Result.failure(IllegalStateException("Google Sign-In is unavailable on this device.")) }
             } else {
                 null
             }
@@ -245,7 +259,7 @@ fun FlashpaperAppRoot(
                 modifier = modifier,
                 groupCapturePreferencesStore = container.sensorPreferencesStore,
                 requestGoogleSignIn = requestGoogleSignIn,
-                enableDemoSignInFallback = true,
+                enableDemoSignInFallback = !openedInvite,
             )
         }
 
@@ -256,7 +270,7 @@ fun FlashpaperAppRoot(
                 modifier = modifier,
                 requestGoogleSignIn = requestGoogleSignIn,
                 onSignedIn = {},
-                enableDemoSignInFallback = true,
+                enableDemoSignInFallback = !openedInvite,
             )
         }
 
@@ -546,6 +560,7 @@ private fun FlashpaperMenu(
     val navController = rememberNavController()
     var showEditProfileSheet by remember { mutableStateOf(false) }
     var pairingInitialGroup by remember { mutableStateOf<FlashGroup?>(null) }
+    var createdGroupId by remember(signedInUser.uid) { mutableStateOf<String?>(null) }
 
     CameraMenuSheet(
         onDismiss = {
@@ -577,6 +592,7 @@ private fun FlashpaperMenu(
                 val googleWebClientId = remember(context) { resolveGoogleWebClientId(context) }
                 val menuController = remember(container, resolvedMusicProviderFlow, menuScope, hostActivity, googleWebClientId) {
                     MenuController(
+                        createInviteLink = container.cloud.peerPush::createPhoneLink,
                         appPreferences = container.cloud.preferencesRepository,
                         userRepository = container.cloud.userRepository,
                         groupRepository = container.cloud.groupRepository,
@@ -651,6 +667,8 @@ private fun FlashpaperMenu(
 
             composable(AppRoutes.MY_GROUPS) {
                 MyGroupsScreen(
+                    createdGroupId = createdGroupId,
+                    onCreatedGroupOpened = { createdGroupId = null },
                     peerNotifications = container.cloud.peerPush,
                     groupRepository = container.cloud.groupRepository,
                     haptics = container.haptics,
@@ -678,7 +696,10 @@ private fun FlashpaperMenu(
                     haptics = container.haptics,
                     currentUserUid = signedInUser.uid,
                     onDismiss = { navController.popBackStack() },
-                    onSaved = { navController.popBackStack() },
+                    onSaved = { group ->
+                        createdGroupId = group.id
+                        navController.popBackStack()
+                    },
                     onDeleted = { navController.popBackStack() },
                 )
             }
@@ -736,6 +757,7 @@ private fun FlashpaperMenu(
 
             composable(AppRoutes.CONTACT_SEARCH) {
                 ContactSearchScreen(
+                    createInviteLink = container.cloud.peerPush::createPhoneLink,
                     userRepository = container.cloud.userRepository,
                     groupRepository = container.cloud.groupRepository,
                     haptics = container.haptics,

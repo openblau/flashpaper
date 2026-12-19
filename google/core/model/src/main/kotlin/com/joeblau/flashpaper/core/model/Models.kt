@@ -262,7 +262,6 @@ data class MusicTrack(
     val provider: MusicProviderType = MusicProviderType.YOUTUBE_MUSIC,
     val durationMs: Long = 0L,
     val positionMs: Long = 0L,
-    val isPinnedLink: Boolean = false,
 ) {
     val displaySubtitle: String
         get() = artist.ifBlank { album.orEmpty() }

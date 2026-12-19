@@ -14,6 +14,9 @@ nonisolated struct ConstantsKeys: Sendable {
     let publicEncryptionKey = "public_encryption_key"
     let privateSigningKey = "private_signing_key"
     let publicSigningKey = "public_signing_key"
+    let legacyPrivateEncryptionKey = "legacy_private_encryption_key"
+    let pkiKeyGeneration = "pki_key_generation"
+    let legacyEncryptionKeyRotatedAt = "pki_legacy_encryption_key_rotated_at"
 
     let messageSubscriptionID = "message_subscription_cloudKit_identifier"
     let userAccount = "current_user_cloudKit_account"

@@ -1,20 +1,27 @@
+import { randomBytes } from "node:crypto";
 import { onRequest } from "firebase-functions/v2/https";
 import { getApps, initializeApp } from "firebase-admin/app";
 import { getAppCheck } from "firebase-admin/app-check";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
-import { digest, key, parseBody, peerMessage, Rejected, streamSession, transition } from "./peer.js";
-import type { Route } from "./peer.js";
+import {
+  digest, key, parseBody, parseRedeem, peerMessage, redeemTicket,
+  Rejected, STREAM_TICKET_TTL_MS, streamSession, transition,
+} from "./peer.js";
+import type { Route, StreamTicket } from "./peer.js";
 
-const appleAppId = "1:31889313846:ios:fe0d6ded759890f4270897";
+const allowedAppCheckIds = new Set([
+  "1:31889313846:ios:fe0d6ded759890f4270897",
+  "1:31889313846:android:bff46ab61c652cf5270897",
+]);
 
-async function authenticate(apple: string | undefined, authorization: string | undefined) {
+async function authenticate(appCheck: string | undefined, authorization: string | undefined) {
   try {
-    if (apple && !authorization) {
-      const verified = await getAppCheck().verifyToken(apple);
-      if (verified.appId === appleAppId) return "ios:" + digest(apple);
-    } else if (authorization?.startsWith("Bearer ") && !apple) {
+    if (appCheck && !authorization) {
+      const verified = await getAppCheck().verifyToken(appCheck);
+      if (allowedAppCheckIds.has(verified.appId)) return "app:" + digest(appCheck);
+    } else if (authorization?.startsWith("Bearer ") && !appCheck) {
       const decoded = await getAuth().verifyIdToken(authorization.slice(7));
       if (decoded.firebase.sign_in_provider === "google.com") return "android:" + decoded.uid;
     }
@@ -33,11 +40,30 @@ export const peerPush = onRequest({
     if (req.method !== "POST") throw new Rejected(405);
     if (!req.is("application/json") || req.rawBody.length > 1024) throw new Rejected(400);
     if (!getApps().length) initializeApp();
+    const db = getFirestore();
+    const now = Date.now();
+    // Single-use stream ticket redemption called by the WebSocket relay with zero user/app credentials.
+    if (req.body?.action === "redeem") {
+      const ticket = parseRedeem(req.body);
+      const ref = db.collection("streamTickets").doc(digest(ticket));
+      const session = await db.runTransaction(async tx => {
+        const snap = await tx.get(ref);
+        const data = snap.data();
+        if (!data) throw new Rejected(403);
+        tx.delete(ref);
+        const record: StreamTicket = {
+          room: String(data.room ?? ""),
+          side: data.side,
+          expiresAt: data.expiresAt.toDate(),
+        };
+        return redeemTicket(record, now);
+      });
+      res.status(200).json(session);
+      return;
+    }
     const caller = await authenticate(req.get("X-Firebase-AppCheck"), req.get("Authorization"));
     const stream = req.body?.action === "stream";
     if (stream && (!key(req.body.route) || !key(req.body.peer))) throw new Rejected(400);
-    const db = getFirestore();
-    const now = Date.now();
     // No message documents. Per-caller counters are separate from the private token directory.
     const bucket = db.collection("pushLimits").doc(digest(caller));
     const minute = Math.floor(now / 60000);
@@ -54,7 +80,14 @@ export const peerPush = onRequest({
         const data = doc.data();
         return data ? { ...data, expiresAt: data.expiresAt.toDate() } as Route : undefined;
       });
-      res.status(200).json(streamSession(req.body, incoming, outgoing, now));
+      const session = streamSession(req.body, incoming, outgoing, now);
+      const ticket = randomBytes(32).toString("base64url");
+      await db.collection("streamTickets").doc(digest(ticket)).set({
+        room: session.room,
+        side: session.side,
+        expiresAt: new Date(now + STREAM_TICKET_TTL_MS),
+      });
+      res.status(200).json({ ticket });
       return;
     }
     const body = parseBody(req.body);

@@ -87,6 +87,7 @@ class PhonePairingSession(
     var membership: PhoneMembership? = null
         private set
     private var known: Boolean? = null
+    private var newlyPersistedEntry: String? = null
     private var timeout: Job? = null
     private var save: Job? = null
 
@@ -105,15 +106,23 @@ class PhonePairingSession(
             if (peerKey != null) return fail()
             peerKey = key
             save = scope.launch {
-                val alreadyPaired = withContext(Dispatchers.IO) {
+                val (alreadyPaired, entry) = withContext(Dispatchers.IO) {
                     val encoder = Base64.getEncoder()
-                    val entry = encoder.encodeToString(ownKey) + "." + encoder.encodeToString(key)
-                    val exists = preferences.contains(entry)
-                    if (exists || preferences.edit().putBoolean(entry, true).commit()) exists else null
+                    val keyEntry = encoder.encodeToString(ownKey) + "." + encoder.encodeToString(key)
+                    val exists = preferences.contains(keyEntry)
+                    val ok = exists || preferences.edit().putBoolean(keyEntry, true).commit()
+                    (if (ok) exists else null) to keyEntry
                 }
-                if (finished) return@launch
+                if (alreadyPaired == false) newlyPersistedEntry = entry
+                if (finished) {
+                    rollbackPendingPair()
+                    return@launch
+                }
                 val extra = if (discover) byteArrayOf() else runCatching { offer(key) }.getOrNull() ?: return@launch fail()
-                if (finished) return@launch
+                if (finished) {
+                    rollbackPendingPair()
+                    return@launch
+                }
                 known = alreadyPaired ?: return@launch fail()
                 if (!discover) send(id, PhonePairingWire.receipt(key) + extra)
                 completeIfReady()
@@ -217,20 +226,29 @@ class PhonePairingSession(
             if (finished) return@launch
             // The host can safely dismiss once the invitation is saved on this phone.
             if (discover) send(requireNotNull(endpoint), PhonePairingWire.receipt(requireNotNull(peerKey)))
+            newlyPersistedEntry = null
             timeout?.cancel()
             finished = true
             update(PhonePairingState.Paired(membership))
         }
     }
 
+    private fun rollbackPendingPair() {
+        val pending = newlyPersistedEntry ?: return
+        newlyPersistedEntry = null
+        preferences.edit().remove(pending).apply()
+    }
+
     private fun fail() {
         if (finished) return
+        rollbackPendingPair()
         stop()
         update(PhonePairingState.Failed("Check Bluetooth and Wi-Fi on both phones and try again."))
     }
 
     fun stop() {
         finished = true
+        rollbackPendingPair()
         timeout?.cancel()
         save?.cancel()
         if (discover) client.stopDiscovery() else client.stopAdvertising()

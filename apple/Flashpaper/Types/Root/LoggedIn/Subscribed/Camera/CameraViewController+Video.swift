@@ -41,6 +41,142 @@ nonisolated enum OutgoingMovie {
     }
 }
 
+/// Computes a smooth, speech-aware music ducking envelope from a recorded microphone track.
+nonisolated enum MusicMixDucking {
+    static let microphoneVolume: Float = 0.95
+    static let musicIdleVolume: Float = 0.40
+    static let musicDuckedVolume: Float = 0.22
+    static let fallbackMusicVolume: Float = 0.28
+    static let windowDurationSeconds: Double = 0.05
+
+    struct VolumeSegment: Equatable, Sendable {
+        let startVolume: Float
+        let endVolume: Float
+        let timeRange: CMTimeRange
+    }
+
+    static func measureMicrophoneRMS(in asset: AVAsset,
+                                     track: AVAssetTrack,
+                                     timeRange: CMTimeRange) async -> [Float]? {
+        guard timeRange.isValid, timeRange.duration.isNumeric, timeRange.duration > .zero else { return nil }
+        do {
+            let reader = try AVAssetReader(asset: asset)
+            reader.timeRange = timeRange
+            let sampleRate = 16_000
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false,
+            ])
+            output.alwaysCopiesSampleData = false
+            let provider = reader.outputProvider(for: output)
+            try reader.start()
+
+            let samplesPerWindow = max(1, Int((Double(sampleRate) * windowDurationSeconds).rounded()))
+            var windows: [Float] = []
+            var sumSquares: Double = 0
+            var countInWindow = 0
+
+            while let frame = try await provider.next() {
+                frame.withUnsafeSampleBuffer { sampleBuffer in
+                    guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+                    var length = 0
+                    var contiguousLength = 0
+                    var dataPointer: UnsafeMutablePointer<Int8>?
+                    guard CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: &contiguousLength,
+                                                      totalLengthOut: &length, dataPointerOut: &dataPointer) == kCMBlockBufferNoErr,
+                          contiguousLength == length, let base = dataPointer else { return }
+                    let floatCount = length / MemoryLayout<Float>.size
+                    let floats = UnsafeRawPointer(base).bindMemory(to: Float.self, capacity: floatCount)
+                    for i in 0 ..< floatCount {
+                        let s = Double(floats[i])
+                        sumSquares += s * s
+                        countInWindow += 1
+                        if countInWindow >= samplesPerWindow {
+                            windows.append(Float(sqrt(sumSquares / Double(countInWindow))))
+                            sumSquares = 0
+                            countInWindow = 0
+                        }
+                    }
+                }
+            }
+            if countInWindow > 0 {
+                windows.append(Float(sqrt(sumSquares / Double(countInWindow))))
+            }
+            return windows.isEmpty ? nil : windows
+        } catch {
+            return nil
+        }
+    }
+
+    static func gainEnvelope(for rmsWindows: [Float],
+                             duration: CMTime,
+                             windowSeconds: Double = windowDurationSeconds) -> [VolumeSegment] {
+        guard !rmsWindows.isEmpty, duration.isNumeric, duration > .zero else { return [] }
+
+        let sorted = rmsWindows.sorted()
+        let p25 = sorted[min(sorted.count - 1, sorted.count / 4)]
+        let noiseFloor = min(p25, 0.04)
+        let speechThreshold = max(0.035, noiseFloor * 2.2)
+
+        // Hold ducking briefly across syllables (200 ms) so music stays steady while speaking.
+        let holdWindows = 4
+        var targetGains = [Float](repeating: musicIdleVolume, count: rmsWindows.count)
+        var holdRemaining = 0
+        for i in rmsWindows.indices {
+            if rmsWindows[i] >= speechThreshold {
+                holdRemaining = holdWindows
+                targetGains[i] = musicDuckedVolume
+            } else if holdRemaining > 0 {
+                holdRemaining -= 1
+                targetGains[i] = musicDuckedVolume
+            } else {
+                targetGains[i] = musicIdleVolume
+            }
+        }
+
+        // Smooth attack (~100 ms) and gentle release (~350 ms) so ducking feels natural.
+        let attackAlpha: Float = 0.55
+        let releaseAlpha: Float = 0.20
+        var smoothed = [Float](repeating: targetGains[0], count: targetGains.count)
+        var current = targetGains[0]
+        for i in 1 ..< targetGains.count {
+            let target = targetGains[i]
+            let alpha = target < current ? attackAlpha : releaseAlpha
+            current += (target - current) * alpha
+            smoothed[i] = current
+        }
+
+        let timescale: CMTimeScale = 600
+        let windowTicks = max(1, CMTimeValue((windowSeconds * Double(timescale)).rounded()))
+        let totalDuration = CMTimeConvertScale(duration, timescale: timescale, method: .default)
+        var segments: [VolumeSegment] = []
+        segments.reserveCapacity(smoothed.count)
+
+        for i in smoothed.indices {
+            let start = CMTime(value: Int64(i) * windowTicks, timescale: timescale)
+            guard start < totalDuration else { break }
+            let rawEnd = (i + 1 < smoothed.count)
+                ? CMTime(value: Int64(i + 1) * windowTicks, timescale: timescale)
+                : totalDuration
+            let end = min(rawEnd, totalDuration)
+            guard end > start else { continue }
+            let startVol = smoothed[i]
+            let endVol = (i + 1 < smoothed.count) ? smoothed[i + 1] : smoothed[i]
+            segments.append(VolumeSegment(
+                startVolume: startVol,
+                endVolume: endVol,
+                timeRange: CMTimeRange(start: start, duration: end - start)
+            ))
+        }
+        return segments
+    }
+}
+
 /// Export the original picture, microphone and optional song in one pass.
 nonisolated enum VideoWatermarkCompositor {
     static func prepare(_ movie: AVURLAsset, watermark: UIImage?, metadata: [AVMetadataItem],
@@ -102,7 +238,8 @@ nonisolated enum VideoWatermarkCompositor {
         // Insert the exact overlapping video+mic range at .zero so neither track overhangs on replay.
         try videoTrack.insertTimeRange(alignedRange, of: sourceVideo, at: .zero)
         var mic: AVMutableCompositionTrack?
-        if let sourceMic = try await movie.loadTracks(withMediaType: .audio).first {
+        let sourceMic = try await movie.loadTracks(withMediaType: .audio).first
+        if let sourceMic {
             guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
                 throw OutgoingMovie.ValidationError.missingAudio
             }
@@ -134,14 +271,32 @@ nonisolated enum VideoWatermarkCompositor {
         guard insertedSongEnd > .zero else { throw OutgoingMovie.ValidationError.missingAudio }
 
         let soundtrack = AVMutableAudioMixInputParameters(track: music)
-        soundtrack.setVolume(mic == nil ? 1 : 0.5, at: .zero)
         let mix = AVMutableAudioMix()
-        mix.inputParameters = [soundtrack]
-        if let mic {
+        if let mic, let sourceMic {
+            // Keep voice crisp and full while cleanly ducking the internal music bed underneath.
+            if let rms = await MusicMixDucking.measureMicrophoneRMS(in: movie, track: sourceMic, timeRange: alignedRange) {
+                let ramps = MusicMixDucking.gainEnvelope(for: rms, duration: insertedSongEnd)
+                if ramps.isEmpty {
+                    soundtrack.setVolume(MusicMixDucking.fallbackMusicVolume, at: .zero)
+                } else {
+                    for ramp in ramps {
+                        soundtrack.setVolumeRamp(
+                            fromStartVolume: ramp.startVolume,
+                            toEndVolume: ramp.endVolume,
+                            timeRange: ramp.timeRange
+                        )
+                    }
+                }
+            } else {
+                soundtrack.setVolume(MusicMixDucking.fallbackMusicVolume, at: .zero)
+            }
             let microphone = AVMutableAudioMixInputParameters(track: mic)
-            microphone.setVolume(0.5, at: .zero)
+            microphone.setVolume(MusicMixDucking.microphoneVolume, at: .zero)
             if insertedSongEnd < duration { microphone.setVolume(1, at: insertedSongEnd) }
-            mix.inputParameters.append(microphone)
+            mix.inputParameters = [soundtrack, microphone]
+        } else {
+            soundtrack.setVolume(1, at: .zero)
+            mix.inputParameters = [soundtrack]
         }
         return (composition, mix, duration)
     }

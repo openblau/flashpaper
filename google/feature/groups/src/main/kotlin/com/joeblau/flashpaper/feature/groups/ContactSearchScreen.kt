@@ -100,13 +100,13 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.metadata.GroupMemberGridLayout
-import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.GroupRepository
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.UserRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -207,6 +207,7 @@ data class ContactSearchUiState(
 }
 
 class ContactSearchViewModel(
+    private val createInviteLink: suspend (FlashGroup) -> String,
     private val userRepository: UserRepository,
     private val groupRepository: GroupRepository,
     private val haptics: HapticsEngine? = null,
@@ -238,7 +239,7 @@ class ContactSearchViewModel(
                         currentUserUid = currentUser?.uid,
                     )
                 }
-                derived to groups
+                derived to groups.filter { it.isOwned && it.ownerUid == currentUser?.uid }
             }.collect { (derivedFriends, groups) ->
                 val query = _uiState.value.query
                 val filtered = if (derivedFriends.size > INLINE_FILTER_THRESHOLD && query.isNotBlank()) {
@@ -353,30 +354,25 @@ class ContactSearchViewModel(
         if (_uiState.value.isPreparingInvite) return
         haptics?.play(HapticCue.TAP)
 
-        val targetGroup = group ?: _uiState.value.availableGroups.firstOrNull { it.isOwned }
-            ?: _uiState.value.availableGroups.firstOrNull()
-
+        val owned = _uiState.value.availableGroups
+        val targetGroup = if (group == null) owned.firstOrNull() else owned.firstOrNull { it.id == group.id }
         if (targetGroup == null) {
-            onInviteReady("Flashpaper", "https://${Constants.INVITE_HOST}")
+            _uiState.update { it.copy(errorMessage = "Create a group to invite contacts.") }
             return
         }
 
         _uiState.update { it.copy(isPreparingInvite = true, errorMessage = null) }
         viewModelScope.launch {
-            val existingValid = targetGroup.shareUrl?.takeIf { GroupShareLinkFormatter.isValidShareUrl(it) }
-            val result = if (existingValid != null) {
-                Result.success(existingValid)
-            } else {
-                groupRepository.ensureShareUrl(targetGroup.id)
-            }
-            _uiState.update { it.copy(isPreparingInvite = false) }
-            result.onSuccess { url ->
+            try {
+                val url = createInviteLink(targetGroup)
                 onInviteReady(targetGroup.name.ifBlank { "Flashpaper Group" }, url)
-            }.onFailure { err ->
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
                 haptics?.play(HapticCue.ERROR)
-                _uiState.update {
-                    it.copy(errorMessage = err.localizedMessage ?: "Couldn't generate invite link.")
-                }
+                _uiState.update { it.copy(errorMessage = "Couldn’t create the link. Check your connection and try again.") }
+            } finally {
+                _uiState.update { it.copy(isPreparingInvite = false) }
             }
         }
     }
@@ -386,6 +382,7 @@ class ContactSearchViewModel(
     }
 
     class Factory(
+        private val createInviteLink: suspend (FlashGroup) -> String,
         private val userRepository: UserRepository,
         private val groupRepository: GroupRepository,
         private val haptics: HapticsEngine? = null,
@@ -393,6 +390,7 @@ class ContactSearchViewModel(
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
             ContactSearchViewModel(
+                createInviteLink = createInviteLink,
                 userRepository = userRepository,
                 groupRepository = groupRepository,
                 haptics = haptics,
@@ -410,6 +408,7 @@ class ContactSearchViewModel(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContactSearchScreen(
+    createInviteLink: suspend (FlashGroup) -> String,
     userRepository: UserRepository,
     groupRepository: GroupRepository,
     haptics: HapticsEngine? = null,
@@ -418,8 +417,9 @@ fun ContactSearchScreen(
     modifier: Modifier = Modifier,
 ) {
     val viewModel: ContactSearchViewModel = viewModel(
-        factory = remember(userRepository, groupRepository, haptics) {
+        factory = remember(userRepository, groupRepository, haptics, createInviteLink) {
             ContactSearchViewModel.Factory(
+                createInviteLink = createInviteLink,
                 userRepository = userRepository,
                 groupRepository = groupRepository,
                 haptics = haptics,

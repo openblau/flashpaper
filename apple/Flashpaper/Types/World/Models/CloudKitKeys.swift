@@ -31,7 +31,9 @@ nonisolated enum MessageKey: String, Sendable {
 
 nonisolated enum CryptoKey: String, Sendable {
     case videoEnvelopeVersion
+    case cryptoVersion
     case encryption
     case signing
+    case previousSigning
     case creator
 }

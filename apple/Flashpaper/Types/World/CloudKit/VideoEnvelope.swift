@@ -30,6 +30,7 @@ nonisolated struct VideoEnvelope: Sendable {
         let notification: String
         let ciphertextHash: Data
         let packets: [String: Packet]
+        var aadBound: Bool? = nil
     }
 
     private let manifest: Manifest
@@ -48,22 +49,28 @@ nonisolated struct VideoEnvelope: Sendable {
     static func seal(_ movie: Data, in group: CKRecord,
                      recipients: [String: Curve25519.KeyAgreement.PublicKey],
                      signedBy sender: Curve25519.Signing.PrivateKey,
-                     notification: String) throws -> CKRecord {
+                     notification: String,
+                     bindContext: Bool = true) throws -> CKRecord {
         guard !recipients.isEmpty else { throw CloudKitSyncError.noRecipientsInGroup }
         guard !movie.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
         let key = SymmetricKey(size: .bits256)
-        let ciphertext = try ChaChaPoly.seal(movie, using: key).combined
+        let aad = bindContext ? (Self.domain + Data(group.recordID.recordName.utf8)) : Data()
+        let ciphertext = try (aad.isEmpty
+            ? ChaChaPoly.seal(movie, using: key).combined
+            : ChaChaPoly.seal(movie, using: key, authenticating: aad).combined)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         let packets = try recipients.mapValues { recipient in
             // The receipt name is a random capability, revealed only inside this recipient's packet.
             let material = KeyMaterial(key: key.withUnsafeBytes { Data($0) }, receiptID: UUID())
-            let wrapped = try wrapper.encrypt(encoder.encode(material), to: recipient, signedBy: sender)
+            let wrapped = try wrapper.encrypt(encoder.encode(material), to: recipient, signedBy: sender,
+                                              authenticating: aad)
             return Packet(wrapped: wrapped, receiptHash: digest(Data(material.receiptName.utf8)))
         }
         let manifest = Manifest(version: version, group: group.recordID.recordName,
                                 senderSigningKey: sender.publicKey.rawRepresentation,
-                                notification: notification, ciphertextHash: digest(ciphertext), packets: packets)
+                                notification: notification, ciphertextHash: digest(ciphertext),
+                                packets: packets, aadBound: bindContext ? true : nil)
         let bytes = try encoder.encode(manifest)
         let id = CKRecord.ID(recordName: recordName(for: bytes), zoneID: group.recordID.zoneID)
         let record = CKRecord(recordType: .videoEnvelope, recordID: id)
@@ -77,7 +84,8 @@ nonisolated struct VideoEnvelope: Sendable {
     }
 
     /// Verify the original recipient snapshot even when scanning headers without downloading assets.
-    init(_ record: CKRecord) throws {
+    /// When `expectedSigners` is supplied (required on receive), rejects any manifest signed by another key.
+    init(_ record: CKRecord, expectedSigners: [Curve25519.Signing.PublicKey]? = nil) throws {
         guard record.recordType == .videoEnvelope,
               let bytes = record[MessageKey.videoManifest] as? Data,
               record.recordID.recordName == Self.recordName(for: bytes),
@@ -86,6 +94,11 @@ nonisolated struct VideoEnvelope: Sendable {
         }
         let manifest = try PropertyListDecoder().decode(Manifest.self, from: bytes)
         let signer = try Curve25519.Signing.PublicKey(rawRepresentation: manifest.senderSigningKey)
+        if let expectedSigners {
+            guard expectedSigners.contains(where: { $0.rawRepresentation == signer.rawRepresentation }) else {
+                throw PublicKeyCryptography.DecryptionErrors.authenticationError
+            }
+        }
         guard manifest.version == Self.version,
               manifest.group == record.parent?.recordID.recordName,
               !manifest.packets.isEmpty,
@@ -98,6 +111,10 @@ nonisolated struct VideoEnvelope: Sendable {
         self.signer = signer
     }
 
+    init(_ record: CKRecord, expectedSigner: Curve25519.Signing.PublicKey) throws {
+        try self.init(record, expectedSigners: [expectedSigner])
+    }
+
     var notification: String { manifest.notification }
 
     func processedID(for recipient: String) -> String {
@@ -106,16 +123,29 @@ nonisolated struct VideoEnvelope: Sendable {
 
     /// A retry unwraps only the small packet. A new delivery must authenticate and atomically
     /// persist the full movie before the receipt can leave the device.
-    func receive(for recipient: String, using privateKey: Curve25519.KeyAgreement.PrivateKey,
-                 processed: Set<String>, destination: URL? = nil) throws -> CKRecord {
-        guard let packet = manifest.packets[recipient] else {
+    /// Supports passing `[currentKey, legacyKey]` during graceful key rotation.
+    func receive(for recipient: String, using privateKeys: [Curve25519.KeyAgreement.PrivateKey],
+                 processed: Set<String>, destination: URL? = nil) throws -> (receipt: CKRecord, outputURL: URL?) {
+        guard let packet = manifest.packets[recipient], !privateKeys.isEmpty else {
             throw PublicKeyCryptography.DecryptionErrors.authenticationError
         }
-        let bytes = try Self.wrapper.decrypt(packet.wrapped, using: privateKey, from: signer)
+        let aad = manifest.aadBound == true ? (Self.domain + Data(manifest.group.utf8)) : Data()
+        var unwrappedBytes: Data?
+        var lastError: Error = PublicKeyCryptography.DecryptionErrors.authenticationError
+        for key in privateKeys {
+            do {
+                unwrappedBytes = try Self.wrapper.decrypt(packet.wrapped, using: key, from: signer, authenticating: aad)
+                break
+            } catch {
+                lastError = error
+            }
+        }
+        guard let bytes = unwrappedBytes else { throw lastError }
         let material = try PropertyListDecoder().decode(KeyMaterial.self, from: bytes)
         guard material.key.count == 32, Self.digest(Data(material.receiptName.utf8)) == packet.receiptHash else {
             throw PublicKeyCryptography.DecryptionErrors.authenticationError
         }
+        var writtenURL: URL?
         if !processed.contains(processedID(for: recipient)) {
             guard let url = (record[MessageKey.ciphertext] as? CKAsset)?.fileURL else {
                 throw PublicKeyCryptography.DecryptionErrors.invalidCiphertext
@@ -124,16 +154,26 @@ nonisolated struct VideoEnvelope: Sendable {
             guard Self.digest(ciphertext) == manifest.ciphertextHash else {
                 throw PublicKeyCryptography.DecryptionErrors.authenticationError
             }
-            let movie = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: ciphertext), using: SymmetricKey(data: material.key))
+            let box = try ChaChaPoly.SealedBox(combined: ciphertext)
+            let symKey = SymmetricKey(data: material.key)
+            let movie = try (aad.isEmpty
+                ? ChaChaPoly.open(box, using: symKey)
+                : ChaChaPoly.open(box, using: symKey, authenticating: aad))
             let output = destination ?? URL.randomInboxSaveURL(fileExtension: .mov, date: record.creationDate ?? Date())
-            try movie.write(to: output, options: .atomic)
+            try movie.write(to: output, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             MovieSender.attach(record.creatorUserRecordID?.recordName, to: output)
+            writtenURL = output
         }
         let id = CKRecord.ID(recordName: material.receiptName, zoneID: record.recordID.zoneID)
         let receipt = CKRecord(recordType: .videoReceipt, recordID: id)
         receipt.setParent(record)
         receipt[MessageKey.videoReference] = CKRecord.Reference(recordID: record.recordID, action: .deleteSelf)
-        return receipt
+        return (receipt, writtenURL)
+    }
+
+    func receive(for recipient: String, using privateKey: Curve25519.KeyAgreement.PrivateKey,
+                 processed: Set<String>, destination: URL? = nil) throws -> (receipt: CKRecord, outputURL: URL?) {
+        try receive(for: recipient, using: [privateKey], processed: processed, destination: destination)
     }
 
     struct InboxPlan: Sendable {

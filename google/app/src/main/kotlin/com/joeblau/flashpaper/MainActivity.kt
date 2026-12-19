@@ -144,8 +144,10 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
 
         val dataUri = intent.dataString
-        if (dataUri != null && container.cloud.peerPush.isPhoneLink(dataUri)) {
-            savePhoneLink(dataUri.take(321))
+        val inviteCandidate = intent.getStringExtra(NotificationHelper.EXTRA_INVITE_URL) ?: dataUri
+        if (inviteCandidate != null && container.cloud.peerPush.isPhoneLink(inviteCandidate)) {
+            savePhoneLink(inviteCandidate.take(321))
+            intent.removeExtra(NotificationHelper.EXTRA_INVITE_URL)
             intent.data = null
             return
         }
@@ -159,14 +161,14 @@ class MainActivity : ComponentActivity() {
         }
 
         // 2. Verified App Links or invite notification deep link (`https://flashpaper.app/invite/{token}`)
-        val inviteCandidate = intent.getStringExtra(NotificationHelper.EXTRA_INVITE_URL) ?: dataUri
         val canonicalInvite = InviteLinkParser.canonicalizeInviteUrl(inviteCandidate)
         if (canonicalInvite != null) {
+            intent.removeExtra(NotificationHelper.EXTRA_INVITE_URL)
+            intent.data = null
             lifecycleScope.launch {
-                container.cloud.groupRepository.enqueuePendingInvite(canonicalInvite)
-                if (container.cloud.authRepository.currentUidOrNull() != null) {
-                    container.cloud.groupRepository.processPendingInvites()
-                }
+                val groups = container.cloud.groupRepository
+                groups.invitationInbox.enqueue(canonicalInvite, opened = true)
+                groups.processPendingInvites()
             }
             return
         }

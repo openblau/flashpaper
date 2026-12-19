@@ -210,8 +210,8 @@ data class EmbeddedFlashMetadata(
             return EmbeddedFlashMetadata(
                 senderName = effective.senderName?.takeIf { it.isNotBlank() },
                 avatarData = if (validExactLocation) FlashpaperMetadataCodec.portrait(effective.avatarData) else null,
-                senderUid = effective.senderUid?.takeIf { it.isNotBlank() },
-                groupId = effective.groupId?.takeIf { it.isNotBlank() },
+                senderUid = null,
+                groupId = null,
                 groupName = effective.groupName?.takeIf { it.isNotBlank() },
                 activity = effective.activity?.let(FlashpaperMetadataCodec::activityToWireValue),
                 weatherArea = coarseWeather,
@@ -272,6 +272,19 @@ object FlashpaperMetadataCodec {
         "musicUrl",
         "musicArtworkUrl",
         "musicProvider",
+    )
+
+    private val DEVICE_FINGERPRINT_EXIF_TAGS: List<String> = listOf(
+        ExifInterface.TAG_MAKE,
+        ExifInterface.TAG_MODEL,
+        ExifInterface.TAG_SOFTWARE,
+        ExifInterface.TAG_LENS_MAKE,
+        ExifInterface.TAG_LENS_MODEL,
+        ExifInterface.TAG_LENS_SERIAL_NUMBER,
+        ExifInterface.TAG_BODY_SERIAL_NUMBER,
+        ExifInterface.TAG_CAMERA_OWNER_NAME,
+        ExifInterface.TAG_MAKER_NOTE,
+        ExifInterface.TAG_DEVICE_SETTING_DESCRIPTION,
     )
 
     private val ALL_GPS_EXIF_TAGS: List<String> = listOf(
@@ -507,6 +520,11 @@ object FlashpaperMetadataCodec {
             exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, "+00:00")
         }
 
+        // Strip camera hardware, lens, serial, and software fingerprinting tags before sharing.
+        for (deviceTag in DEVICE_FINGERPRINT_EXIF_TAGS) {
+            exif.setAttribute(deviceTag, null)
+        }
+
         // Always wipe existing GPS tags first so re-sending without location cannot inherit stale GPS.
         for (gpsTag in ALL_GPS_EXIF_TAGS) {
             exif.setAttribute(gpsTag, null)
@@ -653,9 +671,8 @@ object FlashpaperMetadataCodec {
 
             if (clean.hasExactLocation) portrait(clean.avatarData)?.let { put("avatarData", it) }
 
-            // Android extension keys (ignored safely by Apple's Codable decoder)
-            clean.senderUid?.takeIf { it.isNotBlank() }?.let { put("senderUid", it) }
-            clean.groupId?.takeIf { it.isNotBlank() }?.let { put("groupId", it) }
+            // Android extension keys (ignored safely by Apple's Codable decoder).
+            // Never embed internal Firebase UIDs or group UUIDs inside photo EXIF bytes.
             if (clean.capturedAtEpochMs > 0L) {
                 put("capturedAtEpochMs", clean.capturedAtEpochMs)
             }

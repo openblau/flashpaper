@@ -18,7 +18,7 @@ nonisolated enum GroupMemberGrid {
         }
 
         init(alias: CKRecord?, fallback: String? = nil) {
-            name = ProfileName.usable(alias?[UserAliasKey.name] as? String) ?? fallback
+            name = ProfileName.sender(alias?[UserAliasKey.name] as? String) ?? ProfileName.sender(fallback)
             let url = (alias?[UserAliasKey.avatar] as? CKAsset)?.fileURL
             photo = url.flatMap { UIImage(contentsOfFile: $0.path) }
         }
@@ -29,6 +29,12 @@ nonisolated enum GroupMemberGrid {
         let isOwner: Bool
         let accepted: Bool
         let name: String?
+
+        // Both displays use the accepted participant's name from the share
+        // when the Flashpaper alias is missing or still a placeholder.
+        func portrait(aliases: [CKRecord.ID: CKRecord]) -> Portrait {
+            Portrait(alias: id.flatMap { aliases[$0] }, fallback: name)
+        }
     }
 
     // The order of CloudKit participants can vary between devices and refreshes.
@@ -55,7 +61,7 @@ nonisolated enum GroupMemberGrid {
     }
 
     @concurrent
-    static func portraits(for group: CKRecord, limit: Int = capacity, sharing: Bool = false) async -> [Portrait]? {
+    static func portraits(for group: CKRecord, limit: Int = capacity, includeAppleIDFallback: Bool = true) async -> [Portrait]? {
         guard let shareID = group.share?.recordID else { return [] }
         let container = CKContainer.flashpaper
         guard let viewer = try? await container.resolveUserRecordID(),
@@ -67,16 +73,14 @@ nonisolated enum GroupMemberGrid {
             guard participant != share.currentUserParticipant,
                   !(group.isOwnedByCurrentUser && participant.role == .owner) else { return nil }
             let identity = participant.userIdentity
-            let name = identity.nameComponents?.formatted()
+            let name = includeAppleIDFallback ? identity.nameComponents?.formatted() : nil
             return Member(id: identity.userRecordID, isOwner: participant.role == .owner,
                           accepted: participant.acceptanceStatus == .accepted, name: name)
         }
         let people = roster(participants, excluding: viewer, limit: limit)
         let aliases = await container.userAliases(for: Set(people.compactMap(\.id)))
         guard !Task.isCancelled else { return nil }
-        let portraits = people.map { member in
-            Portrait(alias: member.id.flatMap { aliases[$0] }, fallback: sharing ? nil : member.name)
-        }
+        let portraits = people.map { $0.portrait(aliases: aliases) }
         let contacts = zip(people, portraits).compactMap { member, portrait -> FriendContact? in
             guard let id = member.id, let name = ProfileName.sender(portrait.name) else { return nil }
             return FriendContact(recordName: id.recordName, displayName: name)

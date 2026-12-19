@@ -2,6 +2,7 @@
 // Copyright (c) 2020 Flashpaper, LLC
 
 import CloudKit
+import Combine
 import os
 import PhotosUI
 import SafariServices
@@ -10,6 +11,9 @@ import WeatherKit
 
 final class MenuViewController: UIViewController {
     var isFlushingMessages = false
+    static let clearPendingMediaPath = IndexPath(row: 4, section: 2)
+    var inboxNotifications = InboxNotificationReconciler.shared
+    private var pendingMediaObservation: AnyCancellable?
 
     let menuSections: [SectionItem] = [
         SectionItem(header: L10n.titleProfile, menuItems: [
@@ -27,6 +31,7 @@ final class MenuViewController: UIViewController {
             MenuItem(systemName: "hand.draw", titleText: L10n.titleVisualizer, subtitleText: L10n.subtitleVisualizer),
             MenuItem(systemName: "music.note", titleText: "Music"),
             MenuItem(systemName: "slider.horizontal.3", titleText: "Sensors", subtitleText: "Location, motion and weather"),
+            MenuItem(systemName: "xmark.circle", titleText: "Clear Pending Media"),
         ]),
         SectionItem(menuItems: [
             MenuItem(systemName: "gear", titleText: L10n.titleSettings, subtitleText: L10n.subtitleSettings),
@@ -78,6 +83,12 @@ final class MenuViewController: UIViewController {
         navigationItem.leftBarButtonItem = closeButton
         navigationItem.rightBarButtonItem = inviteButton
         configureViews()
+        pendingMediaObservation = inboxNotifications.$pendingMediaCount
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.tableView.reloadRows(at: [Self.clearPendingMediaPath], with: .none)
+            }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -151,7 +162,7 @@ final class MenuViewController: UIViewController {
     }
 
     private func chooseInviteGroup(_ groups: [CKRecord]) {
-        let picker = UIAlertController(title: "Invite to a group", message: "Anyone with the link can join.", preferredStyle: .actionSheet)
+        let picker = UIAlertController(title: "Invite to a group", message: "Each link works once on iPhone or Android.", preferredStyle: .actionSheet)
         for group in groups {
             picker.addAction(UIAlertAction(title: GroupInvitation.name(of: group), style: .default) { [weak self] _ in
                 self?.startInvite(to: group)
@@ -165,13 +176,13 @@ final class MenuViewController: UIViewController {
     private func prepareInvitation(to group: CKRecord) async {
         inviteButton.title = "Preparing…"
         do {
-            let url = try await CKContainer.flashpaper.invitationURL(for: group)
+            let url = try await PeerPush.shared.createLink(for: group)
             guard !Task.isCancelled, canPresentGroupShare else { return }
             shareInvitation(GroupInvitation(group: (GroupInvitation.name(of: group), url)))
         } catch {
             guard !Task.isCancelled, canPresentGroupShare else { return }
             Haptics.play(.error)
-            let alert = UIAlertController(title: "Couldn’t create invite", message: error.localizedDescription, preferredStyle: .alert)
+            let alert = UIAlertController(title: "Couldn’t create invite", message: "Check your connection and notification settings, then try again.", preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default))
             present(alert, animated: true)
         }
@@ -199,6 +210,27 @@ final class MenuViewController: UIViewController {
             self?.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)
         }
         present(editor, animated: true)
+    }
+
+    func clearPendingMediaAlert() -> UIAlertController {
+        let inbox = inboxNotifications
+        let ids = inbox.pendingPeerMediaIDs()
+        let count = ids.count == 1 ? "1 pending alert" : "\(ids.count) pending alerts"
+        let alert = UIAlertController(
+            title: ids.isEmpty ? "Reset App Badge?" : "Clear Pending Media?",
+            message: ids.isEmpty
+                ? "Clear any stale count on the Flashpaper icon. Unread messages will still count."
+                : "Clear \(count) and update the app badge. Unread messages will still count, and delayed media can still arrive.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        alert.addAction(UIAlertAction(title: ids.isEmpty ? "Reset" : "Clear", style: ids.isEmpty ? .default : .destructive) { _ in
+            Haptics.play(.warning)
+            Task {
+                await inbox.clearPendingPeerMedia(ids, unreadURLs: PeerPush.shared.currentUnreadInboxURLs())
+            }
+        })
+        return alert
     }
 
     func presentFlushMessagesSheet(sourceView: UIView?) {

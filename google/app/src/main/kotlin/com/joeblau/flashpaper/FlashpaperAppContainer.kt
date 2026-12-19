@@ -10,7 +10,6 @@ import com.joeblau.flashpaper.core.music.LocalMediaControllerSpotifyBridge
 import com.joeblau.flashpaper.core.music.MusicProviderCoordinator
 import com.joeblau.flashpaper.core.music.SpotifyAuthAndApiClient
 import com.joeblau.flashpaper.core.music.YouTubeMusicController
-import com.joeblau.flashpaper.core.music.YouTubeMusicOEmbedClient
 import com.joeblau.flashpaper.core.sensors.CaptureSensorCoordinator
 import com.joeblau.flashpaper.core.sensors.GoogleWeatherClient
 import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
@@ -97,10 +96,7 @@ class FlashpaperAppContainer(context: Context) {
     }
 
     private val youtubeMusicControllerLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        YouTubeMusicController(
-            context = appContext,
-            oEmbedClient = YouTubeMusicOEmbedClient(httpClient = musicHttpClient),
-        )
+        YouTubeMusicController(context = appContext)
     }
     val youtubeMusicController: YouTubeMusicController by youtubeMusicControllerLazy
 
@@ -187,7 +183,14 @@ class FlashpaperAppContainer(context: Context) {
             if (musicCoordinatorLazy.isInitialized()) {
                 musicCoordinator.refresh()
             }
-            containerScope.launch { runCatching { cloud.peerPush.refresh() } }
+            containerScope.launch {
+                // Android can retain cards across process death and app upgrades.
+                cloud.authRepository.awaitSessionRestored()
+                if (isAppInForeground()) {
+                    cloud.messageRepository.reconcileInboxNotifications(alertNewArrival = false)
+                }
+                runCatching { cloud.peerPush.refresh() }
+            }
             containerScope.launch {
                 if (cloud.authRepository.currentUidOrNull() == null) return@launch
                 runCatching { cloud.groupRepository.processPendingInvites() }

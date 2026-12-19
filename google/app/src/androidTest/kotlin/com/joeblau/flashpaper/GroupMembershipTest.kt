@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.test.espresso.Espresso.pressBack
 import com.joeblau.flashpaper.core.design.FlashpaperTheme
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.GroupIconSpec
@@ -48,31 +49,56 @@ class GroupMembershipTest {
     fun ownerCanCreateAnInviteFromTheUnchangedEditor() {
         openEditor(groups.groups.value.first())
         compose.onNodeWithText("Save").assertIsNotEnabled()
-        compose.onNodeWithText("Invite Link").assertIsDisplayed()
-        compose.runOnIdle { assertEquals(emptyList<String>(), groups.linkRequests) }
-        compose.onNodeWithText("Create Invite Link").performClick()
-        compose.onNodeWithText("https://flashpaper.app/invite/alpha_123").assertIsDisplayed()
+        compose.onNodeWithText("Invite iPhone or Android").assertDoesNotExist()
+        compose.onNodeWithText("Create Invite Link").assertDoesNotExist()
+        compose.onNodeWithText("Invite Link").performScrollTo().performClick()
+        compose.onNodeWithText("https://flashpaper-app.web.app/join/#sample1").assertIsDisplayed()
         compose.onNodeWithText("Copy Link").assertIsDisplayed()
         compose.onNodeWithText("Share").assertIsDisplayed()
+        pressBack()
         compose.onNodeWithText("Save").assertIsNotEnabled()
-        compose.runOnIdle { assertEquals(listOf("alpha"), groups.linkRequests) }
-    }
-
-    @Test
-    fun crossPlatformLinkOnlyUsesPhoneSharing() {
-        openEditor(groups.groups.value.first())
-        compose.onNodeWithText("Invite iPhone or Android").performScrollTo().performClick()
-        compose.onNodeWithText("https://flashpaper-app.web.app/join/#sample").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("Copy Link").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("Share").performScrollTo().assertIsDisplayed()
         compose.runOnIdle { assertEquals(emptyList<String>(), groups.linkRequests) }
     }
 
     @Test
-    fun editorShowsTheExistingLinkWithoutRegeneratingIt() {
+    fun newGroupOpensMembersWithoutGeneratingAnInvite() {
+        compose.setContent {
+            FlashpaperTheme {
+                MyGroupsScreen(groupRepository = groups, currentUserUid = "me", peerNotifications = phones,
+                    createdGroupId = "alpha")
+            }
+        }
+        compose.onNodeWithText("Invite Link").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("One-time invite").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(0, phones.phoneLinks)
+            assertEquals(emptyList<String>(), groups.linkRequests)
+        }
+    }
+
+    @Test
+    fun managingMembersCreatesFreshLinksOnEachTap() {
+        openGroups()
+        compose.onNodeWithText("Alpha").performClick()
+        for (number in 1..2) {
+            compose.onNodeWithText("Invite Link").performScrollTo().performClick()
+            val url = "https://flashpaper-app.web.app/join/#sample" + number
+            compose.onNodeWithText(url).assertIsDisplayed()
+            compose.onNodeWithText("Copy Link").assertIsDisplayed()
+            compose.onNodeWithText("Share").assertIsDisplayed()
+            pressBack()
+            compose.onNodeWithText(url).assertDoesNotExist()
+        }
+        compose.runOnIdle { assertEquals(emptyList<String>(), groups.linkRequests) }
+    }
+
+    @Test
+    fun editorNeverReusesAnOldAndroidOnlyLink() {
         val url = "https://flashpaper.app/invite/existing_123"
         openEditor(groups.groups.value.first().copy(shareUrl = url))
-        compose.onNodeWithText(url).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(url).assertDoesNotExist()
+        compose.onNodeWithText("Invite Link").performScrollTo().performClick()
+        compose.onNodeWithText("https://flashpaper-app.web.app/join/#sample1").assertIsDisplayed()
         compose.onNodeWithText("Create Invite Link").assertDoesNotExist()
         compose.runOnIdle { assertEquals(emptyList<String>(), groups.linkRequests) }
     }
@@ -154,7 +180,15 @@ class GroupMembershipTest {
         openGroups()
         compose.onNodeWithText("Manage").performClick()
         compose.onNodeWithText("Owner · Sam").assertIsDisplayed()
-        val people = listOf(GroupMember("owner", "Alex", isOwner = true), GroupMember("member", "Doodle"))
+        val people = listOf(GroupMember("owner", "Alex", isOwner = true), GroupMember("cloud", "Prasanth"),
+            GroupMember("member", "Doodle"))
+        compose.runOnIdle {
+            assertEquals(listOf(joined), phones.requests)
+            phones.snapshots[joined] = PhoneRoster(true, people.dropLast(1) + GroupMember("member", "Member"))
+            phones.groupChanges.value++
+        }
+        compose.onNodeWithText("Prasanth").assertIsDisplayed()
+        compose.onNodeWithText("Doodle").assertDoesNotExist()
         compose.runOnIdle {
             phones.snapshots[joined] = PhoneRoster(true, people)
             phones.groupChanges.value++
@@ -165,6 +199,7 @@ class GroupMembershipTest {
         compose.onNodeWithText("Owner · Sam").assertDoesNotExist()
         compose.onNodeWithText("June").assertDoesNotExist()
         compose.runOnIdle {
+            assertEquals(listOf(joined), phones.requests)
             phones.snapshots[joined] = PhoneRoster(true, people.take(1))
             phones.groupChanges.value++
         }
@@ -226,9 +261,12 @@ class GroupMembershipTest {
             PhoneMembership("other", "Other", "sam", true, 2, State.MEMBER),
             PhoneMembership("other", "Other", "june", true, 3, State.MEMBER),
         )
-        override suspend fun createPhoneLink(group: FlashGroup) = "https://flashpaper-app.web.app/join/#sample"
+        var phoneLinks = 0
+        override suspend fun createPhoneLink(group: FlashGroup) = "https://flashpaper-app.web.app/join/#sample" + (++phoneLinks)
         override suspend fun contacts() = PairedContacts(mapOf("sam" to "Sam", "june" to "June"))
         val snapshots = mutableMapOf<PhoneMembership, PhoneRoster>()
+        val requests = mutableListOf<PhoneMembership>()
+        override fun requestPhoneRoster(row: PhoneMembership) { requests.add(row) }
         override suspend fun phoneRoster(row: PhoneMembership) = snapshots[row]
         override suspend fun memberships() = rows
         override suspend fun invitePhone(group: FlashGroup, peer: String) {

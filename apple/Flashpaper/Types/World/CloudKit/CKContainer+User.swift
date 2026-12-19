@@ -68,18 +68,24 @@ extension CKContainer {
             return cached
         }
 
-        // 1. Direct lookup by deterministic record ID (requires no CloudKit queryable indexes).
+        // 1. Direct lookup by deterministic record ID (must be owned by this iCloud user to prevent pre-squatting).
         let aliasRecordID = Self.userAliasRecordID(for: recordID)
-        if let existing = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase) {
+        if let existing = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase),
+           existing.isCreatedBy(recordID, currentUserID: recordID),
+           (existing[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == recordID.recordName {
             cacheUserRecord(existing)
             return existing
         }
 
-        // 2. Fallback lookup for any legacy UserAlias created with a random record ID.
+        // 2. Fallback lookup for any legacy UserAlias created with a random record ID by this user.
         do {
             let predicate = NSPredicate(format: "creator == %@", creatorReference)
             let query = CKQuery(recordType: .userAlias, predicate: predicate)
             let existingRecords = try await fetchAllRecords(matching: query, in: publicCloudDatabase)
+                .filter {
+                    $0.isCreatedBy(recordID, currentUserID: recordID) &&
+                    ($0[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == recordID.recordName
+                }
             if let existing = existingRecords
                 .sorted(by: { ($0.modificationDate ?? .distantPast) > ($1.modificationDate ?? .distantPast) })
                 .first {
@@ -87,11 +93,10 @@ extension CKContainer {
                 return existing
             }
         } catch where Self.isMissingSchemaOrIndexError(error) {
-            AppLogger.cloudKit.notice("Skipping legacy UserAlias query on fresh/unindexed schema: \(error.localizedDescription, privacy: .public)")
+            AppLogger.cloudKit.notice("Skipping legacy UserAlias query on fresh/unindexed schema")
         }
 
-        // 3. No UserAlias exists yet; create one with the deterministic record ID.
-        // In CloudKit Development, this also auto-creates the UserAlias record type on first launch.
+        // 3. No creator-owned UserAlias exists yet; create one with deterministic ID (or random ID if squatted).
         let name = ProfileName.usable(preferredName) ?? ProfileName.placeholder
         let user = CKRecord(recordType: .userAlias, recordID: aliasRecordID)
         user[UserAliasKey.name] = name
@@ -102,15 +107,30 @@ extension CKContainer {
             cacheUserRecord(saved)
             return saved
         } catch let ckError as CKError where ckError.code == .serverRecordChanged {
-            if let serverRecord = ckError.userInfo[CKRecordChangedErrorServerRecordKey] as? CKRecord {
+            if let serverRecord = ckError.userInfo[CKRecordChangedErrorServerRecordKey] as? CKRecord,
+               serverRecord.isCreatedBy(recordID, currentUserID: recordID) {
                 cacheUserRecord(serverRecord)
                 return serverRecord
             }
-            if let fetched = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase) {
+            if let fetched = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase),
+               fetched.isCreatedBy(recordID, currentUserID: recordID) {
                 cacheUserRecord(fetched)
                 return fetched
             }
-            throw ckError
+            // Deterministic ID is owned by another user; fall back to a creator-owned random record ID.
+            let fallback = CKRecord(recordType: .userAlias)
+            fallback[UserAliasKey.name] = name
+            fallback[UserAliasKey.creator] = creatorReference
+            let saved = try await publicCloudDatabase.save(fallback)
+            cacheUserRecord(saved)
+            return saved
+        } catch let ckError as CKError where ckError.code == .permissionFailure {
+            let fallback = CKRecord(recordType: .userAlias)
+            fallback[UserAliasKey.name] = name
+            fallback[UserAliasKey.creator] = creatorReference
+            let saved = try await publicCloudDatabase.save(fallback)
+            cacheUserRecord(saved)
+            return saved
         }
     }
 
@@ -216,13 +236,18 @@ extension CKContainer {
     }
 
     /// Batch lookup shared by the group portrait grid and contact list, including legacy aliases.
+    /// Enforces `creatorUserRecordID` ownership (accounting for `CKCurrentUserDefaultName`) to prevent spoofing/pre-squatting.
     func userAliases(for userIDs: Set<CKRecord.ID>) async -> [CKRecord.ID: CKRecord] {
         guard !userIDs.isEmpty, !Task.isCancelled else { return [:] }
+        let currentUserID = try? await resolveUserRecordID()
         let ids = Dictionary(uniqueKeysWithValues: userIDs.map { (Self.userAliasRecordID(for: $0), $0) })
         let direct = (try? await fetchRecordsIfPresent(for: Array(ids.keys), in: publicCloudDatabase)) ?? [:]
         var aliases = [CKRecord.ID: CKRecord]()
         for (id, record) in direct {
-            if let userID = ids[id] { aliases[userID] = record }
+            guard let userID = ids[id],
+                  record.isCreatedBy(userID, currentUserID: currentUserID),
+                  (record[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == userID.recordName else { continue }
+            aliases[userID] = record
         }
 
         let missing = userIDs.subtracting(aliases.keys)
@@ -233,7 +258,8 @@ extension CKContainer {
             let records = (try? await fetchAllRecords(matching: query, in: publicCloudDatabase)) ?? []
             for record in records {
                 guard let creator = record[UserAliasKey.creator] as? CKRecord.Reference,
-                      missing.contains(creator.recordID) else { continue }
+                      missing.contains(creator.recordID),
+                      record.isCreatedBy(creator.recordID, currentUserID: currentUserID) else { continue }
                 aliases[creator.recordID] = record
             }
         }

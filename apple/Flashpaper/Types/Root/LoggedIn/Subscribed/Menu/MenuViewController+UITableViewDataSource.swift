@@ -53,6 +53,17 @@ extension MenuViewController: UITableViewDataSource {
             cell.contentConfiguration = content
             cell.accessoryType = .disclosureIndicator
             return cell
+        case Self.clearPendingMediaPath:
+            let cell = MenuCellTableViewCell(style: .subtitle, reuseIdentifier: nil)
+            let item = menuSections[indexPath.section].menuItems[indexPath.row]
+            let count = inboxNotifications.pendingMediaCount
+            cell.configure(menuItem: MenuItem(
+                systemName: item.systemName,
+                titleText: count == 0 ? "Reset App Badge" : item.titleText,
+                subtitleText: count == 0 ? "Clear a stuck notification count" : "\(count) pending on this iPhone"
+            ))
+            cell.accessibilityTraits = .button
+            return cell
         case IndexPath(row: 1, section: 3):
             let cell = MenuCellTableViewCell(style: .subtitle, reuseIdentifier: nil)
             let item = menuSections[indexPath.section].menuItems[indexPath.row]

@@ -149,7 +149,6 @@ data class SpotifyTrack(
 ) {
     fun toMusicTrack(
         positionMs: Long = 0L,
-        isPinnedLink: Boolean = false,
     ): MusicTrack = MusicTrack(
         title = title,
         artist = artist.orEmpty(),
@@ -159,7 +158,6 @@ data class SpotifyTrack(
         provider = MusicProviderType.SPOTIFY,
         durationMs = durationMs?.coerceAtLeast(0L) ?: 0L,
         positionMs = positionMs.coerceAtLeast(0L),
-        isPinnedLink = isPinnedLink,
     )
 }
 

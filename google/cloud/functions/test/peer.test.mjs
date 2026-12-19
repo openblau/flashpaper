@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { digest, parseBody, peerMessage, streamSession, transition } from "../dist/peer.js";
+import { digest, MAX_PUSHES_PER_MINUTE, parseBody, parseRedeem, peerMessage, redeemTicket, streamSession, transition } from "../dist/peer.js";
 
 const route = digest("recipient");
 const owner = digest("private");
@@ -35,22 +35,41 @@ test("expired or unknown routes fail closed and refresh cannot bypass limits", (
   let record = transition(registration, undefined, now);
   assert.throws(() => transition(notify, undefined, now), { status: 404 });
   assert.throws(() => transition(notify, record, record.expiresAt.getTime()), { status: 404 });
-  for (let i = 0; i < 12; ++i) record = transition(notify, record, now);
+  for (let i = 0; i < MAX_PUSHES_PER_MINUTE; ++i) record = transition(notify, record, now);
   record = transition(registration, record, now);
   assert.throws(() => transition(notify, record, now), { status: 429 });
   assert.equal(transition(notify, record, now + 60000).count, 1);
   assert.equal(record.box, undefined);
 });
 
-test("FCM routes the same encrypted data to Android and background APNs", () => {
+test("FCM routes encrypted notify pushes with alert-priority APNs and silent pushes with background APNs", () => {
   const m = peerMessage(notify, token, now);
   assert.deepEqual(m.data, { type: "peer_sync_v1", route, box: notify.box });
   assert.equal(m.token, token);
   assert.equal(m.android.priority, "high");
-  assert.equal(m.apns.headers["apns-push-type"], "background");
-  assert.equal(m.apns.headers["apns-priority"], "5");
-  assert.deepEqual(m.apns.payload, { aps: { contentAvailable: true } });
+  assert.equal(m.android.ttl, 86400_000);
+  assert.equal(m.apns.headers["apns-push-type"], "alert");
+  assert.equal(m.apns.headers["apns-priority"], "10");
+  assert.deepEqual(m.apns.payload, {
+    aps: {
+      contentAvailable: true,
+      sound: "default",
+      alert: { title: "Flashpaper", body: "New Flash" },
+      threadId: "flashpaper-peer",
+    },
+  });
+  assert.equal(m.notification, undefined);
   assert.ok(Buffer.byteLength(JSON.stringify(m)) < 4096);
+
+  const silent = { ...notify, action: "silent" };
+  assert.deepEqual(parseBody(silent), silent);
+  const s = peerMessage(silent, token, now);
+  assert.deepEqual(s.data, m.data);
+  assert.equal(s.android.priority, "high");
+  assert.equal(s.apns.headers["apns-push-type"], "background");
+  assert.equal(s.apns.headers["apns-priority"], "5");
+  assert.deepEqual(s.apns.payload, { aps: { contentAvailable: true } });
+  assert.ok(Buffer.byteLength(JSON.stringify(s)) < 4096);
 });
 
 test("group updates use the same private route, validation and quota with a fixed Apple alert", () => {
@@ -85,4 +104,17 @@ test("live pairing requires two active routes and proof of each side's own regis
   assert.throws(() => streamSession(input, a, undefined, now), { status: 403 });
   assert.throws(() => streamSession(input, a, b, b.expiresAt.getTime()), { status: 403 });
   assert.throws(() => streamSession({ ...input, peer: route }, a, b, now), { status: 400 });
+});
+
+test("stream ticket redemption enforces format, expiry, and room validity", () => {
+  const ticket = digest("ticket-secret");
+  assert.equal(parseRedeem({ action: "redeem", ticket }), ticket);
+  for (const bad of [null, {}, { action: "redeem", ticket: "short" }, { action: "redeem", ticket, extra: 1 }]) {
+    assert.throws(() => parseRedeem(bad), { status: 400 });
+  }
+  const room = digest("room");
+  assert.deepEqual(redeemTicket({ room, side: "a", expiresAt: new Date(now + 1000) }, now), { room, side: "a" });
+  assert.throws(() => redeemTicket(undefined, now), { status: 403 });
+  assert.throws(() => redeemTicket({ room, side: "a", expiresAt: new Date(now) }, now), { status: 403 });
+  assert.throws(() => redeemTicket({ room: "bad", side: "a", expiresAt: new Date(now + 1000) }, now), { status: 403 });
 });

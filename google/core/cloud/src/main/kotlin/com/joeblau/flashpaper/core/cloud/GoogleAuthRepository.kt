@@ -104,6 +104,13 @@ class GoogleAuthRepository(
     fun currentUidOrNull(): String? = currentUserOrNull()?.uid
 
     /**
+     * Suspends until the initial persisted DataStore session restoration completes so cold-start
+     * FCM push wakeups never fail with [CloudSyncError.AccountUnavailable] while [authState] is
+     * still [AuthState.Loading].
+     */
+    suspend fun awaitSessionRestored(): AuthState = restorePersistedSessionIfLoading()
+
+    /**
      * Private local name suggestion derived from Google ID credential metadata.
      * Mirrors Apple's `suggestedProfileName(for:)` — never published to Firestore until
      * the user confirms their display name in Profile Setup.
@@ -365,8 +372,6 @@ class GoogleAuthRepository(
                         }
                     }
                 }
-                demoSessionFlag = false
-                suggestedNameCache = null
                 dataStore.edit { prefs ->
                     prefs.remove(KEY_UID)
                     prefs.remove(KEY_DISPLAY_NAME)
@@ -378,6 +383,8 @@ class GoogleAuthRepository(
                     prefs.remove(KEY_IS_DEMO)
                 }
                 _authState.value = AuthState.SignedOut
+                demoSessionFlag = false
+                suggestedNameCache = null
             }
         }
     }
@@ -485,8 +492,10 @@ class GoogleAuthRepository(
     ) {
         withContext(ioDispatcher) {
             stateMutex.withLock {
-                val currentNeedsSetup = (_authState.value as? AuthState.SignedIn)?.needsProfileSetup ?: false
-                val nextNeedsSetup = if (markProfileSetupComplete) false else currentNeedsSetup
+                // A profile save may finish after logout or an account switch.
+                val current = _authState.value as? AuthState.SignedIn ?: return@withLock
+                if (current.user.uid != user.uid) return@withLock
+                val nextNeedsSetup = !markProfileSetupComplete && current.needsProfileSetup
                 persistSession(
                     user = user,
                     needsProfileSetup = nextNeedsSetup,
@@ -592,12 +601,12 @@ class GoogleAuthRepository(
             return user to (remoteName != null)
         }
 
-        // New account: store placeholder name until user confirms in Profile Setup (Apple privacy rule).
+        // New account: store placeholder name and omit Google photo URL until user confirms in Profile Setup.
         val newUser = FlashUser(
             uid = uid,
             displayName = ProfileName.PLACEHOLDER,
             email = fallbackEmail,
-            avatarUrl = fallbackPhotoUrl,
+            avatarUrl = null,
             localAvatarPath = existingLocalAvatarPath,
             updatedAtEpochMs = now,
         )
@@ -605,7 +614,6 @@ class GoogleAuthRepository(
             "uid" to uid,
             CloudSchema.UserAliasKey.NAME.rawValue to ProfileName.PLACEHOLDER,
             CloudSchema.UserAliasKey.CREATOR.rawValue to uid,
-            CloudSchema.UserAliasKey.AVATAR.rawValue to fallbackPhotoUrl,
             "updatedAtEpochMs" to now,
         )
         docRef.set(payload, SetOptions.merge()).await()

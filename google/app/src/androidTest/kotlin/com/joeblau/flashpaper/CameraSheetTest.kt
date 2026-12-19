@@ -32,7 +32,11 @@ import com.joeblau.flashpaper.core.design.FlashpaperTheme
 import com.joeblau.flashpaper.core.editor.CameraEditState
 import com.joeblau.flashpaper.core.editor.CameraSensorControlState
 import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.MusicPlaybackState
+import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.SensorSetting
+import com.joeblau.flashpaper.core.music.MusicPanelUiState
+import com.joeblau.flashpaper.core.music.MusicSyncCard
 import com.joeblau.flashpaper.feature.camera.CameraTopBar
 import com.joeblau.flashpaper.feature.camera.CancelSendWindow
 import com.joeblau.flashpaper.feature.camera.GroupSensorControlsOverlay
@@ -43,6 +47,30 @@ import org.junit.Test
 
 class CameraSheetTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun musicOptionsOfferFilesAndNowPlayingWithoutClipboardInput() {
+        val provider = mutableStateOf(MusicProviderType.YOUTUBE_MUSIC)
+        compose.setContent {
+            FlashpaperTheme {
+                MusicSyncCard(
+                    uiState = MusicPanelUiState(
+                        playbackState = MusicPlaybackState(activeProvider = provider.value, spotifyConnected = true),
+                        hasActiveLiveSession = true,
+                    ),
+                    onToggleSync = {}, onTogglePlayPause = {}, onRewindFiveSeconds = {}, onSeekTo = {},
+                    onUseNowPlaying = {}, onConnectSpotify = {}, onOpenProviderApp = {}, onChooseAudioFile = {},
+                )
+            }
+        }
+        for (label in listOf("Music options", "Spotify options")) {
+            compose.onNodeWithContentDescription(label).performClick()
+            compose.onNodeWithText("Add Audio File").assertIsDisplayed()
+            compose.onNodeWithText("Paste Song Link").assertDoesNotExist()
+            compose.onNodeWithText("Refresh Now Playing").performClick()
+            compose.runOnIdle { provider.value = MusicProviderType.SPOTIFY }
+        }
+    }
 
     @Test
     fun sensorsOpenOneSheetAndBackShowsUpdatedGroupChoices() {

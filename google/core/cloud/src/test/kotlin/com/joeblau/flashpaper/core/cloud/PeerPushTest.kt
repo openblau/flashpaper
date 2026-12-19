@@ -27,14 +27,35 @@ class PeerPushTest {
         assertTrue(runCatching { PhoneGroupLink.parse(sample.url + "=", now) }.isFailure)
         assertTrue(runCatching { PhoneGroupLink.parse(sample.url.replace("web.app", "example.com"), now) }.isFailure)
         val link = PhoneGroupLink(a.publicKey, sample.offer)
-        // Captured from the Swift implementation using the same synthetic keys.
-        val iosBox = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlS7ciP3sda85wfa3TvxS6qsgVCPLKLC2UvC45gb6lSchN1LV_zS9RBeT46jD4WUJzObbdf7lwrkUKHTdCzJvTkX9qo9K-wIj2iXHFJDuood7qs"
-        assertArrayEquals(b.publicKey, link.claimant(iosBox, a, now))
+        // Legacy 151-char v1 box from un-updated Swift client still accepted during rolling migration.
+        val iosBoxV1 = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlS7ciP3sda85wfa3TvxS6qsgVCPLKLC2UvC45gb6lSchN1LV_zS9RBeT46jD4WUJzObbdf7lwrkUKHTdCzJvTkX9qo9K-wIj2iXHFJDuood7qs"
+        assertArrayEquals(b.publicKey, link.claimant(iosBoxV1, a, now))
+        // Hardened 215-char v2 ephemeral + HMAC possession-proof box captured from Swift (hides joiner's static pubkey).
+        val iosBoxV2 = "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8BAgMEBQYHCAkKCwyfUhQHTv8lsrv7JFuIJNd7mqVZZu6qOd0piDm26uZ6dyzAmw94oJTr0CAjbY9eEwUiNcgkZcS2H6dH6eb0Le5NQEvMniZfBuY4C8UnywZwa_7c3mLQvCpbEgI5nA-Hm3Pt3yFCDfYS4prGBkHcRZRzDEHBGzQ"
+        assertArrayEquals(b.publicKey, link.claimant(iosBoxV2, a, now))
+        assertFalse(iosBoxV2.contains(b.publicKey.web64().take(16)))
         val box = link.request(b)
+        assertEquals(215, box.length)
+        assertFalse(box.contains(b.publicKey.web64().take(16)))
         assertArrayEquals(b.publicKey, link.claimant(box, a, now))
         assertTrue(runCatching { link.request(a) }.isFailure)
         val different = PhoneGroupLink(a.publicKey, sample.offer.copy(id = java.util.UUID.randomUUID()))
         assertTrue(runCatching { different.claimant(box, a, now) }.isFailure)
+
+        // Cross-platform FPK1 / FPK2 graceful peer key rotation vectors (must match Swift GroupInvitationTests).
+        val c = makePair(64)
+        val rotId = java.util.UUID.fromString("CAFEBABE-0000-4000-8000-000000000042")
+        val fpk1 = PeerKeyRotate.create(oldKey = a, newKey = c, peer = b.publicKey, sentAt = now / 1000, id = rotId)
+        assertEquals("RlBLMQAAAABrSdIAyv66vgAAQACAAAAAAAAAQnmmMe7eG_nJjxIDLN6t0OegeTmPx4a4jMhG7ImvhaUa5SwoMOngyTOeZHf4ovumgQ", fpk1.web64())
+        val decodedRotate = PeerKeyRotate.decodeAndVerify(fpk1, localKey = b, oldPeerPublicKey = a.publicKey, now = now / 1000)
+        assertEquals(rotId, decodedRotate.id)
+        assertArrayEquals(c.publicKey, decodedRotate.newPublicKey)
+        val tampered = fpk1.copyOf().also { it[75] = (it[75].toInt() xor 1).toByte() }
+        assertTrue(runCatching { PeerKeyRotate.decodeAndVerify(tampered, localKey = b, oldPeerPublicKey = a.publicKey, now = now / 1000) }.isFailure)
+        val fpk2 = PeerKeyRotate.encodeAck(oldPublicKey = a.publicKey, id = rotId, sentAt = now / 1000)
+        assertEquals("RlBLMgAAAABrSdIAyv66vgAAQACAAAAAAAAAQo9Axa22jyViSuWyFOp2em7JTYKdPXteGtG6bz4hOChf", fpk2.web64())
+        assertEquals(rotId, PeerKeyRotate.decodeAck(fpk2, expectedOldPublicKey = a.publicKey, now = now / 1000))
+        assertTrue(runCatching { PeerKeyRotate.decodeAck(fpk2, expectedOldPublicKey = c.publicKey, now = now / 1000) }.isFailure)
         val invited = link.membership(b.publicKey, owned = true)
         val waiting = link.membership(a.publicKey, owned = false)
         val accepted = applyGroupSignal(listOf(invited), invited.peer, waiting.signal(GroupSignal.Action.JOIN), now)!!
@@ -53,6 +74,13 @@ class PeerPushTest {
         assertFalse(request.matches(membership.copy(state = State.JOINING), true))
         assertFalse(request.matches(membership.copy(owned = true), true))
         assertFalse(request.copy(id = java.util.UUID.randomUUID()).isProfileRequest)
+        val refresh = MediaFrame.rosterRequest(membership, now)
+        assertArrayEquals(decode.decode("BRI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAACAAAAAA"), refresh.encode())
+        assertFalse(refresh.isProfileRequest)
+        assertTrue(refresh.matches(membership, false))
+        assertFalse(refresh.matches(membership.copy(generation = now - 1), false))
+        assertTrue(runCatching { MediaFrame.rosterRequest(membership.copy(state = State.CLOSED), now) }.isFailure)
+        assertTrue(runCatching { MediaFrame.rosterRequest(membership.copy(owned = true), now) }.isFailure)
         val expected = decode.decode("BhI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAHAAAAAAZEb29kbGU")
         assertArrayEquals(expected, request.profileResponse("  Doodle\n", null, now))
         val photo = byteArrayOf(1, 2, 3)

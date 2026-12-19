@@ -29,14 +29,20 @@ class VideoSoundtrackTest {
     @Test
     fun stereoMusicMixesWithMonoVoiceAtADifferentSampleRate() = verifyMix(44_100, 2)
 
-    private fun verifyMix(rate: Int, channels: Int) = runBlocking {
+    @Test
+    fun musicDucksAndRecoversAcrossLensSwitch() = verifyMix(48_000, 1, lensSwitch = true)
+
+    private fun verifyMix(rate: Int, channels: Int, lensSwitch: Boolean = false) = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val directory = File(context.cacheDir, "FlashpaperDrafts/soundtrack-test").apply { mkdirs() }
         try {
-            // One second of black video with a synthetic 600 Hz microphone signal.
+            // The switch fixture skips video frames from 0.80 to 1.06 s while a
+            // 600 Hz tone runs from 0.50 to 1.25 s. A second flip interrupts
+            // video at 1.70 s, with audio continuing to release at 2 s.
             val camera = File(directory, "camera.mp4")
-            instrumentation.context.assets.open("microphone-600hz.mp4").use { camera.writeBytes(it.readBytes()) }
+            val asset = if (lensSwitch) "lens-switch.mp4" else "microphone-600hz.mp4"
+            instrumentation.context.assets.open(asset).use { camera.writeBytes(it.readBytes()) }
             val file = File(directory, "audio.wav")
             writeSong(file, rate, channels)
             val uri = FlashMessagesFileProvider.getUriForDraftFile(context, file)
@@ -52,19 +58,47 @@ class VideoSoundtrackTest {
             MediaMetadataRetriever().use {
                 it.setDataSource(output.path)
                 val length = it.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)!!.toLong()
-                assertTrue("Music changed video duration to $length ms", length in 950..1100)
+                val expected = if (lensSwitch) 1950..2100 else 950..1100
+                assertTrue("Music changed video duration to $length ms", length in expected)
             }
             val samples = decode(output)
-            for (frequency in listOf(600, 1200)) {
+            fun amplitude(frequency: Int, startMs: Int, endMs: Int): Double {
+                val window = samples.subList(startMs * 48, minOf(samples.size, endMs * 48))
                 val step = 2 * PI * frequency / 48_000
                 var x = 0.0
                 var y = 0.0
-                samples.forEachIndexed { i, value ->
+                window.forEachIndexed { i, value ->
                     x += value * cos(step * i)
                     y += value * sin(step * i)
                 }
-                val amplitude = 2 * hypot(x, y) / samples.size
-                assertTrue("Missing $frequency Hz in export (level $amplitude)", amplitude > 650)
+                return 2 * hypot(x, y) / window.size
+            }
+            if (lensSwitch) {
+                val tracks = MediaExtractor()
+                try {
+                    tracks.setDataSource(output.path)
+                    for (i in 0 until tracks.trackCount) {
+                        val format = tracks.getTrackFormat(i)
+                        assertTrue("Truncated track $format", format.getLong(MediaFormat.KEY_DURATION) >= 1_950_000)
+                    }
+                } finally {
+                    tracks.release()
+                }
+                val quiet = amplitude(1200, 120, 360)
+                val ducked = amplitude(1200, 840, 1040)
+                val recovered = amplitude(1200, 1750, 1930)
+                assertTrue("Music levels $quiet, $ducked, $recovered", ducked < quiet * 0.8 && recovered > ducked * 1.25)
+                for (ms in 100..1850 step 50) {
+                    assertTrue("Music gap at $ms ms", amplitude(1200, ms, ms + 50) > 600)
+                    if (ms in 700..1100) {
+                        assertTrue("Voice gap at $ms ms", amplitude(600, ms, ms + 50) > 4000)
+                    }
+                }
+            } else {
+                for (frequency in listOf(600, 1200)) {
+                    val level = amplitude(frequency, 0, 1000)
+                    assertTrue("Missing $frequency Hz in export (level $level)", level > 650)
+                }
             }
         } finally {
             directory.deleteRecursively()

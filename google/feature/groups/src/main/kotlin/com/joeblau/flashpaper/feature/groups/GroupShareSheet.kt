@@ -25,7 +25,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Link
@@ -67,7 +66,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,7 +84,6 @@ import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.pairing.PairingQrCodec
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -127,13 +124,7 @@ object GroupShareLinkFormatter {
         )
 }
 
-/**
- * Native Android share sheet & participant overview replacing iOS's `UICloudSharingController`.
- *
- * Generates and displays canonical App Links (`https://flashpaper.app/invite/{token}`),
- * supports one-tap Copy Link, native `Intent.ACTION_SEND` sharing, Tap-to-Pair handoff,
- * participant roster inspection, owner Edit/Delete (`CONFIRM`), and member Leave Group.
- */
+/** Member management, nearby pairing and single-use group invitations. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GroupShareSheet(
@@ -419,15 +410,15 @@ fun GroupShareSheetContent(
             }
         }
 
-        GroupInviteLink(
-            group = group,
-            groupRepository = groupRepository,
-            haptics = haptics,
-            canCreate = canManage,
-            peerNotifications = phones,
-            enabled = !isMutating,
-            onLoading = { isMutating = it },
-        )
+        if (phones != null) {
+            GroupInviteLink(
+                group = group,
+                haptics = haptics,
+                enabled = !isMutating,
+                onLoading = { isMutating = it },
+                createInviteLink = phones::createPhoneLink,
+            )
+        }
 
         if (actionError != null) {
             Text(
@@ -704,252 +695,95 @@ internal fun ParticipantRow(
 @Composable
 internal fun GroupInviteLink(
     group: FlashGroup,
-    groupRepository: GroupRepository,
     haptics: HapticsEngine?,
-    canCreate: Boolean,
     enabled: Boolean,
     onLoading: (Boolean) -> Unit,
-    peerNotifications: PeerNotifications? = null,
+    createInviteLink: suspend (FlashGroup) -> String,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var loading by remember(group.id) { mutableStateOf(false) }
+    var error by remember(group.id) { mutableStateOf<String?>(null) }
+    var invitation by remember(group.id) { mutableStateOf<String?>(null) }
 
-    var shareUrl by remember(group.id, group.shareUrl, group.isReadOnly) {
-        mutableStateOf(group.shareUrl?.takeUnless { group.isOwned && group.isReadOnly }?.takeIf { GroupShareLinkFormatter.isValidShareUrl(it) })
-    }
-    var isLoadingLink by remember(group.id) { mutableStateOf(false) }
-    var linkError by remember(group.id) { mutableStateOf<String?>(null) }
-    var copiedFeedback by remember(group.id) { mutableStateOf(false) }
-
-    var shareError by remember(group.id) { mutableStateOf<String?>(null) }
-
-    var crossPlatform by remember(group.id) { mutableStateOf(false) }
-    var retryPhoneLink by remember(group.id) { mutableStateOf(false) }
-    fun loadShareUrl(phoneLink: Boolean) {
-        if (canCreate && enabled && !isLoadingLink) {
-            retryPhoneLink = phoneLink
-            isLoadingLink = true
-            onLoading(true)
-            linkError = null
-            scope.launch {
-                try {
-                    shareUrl = if (phoneLink) {
-                        requireNotNull(peerNotifications).createPhoneLink(group)
-                    } else {
-                        groupRepository.ensureShareUrl(group.id).getOrThrow()
+    invitation?.let { url ->
+        AlertDialog(
+            onDismissRequest = { invitation = null },
+            title = { Text("One-time invite") },
+            text = { Text(url, maxLines = 3, overflow = TextOverflow.Ellipsis) },
+            dismissButton = {
+                TextButton(onClick = {
+                    copyToClipboard(context, url)
+                    haptics?.play(HapticCue.SUCCESS)
+                    invitation = null
+                }) { Text("Copy Link") }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    invitation = null
+                    haptics?.play(HapticCue.TAP)
+                    runCatching {
+                        context.startActivity(GroupShareLinkFormatter.createShareChooserIntent(group.name, url))
+                    }.onFailure {
+                        haptics?.play(HapticCue.ERROR)
+                        error = "Unable to open Android share sheet."
                     }
-                    crossPlatform = phoneLink
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (err: Exception) {
-                    haptics?.play(HapticCue.ERROR)
-                    linkError = if (phoneLink) "Couldn’t create the link. Check your connection and try again."
-                        else err.localizedMessage ?: "Couldn't generate group invite link."
-                } finally {
-                    isLoadingLink = false
-                    onLoading(false)
-                }
-            }
-        }
+                }) { Text("Share") }
+            },
+        )
     }
 
-    LaunchedEffect(copiedFeedback) {
-        if (copiedFeedback) {
-            delay(2_000L)
-            copiedFeedback = false
-        }
-    }
-
-    // A phone invitation should never publish the private group to Firestore.
-    // Only generate an Android link when its owner requests one.
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = FlashpaperColors.SurfaceElevatedDark,
+    Column(
         modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        Button(
+            enabled = enabled && !loading,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = {
+                if (loading) return@Button
+                loading = true
+                onLoading(true)
+                error = null
+                scope.launch {
+                    try {
+                        invitation = createInviteLink(group)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        haptics?.play(HapticCue.ERROR)
+                        error = "Couldn’t create the link. Check your connection and try again."
+                    } finally {
+                        loading = false
+                        onLoading(false)
+                    }
+                }
+            },
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Link,
-                    contentDescription = null,
-                    tint = FlashpaperColors.SelectionBlue,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "Invite Link",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White,
-                )
+            if (loading) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(18.dp))
             }
-
-            if (canCreate && peerNotifications != null) {
-                Text(
-                    "One person can join from iPhone or Android within 24 hours.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.White.copy(alpha = 0.7f),
-                )
-                Button(onClick = { loadShareUrl(true) }, enabled = enabled && !isLoadingLink) {
-                    Text(if (crossPlatform) "Create Another Link" else "Invite iPhone or Android")
-                }
-                if (crossPlatform) {
-                    TextButton(onClick = { loadShareUrl(false) }, enabled = enabled && !isLoadingLink) {
-                        Text("Use Android Invite Link")
-                    }
-                }
-            }
-            when {
-                shareUrl == null && !isLoadingLink && linkError == null -> {
-                    if (canCreate) {
-                        Text(
-                            "Anyone with the link can join on Android.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.7f),
-                        )
-                        OutlinedButton(onClick = { loadShareUrl(false) }, enabled = enabled) { Text("Create Invite Link") }
-                    } else {
-                        Text("Ask the owner for an invitation.")
-                    }
-                }
-                isLoadingLink -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(vertical = 4.dp),
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = FlashpaperColors.SelectionBlue,
-                        )
-                        Text(
-                            text = "Generating invite link...",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-
-                linkError != null -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = linkError.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = FlashpaperColors.RecordCrimson,
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(
-                            enabled = enabled && canCreate,
-                            onClick = {
-                                haptics?.play(HapticCue.TAP)
-                                loadShareUrl(retryPhoneLink)
-                            },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Refresh,
-                                contentDescription = "Retry link generation",
-                                tint = FlashpaperColors.SelectionBlue,
-                            )
-                        }
-                    }
-                }
-
-                shareUrl != null -> {
-                    val activeUrl = shareUrl!!
-                    Text(
-                        text = activeUrl,
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                        ),
-                        color = Color.White.copy(alpha = 0.85f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color.Black.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                copyToClipboard(context, activeUrl)
-                                haptics?.play(HapticCue.SUCCESS)
-                                copiedFeedback = true
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = if (copiedFeedback) {
-                                    FlashpaperColors.ExportSuccessGreen
-                                } else {
-                                    Color.White
-                                },
-                            ),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(
-                                imageVector = if (copiedFeedback) Icons.Filled.Check else Icons.Filled.ContentCopy,
-                                contentDescription = null,
-                                modifier = Modifier.size(17.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (copiedFeedback) "Copied" else "Copy Link")
-                        }
-
-                        Button(
-                            onClick = {
-                                haptics?.play(HapticCue.TAP)
-                                shareError = null
-                                runCatching {
-                                    context.startActivity(
-                                        GroupShareLinkFormatter.createShareChooserIntent(group.name, activeUrl),
-                                    )
-                                }.onFailure {
-                                    haptics?.play(HapticCue.ERROR)
-                                    shareError = "Unable to open Android share sheet."
-                                }
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = FlashpaperColors.SelectionBlue,
-                                contentColor = Color.White,
-                            ),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Share,
-                                contentDescription = null,
-                                modifier = Modifier.size(17.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Share")
-                        }
-                    }
-                }
-            }
+            Spacer(Modifier.width(8.dp))
+            Text(if (loading) "Creating link…" else "Invite Link")
         }
+        Text(
+            "Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person.",
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.White.copy(alpha = 0.7f),
+        )
+        error?.let { Text(it, color = FlashpaperColors.RecordCrimson, style = MaterialTheme.typography.bodySmall) }
     }
-
-    shareError?.let { Text(it, color = FlashpaperColors.RecordCrimson, style = MaterialTheme.typography.bodySmall) }
 }
 
 private fun copyToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    clipboard.setPrimaryClip(ClipData.newPlainText("Flashpaper Group Invite", text))
+    val clip = ClipData.newPlainText("Flashpaper Group Invite", text)
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = android.os.PersistableBundle().apply {
+            putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    clipboard.setPrimaryClip(clip)
 }

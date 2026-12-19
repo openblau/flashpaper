@@ -73,6 +73,7 @@ nonisolated extension Trait where Self == SimulatorExclusiveTrait {
     static var simulatorExclusive: Self { Self() }
 }
 import UIKit
+import UserNotifications
 @testable import Flashpaper
 
 // MARK: - Cryptography & Multi-Recipient Encryption
@@ -963,6 +964,45 @@ struct CloudKitBootstrapAndOnboardingTests {
         #expect(!CKContainer.isMissingSchemaOrIndexError(networkError))
     }
 
+    @Test("CloudKit Production undeployed field errors are detected for safe fallback")
+    func productionSchemaFieldErrorDetection() {
+        let rejected = NSError(domain: CKErrorDomain, code: CKError.serverRejectedRequest.rawValue)
+        let invalidArgs = NSError(domain: CKErrorDomain, code: CKError.invalidArguments.rawValue)
+        let partial = NSError(
+            domain: CKErrorDomain,
+            code: CKError.partialFailure.rawValue,
+            userInfo: [CKPartialErrorsByItemIDKey: [CKRecord.ID(recordName: "pk"): rejected]]
+        )
+        let networkError = NSError(domain: CKErrorDomain, code: CKError.networkUnavailable.rawValue)
+        let authError = NSError(domain: CKErrorDomain, code: CKError.notAuthenticated.rawValue)
+
+        #expect(CKContainer.isProductionSchemaFieldError(rejected))
+        #expect(CKContainer.isProductionSchemaFieldError(invalidArgs))
+        #expect(CKContainer.isProductionSchemaFieldError(partial))
+        #expect(!CKContainer.isProductionSchemaFieldError(networkError))
+        #expect(!CKContainer.isProductionSchemaFieldError(authError))
+    }
+
+    @Test("Creator ownership check accepts __defaultOwner__ for self and blocks other users")
+    func creatorOwnershipHandlesDefaultOwner() {
+        let me = CKRecord.ID(recordName: "_self_user_id")
+        let bob = CKRecord.ID(recordName: "_bob_user_id")
+
+        // Self-created records in CloudKit public DB report __defaultOwner__.
+        #expect(CKRecord.matchesCreatorRecordName(CKCurrentUserDefaultName, expectedUserID: me, currentUserID: me))
+        #expect(CKRecord.matchesCreatorRecordName(me.recordName, expectedUserID: me, currentUserID: me))
+        // __defaultOwner__ must NEVER authenticate someone else's record or when currentUserID is unknown.
+        #expect(!CKRecord.matchesCreatorRecordName(CKCurrentUserDefaultName, expectedUserID: bob, currentUserID: me))
+        #expect(!CKRecord.matchesCreatorRecordName(CKCurrentUserDefaultName, expectedUserID: me, currentUserID: nil))
+        // Concrete record names match only the exact expected user.
+        #expect(CKRecord.matchesCreatorRecordName(bob.recordName, expectedUserID: bob, currentUserID: me))
+        #expect(!CKRecord.matchesCreatorRecordName(bob.recordName, expectedUserID: me, currentUserID: me))
+        #expect(!CKRecord.matchesCreatorRecordName(nil, expectedUserID: me, currentUserID: me))
+        // Unsaved local record has nil creatorUserRecordID and fails closed.
+        let unsaved = CKRecord(recordType: .publicKey)
+        #expect(!unsaved.isCreatedBy(me, currentUserID: me))
+    }
+
     @Test("OnboardingViewController toggles loading, errors, and button titles cleanly")
     @MainActor
     func onboardingControllerStates() {
@@ -1323,5 +1363,415 @@ private func encodeSyntheticMovie(to url: URL, metadata: [AVMetadataItem], portr
     await writer.finishWriting()
     if let error = writer.error {
         throw error
+    }
+}
+
+// MARK: - Inbox Notification Stacking & Badge Reconciliation
+
+@Suite("Inbox Notification Stacking & Badge Reconciliation", .timeLimit(.minutes(2)))
+struct InboxNotificationReconcilerTests {
+    private final class MockNotificationCenter {
+        var addedRequests = [UNNotificationRequest]()
+        var badgeHistory = [Int]()
+        var delivered = [DeliveredNotificationSnapshot]()
+        var removedIdentifierBatches = [[String]]()
+
+        func makeBridge() -> NotificationCenterBridge {
+            NotificationCenterBridge(
+                add: { [self] request in
+                    addedRequests.append(request)
+                    delivered.removeAll { $0.identifier == request.identifier }
+                    delivered.append(NotificationCenterBridge.snapshot(request))
+                },
+                setBadgeCount: { [self] count in
+                    badgeHistory.append(count)
+                },
+                deliveredRequests: { [self] in
+                    delivered
+                },
+                removeDelivered: { [self] ids in
+                    guard !ids.isEmpty else { return }
+                    removedIdentifierBatches.append(ids)
+                    let removedSet = Set(ids)
+                    delivered.removeAll { removedSet.contains($0.identifier) }
+                }
+            )
+        }
+    }
+
+    private func makeIsolatedDefaults() -> (UserDefaults, String) {
+        let suiteName = "com.joeblau.flashpaper.tests.notifications.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        return (defaults, suiteName)
+    }
+
+    @Test func `ten sequential taps stack per group and increment badge to ten`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let center = MockNotificationCenter()
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+
+        for index in 1 ... 10 {
+            let groupID = index <= 6 ? "group-weekend" : "group-family"
+            let groupName = index <= 6 ? "Weekend Crew" : "Family"
+            let tap = DeliveredTapNotification(
+                tapID: "20261218-\(index).jpg",
+                title: "Photo from Friend\(index)",
+                groupID: groupID,
+                groupName: groupName
+            )
+            await reconciler.postDeliveredTaps([tap], totalUnreadInboxCount: index)
+        }
+
+        #expect(center.addedRequests.count == 10)
+        #expect(center.badgeHistory == Array(1 ... 10))
+        #expect(center.addedRequests.last?.content.badge == 10)
+        #expect(center.addedRequests.filter { $0.content.threadIdentifier == "group-weekend" }.count == 6)
+        #expect(center.addedRequests.filter { $0.content.threadIdentifier == "group-family" }.count == 4)
+        #expect(center.delivered.count == 10)
+    }
+
+    @Test func `batch delivery plays sound once on newest card while setting full badge`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let center = MockNotificationCenter()
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+
+        let batch = (1 ... 5).map { idx in
+            DeliveredTapNotification(
+                tapID: "batch-\(idx).jpg",
+                title: "Photo from Friend\(idx)",
+                groupID: "group-batch",
+                groupName: "Batch Crew"
+            )
+        }
+        await reconciler.postDeliveredTaps(batch, totalUnreadInboxCount: 5)
+
+        #expect(center.addedRequests.count == 5)
+        for index in 0 ..< 4 {
+            #expect(center.addedRequests[index].content.sound == nil)
+            #expect(center.addedRequests[index].content.badge == 5)
+        }
+        #expect(center.addedRequests[4].content.sound == .default)
+        #expect(center.addedRequests[4].content.badge == 5)
+        #expect(center.badgeHistory.last == 5)
+    }
+
+    @Test func `consuming taps removes delivered notification cards and decrements badge to zero`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let center = MockNotificationCenter()
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+
+        let urls = (1 ... 10).map { URL(fileURLWithPath: "/tmp/inbox/tap-\($0).jpg") }
+        let delivered = urls.enumerated().map { idx, url in
+            DeliveredTapNotification(
+                tapID: url.lastPathComponent,
+                title: "Photo from Friend\(idx + 1)",
+                groupID: "group-1",
+                groupName: "Crew"
+            )
+        }
+        await reconciler.postDeliveredTaps(delivered, totalUnreadInboxCount: 10)
+        #expect(center.delivered.count == 10)
+
+        // Consume 3 taps -> 7 remain in Notification Center and badge drops to 7.
+        let remainingSeven = Array(urls.dropFirst(3))
+        await reconciler.reconcile(unreadURLs: remainingSeven)
+        #expect(center.badgeHistory.last == 7)
+        #expect(center.delivered.count == 7)
+        let removedThree = Set(center.removedIdentifierBatches.last ?? [])
+        #expect(removedThree == Set([
+            InboxNotificationReconciler.tapNotificationIdentifier(for: "tap-1.jpg"),
+            InboxNotificationReconciler.tapNotificationIdentifier(for: "tap-2.jpg"),
+            InboxNotificationReconciler.tapNotificationIdentifier(for: "tap-3.jpg"),
+        ]))
+
+        // Consume all remaining taps -> Notification Center clears and badge drops to 0.
+        await reconciler.reconcile(unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test func `opening the app clears peer notices but preserves real unread taps and invitations`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+        let file = URL(fileURLWithPath: "/tmp/inbox/unread.jpg")
+        await reconciler.postDeliveredTaps(
+            [.init(tapID: file.lastPathComponent, title: "Photo", groupID: nil, groupName: nil)],
+            totalUnreadInboxCount: 1
+        )
+        let group = UNMutableNotificationContent()
+        group.threadIdentifier = "phone-groups"
+        group.userInfo = ["type": "peer_sync_v1"]
+        for id in ["invite", "flashpaper-inbox-old"] {
+            center.delivered.append(NotificationCenterBridge.snapshot(.init(identifier: id, content: group, trigger: nil)))
+        }
+        reconciler.recordEphemeralPeerTap("tap")
+        reconciler.recordPendingPeerMedia("media")
+        for id in ["tap", "media"] {
+            await reconciler.postPeerNotification(
+                id: id, title: "Weekend", body: "New Flash", threadIdentifier: "weekend",
+                isMedia: id == "media", replacingRemoteRoute: nil, replacingRemoteBox: nil,
+                unreadInboxCount: 1, silent: true
+            )
+        }
+        await reconciler.reconcile(unreadURLs: [file])
+        #expect(center.badgeHistory.last == 3)
+        #expect(center.delivered.count == 5)
+
+        // On cold start, the in-memory tap set is gone but iOS still has its card.
+        let restarted = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+        restarted.acknowledgePeerAlerts()
+        #expect(restarted.pendingMediaCount == 1)
+        #expect(restarted.pendingPeerMediaIDs() == ["media"])
+        await restarted.reconcile(unreadURLs: [file])
+        #expect(center.badgeHistory.last == 1)
+        #expect(center.delivered.map(\.identifier) == ["flashpaper-tap-unread.jpg", "invite", "flashpaper-inbox-old"])
+        await restarted.reconcile(unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
+        #expect(center.delivered.map(\.identifier) == ["invite"])
+        #expect(restarted.markPendingPeerMediaResolved("media"))
+        #expect(restarted.pendingMediaCount == 0)
+        restarted.recordPendingPeerMedia("foreground", foreground: true)
+        #expect(restarted.pendingMediaCount == 1)
+        #expect(restarted.totalBadgeCount(unreadInboxCount: 0) == 0)
+        restarted.recordPendingPeerMedia("next")
+        #expect(restarted.pendingMediaCount == 2)
+        #expect(restarted.totalBadgeCount(unreadInboxCount: 0) == 1)
+    }
+
+    @Test func `clearing pending media preserves new alerts and playable media across relaunch`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+        inbox.recordPendingPeerMedia("late")
+        inbox.recordPendingPeerMedia("arriving")
+        let confirmed = inbox.pendingPeerMediaIDs()
+        // While the confirmation is open, one video finishes and another alert appears.
+        #expect(inbox.markPendingPeerMediaResolved("arriving"))
+        inbox.recordPendingPeerMedia("new")
+        inbox.recordEphemeralPeerTap("tap")
+        for id in ["late", "new", "tap"] {
+            await inbox.postPeerNotification(
+                id: id, title: "Group", body: "Flash", threadIdentifier: nil,
+                isMedia: id != "tap", replacingRemoteRoute: nil, replacingRemoteBox: nil,
+                unreadInboxCount: 1, silent: false
+            )
+        }
+        #expect(center.delivered.count == 3)
+        let unread = [URL(filePath: "/tmp/inbox/arriving.mov")]
+        await inbox.clearPendingPeerMedia(confirmed, unreadURLs: unread)
+        #expect(inbox.pendingMediaCount == 1)
+        #expect(inbox.pendingPeerMediaIDs() == ["new"])
+        #expect(center.delivered.map(\.identifier) == ["flashpaper-peer-media-new", "tap"])
+        #expect(center.badgeHistory.last == 3)
+        let restarted = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+        #expect(restarted.pendingPeerMediaIDs() == ["new"])
+        await restarted.clearPendingPeerMedia(["new"], unreadURLs: unread)
+        #expect(center.badgeHistory.last == 1)
+        #expect(InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge()).pendingMediaCount == 0)
+    }
+
+    @Test func `reset removes a stale app badge and media cards even when the last alert already expired`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var time: TimeInterval = 100
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge(), now: { time })
+        inbox.recordPendingPeerMedia("old")
+        await inbox.postPeerNotification(
+            id: "old", title: "Group", body: "Flash", threadIdentifier: nil,
+            isMedia: true, replacingRemoteRoute: nil, replacingRemoteBox: nil,
+            unreadInboxCount: 0, silent: false
+        )
+        #expect(center.badgeHistory.last == 1)
+        time += InboxNotificationReconciler.pendingTTL + 1
+        #expect(inbox.pendingPeerMediaIDs().isEmpty)
+        await inbox.clearPendingPeerMedia([], unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test func `a notification finishing after Clear cannot put the badge back`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var bridge = center.makeBridge()
+        let add = bridge.add
+        var onAdd: (@MainActor () async -> Void)?
+        bridge.add = { request in
+            await onAdd?()
+            try await add(request)
+            center.badgeHistory.append(request.content.badge?.intValue ?? 0)
+        }
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: bridge)
+        inbox.recordPendingPeerMedia("late")
+        onAdd = { [weak inbox] in
+            await inbox?.clearPendingPeerMedia(["late"], unreadURLs: [])
+        }
+        await inbox.postPeerNotification(
+            id: "late", title: "Group", body: "Flash", threadIdentifier: nil,
+            isMedia: true, replacingRemoteRoute: nil, replacingRemoteBox: nil,
+            unreadInboxCount: 0, silent: false
+        )
+        #expect(center.badgeHistory == [0, 1, 0])
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test @MainActor func `settings clears seven pending alerts and offers a badge reset when empty`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+        let menu = MenuViewController()
+        menu.inboxNotifications = inbox
+        menu.loadViewIfNeeded()
+        let path = MenuViewController.clearPendingMediaPath
+        let empty = menu.tableView(menu.tableView, cellForRowAt: path)
+        #expect(empty.textLabel?.text == "Reset App Badge")
+        #expect(empty.isUserInteractionEnabled)
+        #expect(menu.clearPendingMediaAlert().actions.map(\.style) == [.cancel, .default])
+        for i in 1...7 { inbox.recordPendingPeerMedia("pending-\(i)", foreground: true) }
+        let pending = menu.tableView(menu.tableView, cellForRowAt: path)
+        #expect(pending.textLabel?.text == "Clear Pending Media")
+        #expect(pending.detailTextLabel?.text == "7 pending on this iPhone")
+        #expect(pending.isUserInteractionEnabled)
+        #expect(pending.imageView?.image != nil)
+        let alert = menu.clearPendingMediaAlert()
+        #expect(alert.message?.contains("7 pending alerts") == true)
+        #expect(alert.message?.contains("app badge") == true)
+        #expect(alert.actions.map(\.style) == [.cancel, .destructive])
+        #expect(inbox.pendingMediaCount == 7)
+        await inbox.clearPendingPeerMedia(inbox.pendingPeerMediaIDs(), unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
+        #expect(menu.tableView(menu.tableView, cellForRowAt: path).textLabel?.text == "Reset App Badge")
+    }
+
+    @Test func `pending peer media upgrades generic APNs alert silently and deduplicates on commit`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let center = MockNotificationCenter()
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+
+        // Simulate a generic APNs system alert ("New Flash") delivered for an incoming peer_sync_v1 media push.
+        center.delivered.append(
+            DeliveredNotificationSnapshot(
+                identifier: "apns-remote-uuid-1",
+                route: "route-abc",
+                box: "box-xyz",
+                isPushTrigger: true,
+                peerTapID: nil
+            )
+        )
+
+        // Foreground inbox reads can finish before the deferred remote payload is decoded.
+        await reconciler.reconcile(unreadURLs: [])
+        #expect(center.delivered.map(\.identifier) == ["apns-remote-uuid-1"])
+        #expect(center.removedIdentifierBatches.isEmpty)
+
+        let mediaID = "media-uuid-42"
+        reconciler.recordPendingPeerMedia(mediaID)
+        await reconciler.postPeerNotification(
+            id: mediaID,
+            title: "Cross-Platform Crew",
+            body: "Alice sent a photo.",
+            threadIdentifier: "group-cross-1",
+            isMedia: true,
+            replacingRemoteRoute: "route-abc",
+            replacingRemoteBox: "box-xyz",
+            unreadInboxCount: 2,
+            silent: true
+        )
+
+        // Generic APNs placeholder removed; silent decrypted card carries threadIdentifier and cumulative badge 3 (2 local + 1 pending).
+        #expect(center.removedIdentifierBatches.first == ["apns-remote-uuid-1"])
+        let upgraded = center.addedRequests.last
+        #expect(upgraded?.identifier == InboxNotificationReconciler.peerMediaNotificationIdentifier(for: mediaID))
+        #expect(upgraded?.content.title == "Cross-Platform Crew")
+        #expect(upgraded?.content.body == "Alice sent a photo.")
+        #expect(upgraded?.content.threadIdentifier == "group-cross-1")
+        #expect(upgraded?.content.sound == nil)
+        #expect(upgraded?.content.interruptionLevel == .passive)
+        #expect(upgraded?.content.badge == 3)
+        #expect(center.badgeHistory.last == 3)
+
+        // Once PhoneMedia commits the file to inbox/ (now 3 local files), resolving the pending ID must keep badge at 3 (no double count).
+        #expect(reconciler.markPendingPeerMediaResolved(mediaID) == true)
+        let localThree = (1 ... 3).map { URL(fileURLWithPath: "/tmp/inbox/file-\($0).jpg") }
+        await reconciler.reconcile(unreadURLs: localThree)
+        #expect(center.badgeHistory.last == 3)
+        #expect(center.delivered.contains { $0.identifier == InboxNotificationReconciler.peerMediaNotificationIdentifier(for: mediaID) } == false)
+
+        // Ephemeral tap-only notifications clear on foreground without disturbing unread inbox file counts.
+        reconciler.recordEphemeralPeerTap("tap-ephemeral-1")
+        #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 4)
+        reconciler.acknowledgePeerAlerts()
+        #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 3)
+    }
+}
+
+// MARK: - Notification delegate callbacks
+
+@Suite("Notification delegate completions", .serialized, .simulatorExclusive, .timeLimit(.minutes(1)))
+struct NotificationDelegateTests {
+    // These system types have no public initializer. Use their coding initializers
+    // so the test exercises the same Objective-C delegate callbacks as UIKit.
+    private nonisolated static func fixture<T: NSObject & NSSecureCoding>(
+        _ type: T.Type, fields: [String: NSObject]
+    ) throws -> T {
+        let archive = NSKeyedArchiver(requiringSecureCoding: true)
+        for (key, value) in fields { archive.encode(value, forKey: key) }
+        archive.finishEncoding()
+        let decoder = try NSKeyedUnarchiver(forReadingFrom: archive.encodedData)
+        defer { decoder.finishDecoding() }
+        return try #require(T(coder: decoder))
+    }
+
+    nonisolated enum Scenario: CaseIterable { case unknown, inbox, peerMedia, peerSync, offlineWarning }
+
+    @Test(arguments: Scenario.allCases)
+    func notificationCompletionsRunOnMain(_ scenario: Scenario) async throws {
+        let app = AppDelegate()
+        try await Task.detached {
+            let delegate: any UNUserNotificationCenterDelegate = app
+            let content = UNMutableNotificationContent()
+            var trigger: UNNotificationTrigger?
+            switch scenario {
+            case .unknown: break
+            case .inbox: content.userInfo = ["tapID": "test.jpg"]
+            case .peerMedia: content.userInfo = ["isPeerMedia": true]
+            case .peerSync: content.userInfo = ["type": "peer_sync_v1", "route": "test", "box": "test"]
+            case .offlineWarning: trigger = UNTimeIntervalNotificationTrigger(timeInterval: 60, repeats: false)
+            }
+            let request = UNNotificationRequest(identifier: "test", content: content, trigger: trigger)
+            let notification = try Self.fixture(UNNotification.self, fields: ["request": request, "date": NSDate()])
+            let response = try Self.fixture(UNNotificationResponse.self, fields: [
+                "notification": notification, "actionIdentifier": UNNotificationDefaultActionIdentifier as NSString,
+            ])
+            try #require(response.notification.request.identifier == request.identifier)
+            let tapOnMain: Bool = await withCheckedContinuation { continuation in
+                delegate.userNotificationCenter?(.current(), didReceive: response, withCompletionHandler: {
+                    continuation.resume(returning: Thread.isMainThread)
+                })
+            }
+            #expect(tapOnMain)
+
+            let (foregroundOnMain, options): (Bool, UNNotificationPresentationOptions) = await withCheckedContinuation { continuation in
+                delegate.userNotificationCenter?(.current(), willPresent: notification, withCompletionHandler: { options in
+                    continuation.resume(returning: (Thread.isMainThread, options))
+                })
+            }
+            #expect(foregroundOnMain)
+            #expect(options == (scenario == .offlineWarning ? [.banner, .list, .sound] : []))
+        }.value
     }
 }

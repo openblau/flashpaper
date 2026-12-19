@@ -72,8 +72,13 @@ nonisolated extension URL {
     }
 
     private static func ensureDirectoryExists(_ directory: URL) {
-        if !FileManager.default.fileExists(atPath: directory.path) {
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var dir = directory
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
+        // Unread ephemeral inbox taps and outbox ciphertexts must never enter iCloud or Finder backups.
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
     }
 }

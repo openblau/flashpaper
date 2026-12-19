@@ -201,13 +201,12 @@ data class TimeRangeUs(
 
 /**
  * Maps a continuous interval on the recorded movie timeline back to its elapsed source-clock offset
- * so overlaid music stays beat-locked even when a mid-recording camera flip cuts a capture gap.
- * Exact 1:1 port of `RecordedTimelineSegment` in `CameraMovieRecorder.swift`.
+ * so overlaid music stays in sync. Persistent recordings include time spent changing cameras.
  */
 data class RecordedTimelineSegment(
     /** Start time in the output movie relative to `0`, in microseconds. */
     val outputStartUs: Long,
-    /** Elapsed capture clock offset from the start of recording (includes prior cut gaps), in microseconds. */
+    /** Elapsed capture clock offset from the start of recording, in microseconds. */
     val sourceOffsetUs: Long,
     /** Duration of this continuous segment, in microseconds. */
     val durationUs: Long,
@@ -408,19 +407,12 @@ data class FinishValidationResult(
     val segments: List<RecordedTimelineSegment>,
 )
 
-/**
- * Stateful A/V timeline aligner mirroring `MovieRecording` in `CameraMovieRecorder.swift`.
- *
- * Guarantees:
- * - Strict `10_000ms` maximum duration cap (`Constants.MAX_VIDEO_DURATION_MS`).
- * - Mid-recording front/back camera flip gaps (`> 80ms`) are cleanly cut out of BOTH video
- *   and audio tracks with zero A/V drift and exact [RecordedTimelineSegment] mapping for Music Sync.
- * - Leading microphone packets are bounded to a 0.90s pending queue and never overhang the final video frame.
- * - Release cutoff drains stabilized frames up to finger-up without admitting post-release frames.
- */
+internal fun continuousRecordingSegments(durationUs: Long): List<RecordedTimelineSegment> =
+    if (durationUs > 0L) listOf(RecordedTimelineSegment(0L, 0L, durationUs)) else emptyList()
+
+/** Video may stall while changing lenses. Both tracks retain their original timestamps. */
 class FlipGapTimelineAligner(
     private val maxDurationUs: Long = MAX_DURATION_US,
-    private val flipGapThresholdUs: Long = FLIP_GAP_THRESHOLD_US,
     private val maxPendingAudioWindowUs: Long = MAX_PENDING_AUDIO_WINDOW_US,
 ) {
     private data class PendingAudio(
@@ -436,15 +428,8 @@ class FlipGapTimelineAligner(
     private var lastVideoTimeUs: Long? = null
     private var lastVideoEndUs: Long? = null
     private var observedFrameDurationUs: Long = DEFAULT_FRAME_DURATION_US
-    private var segmentStartUs: Long? = null
-    private var segmentOutputStartUs: Long = 0L
-    private val completedSegments = mutableListOf<RecordedTimelineSegment>()
-    private var removedTimeUs: Long = 0L
     private val pendingAudio = ArrayDeque<PendingAudio>()
     private var lastAudioOutputUs: Long? = null
-
-    val totalRemovedGapUs: Long
-        get() = removedTimeUs
 
     val activeCutoffUs: Long?
         get() = cutoffUs
@@ -471,11 +456,6 @@ class FlipGapTimelineAligner(
         return obsAudio >= cutoff
     }
 
-    /**
-     * Submits an incoming video sample timestamp.
-     * Detects `> 80ms` camera-flip gaps, cuts them cleanly, shifts output timestamps earlier,
-     * updates [RecordedTimelineSegment]s, and flushes any audio packets now covered by video.
-     */
     fun onVideoSample(
         presentationTimeUs: Long,
         durationUs: Long = 0L,
@@ -491,42 +471,14 @@ class FlipGapTimelineAligner(
             return AlignedVideoDecision.Dropped
         }
 
-        val prevVideoEnd = lastVideoEndUs
-        val gapUs = if (prevVideoEnd != null) presentationTimeUs - prevVideoEnd else 0L
-        val skipUs = if (gapUs > flipGapThresholdUs) gapUs else 0L
-        val offsetUs = removedTimeUs + skipUs
-
-        if (sessionStartUs == null) {
-            sessionStartUs = presentationTimeUs
-            segmentStartUs = presentationTimeUs
-            segmentOutputStartUs = 0L
-        } else if (skipUs > 0L) {
-            val sStart = sessionStartUs
-            val curSegStart = segmentStartUs
-            if (sStart != null && curSegStart != null && prevVideoEnd != null) {
-                val segDuration = prevVideoEnd - curSegStart
-                if (segDuration > 0L) {
-                    completedSegments.add(
-                        RecordedTimelineSegment(
-                            outputStartUs = segmentOutputStartUs,
-                            sourceOffsetUs = curSegStart - sStart,
-                            durationUs = segDuration,
-                        ),
-                    )
-                    segmentOutputStartUs += segDuration
-                }
-                segmentStartUs = presentationTimeUs
-            }
-        }
-
-        if (skipUs == 0L && prevVideoTime != null) {
+        if (sessionStartUs == null) sessionStartUs = presentationTimeUs
+        if (prevVideoTime != null) {
             val deltaUs = presentationTimeUs - prevVideoTime
             if (deltaUs in MIN_OBSERVED_FRAME_DURATION_US..MAX_OBSERVED_FRAME_DURATION_US) {
                 observedFrameDurationUs = deltaUs
             }
         }
 
-        removedTimeUs = offsetUs
         lastVideoTimeUs = presentationTimeUs
         val effectiveFrameDurationUs = if (durationUs in 1L until MAX_SAMPLE_DURATION_US) {
             durationUs
@@ -538,16 +490,13 @@ class FlipGapTimelineAligner(
         val flushed = flushAudioInternal()
         return AlignedVideoDecision.Accepted(
             sourcePresentationTimeUs = presentationTimeUs,
-            outputPresentationTimeUs = presentationTimeUs - offsetUs,
-            cutGapUs = skipUs,
+            outputPresentationTimeUs = presentationTimeUs,
+            cutGapUs = 0L,
             flushedAudio = flushed,
         )
     }
 
-    /**
-     * Submits an incoming microphone audio sample timestamp, buffering it up to 0.90s until
-     * covered by the stabilized video timeline and returning any aligned samples ready to write.
-     */
+    /** Only buffer until the first picture establishes the movie's start time. */
     fun onAudioSample(
         presentationTimeUs: Long,
         payloadId: Long = 0L,
@@ -567,64 +516,13 @@ class FlipGapTimelineAligner(
         return flushAudioInternal()
     }
 
-    /**
-     * Manually records an explicit camera-flip pause interval (used when CameraX `VideoCapture`
-     * handles muxing internally via `asPersistentRecording()` and we track flip segments for Music Sync).
-     */
-    fun recordExternalFlipGap(gapStartUs: Long, gapEndUs: Long) {
-        if (gapEndUs <= gapStartUs) return
-        val gapDurationUs = gapEndUs - gapStartUs
-        if (gapDurationUs <= flipGapThresholdUs) return
-        val sStart = sessionStartUs ?: run {
-            sessionStartUs = pressedAtUs ?: gapStartUs
-            segmentStartUs = sessionStartUs
-            sessionStartUs!!
-        }
-        val curSegStart = segmentStartUs ?: sStart
-        val segDuration = gapStartUs - curSegStart
-        if (segDuration > 0L) {
-            completedSegments.add(
-                RecordedTimelineSegment(
-                    outputStartUs = segmentOutputStartUs,
-                    sourceOffsetUs = curSegStart - sStart,
-                    durationUs = segDuration,
-                ),
-            )
-            segmentOutputStartUs += segDuration
-        }
-        removedTimeUs += gapDurationUs
-        segmentStartUs = gapEndUs
-        lastVideoEndUs = gapEndUs
-    }
+    fun recordedSegments(): List<RecordedTimelineSegment> = continuousRecordingSegments(finalOutputDurationUs())
 
-    /** Snapshot of all continuous output segments mapped back to elapsed capture clock time. */
-    fun recordedSegments(): List<RecordedTimelineSegment> {
-        val sStart = sessionStartUs ?: return completedSegments.toList()
-        val curSegStart = segmentStartUs ?: return completedSegments.toList()
-        val vEnd = lastVideoEndUs ?: return completedSegments.toList()
-        val cutoff = cutoffUs
-        val clampedEnd = if (cutoff != null) min(cutoff, vEnd) else vEnd
-        val all = ArrayList<RecordedTimelineSegment>(completedSegments.size + 1)
-        all.addAll(completedSegments)
-        if (clampedEnd > curSegStart) {
-            all.add(
-                RecordedTimelineSegment(
-                    outputStartUs = segmentOutputStartUs,
-                    sourceOffsetUs = curSegStart - sStart,
-                    durationUs = clampedEnd - curSegStart,
-                ),
-            )
-        }
-        return all
-    }
-
-    /** Total output movie duration in microseconds after removing all cut flip gaps. */
     fun finalOutputDurationUs(): Long {
-        val sStart = sessionStartUs ?: return 0L
-        val vEnd = lastVideoEndUs ?: return 0L
-        val cutoff = cutoffUs
-        val clampedEnd = if (cutoff != null) min(cutoff, vEnd) else vEnd
-        return max(0L, (clampedEnd - removedTimeUs) - sStart)
+        val start = sessionStartUs ?: return 0L
+        val videoEnd = lastVideoEndUs ?: return 0L
+        val end = max(videoEnd, observedAudioUs ?: videoEnd)
+        return (min(end, cutoffUs ?: end) - start).coerceAtLeast(0L)
     }
 
     /** Validates whether a finalized recording has valid video frames and (when required) audio samples. */
@@ -661,27 +559,21 @@ class FlipGapTimelineAligner(
         lastVideoTimeUs = null
         lastVideoEndUs = null
         observedFrameDurationUs = DEFAULT_FRAME_DURATION_US
-        segmentStartUs = null
-        segmentOutputStartUs = 0L
-        completedSegments.clear()
-        removedTimeUs = 0L
         pendingAudio.clear()
         lastAudioOutputUs = null
     }
 
     private fun flushAudioInternal(): List<FlushedAudioSample> {
-        val curSegStart = segmentStartUs ?: return emptyList()
-        val vEnd = lastVideoEndUs ?: return emptyList()
-        val cutoff = cutoffUs
-        val endBound = if (cutoff != null) min(cutoff, vEnd) else vEnd
+        val start = sessionStartUs ?: return emptyList()
+        val endBound = cutoffUs ?: Long.MAX_VALUE
         if (pendingAudio.isEmpty()) return emptyList()
 
         val flushed = mutableListOf<FlushedAudioSample>()
         while (pendingAudio.isNotEmpty() && pendingAudio.first().presentationTimeUs < endBound) {
             val sample = pendingAudio.removeFirst()
             val time = sample.presentationTimeUs
-            if (time < curSegStart) continue
-            val outputTime = time - removedTimeUs
+            if (time < start) continue
+            val outputTime = time
             val prevAudio = lastAudioOutputUs
             if (prevAudio != null && outputTime <= prevAudio) continue
             lastAudioOutputUs = outputTime
@@ -698,7 +590,6 @@ class FlipGapTimelineAligner(
 
     companion object {
         const val MAX_DURATION_US: Long = Constants.MAX_VIDEO_DURATION_MS * 1_000L
-        const val FLIP_GAP_THRESHOLD_US: Long = 80_000L // 80ms
         const val STABILIZATION_DRAIN_MS: Long = 500L
         const val MAX_PENDING_AUDIO_WINDOW_US: Long = 900_000L // 0.90s
         const val DEFAULT_FRAME_DURATION_US: Long = 33_333L // ~30 fps

@@ -119,11 +119,13 @@ class NearbyConnectionsTransport(
         override fun onConnectionInitiated(endpointId: String, connectionInfo: ConnectionInfo) {
             if (isStopped) return
             val meta = EndpointMetadataCodec.decode(connectionInfo.endpointName)
-            if (meta.hostName != null || meta.groupName != null) {
-                listener.onFoundHost(endpointId, meta.hostName, meta.groupName)
+            if (!meta.ephemeralId.startsWith("TS-")) {
+                runCatching { connectionsClient.rejectConnection(endpointId) }
+                return
             }
-            // Accept encrypted UKEY2 transport link immediately; group invite URL is withheld
-            // until physical UWB tap triggers or Host explicitly taps "Send Invite Now".
+            // Accept encrypted UKEY2 transport link only for Flashpaper pairing endpoints;
+            // group invite URL is strictly withheld until physical UWB proximity (<= 0.35m)
+            // is measured locally or the Host explicitly taps "Send Invite Now".
             try {
                 connectionsClient.acceptConnection(endpointId, payloadCallback)
                     .addOnFailureListener { error ->
@@ -183,10 +185,11 @@ class NearbyConnectionsTransport(
     override fun startAdvertising(hostName: String, groupName: String) {
         isStopped = false
         stopDiscoveryAndAdvertising()
+        // Never broadcast plaintext user display names or group titles over unauthenticated BLE/Wi-Fi Direct.
         localEndpointName = EndpointMetadataCodec.encode(
             ephemeralId = ephemeralId,
-            hostName = hostName,
-            groupName = groupName,
+            hostName = null,
+            groupName = null,
         )
         val options = AdvertisingOptions.Builder()
             .setStrategy(Strategy.P2P_POINT_TO_POINT)
@@ -212,9 +215,10 @@ class NearbyConnectionsTransport(
     override fun startBrowsing(joinerName: String) {
         isStopped = false
         stopDiscoveryAndAdvertising()
+        // Never broadcast plaintext joiner display names over unauthenticated BLE/Wi-Fi Direct.
         localEndpointName = EndpointMetadataCodec.encode(
             ephemeralId = ephemeralId,
-            hostName = joinerName,
+            hostName = null,
             groupName = null,
         )
         val options = DiscoveryOptions.Builder()
@@ -1127,11 +1131,12 @@ class ProximityPairingCoordinator(
             is PairingWireMessage.TapDetected -> {
                 stateMutex.withLock {
                     if (gen != sessionGeneration || mode != PairingMode.SHARE) return@withLock
-                    // Mirror Apple ProximityPairingSession.swift lines 525-530:
-                    // Accept joiner's tap if our UWB confirms close proximity (<= 0.35m) or UWB is unavailable locally.
+                    // Require locally verified UWB proximity (<= 0.35m). When UWB is unavailable,
+                    // never auto-deliver an invite from an unverified remote TapDetected packet —
+                    // the host must explicitly confirm via sendInviteManually().
                     val localDistance = peerDistances[peerKey]
                     val localUwb = peerUwbAvailable[peerKey] ?: false
-                    if (!localUwb || (localDistance ?: 1.0f) <= HOST_TAP_CONFIRM_MAX_METERS) {
+                    if (localUwb && localDistance != null && localDistance <= HOST_TAP_CONFIRM_MAX_METERS) {
                         _uiState.value = _uiState.value.copy(
                             state = PairingState.TAPPED,
                             zone = PairingZone.TAP_THRESHOLD,

@@ -20,14 +20,10 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.MusicTrack
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.OkHttpClient
@@ -65,11 +61,6 @@ class FlashpaperMusicNotificationListenerService : NotificationListenerService()
     }
 }
 
-sealed class YouTubeMusicError(override val message: String) : Exception(message) {
-    data object InvalidLink : YouTubeMusicError("Copy a song link from YouTube Music and try again.")
-    data object Unavailable : YouTubeMusicError("Couldn’t reach YouTube Music. Try again.")
-}
-
 /**
  * Snapshot of active YouTube Music playback derived from [MediaController] metadata & state.
  */
@@ -83,6 +74,7 @@ data class YouTubeMusicNowPlaying(
     val lastPositionUpdateElapsedMs: Long = 0L,
     val playbackSpeed: Float = 1f,
     val hasActiveSession: Boolean = false,
+    val canResume: Boolean = false,
 ) {
     fun extrapolatedPositionMs(nowElapsedRealtimeMs: Long): Long =
         computeLivePositionMs(
@@ -141,101 +133,15 @@ interface YouTubeMusicControlling {
     fun rewindFiveSeconds(): Long
     fun finishPreview()
     fun releasePreviewOwnership()
-    suspend fun fetchOEmbedTrack(linkOrId: String): Result<MusicTrack>
     fun openTrack(trackId: YouTubeMusicTrackId? = null, searchQuery: String? = null): Boolean
-}
-
-@Serializable
-private data class YouTubeOEmbedPayload(
-    val title: String = "",
-    @SerialName("author_name") val authorName: String? = null,
-    @SerialName("thumbnail_url") val thumbnailUrl: String? = null,
-)
-
-/**
- * Public YouTube oEmbed client (`https://www.youtube.com/oembed?url=...&format=json`)
- * that enriches pasted YouTube / YouTube Music links without requiring OAuth or API keys.
- */
-class YouTubeMusicOEmbedClient(
-    private val httpClient: OkHttpClient = defaultMusicHttpClient(),
-    private val baseUrl: String = DEFAULT_BASE_URL,
-) {
-    private val json = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-    }
-
-    suspend fun fetchTrack(linkOrId: String): MusicTrack {
-        val trackId = YouTubeMusicTrackId.fromLink(linkOrId)
-            ?: YouTubeMusicTrackId.fromRaw(linkOrId.trim())
-            ?: throw YouTubeMusicError.InvalidLink
-        return fetchTrack(trackId)
-    }
-
-    suspend fun fetchTrack(trackId: YouTubeMusicTrackId): MusicTrack {
-        val encodedWatchUrl = MusicUrlSecurity.percentEncodeQueryValue(trackId.youtubeWatchUrl)
-        val requestUrl = "${baseUrl.trimEnd('/')}/oembed?url=$encodedWatchUrl&format=json"
-        val request = Request.Builder()
-            .url(requestUrl)
-            .get()
-            .header("Accept", "application/json")
-            .build()
-
-        val response = try {
-            executeHttpCall(httpClient, request)
-        } catch (_: IOException) {
-            throw YouTubeMusicError.Unavailable
-        }
-        if (response.code != 200) {
-            throw if (response.code in 400..404) {
-                YouTubeMusicError.InvalidLink
-            } else {
-                YouTubeMusicError.Unavailable
-            }
-        }
-        val bodyText = response.bodyBytes.toString(Charsets.UTF_8)
-        val payload = try {
-            json.decodeFromString(YouTubeOEmbedPayload.serializer(), bodyText)
-        } catch (_: Throwable) {
-            throw YouTubeMusicError.InvalidLink
-        }
-        val cleanTitle = payload.title.trim()
-        if (cleanTitle.isEmpty()) throw YouTubeMusicError.InvalidLink
-
-        val cleanArtist = payload.authorName
-            ?.trim()
-            ?.removeSuffix(" - Topic")
-            ?.trim()
-            .orEmpty()
-        val safeThumb = payload.thumbnailUrl?.trim()?.takeIf {
-            MusicUrlSecurity.isAllowedYouTubeArtworkUrl(it)
-        }
-
-        return MusicTrack(
-            title = cleanTitle,
-            artist = cleanArtist,
-            album = null,
-            artworkUrl = safeThumb,
-            externalUrl = trackId.url,
-            provider = MusicProviderType.YOUTUBE_MUSIC,
-            durationMs = 0L,
-            positionMs = 0L,
-            isPinnedLink = true,
-        )
-    }
-
-    companion object {
-        const val DEFAULT_BASE_URL = "https://www.youtube.com"
-    }
 }
 
 /**
  * Native Android YouTube Music integration backed by [MediaSessionManager] / [MediaController],
- * public YouTube oEmbed link enrichment, strict preview ownership, and deep-link launching.
+ * strict preview ownership, and deep-link launching.
  */
 class YouTubeMusicController(
     context: Context,
-    private val oEmbedClient: YouTubeMusicOEmbedClient = YouTubeMusicOEmbedClient(),
     private val elapsedRealtimeProvider: () -> Long = { SystemClock.elapsedRealtime() },
 ) : YouTubeMusicControlling {
 
@@ -352,8 +258,8 @@ class YouTubeMusicController(
 
     override fun play() {
         val controller = activeController ?: return
-        _previewStartedByFlashpaper = true
         controller.transportControls.play()
+        _previewStartedByFlashpaper = true
         val current = _nowPlaying.value
         _nowPlaying.value = current.copy(
             isPlaying = true,
@@ -426,15 +332,6 @@ class YouTubeMusicController(
     override fun releasePreviewOwnership() {
         _previewStartedByFlashpaper = false
     }
-
-    override suspend fun fetchOEmbedTrack(linkOrId: String): Result<MusicTrack> =
-        try {
-            Result.success(oEmbedClient.fetchTrack(linkOrId))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
 
     override fun openTrack(trackId: YouTubeMusicTrackId?, searchQuery: String?): Boolean {
         val targetUrl = when {
@@ -538,7 +435,6 @@ class YouTubeMusicController(
                 provider = MusicProviderType.YOUTUBE_MUSIC,
                 durationMs = durationMs,
                 positionMs = basePositionMs,
-                isPinnedLink = false,
             )
         } else {
             null
@@ -548,6 +444,8 @@ class YouTubeMusicController(
             track = track,
             artworkBitmap = artworkBitmap,
             isPlaying = isPlaying && track != null,
+            canResume = playbackState?.state == PlaybackState.STATE_PAUSED &&
+                (actions == 0L || actions and (PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE) != 0L),
             positionMs = basePositionMs,
             durationMs = durationMs,
             canSeek = canSeek && track != null,

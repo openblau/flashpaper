@@ -268,6 +268,7 @@ final class PlaybackViewController: UIViewController {
     private func removeViewedTap() {
         guard source == .inbox, !didDeleteAfterViewing else { return }
         didDeleteAfterViewing = true
+        InboxNotificationReconciler.shared.removeDeliveredTap(fileName: messageURL.lastPathComponent)
         try? FileManager.default.removeItem(at: messageURL)
         CKContainer.flashpaper.loadInbox()
     }

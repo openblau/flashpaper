@@ -33,17 +33,8 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
         if url.absoluteString == "https://accounts.spotify.com/api/token", request.httpMethod == "POST" {
             status = 200
             body = #"{"access_token":"mock","expires_in":3600,"refresh_token":"rotated"}"#
-        } else if url.host == "open.spotify.com", url.path == "/oembed" {
-            status = 200
-            body = #"{"title":"Preview"}"#
         } else if url.host == "api.spotify.com", request.value(forHTTPHeaderField: "Authorization") == "Bearer mock" {
             switch (request.httpMethod, url.path, url.query) {
-            case ("GET", "/v1/tracks/11dFghVXANMlKmJXsNCbNl", nil):
-                status = 200
-                body = """
-                {"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
-                "artists":[{"name":"Singer"},{"name":"Guest"}],"album":{"images":[]}}
-                """
             case ("GET", "/v1/me/player", nil):
                 status = 200
                 body = """
@@ -147,11 +138,10 @@ struct SpotifyTests {
         try store.storeKey(SymmetricKey(data: Data("saved".utf8)), account: key)
         let originalSync = Current.musicSyncSubject.value
         let attachment = MusicProvider.attachedSpotify
-        let pasted = MusicProvider.pastedLink
         defer {
             try? store.deleteKey(account: key)
             MusicProvider.clearAttachment()
-            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            if let attachment { MusicProvider.attach(attachment) }
             Current.musicSyncSubject.send(originalSync)
         }
         MusicProvider.clearAttachment()
@@ -172,46 +162,15 @@ struct SpotifyTests {
         #expect(!connected.isHidden)
         #expect(panel.descendant(UIButton.self, label: "Connect Spotify") == nil)
         let track = SpotifyTrack(id: try #require(SpotifyTrackID(id)), title: "National Treasures", artist: nil, artworkURL: nil)
-        MusicProvider.attach(track, pasted: true)
+        MusicProvider.attach(track)
         panel.receive(.state(nil, canSeek: false))
-        #expect(panel.descendant(UIButton.self, label: "Play in Spotify") != nil)
+        #expect(MusicProvider.attachedSpotify == nil)
         #expect(panel.descendant(UIButton.self, label: "Connect Spotify") == nil)
         #expect(!connected.isHidden)
         try client.disconnect()
         #expect(connected.isHidden)
         #expect(accountText() == "Connect Spotify")
         #expect(panel.descendant(UIButton.self, label: "Connect Spotify") != nil)
-    }
-
-    @Test func pastedURLsAndTextShareOnlyTheCanonicalTrack() async throws {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [SpotifyFixtureProtocol.self]
-        let client = SpotifyClient(clientID: "", configuration: config)
-        let originalSync = Current.musicSyncSubject.value
-        let attachment = MusicProvider.attachedSpotify
-        defer {
-            MusicProvider.clearAttachment()
-            if let attachment { MusicProvider.attach(attachment) }
-            Current.musicSyncSubject.send(originalSync)
-        }
-        let link = "https://open.spotify.com/track/\(id)?si=ignored"
-        for source in [NSItemProvider(object: link as NSString), NSItemProvider(object: URL(string: link)! as NSURL)] {
-            MusicProvider.clearAttachment()
-            let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
-            panel.paste(itemProviders: [source])
-            let deadline = ContinuousClock.now + .seconds(10)
-            while MusicProvider.attachedSpotify?.title != "Preview", ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            let song = try #require(MusicProvider.attachedSpotify)
-            #expect(song.title == "Preview")
-            #expect(song.metadata.songId == "spotify:track:\(id)")
-            let toggle = try #require(panel.descendant(UISwitch.self, label: L10n.titleMusicSync))
-            #expect(toggle.isEnabled && toggle.isOn)
-            toggle.isOn = false
-            toggle.sendActions(for: .valueChanged)
-            #expect(MusicProvider.attachedSpotify == nil && !Current.musicSyncSubject.value)
-        }
     }
 
     @Test func spotifyAuthorizationRoutesOnlyToTheRegisteredCallback() {
@@ -233,13 +192,12 @@ struct SpotifyTests {
                                                appleInstalled: true, spotifyInstalled: true, otherAudioPlaying: true) == .appleMusic)
     }
 
-    @Test func nowPlayingUpdatesShowTransportAndKeepPastedLinksPinned() throws {
+    @Test func nowPlayingFollowsTrackChangesOnlyWhenSharing() throws {
         let originalSync = Current.musicSyncSubject.value
         let attachment = MusicProvider.attachedSpotify
-        let pasted = MusicProvider.pastedLink
         defer {
             MusicProvider.clearAttachment()
-            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            if let attachment { MusicProvider.attach(attachment) }
             Current.musicSyncSubject.send(originalSync)
         }
         MusicProvider.clearAttachment()
@@ -272,21 +230,16 @@ struct SpotifyTests {
         #expect(MusicProvider.attachedSpotify?.id == next.track?.id)
         panel.receive(.state(nil, canSeek: false))
         #expect(!toggle.isEnabled && MusicProvider.attachedSpotify == nil)
-        MusicProvider.attach(try #require(first.track), pasted: true)
         panel.receive(.state(next, canSeek: true))
-        #expect(MusicProvider.attachedSpotify?.id.value == id)
-        // The pinned track keeps its duration, but it cannot seek the other song.
-        #expect(slider.superview?.isHidden == false)
-        #expect(!slider.isEnabled && slider.value == 0 && slider.maximumValue == 140)
+        #expect(MusicProvider.attachedSpotify == nil && !toggle.isOn)
     }
 
-    @Test func nowPlayingIsAutomaticAndCanReplaceAPinnedSong() throws {
+    @Test func nowPlayingUsesLiveArtworkAndPlaybackControls() throws {
         let originalSync = Current.musicSyncSubject.value
         let attachment = MusicProvider.attachedSpotify
-        let pasted = MusicProvider.pastedLink
         defer {
             MusicProvider.clearAttachment()
-            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            if let attachment { MusicProvider.attach(attachment) }
             Current.musicSyncSubject.send(originalSync)
         }
         MusicProvider.clearAttachment()
@@ -299,18 +252,14 @@ struct SpotifyTests {
         panel.receive(.state(playing, canSeek: true))
         #expect(panel.title.text == "Live song" && panel.artist.text == "Live artist")
         #expect(!panel.toggle.isOn && MusicProvider.attachedSpotify == nil)
-        let pinned = SpotifyTrack(id: try #require(SpotifyTrackID("4uLU6hMCjMI75M1A2tKUQC")),
-                                  title: "Pinned song", artist: "Other artist", artworkURL: nil)
-        MusicProvider.attach(pinned, pasted: true)
+        panel.toggle.isOn = true
+        panel.toggle.sendActions(for: .valueChanged)
         panel.receive(.state(playing, canSeek: false))
         let cover = try #require(UIImage(systemName: "music.note"))
         panel.receive(.artwork(try #require(SpotifyTrackID(id)), cover))
-        #expect(panel.title.text == "Pinned song")
-        let titles = options.menu?.children.map(\.title)
-        #expect(titles == ["Use Now Playing", "Paste Song Link", "Add Audio File"])
-        panel.useNowPlaying()
-        #expect(!MusicProvider.pastedLink && MusicProvider.attachedSpotify?.id.value == id)
         #expect(panel.title.text == "Live song" && panel.artist.text == "Live artist")
+        #expect(options.menu?.children.map(\.title) == ["Add Audio File"])
+        #expect(MusicProvider.attachedSpotify?.id.value == id)
         #expect(panel.cover.image === cover)
         #expect(!panel.scrubber.isEnabled && panel.scrubber.value == 21)
         #expect(panel.toggle.isOn)
@@ -318,18 +267,17 @@ struct SpotifyTests {
         #expect(MusicProvider.attachedSpotify == nil && !panel.toggle.isOn)
     }
 
-    @Test func pastedSongHasCreditsAndPreviewsFromTheChosenPosition() async throws {
+    @Test func attachedNowPlayingKeepsCreditsAndPreviewsFromTheChosenPosition() async throws {
         let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let store = GenericPasswordStore()
         let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
         try store.storeKey(SymmetricKey(data: Data("fixture".utf8)), account: key)
         let originalSync = Current.musicSyncSubject.value
         let attachment = MusicProvider.attachedSpotify
-        let pasted = MusicProvider.pastedLink
         defer {
             try? store.deleteKey(account: key)
             MusicProvider.clearAttachment()
-            if let attachment { MusicProvider.attach(attachment, pasted: pasted) }
+            if let attachment { MusicProvider.attach(attachment) }
             Current.musicSyncSubject.send(originalSync)
         }
         MusicProvider.clearAttachment()
@@ -337,13 +285,12 @@ struct SpotifyTests {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [SpotifyFixtureProtocol.self]
         let client = SpotifyClient(clientID: clientID, configuration: config)
+        let track = SpotifyTrack(id: try #require(SpotifyTrackID(id)), title: "Example", artist: "Singer, Guest",
+                                 artworkURL: nil, durationMS: 180000)
+        MusicProvider.attach(track)
         let panel = SpotifyMusicView(keyboardHeight: 347, client: client)
         panel.frame.size.width = 420
-        panel.pasteLink("spotify:track:" + id)
-        var deadline = ContinuousClock.now + .seconds(10)
-        while MusicProvider.attachedSpotify?.artist == nil, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        #expect(panel.options.menu?.children.map(\.title) == ["Refresh Now Playing", "Add Audio File"])
         let snapshot = MovieMetadataSnapshot.capture(group: "Test")
         #expect(snapshot.music?.title == "Example")
         #expect(snapshot.music?.artist == "Singer, Guest")
@@ -374,7 +321,7 @@ struct SpotifyTests {
         #expect(slider.value == 21)
         #expect(client.previewID == nil)
         panel.playPause.sendActions(for: .touchUpInside)
-        deadline = ContinuousClock.now + .seconds(10)
+        var deadline = ContinuousClock.now + .seconds(10)
         while !panel.playPause.isSelected, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -497,9 +444,8 @@ struct SpotifyTests {
         #expect(panel.descendant(UIPasteControl.self) == nil)
         let options = try #require(panel.descendant(UIButton.self, label: "Spotify options"))
         #expect(options.showsMenuAsPrimaryAction)
-        let paste = try #require(options.menu?.children.compactMap { $0 as? UIAction }.first)
-        #expect(paste.title == "Paste Song Link" && paste.identifier == .paste)
-        panel.pasteLink("https://wrong.example/track/\(id)")
+        #expect(panel.pasteConfiguration == nil)
+        #expect(options.menu?.children.map(\.title) == ["Add Audio File"])
         #expect(!toggle.isOn)
     }
 }
@@ -666,6 +612,11 @@ struct ProximityPairingTests {
         let request = MediaFrame.profileRequest(for: row, now: now)
         #expect(request.encode().pushBase64 == "BRI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAABAAAAAA")
         #expect(try MediaFrame.decode(request.encode(), now: now) == request)
+        let refreshBytes = try #require(Data(pushBase64: "BRI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAACAAAAAA"))
+        let refresh = try MediaFrame.decode(refreshBytes, now: now)
+        #expect(refresh.isRosterRequest && refresh.matches(row, inbound: true))
+        #expect(!request.isRosterRequest)
+        #expect(!refresh.matches(row, inbound: false))
         var bytes = try #require(Data(pushBase64: "BhI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAHAAAAAAZEb29kbGU"))
         let frame = try MediaFrame.decode(bytes, now: now)
         #expect(frame.type == MediaFrame.profile && frame.matches(row, inbound: true))
@@ -675,7 +626,19 @@ struct ProximityPairingTests {
         #expect(PhoneProfile(payload: Data([110]), sent: now) == nil)
         #expect(PhoneProfile(payload: Data([1, 0xff]), sent: now) == nil)
         #expect(PhoneProfile(name: "Flashpaper User", jpeg: Data([1, 2, 3])).jpeg == nil)
-        let people = ["Joe", "Jon C.", "Prasanth", "Ellins"].map { GroupMemberGrid.Portrait(name: $0) }
+        let jon = CKRecord.ID(recordName: "jon")
+        let alias = CKRecord(recordType: .userAlias)
+        alias[UserAliasKey.name] = "Jon C."
+        let blank = CKRecord(recordType: .userAlias)
+        blank[UserAliasKey.name] = ProfileName.placeholder
+        let other = CKRecord.ID(recordName: "other")
+        let cloud = [
+            GroupMemberGrid.Member(id: jon, isOwner: false, accepted: true, name: "Jonathan"),
+            GroupMemberGrid.Member(id: other, isOwner: false, accepted: true, name: " Prasanth "),
+            GroupMemberGrid.Member(id: nil, isOwner: false, accepted: true, name: "Ellins"),
+        ]
+        let people = [GroupMemberGrid.Portrait(name: "Joe")] + cloud.map { $0.portrait(aliases: [jon: alias, other: blank]) }
+        #expect(people.map(\.name) == ["Joe", "Jon C.", "Prasanth", "Ellins"])
         let body = try #require(PhoneRoster.encode(people, showMembers: true))
         let response = MediaFrame(type: MediaFrame.roster, group: group, generation: now, toOwner: false,
                                   id: MediaFrame.profileID, sent: now, size: body.count)
@@ -938,75 +901,6 @@ struct ProximityPairingTests {
         #expect(PhonePairingWire.readIdentity(PhonePairingWire.identity(Data(count: 32)), own: own) == nil)
         #expect(PhonePairingWire.receipt(peer) == Data("FPA1".utf8) + peer)
         #expect(PhonePairingWire.readIdentity(PhonePairingWire.receipt(peer), own: own) == nil)
-    }
-
-
-    @Test("ProximityTapDetector ramps closeness smoothly and debounces near-threshold readings")
-    func proximityDetectorDebounceAndTrigger() {
-        var detector = ProximityTapDetector()
-        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
-
-        let far = detector.record(distance: 0.90, at: t0)
-        #expect(far.closeness == 0)
-        #expect(!far.didTriggerTap)
-
-        let approaching = detector.record(distance: 0.40, at: t0.addingTimeInterval(0.2))
-        #expect(approaching.closeness > 0.3 && approaching.closeness < 0.8)
-        #expect(!approaching.didTriggerTap)
-
-        // First sample inside 18cm waits for second consecutive confirmation.
-        let near1 = detector.record(distance: 0.16, at: t0.addingTimeInterval(0.4))
-        #expect(!near1.didTriggerTap)
-
-        // Second consecutive sample within gap triggers the tap exactly once.
-        let near2 = detector.record(distance: 0.15, at: t0.addingTimeInterval(0.6))
-        #expect(near2.didTriggerTap)
-        #expect(detector.hasTriggered)
-
-        // Subsequent readings never double-trigger until reset.
-        let afterTrigger = detector.record(distance: 0.08, at: t0.addingTimeInterval(0.8))
-        #expect(!afterTrigger.didTriggerTap)
-
-        detector.reset()
-        #expect(!detector.hasTriggered)
-    }
-
-    @Test("ProximityTapDetector triggers immediately on very close physical touch (<= 13cm)")
-    func proximityDetectorInstantTap() {
-        var detector = ProximityTapDetector()
-        let invalid = detector.record(distance: -0.5)
-        #expect(!invalid.didTriggerTap)
-
-        let touch = detector.record(distance: 0.10)
-        #expect(touch.didTriggerTap)
-        #expect(touch.closeness == 1.0)
-    }
-
-    @Test("PairingWireMessage encodes and decodes all pairing protocol cases cleanly")
-    func wireMessageRoundTrip() throws {
-        let shareURL = try #require(URL(string: "https://www.icloud.com/share/0ab123456789"))
-        let messages: [PairingWireMessage] = [
-            .discoveryToken(tokenData: Data([0x01, 0x02, 0x03]), displayName: "Joe"),
-            .uwbUnavailable(displayName: "SR2"),
-            .tapDetected,
-            .groupInvite(
-                shareURL: shareURL,
-                groupName: "Weekend Crew",
-                hostName: "Joe",
-                containerIdentifier: CKContainer.flashpaperContainerIdentifier
-            ),
-            .joinResult(displayName: "SR2", outcome: .joined),
-            .joinResult(displayName: "SR2", outcome: .alreadyMember),
-            .joinResult(displayName: "SR2", outcome: .failed("No iCloud")),
-        ]
-
-        let encoder = JSONEncoder()
-        let decoder = JSONDecoder()
-        for message in messages {
-            let data = try encoder.encode(message)
-            let decoded = try decoder.decode(PairingWireMessage.self, from: data)
-            #expect(decoded == message)
-        }
     }
 
     @Test("ProximityPairingViewController renders host, joiner, and joined states cleanly")

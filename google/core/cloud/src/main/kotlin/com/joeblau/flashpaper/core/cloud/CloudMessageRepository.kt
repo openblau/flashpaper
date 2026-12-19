@@ -376,7 +376,9 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
 
     override suspend fun scanInbox(groups: List<FlashGroup>, recipientUid: String): RemoteInboxScanResult =
         coroutineScope {
-            val eligibleGroups = groups.filterNot { it.isOwned && it.shareUrl == null }
+            val eligibleGroups = groups.filterNot {
+                it.isOwned && it.shareUrl == null && it.members.none { m -> m.uid != it.ownerUid }
+            }
             val groupScans = eligibleGroups.map { group ->
                 async {
                     val scope = if (group.isOwned) CloudDatabaseScope.PRIVATE else CloudDatabaseScope.SHARED
@@ -587,7 +589,9 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         groups: List<FlashGroup>,
         currentUserUid: String,
     ): List<FlushableServerRecord> = coroutineScope {
-        val eligibleGroups = groups.filterNot { it.isOwned && it.shareUrl == null }
+        val eligibleGroups = groups.filterNot {
+            it.isOwned && it.shareUrl == null && it.members.none { m -> m.uid != it.ownerUid }
+        }
         val groupDeferreds = eligibleGroups.map { group ->
             async {
                 val scope = if (group.isOwned) CloudDatabaseScope.PRIVATE else CloudDatabaseScope.SHARED
@@ -658,7 +662,7 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
             senderUid = doc.getString("creatorUid").orEmpty(),
             recipientUid = doc.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue).orEmpty(),
             mediaType = mediaType,
-            notificationTitle = doc.getString(CloudSchema.MessageKey.NOTIFICATION.rawValue) ?: "New Tap",
+            notificationTitle = doc.getString(CloudSchema.MessageKey.NOTIFICATION.rawValue).orEmpty(),
             senderSigningPublicKey = senderSigning,
             ephemeralPublicKey = ephemeral,
             ciphertext = ciphertext,
@@ -751,6 +755,9 @@ class CloudMessageRepository(
     private val refreshCoordinator = InboxRefreshCoordinator(scope)
     private val firestoreBackend: FirestoreMessageStoreBackend by lazy { FirestoreMessageStoreBackend(authRepository) }
     private val parsedInboxTapCache = ConcurrentHashMap<InboxFileCacheKey, InboxTap>()
+    // Ephemeral in-memory tap -> group metadata for notification copy without ever writing IDs into EXIF/MP4.
+    private val tapGroupNameById = ConcurrentHashMap<String, String>()
+    private val tapGroupIdById = ConcurrentHashMap<String, String>()
 
     @Volatile
     private var loadedInboxUid: String? = null
@@ -779,11 +786,15 @@ class CloudMessageRepository(
         }
         scope.launch {
             authRepository.authState.collect { state ->
+                if (state is AuthState.Loading) return@collect
                 val user = (state as? AuthState.SignedIn)?.user
                 if (user == null) {
                     loadedInboxUid = null
                     parsedInboxTapCache.clear()
+                    tapGroupNameById.clear()
+                    tapGroupIdById.clear()
                     _inboxTaps.value = emptyList()
+                    notificationHelper?.reconcileInboxNotifications(emptyList(), alertNewArrival = false)
                 } else {
                     loadLocalInbox(user.uid)
                 }
@@ -840,8 +851,8 @@ class CloudMessageRepository(
                         user.profileJPEG(context)?.let { java.util.Base64.getEncoder().encodeToString(it) }
                     } else null,
                     senderName = metadata.senderName.senderDisplayName() ?: user.displayName.senderDisplayName(),
-                    senderUid = user.uid,
-                    groupId = phones.firstOrNull()?.group ?: group.id,
+                    senderUid = null,
+                    groupId = null,
                     groupName = groupName,
                     capturedAtEpochMs = metadata.capturedAtEpochMs.takeIf { it > 0L } ?: clockMs(),
                 )
@@ -885,6 +896,9 @@ class CloudMessageRepository(
 
                 val backend = activeBackend()
                 val now = clockMs()
+                val recipientCryptoVersions = recipientKeys.associate { it.uid to (it.cryptoVersion ?: 1) }
+                val allSupportContextAad = recipientKeys.isNotEmpty() &&
+                    recipientKeys.all { (it.cryptoVersion ?: 1) >= CloudPkiRepository.CURRENT_CRYPTO_VERSION }
 
                 when (plan) {
                     is DeliveryPlan.NoRecipients ->
@@ -903,7 +917,10 @@ class CloudMessageRepository(
                             recipients = plan.recipientAgreementKeys,
                             senderSigningPrivateKey = signingPair.privateKey,
                             groupId = group.id,
-                            notification = notificationTitle,
+                            // Never place plaintext sender names or media titles in Firestore's videoManifest.
+                            notification = "",
+                            // Bind context AAD automatically once every recipient advertises cryptoVersion >= 2.
+                            bindContext = allSupportContextAad,
                         )
                         val record = RemoteVideoEnvelopeRecord(
                             envelopeId = sealed.envelopeId,
@@ -923,10 +940,13 @@ class CloudMessageRepository(
                     is DeliveryPlan.LegacyPerRecipient -> {
                         val encryptedRecords = ArrayList<RemoteEncryptedMessage>(plan.recipientAgreementKeys.size)
                         for ((recipientUid, recipientAgreementPublicKey) in plan.recipientAgreementKeys) {
+                            val supportsAad = (recipientCryptoVersions[recipientUid] ?: 1) >= CloudPkiRepository.CURRENT_CRYPTO_VERSION
+                            val aad = if (supportsAad) messageContextAad(groupId = group.id, recipientUid = recipientUid) else null
                             val sealed = pkiCrypto.encrypt(
                                 plaintext = payloadBytes,
                                 recipientAgreementPublicKey = recipientAgreementPublicKey,
                                 senderSigningPrivateKey = signingPair.privateKey,
+                                additionalData = aad,
                             )
                             val rawId = UUID.randomUUID().toString().uppercase(Locale.US)
                             val recordId = if (mediaType == CaptureMediaType.VIDEO) {
@@ -942,7 +962,8 @@ class CloudMessageRepository(
                                     senderUid = user.uid,
                                     recipientUid = recipientUid,
                                     mediaType = mediaType,
-                                    notificationTitle = notificationTitle,
+                                    // Never publish plaintext "Photo/Video from <Name>" in Firestore; derive after decrypting.
+                                    notificationTitle = "",
                                     senderSigningPublicKey = signingPair.publicKey,
                                     ephemeralPublicKey = sealed.ephemeralPublicKey,
                                     ciphertext = sealed.ciphertext,
@@ -1023,11 +1044,14 @@ class CloudMessageRepository(
                     mediaFile.delete()
                 }
             }
+            tapGroupNameById.remove(tapId)
+            tapGroupIdById.remove(tapId)
             if (uid != null) {
                 loadLocalInbox(uid)
             } else {
                 _inboxTaps.value = current.filterNot { it.id == tapId }
             }
+            reconcileInboxNotifications(alertNewArrival = false, uid = uid)
             Unit
         }
     }
@@ -1186,12 +1210,66 @@ class CloudMessageRepository(
 
         loadedInboxUid = uid
         _inboxTaps.value = taps
+        val activeTapIds = taps.mapTo(HashSet(taps.size)) { it.id }
+        tapGroupNameById.keys.retainAll(activeTapIds)
+        tapGroupIdById.keys.retainAll(activeTapIds)
         return taps
     }
 
+    /**
+     * Reconciles Android's grouped tap notifications and launcher badge directly from all local
+     * unread [inboxTaps] plus any undownloaded cross-platform peer media hints.
+     */
+    fun reconcileInboxNotifications(
+        alertNewArrival: Boolean,
+        uid: String? = authRepository.currentUidOrNull(),
+    ) {
+        val helper = notificationHelper ?: return
+        if (uid != null && loadedInboxUid != uid) {
+            loadLocalInbox(uid)
+        }
+        val groupsById = groupsProvider().associateBy { it.id }
+        val localItems = _inboxTaps.value.map { tap ->
+            val groupId = tap.groupId ?: tapGroupIdById[tap.id]
+            val groupName = tapGroupNameById[tap.id]
+                ?: groupId?.let { groupsById[it]?.name?.takeIf(String::isNotBlank) }
+                ?: NotificationHelper.INBOX_BODY
+            InboxNotificationItem(
+                id = tap.id,
+                title = formatNotificationTitle(tap),
+                body = groupName,
+                groupId = groupId,
+                timestampMs = tap.receivedAtEpochMs,
+            )
+        }
+        val foreground = isAppInForeground()
+        if (foreground && uid != null) peerPush?.acknowledgePeerAlerts(uid)
+        val peerItems = if (foreground) emptyList() else peerPush?.activePendingNotificationItems(uid).orEmpty()
+        helper.reconcileInboxNotificationsSync(
+            items = localItems + peerItems,
+            alertNewArrival = alertNewArrival && !foreground,
+        )
+    }
+
+    private fun formatNotificationTitle(tap: InboxTap): String {
+        val sender = tap.metadata.senderName.senderDisplayName()
+        if (sender != null) {
+            return when (tap.mediaType) {
+                CaptureMediaType.PHOTO -> NotificationHelper.formatPhotoFrom(sender)
+                CaptureMediaType.VIDEO -> NotificationHelper.formatVideoFrom(sender)
+            }
+        }
+        return when (tap.mediaType) {
+            CaptureMediaType.PHOTO -> "New Photo"
+            CaptureMediaType.VIDEO -> "New Video"
+        }
+    }
+
     private suspend fun performSyncPass(uid: String): InboxSyncOutcome {
-        val agreementPair = pkiRepository.localAgreementKeyPair()
+        val decryptionKeys = pkiRepository.localDecryptionKeyPairs()
+        val agreementPair = decryptionKeys.firstOrNull()
             ?: throw CloudSyncError.MissingEncryptionKey()
+        val fallbackPrivateKeys = decryptionKeys.drop(1).map { it.privateKey }
         val backend = activeBackend()
         val groups = groupsProvider()
         val processed = processedStore.recordNames().toMutableSet()
@@ -1199,10 +1277,38 @@ class CloudMessageRepository(
 
         val newlyProcessedIds = mutableListOf<String>()
         val decryptedNotifications = mutableListOf<String>()
-        var lastNotificationGroupId: String? = null
+        val groupNameById = groups.associate { it.id to it.name }
         val messagesToDelete = LinkedHashMap<Pair<CloudDatabaseScope, String?>, MutableList<String>>()
         val receiptsToSave = mutableListOf<RemoteVideoReceiptRecord>()
         val completedEnvelopesToCleanup = mutableListOf<Pair<CloudDatabaseScope, Pair<String, String>>>()
+
+        // Resolve authoritative sender signing keys (including grace previousSigning) & group membership before decrypting.
+        val authorizedMembersByGroup: Map<String, Set<String>> = groups.associate { group ->
+            val members = HashSet<String>()
+            if (group.ownerUid.isNotBlank()) members.add(group.ownerUid)
+            for (member in group.members) {
+                if (member.uid.isNotBlank() && (member.isAccepted || member.isOwner)) {
+                    members.add(member.uid)
+                }
+            }
+            group.id to members
+        }
+        val candidateSenderUids = buildSet {
+            for (env in scan.videoEnvelopeHeaders) {
+                if (env.senderUid.isNotBlank()) add(env.senderUid)
+            }
+            for (msg in scan.messages) {
+                if (msg.senderUid.isNotBlank()) add(msg.senderUid)
+            }
+        }.toList()
+        val authoritativeSenders: Map<String, com.joeblau.flashpaper.core.crypto.RecipientPublicKey> = if (candidateSenderUids.isEmpty()) {
+            emptyMap()
+        } else {
+            runCatching { pkiRepository.fetchRecipientPublicKeys(candidateSenderUids) }
+                .getOrDefault(emptyList())
+                .filter { it.validSigningKeys.isNotEmpty() }
+                .associateBy { it.uid }
+        }
 
         // 1. Plan VideoEnvelope downloads, receipt retries, and completed envelope cleanups.
         val envelopeById = scan.videoEnvelopeHeaders.associateBy { it.envelopeId }
@@ -1222,11 +1328,16 @@ class CloudMessageRepository(
         // and strictly NEVER trigger haptics or notifications!
         for (retryHeader in videoPlan.receiptRetries) {
             val env = envelopeById[retryHeader.envelopeId] ?: continue
+            val allowedSenders = authorizedMembersByGroup[env.groupId] ?: continue
+            if (env.senderUid !in allowedSenders) continue
+            val senderKey = authoritativeSenders[env.senderUid] ?: continue
             runCatching {
                 val receiptId = videoEnvelopeCodec.unwrapReceiptId(
                     header = retryHeader,
                     recipientUid = uid,
                     recipientAgreementPrivateKey = agreementPair.privateKey,
+                    senderSigningPublicKeys = senderKey.validSigningKeys,
+                    fallbackAgreementPrivateKeys = fallbackPrivateKeys,
                 )
                 receiptsToSave.add(
                     RemoteVideoReceiptRecord(
@@ -1243,10 +1354,16 @@ class CloudMessageRepository(
         // Unread VideoEnvelopes: download once, verify manifest + ciphertext hash, open atomically to inbox.
         for (envelopeId in videoPlan.downloads) {
             val env = envelopeById[envelopeId] ?: continue
+            val allowedSenders = authorizedMembersByGroup[env.groupId] ?: continue
+            if (env.senderUid !in allowedSenders) continue
+            val senderKey = authoritativeSenders[env.senderUid] ?: continue
             runCatching {
                 val ciphertext = backend.downloadVideoEnvelopeCiphertext(env.groupId, env.envelopeId)
                     ?: return@runCatching
-                val manifest = videoEnvelopeCodec.verifyHeader(env.toHeader())
+                val manifest = videoEnvelopeCodec.verifyHeader(
+                    header = env.toHeader(),
+                    expectedSenderSigningPublicKeys = senderKey.validSigningKeys,
+                )
                 val sealed = SealedVideoEnvelope(
                     envelopeId = env.envelopeId,
                     groupId = env.groupId,
@@ -1266,15 +1383,24 @@ class CloudMessageRepository(
                     recipientUid = uid,
                     recipientAgreementPrivateKey = agreementPair.privateKey,
                     destinationFile = destFile,
+                    senderSigningPublicKeys = senderKey.validSigningKeys,
+                    fallbackAgreementPrivateKeys = fallbackPrivateKeys,
                 )
 
                 rememberMovieSender(destFile, env.senderUid, env.groupId)
+                tapGroupIdById[destFile.nameWithoutExtension] = env.groupId
+                groupNameById[env.groupId]?.takeIf { it.isNotBlank() }?.let {
+                    tapGroupNameById[destFile.nameWithoutExtension] = it
+                }
                 val procId = VideoEnvelopeCodec.processedId(uid, env.envelopeId)
                 processed.add(procId)
                 newlyProcessedIds.add(procId)
-                val bannerTitle = opened.manifest.notification.ifBlank { "New Tap" }
+                val bannerTitle = decryptedNotificationTitle(
+                    file = destFile,
+                    mediaType = CaptureMediaType.VIDEO,
+                    fallback = opened.manifest.notification,
+                )
                 decryptedNotifications.add(bannerTitle)
-                lastNotificationGroupId = env.groupId
                 receiptsToSave.add(
                     RemoteVideoReceiptRecord(
                         receiptId = opened.receiptId,
@@ -1294,6 +1420,15 @@ class CloudMessageRepository(
                 messagesToDelete.getOrPut(deleteBucket) { mutableListOf() }.add(msg.recordId)
                 continue
             }
+            if (msg.senderUid.isBlank()) continue
+            val senderKey = authoritativeSenders[msg.senderUid] ?: continue
+            val matchedSigner = senderKey.validSigningKeys.firstOrNull {
+                java.security.MessageDigest.isEqual(msg.senderSigningPublicKey, it)
+            } ?: continue
+            if (msg.scope != CloudDatabaseScope.PUBLIC || msg.groupId != null) {
+                val allowedSenders = msg.groupId?.let { authorizedMembersByGroup[it] } ?: continue
+                if (msg.senderUid !in allowedSenders) continue
+            }
 
             runCatching {
                 val sealed = SealedPayload(
@@ -1307,18 +1442,53 @@ class CloudMessageRepository(
                     mediaType = msg.mediaType,
                     capturedAtEpochMs = msg.createdAtEpochMs,
                 )
-                pkiCrypto.decryptToFile(
-                    payload = sealed,
-                    outputFile = destFile,
-                    recipientAgreementPrivateKey = agreementPair.privateKey,
-                    senderSigningPublicKey = msg.senderSigningPublicKey,
-                )
+                val aad = messageContextAad(groupId = msg.groupId, recipientUid = uid)
+                val isPreviousKey = senderKey.previousSigningPublicKey?.let {
+                    java.security.MessageDigest.isEqual(matchedSigner, it)
+                } == true
+                val allowLegacyUnbound = (senderKey.cryptoVersion ?: 1) < CloudPkiRepository.CURRENT_CRYPTO_VERSION ||
+                    isPreviousKey ||
+                    pkiRepository.isWithinRollingUpgradeGrace()
+                val aadCandidates = if (allowLegacyUnbound) listOf<ByteArray?>(aad, null) else listOf<ByteArray?>(aad)
+                val keyCandidates = listOf(agreementPair.privateKey) + fallbackPrivateKeys
+                var decrypted = false
+                var lastErr: Throwable? = null
+                outer@ for (candidateAad in aadCandidates) {
+                    for (candidateKey in keyCandidates) {
+                        val attempt = runCatching {
+                            pkiCrypto.decryptToFile(
+                                payload = sealed,
+                                outputFile = destFile,
+                                recipientAgreementPrivateKey = candidateKey,
+                                senderSigningPublicKey = matchedSigner,
+                                additionalData = candidateAad,
+                            )
+                        }
+                        if (attempt.isSuccess) {
+                            decrypted = true
+                            break@outer
+                        }
+                        lastErr = attempt.exceptionOrNull()
+                    }
+                }
+                if (!decrypted) throw (lastErr ?: IllegalStateException("Decryption failed"))
 
                 if (msg.mediaType == CaptureMediaType.VIDEO) rememberMovieSender(destFile, msg.senderUid, msg.groupId)
+                msg.groupId?.takeIf { it.isNotBlank() }?.let { gid ->
+                    tapGroupIdById[destFile.nameWithoutExtension] = gid
+                    groupNameById[gid]?.takeIf { it.isNotBlank() }?.let {
+                        tapGroupNameById[destFile.nameWithoutExtension] = it
+                    }
+                }
                 processed.add(msg.recordId)
                 newlyProcessedIds.add(msg.recordId)
-                decryptedNotifications.add(msg.notificationTitle.ifBlank { "New Tap" })
-                lastNotificationGroupId = msg.groupId
+                decryptedNotifications.add(
+                    decryptedNotificationTitle(
+                        file = destFile,
+                        mediaType = msg.mediaType,
+                        fallback = msg.notificationTitle,
+                    ),
+                )
                 messagesToDelete.getOrPut(deleteBucket) { mutableListOf() }.add(msg.recordId)
             }
         }
@@ -1332,14 +1502,10 @@ class CloudMessageRepository(
                 // One light foreground cue per delivery batch (1:1 CKContainer+Messages.swift:584).
                 hapticsEngine?.play(HapticCue.TAP)
             } else {
-                val group = if (decryptedNotifications.size == 1) {
-                    groups.firstOrNull { it.id == lastNotificationGroupId }
-                } else null
-                notificationHelper?.showInboxNotification(
-                    titles = decryptedNotifications,
-                    body = group?.name?.takeIf { it.isNotBlank() } ?: NotificationHelper.INBOX_BODY,
-                )
+                reconcileInboxNotifications(alertNewArrival = true, uid = uid)
             }
+        } else {
+            notificationHelper?.clearPendingSyncPlaceholder()
         }
 
         // 3. Persist VideoReceipts directly to Firestore and run collective VideoEnvelope cleanup
@@ -1459,6 +1625,32 @@ class CloudMessageRepository(
         )
     }
 
+    private fun decryptedNotificationTitle(
+        file: File,
+        mediaType: CaptureMediaType,
+        fallback: String,
+    ): String {
+        val embedded = runCatching {
+            when (mediaType) {
+                CaptureMediaType.PHOTO -> FlashpaperMetadataCodec.readPhotoMetadata(file)
+                CaptureMediaType.VIDEO -> FlashpaperMetadataCodec.readVideoMetadata(file)
+            }
+        }.getOrNull()
+        val sender = embedded?.senderName.senderDisplayName()
+        if (sender != null) {
+            return when (mediaType) {
+                CaptureMediaType.PHOTO -> NotificationHelper.formatPhotoFrom(sender)
+                CaptureMediaType.VIDEO -> NotificationHelper.formatVideoFrom(sender)
+            }
+        }
+        return fallback.ifBlank {
+            when (mediaType) {
+                CaptureMediaType.PHOTO -> "New Photo"
+                CaptureMediaType.VIDEO -> "New Video"
+            }
+        }
+    }
+
     private suspend fun safeReadPreferences(): Preferences = dataStore.data
         .catch { error ->
             if (error is java.io.IOException) emit(emptyPreferences()) else throw error
@@ -1468,6 +1660,9 @@ class CloudMessageRepository(
     companion object {
         private const val BATCH_CHUNK_SIZE = 50
         private val LEGACY_INBOX_METADATA = Regex("""\..+\.(?:jpg|mp4)\.meta\.json""")
+
+        internal fun messageContextAad(groupId: String?, recipientUid: String): ByteArray =
+            "Flashpaper/message/v2\u0000${groupId.orEmpty()}\u0000$recipientUid".toByteArray(Charsets.UTF_8)
 
         val KEY_AUTO_FLUSH_POLICY: Preferences.Key<String> =
             stringPreferencesKey("auto_flush_server_messages_policy")

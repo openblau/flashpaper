@@ -13,7 +13,7 @@ nonisolated enum GroupJoinOutcome: Equatable, Sendable {
 extension CKContainer {
     private static let groupRefresh = RefreshCoordinator()
 
-    /// Save the group and its invitation together. A nil avatar keeps the existing asset.
+    /// New groups stay private. Keep existing iCloud memberships when editing older groups.
     func saveGroup(recordID: CKRecord.ID?, name: String, avatar: Data?) async throws -> CKRecord {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { throw CocoaError(.validationMissingMandatoryProperty) }
@@ -34,8 +34,7 @@ extension CKContainer {
             group = CKRecord(recordType: .group, recordID: id)
             group[GroupKey.userCount] = 1
             group[GroupKey.creator] = creator
-            share = CKShare(rootRecord: group)
-            share?.publicPermission = .readWrite
+            share = nil
         }
 
         group[GroupKey.name] = title
@@ -56,38 +55,6 @@ extension CKContainer {
         }
         await fetchAllGroups(afterChange: true)
         return Current.cloudKitGroupsSubject.value?.first { $0.recordID == saved.recordID } ?? saved
-    }
-
-    // Preparing a share sheet must not change who can access a group.
-    func invitationURL(for group: CKRecord) async throws -> URL {
-        guard group.isOwnedByCurrentUser, let shareID = group.share?.recordID,
-              let share = try await privateCloudDatabase.record(for: shareID) as? CKShare else {
-            throw CloudKitSyncError.missingShareReference
-        }
-        guard share.publicPermission == .readWrite, let url = share.url else {
-            throw CloudKitSyncError.missingShareURL
-        }
-        return url
-    }
-
-    /// Only an explicit owner action can create a new link for a previously unshared group.
-    func createOrReuseInvitationURL(for group: CKRecord) async throws -> URL {
-        guard group.recordType == .group, group.isOwnedByCurrentUser else {
-            throw CloudKitSyncError.missingShareReference
-        }
-        // The editor can outlive a revoked link. Use the saved record, never unsaved edits.
-        let saved = try await privateCloudDatabase.record(for: group.recordID)
-        if saved.share != nil { return try await ensureShareURL(for: saved) }
-
-        let share = CKShare(rootRecord: saved)
-        share.publicPermission = .readWrite
-        share[CKShare.SystemFieldKey.title] = GroupInvitation.name(of: saved)
-        let result = try await privateCloudDatabase.modifyRecords(saving: [saved, share], deleting: [], atomically: true)
-        for value in result.saveResults.values { _ = try value.get() }
-        guard let created = try result.saveResults[share.recordID]?.get() as? CKShare,
-              let url = created.url else { throw CloudKitSyncError.missingShareURL }
-        Task { await fetchAllGroups(afterChange: true) }
-        return url
     }
 
     /// Resolves the CloudKit share URL for Tap to Pair.
@@ -112,17 +79,14 @@ extension CKContainer {
         return url
     }
 
-    /// Ensures owned group shares grant `.readWrite` to both public joiners and already-accepted participants
-    /// so every member can post and clean up encrypted messages directly inside the shared group zone.
+    /// Ensures explicitly invited participants have `.readWrite` permission and keeps the share title
+    /// in sync. Never forces `publicPermission = .none` (which in CloudKit immediately evicts all
+    /// participants who joined via a public share link) and never forces `.readWrite` on a private share.
     @discardableResult
     func upgradeShareToReadWriteIfNeeded(_ share: CKShare, group: CKRecord) async throws -> CKShare {
         guard group.isOwnedByCurrentUser else { return share }
         var needsSave = false
 
-        if share.publicPermission != .readWrite {
-            share.publicPermission = .readWrite
-            needsSave = true
-        }
         if let title = group[GroupKey.name] as? String, !title.isEmpty,
            (share[CKShare.SystemFieldKey.title] as? String) != title {
             share[CKShare.SystemFieldKey.title] = title
@@ -140,12 +104,17 @@ extension CKContainer {
         return share
     }
 
-    /// Accepts a CloudKit group share directly from a `CKShare` URL received via Tap-to-Pair.
+    /// Accepts a CloudKit group share strictly within Flashpaper's pinned CloudKit container.
     func acceptGroupShare(from shareURL: URL,
                           expectedContainerIdentifier: String? = nil) async throws -> GroupJoinOutcome {
-        let targetContainer = expectedContainerIdentifier.map { CKContainer(identifier: $0) } ?? self
-        let metadata = try await targetContainer.shareMetadata(for: shareURL)
-        return try await targetContainer.acceptGroupShare(metadata)
+        if let expectedContainerIdentifier, expectedContainerIdentifier != Self.flashpaperContainerIdentifier {
+            throw CloudKitSyncError.missingShareReference
+        }
+        let metadata = try await shareMetadata(for: shareURL)
+        guard metadata.containerIdentifier == Self.flashpaperContainerIdentifier else {
+            throw CloudKitSyncError.missingShareReference
+        }
+        return try await acceptGroupShare(metadata)
     }
 
     func acceptGroupShare(_ metadata: CKShare.Metadata) async throws -> GroupJoinOutcome {
@@ -174,12 +143,27 @@ extension CKContainer {
     @discardableResult
     func removeGroup(recordID: CKRecord.ID) async -> Bool {
         do {
+            // Delete orphaned child messages/envelopes/receipts in the group's zone before removing the group.
+            if let zoneRecords = try? await fetchAllRecordsInZone(
+                zoneID: recordID.zoneID,
+                in: privateCloudDatabase,
+                recordType: .message,
+                including: [.videoEnvelope, .videoReceipt],
+                desiredKeys: []
+            ) {
+                let childIDs = zoneRecords
+                    .filter { $0.parent?.recordID == recordID }
+                    .map(\.recordID)
+                for chunk in childIDs.chunked(into: 50) {
+                    _ = try? await privateCloudDatabase.modifyRecords(saving: [], deleting: chunk, atomically: false)
+                }
+            }
             _ = try await privateCloudDatabase.deleteRecord(withID: recordID)
             await PeerPush.shared.deletedGroup(recordID.recordName)
             await fetchAllGroups(afterChange: true)
             return true
         } catch {
-            AppLogger.cloudKit.error("Failed removing group: \(error.localizedDescription, privacy: .public)")
+            AppLogger.cloudKit.error("Failed removing group: \(error.localizedDescription, privacy: .private)")
             return false
         }
     }
@@ -224,7 +208,7 @@ extension CKContainer {
             coordinator.currentThumbnailData = thumbnailData
 
             let controller = UICloudSharingController(share: share, container: self)
-            controller.availablePermissions = [.allowPublic, .allowReadWrite]
+            controller.availablePermissions = [.allowPrivate, .allowReadWrite]
             controller.delegate = coordinator
             configurePopover(for: controller, sourceView: sender.view)
 

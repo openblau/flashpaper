@@ -11,6 +11,27 @@ import PencilKit
 import SwiftUI
 import UIKit
 
+extension MovieMetadataSnapshot {
+    @MainActor
+    func startRecordingMusic(
+        videoOnly: Bool,
+        player: @autoclosure () -> any MusicPlaybackControlling,
+        isolatedOutput: Bool = CameraAudio.hasIsolatedMonitoringOutput
+    ) -> CMTime? {
+        guard !videoOnly, syncsAppleMusic else { return nil }
+        if music?.clip != nil && !isolatedOutput {
+            // We have the clean internal asset to mix on export. Keep it off the
+            // built-in speaker so speaker bleed doesn't double-track with the studio mix.
+            let controller = player()
+            if controller.playbackState == .playing { controller.pause() }
+            return nil
+        }
+        player().play()
+        // Omit the silent camera preroll while keeping the meter and video aligned.
+        return CMClock.hostTimeClock.time
+    }
+}
+
 nonisolated struct CancelSendWindow: Equatable, Sendable {
     static let duration: Duration = .seconds(3)
     let sendID: UUID
@@ -196,7 +217,7 @@ final class CameraViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
 
     var photoCaptures = [Int64: PhotoCapture]()
-    private var recording: (sendID: UUID, syncMusic: Bool)?
+    private var recording: (sendID: UUID, syncMusic: Bool, monitorPlayer: AVAudioPlayer?)?
     private let cancelProgressView = CancelSendProgressView(frame: .zero)
     private let sendProgressView = IndeterminateProgressView()
     private var sendStateMachine = PendingSendStateMachine<OutgoingMessageBatch>()
@@ -273,6 +294,9 @@ final class CameraViewController: UIViewController {
 
     // Top right
     private let unreadButton = UnreadTapsButton(frame: .zero)
+    private lazy var pendingTransfersItem = UIBarButtonItem(
+        title: nil, style: .plain, target: self, action: #selector(showPendingTransfers)
+    )
     private lazy var notificationButtonItem: UIBarButtonItem = {
         unreadButton.addTarget(self, action: #selector(showPlaybackAction), for: .touchUpInside)
         // Keep the 44-point hit area as the count grows inside the navigation bar.
@@ -459,7 +483,18 @@ final class CameraViewController: UIViewController {
         Haptics.play(.selection)
     }
 
-    func updateInbox(_ state: InboxRequestState) {
+    @objc private func showPendingTransfers() {
+        PhoneMedia.shared.refresh()
+        let alert = UIAlertController(
+            title: "Waiting for media",
+            message: "Keep Flashpaper open on both phones. Photos and videos will appear here as they arrive.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
+    }
+
+    func updateInbox(_ state: InboxRequestState, pendingCount: Int = 0) {
         switch state {
         case .idle:
             break
@@ -469,7 +504,9 @@ final class CameraViewController: UIViewController {
         case let .completedFetching(urls):
             inboxMessageURLs = urls ?? []
             if inboxMessageURLs.isEmpty {
-                navigationItem.rightBarButtonItem = nil
+                pendingTransfersItem.title = "\(pendingCount) pending"
+                pendingTransfersItem.accessibilityHint = "Shows how to receive pending photos and videos."
+                navigationItem.rightBarButtonItem = pendingCount > 0 ? pendingTransfersItem : nil
             } else {
                 if navigationItem.rightBarButtonItem !== notificationButtonItem {
                     navigationItem.rightBarButtonItem = notificationButtonItem
@@ -951,22 +988,34 @@ extension CameraViewController: ViewBootstrappable {
                     let group = Current.cloudKitSelectedGroupSubject.value
                     let capture = self.previewView.prepareCapture(for: group)
                     let overlay = self.previewView.cameraOverlay
+                    let soundtrackSelection = overlay.soundtrack
                     let metadata = MovieMetadataSnapshot.capture(group: group?[GroupKey.name] as? String,
-                                                                 sensors: capture.sensors, soundtrack: overlay.soundtrack?.clip)
+                                                                 sensors: capture.sensors, soundtrack: soundtrackSelection?.clip)
                     overlay.soundtrack = nil
                     let url = URL.randomOutboxSaveURL(with: .mov)
                     let watermark = capture.watermark
-                    let syncMusic = !self.cameraSession.isVideoOnly && metadata.syncsAppleMusic
-                    self.recording = (sendID, syncMusic)
-                    let musicStartHostTime: CMTime?
-                    if syncMusic {
-                        // play() resumes the current queue. Anchor recording start right when music starts
-                        // so preroll silence never desyncs video/mic from the overlaid song or creates a loop pause.
-                        MPMusicPlayerController.systemMusicPlayer.play()
-                        musicStartHostTime = CMClock.hostTimeClock.time
-                    } else {
-                        musicStartHostTime = nil
+                    let isolatedOutput = CameraAudio.hasIsolatedMonitoringOutput
+                    var musicStartHostTime = metadata.startRecordingMusic(
+                        videoOnly: self.cameraSession.isVideoOnly,
+                        player: MPMusicPlayerController.systemMusicPlayer,
+                        isolatedOutput: isolatedOutput
+                    )
+                    let syncMusic = musicStartHostTime != nil
+                    var monitorPlayer: AVAudioPlayer?
+                    if let soundtrackSelection {
+                        // Monitor imported audio files only over isolated outputs (headphones/AirPods)
+                        // so built-in speaker playback never bleeds back into the microphone.
+                        soundtrackSelection.player.stop()
+                        if !self.cameraSession.isVideoOnly && isolatedOutput {
+                            soundtrackSelection.player.currentTime = soundtrackSelection.start
+                            if soundtrackSelection.player.play() {
+                                monitorPlayer = soundtrackSelection.player
+                                musicStartHostTime = CMClock.hostTimeClock.time
+                            }
+                        }
                     }
+                    self.recording = (sendID, syncMusic, monitorPlayer)
+                    overlay.recordingProgressView.musicStartHostTime = musicStartHostTime
                     self.cameraSession.startRecording(
                         url: url, metadata: { metadata.items }, startAtHostTime: musicStartHostTime,
                         onLastFrame: { [weak self, recipient = group?.recordID] frame in
@@ -984,6 +1033,7 @@ extension CameraViewController: ViewBootstrappable {
                         case let .failure(error):
                             AppLogger.avFoundation.error("Video recording failed: \(error.localizedDescription, privacy: .public)")
                             if self.recording?.sendID == sendID {
+                                self.recording?.monitorPlayer?.stop()
                                 self.recording = nil
                                 self.endBackgroundSend(sendID)
                                 self.contactsCollectionView.isScrollEnabled = true
@@ -1002,6 +1052,7 @@ extension CameraViewController: ViewBootstrappable {
                     self.contactsCollectionView.isScrollEnabled = true
                     guard let recording = self.recording else { return }
                     self.recording = nil
+                    recording.monitorPlayer?.stop()
                     self.cameraSession.stopRecording(at: releasedAt)
                     self.previewView.clearEdits()
                     SpotifyClient.shared.finishPreview()
@@ -1050,8 +1101,9 @@ extension CameraViewController: ViewBootstrappable {
 
         Current.inboxURLsSubject
             .removeDuplicates()
+            .combineLatest(InboxNotificationReconciler.shared.$pendingMediaCount)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] state in self?.updateInbox(state) }
+            .sink { [weak self] state, count in self?.updateInbox(state, pendingCount: count) }
             .store(in: &cancellables)
 
         Current.reachability

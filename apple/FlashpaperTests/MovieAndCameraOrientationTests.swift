@@ -169,7 +169,7 @@ struct MovieRecordingTests {
         #expect(base.load(as: UInt8.self) == 198)
     }
 
-    @Test("A lens switch cuts the missing frames from both tracks, including release during the switch",
+    @Test("A lens switch keeps continuous audio without jumping, and release during a flip trims cleanly",
           arguments: [true, false])
     func lensGap(releaseDuringGap: Bool) async throws {
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
@@ -189,6 +189,7 @@ struct MovieRecordingTests {
         let tone = testTone(frequency: 600, count: 1600)
         for index in 0 ..< frames {
             let timestamp = CMTime(value: Int64(index), timescale: 30)
+            if index == 8 { recorder.beginLensSwitch() }
             if !(8 ..< 15).contains(index) {
                 var storage: CVPixelBuffer?
                 // Exercise the recorder's fallback for buffers without IOSurface backing.
@@ -213,6 +214,7 @@ struct MovieRecordingTests {
             try recorder.append(sound, isVideo: false)
             try await Task.sleep(for: .milliseconds(8))
         }
+        recorder.release(at: CMTime(value: Int64(frames), timescale: 30))
         let writtenURL = try await withCheckedThrowingContinuation { continuation in
             recorder.finish { continuation.resume(with: $0) }
         }
@@ -223,11 +225,15 @@ struct MovieRecordingTests {
         #expect(audios.count == 1)
         let videoRange = try await #require(videos.first).load(.timeRange)
         let audioRange = try await #require(audios.first).load(.timeRange)
-        let expected = Double(releaseDuringGap ? 8 : 17) / 30
+        // All microphone packets up to finger-up survive, even without a new camera frame.
+        let expected = Double(frames) / 30
         let duration = try await asset.load(.duration)
         #expect(abs(duration.seconds - expected) < 0.02)
-        #expect(abs(videoRange.duration.seconds - expected) < 0.02)
+        #expect(abs(videoRange.duration.seconds - expected) < 0.02, "Video ends at \(videoRange.end.seconds)s")
         #expect(abs(audioRange.duration.seconds - expected) < 0.04)
+        let rms = try #require(await MusicMixDucking.measureMicrophoneRMS(in: asset, track: audios[0], timeRange: audioRange))
+        #expect(rms.count >= frames * 2 / 3 - 1)
+        #expect(rms.dropLast().allSatisfy { $0 > 0.05 }, "A silent 50 ms window appeared in the recorded tone")
         let parsed = try await asset.load(.metadata).loadPlaybackMetadata()
         #expect(parsed.group == "Group")
         #expect(parsed.title == "Song")
@@ -261,6 +267,52 @@ struct MovieRecordingTests {
 @Suite("Camera orientation & smooth multi-lens zoom", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 struct CameraOrientationAndZoomTests {
     #if !targetEnvironment(simulator)
+    private nonisolated final class MicrophoneTiming: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, Sendable {
+        // Keep only timestamps. A delayed delegate callback need not imply a gap in the audio.
+        let intervals = Mutex<[(start: Double, end: Double)]>([])
+
+        func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+            let start = sample.presentationTimeStamp.seconds
+            intervals.withLock { $0.append((start, start + sample.duration.seconds)) }
+        }
+    }
+
+    @Test("Microphone samples span live front and back camera switches",
+          .enabled(if: AVCaptureDevice.authorizationStatus(for: .video) == .authorized &&
+                       AVCaptureDevice.authorizationStatus(for: .audio) == .authorized))
+    @MainActor
+    func microphoneClockAcrossFlips() async throws {
+        let controller = CameraSessionController()
+        controller.bootstrap()
+        let initial = await controller.setCamera(to: .back)
+        try #require(initial == .back)
+        let output = try #require(controller.microphoneSession.outputs.compactMap { $0 as? AVCaptureAudioDataOutput }.first)
+        let timing = MicrophoneTiming()
+        output.setSampleBufferDelegate(timing, queue: DispatchQueue(label: "MicrophoneTiming"))
+        controller.startRunningIfNeeded()
+        defer {
+            controller.stopRunning()
+            output.setSampleBufferDelegate(nil, queue: nil)
+        }
+        for _ in 0..<100 {
+            if timing.intervals.withLock({ $0.count >= 5 }) { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(controller.session.isRunning && controller.microphoneSession.isRunning)
+        try #require(controller.session.synchronizationClock != nil && controller.microphoneSession.synchronizationClock != nil)
+        try #require(timing.intervals.withLock { $0.count } >= 5)
+        for position in [AVCaptureDevice.Position.front, .back] {
+            let before = timing.intervals.withLock { $0.count }
+            let actual = await controller.setCamera(to: position)
+            try #require(actual == position)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(timing.intervals.withLock { $0.count } > before)
+        }
+        let samples = timing.intervals.withLock { $0 }
+        let worstGap = try #require(zip(samples, samples.dropFirst()).map { abs($1.start - $0.end) }.max())
+        #expect(worstGap < 0.020)
+    }
+
     @Test("Front and rear connections use their own portrait angles after each switch",
           .enabled(if: AVCaptureDevice.authorizationStatus(for: .video) == .authorized))
     @MainActor
@@ -279,7 +331,7 @@ struct CameraOrientationAndZoomTests {
             let actual = await controller.setCamera(to: position)
             if checkMicrophone {
                 let audio = AVAudioSession.sharedInstance()
-                let output = try #require(controller.session.outputs.compactMap { $0 as? AVCaptureAudioDataOutput }.first)
+                let output = try #require(controller.microphoneSession.outputs.compactMap { $0 as? AVCaptureAudioDataOutput }.first)
                 #expect(audio.allowHapticsAndSystemSoundsDuringRecording)
                 #expect(audio.mode == .default)
                 #expect(audio.categoryOptions.contains(.mixWithOthers))
@@ -665,6 +717,58 @@ struct CameraOrientationAndZoomTests {
         #expect(loop.composition.tracks(withMediaType: .video).count == 1)
     }
 
+    @Test("Recording keeps internal Apple Music clips off built-in speakers and resumes them on headphones")
+    @MainActor func musicSyncResumesTheQueue() {
+        func snapshot(_ song: MusicMetadataSnapshot?) -> MovieMetadataSnapshot {
+            MovieMetadataSnapshot(group: "Group", author: nil, address: nil, location: nil, date: .now,
+                                  avatarData: nil, music: song, activity: nil, weatherArea: nil)
+        }
+        let player = PreviewPlayer()
+        var song = MusicMetadataSnapshot(coverArtData: nil, title: "Song", artist: "Artist", songId: "12345")
+        #expect(snapshot(nil).startRecordingMusic(videoOnly: false, player: player, isolatedOutput: false) == nil)
+        #expect(snapshot(song).startRecordingMusic(videoOnly: true, player: player, isolatedOutput: false) == nil)
+        #expect(player.playbackState == .paused)
+        // DRM-protected track (clip == nil) resumes system playback.
+        #expect(snapshot(song).startRecordingMusic(videoOnly: false, player: player, isolatedOutput: false) != nil)
+        #expect(player.playbackState == .playing && player.currentPlaybackTime == 63)
+        #expect(song.clip == nil)
+        // Exportable track on built-in speaker pauses system playback so speaker bleed never doubles the studio mix.
+        song.clip = MusicClip(url: URL(fileURLWithPath: "/sample.m4a"), start: 63)
+        #expect(snapshot(song).startRecordingMusic(videoOnly: false, player: player, isolatedOutput: false) == nil)
+        #expect(player.playbackState == .paused)
+        // Exportable track on headphones/AirPods plays cleanly for isolated monitoring.
+        #expect(snapshot(song).startRecordingMusic(videoOnly: false, player: player, isolatedOutput: true) != nil)
+        #expect(player.playbackState == .playing)
+
+        #expect(!CameraAudio.hasIsolatedMonitoringOutput(for: [.builtInSpeaker]))
+        #expect(!CameraAudio.hasIsolatedMonitoringOutput(for: [.builtInReceiver]))
+        #expect(!CameraAudio.hasIsolatedMonitoringOutput(for: []))
+        #expect(CameraAudio.hasIsolatedMonitoringOutput(for: [.bluetoothA2DP]))
+        #expect(CameraAudio.hasIsolatedMonitoringOutput(for: [.headphones]))
+        #expect(CameraAudio.hasIsolatedMonitoringOutput(for: [.usbAudio]))
+    }
+
+    @Test("MusicMixDucking keeps background music clear when quiet and smoothly ducks it under speech")
+    func musicMixDuckingEnvelope() {
+        // 10 quiet windows (0.5s), 10 speech windows (0.5s), 16 quiet windows (0.8s).
+        let rms: [Float] = Array(repeating: 0.005, count: 10)
+            + Array(repeating: 0.20, count: 10)
+            + Array(repeating: 0.005, count: 16)
+        let ramps = MusicMixDucking.gainEnvelope(for: rms, duration: CMTime(seconds: 1.8, preferredTimescale: 600))
+        #expect(ramps.count == rms.count)
+        // Starts at idle bed when microphone is quiet.
+        #expect(abs(ramps[0].startVolume - MusicMixDucking.musicIdleVolume) < 0.001)
+        // Ducks smoothly down toward musicDuckedVolume during speech.
+        #expect(ramps[16].endVolume < 0.25)
+        #expect(ramps[16].endVolume >= MusicMixDucking.musicDuckedVolume - 0.001)
+        // Recovers back toward idle bed after speech stops.
+        #expect(ramps.last!.endVolume > 0.34)
+        // Every ramp is strictly contiguous and non-overlapping.
+        for i in 1 ..< ramps.count {
+            #expect(ramps[i].timeRange.start == ramps[i - 1].timeRange.end)
+        }
+    }
+
     @Test("A selected audio file stays local, uses its cue and works with no microphone")
     @MainActor
     func importedSoundtrack() async throws {
@@ -922,19 +1026,17 @@ struct CameraOrientationAndZoomTests {
             movie.finishMovie { continuation.resume(with: $0) }
         }
         #expect(recorded.audioMode == .microphone)
-        // Expect 2 continuous segments separated by the 6-frame (0.20s) camera-flip cut!
-        #expect(recorded.segments.count == 2)
+        // Camera flip must NOT cut audio or split the timeline: 1 unbroken segment spanning frames 11..30 (20/30s).
+        #expect(recorded.segments.count == 1)
         #expect(abs(recorded.segments[0].outputStart.seconds) < 0.001)
         #expect(abs(recorded.segments[0].sourceOffset.seconds) < 0.001)
-        #expect(abs(recorded.segments[0].duration.seconds - 8.0 / 30.0) < 0.02)
-        // Segment 2 starts immediately after segment 1 in output time, but jumps +0.20s in source/song time.
-        #expect(abs(recorded.segments[1].outputStart.seconds - 8.0 / 30.0) < 0.02)
-        #expect(abs(recorded.segments[1].sourceOffset.seconds - 14.0 / 30.0) < 0.02)
+        #expect(abs(recorded.segments[0].duration.seconds - 20.0 / 30.0) < 0.02)
 
-        // Verify total recorded movie is strictly post-music (~14 frames = 0.47s), NOT including the 0.37s preroll.
+        // Verify total recorded movie is strictly post-music (~20 frames = 0.67s), discarding pre-music preroll
+        // while keeping continuous audio across the 6-frame camera-flip handoff.
         let rawAsset = AVURLAsset(url: recorded.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let rawDuration = try await rawAsset.load(.duration)
-        #expect(abs(rawDuration.seconds - 14.0 / 30.0) < 0.04)
+        #expect(abs(rawDuration.seconds - 20.0 / 30.0) < 0.04)
 
         // Verify mixMusic aligns the overlaid song across the segments and trims to exact video∩audio overlap.
         let songURL = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("caf")

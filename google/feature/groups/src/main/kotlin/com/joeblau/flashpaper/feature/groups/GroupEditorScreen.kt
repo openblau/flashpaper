@@ -752,13 +752,11 @@ fun GroupEditorScreen(
 
             Spacer(Modifier.height(14.dp))
 
-            if (existingGroup != null && existingGroup.isOwned && existingGroup.ownerUid == currentUserUid) {
+            if (existingGroup != null && existingGroup.isOwned && existingGroup.ownerUid == currentUserUid && peerNotifications != null) {
                 GroupInviteLink(
                     group = existingGroup,
-                    groupRepository = groupRepository,
+                    createInviteLink = peerNotifications::createPhoneLink,
                     haptics = haptics,
-                    canCreate = true,
-                    peerNotifications = peerNotifications,
                     enabled = !state.isSaving && !state.isDeleting,
                     onLoading = {
                         creatingLink = it

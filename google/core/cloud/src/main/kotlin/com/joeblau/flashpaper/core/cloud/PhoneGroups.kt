@@ -102,12 +102,17 @@ internal data class GroupEffect(
  * A retry gets a fresh packet ID and repeats the confirmation without adding a second member.
  */
 internal fun applyGroupSignal(
-    rows: List<PhoneMembership>, peer: String, signal: GroupSignal, now: Long,
+    rows: List<PhoneMembership>,
+    peer: String,
+    signal: GroupSignal,
+    now: Long,
+    allowPreemptiveRemove: Boolean = true,
 ): GroupEffect? {
     val action = signal.action
     val row = rows.singleOrNull { it.group == signal.group && it.owned == action.toOwner && it.peer == peer }
     // A cancellation that arrives before its invitation must block that delayed offer.
-    if (action == GroupSignal.Action.REMOVE && signal.generation >= now - 86_400_000L &&
+    if (action == GroupSignal.Action.REMOVE && allowPreemptiveRemove &&
+        signal.generation >= now - 86_400_000L &&
         (row == null || row.generation < signal.generation)) {
         return GroupEffect(PhoneMembership(signal.group, "", peer, false, signal.generation, State.CLOSED))
     }

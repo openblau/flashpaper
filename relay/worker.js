@@ -2,26 +2,55 @@ import { DurableObject } from "cloudflare:workers";
 
 const verifier = "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush";
 const reject = status => new Response(null, {status});
+const forbiddenHeaders = ["authorization", "x-firebase-appcheck", "x-owner", "x-route", "x-peer"];
+const keyPattern = /^[\w-]{43}$/;
+function connectRoom(session, ctx) {
+  const { room, side } = session ?? {};
+  if (typeof room !== "string" || !keyPattern.test(room) || !["a", "b"].includes(side)) return reject(403);
+  return ctx.exports.Live.getByName(room).fetch("https://live/" + side, {headers:{Upgrade:"websocket"}});
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (new URL(request.url).pathname !== "/v1" || request.method !== "GET" ||
         request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return reject(404);
-    const value = name => request.headers.get(name) ?? "";
-    const route = value("X-Route"), owner = value("X-Owner"), peer = value("X-Peer");
-    const apple = value("X-Firebase-AppCheck"), bearer = value("Authorization");
-    if (![route, owner, peer].every(s => /^[\w-]{43}$/.test(s)) || !!apple === !!bearer) return reject(401);
-    // Verify the receiver-owned registration at the existing push service. The room
-    // never sees credentials, device tokens, route values, group IDs or filenames.
+    const ticketHeader = request.headers.get("X-Stream-Ticket") ?? "";
+    const legacyGrace = env?.LEGACY_RELAY_GRACE === "1" && !ticketHeader;
+    if (!legacyGrace && forbiddenHeaders.some(name => request.headers.has(name))) return reject(400);
+    let ticket = ticketHeader;
+    if (legacyGrace) {
+      // Optional rolling-upgrade grace path ONLY for un-updated clients while the new build rolls out.
+      const route = request.headers.get("X-Route") ?? "";
+      const owner = request.headers.get("X-Owner") ?? "";
+      const peer = request.headers.get("X-Peer") ?? "";
+      const appCheck = request.headers.get("X-Firebase-AppCheck");
+      const auth = request.headers.get("Authorization");
+      if (!keyPattern.test(route) || !keyPattern.test(owner) || !keyPattern.test(peer) ||
+          route === peer || Boolean(appCheck) === Boolean(auth)) return reject(401);
+      const headers = { "Content-Type": "application/json" };
+      if (appCheck) headers["X-Firebase-AppCheck"] = appCheck;
+      if (auth) headers.Authorization = auth;
+      const minted = await fetch(verifier, {
+        method: "POST", redirect: "manual", headers,
+        body: JSON.stringify({ action: "stream", route, owner, peer }),
+      });
+      if (!minted.ok) return reject(minted.status >= 400 ? minted.status : 502);
+      const payload = await minted.json();
+      // During rollout the previous verifier returns the authorized room directly.
+      // Only accept that response from the fixed verifier on the opt-in legacy path.
+      if (payload?.ticket === undefined) return connectRoom(payload, ctx);
+      ticket = typeof payload.ticket === "string" ? payload.ticket : "";
+    }
+    if (!keyPattern.test(ticket)) return reject(401);
+    // Redeem the single-use stream ticket at the push service. The relay never
+    // receives user JWTs, App Check tokens, route owner secrets, or route IDs.
     const proof = await fetch(verifier, {
       method: "POST", redirect: "manual",
-      headers: { "Content-Type": "application/json",
-        ...(apple ? { "X-Firebase-AppCheck": apple } : { Authorization: bearer }) },
-      body: JSON.stringify({action:"stream", route, owner, peer}),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({action:"redeem", ticket}),
     });
     if (!proof.ok) return reject(proof.status >= 400 ? proof.status : 502);
-    const {room, side} = await proof.json();
-    if (!/^[\w-]{43}$/.test(room) || !["a", "b"].includes(side)) return reject(403);
-    return ctx.exports.Live.getByName(room).fetch("https://live/" + side, {headers:{Upgrade:"websocket"}});
+    return connectRoom(await proof.json(), ctx);
   }
 };
 

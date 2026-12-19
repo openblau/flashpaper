@@ -124,6 +124,7 @@ data class VideoEnvelopeManifest(
     @Serializable(with = Base64ByteArraySerializer::class)
     val ciphertextHash: ByteArray,
     val packets: Map<String, WrappedRecipientPacket>,
+    val aadBound: Boolean? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -133,7 +134,8 @@ data class VideoEnvelopeManifest(
             senderSigningKey.contentEquals(other.senderSigningKey) &&
             notification == other.notification &&
             ciphertextHash.contentEquals(other.ciphertextHash) &&
-            packets == other.packets
+            packets == other.packets &&
+            aadBound == other.aadBound
     }
 
     override fun hashCode(): Int {
@@ -276,8 +278,13 @@ data class RecipientPublicKey(
     val uid: String,
     val agreementPublicKey: ByteArray,
     val signingPublicKey: ByteArray? = null,
+    val previousSigningPublicKey: ByteArray? = null,
     val videoEnvelopeVersion: Int? = null,
+    val cryptoVersion: Int? = null,
 ) {
+    val validSigningKeys: List<ByteArray>
+        get() = listOfNotNull(signingPublicKey, previousSigningPublicKey)
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is RecipientPublicKey) return false
@@ -286,14 +293,20 @@ data class RecipientPublicKey(
             (signingPublicKey == null && other.signingPublicKey == null ||
                 signingPublicKey != null && other.signingPublicKey != null &&
                 signingPublicKey.contentEquals(other.signingPublicKey)) &&
-            videoEnvelopeVersion == other.videoEnvelopeVersion
+            (previousSigningPublicKey == null && other.previousSigningPublicKey == null ||
+                previousSigningPublicKey != null && other.previousSigningPublicKey != null &&
+                previousSigningPublicKey.contentEquals(other.previousSigningPublicKey)) &&
+            videoEnvelopeVersion == other.videoEnvelopeVersion &&
+            cryptoVersion == other.cryptoVersion
     }
 
     override fun hashCode(): Int {
         var result = uid.hashCode()
         result = 31 * result + agreementPublicKey.contentHashCode()
         result = 31 * result + (signingPublicKey?.contentHashCode() ?: 0)
+        result = 31 * result + (previousSigningPublicKey?.contentHashCode() ?: 0)
         result = 31 * result + (videoEnvelopeVersion ?: 0)
+        result = 31 * result + (cryptoVersion ?: 0)
         return result
     }
 
@@ -382,6 +395,7 @@ class VideoEnvelopeCodec(
         senderSigningPrivateKey: ByteArray,
         groupId: String = "",
         notification: String = "",
+        bindContext: Boolean = true,
     ): SealedVideoEnvelope {
         if (recipients.isEmpty()) {
             throw VideoEnvelopeException.NoRecipientsInGroup()
@@ -396,11 +410,13 @@ class VideoEnvelopeCodec(
         val senderSigningPublicKey = PublicKeyCryptography.deriveSigningPublicKey(senderSigningPrivateKey)
         val contentKey = PublicKeyCryptography.generateSymmetricKey(secureRandom)
 
+        val aad = if (bindContext) PublicKeyCryptography.concat(MANIFEST_DOMAIN_BYTES, groupId.toByteArray(Charsets.UTF_8)) else null
         return try {
             val ciphertext = PublicKeyCryptography.sealSymmetric(
                 plaintext = videoBytes,
                 symmetricKey = contentKey,
                 secureRandom = secureRandom,
+                additionalData = aad,
             )
             val ciphertextHash = PublicKeyCryptography.sha256(ciphertext)
 
@@ -419,6 +435,7 @@ class VideoEnvelopeCodec(
                         plaintext = materialBytes,
                         recipientAgreementPublicKey = recipientPublicKey,
                         senderSigningPrivateKey = senderSigningPrivateKey,
+                        additionalData = aad,
                     )
                 } finally {
                     material.key.fill(0)
@@ -437,6 +454,7 @@ class VideoEnvelopeCodec(
                 notification = notification,
                 ciphertextHash = ciphertextHash,
                 packets = packets,
+                aadBound = if (bindContext) true else null,
             )
             val manifestBytes = encodeManifest(manifest)
             val envelopeId = envelopeIdFor(manifestBytes)
@@ -471,6 +489,7 @@ class VideoEnvelopeCodec(
     fun verifyHeader(
         header: VideoEnvelopeHeader,
         expectedSenderSigningPublicKey: ByteArray? = null,
+        expectedSenderSigningPublicKeys: List<ByteArray>? = null,
     ): VideoEnvelopeManifest {
         if (header.manifestBytes.isEmpty()) {
             throw DecryptionException.AuthenticationError("Manifest bytes must not be empty.")
@@ -503,8 +522,10 @@ class VideoEnvelopeCodec(
         ) {
             throw DecryptionException.AuthenticationError("Invalid sender signing key in manifest.")
         }
-        if (expectedSenderSigningPublicKey != null &&
-            !MessageDigest.isEqual(manifest.senderSigningKey, expectedSenderSigningPublicKey)
+        val allowedSigners = expectedSenderSigningPublicKeys
+            ?: expectedSenderSigningPublicKey?.let { listOf(it) }
+        if (allowedSigners != null &&
+            allowedSigners.none { MessageDigest.isEqual(manifest.senderSigningKey, it) }
         ) {
             throw DecryptionException.AuthenticationError("Manifest sender signing key does not match expected sender.")
         }
@@ -540,9 +561,19 @@ class VideoEnvelopeCodec(
         recipientUid: String,
         recipientAgreementPrivateKey: ByteArray,
         senderSigningPublicKey: ByteArray? = null,
+        senderSigningPublicKeys: List<ByteArray>? = null,
+        fallbackAgreementPrivateKeys: List<ByteArray> = emptyList(),
     ): String {
-        val manifest = verifyHeader(header, expectedSenderSigningPublicKey = senderSigningPublicKey)
-        val material = unwrapKeyMaterial(manifest, recipientUid, recipientAgreementPrivateKey)
+        val manifest = verifyHeader(
+            header = header,
+            expectedSenderSigningPublicKey = senderSigningPublicKey,
+            expectedSenderSigningPublicKeys = senderSigningPublicKeys,
+        )
+        val material = unwrapKeyMaterial(
+            manifest = manifest,
+            recipientUid = recipientUid,
+            recipientAgreementPrivateKeys = listOf(recipientAgreementPrivateKey) + fallbackAgreementPrivateKeys,
+        )
         return try {
             material.receiptId
         } finally {
@@ -561,15 +592,28 @@ class VideoEnvelopeCodec(
         recipientUid: String,
         recipientAgreementPrivateKey: ByteArray,
         senderSigningPublicKey: ByteArray? = null,
+        senderSigningPublicKeys: List<ByteArray>? = null,
+        fallbackAgreementPrivateKeys: List<ByteArray> = emptyList(),
     ): OpenedVideoEnvelope {
-        val manifest = verifyHeader(envelope.toHeader(), expectedSenderSigningPublicKey = senderSigningPublicKey)
-        val material = unwrapKeyMaterial(manifest, recipientUid, recipientAgreementPrivateKey)
+        val manifest = verifyHeader(
+            header = envelope.toHeader(),
+            expectedSenderSigningPublicKey = senderSigningPublicKey,
+            expectedSenderSigningPublicKeys = senderSigningPublicKeys,
+        )
+        val material = unwrapKeyMaterial(
+            manifest = manifest,
+            recipientUid = recipientUid,
+            recipientAgreementPrivateKeys = listOf(recipientAgreementPrivateKey) + fallbackAgreementPrivateKeys,
+        )
         return try {
             val actualDigest = PublicKeyCryptography.sha256(envelope.ciphertext)
             if (!MessageDigest.isEqual(actualDigest, manifest.ciphertextHash)) {
                 throw DecryptionException.AuthenticationError("Encrypted video digest does not match manifest.")
             }
-            val videoBytes = PublicKeyCryptography.openSymmetric(envelope.ciphertext, material.key)
+            val aad = if (manifest.aadBound == true) {
+                PublicKeyCryptography.concat(MANIFEST_DOMAIN_BYTES, manifest.groupId.toByteArray(Charsets.UTF_8))
+            } else null
+            val videoBytes = PublicKeyCryptography.openSymmetric(envelope.ciphertext, material.key, aad)
             OpenedVideoEnvelope(
                 envelopeId = envelope.envelopeId,
                 manifest = manifest,
@@ -592,12 +636,16 @@ class VideoEnvelopeCodec(
         recipientAgreementPrivateKey: ByteArray,
         destinationFile: File,
         senderSigningPublicKey: ByteArray? = null,
+        senderSigningPublicKeys: List<ByteArray>? = null,
+        fallbackAgreementPrivateKeys: List<ByteArray> = emptyList(),
     ): OpenedVideoEnvelope {
         val opened = open(
             envelope = envelope,
             recipientUid = recipientUid,
             recipientAgreementPrivateKey = recipientAgreementPrivateKey,
             senderSigningPublicKey = senderSigningPublicKey,
+            senderSigningPublicKeys = senderSigningPublicKeys,
+            fallbackAgreementPrivateKeys = fallbackAgreementPrivateKeys,
         )
         PublicKeyCryptography.writeFileAtomically(destinationFile, opened.videoBytes)
         return opened
@@ -606,16 +654,30 @@ class VideoEnvelopeCodec(
     private fun unwrapKeyMaterial(
         manifest: VideoEnvelopeManifest,
         recipientUid: String,
-        recipientAgreementPrivateKey: ByteArray,
+        recipientAgreementPrivateKeys: List<ByteArray>,
     ): VideoKeyMaterial {
         val packet = manifest.packets[recipientUid]
             ?: throw DecryptionException.AuthenticationError("No packet addressed to recipient '$recipientUid'.")
 
-        val materialBytes = keyWrapper.decrypt(
-            payload = packet.toSealedPayload(),
-            recipientAgreementPrivateKey = recipientAgreementPrivateKey,
-            senderSigningPublicKey = manifest.senderSigningKey,
-        )
+        val aad = if (manifest.aadBound == true) {
+            PublicKeyCryptography.concat(MANIFEST_DOMAIN_BYTES, manifest.groupId.toByteArray(Charsets.UTF_8))
+        } else null
+        var unwrapped: ByteArray? = null
+        var lastError: DecryptionException? = null
+        for (privKey in recipientAgreementPrivateKeys) {
+            try {
+                unwrapped = keyWrapper.decrypt(
+                    payload = packet.toSealedPayload(),
+                    recipientAgreementPrivateKey = privKey,
+                    senderSigningPublicKey = manifest.senderSigningKey,
+                    additionalData = aad,
+                )
+                break
+            } catch (e: DecryptionException) {
+                lastError = e
+            }
+        }
+        val materialBytes = unwrapped ?: throw (lastError ?: DecryptionException.AuthenticationError())
         val material = try {
             manifestJson.decodeFromString(
                 VideoKeyMaterial.serializer(),

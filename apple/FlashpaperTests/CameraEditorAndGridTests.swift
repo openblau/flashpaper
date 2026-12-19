@@ -43,22 +43,48 @@ struct GroupInvitationTests {
         let text = PhoneGroupLink.web + "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9GUEcxAQAAAABrSdIAEAAAAAAAQACAAAAAAAAAASAAAAAAAEAAgAAAAAAAAAIAAAGjGFxQe1dlZWtlbmQg8J-agA"
         let example = try PhoneGroupLink(text, now: now)
         #expect(example.offer.title == "Weekend 🚀")
-        // Captured from the Kotlin implementation using the same synthetic keys.
-        let androidBox = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlTHVSOlRBpXUbu9YnTrWR_nyIojkUPBDCUJCqS1-GVmpmceMq3ErJJ800NJJ0ZkFKcaL-liRPoSwR_MKJu-t6sIJ98-bg3Zo8P0NUkPf8mG5rA"
+        // Legacy 151-char v1 box from un-updated Android client still accepted during rolling migration.
+        let androidBoxV1 = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlTHVSOlRBpXUbu9YnTrWR_nyIojkUPBDCUJCqS1-GVmpmceMq3ErJJ800NJJ0ZkFKcaL-liRPoSwR_MKJu-t6sIJ98-bg3Zo8P0NUkPf8mG5rA"
+        // Hardened 215-char v2 ephemeral + HMAC possession-proof box (hides joiner's static pubkey).
+        let v2Box = "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8BAgMEBQYHCAkKCwyfUhQHTv8lsrv7JFuIJNd7mqVZZu6qOd0piDm26uZ6dyzAmw94oJTr0CAjbY9eEwUiNcgkZcS2H6dH6eb0Le5NQEvMniZfBuY4C8UnywZwa_7c3mLQvCpbEgI5nA-Hm3Pt3yFCDfYS4prGBkHcRZRzDEHBGzQ"
         let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
         let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
+        let c = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(64..<96))
         let fixture = try PhoneGroupLink(owner: a.publicKey.rawRepresentation, offer: example.offer)
-        #expect(try fixture.claimant(androidBox, key: a, now: now) == b.publicKey.rawRepresentation)
+        #expect(try fixture.claimant(androidBoxV1, key: a, now: now) == b.publicKey.rawRepresentation)
+        #expect(try fixture.claimant(v2Box, key: a, now: now) == b.publicKey.rawRepresentation)
+        #expect(!v2Box.contains(b.publicKey.rawRepresentation.pushBase64.prefix(16)))
         #expect(example.url.absoluteString == text)
         #expect(example.route == "CNZdKRK25qF4-yh_PQN4140H92FtquLdoPtq58iYNKo")
         #expect(throws: PushError.self) { try PhoneGroupLink(text, now: now + 86_400_000) }
         #expect(throws: PushError.self) { try PhoneGroupLink(text + "=", now: now) }
         #expect(throws: PushError.self) { try PhoneGroupLink(text.replacingOccurrences(of: "web.app", with: "example.com"), now: now) }
 
+        // Cross-platform FPK1 / FPK2 graceful peer key rotation vectors (must match Android PeerPushTest).
+        let rotID = try #require(UUID(uuidString: "CAFEBABE-0000-4000-8000-000000000042"))
+        let fpk1 = try PeerKeyRotate.create(oldKey: a, newKey: c, peer: b.publicKey.rawRepresentation, sentAt: now / 1000, id: rotID)
+        #expect(fpk1.pushBase64 == "RlBLMQAAAABrSdIAyv66vgAAQACAAAAAAAAAQnmmMe7eG_nJjxIDLN6t0OegeTmPx4a4jMhG7ImvhaUa5SwoMOngyTOeZHf4ovumgQ")
+        let decodedRotate = try PeerKeyRotate.decodeAndVerify(fpk1, localKey: b, oldPeerPublicKey: a.publicKey.rawRepresentation, now: now / 1000)
+        #expect(decodedRotate.id == rotID)
+        #expect(decodedRotate.newPublicKey == c.publicKey.rawRepresentation)
+        var tamperedFpk1 = fpk1
+        tamperedFpk1[75] ^= 0x01
+        #expect(throws: PushError.self) {
+            _ = try PeerKeyRotate.decodeAndVerify(tamperedFpk1, localKey: b, oldPeerPublicKey: a.publicKey.rawRepresentation, now: now / 1000)
+        }
+        let fpk2 = try PeerKeyRotate.encodeAck(oldPublicKey: a.publicKey.rawRepresentation, id: rotID, sentAt: now / 1000)
+        #expect(fpk2.pushBase64 == "RlBLMgAAAABrSdIAyv66vgAAQACAAAAAAAAAQo9Axa22jyViSuWyFOp2em7JTYKdPXteGtG6bz4hOChf")
+        #expect(try PeerKeyRotate.decodeAck(fpk2, expectedOldPublicKey: a.publicKey.rawRepresentation, now: now / 1000) == rotID)
+        #expect(throws: PushError.self) {
+            _ = try PeerKeyRotate.decodeAck(fpk2, expectedOldPublicKey: c.publicKey.rawRepresentation, now: now / 1000)
+        }
+
         let owner = Curve25519.KeyAgreement.PrivateKey()
         let member = Curve25519.KeyAgreement.PrivateKey()
         let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: example.offer)
         let box = try link.request(using: member)
+        #expect(box.utf8.count == 215)
+        #expect(!box.contains(member.publicKey.rawRepresentation.pushBase64.prefix(16)))
         #expect(try link.claimant(box, key: owner, now: now) == member.publicKey.rawRepresentation)
         #expect(throws: PushError.self) { try link.request(using: owner) }
         var different = example.offer
@@ -73,12 +99,80 @@ struct GroupInvitationTests {
         #expect(confirmed.entry.state == .member && confirmed.entry.viaLink == true)
     }
 
-    @Test("Edit Group can generate an invite before a share exists without saving an edit")
+    @Test("Each phone link admits one new member independently, even when issued together")
+    func independentPhoneLinks() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let push = PeerPush(defaults: defaults)
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let first = Curve25519.KeyAgreement.PrivateKey()
+        let second = Curve25519.KeyAgreement.PrivateKey()
+        let third = Curve25519.KeyAgreement.PrivateKey()
+        let group = UUID()
+        let record = CKRecord(recordType: .group, recordID: .init(recordName: group.uuidString))
+        let now: Int64 = 1_800_000_000_123
+        func issue(_ time: Int64) throws -> PhoneGroupLink {
+            let offer = GroupSignal(action: .invite, group: group, generation: time, title: "Weekend", sentAt: time / 1000)
+            let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: offer)
+            push.saveLink(link, credential: offer.id.uuidString, now: time)
+            return link
+        }
+        func joined(_ link: PhoneGroupLink, _ box: String, at time: Int64) -> Bool {
+            let result = push.acceptLink(route: link.route, box: box, key: owner, groups: [record], now: time)
+            guard case let .joined(effect, credential) = result else { return false }
+            #expect(credential == link.offer.id.uuidString)
+            #expect(effect.entry.state == .member && effect.entry.viaLink == true)
+            return true
+        }
+
+        let a = try issue(now)
+        let b = try issue(now)
+        #expect(a.url != b.url)
+        let firstBox = try a.request(using: first)
+        let secondBox = try b.request(using: second)
+        #expect(!joined(a, secondBox, at: now))
+        _ = push.acceptLink(route: a.route, box: firstBox, key: owner, groups: nil, now: now)
+        _ = push.acceptLink(route: b.route, box: secondBox, key: owner, groups: nil, now: now)
+        #expect(push.rows(owner).isEmpty)
+        let pending = PeerPush(defaults: defaults).pendingLinkRequests(for: owner.publicKey.rawRepresentation)
+        #expect(pending == [a.route: firstBox, b.route: secondBox])
+        #expect(try joined(b, #require(pending[b.route]), at: now))
+        #expect(push.pendingLinkRequests(for: owner.publicKey.rawRepresentation) == [a.route: firstBox])
+        #expect(!joined(b, secondBox, at: now))
+        #expect(try !joined(b, b.request(using: third), at: now))
+        #expect(try !joined(a, a.request(using: second), at: now))
+        let c = try issue(now + 1)
+        #expect(joined(a, firstBox, at: now + 60_000))
+        #expect(push.pendingLinkRequests(for: owner.publicKey.rawRepresentation).isEmpty)
+        #expect(try joined(c, c.request(using: third), at: now + 120_000))
+        #expect(Set(push.rows(owner).map(\.peer)) == Set([first, second, third].map { $0.publicKey.rawRepresentation }))
+
+        let late = Curve25519.KeyAgreement.PrivateKey()
+        let d = try issue(now + 120_000)
+        let e = try issue(now + 180_000)
+        let expiry = d.offer.generation + 86_400_000
+        #expect(try !joined(d, d.request(using: late), at: expiry))
+        #expect(try joined(e, e.request(using: late), at: expiry))
+    }
+
+    @Test("Private groups can send to phone members without a CloudKit share")
+    func privateGroupRecipients() async throws {
+        let group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Hikers"
+        let result = await CKContainer.flashpaper.resolveRecipients(for: group)
+        let recipients = try result.get()
+        #expect(recipients.group.recordID == group.recordID)
+        #expect(recipients.expectedCount == 0 && recipients.publicKeys.isEmpty)
+        #expect(recipients.scope == .private && group.share == nil)
+    }
+
+    @Test("Edit Group has a single invite action without requiring an iCloud share")
     func editorInvite() async throws {
         let group = CKRecord(recordType: .group)
         group[GroupKey.name] = "Hikers"
         let editor = GroupEditorViewController(group: group)
-        let url = try #require(URL(string: "https://www.icloud.com/share/hikers"))
+        let url = try #require(URL(string: PhoneGroupLink.web + "hikers"))
         var requests: [CKRecord.ID] = []
         editor.loadInviteURL = { selected in
             requests.append(selected.recordID)
@@ -91,7 +185,7 @@ struct GroupInvitationTests {
         defer { window.isHidden = true }
         window.layoutIfNeeded()
         let invite = try #require(editor.view.descendant(UIButton.self, label: "Invite Link"))
-        #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone or Android") != nil)
+        #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone or Android") == nil)
         #expect(requests.isEmpty && invite.isEnabled && group.share == nil)
         #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
         invite.sendActions(for: .touchUpInside)
@@ -102,7 +196,7 @@ struct GroupInvitationTests {
         }
         let options = try #require(editor.presentedViewController as? UIAlertController)
         #expect(requests == [group.recordID])
-        #expect(options.message == url.absoluteString)
+        #expect(options.message?.contains("once on iPhone or Android") == true)
         #expect(options.actions.map(\.title).contains("Copy Link"))
         #expect(options.actions.map(\.title).contains("Share Link"))
         #expect(invite.isEnabled && editor.navigationItem.rightBarButtonItem?.isEnabled == false)
@@ -266,14 +360,14 @@ struct GroupInvitationTests {
         #expect(selection.memberships(in: [other, membership(1, 1, .closed), replacement]).isEmpty)
     }
 
-    @Test("A single share message keeps the group and optional TestFlight links together")
+    @Test("Group invites only include the universal link and app invites keep TestFlight")
     func invitation() throws {
-        let group = try #require(URL(string: "https://www.icloud.com/share/test-group"))
+        let group = try #require(URL(string: PhoneGroupLink.web + "test-group"))
         let beta = "https://testflight.apple.com/join/AbCd1234"
         let invitation = GroupInvitation(group: ("Friends", group), publicLink: beta)
         #expect(invitation.message.contains("Friends"))
         #expect(invitation.message.contains(group.absoluteString))
-        #expect(invitation.message.contains(beta))
+        #expect(!invitation.message.contains(beta))
         let appOnly = GroupInvitation(publicLink: beta)
         #expect(appOnly.message.contains(beta))
         #expect(!appOnly.message.contains(group.absoluteString))
@@ -1352,7 +1446,12 @@ struct CameraFlipAnimationTests {
         }
         camera.updateInbox(.completedFetching([]))
         #expect(navigation.rightBarButtonItem == nil)
-        camera.updateInbox(.completedFetching([urls[99]]))
+        camera.updateInbox(.completedFetching([]), pendingCount: 3)
+        #expect(navigation.rightBarButtonItem?.title == "3 pending")
+        #expect(navigation.rightBarButtonItem !== item)
+        camera.updateInbox(.completedFetching([urls[99]]), pendingCount: 2)
+        #expect(navigation.rightBarButtonItem === item)
+        #expect(button.accessibilityValue == "1")
         #expect(button.accessibilityValue == "1")
         #expect(button.layer.animation(forKey: "arrival") != nil)
     }

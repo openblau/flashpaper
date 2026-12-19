@@ -80,10 +80,22 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             return await PeerPush.shared.receive(userInfo, systemAlert: hasAlert)
         }
         let container = CKContainer.flashpaper
+        // On cold start, hydrate groups before scanning so authorized sender verification never
+        // rejects incoming CloudKit records against an empty group list.
+        if Current.cloudKitGroupsSubject.value == nil {
+            await container.fetchAllGroups(afterChange: true)
+            return await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
+        }
+        let beforeIDs = Set((Current.cloudKitGroupsSubject.value ?? []).map(\.recordID))
         async let groups: Void = container.fetchAllGroups(afterChange: true)
-        let result = await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
+        let firstResult = await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
         await groups
-        return result
+        let afterIDs = Set((Current.cloudKitGroupsSubject.value ?? []).map(\.recordID))
+        if afterIDs != beforeIDs {
+            let followUp = await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
+            return followUp == .newData ? .newData : firstResult
+        }
+        return firstResult
     }
 
     func application(_: UIApplication,
@@ -114,13 +126,8 @@ extension AppDelegate: ViewBootstrappable {
             .receive(on: DispatchQueue.main)
             .sink { inboxState in
                 guard case let .completedFetching(urls) = inboxState else { return }
-                let count = urls?.count ?? 0
                 Task {
-                    do {
-                        try await UNUserNotificationCenter.current().setBadgeCount(count)
-                    } catch {
-                        AppLogger.userNotification.error("Failed updating badge count: \(error.localizedDescription, privacy: .public)")
-                    }
+                    await InboxNotificationReconciler.shared.reconcile(unreadURLs: urls ?? [])
                 }
             }
             .store(in: &cancellables)

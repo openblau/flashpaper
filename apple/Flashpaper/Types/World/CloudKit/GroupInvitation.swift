@@ -18,17 +18,12 @@ struct GroupInvitation {
         return name.flatMap { $0.isEmpty ? nil : $0 } ?? "Group"
     }
 
-    // Send a single message so destinations that only accept one item keep both links.
+    // Group links already open the cross-platform landing page.
     init(group: (name: String, url: URL)? = nil,
          publicLink: String? = Bundle.main.object(forInfoDictionaryKey: "TestFlightPublicLink") as? String) {
-        let beta = Self.testFlightLink(publicLink)
         if let group {
-            var body = "Join “\(group.name)” on Flashpaper\n\(group.url.absoluteString)"
-            if let beta {
-                body += "\n\nNew to Flashpaper? Install it with TestFlight, then tap the group link above.\n\(beta.absoluteString)"
-            }
-            message = body
-        } else if let beta {
+            message = "Join “\(group.name)” on Flashpaper\n\(group.url.absoluteString)"
+        } else if let beta = Self.testFlightLink(publicLink) {
             message = "Try Flashpaper with me on TestFlight!\n\(beta.absoluteString)"
         } else {
             message = "Want to try Flashpaper with me when the TestFlight beta opens?"

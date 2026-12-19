@@ -477,8 +477,9 @@ nonisolated final class CapturePreroll {
                 frames.append((frame, true))
                 videoCount += 1
             }
-        } else if let copy = try? sample.copyMicrophoneData() {
-            frames.append((copy, false))
+        } else {
+            // The capture delegate has already copied and synchronized the microphone buffer.
+            frames.append((sample, false))
         }
     }
 
@@ -496,28 +497,24 @@ nonisolated final class CapturePreroll {
 }
 
 private nonisolated extension CMSampleBuffer {
-    func copyMicrophoneData() throws -> CMSampleBuffer {
+    func copyMicrophoneData(from source: CMClock? = nil, to destination: CMClock? = nil) throws -> CMSampleBuffer {
         var copy: CMBlockBuffer?
         guard let dataBuffer, let formatDescription,
               CMBlockBufferCreateContiguous(allocator: nil, sourceBuffer: dataBuffer, blockAllocator: nil,
                                             customBlockSource: nil, offsetToData: 0, dataLength: dataBuffer.dataLength,
                                             flags: kCMBlockBufferAlwaysCopyDataFlag, blockBufferOut: &copy) == noErr,
               let copy else { throw RecordingError.noAudio }
-        return try CMSampleBuffer(dataBuffer: copy, dataReady: true, formatDescription: formatDescription,
-                                  numSamples: numSamples, sampleTimings: sampleTimingInfos(), sampleSizes: sampleSizes(),
-                                  makeDataReadyHandler: { _ in noErr })
-    }
-
-    func shiftingEarlier(by offset: CMTime) throws -> CMSampleBuffer {
-        guard offset > .zero else { return self }
         var timings = try sampleTimingInfos()
-        for i in timings.indices {
-            timings[i].presentationTimeStamp = timings[i].presentationTimeStamp - offset
-            if timings[i].decodeTimeStamp.isNumeric {
-                timings[i].decodeTimeStamp = timings[i].decodeTimeStamp - offset
+        if let source, let destination, source !== destination {
+            for index in timings.indices {
+                let pts = CMSyncConvertTime(timings[index].presentationTimeStamp, from: source, to: destination)
+                guard pts.isNumeric else { throw RecordingError.noAudio }
+                timings[index].presentationTimeStamp = pts
             }
         }
-        return try CMSampleBuffer(copying: self, withNewTiming: timings)
+        return try CMSampleBuffer(dataBuffer: copy, dataReady: true, formatDescription: formatDescription,
+                                  numSamples: numSamples, sampleTimings: timings, sampleSizes: sampleSizes(),
+                                  makeDataReadyHandler: { _ in noErr })
     }
 }
 
@@ -527,6 +524,8 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
     let video = AVCaptureVideoDataOutput()
     let audio = AVCaptureAudioDataOutput()
     private let queue = DispatchQueue(label: "app.flashpaper.camera.samples", qos: .userInitiated)
+    private var audioClock: CMClock?
+    private var videoClock: CMClock?
     private var preroll: CapturePreroll?
     private var recording: MovieRecording?
     private var drainID: UUID?
@@ -545,6 +544,7 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
     func suspendVideo() {
         queue.async { [self] in
             source = nil
+            recording?.beginLensSwitch()
             firstFrame?.finish()
             firstFrame = nil
         }
@@ -571,15 +571,22 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
         }
     }
 
-    func attach(to session: AVCaptureSession) {
+    func synchronizeAudio(from audioClock: CMClock?, to videoClock: CMClock?) {
+        queue.async { [self] in
+            self.audioClock = audioClock
+            self.videoClock = videoClock
+        }
+    }
+
+    func attach(to session: AVCaptureSession, microphone: AVCaptureSession) {
         guard session.canAddOutput(video) else { return }
         video.alwaysDiscardsLateVideoFrames = true
         session.addOutput(video)
         video.automaticallyConfiguresOutputBufferDimensions = false
         video.deliversPreviewSizedOutputBuffers = false
         video.setSampleBufferDelegate(self, queue: queue)
-        if session.canAddOutput(audio) {
-            session.addOutput(audio)
+        if microphone.canAddOutput(audio) {
+            microphone.addOutput(audio)
             audio.setSampleBufferDelegate(self, queue: queue)
         }
     }
@@ -698,13 +705,16 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
                 self.firstFrame = nil
             }
         }
-        preroll?.capture(sampleBuffer, isVideo: isVideo, rotation: residualRotation)
-        guard let recording else { return }
+        guard recording != nil || preroll != nil else { return }
         do {
-            try recording.append(sampleBuffer, isVideo: isVideo, residualRotationDegrees: residualRotation)
+            // Release the microphone capture pool promptly, even during a slow camera handoff.
+            let sample = isVideo ? sampleBuffer : try sampleBuffer.copyMicrophoneData(from: audioClock, to: videoClock)
+            preroll?.capture(sample, isVideo: isVideo, rotation: residualRotation)
+            guard let recording else { return }
+            try recording.append(sample, isVideo: isVideo, residualRotationDegrees: residualRotation)
             if drainID != nil, recording.hasReachedRelease { finishRecording() }
         } catch {
-            recording.cancel()
+            recording?.cancel()
             drainID = nil
             self.recording = nil
             let callback = completion
@@ -766,6 +776,8 @@ nonisolated final class MovieRecording {
 
     private let onLastFrame: LastFrameHandler?
     private var lastFrame: CVPixelBuffer?
+    private var switchingLens = false
+    private var released = false
     private let writer: AVAssetWriter
     private let video: MovieTrack
     private let audio: MovieTrack?
@@ -779,10 +791,6 @@ nonisolated final class MovieRecording {
     private var lastVideoTime: CMTime?
     private var lastVideoEnd: CMTime?
     private var observedFrameDuration = CMTime(value: 1, timescale: 30)
-    private var segmentStart: CMTime?
-    private var segmentOutputStart: CMTime = .zero
-    private var completedSegments: [RecordedTimelineSegment] = []
-    private var removedTime = CMTime.zero
     private var pendingAudio: [CMSampleBuffer] = []
     private var lastAudioTime: CMTime?
     let targetVideoSize: CGSize
@@ -829,7 +837,7 @@ nonisolated final class MovieRecording {
         // Only start consumers once the writer can legally accept and finish its inputs.
         video = MovieTrack(videoReceiver, capacity: 24)
         if let audioReceiver {
-            audio = MovieTrack(audioReceiver, capacity: 128)
+            audio = MovieTrack(audioReceiver, capacity: 256)
         } else {
             audio = nil
         }
@@ -840,7 +848,12 @@ nonisolated final class MovieRecording {
         cutoff = time + Self.maximumDuration
     }
 
+    func beginLensSwitch() {
+        switchingLens = true
+    }
+
     func release(at time: CMTime) {
+        released = true
         cutoff = min(time, cutoff ?? time)
     }
 
@@ -864,50 +877,35 @@ nonisolated final class MovieRecording {
             guard lastVideoTime.map({ time > $0 }) ?? true,
                   let ready = normalizer.normalize(sample, residualRotationDegrees: residualRotationDegrees) else { return }
 
-            // A camera handoff can leave a hole in the source timeline. Cut that interval
-            // out of both tracks instead of extending the previous frame across it.
-            let gap = lastVideoEnd.map { time - $0 } ?? .zero
-            let skip = gap.seconds > 0.08 ? gap : .zero
-            let offset = removedTime + skip
+            // Keep the source timeline continuous across camera flips so microphone audio
+            // and overlaid music never jump or lose words during a lens handoff. The last
+            // pre-flip video frame holds cleanly until the incoming camera delivers its first frame.
+            let isContinuousFrame = lastVideoEnd.map { (time - $0).seconds <= 0.08 } ?? true
             if sessionStart == nil {
                 writer.startSession(atSourceTime: time)
                 sessionStart = time
-                segmentStart = time
-                segmentOutputStart = .zero
-            } else if skip > .zero, let sessionStart, let currentSegStart = segmentStart, let prevEnd = lastVideoEnd {
-                // Close the finished continuous segment before advancing across the flip gap.
-                let segDuration = prevEnd - currentSegStart
-                if segDuration > .zero {
-                    completedSegments.append(RecordedTimelineSegment(
-                        outputStart: segmentOutputStart,
-                        sourceOffset: currentSegStart - sessionStart,
-                        duration: segDuration
-                    ))
-                    segmentOutputStart = segmentOutputStart + segDuration
-                }
-                segmentStart = time
             }
-            try video.append(ready.shiftingEarlier(by: offset))
+            try video.append(ready)
             // Keep just the last accepted portrait buffer, without rendering on the sample queue.
-            if onLastFrame != nil { lastFrame = ready.imageBuffer }
+            lastFrame = ready.imageBuffer
+            switchingLens = false
 
-            if skip == .zero, let previous = lastVideoTime {
+            if isContinuousFrame, let previous = lastVideoTime {
                 let delta = time - previous
                 if delta.isNumeric, delta.seconds >= 0.008, delta.seconds <= 0.07 {
                     observedFrameDuration = delta
                 }
             }
-            removedTime = offset
             lastVideoTime = time
             let duration = sample.duration
             let frameDuration = duration.isNumeric && duration > .zero && duration.seconds < 0.1
                 ? duration : observedFrameDuration
             lastVideoEnd = time + frameDuration
         } else if audio != nil {
-            // The microphone often leads stabilized video. Keep only a bounded
-            // amount of audio until we know which video interval it belongs to.
+            // Buffer continuous microphone audio across stabilization delay and mid-recording
+            // camera flips so no audio packets are dropped while waiting for the next lens.
             pendingAudio.append(sample)
-            while let first = pendingAudio.first, (time - first.presentationTimeStamp).seconds > 0.90 {
+            while sessionStart == nil, let first = pendingAudio.first, (time - first.presentationTimeStamp).seconds > 2.0 {
                 pendingAudio.removeFirst()
             }
         }
@@ -915,32 +913,32 @@ nonisolated final class MovieRecording {
     }
 
     private func flushAudio() throws {
-        guard let audio, let segmentStart, let lastVideoEnd else { return }
-        let endBound = min(cutoff ?? lastVideoEnd, lastVideoEnd)
+        guard let audio, let sessionStart, let lastVideoEnd else { return }
+        // The writer trims to the exact release time. Keep feeding the microphone
+        // while the camera has no frames instead of waiting for the replacement lens.
+        let endBound = switchingLens ? (cutoff ?? sessionStart + Self.maximumDuration) : min(cutoff ?? lastVideoEnd, lastVideoEnd)
         while let sample = pendingAudio.first, sample.presentationTimeStamp < endBound {
             pendingAudio.removeFirst()
             let time = sample.presentationTimeStamp
-            guard time >= segmentStart else { continue }
-            let outputTime = time - removedTime
-            guard lastAudioTime.map({ outputTime > $0 }) ?? true else { continue }
-            try audio.append(sample.shiftingEarlier(by: removedTime))
-            lastAudioTime = outputTime
+            guard time >= sessionStart else { continue }
+            guard lastAudioTime.map({ time > $0 }) ?? true else { continue }
+            try audio.append(sample)
+            lastAudioTime = time
         }
     }
 
-    /// Snapshot of all continuous output segments mapped back to elapsed recording time.
+    /// Snapshot of the continuous recorded timeline mapped back to elapsed recording time.
     var recordedSegments: [RecordedTimelineSegment] {
-        guard let sessionStart, let segmentStart, let lastVideoEnd else { return completedSegments }
+        guard let sessionStart, let lastVideoEnd else { return [] }
         let clampedEnd = min(cutoff ?? lastVideoEnd, lastVideoEnd)
-        var all = completedSegments
-        if clampedEnd > segmentStart {
-            all.append(RecordedTimelineSegment(
-                outputStart: segmentOutputStart,
-                sourceOffset: segmentStart - sessionStart,
-                duration: clampedEnd - segmentStart
-            ))
-        }
-        return all
+        guard clampedEnd > sessionStart else { return [] }
+        return [
+            RecordedTimelineSegment(
+                outputStart: .zero,
+                sourceOffset: .zero,
+                duration: clampedEnd - sessionStart
+            ),
+        ]
     }
 
     func cancel() {
@@ -959,12 +957,33 @@ nonisolated final class MovieRecording {
 
     func finishMovie(_ completion: @escaping @Sendable (Result<RecordedMovie, Error>) -> Void) {
         normalizer.invalidate()
+        // On release during a switch, extend the last picture to finger-up. Otherwise
+        // the movie export would trim valid speech back to the last pre-switch frame.
+        if released, switchingLens, let lastFrame, let lastVideoEnd, let cutoff, cutoff > lastVideoEnd {
+            do {
+                // Some encoders infer the last sample's duration from the frame rate.
+                // Timestamp it at the final frame interval so the picture covers the audio.
+                let start = max(lastVideoEnd, cutoff - observedFrameDuration)
+                let timing = CMSampleTimingInfo(duration: cutoff - start,
+                                                presentationTimeStamp: start, decodeTimeStamp: .invalid)
+                let held = try CMSampleBuffer(imageBuffer: lastFrame, dataReady: true,
+                                              formatDescription: CMVideoFormatDescription(imageBuffer: lastFrame),
+                                              sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+                try video.append(held)
+                self.lastVideoEnd = cutoff
+                try flushAudio()
+            } catch {
+                cancel()
+                completion(.failure(error))
+                return
+            }
+        }
         guard let lastVideoEnd, let sessionStart else {
             cancel()
             completion(.failure(RecordingError.noFrames))
             return
         }
-        let end = min(cutoff ?? lastVideoEnd, lastVideoEnd) - removedTime
+        let end = min(cutoff ?? lastVideoEnd, lastVideoEnd)
         guard end > sessionStart else {
             cancel()
             completion(.failure(RecordingError.noFrames))

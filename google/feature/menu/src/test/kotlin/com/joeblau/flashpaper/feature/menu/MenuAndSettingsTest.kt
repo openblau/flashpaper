@@ -491,6 +491,7 @@ class MenuAndSettingsTest {
         val haptics = RecordingHapticsEngine()
         val prefs = FakeAppPreferencesRepository()
         val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
             appPreferences = prefs,
             userRepository = FakeUserRepository(),
             groupRepository = FakeGroupRepository(),
@@ -515,6 +516,7 @@ class MenuAndSettingsTest {
         val haptics = RecordingHapticsEngine()
         val groups = FakeGroupRepository()
         val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
             appPreferences = FakeAppPreferencesRepository(),
             userRepository = FakeUserRepository(),
             groupRepository = groups,
@@ -534,17 +536,15 @@ class MenuAndSettingsTest {
         val group1 = FlashGroup(id = "g1", name = "Weekend Crew", ownerUid = "u1", isOwned = true)
         val memberOnly = FlashGroup(id = "g2", name = "Work", ownerUid = "u2", isOwned = false)
         groups.setGroups(listOf(group1, memberOnly))
-        groups.shareUrls["g1"] = "https://flashpaper.app/invite/abc123"
         controller.refreshDynamicState()
 
         sharedText = null
         controller.requestInvite { sharedText = it }
-        assertEquals("Join “Weekend Crew” on Flashpaper\nhttps://flashpaper.app/invite/abc123", sharedText)
+        assertEquals("Join “Weekend Crew” on Flashpaper\nhttps://flashpaper-app.web.app/join/#g1", sharedText)
 
         // >1 owned groups -> opens picker sheet; choosing a group shares that group's invite.
         val group3 = FlashGroup(id = "g3", name = "Family", ownerUid = "u1", isOwned = true)
         groups.setGroups(listOf(group1, group3))
-        groups.shareUrls["g3"] = "https://flashpaper.app/invite/fam999"
         controller.refreshDynamicState()
 
         sharedText = null
@@ -554,7 +554,7 @@ class MenuAndSettingsTest {
 
         controller.selectInviteGroup(group3) { sharedText = it }
         assertFalse(controller.uiState.value.showInviteGroupPicker)
-        assertEquals("Join “Family” on Flashpaper\nhttps://flashpaper.app/invite/fam999", sharedText)
+        assertEquals("Join “Family” on Flashpaper\nhttps://flashpaper-app.web.app/join/#g3", sharedText)
     }
 
     @Test
@@ -563,6 +563,7 @@ class MenuAndSettingsTest {
         val messages = FakeMessageRepository(flushResult = Result.success(4))
         val selectedPolicies = mutableListOf<AutoFlushPolicy>()
         val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
             appPreferences = FakeAppPreferencesRepository(),
             userRepository = FakeUserRepository(),
             groupRepository = FakeGroupRepository(),
@@ -608,6 +609,7 @@ class MenuAndSettingsTest {
         val haptics = RecordingHapticsEngine()
         val auth = FakeAuthRepository()
         val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
             appPreferences = FakeAppPreferencesRepository(),
             userRepository = FakeUserRepository(),
             groupRepository = FakeGroupRepository(),
@@ -690,6 +692,7 @@ class MenuAndSettingsTest {
         val haptics = RecordingHapticsEngine()
         val auth = FakeAuthRepository()
         val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
             appPreferences = FakeAppPreferencesRepository(),
             userRepository = FakeUserRepository(),
             groupRepository = FakeGroupRepository(),
@@ -793,7 +796,6 @@ class MenuAndSettingsTest {
         override val orderedPages: Flow<List<List<FlashGroup>>> =
             _groups.map { GroupPages.paginate(it, _orderIds.value) }
 
-        val shareUrls = mutableMapOf<String, String>()
 
         fun setGroups(list: List<FlashGroup>) {
             _groups.value = list
@@ -821,14 +823,8 @@ class MenuAndSettingsTest {
             _orderIds.value = orderIds
         }
 
-        override suspend fun ensureShareUrl(groupId: String): Result<String> {
-            val url = shareUrls[groupId]
-            return if (url != null) {
-                Result.success(url)
-            } else {
-                Result.failure(IllegalStateException("Unable to generate share URL"))
-            }
-        }
+        override suspend fun ensureShareUrl(groupId: String): Result<String> =
+            error("Menu invitations must not create reusable Android links")
 
         override suspend fun acceptInvitation(inviteUrl: String): Result<FlashGroup> =
             Result.failure(UnsupportedOperationException())

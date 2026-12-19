@@ -45,6 +45,7 @@ final class PhonePairingSession {
     private var finished = false
     private(set) var peerKey: Data?
     private var known: Bool?
+    private var pendingEntry: String?
     private var receivedReceipt = false
     private var incomingOffer: Data?
     private var task: Task<Void, Never>?
@@ -90,6 +91,10 @@ final class PhonePairingSession {
 
     func stop() {
         finished = true
+        if let pendingEntry {
+            UserDefaults.standard.removeObject(forKey: pendingEntry)
+            self.pendingEntry = nil
+        }
         task?.cancel()
         verification?(false)
         verification = nil
@@ -118,15 +123,20 @@ final class PhonePairingSession {
     }
 
     private func completeIfReady() {
-        guard let known, receivedReceipt, !finished else { return }
+        guard let known, receivedReceipt, !finished, let ownKey, let peerKey else { return }
+        let entry = "pairedPhones." + ownKey.base64EncodedString() + "." + peerKey.base64EncodedString()
         if !advertising {
-            guard let peerKey, let incomingOffer, let row = try? PeerPush.shared.receiveOffer(incomingOffer, peer: peerKey) else {
+            // Persist pairing only after the full verified receipt + offer exchange succeeds.
+            UserDefaults.standard.set(true, forKey: entry)
+            guard let incomingOffer, let row = try? PeerPush.shared.receiveOffer(incomingOffer, peer: peerKey) else {
+                if !known { UserDefaults.standard.removeObject(forKey: entry) }
                 return fail("Couldn’t read the invitation. Check both apps are up to date and try again.")
             }
             offer = row
             // Only acknowledge after the invitation is available in My Groups.
             if let endpoint { send(PhonePairingWire.receipt(peerKey), to: endpoint) }
         }
+        pendingEntry = nil
         task?.cancel()
         finished = true
         PeerPush.shared.refresh()
@@ -201,13 +211,22 @@ extension PhonePairingSession: @preconcurrency DiscovererDelegate, @preconcurren
             let entry = "pairedPhones." + ownKey.base64EncodedString() + "." + key.base64EncodedString()
             peerKey = key
             known = UserDefaults.standard.bool(forKey: entry)
-            UserDefaults.standard.set(true, forKey: entry)
             if let group {
+                // Advertiser needs the peer persisted to create the offer; roll back if receipt fails.
+                let wasKnown = known == true
+                if !wasKnown { pendingEntry = entry }
+                UserDefaults.standard.set(true, forKey: entry)
                 var receipt = PhonePairingWire.receipt(key)
                 do {
                     let row = try PeerPush.shared.makeOffer(group: group, peer: key)
                     receipt.append(try row.signal(.invite).encode())
-                } catch { return fail("Couldn’t share this group. Check that you own it and try again.") }
+                } catch {
+                    if !wasKnown {
+                        UserDefaults.standard.removeObject(forKey: entry)
+                        pendingEntry = nil
+                    }
+                    return fail("Couldn’t share this group. Check that you own it and try again.")
+                }
                 send(receipt, to: id)
             }
         }

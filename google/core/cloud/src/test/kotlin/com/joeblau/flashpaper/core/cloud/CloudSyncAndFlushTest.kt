@@ -21,6 +21,7 @@ import com.joeblau.flashpaper.core.model.GroupMember
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.MusicProviderType
+import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +59,65 @@ import java.util.concurrent.atomic.AtomicInteger
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class CloudSyncAndFlushTest {
+
+    @Test fun independentPhoneLinksCanBeClaimedOutOfOrderOnlyOnce() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val owner = PublicKeyCryptography.generateAgreementKeyPair()
+        val first = PublicKeyCryptography.generateAgreementKeyPair()
+        val second = PublicKeyCryptography.generateAgreementKeyPair()
+        val third = PublicKeyCryptography.generateAgreementKeyPair()
+        val group = FlashGroup(UUID.randomUUID().toString(), "Weekend", "owner", isOwned = true)
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(owner)
+            storeKey("pairing.owner", owner.publicKey)
+        }
+        var ready = false
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() }, // No outbound push or media tasks.
+            ownedGroup = { group.takeIf { ready } }, onInbox = {}, uid = { "owner" },
+        )
+        val now = System.currentTimeMillis()
+        fun issue(time: Long): PhoneGroupLink {
+            val offer = GroupSignal(GroupSignal.Action.INVITE, group.id, time, group.name, time / 1000)
+            return PhoneGroupLink(owner.publicKey, offer).also { push.saveLink(it, offer.id.toString(), time) }
+        }
+        fun claim(link: PhoneGroupLink, box: String) = push.receive(mapOf("route" to link.route, "box" to box))
+
+        val a = issue(now)
+        val b = issue(now)
+        assertNotEquals(a.url, b.url)
+        val secondBox = b.request(second)
+        claim(a, secondBox) // A request for B cannot burn A.
+        claim(b, secondBox)
+        assertTrue(push.memberships().isEmpty())
+        ready = true
+        push.retryLinkRequests()
+        claim(b, secondBox)
+        claim(b, b.request(third))
+        claim(a, a.request(second)) // An existing member cannot use up a new invitation.
+        assertEquals(listOf(second.publicKey.web64()), push.memberships().map { it.peer })
+        val c = issue(now + 1)
+        claim(a, a.request(first))
+        claim(c, c.request(third))
+        val members = push.memberships()
+        assertEquals(3, members.size)
+        assertTrue(members.all { it.viaLink && it.owned && it.state == PhoneMembership.State.MEMBER })
+        assertEquals(setOf(first.publicKey.web64(), second.publicKey.web64(), third.publicKey.web64()), members.map { it.peer }.toSet())
+
+        val race = issue(now + 2)
+        val competing = List(2) { PublicKeyCryptography.generateAgreementKeyPair() }
+        competing.map { async(Dispatchers.Default) { claim(race, race.request(it)) } }.forEach { it.await() }
+        assertEquals(4, push.memberships().size)
+
+        val expired = issue(now - 86_400_000)
+        val fresh = issue(now + 3)
+        val late = PublicKeyCryptography.generateAgreementKeyPair()
+        claim(expired, expired.request(late))
+        assertEquals(4, push.memberships().size)
+        claim(fresh, fresh.request(late))
+        assertEquals(5, push.memberships().size)
+    }
 
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test fun phoneRosterDecodesInlineAvatarAndKeepsNamesWhenPhotosAreMissing() {
@@ -204,7 +264,9 @@ class CloudSyncAndFlushTest {
 
         // Enqueue while signed out (with duplicate + invalid URL ignored)
         assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenOne12345"))
-        assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenOne12345?dup=true"))
+        assertFalse(inbox1.hasOpenedInvite.value)
+        assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenOne12345?dup=true", opened = true))
+        assertTrue(inbox1.hasOpenedInvite.value)
         assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenTwo12345"))
         assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenBad12345"))
         assertFalse(inbox1.enqueue("https://evil.example/invite/TokenEvil1234"))
@@ -232,6 +294,7 @@ class CloudSyncAndFlushTest {
             hapticsEngine = haptics,
         )
         assertEquals(3, inbox2.pendingCount())
+        assertTrue(inbox2.hasOpenedInvite.value)
         assertEquals(0, inbox2.processPending()) // Still signed out
 
         // Sign in while offline: permanent invalid invite is discarded with exact Apple message;
@@ -246,6 +309,7 @@ class CloudSyncAndFlushTest {
         failTransiently = false
         assertEquals(2, inbox2.processPending())
         assertEquals(0, inbox2.pendingCount())
+        assertFalse(inbox2.hasOpenedInvite.value)
         assertFalse(queueFile.exists()) // Cleaned up completely when queue empties
         assertEquals(listOf(HapticCue.SUCCESS), haptics.playedCues)
     }
@@ -259,12 +323,14 @@ class CloudSyncAndFlushTest {
         val remoteBackend = InMemoryRemotePkiStoreBackend()
         val device1KeyStore = InMemorySecretKeyStore()
         val resetCallbackCount = AtomicInteger(0)
+        var nowMs = 1_800_000_000_000L
 
         val pkiDevice1 = CloudPkiRepository(
             secretKeyStore = device1KeyStore,
             currentUidProvider = { "uid-alice" },
             remoteBackendOverride = remoteBackend,
             onKeysReset = { resetCallbackCount.incrementAndGet() },
+            clockMs = { nowMs },
         )
 
         assertEquals(0, pkiDevice1.keyByteCount())
@@ -274,24 +340,65 @@ class CloudSyncAndFlushTest {
         val initialAgreement = pkiDevice1.localAgreementKeyPair()!!
         val initialSigning = pkiDevice1.localSigningKeyPair()!!
 
+        // Private keys MUST NEVER be uploaded to remote cloud storage.
+        assertNull(remoteBackend.fetchPrivateKey("uid-alice"))
+
         val published = remoteBackend.fetchPublicKey("uid-alice")
         assertNotNull(published)
         assertEquals(Constants.VIDEO_ENVELOPE_VERSION, published!!.videoEnvelopeVersion)
+        assertEquals(CloudPkiRepository.CURRENT_CRYPTO_VERSION, published.cryptoVersion)
         assertArrayEquals(initialAgreement.publicKey, published.agreementPublicKey)
         assertArrayEquals(initialSigning.publicKey, published.signingPublicKey)
+        assertNull(published.previousSigningPublicKey)
 
-        // Multi-device restore on Device 2 with empty local keystore
+        // Device 2 with an empty local keystore generates its own device-local keys (never downloads private keys).
         val device2KeyStore = InMemorySecretKeyStore()
         val pkiDevice2 = CloudPkiRepository(
             secretKeyStore = device2KeyStore,
             currentUidProvider = { "uid-alice" },
             remoteBackendOverride = remoteBackend,
+            clockMs = { nowMs },
         )
         assertTrue(pkiDevice2.ensureKeysBootstrapped().isSuccess)
-        assertEquals(initialAgreement, pkiDevice2.localAgreementKeyPair())
-        assertEquals(initialSigning, pkiDevice2.localSigningKeyPair())
+        assertNotEquals(initialAgreement, pkiDevice2.localAgreementKeyPair())
+        assertNotEquals(initialSigning, pkiDevice2.localSigningKeyPair())
 
-        // Destructive key reset replaces local + remote keys and invokes callback
+        // Graceful automatic rotation for an upgrading v1 device: rotates once, publishes previousSigning,
+        // retains legacy encryption key locally during grace window, and retires it cleanly after 14 days.
+        val legacyKeyStore = InMemorySecretKeyStore()
+        val legacyAgreement = PublicKeyCryptography.generateAgreementKeyPair()
+        val legacySigning = PublicKeyCryptography.generateSigningKeyPair()
+        legacyKeyStore.storeAgreementKeyPair(legacyAgreement)
+        legacyKeyStore.storeSigningKeyPair(legacySigning)
+        val graceBackend = InMemoryRemotePkiStoreBackend()
+        val upgradingPki = CloudPkiRepository(
+            secretKeyStore = legacyKeyStore,
+            currentUidProvider = { "uid-legacy" },
+            remoteBackendOverride = graceBackend,
+            clockMs = { nowMs },
+        )
+        assertTrue(upgradingPki.ensureKeysBootstrapped().isSuccess)
+        val newAgreement = upgradingPki.localAgreementKeyPair()!!
+        val newSigning = upgradingPki.localSigningKeyPair()!!
+        assertNotEquals(legacyAgreement, newAgreement)
+        assertNotEquals(legacySigning, newSigning)
+        val rotatedPub = graceBackend.fetchPublicKey("uid-legacy")!!
+        assertArrayEquals(newSigning.publicKey, rotatedPub.signingPublicKey)
+        assertArrayEquals(legacySigning.publicKey, rotatedPub.previousSigningPublicKey)
+        assertEquals(2, upgradingPki.localDecryptionKeyPairs().size)
+        assertEquals(legacyAgreement, upgradingPki.localDecryptionKeyPairs()[1])
+
+        // Re-running bootstrap immediately does NOT rotate again (idempotent v2).
+        assertTrue(upgradingPki.ensureKeysBootstrapped().isSuccess)
+        assertEquals(newAgreement, upgradingPki.localAgreementKeyPair())
+
+        // After the 14-day grace period with no legacy peers remaining, grace key and previousSigning retire.
+        nowMs += CloudPkiRepository.LEGACY_KEY_MIN_GRACE_MS + 1_000L
+        assertTrue(upgradingPki.ensureKeysBootstrapped().isSuccess)
+        assertEquals(1, upgradingPki.localDecryptionKeyPairs().size)
+        assertNull(graceBackend.fetchPublicKey("uid-legacy")!!.previousSigningPublicKey)
+
+        // Destructive key reset replaces local + remote keys, clears grace keys immediately, and invokes callback
         assertTrue(pkiDevice1.resetKeys().isSuccess)
         assertEquals(1, resetCallbackCount.get())
         val rotatedAgreement = pkiDevice1.localAgreementKeyPair()!!
@@ -299,6 +406,7 @@ class CloudSyncAndFlushTest {
         assertNotEquals(initialAgreement, rotatedAgreement)
         assertNotEquals(initialSigning, rotatedSigning)
         assertArrayEquals(rotatedAgreement.publicKey, remoteBackend.fetchPublicKey("uid-alice")!!.agreementPublicKey)
+        assertNull(remoteBackend.fetchPublicKey("uid-alice")!!.previousSigningPublicKey)
     }
 
     @Test
@@ -491,8 +599,10 @@ class CloudSyncAndFlushTest {
             val photo = File(tap.filePath)
             val receivedBytes = photo.readBytes()
             assertEquals(listOf(photo), photo.parentFile!!.listFiles()!!.toList())
-            assertEquals(aliceUid, tap.senderUid)
-            assertEquals(group.id, tap.groupId)
+            // Internal Firebase UIDs and group UUIDs are never embedded inside photo EXIF bytes.
+            assertNull(tap.senderUid)
+            assertNull(tap.groupId)
+            assertEquals("Alice", tap.metadata.senderName)
             assertEquals(37.75, tap.metadata.latitude)
             assertEquals(-122.5, tap.metadata.longitude)
             assertEquals("San Francisco", tap.metadata.placeName)
@@ -1083,6 +1193,45 @@ class CloudSyncAndFlushTest {
     }
 
     @Test
+    fun demoInvitesWaitForAnExplicitTapAndRemainUnusedAfterLogout() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val auth = GoogleAuthRepository(dataStore = createDataStore(scope), scope = scope)
+            val demo = auth.signInDemoOffline("Demo").getOrThrow()
+            val groups = CloudGroupRepository(
+                dataStore = createDataStore(scope),
+                rootDir = tempFolder.newFolder(),
+                authRepository = auth,
+                scope = scope,
+            )
+            val link = InviteLinkParser.buildInviteUrl("OnlyOnce123")
+            groups.registerLocalInvite(FlashGroup("test-group", "Friends", "owner", isOwned = false, shareUrl = link))
+
+            groups.enqueuePendingInvite(link)
+            val inbox = groups.invitationInbox
+            assertFalse(inbox.hasOpenedInvite.value)
+            assertEquals(listOf(link), inbox.pendingUrls.value)
+            assertEquals(demo.uid, auth.currentUidOrNull())
+
+            assertTrue(inbox.enqueue(link, opened = true))
+            assertTrue(inbox.hasOpenedInvite.value)
+            assertEquals(0, groups.processPendingInvites())
+            assertTrue(groups.acceptInvitation(link).exceptionOrNull() is CloudSyncError.PermissionDenied)
+            assertTrue(groups.groups.value.isEmpty())
+            assertEquals(demo.uid, auth.currentUidOrNull())
+
+            auth.signOut()
+            auth.updateCachedUser(demo.copy(displayName = "Late profile save"))
+            assertEquals(AuthState.SignedOut, auth.authState.value)
+            assertEquals(AuthState.SignedOut, auth.refreshSession())
+            assertEquals(0, groups.processPendingInvites())
+            assertEquals(listOf(link), inbox.pendingUrls.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun directGroupInviteCreationRotationAndAcceptanceWorksWithoutHttpServer() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
@@ -1114,6 +1263,7 @@ class CloudSyncAndFlushTest {
                 iconPngBytes = null,
             ).getOrThrow()
 
+            assertNull(created.shareUrl)
             val initialUrl = aliceGroups.ensureShareUrl(created.id).getOrThrow()
             assertEquals(initialUrl, aliceGroups.invitationUrl(created.id).getOrThrow())
             val initialToken = InviteLinkParser.parseInviteToken(initialUrl)
@@ -1356,6 +1506,223 @@ class CloudSyncAndFlushTest {
             assertFalse(avatarFile.exists())
         } finally {
             container.close()
+        }
+    }
+
+    @Test
+    fun gracefulAutoRotationPreservesInFlightMessagesAcrossBothKeyRotations() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val sharedPkiBackend = InMemoryRemotePkiStoreBackend()
+            val sharedMessageBackend = InMemoryMessageStoreBackend()
+            val aliceDir = tempFolder.newFolder("grace-alice")
+            val bobDir = tempFolder.newFolder("grace-bob")
+
+            val aliceAuth = GoogleAuthRepository(createDataStore(scope), ioDispatcher = Dispatchers.IO, scope = scope)
+            val bobAuth = GoogleAuthRepository(createDataStore(scope), ioDispatcher = Dispatchers.IO, scope = scope)
+            aliceAuth.signInDemoOffline("Alice").getOrThrow()
+            val aliceUid = aliceAuth.currentUidOrNull()!!
+            bobAuth.signInWithGoogle("token-bob-grace", "Bob", "bob@flashpaper.app", null).getOrThrow()
+            val bobUid = bobAuth.currentUidOrNull()!!
+
+            // Seed legacy v1 keys on BOTH Alice and Bob BEFORE upgrading to v2.
+            val aliceStore = InMemorySecretKeyStore()
+            val bobStore = InMemorySecretKeyStore()
+            val aliceOldAgreement = PublicKeyCryptography.generateAgreementKeyPair()
+            val aliceOldSigning = PublicKeyCryptography.generateSigningKeyPair()
+            val bobOldAgreement = PublicKeyCryptography.generateAgreementKeyPair()
+            val bobOldSigning = PublicKeyCryptography.generateSigningKeyPair()
+            aliceStore.storeAgreementKeyPair(aliceOldAgreement)
+            aliceStore.storeSigningKeyPair(aliceOldSigning)
+            bobStore.storeAgreementKeyPair(bobOldAgreement)
+            bobStore.storeSigningKeyPair(bobOldSigning)
+            sharedPkiBackend.savePublicKey(
+                RemotePublicKeyRecord(
+                    documentId = CloudSchema.publicKeyDocumentId(aliceUid),
+                    ownerUid = aliceUid,
+                    creatorUid = aliceUid,
+                    agreementPublicKey = aliceOldAgreement.publicKey,
+                    signingPublicKey = aliceOldSigning.publicKey,
+                    videoEnvelopeVersion = 1,
+                    updatedAtEpochMs = 1_000L,
+                    cryptoVersion = 1,
+                ),
+            )
+            sharedPkiBackend.savePublicKey(
+                RemotePublicKeyRecord(
+                    documentId = CloudSchema.publicKeyDocumentId(bobUid),
+                    ownerUid = bobUid,
+                    creatorUid = bobUid,
+                    agreementPublicKey = bobOldAgreement.publicKey,
+                    signingPublicKey = bobOldSigning.publicKey,
+                    videoEnvelopeVersion = 1,
+                    updatedAtEpochMs = 1_000L,
+                    cryptoVersion = 1,
+                ),
+            )
+
+            // Simulate an in-flight v1 photo encrypted by old Alice to old Bob (no AAD, old keys).
+            val sourcePhoto = File(aliceDir, "in_flight.jpg")
+            val jpegBytes = createJpeg(sourcePhoto)
+            val legacySealed = PublicKeyCryptography().encrypt(
+                plaintext = jpegBytes,
+                recipientAgreementPublicKey = bobOldAgreement.publicKey,
+                senderSigningPrivateKey = aliceOldSigning.privateKey,
+                additionalData = null,
+            )
+            sharedMessageBackend.uploadEncryptedMessages(
+                listOf(
+                    RemoteEncryptedMessage(
+                        recordId = "LEGACY-INFLIGHT-1",
+                        groupId = "grp-grace",
+                        scope = CloudDatabaseScope.SHARED,
+                        senderUid = aliceUid,
+                        recipientUid = bobUid,
+                        mediaType = CaptureMediaType.PHOTO,
+                        notificationTitle = "",
+                        senderSigningPublicKey = aliceOldSigning.publicKey,
+                        ephemeralPublicKey = legacySealed.ephemeralPublicKey,
+                        ciphertext = legacySealed.ciphertext,
+                        signature = legacySealed.signature,
+                        createdAtEpochMs = 2_000L,
+                    ),
+                ),
+            )
+
+            // Now BOTH Alice and Bob upgrade and auto-rotate to v2 keys BEFORE Bob reads the in-flight message!
+            val alicePki = CloudPkiRepository(aliceStore, { aliceUid }, remoteBackendOverride = sharedPkiBackend)
+            val bobPki = CloudPkiRepository(bobStore, { bobUid }, remoteBackendOverride = sharedPkiBackend)
+            alicePki.ensureKeysBootstrapped().getOrThrow()
+            bobPki.ensureKeysBootstrapped().getOrThrow()
+            assertNotEquals(aliceOldSigning, alicePki.localSigningKeyPair())
+            assertNotEquals(bobOldAgreement, bobPki.localAgreementKeyPair())
+
+            val group = FlashGroup(
+                id = "grp-grace",
+                name = "Grace Crew",
+                ownerUid = aliceUid,
+                isOwned = false,
+                members = listOf(
+                    GroupMember(uid = aliceUid, displayName = "Alice", isOwner = true, isAccepted = true),
+                    GroupMember(uid = bobUid, displayName = "Bob", isOwner = false, isAccepted = true),
+                ),
+            )
+            val bobMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = bobDir,
+                authRepository = bobAuth,
+                pkiRepository = bobPki,
+                groupsProvider = { listOf(group) },
+                remoteBackendOverride = sharedMessageBackend,
+                scope = scope,
+            )
+
+            // Bob decrypts Alice's in-flight v1 photo seamlessly via previousSigning + archived legacy encryption key!
+            val taps = bobMessages.syncInbox().getOrThrow()
+            assertEquals(1, taps.size)
+            assertArrayEquals(jpegBytes, File(taps[0].filePath).readBytes())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun v2SenderUnboundMessageEncryptedBeforeRecipientUpgradeDecryptsDuringRollingGrace() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val sharedPkiBackend = InMemoryRemotePkiStoreBackend()
+            val sharedMessageBackend = InMemoryMessageStoreBackend()
+            val aliceDir = tempFolder.newFolder("v2grace-alice")
+            val bobDir = tempFolder.newFolder("v2grace-bob")
+
+            val aliceAuth = GoogleAuthRepository(createDataStore(scope), ioDispatcher = Dispatchers.IO, scope = scope)
+            val bobAuth = GoogleAuthRepository(createDataStore(scope), ioDispatcher = Dispatchers.IO, scope = scope)
+            aliceAuth.signInDemoOffline("Alice").getOrThrow()
+            val aliceUid = aliceAuth.currentUidOrNull()!!
+            bobAuth.signInWithGoogle("token-bob-v2grace", "Bob", "bob@flashpaper.app", null).getOrThrow()
+            val bobUid = bobAuth.currentUidOrNull()!!
+
+            // Alice is already on v2 keys, while Bob is still on v1 (cryptoVersion = 1).
+            val alicePki = CloudPkiRepository(InMemorySecretKeyStore(), { aliceUid }, remoteBackendOverride = sharedPkiBackend)
+            alicePki.ensureKeysBootstrapped().getOrThrow()
+            val aliceSigning = alicePki.localSigningKeyPair()!!
+
+            val bobStore = InMemorySecretKeyStore()
+            val bobOldAgreement = PublicKeyCryptography.generateAgreementKeyPair()
+            val bobOldSigning = PublicKeyCryptography.generateSigningKeyPair()
+            bobStore.storeAgreementKeyPair(bobOldAgreement)
+            bobStore.storeSigningKeyPair(bobOldSigning)
+            sharedPkiBackend.savePublicKey(
+                RemotePublicKeyRecord(
+                    documentId = CloudSchema.publicKeyDocumentId(bobUid),
+                    ownerUid = bobUid,
+                    creatorUid = bobUid,
+                    agreementPublicKey = bobOldAgreement.publicKey,
+                    signingPublicKey = bobOldSigning.publicKey,
+                    videoEnvelopeVersion = 1,
+                    updatedAtEpochMs = 1_000L,
+                    cryptoVersion = 1,
+                ),
+            )
+
+            // v2 Alice encrypts an unbound (no AAD) message to v1 Bob using Alice's current v2 signing key.
+            val sourcePhoto = File(aliceDir, "v2_to_v1.jpg")
+            val jpegBytes = createJpeg(sourcePhoto)
+            val sealed = PublicKeyCryptography().encrypt(
+                plaintext = jpegBytes,
+                recipientAgreementPublicKey = bobOldAgreement.publicKey,
+                senderSigningPrivateKey = aliceSigning.privateKey,
+                additionalData = null,
+            )
+            sharedMessageBackend.uploadEncryptedMessages(
+                listOf(
+                    RemoteEncryptedMessage(
+                        recordId = "V2-TO-V1-BEFORE-UPGRADE",
+                        groupId = "grp-v2grace",
+                        scope = CloudDatabaseScope.SHARED,
+                        senderUid = aliceUid,
+                        recipientUid = bobUid,
+                        mediaType = CaptureMediaType.PHOTO,
+                        notificationTitle = "",
+                        senderSigningPublicKey = aliceSigning.publicKey,
+                        ephemeralPublicKey = sealed.ephemeralPublicKey,
+                        ciphertext = sealed.ciphertext,
+                        signature = sealed.signature,
+                        createdAtEpochMs = 2_000L,
+                    ),
+                ),
+            )
+
+            // Bob now upgrades to v2 BEFORE reading Alice's message.
+            val bobPki = CloudPkiRepository(bobStore, { bobUid }, remoteBackendOverride = sharedPkiBackend)
+            bobPki.ensureKeysBootstrapped().getOrThrow()
+            assertTrue(bobPki.isWithinRollingUpgradeGrace())
+
+            val group = FlashGroup(
+                id = "grp-v2grace",
+                name = "Rolling Grace Crew",
+                ownerUid = aliceUid,
+                isOwned = false,
+                members = listOf(
+                    GroupMember(uid = aliceUid, displayName = "Alice", isOwner = true, isAccepted = true),
+                    GroupMember(uid = bobUid, displayName = "Bob", isOwner = false, isAccepted = true),
+                ),
+            )
+            val bobMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = bobDir,
+                authRepository = bobAuth,
+                pkiRepository = bobPki,
+                groupsProvider = { listOf(group) },
+                remoteBackendOverride = sharedMessageBackend,
+                scope = scope,
+            )
+
+            val taps = bobMessages.syncInbox().getOrThrow()
+            assertEquals(1, taps.size)
+            assertArrayEquals(jpegBytes, File(taps[0].filePath).readBytes())
+        } finally {
+            scope.cancel()
         }
     }
 }

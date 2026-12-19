@@ -106,7 +106,6 @@ data class MusicPanelUiState(
     val isDeviceRestricted: Boolean = false,
     val artworkBitmap: Bitmap? = null,
     val errorMessage: String? = null,
-    val isPinnedLink: Boolean = false,
     val playbackPositionFlow: StateFlow<Long>? = null,
 )
 
@@ -114,9 +113,7 @@ data class MusicPanelUiState(
  * Central coordinator implementing Apple's `MusicProvider.swift`, `MusicPlaybackView.swift`,
  * and `SpotifyMusicView.swift` state machines on Android:
  * - Automatic / YouTube Music / Spotify provider resolution with sticky selection while synced
- * - Frozen attachment & pinned-link precedence over live Now Playing updates
- * - Public oEmbed & Spotify Web API enrichment without overwriting unpinned/replaced selections
- * - 5-second rewind clamping, live scrubbing, and local staging for unplayed pinned Spotify songs
+ * - Share Now Playing when sync is on, with live scrubbing and 5-second rewind
  * - Strict preview ownership so [onRecordingFinished] pauses ONLY previews started/scrubbed by Flashpaper
  */
 class MusicProviderCoordinator(
@@ -152,7 +149,6 @@ class MusicProviderCoordinator(
 
     private var activeProvider: MusicProviderType = MusicProviderType.YOUTUBE_MUSIC
     private var attachedTrack: MusicTrack? = null
-    private var isPinnedLink: Boolean = false
     private var syncEnabled: Boolean = false
     private var errorMessage: String? = null
     private var isCheckingPlayback: Boolean = false
@@ -160,10 +156,9 @@ class MusicProviderCoordinator(
     private var latestSpotifyPlayback: SpotifyPlayback? = null
     private var latestSpotifyCanSeek: Boolean = true
     private var latestSpotifyUpdateElapsedMs: Long = 0L
-    private var stagedPinnedPositionMs: Long = 0L
+    private var stagedPositionMs: Long = 0L
 
     private var activeAppRemote: SpotifyAppRemoteBridge? = null
-    private var linkLookupJob: Job? = null
     private var tickerJob: Job? = null
     private var webPollJob: Job? = null
     private var panelVisible: Boolean = false
@@ -171,7 +166,6 @@ class MusicProviderCoordinator(
     val syncsYouTubeMusic: Boolean
         get() = syncEnabled &&
             activeProvider == MusicProviderType.YOUTUBE_MUSIC &&
-            !isPinnedLink &&
             preferenceStore.preference.value != MusicProviderType.SPOTIFY &&
             youtubeMusicController.nowPlaying.value.hasActiveSession
 
@@ -327,11 +321,7 @@ class MusicProviderCoordinator(
             syncEnabled = true
             attachedTrack = visibleTrack
         } else {
-            if (isPinnedLink) {
-                unpinSongInternal(keepSharing = false)
-            } else {
-                clearAttachmentInternal()
-            }
+            clearAttachmentInternal()
         }
         publishState()
     }
@@ -345,152 +335,9 @@ class MusicProviderCoordinator(
         publishState()
     }
 
-    /**
-     * Parses a pasted song link, immediately attaches the canonical track placeholder so closing
-     * the editor immediately still preserves the canonical link, and asynchronously enriches
-     * title/artist/artwork/duration via oEmbed or Spotify Web API.
-     */
-    suspend fun pinSongLink(rawLink: String): Result<MusicTrack> {
-        val pref = preferenceStore.preference.value
-        val spotifyId = SpotifyTrackId.fromLink(rawLink)
-        val youtubeId = YouTubeMusicTrackId.fromLink(rawLink)
-
-        val chosenProvider: MusicProviderType? = when {
-            pref == MusicProviderType.SPOTIFY -> if (spotifyId != null) MusicProviderType.SPOTIFY else null
-            pref == MusicProviderType.YOUTUBE_MUSIC -> if (youtubeId != null) MusicProviderType.YOUTUBE_MUSIC else null
-            spotifyId != null -> MusicProviderType.SPOTIFY
-            youtubeId != null -> MusicProviderType.YOUTUBE_MUSIC
-            else -> null
-        }
-
-        if (chosenProvider == null) {
-            val err: Throwable = if (activeProvider == MusicProviderType.SPOTIFY || pref == MusicProviderType.SPOTIFY) {
-                SpotifyError.InvalidLink
-            } else {
-                YouTubeMusicError.InvalidLink
-            }
-            errorMessage = err.message
-            haptics?.play(HapticCue.WARNING)
-            publishState()
-            return Result.failure(err)
-        }
-
-        linkLookupJob?.cancel()
-        linkLookupJob = null
-        errorMessage = null
-        stagedPinnedPositionMs = 0L
-        activeProvider = chosenProvider
-
-        if (chosenProvider == MusicProviderType.SPOTIFY && spotifyId != null) {
-            val liveMatch = latestSpotifyPlayback?.track?.takeIf { it.id == spotifyId }
-            if (liveMatch != null) {
-                val liveTrack = liveMatch.toMusicTrack(
-                    positionMs = latestSpotifyPlayback?.progressMs ?: 0L,
-                    isPinnedLink = true,
-                )
-                attachedTrack = liveTrack
-                isPinnedLink = true
-                syncEnabled = true
-                haptics?.play(HapticCue.SELECTION)
-                publishState()
-                return Result.success(liveTrack)
-            }
-
-            val placeholder = MusicTrack(
-                title = "Spotify track",
-                artist = "",
-                album = null,
-                artworkUrl = null,
-                externalUrl = spotifyId.url,
-                provider = MusicProviderType.SPOTIFY,
-                durationMs = 0L,
-                positionMs = 0L,
-                isPinnedLink = true,
-            )
-            attachedTrack = placeholder
-            isPinnedLink = true
-            syncEnabled = true
-            haptics?.play(HapticCue.SELECTION)
-            publishState()
-
-            val enriched = try {
-                spotifyClient.preview(spotifyId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                null
-            }
-            if (enriched != null && isPinnedLink && attachedTrack?.externalUrl == spotifyId.url) {
-                val enrichedTrack = enriched.toMusicTrack(
-                    positionMs = stagedPinnedPositionMs,
-                    isPinnedLink = true,
-                )
-                attachedTrack = enrichedTrack
-                publishState()
-                return Result.success(enrichedTrack)
-            }
-            return Result.success(attachedTrack ?: placeholder)
-        }
-
-        val ytId = youtubeId!!
-        val liveYtm = youtubeMusicController.nowPlaying.value.track
-            ?.takeIf { it.externalUrl == ytId.url }
-        if (liveYtm != null) {
-            val pinned = liveYtm.copy(isPinnedLink = true)
-            attachedTrack = pinned
-            isPinnedLink = true
-            syncEnabled = true
-            haptics?.play(HapticCue.SELECTION)
-            publishState()
-            return Result.success(pinned)
-        }
-
-        val placeholder = MusicTrack(
-            title = "YouTube Music track",
-            artist = "",
-            album = null,
-            artworkUrl = null,
-            externalUrl = ytId.url,
-            provider = MusicProviderType.YOUTUBE_MUSIC,
-            durationMs = 0L,
-            positionMs = 0L,
-            isPinnedLink = true,
-        )
-        attachedTrack = placeholder
-        isPinnedLink = true
-        syncEnabled = true
-        haptics?.play(HapticCue.SELECTION)
-        publishState()
-
-        val enriched = youtubeMusicController.fetchOEmbedTrack(ytId.url).getOrNull()
-        if (enriched != null && isPinnedLink && attachedTrack?.externalUrl == ytId.url) {
-            val enrichedTrack = enriched.copy(isPinnedLink = true)
-            attachedTrack = enrichedTrack
-            publishState()
-            return Result.success(enrichedTrack)
-        }
-        return Result.success(attachedTrack ?: placeholder)
-    }
-
-    /**
-     * Non-suspending helper launching [pinSongLink] on the coordinator's scope (for UI callbacks).
-     */
-    fun pinSongLinkAsync(rawLink: String) {
-        linkLookupJob?.cancel()
-        linkLookupJob = scope.launch {
-            pinSongLink(rawLink)
-        }
-    }
-
-    /**
-     * Switches back from a pinned pasted song to live Now Playing, or refreshes Now Playing.
-     */
     fun useNowPlaying() {
         haptics?.play(HapticCue.SELECTION)
         errorMessage = null
-        if (isPinnedLink) {
-            unpinSongInternal(keepSharing = true)
-        }
         if (activeProvider == MusicProviderType.SPOTIFY) {
             val remote = activeAppRemote
             if (remote != null) {
@@ -545,7 +392,7 @@ class MusicProviderCoordinator(
             } else {
                 spotifyClient.beginPreview(spotifyId, live?.device?.id)
                 val command = if (!liveMatchesTrack) {
-                    SpotifyCommand.Start(spotifyId, positionMs = stagedPinnedPositionMs)
+                    SpotifyCommand.Start(spotifyId, positionMs = stagedPositionMs)
                 } else {
                     SpotifyCommand.Play
                 }
@@ -595,12 +442,12 @@ class MusicProviderCoordinator(
 
         haptics?.play(HapticCue.SELECTION)
         if (!liveMatchesTrack) {
-            // Stage start position locally for pinned track without moving another song's playhead.
+            // Keep a frozen selection from seeking a different live track.
             val maxStart = if (duration > 1L) duration - 1L else duration
-            stagedPinnedPositionMs = clamped.coerceIn(0L, maxStart.coerceAtLeast(0L))
-            attachedTrack = attachedTrack?.copy(positionMs = stagedPinnedPositionMs)
+            stagedPositionMs = clamped.coerceIn(0L, maxStart.coerceAtLeast(0L))
+            attachedTrack = attachedTrack?.copy(positionMs = stagedPositionMs)
             publishState()
-            return stagedPinnedPositionMs
+            return stagedPositionMs
         }
 
         if (live?.isPlaying == true) {
@@ -621,6 +468,27 @@ class MusicProviderCoordinator(
         }
     }
 
+    // Closing the keyboard detaches the media controller. Recheck the session
+    // before playing so an unrelated song never starts on a group hold.
+    fun onRecordingStarted(selected: MusicTrack?) {
+        if (selected?.provider != MusicProviderType.YOUTUBE_MUSIC || !syncsYouTubeMusic) return
+        try {
+            youtubeMusicController.refreshNowPlaying()
+            val live = youtubeMusicController.nowPlaying.value
+            val track = live.track ?: return
+            if (track.externalUrl != selected.externalUrl || track.title != selected.title ||
+                track.artist != selected.artist || !live.hasActiveSession
+            ) {
+                youtubeMusicController.releasePreviewOwnership()
+                return
+            }
+            if (live.canResume && !live.isPlaying) youtubeMusicController.play()
+        } catch (_: SecurityException) {
+            // Losing music access must not interrupt the camera.
+            youtubeMusicController.releasePreviewOwnership()
+        }
+    }
+
     /**
      * Invoked when camera video recording finishes or the camera surface tears down.
      * ONLY pauses playback if Flashpaper started or scrubbed the preview; unrelated background
@@ -628,6 +496,7 @@ class MusicProviderCoordinator(
      */
     suspend fun onRecordingFinished() {
         youtubeMusicController.finishPreview()
+        if (!panelVisible) youtubeMusicController.stopObserving()
         spotifyClient.finishPreview()
         publishState()
     }
@@ -643,16 +512,9 @@ class MusicProviderCoordinator(
         spotifyClient.observePreview(playback)
 
         if (attachedTrack?.provider == MusicProviderType.SPOTIFY) {
-            val attachedId = SpotifyTrackId.fromLink(attachedTrack?.externalUrl)
-            if (isPinnedLink && attachedId != song?.id) {
-                // Pasted link stays pinned even while Now Playing changes in the background.
-                publishState()
-                return
-            }
             if (song != null) {
                 attachedTrack = song.toMusicTrack(
                     positionMs = playback.progressMs ?: 0L,
-                    isPinnedLink = isPinnedLink,
                 )
             } else {
                 clearAttachmentInternal()
@@ -713,22 +575,8 @@ class MusicProviderCoordinator(
     // --- Internal helpers ---
 
     private fun handleYouTubeMusicUpdate(nowPlaying: YouTubeMusicNowPlaying) {
-        if (activeProvider == MusicProviderType.YOUTUBE_MUSIC) {
-            val liveTrack = nowPlaying.track
-            if (attachedTrack?.provider == MusicProviderType.YOUTUBE_MUSIC) {
-                if (isPinnedLink && attachedTrack?.externalUrl != liveTrack?.externalUrl) {
-                    // Keep pinned YouTube Music link intact.
-                    publishState()
-                    return
-                }
-                if (liveTrack != null) {
-                    attachedTrack = liveTrack.copy(isPinnedLink = isPinnedLink)
-                } else if (!isPinnedLink) {
-                    attachedTrack = null
-                }
-            } else if (syncEnabled && !isPinnedLink && liveTrack != null) {
-                attachedTrack = liveTrack
-            }
+        if (activeProvider == MusicProviderType.YOUTUBE_MUSIC && syncEnabled) {
+            attachedTrack = nowPlaying.track
         }
         if (preferenceStore.preference.value == MusicProviderType.AUTOMATIC && !syncEnabled) {
             activeProvider = computeCurrentProvider()
@@ -809,47 +657,18 @@ class MusicProviderCoordinator(
         spotifyClient.sendCommand(command, deviceId = latestSpotifyPlayback?.device?.id)
     }
 
-    private fun unpinSongInternal(keepSharing: Boolean) {
-        linkLookupJob?.cancel()
-        linkLookupJob = null
-        isPinnedLink = false
-        stagedPinnedPositionMs = 0L
-
-        val liveTrack: MusicTrack? = when (activeProvider) {
-            MusicProviderType.SPOTIFY -> latestSpotifyPlayback?.track?.toMusicTrack(
-                positionMs = latestSpotifyPlayback?.progressMs ?: 0L,
-                isPinnedLink = false,
-            )
-            else -> youtubeMusicController.nowPlaying.value.track
-        }
-        if (keepSharing && liveTrack != null) {
-            attachedTrack = liveTrack
-            syncEnabled = true
-        } else {
-            attachedTrack = null
-            syncEnabled = false
-        }
-    }
-
     private fun clearAttachmentInternal() {
-        linkLookupJob?.cancel()
-        linkLookupJob = null
         attachedTrack = null
-        isPinnedLink = false
         syncEnabled = false
-        stagedPinnedPositionMs = 0L
+        stagedPositionMs = 0L
         errorMessage = null
     }
 
     private fun currentVisibleTrack(): MusicTrack? {
-        if (isPinnedLink && attachedTrack != null) {
-            return attachedTrack
-        }
         return when (activeProvider) {
             MusicProviderType.SPOTIFY -> {
                 latestSpotifyPlayback?.track?.toMusicTrack(
                     positionMs = currentSpotifyPositionMs(),
-                    isPinnedLink = false,
                 ) ?: attachedTrack?.takeIf { it.provider == MusicProviderType.SPOTIFY }
             }
             else -> {
@@ -871,7 +690,6 @@ class MusicProviderCoordinator(
 
     private fun currentPositionMs(): Long {
         if (activeProvider == MusicProviderType.YOUTUBE_MUSIC) {
-            if (isPinnedLink) return 0L
             return youtubeMusicController.nowPlaying.value.extrapolatedPositionMs(elapsedRealtimeMs())
         }
         val visible = currentVisibleTrack() ?: return 0L
@@ -879,11 +697,11 @@ class MusicProviderCoordinator(
         if (visibleId != null && latestSpotifyPlayback?.track?.id == visibleId) {
             return currentSpotifyPositionMs()
         }
-        return stagedPinnedPositionMs
+        return stagedPositionMs
     }
 
     private fun currentSpotifyPositionMs(): Long {
-        val live = latestSpotifyPlayback ?: return stagedPinnedPositionMs
+        val live = latestSpotifyPlayback ?: return stagedPositionMs
         val duration = live.track?.durationMs ?: 0L
         return YouTubeMusicNowPlaying.computeLivePositionMs(
             basePositionMs = live.progressMs ?: 0L,
@@ -941,7 +759,7 @@ class MusicProviderCoordinator(
             artworkBitmap = null
         } else {
             isRestricted = false
-            hasLiveSession = !isPinnedLink && ytm.hasActiveSession && ytm.track != null
+            hasLiveSession = ytm.hasActiveSession && ytm.track != null
             isPlaying = hasLiveSession && ytm.isPlaying
             canSeek = hasLiveSession && ytm.canSeek && duration > 0L
             artworkBitmap = if (hasLiveSession) ytm.artworkBitmap else null
@@ -976,7 +794,6 @@ class MusicProviderCoordinator(
             isDeviceRestricted = isRestricted,
             artworkBitmap = artworkBitmap,
             errorMessage = errorMessage,
-            isPinnedLink = isPinnedLink,
             playbackPositionFlow = playbackPositionMs,
         )
     }

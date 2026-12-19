@@ -3,10 +3,10 @@
 
 import Combine
 import CoreMedia
-import MediaPlayer
 import UIKit
 
 final class RecordProgressView: RecordingMeter {
+    var musicStartHostTime: CMTime?
     private var pressedAt: CMTime?
     private var endingCue: Task<Void, Never>?
 
@@ -29,8 +29,8 @@ final class RecordProgressView: RecordingMeter {
                     self.pressedAt = time
                 case .captureVideoStart:
                     let now = CMClock.hostTimeClock.time
-                    let syncsMusic = MusicProvider.syncsAppleMusic && MPMusicPlayerController.systemMusicPlayer.nowPlayingItem?.exportableMusicURL != nil
-                    let anchor = syncsMusic ? now : (self.pressedAt ?? now)
+                    let anchor = self.musicStartHostTime ?? self.pressedAt ?? now
+                    self.musicStartHostTime = nil
                     let deadline = anchor + MovieRecording.maximumDuration
                     let remaining = max(0, (deadline - now).seconds)
                     self.endingCue?.cancel()

@@ -321,7 +321,21 @@ class CameraZoomAndTimelineTest {
     }
 
     @Test
-    fun flipGapTimelineAlignerCutsFlipGapsTracksSegmentsAndSyncsAudio() {
+    fun musicDropsSmoothlyDuringSpeechAndRecoversAfterShortPauses() {
+        val quiet = List(10) { 0.005f }
+        val speech = List(10) { 0.20f }
+        val gains = MusicDucking.envelope(quiet + speech + quiet + quiet)
+        assertEquals(MusicDucking.IDLE, gains.first(), 0.001f)
+        assertTrue(gains[10] < gains[9] && gains[10] > gains[11])
+        assertEquals(MusicDucking.DUCKED, gains[19], 0.001f)
+        assertEquals(gains[19], gains[23], 0.001f)
+        assertTrue(gains[24] > gains[23] && gains[24] < gains[25])
+        assertEquals(MusicDucking.IDLE, gains.last(), 0.006f)
+        assertTrue(gains.all { it in MusicDucking.DUCKED..MusicDucking.IDLE })
+    }
+
+    @Test
+    fun lensSwitchKeepsAudioSamplesAndSongClockContinuous() {
         val aligner = FlipGapTimelineAligner()
         val frameStepUs = 33_333L
         val t0 = 1_000_000L
@@ -340,12 +354,8 @@ class CameraZoomAndTimelineTest {
                 acceptedVideos += 1
                 flushedAudioOutputs.addAll(accepted.flushedAudio)
 
-                if (index == 15) {
-                    // Gap between frame 7 end (8 * step) and frame 15 start (15 * step) = 7 * step = 233_331us.
-                    assertEquals(7 * frameStepUs, accepted.cutGapUs)
-                    // Output timestamp shifts earlier to seamlessly meet frame 7 end.
-                    assertEquals(t0 + 8 * frameStepUs, accepted.outputPresentationTimeUs)
-                }
+                assertEquals(0L, accepted.cutGapUs)
+                assertEquals(ts, accepted.outputPresentationTimeUs)
             }
             flushedAudioOutputs.addAll(aligner.onAudioSample(ts, payloadId = index.toLong()))
         }
@@ -353,26 +363,10 @@ class CameraZoomAndTimelineTest {
         assertEquals(17, acceptedVideos)
         val validation = aligner.validateForFinish(hasAudioTrack = true)
         assertEquals(FinishValidationStatus.VALID, validation.status)
-        assertEquals(17 * frameStepUs, validation.outputDurationUs)
-        assertEquals(2, validation.segments.size)
-
-        // Segment 0: 0..8 frames
-        assertEquals(0L, validation.segments[0].outputStartUs)
-        assertEquals(0L, validation.segments[0].sourceOffsetUs)
-        assertEquals(8 * frameStepUs, validation.segments[0].durationUs)
-
-        // Segment 1: continues immediately in output time, jumps +7 frames in source/song clock!
-        assertEquals(8 * frameStepUs, validation.segments[1].outputStartUs)
-        assertEquals(15 * frameStepUs, validation.segments[1].sourceOffsetUs)
-        assertEquals(9 * frameStepUs, validation.segments[1].durationUs)
-
-        // Audio inside the camera-flip gap (8..14) must have been discarded, never causing A/V drift.
-        val flushedIds = flushedAudioOutputs.map { it.payloadId }
-        for (gapId in 8L..14L) {
-            assertFalse("Audio sample $gapId inside flip gap should be cut", gapId in flushedIds)
-        }
-        assertTrue(0L in flushedIds)
-        assertTrue(15L in flushedIds)
+        assertEquals(24 * frameStepUs, validation.outputDurationUs)
+        assertEquals(listOf(RecordedTimelineSegment(0, 0, 24 * frameStepUs)), validation.segments)
+        assertEquals((0L..23L).toList(), flushedAudioOutputs.map { it.payloadId })
+        assertTrue(flushedAudioOutputs.all { it.sourcePresentationTimeUs == it.outputPresentationTimeUs })
         // Output audio timestamps remain strictly monotonic.
         for (i in 1 until flushedAudioOutputs.size) {
             assertTrue(flushedAudioOutputs[i].outputPresentationTimeUs > flushedAudioOutputs[i - 1].outputPresentationTimeUs)
@@ -390,7 +384,7 @@ class CameraZoomAndTimelineTest {
         assertEquals(FinishValidationStatus.NO_AUDIO, noAudioAligner.validateForFinish(hasAudioTrack = true).status)
         assertEquals(FinishValidationStatus.VALID, noAudioAligner.validateForFinish(hasAudioTrack = false).status)
 
-        // Releasing during a flip gap trims cleanly at pre-gap video end (8 frames).
+        // Releasing during a flip keeps audio through finger-up.
         val releaseInGap = FlipGapTimelineAligner()
         val step = 33_333L
         releaseInGap.begin(0L)
@@ -402,7 +396,7 @@ class CameraZoomAndTimelineTest {
         releaseInGap.release(11 * step)
         val result = releaseInGap.validateForFinish(hasAudioTrack = true)
         assertEquals(FinishValidationStatus.VALID, result.status)
-        assertEquals(8 * step, result.outputDurationUs)
+        assertEquals(11 * step, result.outputDurationUs)
         assertEquals(1, result.segments.size)
     }
 

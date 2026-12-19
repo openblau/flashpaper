@@ -23,6 +23,8 @@ object KeyStoreAliases {
     const val PUBLIC_ENCRYPTION_KEY: String = "public_encryption_key"
     const val PRIVATE_SIGNING_KEY: String = "private_signing_key"
     const val PUBLIC_SIGNING_KEY: String = "public_signing_key"
+    const val LEGACY_PRIVATE_ENCRYPTION_KEY: String = "legacy_private_encryption_key"
+    const val PKI_KEY_METADATA: String = "pki_key_metadata"
     const val ROUND_TRIP_TEST_KEY: String = "app.flashpaper.genericpassword.test"
     const val SPOTIFY_REFRESH_TOKEN_PREFIX: String = "com.joeblau.flashpaper.spotify.refresh."
 

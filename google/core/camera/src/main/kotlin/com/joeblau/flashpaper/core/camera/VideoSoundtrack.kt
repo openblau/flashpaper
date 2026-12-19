@@ -7,8 +7,6 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
-import androidx.media3.common.audio.ChannelMixingAudioProcessor
-import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
@@ -50,7 +48,7 @@ data class VideoSoundtrack(
     }
 
     @OptIn(UnstableApi::class)
-    internal fun mixWith(camera: EditedMediaItem, movieDurationMs: Long): Composition {
+    internal fun mixWith(camera: EditedMediaItem, movieDurationMs: Long, gains: FloatArray): Composition {
         require(movieDurationMs > 0)
         val clip = MediaItem.ClippingConfiguration.Builder()
             .setStartPositionMs(startMs)
@@ -59,19 +57,11 @@ data class VideoSoundtrack(
         val source = MediaItem.Builder().setUri(uri).setClippingConfiguration(clip).build()
         val song = EditedMediaItem.Builder(source)
             .setRemoveVideo(true)
-            .setEffects(Effects(listOf(halfVolume()), emptyList()))
+            .setEffects(Effects(listOf(SoundtrackGain(gains)), emptyList()))
             .build()
         return Composition.Builder(
             EditedMediaItemSequence.Builder(camera).build(),
             EditedMediaItemSequence.Builder(song).build(),
         ).build()
-    }
-}
-
-// Each item gets its own processor. Leave headroom for the sum of voice and music.
-@OptIn(UnstableApi::class)
-internal fun halfVolume() = ChannelMixingAudioProcessor().apply {
-    for (channels in 1..2) {
-        putChannelMixingMatrix(ChannelMixingMatrix.create(channels, channels).scaleBy(0.5f))
     }
 }
