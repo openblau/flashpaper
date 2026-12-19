@@ -115,8 +115,12 @@ interface SecretKeyStore {
     /** Stores both private and public X25519 keys under the standard Flashpaper aliases. */
     @Throws(KeyStoreException::class)
     fun storeAgreementKeyPair(keyPair: AgreementKeyPair) {
-        storeKey(KeyStoreAliases.PRIVATE_ENCRYPTION_KEY, keyPair.privateKey)
-        storeKey(KeyStoreAliases.PUBLIC_ENCRYPTION_KEY, keyPair.publicKey)
+        storeKeyPairAtomically(
+            firstAlias = KeyStoreAliases.PRIVATE_ENCRYPTION_KEY,
+            firstBytes = keyPair.privateKey,
+            secondAlias = KeyStoreAliases.PUBLIC_ENCRYPTION_KEY,
+            secondBytes = keyPair.publicKey,
+        )
     }
 
     /**
@@ -133,8 +137,12 @@ interface SecretKeyStore {
     /** Stores both private and public Ed25519 keys under the standard Flashpaper aliases. */
     @Throws(KeyStoreException::class)
     fun storeSigningKeyPair(keyPair: SigningKeyPair) {
-        storeKey(KeyStoreAliases.PRIVATE_SIGNING_KEY, keyPair.privateKey)
-        storeKey(KeyStoreAliases.PUBLIC_SIGNING_KEY, keyPair.publicKey)
+        storeKeyPairAtomically(
+            firstAlias = KeyStoreAliases.PRIVATE_SIGNING_KEY,
+            firstBytes = keyPair.privateKey,
+            secondAlias = KeyStoreAliases.PUBLIC_SIGNING_KEY,
+            secondBytes = keyPair.publicKey,
+        )
     }
 
     /**
@@ -146,6 +154,31 @@ interface SecretKeyStore {
         val publicBytes = readKey(KeyStoreAliases.PUBLIC_SIGNING_KEY)
             ?: PublicKeyCryptography.deriveSigningPublicKey(privateBytes)
         return SigningKeyPair(privateKey = privateBytes, publicKey = publicBytes)
+    }
+}
+
+private fun SecretKeyStore.storeKeyPairAtomically(
+    firstAlias: String,
+    firstBytes: ByteArray,
+    secondAlias: String,
+    secondBytes: ByteArray,
+) {
+    val previous = linkedMapOf(
+        firstAlias to readKey(firstAlias),
+        secondAlias to readKey(secondAlias),
+    )
+    try {
+        storeKey(firstAlias, firstBytes)
+        storeKey(secondAlias, secondBytes)
+    } catch (error: Throwable) {
+        for ((alias, bytes) in previous) {
+            runCatching {
+                if (bytes == null) deleteKey(alias) else storeKey(alias, bytes)
+            }.onFailure { rollbackError -> error.addSuppressed(rollbackError) }
+        }
+        throw error
+    } finally {
+        previous.values.forEach { it?.fill(0) }
     }
 }
 
@@ -209,6 +242,22 @@ class AndroidKeyStoreSecretKeyStore(
                 throw KeyStoreException("Unable to store item for alias '$alias'.", e)
             }
         }
+    }
+
+    override fun storeAgreementKeyPair(keyPair: AgreementKeyPair) = synchronized(lock) {
+        super<SecretKeyStore>.storeAgreementKeyPair(keyPair)
+    }
+
+    override fun readAgreementKeyPair(): AgreementKeyPair? = synchronized(lock) {
+        super<SecretKeyStore>.readAgreementKeyPair()
+    }
+
+    override fun storeSigningKeyPair(keyPair: SigningKeyPair) = synchronized(lock) {
+        super<SecretKeyStore>.storeSigningKeyPair(keyPair)
+    }
+
+    override fun readSigningKeyPair(): SigningKeyPair? = synchronized(lock) {
+        super<SecretKeyStore>.readSigningKeyPair()
     }
 
     override fun readKey(alias: String): ByteArray? {
@@ -427,6 +476,22 @@ class InMemorySecretKeyStore : SecretKeyStore {
         synchronized(lock) {
             entries.put(alias, rawBytes.copyOf())?.fill(0)
         }
+    }
+
+    override fun storeAgreementKeyPair(keyPair: AgreementKeyPair) = synchronized(lock) {
+        super<SecretKeyStore>.storeAgreementKeyPair(keyPair)
+    }
+
+    override fun readAgreementKeyPair(): AgreementKeyPair? = synchronized(lock) {
+        super<SecretKeyStore>.readAgreementKeyPair()
+    }
+
+    override fun storeSigningKeyPair(keyPair: SigningKeyPair) = synchronized(lock) {
+        super<SecretKeyStore>.storeSigningKeyPair(keyPair)
+    }
+
+    override fun readSigningKeyPair(): SigningKeyPair? = synchronized(lock) {
+        super<SecretKeyStore>.readSigningKeyPair()
     }
 
     override fun readKey(alias: String): ByteArray? {

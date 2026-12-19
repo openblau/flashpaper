@@ -52,6 +52,15 @@ object CloudRecordType {
  * 1:1 mirror of Apple's `CloudKitKeys.swift` (`UserAliasKey`, `GroupKey`, `MessageKey`, `CryptoKey`)
  * paired with Firestore collections and legacy Cloud Storage paths.
  */
+internal object AccountIdentifier {
+    private val VALID = Regex("[A-Za-z0-9._-]{1,128}")
+
+    fun isValid(value: String): Boolean = VALID.matches(value)
+
+    fun validDistinct(values: Collection<String>): List<String> =
+        values.filter(::isValid).distinct()
+}
+
 object CloudSchema {
     const val COLLECTION_USERS: String = "users"
     const val COLLECTION_PUBLIC_KEYS: String = "publicKeys"

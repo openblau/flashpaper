@@ -6,6 +6,7 @@ import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import com.joeblau.flashpaper.core.crypto.AgreementKeyPair
 import com.joeblau.flashpaper.core.crypto.AndroidKeyStoreSecretKeyStore
 import com.joeblau.flashpaper.core.crypto.KeyStoreAliases
@@ -164,20 +165,21 @@ class FirestoreRemotePkiStoreBackend(private val access: DriveAccess) : RemotePk
         val docId = CloudSchema.publicKeyDocumentId(uid)
         val doc = db.collection(CloudSchema.COLLECTION_PUBLIC_KEYS)
             .document(docId)
-            .get()
+            .get(Source.SERVER)
             .await()
         if (!doc.exists()) return null
         return parsePublicKeySnapshot(doc.id, doc.getString("ownerUid"), doc.getString(CloudSchema.CryptoKey.CREATOR.rawValue), doc)
     }
 
     override suspend fun fetchPublicKeys(uids: List<String>): List<RemotePublicKeyRecord> {
-        if (uids.isEmpty()) return emptyList()
-        val found = ArrayList<RemotePublicKeyRecord>(uids.size)
-        val docIds = uids.map { CloudSchema.publicKeyDocumentId(it) }
+        val validUids = AccountIdentifier.validDistinct(uids)
+        if (validUids.isEmpty()) return emptyList()
+        val found = ArrayList<RemotePublicKeyRecord>(validUids.size)
+        val docIds = validUids.map { CloudSchema.publicKeyDocumentId(it) }
         for (chunk in docIds.chunked(FIRESTORE_WHERE_IN_LIMIT)) {
             val snap = db.collection(CloudSchema.COLLECTION_PUBLIC_KEYS)
                 .whereIn(FieldPath.documentId(), chunk)
-                .get()
+                .get(Source.SERVER)
                 .await()
             for (doc in snap.documents) {
                 parsePublicKeySnapshot(
@@ -335,13 +337,33 @@ class CloudPkiRepository(
                 val backend = activeBackend()
 
                 // 1. Private keys stay strictly in the local hardware-backed SecretKeyStore.
-                val localAgreement = runCatching { secretKeyStore.readAgreementKeyPair() }.getOrNull()
-                val localSigning = runCatching { secretKeyStore.readSigningKeyPair() }.getOrNull()
-                val matchesAccount = backend !is FirestoreRemotePkiStoreBackend ||
-                    secretKeyStore.readKey("pairing.$uid")?.contentEquals(localAgreement?.publicKey) == true ||
-                    driveUid == uid
+                var localAgreement = runCatching { secretKeyStore.readAgreementKeyPair() }.getOrNull()
+                var localSigning = runCatching { secretKeyStore.readSigningKeyPair() }.getOrNull()
+                val activeUid = runCatching { secretKeyStore.readString(ACTIVE_IDENTITY_ALIAS) }.getOrNull()
+                val remoteMatchesLocal = if (localAgreement == null) {
+                    false
+                } else {
+                    runCatching { backend.fetchPublicKey(uid) }.getOrNull()?.let { remote ->
+                        remote.ownerUid == uid && remote.creatorUid == uid &&
+                            remote.agreementPublicKey.contentEquals(localAgreement.publicKey)
+                    } == true
+                }
+                val legacyLocalIdentity = activeUid == null && localAgreement != null && localSigning != null
+                val matchesAccount = activeUid == uid || driveUid == uid || remoteMatchesLocal || legacyLocalIdentity ||
+                    secretKeyStore.readKey("pairing.$uid")?.contentEquals(localAgreement?.publicKey) == true
 
-                if (localAgreement != null && localSigning != null && matchesAccount) {
+                if (!matchesAccount || localAgreement == null || localSigning == null) {
+                    val restored = activateScopedIdentity(uid)
+                    localAgreement = restored?.first
+                    localSigning = restored?.second
+                    if (restored == null) {
+                        localAgreement = null
+                        localSigning = null
+                        clearActiveIdentitySecrets()
+                    }
+                }
+
+                if (localAgreement != null && localSigning != null) {
                     val (generation, rotatedAtMs) = readKeyMetadata()
                     // Graceful one-time auto-rotation off pre-hardening keys that may have been backed up in Firestore/Drive.
                     if (generation < CURRENT_KEY_GENERATION) {
@@ -368,18 +390,16 @@ class CloudPkiRepository(
                         secretKeyStore.storeAgreementKeyPair(newAgreement)
                         secretKeyStore.storeSigningKeyPair(newSigning)
                         writeKeyMetadata(CURRENT_KEY_GENERATION, now)
+                        rememberIdentity(uid, newAgreement, newSigning)
                         if (backend is FirestoreRemotePkiStoreBackend) {
                             backend.purgeLegacyPrivateKeys(uid)
                             driveUid = uid
-                            rememberPairingIdentity(uid)
                         }
                         runCatching { onGraceRotationCompleted?.invoke() }
                         return@runCatching
                     }
 
                     // Already on hardened v2 keys: retire expired grace keys cleanly.
-                    secretKeyStore.storeAgreementKeyPair(localAgreement)
-                    secretKeyStore.storeSigningKeyPair(localSigning)
                     var clearPreviousSigning = false
                     val hasLegacyKey = runCatching {
                         secretKeyStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY)
@@ -403,10 +423,10 @@ class CloudPkiRepository(
                         backend = backend,
                         clearPreviousSigning = clearPreviousSigning,
                     )
+                    rememberIdentity(uid, localAgreement, localSigning)
                     if (backend is FirestoreRemotePkiStoreBackend) {
                         backend.purgeLegacyPrivateKeys(uid)
                         driveUid = uid
-                        rememberPairingIdentity(uid)
                     }
                     return@runCatching
                 }
@@ -415,10 +435,10 @@ class CloudPkiRepository(
                 // publish ONLY the public keys, and purge any legacy cloud private key backups.
                 generateAndPublishNewKeys(uid = uid, backend = backend)
                 writeKeyMetadata(CURRENT_KEY_GENERATION, 0L)
+                rememberIdentity(uid)
                 if (backend is FirestoreRemotePkiStoreBackend) {
                     backend.purgeLegacyPrivateKeys(uid)
                     driveUid = uid
-                    rememberPairingIdentity(uid)
                 }
             }
         }
@@ -435,9 +455,9 @@ class CloudPkiRepository(
                 val backend = activeBackend()
                 generateAndPublishNewKeys(uid = uid, backend = backend)
                 writeKeyMetadata(CURRENT_KEY_GENERATION, 0L)
+                rememberIdentity(uid)
                 if (backend is FirestoreRemotePkiStoreBackend) {
                     backend.purgeLegacyPrivateKeys(uid)
-                    rememberPairingIdentity(uid)
                 }
             }
         }.onSuccess {
@@ -484,10 +504,75 @@ class CloudPkiRepository(
         secretKeyStore.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v$generation:$rotatedAtEpochMs")
     }
 
-    private fun rememberPairingIdentity(uid: String) {
-        val key = requireNotNull(secretKeyStore.readAgreementKeyPair()).publicKey
-        secretKeyStore.storeKey("pairing.$uid", key)
+    private fun rememberIdentity(
+        uid: String,
+        agreement: AgreementKeyPair = requireNotNull(secretKeyStore.readAgreementKeyPair()),
+        signing: SigningKeyPair = requireNotNull(secretKeyStore.readSigningKeyPair()),
+    ) {
+        secretKeyStore.storeKey(scopedAlias(uid, KeyStoreAliases.PRIVATE_ENCRYPTION_KEY), agreement.privateKey)
+        secretKeyStore.storeKey(scopedAlias(uid, KeyStoreAliases.PUBLIC_ENCRYPTION_KEY), agreement.publicKey)
+        secretKeyStore.storeKey(scopedAlias(uid, KeyStoreAliases.PRIVATE_SIGNING_KEY), signing.privateKey)
+        secretKeyStore.storeKey(scopedAlias(uid, KeyStoreAliases.PUBLIC_SIGNING_KEY), signing.publicKey)
+        secretKeyStore.storeKey("pairing.$uid", agreement.publicKey)
+
+        val metadata = secretKeyStore.readString(KeyStoreAliases.PKI_KEY_METADATA)
+        val scopedMetadata = scopedAlias(uid, KeyStoreAliases.PKI_KEY_METADATA)
+        if (metadata == null) secretKeyStore.deleteKey(scopedMetadata) else secretKeyStore.storeString(scopedMetadata, metadata)
+
+        val legacy = secretKeyStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY)
+        val scopedLegacy = scopedAlias(uid, KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY)
+        if (legacy == null) secretKeyStore.deleteKey(scopedLegacy) else secretKeyStore.storeKey(scopedLegacy, legacy)
+        secretKeyStore.storeString(ACTIVE_IDENTITY_ALIAS, uid)
     }
+
+    private fun activateScopedIdentity(uid: String): Pair<AgreementKeyPair, SigningKeyPair>? {
+        val agreementPrivate = runCatching {
+            secretKeyStore.readKey(scopedAlias(uid, KeyStoreAliases.PRIVATE_ENCRYPTION_KEY))
+        }.getOrNull() ?: return null
+        val signingPrivate = runCatching {
+            secretKeyStore.readKey(scopedAlias(uid, KeyStoreAliases.PRIVATE_SIGNING_KEY))
+        }.getOrNull() ?: return null
+        val agreementPublic = runCatching {
+            secretKeyStore.readKey(scopedAlias(uid, KeyStoreAliases.PUBLIC_ENCRYPTION_KEY))
+        }.getOrNull() ?: PublicKeyCryptography.deriveAgreementPublicKey(agreementPrivate)
+        val signingPublic = runCatching {
+            secretKeyStore.readKey(scopedAlias(uid, KeyStoreAliases.PUBLIC_SIGNING_KEY))
+        }.getOrNull() ?: PublicKeyCryptography.deriveSigningPublicKey(signingPrivate)
+        val agreement = runCatching { AgreementKeyPair(agreementPrivate, agreementPublic) }.getOrNull() ?: return null
+        val signing = runCatching { SigningKeyPair(signingPrivate, signingPublic) }.getOrNull() ?: return null
+
+        secretKeyStore.storeAgreementKeyPair(agreement)
+        secretKeyStore.storeSigningKeyPair(signing)
+        val metadata = secretKeyStore.readString(scopedAlias(uid, KeyStoreAliases.PKI_KEY_METADATA))
+        if (metadata == null) {
+            secretKeyStore.deleteKey(KeyStoreAliases.PKI_KEY_METADATA)
+        } else {
+            secretKeyStore.storeString(KeyStoreAliases.PKI_KEY_METADATA, metadata)
+        }
+        val legacy = secretKeyStore.readKey(scopedAlias(uid, KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
+        if (legacy == null) {
+            secretKeyStore.deleteKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY)
+        } else {
+            secretKeyStore.storeKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, legacy)
+        }
+        return agreement to signing
+    }
+
+    private fun clearActiveIdentitySecrets() {
+        for (alias in listOf(
+            KeyStoreAliases.PRIVATE_ENCRYPTION_KEY,
+            KeyStoreAliases.PUBLIC_ENCRYPTION_KEY,
+            KeyStoreAliases.PRIVATE_SIGNING_KEY,
+            KeyStoreAliases.PUBLIC_SIGNING_KEY,
+            KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY,
+            KeyStoreAliases.PKI_KEY_METADATA,
+            ACTIVE_IDENTITY_ALIAS,
+        )) {
+            runCatching { secretKeyStore.deleteKey(alias) }
+        }
+    }
+
+    private fun scopedAlias(uid: String, alias: String): String = "identity.$uid.$alias"
 
     // A previously provisioned account can pair nearby without a Firebase or Drive round trip.
     override suspend fun pairingPublicKey(): ByteArray? = withContext(ioDispatcher) {
@@ -513,12 +598,20 @@ class CloudPkiRepository(
         mutex.withLock {
             runCatching { activeBackend().deleteKeys(uid) }
             runCatching { localFallbackBackend.deleteKeys(uid) }
-            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PRIVATE_ENCRYPTION_KEY) }
-            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PUBLIC_ENCRYPTION_KEY) }
-            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PRIVATE_SIGNING_KEY) }
-            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PUBLIC_SIGNING_KEY) }
-            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY) }
-            runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PKI_KEY_METADATA) }
+            val activeUid = runCatching { secretKeyStore.readString(ACTIVE_IDENTITY_ALIAS) }.getOrNull()
+            if (activeUid == null || activeUid == uid) {
+                clearActiveIdentitySecrets()
+            }
+            for (alias in listOf(
+                KeyStoreAliases.PRIVATE_ENCRYPTION_KEY,
+                KeyStoreAliases.PUBLIC_ENCRYPTION_KEY,
+                KeyStoreAliases.PRIVATE_SIGNING_KEY,
+                KeyStoreAliases.PUBLIC_SIGNING_KEY,
+                KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY,
+                KeyStoreAliases.PKI_KEY_METADATA,
+            )) {
+                runCatching { secretKeyStore.deleteKey(scopedAlias(uid, alias)) }
+            }
             runCatching { secretKeyStore.deleteKey("pairing.$uid") }
             runCatching { secretKeyStore.deleteKey("legacyPairing.$uid") }
             if (driveUid == uid) {
@@ -531,7 +624,10 @@ class CloudPkiRepository(
      * Returns the local X25519 key pair, auto-bootstrapping if missing (1:1 `CKContainer.localEncryptionKey()`).
      */
     suspend fun localAgreementKeyPair(): AgreementKeyPair? {
-        if (activeBackend() is FirestoreRemotePkiStoreBackend && driveUid != currentUidProvider()) {
+        val activeUid = runCatching { secretKeyStore.readString(ACTIVE_IDENTITY_ALIAS) }.getOrNull()
+        if (activeUid != currentUidProvider() ||
+            (activeBackend() is FirestoreRemotePkiStoreBackend && driveUid != currentUidProvider())
+        ) {
             ensureKeysBootstrapped().getOrThrow()
         }
         runCatching { secretKeyStore.readAgreementKeyPair() }.getOrNull()?.let { return it }
@@ -543,7 +639,10 @@ class CloudPkiRepository(
      * Returns the local Ed25519 key pair, auto-bootstrapping if missing.
      */
     suspend fun localSigningKeyPair(): SigningKeyPair? {
-        if (activeBackend() is FirestoreRemotePkiStoreBackend && driveUid != currentUidProvider()) {
+        val activeUid = runCatching { secretKeyStore.readString(ACTIVE_IDENTITY_ALIAS) }.getOrNull()
+        if (activeUid != currentUidProvider() ||
+            (activeBackend() is FirestoreRemotePkiStoreBackend && driveUid != currentUidProvider())
+        ) {
             ensureKeysBootstrapped().getOrThrow()
         }
         runCatching { secretKeyStore.readSigningKeyPair() }.getOrNull()?.let { return it }
@@ -557,9 +656,10 @@ class CloudPkiRepository(
      */
     suspend fun fetchRecipientPublicKeys(recipientUids: List<String>): List<RecipientPublicKey> =
         withContext(ioDispatcher) {
-            if (recipientUids.isEmpty()) return@withContext emptyList()
-            val expectedSet = recipientUids.toSet()
-            val rawRecords = activeBackend().fetchPublicKeys(recipientUids)
+            val validUids = AccountIdentifier.validDistinct(recipientUids)
+            if (validUids.isEmpty()) return@withContext emptyList()
+            val expectedSet = validUids.toSet()
+            val rawRecords = activeBackend().fetchPublicKeys(validUids)
             filterAndDeduplicateRecipientKeys(rawRecords, expectedSet)
         }
 
@@ -590,22 +690,55 @@ class CloudPkiRepository(
         val signing = PublicKeyCryptography.generateSigningKeyPair()
         val now = clockMs()
 
-        // Store private keys strictly in local hardware-backed keystore; publish ONLY public keys.
-        secretKeyStore.storeAgreementKeyPair(agreement)
-        secretKeyStore.storeSigningKeyPair(signing)
-        backend.savePublicKey(
-            RemotePublicKeyRecord(
-                documentId = CloudSchema.publicKeyDocumentId(uid),
-                ownerUid = uid,
-                creatorUid = uid,
-                agreementPublicKey = agreement.publicKey,
-                signingPublicKey = signing.publicKey,
-                previousSigningPublicKey = null,
-                videoEnvelopeVersion = Constants.VIDEO_ENVELOPE_VERSION,
-                cryptoVersion = CURRENT_CRYPTO_VERSION,
-                updatedAtEpochMs = now,
-            ),
-        )
+        val previousAgreement = runCatching { secretKeyStore.readAgreementKeyPair() }.getOrNull()
+        val previousSigning = runCatching { secretKeyStore.readSigningKeyPair() }.getOrNull()
+        val previousMetadata = runCatching { secretKeyStore.readString(KeyStoreAliases.PKI_KEY_METADATA) }.getOrNull()
+        val previousLegacy = runCatching { secretKeyStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY) }.getOrNull()
+        val previousActiveUid = runCatching { secretKeyStore.readString(ACTIVE_IDENTITY_ALIAS) }.getOrNull()
+        try {
+            // Store private keys strictly in local hardware-backed keystore; publish ONLY public keys.
+            secretKeyStore.storeAgreementKeyPair(agreement)
+            secretKeyStore.storeSigningKeyPair(signing)
+            backend.savePublicKey(
+                RemotePublicKeyRecord(
+                    documentId = CloudSchema.publicKeyDocumentId(uid),
+                    ownerUid = uid,
+                    creatorUid = uid,
+                    agreementPublicKey = agreement.publicKey,
+                    signingPublicKey = signing.publicKey,
+                    previousSigningPublicKey = null,
+                    videoEnvelopeVersion = Constants.VIDEO_ENVELOPE_VERSION,
+                    cryptoVersion = CURRENT_CRYPTO_VERSION,
+                    updatedAtEpochMs = now,
+                ),
+            )
+        } catch (error: Throwable) {
+            fun restore(alias: String, bytes: ByteArray?) {
+                runCatching {
+                    if (bytes == null) secretKeyStore.deleteKey(alias) else secretKeyStore.storeKey(alias, bytes)
+                }.onFailure { error.addSuppressed(it) }
+            }
+            previousAgreement?.let { restore(KeyStoreAliases.PRIVATE_ENCRYPTION_KEY, it.privateKey) }
+                ?: restore(KeyStoreAliases.PRIVATE_ENCRYPTION_KEY, null)
+            previousAgreement?.let { restore(KeyStoreAliases.PUBLIC_ENCRYPTION_KEY, it.publicKey) }
+                ?: restore(KeyStoreAliases.PUBLIC_ENCRYPTION_KEY, null)
+            previousSigning?.let { restore(KeyStoreAliases.PRIVATE_SIGNING_KEY, it.privateKey) }
+                ?: restore(KeyStoreAliases.PRIVATE_SIGNING_KEY, null)
+            previousSigning?.let { restore(KeyStoreAliases.PUBLIC_SIGNING_KEY, it.publicKey) }
+                ?: restore(KeyStoreAliases.PUBLIC_SIGNING_KEY, null)
+            restore(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, previousLegacy)
+            if (previousMetadata == null) {
+                runCatching { secretKeyStore.deleteKey(KeyStoreAliases.PKI_KEY_METADATA) }
+            } else {
+                runCatching { secretKeyStore.storeString(KeyStoreAliases.PKI_KEY_METADATA, previousMetadata) }
+            }
+            if (previousActiveUid == null) {
+                runCatching { secretKeyStore.deleteKey(ACTIVE_IDENTITY_ALIAS) }
+            } else {
+                runCatching { secretKeyStore.storeString(ACTIVE_IDENTITY_ALIAS, previousActiveUid) }
+            }
+            throw error
+        }
         if (backend is FirestoreRemotePkiStoreBackend) {
             backend.purgeLegacyPrivateKeys(uid)
         }
@@ -657,6 +790,7 @@ class CloudPkiRepository(
     }
 
     companion object {
+        private const val ACTIVE_IDENTITY_ALIAS: String = "identity.active"
         const val CURRENT_KEY_GENERATION: Int = 2
         const val CURRENT_CRYPTO_VERSION: Int = 2
         const val LEGACY_KEY_MIN_GRACE_MS: Long = 14L * 86_400_000L
@@ -673,9 +807,11 @@ class CloudPkiRepository(
             val latestByCreator = LinkedHashMap<String, RemotePublicKeyRecord>()
             for (record in records) {
                 val uid = record.creatorUid
-                if (uid !in expectedUids) continue
+                if (uid !in expectedUids || !AccountIdentifier.isValid(uid)) continue
                 if (record.ownerUid != uid) continue
-                if (!PublicKeyCryptography.isValidAgreementPublicKey(record.agreementPublicKey)) continue
+                if (!PublicKeyCryptography.isValidAgreementPublicKey(record.agreementPublicKey) ||
+                    !PublicKeyCryptography.isValidSigningPublicKey(record.signingPublicKey)
+                ) continue
 
                 val existing = latestByCreator[uid]
                 if (existing == null || record.updatedAtEpochMs >= existing.updatedAtEpochMs) {
@@ -687,7 +823,8 @@ class CloudPkiRepository(
                     uid = rec.creatorUid,
                     agreementPublicKey = rec.agreementPublicKey.copyOf(),
                     signingPublicKey = rec.signingPublicKey.copyOf(),
-                    previousSigningPublicKey = rec.previousSigningPublicKey?.copyOf(),
+                    previousSigningPublicKey = rec.previousSigningPublicKey
+                        ?.takeIf(PublicKeyCryptography::isValidSigningPublicKey)?.copyOf(),
                     videoEnvelopeVersion = rec.videoEnvelopeVersion,
                     cryptoVersion = rec.cryptoVersion,
                 )

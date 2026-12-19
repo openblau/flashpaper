@@ -287,7 +287,7 @@ class SensorsAndWeatherTest {
         assertTrue(sensor.refreshWeatherLocationIfStale(nowMs))
         assertEquals(1, backend.currentLocationRequests)
         assertEquals("San Francisco, CA", sensor.lastKnownPlaceName.value)
-        assertEquals(WeatherArea(37.8, -122.4), sensor.resolveWeatherArea(nowMs))
+        assertEquals(WeatherArea(37.75, -122.38229093464511), sensor.resolveWeatherArea(nowMs))
 
         // At 4m 59.999s (299_999 ms < 300s), fix is NOT stale -> skip refresh.
         nowMs += Constants.WEATHER_LOCATION_REFRESH_MS - 1L
@@ -304,7 +304,7 @@ class SensorsAndWeatherTest {
         // Exact 15-minute expiry boundary (900_000 ms accepted; 900_001 ms rejected).
         val fixTime = sensor.lastKnownLocation.value!!.timestampEpochMs
         assertEquals(
-            WeatherArea(37.8, -122.4),
+            WeatherArea(37.75, -122.38229093464511),
             sensor.resolveWeatherArea(fixTime + Constants.WEATHER_LOCATION_MAX_AGE_MS),
         )
         assertNull(sensor.resolveWeatherArea(fixTime + Constants.WEATHER_LOCATION_MAX_AGE_MS + 1L))
@@ -318,9 +318,9 @@ class SensorsAndWeatherTest {
 
     @Test
     fun weatherAreaCoarseRoundingAndAppleV1GridCellMatchExactBounds() {
-        // Coarse 0.1-degree WeatherArea rounding.
+        // Apple latitude-compensated cell centers, not independent 0.1-degree rounding.
         val area = WeatherArea.fromCoordinates(37.7749, -122.4194)
-        assertEquals(WeatherArea(37.8, -122.4), area)
+        assertEquals(WeatherArea(37.75, -122.38229093464511), area)
         assertNull(WeatherArea.fromCoordinates(91.0, 0.0))
         assertNull(WeatherArea.fromCoordinates(Double.NaN, -122.0))
 
@@ -445,8 +445,8 @@ class SensorsAndWeatherTest {
             val recorded = server.takeRequest()
             val url = recorded.requestUrl!!
             assertEquals("/v1/history/hours:lookup", url.encodedPath)
-            assertEquals("37.8", url.queryParameter("location.latitude"))
-            assertEquals("-122.4", url.queryParameter("location.longitude"))
+            assertEquals("37.75", url.queryParameter("location.latitude"))
+            assertEquals("-122.3823", url.queryParameter("location.longitude"))
             assertEquals("METRIC", url.queryParameter("unitsSystem"))
             assertEquals("test-api-key", url.queryParameter("key"))
             assertEquals("com.joeblau.flashpaper.debug", recorded.getHeader(GoogleWeatherClient.HEADER_ANDROID_PACKAGE))
@@ -637,7 +637,7 @@ class SensorsAndWeatherTest {
 
         // Weather-only group MUST emit coarse weatherArea and strictly null GPS/placeName/activity!
         val friendsSnapshot = coordinator.captureSnapshot("alice", "friends", nowEpochMs = wallMs)
-        assertEquals(WeatherArea(37.8, -122.4), friendsSnapshot.weatherArea)
+        assertEquals(WeatherArea(37.75, -122.38229093464511), friendsSnapshot.weatherArea)
         assertNull(friendsSnapshot.latitude)
         assertNull(friendsSnapshot.longitude)
         assertNull(friendsSnapshot.placeName)

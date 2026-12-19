@@ -175,14 +175,14 @@ data class EmbeddedFlashMetadata(
 
         return PlaybackMetadata(
             senderName = senderName?.takeIf { it.isNotBlank() },
-            avatarData = FlashpaperMetadataCodec.portrait(avatarData),
+            avatarData = if (hasValidCoords) FlashpaperMetadataCodec.portrait(avatarData) else null,
             senderUid = senderUid?.takeIf { it.isNotBlank() },
             groupId = groupId?.takeIf { it.isNotBlank() },
             groupName = groupName?.takeIf { it.isNotBlank() },
             capturedAtEpochMs = if (capturedAtEpochMs > 0L) capturedAtEpochMs else fallbackCapturedAtEpochMs,
             latitude = validLat,
             longitude = validLon,
-            placeName = placeName?.takeIf { it.isNotBlank() },
+            placeName = if (hasValidCoords) placeName?.takeIf { it.isNotBlank() } else null,
             activity = FlashpaperMetadataCodec.activityFromWireOrLabel(activity),
             weatherArea = resolvedWeather,
             musicTitle = if (includeMusic) musicTitle?.takeIf { it.isNotBlank() } else null,
@@ -218,7 +218,7 @@ data class EmbeddedFlashMetadata(
                 weatherAreaCode = weatherCode,
                 latitude = if (validExactLocation) lat else null,
                 longitude = if (validExactLocation) lon else null,
-                placeName = effective.placeName?.takeIf { it.isNotBlank() },
+                placeName = if (validExactLocation) effective.placeName?.takeIf { it.isNotBlank() } else null,
                 musicTitle = if (includeMusic) effective.musicTitle?.takeIf { it.isNotBlank() } else null,
                 musicArtist = if (includeMusic) effective.musicArtist?.takeIf { it.isNotBlank() } else null,
                 musicUrl = if (includeMusic) effective.musicUrl?.takeIf { it.isNotBlank() } else null,
@@ -660,7 +660,9 @@ object FlashpaperMetadataCodec {
 
         val payload = buildJsonObject {
             // Apple EXIFProperties wire keys (1:1 cross-platform parity)
-            clean.placeName?.takeIf { it.isNotBlank() }?.let { put("address", it) }
+            if (clean.hasExactLocation) {
+                clean.placeName?.takeIf { it.isNotBlank() }?.let { put("address", it) }
+            }
             clean.groupName?.takeIf { it.isNotBlank() }?.let { put("group", it) }
             clean.senderName?.takeIf { it.isNotBlank() }?.let { put("author", it) }
             if (clean.capturedAtEpochMs > 0L) {
@@ -1344,7 +1346,6 @@ object FlashpaperMetadataCodec {
                 "\u00A9ART" -> {
                     if (isInsideUdta) {
                         if (out.musicArtist == null) out.musicArtist = value
-                        if (out.senderName == null) out.senderName = value
                     } else if (out.senderName == null) {
                         out.senderName = value
                     }

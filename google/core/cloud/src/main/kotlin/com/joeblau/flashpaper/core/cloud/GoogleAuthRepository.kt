@@ -19,6 +19,7 @@ import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import com.joeblau.flashpaper.core.model.AuthRepository
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.FlashUser
@@ -580,7 +581,7 @@ class GoogleAuthRepository(
     ): Pair<FlashUser, Boolean> {
         val db = FirebaseFirestore.getInstance()
         val docRef = db.collection(CloudSchema.COLLECTION_USERS).document(uid)
-        val snapshot = docRef.get().await()
+        val snapshot = docRef.get(Source.SERVER).await()
         val now = clockMs()
 
         if (snapshot.exists()) {

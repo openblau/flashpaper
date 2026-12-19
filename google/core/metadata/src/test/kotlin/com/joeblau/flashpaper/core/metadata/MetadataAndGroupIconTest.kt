@@ -185,7 +185,9 @@ class MetadataAndGroupIconTest {
         val sfLon = -122.4194
         val cell = WeatherAreaGrid.cellForCoordinates(sfLat, sfLon)
         assertNotNull(cell)
-        assertTrue(cell!!.encoded.toByteArray(StandardCharsets.UTF_8).size <= WeatherAreaGrid.MAX_ENCODED_UTF8_BYTES)
+        assertEquals("v1/1277/455", cell!!.encoded)
+        assertEquals(cell.toWeatherArea(), WeatherArea.fromCoordinates(sfLat, sfLon))
+        assertTrue(cell.encoded.toByteArray(StandardCharsets.UTF_8).size <= WeatherAreaGrid.MAX_ENCODED_UTF8_BYTES)
         assertEquals(cell, WeatherAreaGrid.decodeV1Cell(cell.encoded))
 
         // Cell center is offset from exact GPS (> 100 m) yet within ~11 km cell (< 9000 m)
@@ -240,6 +242,47 @@ class MetadataAndGroupIconTest {
         assertNull(fromMp4.latitude)
         assertNull(fromMp4.longitude)
         assertFalse(fromMp4.hasExactLocation)
+    }
+
+    @Test
+    fun locationDependentFieldsAreRemovedWithoutDiscardingApprovedWeatherAndMotion() {
+        val portrait = Base64.getEncoder().encodeToString(createMinimalJpeg())
+        val privateCapture = PlaybackMetadata(
+            senderName = "Sender",
+            capturedAtEpochMs = 1_797_085_413_000L,
+            latitude = null,
+            longitude = null,
+            placeName = "Private exact address",
+            avatarData = portrait,
+            activity = CaptureActivity.WALKING,
+            weatherArea = WeatherAreaGrid.cellForCoordinates(37.7749, -122.4194)!!.toWeatherArea(),
+        )
+
+        val encoded = FlashpaperMetadataCodec.encodeMetadataJson(privateCapture)
+        val decoded = FlashpaperMetadataCodec.decodeMetadataJson(encoded)!!
+        assertNull(decoded.placeName)
+        assertNull(decoded.avatarData)
+        assertNull(decoded.latitude)
+        assertNull(decoded.longitude)
+        assertEquals(CaptureActivity.WALKING, decoded.activity)
+        assertEquals(privateCapture.weatherArea, decoded.weatherArea)
+
+        val jpegFile = tempFolder.newFile("location_disabled.jpg")
+        jpegFile.writeBytes(createMinimalJpeg())
+        FlashpaperMetadataCodec.writePhotoMetadata(jpegFile, privateCapture)
+        val photo = FlashpaperMetadataCodec.readPhotoMetadata(jpegFile)
+        assertNull(photo.placeName)
+        assertNull(photo.avatarData)
+        assertNull(photo.latitude)
+        assertNull(photo.longitude)
+        assertEquals(CaptureActivity.WALKING, photo.activity)
+        assertEquals(privateCapture.weatherArea, photo.weatherArea)
+        val comment = ExifInterface(jpegFile).getAttributeBytes(ExifInterface.TAG_USER_COMMENT)!!
+            .let(FlashpaperMetadataCodec::decodeExifUserCommentBytes)!!
+        val fields = Json.parseToJsonElement(String(Base64.getDecoder().decode(comment), StandardCharsets.UTF_8)) as JsonObject
+        assertFalse("address" in fields)
+        assertFalse("avatarData" in fields)
+        assertTrue("weatherArea" in fields)
     }
 
     // =========================================================================
@@ -408,6 +451,35 @@ class MetadataAndGroupIconTest {
             appleBase64.toByteArray(StandardCharsets.UTF_8) +
             byteArrayOf(0x00)
         assertEquals(appleBase64, FlashpaperMetadataCodec.decodeExifUserCommentBytes(prefixed))
+    }
+
+    @Test
+    fun photoExifRoundTripPreservesInternationalCommentText() {
+        val jpegFile = tempFolder.newFile("international_photo.jpg")
+        jpegFile.writeBytes(createMinimalJpeg())
+        val original = PlaybackMetadata(
+            senderName = "Zoë 李 🌍",
+            groupName = "Famille 東京",
+            capturedAtEpochMs = 1_797_085_413_250L,
+            latitude = -23.5505,
+            longitude = -46.6333,
+            placeName = "São Paulo, Brasil 🇧🇷",
+            activity = CaptureActivity.WALKING,
+        )
+
+        FlashpaperMetadataCodec.writePhotoMetadata(jpegFile, original)
+        val parsed = FlashpaperMetadataCodec.readPhotoMetadata(jpegFile)
+        assertEquals(original.senderName, parsed.senderName)
+        assertEquals(original.groupName, parsed.groupName)
+        assertEquals(original.placeName, parsed.placeName)
+        assertEquals(original.capturedAtEpochMs, parsed.capturedAtEpochMs)
+
+        val comment = ExifInterface(jpegFile).getAttributeBytes(ExifInterface.TAG_USER_COMMENT)!!
+            .let(FlashpaperMetadataCodec::decodeExifUserCommentBytes)!!
+        val fields = Json.parseToJsonElement(String(Base64.getDecoder().decode(comment), StandardCharsets.UTF_8)) as JsonObject
+        assertEquals(original.senderName, (fields["author"] as JsonPrimitive).content)
+        assertEquals(original.groupName, (fields["group"] as JsonPrimitive).content)
+        assertEquals(original.placeName, (fields["address"] as JsonPrimitive).content)
     }
 
     @Test
@@ -597,6 +669,7 @@ class MetadataAndGroupIconTest {
         val parsedQt = FlashpaperMetadataCodec.readVideoMetadata(qtMp4)
         assertEquals("Sunset Drive", parsedQt.musicTitle)
         assertEquals("Maya", parsedQt.senderName)
+        assertNull(parsedQt.musicArtist)
         assertEquals("Beach Trip", parsedQt.groupName)
         assertEquals("Santa Cruz, CA", parsedQt.placeName)
         assertEquals(37.7749, parsedQt.latitude!!, 0.0001)
@@ -651,6 +724,29 @@ class MetadataAndGroupIconTest {
         assertEquals(MusicProviderType.SPOTIFY, parsedAppleMov.musicProvider)
     }
 
+    @Test
+    fun quickTimeSongArtistDoesNotBecomeSenderIdentity() {
+        fun itunesTextAtom(type: String, text: String): ByteArray {
+            val textBytes = text.toByteArray(StandardCharsets.UTF_8)
+            val body = ByteBuffer.allocate(8 + textBytes.size).order(ByteOrder.BIG_ENDIAN).apply {
+                putInt(1)
+                putInt(0)
+                put(textBytes)
+            }.array()
+            return buildIsoBox(type, buildIsoBox("data", body))
+        }
+        val items = itunesTextAtom("\u00A9nam", "Song by Another Artist") +
+            itunesTextAtom("\u00A9ART", "Actual Song Artist")
+        val meta = buildIsoBox("meta", ByteArray(4) + buildIsoBox("ilst", items))
+        val movie = buildIsoBox("ftyp", "qt  \u0000\u0000\u0000\u0000qt  ".toByteArray(StandardCharsets.ISO_8859_1)) +
+            buildIsoBox("moov", buildIsoBox("udta", meta))
+
+        val parsed = FlashpaperMetadataCodec.readVideoMetadata(movie)
+        assertEquals("Song by Another Artist", parsed.musicTitle)
+        assertEquals("Actual Song Artist", parsed.musicArtist)
+        assertNull(parsed.senderName)
+    }
+
     // =========================================================================
     // 6. GroupIcon PNG tEXt Codec, CRC-32, All 10 Symbols, All 7 Tints & Emoji
     // =========================================================================
@@ -661,7 +757,13 @@ class MetadataAndGroupIconTest {
         assertTrue(GroupIconCodec.validatePngChunks(basePng))
         assertNull(GroupIconCodec.readGroupIconSpec(basePng))
 
-        val allSymbols = GroupIconSpec.CURATED_SYMBOLS + "pawprint.fill"
+        val allSymbols = listOf(
+            "person.2.fill", "heart.fill", "house.fill", "star.fill", "flame.fill",
+            "bolt.fill", "pawprint.fill", "gamecontroller.fill", "music.note", "airplane",
+        )
+        assertEquals(allSymbols.toSet(), GroupIconSpec.CURATED_SYMBOLS.toSet())
+        assertEquals(allSymbols.toSet(), GroupIconCodec.ALLOWED_SYMBOLS)
+        assertFalse(GroupIconCodec.isValidSpec(GroupIconSpec(GroupIconMark.Symbol("cup.and.saucer.fill"))))
         assertEquals(10, GroupIconSpec.CURATED_SYMBOLS.size)
         assertEquals(7, GroupIconTint.entries.size)
 
@@ -713,9 +815,11 @@ class MetadataAndGroupIconTest {
         val basePng = GroupIconCodec.createMinimalSolidPng(width = 8, height = 8, argb = 0xFF000000.toInt())
 
         // Exact Apple GroupIconTests emoji suite: skin tone, flag, rainbow ZWJ, astronaut ZWJ, keycap, heart, Unicode 14 mirror ball
-        val validEmojis = listOf("👍🏽", "🇮🇹", "🏳️‍🌈", "👩🏾‍🚀", "1️⃣", "❤️", "🪩")
-        for ((emoji, tint) in validEmojis.zip(GroupIconTint.entries)) {
+        val validEmojis = listOf("👍🏽", "🇮🇹", "🇮", "🏳️‍🌈", "👩🏾‍🚀", "👨‍👩‍👧‍👦", "1️⃣", "❤️", "🪩")
+        validEmojis.forEach { emoji ->
             assertTrue("Expected valid emoji: '$emoji'", GroupIconCodec.isValidEmoji(emoji))
+        }
+        for ((emoji, tint) in validEmojis.zip(GroupIconTint.entries)) {
             val spec = GroupIconSpec(mark = GroupIconMark.Emoji(emoji), tint = tint)
             val png = GroupIconCodec.encodeGroupIconMetadataIntoPng(basePng, spec)
             assertTrue(GroupIconCodec.validatePngChunks(png))

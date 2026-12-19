@@ -208,6 +208,11 @@ class CloudSyncAndFlushTest {
             "https://flashpaper.app/invite/AbCd1234_-xyz",
             InviteLinkParser.canonicalizeInviteUrl("  https://FLASHPAPER.APP/invite/AbCd1234_-xyz/  "),
         )
+        assertEquals(
+            "https://flashpaper.app/invite/AbCd1234_-xyz",
+            InviteLinkParser.canonicalizeInviteUrl("https://flashpaper.joeblau.com/invite/AbCd1234_-xyz"),
+        )
+        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper-app.web.app/invite/AbCd1234_-xyz"))
 
         // Reject untrusted hosts, http scheme, short tokens, nested paths, userinfo
         assertNull(InviteLinkParser.parseInviteToken("http://flashpaper.app/invite/AbCd123456"))
@@ -1466,6 +1471,103 @@ class CloudSyncAndFlushTest {
             container.close()
         }
         assertNull(CloudPushBridge.currentDelegate())
+    }
+
+    @Test
+    fun accountSwitchRestoresIndependentIdentitySnapshots() = runBlocking {
+        var uid = "alice"
+        val store = InMemorySecretKeyStore()
+        val backend = InMemoryRemotePkiStoreBackend()
+        val pki = CloudPkiRepository(store, { uid }, remoteBackendOverride = backend)
+
+        pki.ensureKeysBootstrapped().getOrThrow()
+        val aliceAgreement = pki.localAgreementKeyPair()!!
+        val aliceSigning = pki.localSigningKeyPair()!!
+
+        uid = "bob"
+        pki.ensureKeysBootstrapped().getOrThrow()
+        val bobAgreement = pki.localAgreementKeyPair()!!
+        val bobSigning = pki.localSigningKeyPair()!!
+        assertNotEquals(aliceAgreement, bobAgreement)
+        assertNotEquals(aliceSigning, bobSigning)
+
+        uid = "alice"
+        pki.ensureKeysBootstrapped().getOrThrow()
+        assertEquals(aliceAgreement, pki.localAgreementKeyPair())
+        assertEquals(aliceSigning, pki.localSigningKeyPair())
+        assertArrayEquals(
+            aliceAgreement.publicKey,
+            backend.fetchPublicKey("alice")!!.agreementPublicKey,
+        )
+        assertArrayEquals(
+            bobAgreement.publicKey,
+            backend.fetchPublicKey("bob")!!.agreementPublicKey,
+        )
+    }
+
+    @Test
+    fun failedRemoteResetRestoresExistingLocalKeyPairs() = runBlocking {
+        val store = InMemorySecretKeyStore()
+        val originalAgreement = PublicKeyCryptography.generateAgreementKeyPair()
+        val originalSigning = PublicKeyCryptography.generateSigningKeyPair()
+        store.storeAgreementKeyPair(originalAgreement)
+        store.storeSigningKeyPair(originalSigning)
+        val delegate = InMemoryRemotePkiStoreBackend()
+        val backend = object : RemotePkiStoreBackend by delegate {
+            override suspend fun savePublicKey(record: RemotePublicKeyRecord) {
+                throw IOException("Synthetic recoverable backend failure")
+            }
+        }
+        val pki = CloudPkiRepository(store, { "alice" }, remoteBackendOverride = backend)
+
+        assertTrue(pki.resetKeys().isFailure)
+        assertEquals(originalAgreement, store.readAgreementKeyPair())
+        assertEquals(originalSigning, store.readSigningKeyPair())
+    }
+
+    @Test
+    fun cloudBatchesAcceptOnlyDistinctValidAccountIdentifiersAndLibraryValidatedKeys() = runBlocking {
+        val requested = mutableListOf<List<String>>()
+        val delegate = InMemoryRemotePkiStoreBackend()
+        val backend = object : RemotePkiStoreBackend by delegate {
+            override suspend fun fetchPublicKeys(uids: List<String>): List<RemotePublicKeyRecord> {
+                requested.add(uids)
+                return emptyList()
+            }
+        }
+        val pki = CloudPkiRepository(InMemorySecretKeyStore(), { "alice" }, remoteBackendOverride = backend)
+        val resolved = pki.fetchRecipientPublicKeys(
+            listOf("alice", "", "bad/id", " alice ", "alice", "bob.smith"),
+        )
+        assertTrue(resolved.isEmpty())
+        assertEquals(listOf(listOf("alice", "bob.smith")), requested)
+        assertEquals(
+            listOf("alice", "bob.smith"),
+            AccountIdentifier.validDistinct(listOf("alice", "bad/id", "alice", "bob.smith")),
+        )
+
+        val agreement = PublicKeyCryptography.generateAgreementKeyPair()
+        val signing = PublicKeyCryptography.generateSigningKeyPair()
+        val validRecord = RemotePublicKeyRecord(
+            documentId = CloudSchema.publicKeyDocumentId("alice"),
+            ownerUid = "alice",
+            creatorUid = "alice",
+            agreementPublicKey = agreement.publicKey,
+            signingPublicKey = signing.publicKey,
+            videoEnvelopeVersion = 1,
+            updatedAtEpochMs = 1L,
+        )
+        val lowOrderRecord = validRecord.copy(
+            documentId = CloudSchema.publicKeyDocumentId("low-order"),
+            ownerUid = "low-order",
+            creatorUid = "low-order",
+            agreementPublicKey = ByteArray(32),
+        )
+        val filtered = CloudPkiRepository.filterAndDeduplicateRecipientKeys(
+            records = listOf(validRecord, lowOrderRecord),
+            expectedUids = setOf("alice", "low-order"),
+        )
+        assertEquals(listOf("alice"), filtered.map { it.uid })
     }
 
     @Test

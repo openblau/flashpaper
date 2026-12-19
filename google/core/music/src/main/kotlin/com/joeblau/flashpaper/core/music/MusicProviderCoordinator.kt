@@ -567,7 +567,7 @@ class MusicProviderCoordinator(
             musicTitle = track.title,
             musicArtist = track.artist.takeIf { it.isNotBlank() },
             musicUrl = track.externalUrl,
-            musicArtworkUrl = track.artworkUrl,
+            musicArtworkUrl = track.artworkUrl?.takeIf(MusicUrlSecurity::isAllowedArtworkUrl),
             musicProvider = track.provider,
         )
     }
