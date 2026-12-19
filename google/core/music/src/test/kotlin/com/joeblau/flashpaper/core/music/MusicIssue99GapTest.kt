@@ -95,6 +95,32 @@ class MusicIssue99GapTest {
     }
 
     @Test
+    fun reconnectCannotWriteBetweenAQueuedDeleteCheckAndItsDelete() = runBlocking<Unit> {
+        // The disconnect's delete has passed its "still disconnected?" check and is inside the store
+        // call when the user reconnects. The reconnect's write and publish must wait for that delete,
+        // otherwise the delete lands after the write and erases the newer session's credential.
+        val store = GapTokenStore(initial = "initial-refresh", blockOn = null, blockDelete = true)
+        val server = tokenServer(codeGrantToken = "reconnected-refresh")
+        val client = backgroundClient(store, server)
+        waitUntil { client.isConnected }
+
+        client.disconnect()
+        assertTrue(store.deleteStarted.await(5, TimeUnit.SECONDS))
+
+        val auth = client.beginAuthorization()
+        val reconnect = async(Dispatchers.IO) { client.completeAuthorization(callback(auth), auth) }
+        Thread.sleep(300)
+        assertEquals("the reconnect write must queue behind the in-flight delete", 0, store.writeCount.get())
+        store.allowDelete.countDown()
+
+        assertTrue(reconnect.await().isSuccess)
+        Thread.sleep(200)
+        assertEquals("reconnected-refresh", store.read())
+        assertTrue(client.isConnected)
+        assertTrue(client.connectedState.value)
+    }
+
+    @Test
     fun refreshTokenAndGenerationAreCapturedAtomicallySoADisconnectCannotSplitThem() = runBlocking<Unit> {
         val store = InMemorySpotifyTokenStore().apply { writeRefreshToken(accountKey, "initial-refresh") }
         val tokenRequests = AtomicInteger(0)
@@ -330,10 +356,17 @@ class MusicIssue99GapTest {
         }
     }
 
-    private inner class GapTokenStore(initial: String?, private val blockOn: String?) : SpotifyTokenStore {
+    private inner class GapTokenStore(
+        initial: String?,
+        private val blockOn: String?,
+        private val blockDelete: Boolean = false,
+    ) : SpotifyTokenStore {
         private val tokens = mutableMapOf<String, String>()
         val writeStarted = CountDownLatch(1)
         val allowWrite = CountDownLatch(1)
+        val deleteStarted = CountDownLatch(1)
+        val allowDelete = CountDownLatch(1)
+        val writeCount = AtomicInteger(0)
 
         init {
             if (initial != null) tokens[accountKey] = initial
@@ -348,10 +381,15 @@ class MusicIssue99GapTest {
                 writeStarted.countDown()
                 allowWrite.await(5, TimeUnit.SECONDS)
             }
+            writeCount.incrementAndGet()
             synchronized(tokens) { tokens[accountKey] = refreshToken }
         }
 
         override fun deleteRefreshToken(accountKey: String) {
+            if (blockDelete && deleteStarted.count > 0L) {
+                deleteStarted.countDown()
+                allowDelete.await(5, TimeUnit.SECONDS)
+            }
             synchronized(tokens) { tokens.remove(accountKey) }
         }
     }
