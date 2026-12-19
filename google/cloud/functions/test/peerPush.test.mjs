@@ -211,7 +211,42 @@ describe("paired push HTTPS endpoint", () => {
     assert.equal(sends, 90);
     assert.equal(Object.keys(mock.records.pushLimits).length, 90);
     assert.equal(Object.keys(mock.records.pushRouteLimits).length, 1);
-    assert.equal(Object.values(mock.records.pushRouteLimits)[0].count, 90);
+    assert.equal(mock.records.pushRouteLimits[digest("owner/v1\n" + registration.route + "\n" + registration.owner)].count, 90);
+  });
+
+  it("never charges sender or impostor traffic to a route owner's management quota", async () => {
+    const mock = fixture(async () => {});
+    globalThis.__fpPeerPushMock = mock;
+    const route = digest("victim-route");
+    const owner = digest("victim-owner");
+    const registration = { action: "register", route, owner, token: "token_".repeat(30) };
+    const registered = response();
+    await peerPush(request(registration, "owner-app-check"), registered);
+    assert.equal(registered.statusCode, 204);
+
+    // One paired sender floods the destination, refreshing App Check to dodge its caller quota.
+    const statuses = [];
+    for (let i = 0; i < 90; i++) {
+      const res = response();
+      await peerPush(request({ action: "notify", route, box: "a".repeat(96) }, `sender-${i}`), res);
+      statuses.push(res.statusCode);
+    }
+    assert.equal(statuses.filter(code => code === 204).length, 60);
+    // Someone who knows the route but not its owner credential cannot spend the owner's bucket either.
+    for (let i = 0; i < 90; i++) {
+      const res = response();
+      await peerPush(request({ ...registration, owner: digest(`impostor-${i}`) }, `impostor-${i}`), res);
+      assert.equal(res.statusCode, 403);
+    }
+
+    for (const body of [registration, { action: "revoke", route, owner }, registration]) {
+      const res = response();
+      await peerPush(request(body, "owner-app-check-refresh"), res);
+      assert.equal(res.statusCode, 204);
+    }
+    const ownerBucket = mock.records.pushRouteLimits[digest("owner/v1\n" + route + "\n" + owner)];
+    assert.equal(ownerBucket.count, 4);
+    assert.equal(mock.records.pushRouteLimits[digest(route)], undefined);
   });
 
   it("bounds concurrent endpoint capacity", () => {

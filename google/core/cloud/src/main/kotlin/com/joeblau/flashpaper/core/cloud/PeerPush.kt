@@ -183,6 +183,9 @@ internal suspend fun runPeerHandoff(
     revokeOldRoute()
 }
 
+/** The peerPush endpoint refused a request with HTTP 429; callers pause instead of continuing a burst. */
+internal class PeerPushRateLimited : IllegalStateException("Push rate limited (HTTP 429)")
+
 /** Keep the HKDF labels, recipient salt and ChaChaPoly combined format in sync with PeerPush.swift. */
 internal class PeerChannel(local: AgreementKeyPair, peer: ByteArray) {
     val incoming: String
@@ -290,6 +293,7 @@ class PeerPush internal constructor(
     private val postForResponseOverride: (suspend (String, Map<String, String>) -> Pair<Int, String>)? = null,
     private val uid: () -> String?,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val rateLimitPauseMs: Long = RATE_LIMIT_PAUSE_MS,
 ) : PeerNotifications {
     internal val media = PhoneMedia(
         context, scope, this, uid, onInbox, httpClientProvider, mediaBackgroundConnector,
@@ -794,6 +798,7 @@ class PeerPush internal constructor(
     private suspend fun post(user: String, fields: Map<String, String>) {
         val (statusCode, _) = postForResponse(user, fields)
         if (statusCode == 502) throw com.joeblau.flashpaper.core.model.ApplePushUnavailable()
+        if (statusCode == 429) throw PeerPushRateLimited()
         check(statusCode == 204) { "Push unavailable (HTTP $statusCode)" }
     }
 
@@ -805,6 +810,7 @@ class PeerPush internal constructor(
         )
         if (statusCode == 204) return
         if (statusCode == 502) throw com.joeblau.flashpaper.core.model.ApplePushUnavailable()
+        if (statusCode == 429) throw PeerPushRateLimited()
         check(false) { "Silent push unavailable (HTTP $statusCode)" }
     }
 
@@ -818,6 +824,13 @@ class PeerPush internal constructor(
                 "peer" to channel.destination,
             ),
         )
+        if (statusCode == 403) {
+            // The server no longer holds a live route for this channel (revoked, expired or pruned after
+            // a permanent token error). Drop the 24h registration stamp so the next refresh re-registers.
+            CloudPushBridge.latestFcmToken?.let {
+                prefs.edit().remove("registered." + (it + channel.incoming).fingerprint()).apply()
+            }
+        }
         check(statusCode == 200) { "Stream ticket unavailable (HTTP $statusCode)" }
         val ticket = Json.parseToJsonElement(body).jsonObject["ticket"]?.jsonPrimitive?.content.orEmpty()
         require(ticket.length == 43) { "Malformed stream ticket" }
@@ -872,6 +885,8 @@ class PeerPush internal constructor(
                         .remove("registered." + (token + oldChannel.incoming).fingerprint()).apply()
                 } catch (cancel: kotlinx.coroutines.CancellationException) {
                     throw cancel
+                } catch (limited: PeerPushRateLimited) {
+                    throw limited
                 } catch (_: Exception) {
                     FirebaseRuntime.safeLogWarn("PeerPush", "Peer key rotation acknowledgement deferred")
                 }
@@ -884,6 +899,7 @@ class PeerPush internal constructor(
         membershipsCache = null
         groupChanges.update { it + 1 }
         media.refresh()
+        var rateLimited = false
         registration.withLock {
             val token = CloudPushBridge.latestFcmToken ?: return@withLock
             val user = uid() ?: return@withLock
@@ -922,6 +938,9 @@ class PeerPush internal constructor(
                     registerChannel(current, peer, PeerChannel(current, peer))
                 } catch (cancel: kotlinx.coroutines.CancellationException) {
                     throw cancel
+                } catch (_: PeerPushRateLimited) {
+                    rateLimited = true
+                    return@withLock
                 } catch (_: Exception) {
                     FirebaseRuntime.safeLogWarn("PeerPush", "Peer push registration deferred")
                 }
@@ -948,13 +967,21 @@ class PeerPush internal constructor(
                         }
                     } catch (cancel: kotlinx.coroutines.CancellationException) {
                         throw cancel
+                    } catch (_: PeerPushRateLimited) {
+                        rateLimited = true
+                        return@withLock
                     } catch (_: Exception) {
                         FirebaseRuntime.safeLogWarn("PeerPush", "Peer key rotation probe deferred")
                     }
                 }
             }
             if (user == uid() && token == CloudPushBridge.latestFcmToken) {
-                completePendingHandoffs(user, token)
+                try {
+                    completePendingHandoffs(user, token)
+                } catch (_: PeerPushRateLimited) {
+                    rateLimited = true
+                    return@withLock
+                }
             }
 
             val identities = if (legacy != null) listOf(current, legacy) else listOf(current)
@@ -978,17 +1005,40 @@ class PeerPush internal constructor(
                         }
                     } catch (cancel: kotlinx.coroutines.CancellationException) {
                         throw cancel
+                    } catch (_: PeerPushRateLimited) {
+                        rateLimited = true
+                        return@withLock
                     } catch (_: Exception) {
                         FirebaseRuntime.safeLogWarn("PeerPush", "Invite push registration deferred")
                     }
                 }
             }
         }
+        if (rateLimited) {
+            // Unregistered routes keep no stamp, so the paused pass resumes exactly where it stopped.
+            FirebaseRuntime.safeLogWarn("PeerPush", "Peer push registration paused by rate limit")
+            scheduleRateLimitedRefresh()
+        }
         // Registration may have revoked routes whose membership changed; never start a media
         // session from a roster snapshot taken before that revalidation.
         membershipsCache = null
         media.syncInBackground(peerId = null)
         Unit
+    }
+
+    private val rateLimitedRefresh = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Resumes a registration pass the server paced with HTTP 429, at most once per pause window. */
+    private fun scheduleRateLimitedRefresh() {
+        if (!rateLimitedRefresh.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                kotlinx.coroutines.delay(rateLimitPauseMs)
+            } finally {
+                rateLimitedRefresh.set(false)
+            }
+            refresh()
+        }
     }
 
     override suspend fun sendTap(peer: ByteArray) = withContext(Dispatchers.IO) {
@@ -1298,8 +1348,10 @@ class PeerPush internal constructor(
                     }
                 }
             }
+            // Pending `rotate.ack.` handoffs survive: the peer already migrated locally and its old
+            // route is revoked here, so only a later FPK2 from this device can finish its rotation.
             for (slot in prefs.all.keys) {
-                if (slot.startsWith("registered.") || slot.startsWith("rotate.ack.")) changes.remove(slot)
+                if (slot.startsWith("registered.")) changes.remove(slot)
             }
             changes.apply()
             membershipsCache = null
@@ -1863,6 +1915,7 @@ class PeerPush internal constructor(
         private const val MAX_REPLAY_ENTRIES = 4096
         private const val MAX_CLOSED_PER_PEER = 32
         private const val MAX_PENDING_PEER_MEDIA = 128
+        internal const val RATE_LIMIT_PAUSE_MS = 60_000L
     }
 }
 
