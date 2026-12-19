@@ -88,6 +88,9 @@ function fixture(send) {
         },
       };
     },
+    async getAll(...docs) {
+      return docs.map(ref => ({ data: () => ref.data() }));
+    },
     async runTransaction(run) {
       return run({
         get: async ref => ({ data: () => ref.data() }),
@@ -247,6 +250,56 @@ describe("paired push HTTPS endpoint", () => {
     const ownerBucket = mock.records.pushRouteLimits[digest("owner/v1\n" + route + "\n" + owner)];
     assert.equal(ownerBucket.count, 4);
     assert.equal(mock.records.pushRouteLimits[digest(route)], undefined);
+  });
+
+  it("budgets sends per directional pair, so one flooding sender never starves another peer's taps", async () => {
+    // Routes are HKDF outputs of one pair's X25519 secret, salted by the recipient: only that sender and
+    // that recipient can name a route, so the per-destination budget is already a per-sender budget.
+    const sent = [];
+    const mock = fixture(async message => { sent.push(message.data.route); });
+    globalThis.__fpPeerPushMock = mock;
+    const token = "token_".repeat(30);
+    const fromFlooder = digest("route flooder->recipient");
+    const fromFriend = digest("route friend->recipient");
+    for (const [route, owner] of [[fromFlooder, digest("owner one")], [fromFriend, digest("owner two")]]) {
+      const res = response();
+      await peerPush(request({ action: "register", route, owner, token }, "recipient-app-check"), res);
+      assert.equal(res.statusCode, 204);
+    }
+    sent.length = 0;
+    const flood = [];
+    for (let i = 0; i < 90; i++) {
+      const res = response();
+      await peerPush(request({ action: "notify", route: fromFlooder, box: "a".repeat(96) }, `flooder-${i}`), res);
+      flood.push(res.statusCode);
+    }
+    assert.equal(flood.filter(code => code === 204).length, 60);
+    assert.ok(flood.slice(60).every(code => code === 429));
+    for (let i = 0; i < 60; i++) {
+      const res = response();
+      await peerPush(request({ action: "notify", route: fromFriend, box: "b".repeat(96) }, "friend-app-check"), res);
+      assert.equal(res.statusCode, 204);
+    }
+    assert.equal(sent.filter(route => route === fromFriend).length, 60);
+  });
+
+  it("answers a stream request with 403 only when the caller's own route is gone", async () => {
+    const route = digest("own incoming");
+    const owner = digest("own owner");
+    const peer = digest("peer incoming");
+    const live = ownerHash => ({
+      ownerHash, token: "token", count: 0, window: 0, expiresAt: { toDate: () => new Date(Date.now() + 60_000) },
+    });
+    for (const [scenario, expected] of [["both", 200], ["peer-missing", 404], ["own-missing", 403]]) {
+      const mock = fixture(async () => assert.fail("stream must not send FCM"));
+      if (scenario !== "own-missing") mock.records.pushRoutes[digest(route)] = live(digest(owner));
+      if (scenario !== "peer-missing") mock.records.pushRoutes[digest(peer)] = live(digest("peer owner"));
+      globalThis.__fpPeerPushMock = mock;
+      const res = response();
+      await peerPush(request({ action: "stream", route, owner, peer }), res);
+      assert.equal(res.statusCode, expected, scenario);
+      assert.equal(Object.keys(mock.records.streamTickets).length, expected === 200 ? 1 : 0);
+    }
   });
 
   it("bounds concurrent endpoint capacity", () => {

@@ -101,8 +101,12 @@ test("live pairing requires two active routes and proof of each side's own regis
   assert.equal(left.room, right.room);
   assert.notEqual(left.side, right.side);
   assert.throws(() => streamSession(input, b, a, now), { status: 403 });
-  assert.throws(() => streamSession(input, a, undefined, now), { status: 403 });
+  assert.throws(() => streamSession(input, undefined, b, now), { status: 403 });
   assert.throws(() => streamSession(input, a, b, b.expiresAt.getTime()), { status: 403 });
+  // Only the caller's own route decides 403 (re-register); a dead peer route is 404 and must not.
+  assert.throws(() => streamSession(input, a, undefined, now), { status: 404 });
+  const stale = { ...b, expiresAt: new Date(now - 1) };
+  assert.throws(() => streamSession(input, a, stale, now), { status: 404 });
   assert.throws(() => streamSession({ ...input, peer: route }, a, b, now), { status: 400 });
 });
 
