@@ -200,6 +200,13 @@ sealed class CloudSyncError(
         cause: Throwable? = null,
     ) : CloudSyncError(message, cause)
 
+    class PartialCleanup(
+        val deletedCount: Int,
+        val failedCount: Int,
+    ) : CloudSyncError(
+        "Deleted $deletedCount messages; $failedCount could not be removed. Try again to finish cleanup.",
+    )
+
     companion object {
         const val MAX_SIGN_IN_RETRY_DELAY_SECONDS: Double = 5.0
 

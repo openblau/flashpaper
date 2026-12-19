@@ -108,7 +108,10 @@ class GoogleAuthRepository(
      * FCM push wakeups never fail with [CloudSyncError.AccountUnavailable] while [authState] is
      * still [AuthState.Loading].
      */
-    suspend fun awaitSessionRestored(): AuthState = restorePersistedSessionIfLoading()
+    suspend fun awaitSessionRestored(): AuthState {
+        val current = _authState.value
+        return if (current is AuthState.Loading) restorePersistedSessionIfLoading() else current
+    }
 
     /**
      * Private local name suggestion derived from Google ID credential metadata.

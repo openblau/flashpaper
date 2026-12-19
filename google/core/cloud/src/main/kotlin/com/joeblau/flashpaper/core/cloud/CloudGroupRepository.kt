@@ -194,6 +194,7 @@ class CloudGroupRepository(
 
     override suspend fun fetchAllGroups(): Result<List<FlashGroup>> = withContext(ioDispatcher) {
         runCatching {
+            authRepository.awaitSessionRestored()
             val uid = authRepository.currentUidOrNull()
                 ?: throw CloudSyncError.AccountUnavailable()
             loadSavedOrderForAccount(uid)
@@ -205,6 +206,7 @@ class CloudGroupRepository(
             }
 
             val deduplicated = deduplicatedSortedGroups(fetched)
+            check(uid == authRepository.currentUidOrNull())
             persistLocalGroups(uid, deduplicated)
             _groups.value = deduplicated
             deduplicated
@@ -825,7 +827,7 @@ class CloudGroupRepository(
             val groups = FirebaseFirestore.getInstance().collection(CloudSchema.COLLECTION_GROUPS)
             // The owner query also finds groups created before personal Drive was introduced.
             val ownedDeferred = async {
-                groups.whereEqualTo("ownerUid", uid).get().await().documents
+                groups.whereEqualTo("ownerUid", uid).get(com.google.firebase.firestore.Source.SERVER).await().documents
                     .map { parseGroupSnapshot(it, uid) }
             }
             val joinedDeferreds = joinedIds.distinct()
@@ -833,7 +835,7 @@ class CloudGroupRepository(
                 .map { id ->
                     async {
                         try {
-                            val snapshot = groups.document(id).get().await()
+                            val snapshot = groups.document(id).get(com.google.firebase.firestore.Source.SERVER).await()
                             if (snapshot.exists()) parseGroupSnapshot(snapshot, uid) else null
                         } catch (error: FirebaseFirestoreException) {
                             if (error.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) throw error

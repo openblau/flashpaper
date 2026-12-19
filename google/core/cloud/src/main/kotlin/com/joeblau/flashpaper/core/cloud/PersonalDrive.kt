@@ -213,11 +213,14 @@ internal class PersonalDrive(
 
     suspend fun deliveries(uid: String) = list(uid, "drive", "appProperties has { key='sender' and value='${safe(uid)}' }")
 
+    suspend fun <T> withDeliveryLock(block: suspend () -> T): T = writes.withLock { block() }
+
     /** Publish the delivery reference only after every named reader has access. Never use link sharing. */
     suspend fun deliver(
         uid: String, addresses: Set<String>, ciphertext: ByteArray, documentPath: String,
+        reconcilePublication: (suspend (String) -> Boolean)? = null,
         publish: suspend (String) -> Unit,
-    ) {
+    ) = withDeliveryLock {
         require(addresses.isNotEmpty() && addresses.all { it.isNotBlank() && '@' in it })
         val id = create(uid, buildJsonObject {
             put("name", "Flashpaper encrypted message")
@@ -228,6 +231,7 @@ internal class PersonalDrive(
                 put("created", System.currentTimeMillis().toString())
             }
         }, ciphertext)
+        var publishStarted = false
         try {
             for (address in addresses) {
                 val grant = buildJsonObject {
@@ -238,9 +242,17 @@ internal class PersonalDrive(
                 call(uid, file(id) + "/permissions", "POST", grant.toString().toRequestBody(jsonType),
                     mapOf("sendNotificationEmail" to "false"))
             }
+            publishStarted = true
             publish("drive:$id")
         } catch (error: Exception) {
-            withContext(NonCancellable) { runCatching { delete(uid, id) } }
+            val preserveUpload = if (publishStarted && reconcilePublication != null) {
+                runCatching { reconcilePublication("drive:$id") }.getOrDefault(true)
+            } else {
+                false
+            }
+            if (!preserveUpload) {
+                withContext(NonCancellable) { runCatching { delete(uid, id) } }
+            }
             throw error
         }
     }

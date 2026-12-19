@@ -72,7 +72,7 @@ class CloudSyncAndFlushTest {
             storeKey("pairing.owner", owner.publicKey)
         }
         var ready = false
-        val push = PeerPush(
+        var push = PeerPush(
             MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
             CoroutineScope(SupervisorJob()).apply { cancel() }, // No outbound push or media tasks.
             ownedGroup = { group.takeIf { ready } }, onInbox = {}, uid = { "owner" },
@@ -92,6 +92,11 @@ class CloudSyncAndFlushTest {
         claim(b, secondBox)
         assertTrue(push.memberships().isEmpty())
         ready = true
+        push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() },
+            ownedGroup = { group.takeIf { ready } }, onInbox = {}, uid = { "owner" },
+        )
         push.retryLinkRequests()
         claim(b, secondBox)
         claim(b, b.request(third))
@@ -1312,9 +1317,13 @@ class CloudSyncAndFlushTest {
             var failReceiptSave = true
 
             val flakyReceiptBackend = object : RemoteMessageStoreBackend by delegateBackend {
-                override suspend fun downloadVideoEnvelopeCiphertext(groupId: String, envelopeId: String): ByteArray? {
+                override suspend fun downloadVideoEnvelopeCiphertext(
+                    groupId: String,
+                    envelopeId: String,
+                    downloadBudget: InboxDownloadBudget?,
+                ): ByteArray? {
                     downloadCount.incrementAndGet()
-                    return delegateBackend.downloadVideoEnvelopeCiphertext(groupId, envelopeId)
+                    return delegateBackend.downloadVideoEnvelopeCiphertext(groupId, envelopeId, downloadBudget)
                 }
 
                 override suspend fun saveVideoReceipts(receipts: List<RemoteVideoReceiptRecord>) {
@@ -1379,8 +1388,10 @@ class CloudSyncAndFlushTest {
             assertTrue(aliceMessages.sendMedia(videoFile, CaptureMediaType.VIDEO, group, PlaybackMetadata()).isSuccess)
             val envelopeId = delegateBackend.allVideoEnvelopeIds().single()
 
-            // First sync: Bob decrypts the video, but Firestore receipt write fails -> envelope MUST stay alive!
-            assertEquals(1, bobMessages.syncInbox().getOrThrow().size)
+            // First sync persists the tap and processed state, reports the receipt failure, and keeps the envelope alive.
+            val firstSync = bobMessages.syncInbox()
+            assertTrue(firstSync.exceptionOrNull() is IOException)
+            assertEquals(1, bobMessages.inboxTaps.value.size)
             assertEquals(1, downloadCount.get())
             assertEquals(1, bobHaptics.playedCues.size)
             assertTrue(delegateBackend.allVideoEnvelopeIds().contains(envelopeId))
