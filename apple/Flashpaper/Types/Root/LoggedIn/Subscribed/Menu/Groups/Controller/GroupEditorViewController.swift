@@ -26,7 +26,8 @@ private final class SymbolOptionButton: UIButton {
         super.accessibilityLabel = label
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
 final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PHPickerViewControllerDelegate {
@@ -35,10 +36,20 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     private let originalName: String
     private let originalIcon: GroupIcon?
     private let onCreated: ((CKRecord) -> Void)?
+    private let availableSymbols: [(String, String)]
     private var icon: GroupIcon?
     private var photo: UIImage?
     private var changedPhoto = false
     private var selectedTint: GroupIcon.Tint = .blue
+    private var photoSelection: UUID?
+    private var loadingPhoto = false
+    private var saving = false
+    private var inviteInFlight = false
+    var loadGroupPhoto: (NSItemProvider, @escaping (UIImage?, Error?) -> Void) -> Void = { provider, completion in
+        provider.loadObject(ofClass: UIImage.self) { object, error in
+            completion(object as? UIImage, error)
+        }
+    }
 
     private let preview = GroupAvatarView()
     private let previewName = UILabel()
@@ -68,10 +79,13 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         presenter.present(UINavigationController(rootViewController: editor), animated: true)
     }
 
-    init(group: CKRecord? = nil, onCreated: ((CKRecord) -> Void)? = nil) {
+    init(group: CKRecord? = nil, symbols: [(String, String)] = GroupIcon.symbols,
+         onCreated: ((CKRecord) -> Void)? = nil)
+    {
         self.group = group
         originalName = group?[GroupKey.name] as? String ?? ""
         self.onCreated = onCreated
+        availableSymbols = symbols
         if let url = (group?[GroupKey.avatar] as? CKAsset)?.fileURL, let data = try? Data(contentsOf: url) {
             icon = GroupIcon.read(from: data)
             if icon == nil { photo = UIImage(data: data) }
@@ -82,7 +96,8 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         super.init(nibName: nil, bundle: nil)
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -111,7 +126,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
             stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 18),
             stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -24),
             stack.centerXAnchor.constraint(equalTo: scroll.frameLayoutGuide.centerXAnchor),
-            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40)
+            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40),
         ])
 
         preview.contentMode = .scaleAspectFill
@@ -139,7 +154,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
             preview.widthAnchor.constraint(equalTo: preview.heightAnchor),
             previewName.bottomAnchor.constraint(equalTo: preview.bottomAnchor, constant: -7),
             previewName.leadingAnchor.constraint(equalTo: preview.leadingAnchor, constant: 10),
-            previewName.trailingAnchor.constraint(equalTo: preview.trailingAnchor, constant: -10)
+            previewName.trailingAnchor.constraint(equalTo: preview.trailingAnchor, constant: -10),
         ])
         stack.addArrangedSubview(tile)
         stack.setCustomSpacing(22, after: tile)
@@ -207,7 +222,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         stack.setCustomSpacing(24, after: membersHint)
 
         stack.addArrangedSubview(heading("Symbols"))
-        for (symbol, label) in GroupIcon.symbols {
+        for (symbol, label) in availableSymbols {
             let button = SymbolOptionButton(label: label)
             button.setImage(UIImage(systemName: symbol), for: .normal)
             button.setPreferredSymbolConfiguration(.init(pointSize: 21, weight: .semibold), forImageIn: .normal)
@@ -216,10 +231,11 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
             button.addAction(UIAction { [weak self] _ in self?.choose(.symbol(symbol)) }, for: .touchUpInside)
             symbolButtons.append(button)
         }
-        stack.addArrangedSubview(row(Array(symbolButtons.prefix(5)), spacing: 10))
-        let secondRow = row(Array(symbolButtons.suffix(5)), spacing: 10)
-        stack.addArrangedSubview(secondRow)
-        stack.setCustomSpacing(28, after: secondRow)
+        let symbolRows = symbolButtons.chunked(into: 5).map { row($0, spacing: 10) }
+        for symbolRow in symbolRows {
+            stack.addArrangedSubview(symbolRow)
+        }
+        if let lastSymbolRow = symbolRows.last { stack.setCustomSpacing(28, after: lastSymbolRow) }
 
         backgroundOptions.axis = .vertical
         backgroundOptions.spacing = 14
@@ -262,21 +278,20 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
 
     @objc private func updateName() {
         previewName.text = name.isEmpty ? L10n.titleGroupName : name
-        saveButton.isEnabled = inviteButton.isEnabled && !name.isEmpty && (name != originalName || icon != originalIcon || changedPhoto)
+        saveButton.isEnabled = !loadingPhoto && !saving && inviteButton.isEnabled && !name.isEmpty &&
+            (name != originalName || icon != originalIcon || changedPhoto)
     }
 
     private func invite(to group: CKRecord) {
         guard inviteButton.isEnabled else { return }
         view.endEditing(true)
         Haptics.play(.tap)
-        inviteButton.isEnabled = false
-        inviteButton.configuration?.showsActivityIndicator = true
-        updateName()
+        inviteInFlight = true
+        refresh()
         Task { [weak self, loadInviteURL] in
             defer {
-                self?.inviteButton.isEnabled = true
-                self?.inviteButton.configuration?.showsActivityIndicator = false
-                self?.updateName()
+                self?.inviteInFlight = false
+                self?.refresh()
             }
             do {
                 let url = try await loadInviteURL(group)
@@ -308,6 +323,14 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     }
 
     private func refresh() {
+        let interactive = !loadingPhoto && !saving
+        nameField.isEnabled = interactive
+        emojiField.isEnabled = interactive
+        inviteButton.isEnabled = interactive && !inviteInFlight
+        inviteButton.configuration?.showsActivityIndicator = inviteInFlight
+        for button in [emojiButton, photoButton, membersButton] + symbolButtons {
+            button.isEnabled = interactive
+        }
         updateName()
         let showsMembers = icon?.mark == .members
         membersHint.isHidden = !showsMembers
@@ -318,13 +341,13 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
             preview.image = icon?.image() ?? photo
         }
         backgroundOptions.isHidden = showsMembers || icon == nil
-        for (button, symbol) in zip(symbolButtons, GroupIcon.symbols) {
+        for (button, symbol) in zip(symbolButtons, availableSymbols) {
             button.isSelected = icon?.mark == .symbol(symbol.0)
             button.backgroundColor = button.isSelected ? selectedTint.color : .secondarySystemGroupedBackground
             button.tintColor = button.isSelected ? .white : .label
         }
         for (button, tint) in zip(colorButtons, GroupIcon.Tint.allCases) {
-            button.isEnabled = !backgroundOptions.isHidden
+            button.isEnabled = interactive && !backgroundOptions.isHidden
             button.isSelected = icon?.tint == tint
         }
         func configure(_ button: UIButton, _ title: String, _ symbol: String, _ selected: Bool) {
@@ -354,6 +377,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         }
         configure(photoButton, "Photo", "photo", icon == nil)
         configure(membersButton, "Members", "person.3.fill", showsMembers)
+        photoButton.configuration?.showsActivityIndicator = loadingPhoto
     }
 
     private func choose(_ mark: GroupIcon.Mark) {
@@ -387,6 +411,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     }
 
     private func pickPhoto() {
+        guard !loadingPhoto, !saving, presentedViewController == nil else { return }
         Haptics.play(.tap)
         view.endEditing(true)
         var config = PHPickerConfiguration(photoLibrary: .shared())
@@ -399,14 +424,31 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
 
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
-        guard let provider = results.first?.itemProvider else { return }
-        provider.loadObject(ofClass: UIImage.self) { [weak self] object, error in
-            guard let image = object as? UIImage else {
-                Task { @MainActor in self?.showError(error?.localizedDescription ?? "Unable to open this photo.") }
-                return
-            }
+        guard let provider = results.first?.itemProvider else {
+            photoSelection = nil
+            loadingPhoto = false
+            refresh()
+            return
+        }
+        loadPhoto(from: provider)
+    }
+
+    func loadPhoto(from provider: NSItemProvider) {
+        guard !saving else { return }
+        let selection = UUID()
+        photoSelection = selection
+        loadingPhoto = true
+        refresh()
+        loadGroupPhoto(provider) { [weak self] image, error in
             Task { @MainActor in
-                guard let self, let thumbnail = image.scale(to: 512) else { return }
+                guard let self, self.photoSelection == selection else { return }
+                self.photoSelection = nil
+                self.loadingPhoto = false
+                guard let thumbnail = image?.groupPhoto() else {
+                    self.refresh()
+                    self.showError(error?.localizedDescription ?? "Unable to open this photo.")
+                    return
+                }
                 self.photo = thumbnail
                 self.changedPhoto = true
                 self.icon = nil
@@ -420,6 +462,8 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         guard saveButton.isEnabled else { return }
         view.endEditing(true)
         Haptics.play(.tap)
+        saving = true
+        refresh()
         let spinner = UIActivityIndicatorView(style: .medium)
         spinner.startAnimating()
         navigationItem.rightBarButtonItem = UIBarButtonItem(customView: spinner)
@@ -439,10 +483,12 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
                 Haptics.play(.success)
                 dismiss(animated: true) { [onCreated] in onCreated?(saved) }
             } catch {
+                saving = false
                 view.isUserInteractionEnabled = true
                 navigationController?.isModalInPresentation = false
                 navigationItem.leftBarButtonItem?.isEnabled = true
                 navigationItem.rightBarButtonItem = saveButton
+                refresh()
                 showError(error.localizedDescription)
             }
         }

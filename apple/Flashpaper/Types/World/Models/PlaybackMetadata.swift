@@ -4,6 +4,18 @@
 import CoreLocation
 import UIKit
 
+nonisolated enum MediaDuration {
+    static func valid(_ seconds: TimeInterval) -> TimeInterval? {
+        guard seconds.isFinite, seconds > 0, seconds < Double(Int.max) else { return nil }
+        return seconds
+    }
+
+    static func label(_ seconds: TimeInterval, rounded rule: FloatingPointRoundingRule) -> String? {
+        guard valid(seconds) != nil, let rounded = valid(seconds.rounded(rule)) else { return nil }
+        return Duration.seconds(rounded).formatted(.time(pattern: .minuteSecond))
+    }
+}
+
 nonisolated struct PlaybackMetadata: Sendable {
     var group: String
     var author: String

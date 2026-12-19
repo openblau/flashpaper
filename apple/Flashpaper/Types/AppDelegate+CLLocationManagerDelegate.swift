@@ -20,7 +20,10 @@ extension AppDelegate: CLLocationManagerDelegate {
     nonisolated func locationManager(_: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let currentLocation = locations.last else { return }
         Task { @MainActor in
-            Current.currentLocationSubject.send(currentLocation)
+            let snapshot = self.locationSnapshots.update(currentLocation)
+            Current.currentLocationSubject.send(snapshot.location)
+            Current.currentAddressSubject.send(snapshot.address)
+            Current.currentLocationSnapshotSubject.send(snapshot)
             await self.reverseGeocode(location: currentLocation)
         }
     }
@@ -34,12 +37,11 @@ extension AppDelegate: CLLocationManagerDelegate {
         do {
             let mapItems = try await request.mapItems
             guard let item = mapItems.first else { return }
-            if let cityWithContext = item.addressRepresentations?.cityWithContext, !cityWithContext.isEmpty {
-                Current.currentAddressSubject.send(cityWithContext)
-            } else {
-                // Never fall back to exact street address when city-level context is unavailable.
-                Current.currentAddressSubject.send(nil)
-            }
+            let address = item.addressRepresentations?.cityWithContext
+            let city = address?.isEmpty == false ? address : nil
+            guard let snapshot = self.locationSnapshots.complete(location, address: city) else { return }
+            Current.currentAddressSubject.send(snapshot.address)
+            Current.currentLocationSnapshotSubject.send(snapshot)
         } catch {
             AppLogger.coreLocation.error("Reverse geocoding failed: \(error.localizedDescription, privacy: .public)")
         }

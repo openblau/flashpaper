@@ -20,6 +20,10 @@ import Testing
 import UIKit
 @testable import Flashpaper
 
+private final class RejectingInvitationPresenter: UIViewController {
+    override func present(_: UIViewController, animated _: Bool, completion _: (() -> Void)? = nil) {}
+}
+
 @Suite("Inviting to Flashpaper", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 @MainActor
 struct GroupInvitationTests {
@@ -46,6 +50,47 @@ struct GroupInvitationTests {
         #expect(defaults.object(forKey: SceneDelegate.pendingLink) as? Bool == true)
     }
 
+    @Test("A rejected phone invitation presentation clears its in-flight state for retry")
+    func rejectedPhoneLinkPresentation() async throws {
+        let defaults = UserDefaults.standard
+        let credentials = PeerCredentialStore.shared
+        let previousLink = defaults.object(forKey: SceneDelegate.pendingLink)
+        let previousStored = credentials.read(SceneDelegate.pendingLink)
+        let previousProfile = Current.cloudKitUserSubject.value
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        defer {
+            if let previousLink { defaults.set(previousLink, forKey: SceneDelegate.pendingLink) }
+            else { defaults.removeObject(forKey: SceneDelegate.pendingLink) }
+            if let previousStored { try? credentials.write(previousStored, for: SceneDelegate.pendingLink) }
+            else { credentials.remove(SceneDelegate.pendingLink) }
+            Current.cloudKitUserSubject.send(previousProfile)
+            Current.cloudKitGroupsSubject.send(previousGroups)
+        }
+        let profile = CKRecord(recordType: .userAlias)
+        // Pending links are account-scoped and live in the protected credential store (#82).
+        try credentials.write(["synthetic-invite", profile.recordID.recordName], for: SceneDelegate.pendingLink)
+        defaults.set(true, forKey: SceneDelegate.pendingLink)
+        Current.cloudKitUserSubject.send(profile)
+        Current.cloudKitGroupsSubject.send([])
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let presenter = RejectingInvitationPresenter()
+        window.rootViewController = presenter
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let delegate = SceneDelegate()
+        delegate.window = window
+        delegate.showPhoneLink()
+        #expect(delegate.presentingLink)
+        for _ in 0 ..< 20 where delegate.presentingLink {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!delegate.presentingLink)
+        #expect(credentials.read(SceneDelegate.pendingLink) == ["synthetic-invite", profile.recordID.recordName])
+    }
+
     @Test func phoneLinkUsesTheSameWireFormatAsAndroid() throws {
         let now: Int64 = 1_800_000_000_123
         let text = PhoneGroupLink.web + "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9GUEcxAQAAAABrSdIAEAAAAAAAQACAAAAAAAAAASAAAAAAAEAAgAAAAAAAAAIAAAGjGFxQe1dlZWtlbmQg8J-agA"
@@ -55,9 +100,9 @@ struct GroupInvitationTests {
         let androidBoxV1 = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlTHVSOlRBpXUbu9YnTrWR_nyIojkUPBDCUJCqS1-GVmpmceMq3ErJJ800NJJ0ZkFKcaL-liRPoSwR_MKJu-t6sIJ98-bg3Zo8P0NUkPf8mG5rA"
         // Hardened 215-char v2 ephemeral + HMAC possession-proof box (hides joiner's static pubkey).
         let v2Box = "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8BAgMEBQYHCAkKCwyfUhQHTv8lsrv7JFuIJNd7mqVZZu6qOd0piDm26uZ6dyzAmw94oJTr0CAjbY9eEwUiNcgkZcS2H6dH6eb0Le5NQEvMniZfBuY4C8UnywZwa_7c3mLQvCpbEgI5nA-Hm3Pt3yFCDfYS4prGBkHcRZRzDEHBGzQ"
-        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
-        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
-        let c = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(64..<96))
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0 ..< 32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32 ..< 64))
+        let c = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(64 ..< 96))
         let fixture = try PhoneGroupLink(owner: a.publicKey.rawRepresentation, offer: example.offer)
         #expect(try fixture.claimant(androidBoxV1, key: a, now: now) == b.publicKey.rawRepresentation)
         #expect(try fixture.claimant(v2Box, key: a, now: now) == b.publicKey.rawRepresentation)
@@ -191,7 +236,7 @@ struct GroupInvitationTests {
         #expect(try !joined(b, b.request(using: third), at: now))
         #expect(try !joined(a, a.request(using: second), at: now))
         let c = try issue(now + 1)
-        #expect(joined(a, firstBox, at: now + 60_000))
+        #expect(joined(a, firstBox, at: now + 60000))
         #expect(push.pendingLinkRequests(for: owner.publicKey.rawRepresentation).isEmpty)
         #expect(try joined(c, c.request(using: third), at: now + 120_000))
         #expect(Set(push.rows(owner).map(\.peer)) == Set([first, second, third].map { $0.publicKey.rawRepresentation }))
@@ -239,7 +284,7 @@ struct GroupInvitationTests {
         invite.sendActions(for: .touchUpInside)
         #expect(!invite.isEnabled)
         let deadline = ContinuousClock.now + .seconds(5)
-        while editor.presentedViewController == nil && ContinuousClock.now < deadline {
+        while editor.presentedViewController == nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         let options = try #require(editor.presentedViewController as? UIAlertController)
@@ -280,14 +325,14 @@ struct GroupInvitationTests {
         sheet.modalPresentationStyle = .pageSheet
         menu.present(sheet, animated: false)
         let presentDeadline = ContinuousClock.now + .seconds(5)
-        while menu.presentedViewController !== sheet && ContinuousClock.now < presentDeadline {
+        while menu.presentedViewController !== sheet, ContinuousClock.now < presentDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(menu.presentedViewController === sheet)
         #expect(!menu.canPresentGroupShare)
         sheet.dismiss(animated: false)
         let dismissDeadline = ContinuousClock.now + .seconds(5)
-        while menu.presentedViewController != nil && ContinuousClock.now < dismissDeadline {
+        while menu.presentedViewController != nil, ContinuousClock.now < dismissDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(menu.presentedViewController == nil)
@@ -305,7 +350,7 @@ struct GroupInvitationTests {
         var published = [Int]()
         let foreground = refresh.request {
             reads += 1
-            for change in 1...100 {
+            for change in 1 ... 100 {
                 _ = refresh.request(afterChange: true) {
                     reads += 1
                     published.append(change)
@@ -388,6 +433,14 @@ struct GroupInvitationTests {
         let other = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "g", zoneID: theirs))
         #expect(GroupInvitation.ownedGroups([other, mine]).map(\.recordID) == [mine.recordID])
         #expect(GroupInvitation.ownedGroups([other]).isEmpty)
+        let actions = menu.menuSections.flatMap(\.menuItems).map(\.action)
+        #expect(Set(actions).count == actions.count)
+        for (section, definition) in menu.menuSections.enumerated() {
+            for (row, item) in definition.menuItems.enumerated() {
+                #expect(MenuViewController.indexPath(for: item.action) == IndexPath(row: row, section: section))
+            }
+        }
+        #expect(MenuViewController.clearPendingMediaPath == MenuViewController.indexPath(for: .clearPendingMedia))
     }
 
     @Test("My Groups has only new group and nearby pairing in its toolbar")
@@ -524,7 +577,7 @@ struct GroupInvitationTests {
 struct CameraGroupGridTests {
     @Test("My Groups uses the same eight slots as each camera page")
     func groupSections() {
-        let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
+        let groups = (0 ..< 17).map { _ in CKRecord(recordType: .group) }
         for (count, sizes) in [(0, []), (1, [1]), (8, [8]), (9, [8, 1]), (16, [8, 8]), (17, [8, 8, 1])] {
             let snapshot = GroupPages.snapshot(Array(groups.prefix(count)))
             #expect(snapshot.sectionIdentifiers.map { snapshot.numberOfItems(inSection: $0) } == sizes)
@@ -532,17 +585,74 @@ struct CameraGroupGridTests {
         }
     }
 
+    @Test("Camera pages deduplicate records without creating invalid visible items")
+    func uniqueVisibleGroups() throws {
+        let original = CKRecord(recordType: .group)
+        let refreshed = CKRecord(recordType: .group, recordID: original.recordID)
+        refreshed[GroupKey.name] = "Current name"
+        let snapshot = GroupPages.snapshot([original, refreshed])
+        #expect(snapshot.numberOfItems == 1)
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 375, height: 187.5)
+        #expect(grid.showGroups([original, refreshed]) == 1)
+        grid.layoutIfNeeded()
+        #expect(grid.numberOfItems(inSection: 0) == 1)
+        #expect(grid.visibleCell(for: original.recordID) != nil)
+    }
+
+    @Test("Removing the final group applies an empty list snapshot")
+    func removeFinalGroup() {
+        let list = MyGroupsCollectionView()
+        let group = CKRecord(recordType: .group)
+        list.groupsDataSource.apply(GroupPages.snapshot([group]), animatingDifferences: false)
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 1)
+        list.groupsDataSource.apply(GroupPages.snapshot([]), animatingDifferences: false)
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 0)
+        #expect(list.groupsDataSource.snapshot().sectionIdentifiers.isEmpty)
+    }
+
+    @Test("Phone memberships do not turn a loading cloud snapshot into replacement groups")
+    func loadingSnapshotPreservesGroups() {
+        let phone = CKRecord(recordType: "PhoneGroup")
+        #expect(CameraGroupSnapshot.combining(native: nil, joined: [phone]) == nil)
+        let combined = CameraGroupSnapshot.combining(native: [], joined: [phone])
+        #expect(combined?.map(\.recordID) == [phone.recordID])
+        let cloud = CKRecord(recordType: .group)
+        #expect(CameraGroupSnapshot.combining(native: [cloud], joined: [phone])?.map(\.recordID) == [cloud.recordID, phone.recordID])
+    }
+
+    @Test("Camera tiles reconfigure when a replacement record has the same diffable identity")
+    func refreshIdenticalTileIdentity() throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 375, height: 187.5)
+        let original = CKRecord(recordType: "PhoneGroup", recordID: .init(recordName: "phone.fixture"))
+        original[GroupKey.name] = "Friends"
+        #expect(grid.showGroups([original]) == 1)
+        grid.layoutIfNeeded()
+        let path = IndexPath(item: 0, section: 0)
+        let cell = try #require(grid.cellForItem(at: path) as? ContactCollectionViewCell)
+        #expect(cell.record === original)
+        let replacement = CKRecord(recordType: "PhoneGroup", recordID: original.recordID)
+        replacement[GroupKey.name] = "Friends"
+        #expect(GroupValue(record: original) == GroupValue(record: replacement))
+        #expect(grid.showGroups([replacement]) == 1)
+        grid.layoutIfNeeded()
+        let refreshed = try #require(grid.cellForItem(at: path) as? ContactCollectionViewCell)
+        #expect(refreshed.record === replacement)
+    }
+
     @Test("Dragging a group keeps it on its destination page and repacks the other rows")
-    func moveAcrossPages() {
+    func moveAcrossPages() throws {
         let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
         let initial = GroupPages.snapshot(groups)
         let items = initial.itemIdentifiers
         for (source, before, expected) in [(0, 8, 8), (7, 8, 8), (1, 12, 12), (2, 16, 16),
-                                            (16, 1, 1), (10, 7, 7), (7, 1, 1), (0, 6, 5)] {
+                                           (16, 1, 1), (10, 7, 7), (7, 1, 1), (0, 6, 5)]
+        {
             var final = initial
             final.deleteItems([items[source]])
             final.insertItems([items[source]], beforeItem: items[before])
-            let result = GroupPages.reordered(from: initial, to: final)
+            let result = try #require(GroupPages.reordered(from: initial, to: final))
             var expectedIDs = groups.map(\.recordID)
             let moved = expectedIDs.remove(at: source)
             expectedIDs.insert(moved, at: expected)
@@ -551,8 +661,36 @@ struct CameraGroupGridTests {
         var last = initial
         last.deleteItems([items[16]])
         last.appendItems([items[16]], toSection: 0)
-        let moved = GroupPages.reordered(from: initial, to: last)
+        let moved = try #require(GroupPages.reordered(from: initial, to: last))
         #expect(moved[7].recordID == groups[16].recordID)
+    }
+
+    @Test("Reordering rejects missing, foreign, nil, and duplicate group identifiers")
+    func validateReorderedGroups() {
+        let groups = (0..<3).map { _ in CKRecord(recordType: .group) }
+        let initial = GroupPages.snapshot(groups)
+        let items = initial.itemIdentifiers
+
+        var missing = initial
+        missing.deleteItems([items[1]])
+        #expect(GroupPages.reordered(from: initial, to: missing) == nil)
+
+        var foreign = initial
+        foreign.deleteItems([items[1]])
+        foreign.insertItems([GroupValue(record: CKRecord(recordType: .group))], beforeItem: items[2])
+        #expect(GroupPages.reordered(from: initial, to: foreign) == nil)
+
+        var duplicate = initial
+        let refreshed = CKRecord(recordType: .group, recordID: groups[0].recordID)
+        refreshed[GroupKey.name] = "Refreshed"
+        duplicate.deleteItems([items[1]])
+        duplicate.insertItems([GroupValue(record: refreshed)], beforeItem: items[2])
+        #expect(GroupPages.reordered(from: initial, to: duplicate) == nil)
+
+        var nilRecord = initial
+        nilRecord.deleteItems([items[1]])
+        nilRecord.insertItems([GroupValue(record: nil)], beforeItem: items[2])
+        #expect(GroupPages.reordered(from: initial, to: nilRecord) == nil)
     }
 
     @Test("Group order survives refresh and renaming, isolates accounts and appends new groups")
@@ -574,6 +712,13 @@ struct CameraGroupGridTests {
         let ordered = pages.ordered(refresh, account: "A")
         #expect(ordered.map(\.recordID) == [joined.recordID, owned.recordID, added.recordID])
         #expect(ordered.first === updated)
+        let migrated = pages.ordered(refresh, account: "_stable-account", legacyAccount: "A")
+        #expect(migrated.map(\.recordID) == ordered.map(\.recordID))
+        #expect(defaults.array(forKey: "camera.groupOrder._stable-account") != nil)
+        #expect(defaults.array(forKey: "camera.groupOrder.A") == nil)
+        pages.save(refresh, account: "_stable-account", legacyAccount: "A")
+        #expect(defaults.array(forKey: "camera.groupOrder.A") == nil)
+        #expect(pages.ordered(refresh, account: "_stable-account").map(\.recordID) == refresh.map(\.recordID))
         let list = MyGroupsCollectionView()
         list.frame = CGRect(x: 0, y: 0, width: 375, height: 648)
         list.groupsDataSource.apply(GroupPages.snapshot(ordered), animatingDifferences: false)
@@ -706,9 +851,9 @@ struct CameraGroupGridTests {
         grid.layoutIfNeeded()
         let loading = try #require(grid.backgroundView?.layer.sublayers?.compactMap { ($0 as? CAShapeLayer)?.frame })
         try #require(loading.count == 8)
-        _ = grid.showGroups((0..<8).map { _ in CKRecord(recordType: .group) })
+        _ = grid.showGroups((0 ..< 8).map { _ in CKRecord(recordType: .group) })
         grid.layoutIfNeeded()
-        let frames = try (0..<8).map { index in
+        let frames = try (0 ..< 8).map { index in
             try #require(grid.layoutAttributesForItem(at: IndexPath(item: index, section: 0))).frame
         }
         // A 375-point screen gives the grid a half-pixel bottom edge at 3x.
@@ -718,7 +863,7 @@ struct CameraGroupGridTests {
             let last = try #require(tiles.last)
             #expect(abs(last.maxX - grid.bounds.width) <= edgeTolerance)
             #expect(abs(last.maxY - grid.bounds.height) <= edgeTolerance)
-            for index in 0..<8 {
+            for index in 0 ..< 8 {
                 if index % 4 != 0 { #expect(abs(tiles[index].minX - tiles[index - 1].maxX - 1) < 0.001) }
                 if index >= 4 { #expect(abs(tiles[index].minY - tiles[index - 4].maxY - 1) < 0.001) }
             }
@@ -734,7 +879,7 @@ struct CameraGroupGridTests {
     @Test("Empty slots stay on the final page without creating capture targets")
     func emptyGroupSlots() throws {
         let grid = ContactsCollectionView()
-        let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
+        let groups = (0 ..< 17).map { _ in CKRecord(recordType: .group) }
         for (count, page, occupied) in [(0, 0, 0), (1, 0, 1), (8, 0, 8), (9, 1, 1), (17, 2, 1), (6, 0, 6)] {
             _ = grid.showGroups(Array(groups.prefix(count)))
             for width in [CGFloat(390), 420] {
@@ -747,7 +892,7 @@ struct CameraGroupGridTests {
                 #expect(slots.frame == grid.bounds)
                 #expect(slots.animationKeys()?.isEmpty ?? true)
                 #expect(grid.numberOfItems(inSection: 0) == count)
-                for index in 0..<8 {
+                for index in 0 ..< 8 {
                     let center = CGPoint(x: (CGFloat(index % 4) + 0.5) * width / 4,
                                          y: (CGFloat(index / 4) + 0.5) * width / 4)
                     #expect(path.contains(center) == (index >= occupied))
@@ -794,7 +939,7 @@ struct CameraGroupGridTests {
         let grid = ContactsCollectionView()
         grid.frame = CGRect(x: 0, y: 605, width: 390, height: 195)
         grid.contentInsetAdjustmentBehavior = .never
-        let groups = (0..<16).map { _ in CKRecord(recordType: .group) }
+        let groups = (0 ..< 16).map { _ in CKRecord(recordType: .group) }
         groups.forEach { $0[GroupKey.name] = "Team" }
         _ = grid.showGroups(groups)
         host.addSubview(grid)
@@ -848,7 +993,7 @@ struct CameraGroupGridTests {
     func paging(width: Int) throws {
         let grid = ContactsCollectionView()
         grid.frame = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(width) / 2)
-        let records = (0..<17).map { _ in CKRecord(recordType: .group) }
+        let records = (0 ..< 17).map { _ in CKRecord(recordType: .group) }
         for (count, pages) in [(8, 1), (9, 2), (16, 2), (17, 3), (1, 1)] {
             #expect(grid.showGroups(Array(records.prefix(count))) == pages)
             grid.layoutIfNeeded()
@@ -864,6 +1009,60 @@ struct CameraGroupGridTests {
 
 @Suite("Camera editing and switching", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct CameraFlipAnimationTests {
+    @Test("Pending camera presentations wait for visibility and are consumed once")
+    func presentationQueue() {
+        var queue = CameraPresentationQueue()
+        queue.request(.playback)
+        let blocked = queue.consume(ready: false)
+        #expect(blocked == nil)
+        #expect(queue.pending == .playback)
+        queue.request(.menu)
+        let presented = queue.consume(ready: true)
+        #expect(presented == .menu)
+        let duplicate = queue.consume(ready: true)
+        #expect(duplicate == nil && queue.pending == nil)
+        queue.request(.playback)
+        queue.request(.camera)
+        let dismissed = queue.consume(ready: true)
+        #expect(queue.pending == nil && dismissed == nil)
+        queue.request(.search)
+        queue.request(.none)
+        #expect(queue.pending == nil)
+    }
+
+    @MainActor @Test("The camera menu can reopen without overlapping its previous presentation")
+    func reopenCameraMenu() async throws {
+        let previous = Current.presentViewContollersSubject.value
+        Current.presentViewContollersSubject.send(.none)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = CameraViewController()
+        window.rootViewController = UINavigationController(rootViewController: camera)
+        window.isHidden = false
+        defer {
+            camera.dismiss(animated: false)
+            window.isHidden = true
+            Current.presentViewContollersSubject.send(previous)
+        }
+        window.layoutIfNeeded()
+        let item = try #require(camera.navigationItem.leftBarButtonItem)
+        let action = try #require(item.action)
+        for _ in 0..<2 {
+            UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while camera.presentedViewController == nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let menu = try #require(camera.presentedViewController as? UINavigationController)
+            #expect(menu.topViewController is MenuViewController)
+            camera.dismiss(animated: false)
+            while camera.presentedViewController != nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(camera.presentedViewController == nil)
+        }
+    }
+
     @Test("A stalled preview gets one automatic repair and a retry only if it is still blank")
     @MainActor
     func previewRecovery() async {
@@ -922,7 +1121,7 @@ struct CameraFlipAnimationTests {
         Current.mediaActionSubject.send(.primeVideo(at: .zero))
         NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: UIApplication.shared)
         #expect(Current.mediaActionSubject.value == .none)
-        for _ in 0..<5 {
+        for _ in 0 ..< 5 {
             Current.mediaActionSubject.send(.primeVideo(at: .zero))
             NotificationCenter.default.post(name: AVCaptureSession.wasInterruptedNotification, object: session)
             NotificationCenter.default.post(name: AVCaptureSession.interruptionEndedNotification, object: session)
@@ -1277,25 +1476,60 @@ struct CameraFlipAnimationTests {
     }
 
     #if !targetEnvironment(simulator)
-    @Test("Music Sync stays open across playback ticks and item changes",
-          .enabled(if: MPMediaLibrary.authorizationStatus() == .authorized))
+        @Test("Music Sync stays open across playback ticks and item changes",
+              .enabled(if: MPMediaLibrary.authorizationStatus() == .authorized))
+        @MainActor
+        func musicRefresh() async throws {
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            let panel = MusicPlaybackView(keyboardHeight: 347)
+            panel.frame.size.width = 420
+            let player = MPMusicPlayerController.systemMusicPlayer
+            for _ in 0 ..< 2 {
+                window.addSubview(panel)
+                try await Task.sleep(for: .milliseconds(1150))
+                NotificationCenter.default.post(name: .MPMusicPlayerControllerNowPlayingItemDidChange, object: player)
+                try await Task.sleep(for: .milliseconds(100))
+                #expect(panel.descendant(UISwitch.self)?.isEnabled == true)
+                panel.removeFromSuperview()
+            }
+        }
+    #endif
+
+    @Test("Music progress and notification generation stop when the panel leaves its window")
     @MainActor
-    func musicRefresh() async throws {
+    func musicTimerStopsOnViewChanges() async throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        let panel = MusicPlaybackView(keyboardHeight: 347)
-        panel.frame.size.width = 420
-        let player = MPMusicPlayerController.systemMusicPlayer
-        for _ in 0 ..< 2 {
-            window.addSubview(panel)
-            try await Task.sleep(for: .milliseconds(1150))
-            NotificationCenter.default.post(name: .MPMusicPlayerControllerNowPlayingItemDidChange, object: player)
-            try await Task.sleep(for: .milliseconds(100))
-            #expect(panel.descendant(UISwitch.self)?.isEnabled == true)
-            panel.removeFromSuperview()
-        }
+        defer { window.isHidden = true }
+        let player = PreviewPlayer()
+        let panel = MusicPlaybackView(keyboardHeight: 347, player: player)
+        window.addSubview(panel)
+        #expect(player.notificationStartCount == 1)
+        panel.removeFromSuperview()
+        #expect(player.notificationEndCount == 1)
+        let reads = player.playbackTimeReads
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(player.playbackTimeReads == reads)
+        window.addSubview(panel)
+        panel.removeFromSuperview()
+        #expect(player.notificationStartCount == 2)
+        #expect(player.notificationEndCount == 2)
     }
-    #endif
+
+    @Test("Finishing a photo capture recovers a missing processing callback independently")
+    @MainActor
+    func photoCaptureFinishesWithoutProcessing() {
+        let controller = CameraViewController()
+        let sensors = CaptureSensors(location: nil, address: nil, activity: nil, weatherArea: nil)
+        controller.photoCaptures[41] = .init(sendID: UUID(), group: nil, watermark: nil, sensors: sensors)
+        controller.photoCaptures[42] = .init(sendID: UUID(), group: nil, watermark: nil, sensors: sensors)
+        controller.failPhoto(41)
+        #expect(controller.photoCaptures[41] == nil)
+        #expect(controller.photoCaptures[42] != nil)
+        controller.failPhoto(41)
+        #expect(controller.photoCaptures.count == 1)
+    }
 
     @Test("Both the artwork and native switch toggle music sync exactly once")
     @MainActor
@@ -1424,7 +1658,7 @@ struct CameraFlipAnimationTests {
         Current.musicSyncSubject.send(true)
         Current.editingSubject.send(.none)
         var deadline = ContinuousClock.now + .seconds(10)
-        while (!caption.isSelected || !music.isSelected), ContinuousClock.now < deadline {
+        while !caption.isSelected || !music.isSelected, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         #expect(caption.tintColor == CameraEditorTool.text.color)
@@ -1472,7 +1706,9 @@ struct CameraFlipAnimationTests {
             switched = true
         }
         let deadline = ContinuousClock.now + .seconds(10)
-        while !switched, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        while !switched, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         #expect(switched)
     }
 
@@ -1580,7 +1816,7 @@ struct CameraFlipAnimationTests {
         let navigation = camera.navigationItem
         camera.updateInbox(.fetching)
         #expect(navigation.rightBarButtonItem?.customView is UIActivityIndicatorView)
-        let urls = (0..<100).map { URL(filePath: "/test-\($0).mov") }
+        let urls = (0 ..< 100).map { URL(filePath: "/test-\($0).mov") }
         camera.updateInbox(.completedFetching([urls[0]]))
         let item = try #require(navigation.rightBarButtonItem)
         let slot = try #require(item.customView as? UIStackView)
@@ -1668,7 +1904,7 @@ struct CameraFlipAnimationTests {
             overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
             overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
             overlay.topAnchor.constraint(equalTo: host.topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
         ])
         host.layoutIfNeeded()
         #expect(overlay.bounds.width == CGFloat(width))
@@ -1750,7 +1986,7 @@ struct CameraFlipAnimationTests {
         #expect(dots.backgroundStyle == .automatic)
         #expect(item.hidesSharedBackground)
 
-        Current.cloudKitGroupsSubject.send((0..<17).map { _ in CKRecord(recordType: .group) })
+        Current.cloudKitGroupsSubject.send((0 ..< 17).map { _ in CKRecord(recordType: .group) })
         await flushCameraUpdates()
         grid.layoutIfNeeded()
         #expect(dots.numberOfPages == 3)
@@ -1786,7 +2022,7 @@ struct CameraFlipAnimationTests {
             overlay.widthAnchor.constraint(equalTo: host.widthAnchor),
             overlay.heightAnchor.constraint(equalTo: host.heightAnchor),
             overlay.centerXAnchor.constraint(equalTo: host.centerXAnchor),
-            overlay.centerYAnchor.constraint(equalTo: host.centerYAnchor)
+            overlay.centerYAnchor.constraint(equalTo: host.centerYAnchor),
         ])
         host.layoutIfNeeded()
         let buttons = try ["Sensors", "Draw", "Music Sync", "Text"].map { label in

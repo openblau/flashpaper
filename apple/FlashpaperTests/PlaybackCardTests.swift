@@ -148,7 +148,7 @@ struct PlaybackCardTests {
         try store.save(second)
         let items = try store.items()
         #expect(items.map(\.lastPathComponent) == [second.lastPathComponent, first.lastPathComponent])
-        let pager = SavedTapPager(items: items, startingAt: 1, store: store)
+        let pager = try #require(SavedTapPager(items: items, startingAt: 1, store: store))
         #expect(pager.navigationOrientation == .vertical)
         let current = try #require(pager.viewControllers?.first as? PlaybackViewController)
         #expect(current.messageURL == items[1])
@@ -163,6 +163,45 @@ struct PlaybackCardTests {
         #expect(next?.messageURL == items[1])
         current.dismissAction()
         #expect(try store.items() == items)
+    }
+
+    @Test("Saved media requires its account and rejects empty or out-of-range pages")
+    @MainActor
+    func savedStorageResolutionAndPageBounds() throws {
+        let previous = Current.cloudKitUserSubject.value
+        defer { Current.cloudKitUserSubject.send(previous) }
+        Current.cloudKitUserSubject.send(nil)
+        let source = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        try Data([1]).write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let unresolved = SavedTapStore.current
+        #expect(!unresolved.contains(source))
+        #expect(throws: SavedTapStore.ResolutionError.accountUnavailable) { try unresolved.save(source) }
+        #expect(throws: SavedTapStore.ResolutionError.accountUnavailable) { try unresolved.items() }
+
+        let firstID = CKRecord.ID(recordName: "fixture-a-" + UUID().uuidString)
+        Current.cloudKitUserSubject.send(CKRecord(recordType: "User", recordID: firstID))
+        let first = SavedTapStore.current
+        let secondID = CKRecord.ID(recordName: "fixture-b-" + UUID().uuidString)
+        Current.cloudKitUserSubject.send(CKRecord(recordType: "User", recordID: secondID))
+        #expect(first.directory != SavedTapStore.current.directory)
+        #expect(first.directory.lastPathComponent != "local")
+
+        let store = SavedTapStore(directory: source.deletingLastPathComponent())
+        #expect(SavedTapPager(items: [], startingAt: 0, store: store) == nil)
+        #expect(SavedTapPager(items: [source], startingAt: -1, store: store) == nil)
+        #expect(SavedTapPager(items: [source], startingAt: 1, store: store) == nil)
+        #expect(SavedTapPager(items: [source], startingAt: 0, store: store) != nil)
+    }
+
+    @Test("Saved media labels accept only finite, representable positive durations")
+    func savedMediaDurationLabels() {
+        #expect(MediaDuration.label(65.2, rounded: .up) == "1:06")
+        #expect(MediaDuration.label(65.2, rounded: .down) == "1:05")
+        for invalid in [0, -1, .nan, .infinity, -.infinity, .greatestFiniteMagnitude, Double(Int.max)] {
+            #expect(MediaDuration.valid(invalid) == nil)
+            #expect(MediaDuration.label(invalid, rounded: .up) == nil)
+        }
     }
 
     @Test("New arrivals join the end of the active movie queue without replacing the player or preview")
@@ -244,6 +283,44 @@ struct PlaybackCardTests {
         #expect(tap.view.layer.sublayers?.contains(where: { $0 is CAMetalLayer }) != true)
         #expect(!FileManager.default.fileExists(atPath: files[0].path))
         #expect(files.dropFirst().allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
+    @Test("Metal dissolve pauses in the background and resumes without a time jump")
+    @MainActor
+    func suspendDissolve() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let stack = UIView(frame: CGRect(origin: .zero, size: size))
+        controller.view.addSubview(stack)
+        let effect = FlashpaperCardDissolve()
+        let rendererDeadline = ContinuousClock.now + .seconds(10)
+        while !effect.hasPreparedRenderer, ContinuousClock.now < rendererDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(effect.hasPreparedRenderer)
+        var completed = false
+        effect.run(on: stack) { completed = true }
+        let preparedDeadline = ContinuousClock.now + .seconds(10)
+        while effect.isDisplayLinkPaused == nil, !completed, ContinuousClock.now < preparedDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(!completed)
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: UIApplication.shared)
+        #expect(effect.isRenderingSuspended && effect.isDisplayLinkPaused == true)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!completed)
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: UIApplication.shared)
+        #expect(!effect.isRenderingSuspended && effect.isDisplayLinkPaused == false)
+        let finishDeadline = ContinuousClock.now + .seconds(10)
+        while !completed, ContinuousClock.now < finishDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(completed && stack.isHidden && stack.layer.mask == nil)
     }
 
     @Test("A preview arriving under a moving card leaves the gesture intact")

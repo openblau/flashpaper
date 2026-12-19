@@ -36,7 +36,10 @@ nonisolated enum OutgoingMovie {
         let size = try await track.orientedRenderLayout().renderSize
         let range = try await track.load(.timeRange)
         guard size.width > 0, size.height > 0, abs(size.width * 16 - size.height * 9) < 1,
-              range.duration.isNumeric, range.duration > .zero else { throw ValidationError.invalidVideo }
+              range.duration.isNumeric, range.duration > .zero,
+              try await MovieTimelineAlignment.alignedTimeRange(for: asset).isValid else {
+            throw ValidationError.invalidVideo
+        }
         return size
     }
 }
@@ -53,6 +56,58 @@ nonisolated enum MusicMixDucking {
         let startVolume: Float
         let endVolume: Float
         let timeRange: CMTimeRange
+    }
+
+    struct RMSMeasurement {
+        let samplesPerWindow: Int
+        private var windows: [Float] = []
+        private var sumSquares = 0.0
+        private var countInWindow = 0
+
+        init(sampleRate: Int = 16_000) {
+            samplesPerWindow = max(1, Int((Double(sampleRate) * MusicMixDucking.windowDurationSeconds).rounded()))
+        }
+
+        mutating func consume(_ sample: CMSampleBuffer) {
+            guard let block = sample.dataBuffer else { return }
+            let sizes = (try? sample.sampleSizes()) ?? []
+            let declaredLength = if sizes.count == sample.numSamples {
+                sizes.reduce(0, +)
+            } else if sizes.count == 1, let size = sizes.first {
+                size * sample.numSamples
+            } else {
+                block.dataLength
+            }
+            let length = min(block.dataLength, declaredLength)
+            guard length > 0 else { return }
+            var data = Data(count: length)
+            let copied = data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) -> OSStatus in
+                guard let base = bytes.baseAddress else { return -1 }
+                return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: base)
+            }
+            guard copied == kCMBlockBufferNoErr else { return }
+            data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                for value in bytes.bindMemory(to: Float.self) {
+                    let sample = Double(value)
+                    sumSquares += sample * sample
+                    countInWindow += 1
+                    if countInWindow >= samplesPerWindow {
+                        windows.append(Float(sqrt(sumSquares / Double(countInWindow))))
+                        sumSquares = 0
+                        countInWindow = 0
+                    }
+                }
+            }
+        }
+
+        mutating func finish() -> [Float]? {
+            if countInWindow > 0 {
+                windows.append(Float(sqrt(sumSquares / Double(countInWindow))))
+                sumSquares = 0
+                countInWindow = 0
+            }
+            return windows.isEmpty ? nil : windows
+        }
     }
 
     static func measureMicrophoneRMS(in asset: AVAsset,
@@ -75,39 +130,11 @@ nonisolated enum MusicMixDucking {
             output.alwaysCopiesSampleData = false
             let provider = reader.outputProvider(for: output)
             try reader.start()
-
-            let samplesPerWindow = max(1, Int((Double(sampleRate) * windowDurationSeconds).rounded()))
-            var windows: [Float] = []
-            var sumSquares: Double = 0
-            var countInWindow = 0
-
+            var measurement = RMSMeasurement(sampleRate: sampleRate)
             while let frame = try await provider.next() {
-                frame.withUnsafeSampleBuffer { sampleBuffer in
-                    guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
-                    var length = 0
-                    var contiguousLength = 0
-                    var dataPointer: UnsafeMutablePointer<Int8>?
-                    guard CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: &contiguousLength,
-                                                      totalLengthOut: &length, dataPointerOut: &dataPointer) == kCMBlockBufferNoErr,
-                          contiguousLength == length, let base = dataPointer else { return }
-                    let floatCount = length / MemoryLayout<Float>.size
-                    let floats = UnsafeRawPointer(base).bindMemory(to: Float.self, capacity: floatCount)
-                    for i in 0 ..< floatCount {
-                        let s = Double(floats[i])
-                        sumSquares += s * s
-                        countInWindow += 1
-                        if countInWindow >= samplesPerWindow {
-                            windows.append(Float(sqrt(sumSquares / Double(countInWindow))))
-                            sumSquares = 0
-                            countInWindow = 0
-                        }
-                    }
-                }
+                frame.withUnsafeSampleBuffer { measurement.consume($0) }
             }
-            if countInWindow > 0 {
-                windows.append(Float(sqrt(sumSquares / Double(countInWindow))))
-            }
-            return windows.isEmpty ? nil : windows
+            return measurement.finish()
         } catch {
             return nil
         }
@@ -305,13 +332,14 @@ nonisolated enum VideoWatermarkCompositor {
                              image: UIImage,
                              metadata: [AVMetadataItem]? = nil) async throws -> URL {
         let aligned = try await MovieTimelineAlignment.alignedTimeRange(for: movie)
+        guard aligned.isValid else { throw OutgoingMovie.ValidationError.invalidVideo }
         return try await export(
             movie,
             original: movie,
             image: image,
             metadata: metadata,
             mix: nil,
-            exportDuration: aligned.isValid ? aligned.duration : nil
+            exportDuration: aligned.duration
         )
     }
 
@@ -407,6 +435,7 @@ extension CameraViewController {
             return
         }
         defer { if movieURL != url { cleanUp(url: movieURL) } }
+        guard isSendPending(sendID) else { return }
 
         AppLogger.avFoundation.info("Movie preparation took \(String(describing: start.duration(to: .now)), privacy: .public)")
         let recipients = await lookup

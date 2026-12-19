@@ -35,7 +35,8 @@ struct MotionEstimate {
     private var transition: ContinuousClock.Instant?
 
     mutating func update(_ flags: Set<FlashActivity>, confidence: CMMotionActivityConfidence,
-                         at time: ContinuousClock.Instant = .now) {
+                         at time: ContinuousClock.Instant = .now)
+    {
         let activity = [FlashActivity.automotive, .cycling, .running, .walking, .stationary]
             .first { flags.contains($0) }
         guard let activity else {
@@ -114,6 +115,39 @@ final class MotionSensor {
     }
 }
 
+nonisolated struct LocationSnapshot: Sendable {
+    static let maximumAge: TimeInterval = 300
+
+    let location: CLLocation
+    let address: String?
+
+    func matches(_ other: CLLocation) -> Bool {
+        location.timestamp == other.timestamp && location.coordinate.latitude == other.coordinate.latitude &&
+            location.coordinate.longitude == other.coordinate.longitude
+    }
+
+    func fresh(at now: Date = Date()) -> Self? {
+        abs(location.timestamp.timeIntervalSince(now)) <= Self.maximumAge ? self : nil
+    }
+}
+
+struct LocationSnapshotTracker {
+    private(set) var current: LocationSnapshot?
+
+    mutating func update(_ location: CLLocation) -> LocationSnapshot {
+        let snapshot = LocationSnapshot(location: location, address: nil)
+        current = snapshot
+        return snapshot
+    }
+
+    mutating func complete(_ location: CLLocation, address: String?) -> LocationSnapshot? {
+        guard current?.matches(location) == true else { return nil }
+        let snapshot = LocationSnapshot(location: location, address: address)
+        current = snapshot
+        return snapshot
+    }
+}
+
 /// These are local choices of the sender. Neither the permission state nor the
 /// list of enabled groups is written to a shared CloudKit record.
 struct GroupCapturePreferences {
@@ -132,12 +166,30 @@ struct GroupCapturePreferences {
     init(defaults: UserDefaults = .standard, account: String? = nil) {
         self.defaults = defaults
         self.account = account
+        migrateLegacySharing()
     }
 
     static let sharingDidChange = Notification.Name("Flashpaper.sensorSharingDidChange")
 
-    private func sharingKey(_ setting: Setting) -> String {
+    private func legacySharingKey(_ setting: Setting) -> String {
         "camera.sharing.\(setting.rawValue)"
+    }
+
+    private func sharingKey(_ setting: Setting) -> String {
+        guard let account else { return legacySharingKey(setting) }
+        return "camera.sharing.\(account).\(setting.rawValue)"
+    }
+
+    func migrateLegacySharing() {
+        guard account != nil else { return }
+        for setting in Setting.allCases {
+            let legacy = legacySharingKey(setting)
+            guard let value = defaults.object(forKey: legacy) else { continue }
+            if defaults.object(forKey: sharingKey(setting)) == nil {
+                defaults.set(value, forKey: sharingKey(setting))
+            }
+            defaults.removeObject(forKey: legacy)
+        }
     }
 
     var hasWeatherDecision: Bool { defaults.object(forKey: sharingKey(.weather)) != nil }
@@ -162,16 +214,42 @@ struct GroupCapturePreferences {
         }
     }
 
+    func migrateAccount(_ account: String, from legacyAccount: String?, groups: [CKRecord]) {
+        guard let legacyAccount, legacyAccount != account else { return }
+        for setting in Setting.allCases {
+            let currentKey = "camera.onboarding.\(account).\(setting.rawValue)"
+            let legacyKey = "camera.onboarding.\(legacyAccount).\(setting.rawValue)"
+            if defaults.object(forKey: currentKey) == nil, let value = defaults.object(forKey: legacyKey) {
+                defaults.set(value, forKey: currentKey)
+            }
+            defaults.removeObject(forKey: legacyKey)
+        }
+        for group in groups {
+            let currentKey = Self.key(account: account, group: group.recordID)
+            let legacyKey = Self.key(account: legacyAccount, group: group.recordID)
+            if defaults.object(forKey: currentKey) == nil, let value = defaults.object(forKey: legacyKey) {
+                defaults.set(value, forKey: currentKey)
+            }
+            defaults.removeObject(forKey: legacyKey)
+        }
+    }
+
     // Map and motion already require iOS authorization. Weather also needs
     // explicit consent to send the approximate area independently of the map.
     subscript(sharing setting: Setting) -> Bool {
         get {
-            return defaults.object(forKey: sharingKey(setting)) as? Bool ?? (setting != .weather)
+            defaults.object(forKey: sharingKey(setting)) as? Bool ?? (setting != .weather)
         }
         nonmutating set {
             defaults.set(newValue, forKey: sharingKey(setting))
             NotificationCenter.default.post(name: Self.sharingDidChange, object: defaults)
         }
+    }
+
+    func reconcileLocationAuthorization(_ status: CLAuthorizationStatus) {
+        guard status == .denied || status == .restricted else { return }
+        if self[sharing: .location] { self[sharing: .location] = false }
+        if self[sharing: .weather] { self[sharing: .weather] = false }
     }
 
     static func key(account: String, group: CKRecord.ID) -> String {
@@ -199,11 +277,13 @@ struct GroupCapturePreferences {
         }
     }
 
-    func snapshot(for key: String, location: CLLocation?, address: String?, activity: FlashActivity?) -> CaptureSensors {
-        let pin = self[sharing: .location] && self[.location, key] ? location : nil
+    func snapshot(for key: String, location: CLLocation?, address: String?, activity: FlashActivity?,
+                  now: Date = Date()) -> CaptureSensors {
+        let current = location.map { LocationSnapshot(location: $0, address: address) }?.fresh(at: now)
+        let pin = self[sharing: .location] && self[.location, key] ? current?.location : nil
         let includeWeather = self[sharing: .weather] && self[.weather, key]
-        let area = includeWeather ? location.flatMap { WeatherArea(location: $0) } : nil
-        return CaptureSensors(location: pin, address: pin == nil ? nil : address,
+        let area = includeWeather ? current.flatMap { WeatherArea(location: $0.location, now: now) } : nil
+        return CaptureSensors(location: pin, address: pin == nil ? nil : current?.address,
                               activity: self[sharing: .motion] && self[.motion, key] ? activity : nil,
                               weatherArea: area)
     }

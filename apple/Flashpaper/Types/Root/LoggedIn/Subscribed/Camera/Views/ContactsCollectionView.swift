@@ -1,5 +1,5 @@
 // ContactsCollectionView.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import CloudKit
 import UIKit
@@ -23,6 +23,7 @@ final class ContactsCollectionView: UICollectionView {
         layer.addSublayer(emptySlots)
     }
 
+    @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
@@ -46,10 +47,12 @@ final class ContactsCollectionView: UICollectionView {
         }
     }
 
-    func showGroups(_ groups: [CKRecord]) -> Int {
+    func showGroups(_ input: [CKRecord]) -> Int {
+        let groups = GroupPages.uniqueRecords(input)
         var snapshot = NSDiffableDataSourceSnapshot<Int, GroupValue>()
         snapshot.appendSections([0])
         snapshot.appendItems(groups.map { GroupValue(record: $0) })
+        snapshot.reconfigureItems(snapshot.itemIdentifiers)
         let revealing = backgroundView != nil
         setLoading(false)
         let current = groupsDataSource.snapshot()
@@ -75,7 +78,7 @@ final class ContactsCollectionView: UICollectionView {
         let page = max(0, groupCount - 1) / GroupPages.capacity
         let occupied = groupCount - page * GroupPages.capacity
         let path = CGMutablePath()
-        for index in occupied..<GroupPages.capacity {
+        for index in occupied ..< GroupPages.capacity {
             path.addRect(GroupPages.slotFrame(index, in: bounds.size, scale: traitCollection.displayScale))
         }
         CATransaction.begin()
@@ -103,7 +106,7 @@ final class ContactsCollectionView: UICollectionView {
         let page = NSCollectionLayoutGroup.custom(layoutSize: pageSize) { environment in
             let size = environment.container.effectiveContentSize
             let scale = environment.traitCollection.displayScale
-            return (0..<GroupPages.capacity).map { index in
+            return (0 ..< GroupPages.capacity).map { index in
                 NSCollectionLayoutGroupCustomItem(frame: GroupPages.slotFrame(index, in: size, scale: scale))
             }
         }
@@ -131,7 +134,7 @@ private extension GroupPages {
 
 /// Each tile pulses as a unit without becoming a capture target.
 private final class GroupGridPlaceholder: UIView {
-    private let tiles = (0..<GroupPages.capacity).map { _ in CAShapeLayer() }
+    private let tiles = (0 ..< GroupPages.capacity).map { _ in CAShapeLayer() }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -139,11 +142,14 @@ private final class GroupGridPlaceholder: UIView {
         isAccessibilityElement = true
         accessibilityLabel = "Loading groups"
         backgroundColor = .systemBackground
-        for tile in tiles { layer.addSublayer(tile) }
+        for tile in tiles {
+            layer.addSublayer(tile)
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(updatePulses),
                                                name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
     }
 
+    @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
@@ -179,7 +185,9 @@ private final class GroupGridPlaceholder: UIView {
 
     @objc private func updatePulses() {
         guard window != nil, !UIAccessibility.isReduceMotionEnabled else {
-            for tile in tiles { tile.removeAnimation(forKey: "pulse") }
+            for tile in tiles {
+                tile.removeAnimation(forKey: "pulse")
+            }
             return
         }
         for (index, tile) in tiles.enumerated() {

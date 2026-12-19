@@ -20,6 +20,18 @@ nonisolated enum SpotifyError: LocalizedError {
     }
 }
 
+nonisolated enum SpotifyRetryPolicy {
+    static let fallback: TimeInterval = 30
+    static let maximum: TimeInterval = 300
+
+    static func delay(from header: String?) -> TimeInterval {
+        guard let text = header?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, text.utf8.allSatisfy({ (48 ... 57).contains($0) }) else { return fallback }
+        guard let seconds = TimeInterval(text), seconds.isFinite else { return maximum }
+        return min(seconds, maximum)
+    }
+}
+
 nonisolated struct SpotifyAuthorization {
     static let scheme = "com.joeblau.flashpaper.spotify"
     static let redirect = scheme + "://callback"
@@ -120,6 +132,20 @@ private final class SpotifyPresentation: NSObject, ASWebAuthenticationPresentati
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { window }
 }
 
+final class SpotifyLoginAttempt {
+    private var continuation: CheckedContinuation<URL, Error>?
+
+    init(_ continuation: CheckedContinuation<URL, Error>) {
+        self.continuation = continuation
+    }
+
+    func finish(_ result: Result<URL, Error>) {
+        guard let continuation else { return }
+        self.continuation = nil
+        continuation.resume(with: result)
+    }
+}
+
 final class SpotifyClient {
     static let shared = SpotifyClient()
 
@@ -196,14 +222,21 @@ final class SpotifyClient {
             login = nil
             withExtendedLifetime(presentation) {}
         }
-        let callback: URL = try await withCheckedThrowingContinuation { continuation in
-            let web = ASWebAuthenticationSession(url: auth.url, callback: .customScheme(SpotifyAuthorization.scheme)) { url, error in
-                if let url { continuation.resume(returning: url) }
-                else { continuation.resume(throwing: error ?? SpotifyError.signIn) }
+        let callback: URL = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let attempt = SpotifyLoginAttempt(continuation)
+                let web = ASWebAuthenticationSession(url: auth.url, callback: .customScheme(SpotifyAuthorization.scheme)) { url, error in
+                    Task { @MainActor in
+                        if let url { attempt.finish(.success(url)) }
+                        else { attempt.finish(.failure(error ?? SpotifyError.signIn)) }
+                    }
+                }
+                login = web
+                web.presentationContextProvider = presentation
+                if !web.start() { attempt.finish(.failure(SpotifyError.signIn)) }
             }
-            login = web
-            web.presentationContextProvider = presentation
-            if !web.start() { continuation.resume(throwing: SpotifyError.signIn) }
+        } onCancel: {
+            SpotifyMainActor.deliver { [weak self] in self?.login?.cancel() }
         }
         try await exchange(["grant_type": "authorization_code", "code": try auth.code(from: callback),
                             "redirect_uri": SpotifyAuthorization.redirect, "code_verifier": auth.verifier],
@@ -217,6 +250,7 @@ final class SpotifyClient {
         generation += 1
         login?.cancel()
         phoneLogin.cancel()
+        retryAfter = .distantPast
         try store.deleteKey(account: key)
         refresh = nil
         access = nil
@@ -370,7 +404,7 @@ final class SpotifyClient {
         case 403: throw SpotifyError.restricted
         case 404: throw SpotifyError.noDevice
         case 429:
-            retryAfter = Date().addingTimeInterval(TimeInterval(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 30)
+            retryAfter = Date().addingTimeInterval(SpotifyRetryPolicy.delay(from: http.value(forHTTPHeaderField: "Retry-After")))
             throw SpotifyError.busy
         default: throw SpotifyError.unavailable
         }

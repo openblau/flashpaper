@@ -126,7 +126,6 @@ final class CancelSendButton: UIButton {
 /// The blue fill recedes behind the clear Cancel Send button as its deadline approaches.
 final class CancelSendProgressView: UIView {
     private let fill = CAShapeLayer()
-    private var windowToDisplay: CancelSendWindow?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -155,8 +154,6 @@ final class CancelSendProgressView: UIView {
     }
 
     func display(_ countdown: CancelSendWindow?) {
-        guard countdown != windowToDisplay else { return }
-        windowToDisplay = countdown
         fill.removeAnimation(forKey: "countdown")
         isHidden = countdown == nil
         guard let countdown else { return }

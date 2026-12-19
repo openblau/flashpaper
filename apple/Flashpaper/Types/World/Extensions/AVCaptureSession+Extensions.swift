@@ -277,6 +277,11 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
     let photoOutput = AVCapturePhotoOutput()
     private let recorder = CameraMovieRecorder()
 
+    var hasActivePhotoConnection: Bool {
+        guard !session.isInterrupted, let connection = photoOutput.connection(with: .video) else { return false }
+        return connection.isEnabled && connection.isActive
+    }
+
     private let queue = DispatchQueue(label: "app.flashpaper.camera.session", qos: .userInitiated)
     private let requestedPosition = Mutex<AVCaptureDevice.Position>(.back)
     private let rotationBridge: CameraRotationBridge
@@ -737,9 +742,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         }
 
         guard let device = current?.device else { return }
-        if activeZoomProfile == .identity {
-            refreshZoomProfile(for: device)
-        }
+        refreshZoomProfile(for: device)
         guard activeZoomProfile.supportsZoom else { return }
 
         var nextZoom = device.videoZoomFactor
@@ -853,8 +856,12 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         }
         if silent != isVideoOnly {
             videoOnly.withLock { $0 = silent }
-            Task { @MainActor [weak self] in self?.onVideoOnlyChange?(silent) }
+            publishVideoOnlyChange(silent)
         }
+    }
+
+    nonisolated func publishVideoOnlyChange(_ silent: Bool) {
+        DispatchQueue.main.async { [weak self] in self?.onVideoOnlyChange?(silent) }
     }
 
     func detachMicrophoneForPlayback() {

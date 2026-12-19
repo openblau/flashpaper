@@ -7,13 +7,55 @@ import Foundation
 
 /// The inbox gives each received tap an immutable, timestamp-prefixed UUID.
 nonisolated struct SavedTapStore: Sendable {
+    enum ResolutionError: LocalizedError {
+        case accountUnavailable
+
+        var errorDescription: String? {
+            "Flashpaper is still restoring your account. Try again."
+        }
+    }
+
     let directory: URL
+    private let isResolved: Bool
+
+    init(directory: URL) {
+        self.directory = directory
+        isResolved = true
+    }
+
+    private init(unresolved: Void) {
+        directory = URL.applicationSupportDirectory.appending(path: "SavedTaps/unresolved", directoryHint: .isDirectory)
+        isResolved = false
+    }
+
+    private static func directory(for account: String, in root: URL) -> URL {
+        let key = SHA256.hash(data: Data(account.utf8)).map { String(format: "%02x", $0) }.joined()
+        return root.appending(path: key, directoryHint: .isDirectory)
+    }
+
+    static func resolvedDirectory(root: URL, account: String, legacyAccount: String? = nil) -> URL {
+        let current = directory(for: account, in: root)
+        guard let legacyAccount, legacyAccount != account else { return current }
+        let legacy = directory(for: legacyAccount, in: root)
+        let files = FileManager.default
+        guard !files.fileExists(atPath: current.path), files.fileExists(atPath: legacy.path) else { return current }
+        do {
+            try files.createDirectory(at: root, withIntermediateDirectories: true)
+            try files.moveItem(at: legacy, to: current)
+            return current
+        } catch {
+            return legacy
+        }
+    }
 
     @MainActor static var current: Self {
-        let account = Current.cloudKitUserSubject.value?.recordID.recordName ?? "local"
-        let key = SHA256.hash(data: Data(account.utf8)).map { String(format: "%02x", $0) }.joined()
-        return Self(directory: URL.applicationSupportDirectory
-            .appending(path: "SavedTaps/\(key)", directoryHint: .isDirectory))
+        let root = URL.applicationSupportDirectory.appending(path: "SavedTaps", directoryHint: .isDirectory)
+        guard let profile = Current.cloudKitUserSubject.value else {
+            return Self(unresolved: ())
+        }
+        return Self(directory: resolvedDirectory(root: root,
+                                                 account: profile.stableAccountIdentifier,
+                                                 legacyAccount: profile.recordID.recordName))
     }
 
     private func destination(for source: URL) -> URL {
@@ -21,10 +63,11 @@ nonisolated struct SavedTapStore: Sendable {
     }
 
     func contains(_ source: URL) -> Bool {
-        FileManager.default.fileExists(atPath: destination(for: source).path)
+        isResolved && FileManager.default.fileExists(atPath: destination(for: source).path)
     }
 
     func save(_ source: URL) throws {
+        guard isResolved else { throw ResolutionError.accountUnavailable }
         var folder = directory
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var values = URLResourceValues()
@@ -37,6 +80,7 @@ nonisolated struct SavedTapStore: Sendable {
     }
 
     func remove(_ source: URL) throws {
+        guard isResolved else { throw ResolutionError.accountUnavailable }
         try FileManager.default.removeItem(at: destination(for: source))
     }
 
@@ -58,9 +102,10 @@ nonisolated struct SavedTapStore: Sendable {
     }
 
     func items() throws -> [URL] {
+        guard isResolved else { throw ResolutionError.accountUnavailable }
         do {
             return try FileManager.default.contentsOfDirectory(at: directory,
-                includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
+                                                               includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
                 .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
                 .sorted { $0.lastPathComponent > $1.lastPathComponent }
         } catch CocoaError.fileReadNoSuchFile {

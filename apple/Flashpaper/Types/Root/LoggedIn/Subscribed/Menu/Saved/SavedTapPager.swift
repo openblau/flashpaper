@@ -8,7 +8,8 @@ final class SavedTapPager: UIPageViewController, UIPageViewControllerDataSource,
     private let items: [URL]
     private let store: SavedTapStore
 
-    init(items: [URL], startingAt index: Int, store: SavedTapStore) {
+    init?(items: [URL], startingAt index: Int, store: SavedTapStore) {
+        guard items.indices.contains(index) else { return nil }
         self.items = items
         self.store = store
         super.init(transitionStyle: .scroll, navigationOrientation: .vertical)

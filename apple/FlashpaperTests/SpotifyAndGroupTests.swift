@@ -86,6 +86,49 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
 struct SpotifyTests {
     private let id = "11dFghVXANMlKmJXsNCbNl"
 
+    @Test func retryDelaysUseBoundedWholeSeconds() {
+        #expect(SpotifyRetryPolicy.delay(from: nil) == 30)
+        #expect(SpotifyRetryPolicy.delay(from: "0") == 0)
+        #expect(SpotifyRetryPolicy.delay(from: " 12 ") == 12)
+        #expect(SpotifyRetryPolicy.delay(from: "300") == 300)
+        #expect(SpotifyRetryPolicy.delay(from: "301") == 300)
+        #expect(SpotifyRetryPolicy.delay(from: String(repeating: "9", count: 400)) == 300)
+        for invalid in ["", "-1", "+1", "1.5", "1e3", "NaN", "Wed, 21 Oct 2015 07:28:00 GMT"] {
+            #expect(SpotifyRetryPolicy.delay(from: invalid) == 30)
+        }
+    }
+
+    @Test func loginAttemptFinishesOnlyOnce() async throws {
+        let expected = try #require(URL(string: "com.joeblau.flashpaper.spotify://callback?code=fixture"))
+        let callback = try await withCheckedThrowingContinuation { continuation in
+            let attempt = SpotifyLoginAttempt(continuation)
+            attempt.finish(.success(expected))
+            attempt.finish(.failure(SpotifyError.signIn))
+        }
+        #expect(callback == expected)
+    }
+
+    @Test func playerUpdatesArriveOnTheMainActor() async {
+        let onMain = await withCheckedContinuation { continuation in
+            Task.detached {
+                SpotifyMainActor.deliver {
+                    continuation.resume(returning: Thread.isMainThread)
+                }
+            }
+        }
+        #expect(onMain)
+    }
+
+    @Test func onlyTheLatestPhonePlaybackRequestIsCurrent() {
+        var request = SpotifyPlaybackRequest()
+        let stale = request.begin()
+        let current = request.begin()
+        #expect(!request.isCurrent(stale))
+        #expect(request.isCurrent(current))
+        request.invalidate()
+        #expect(!request.isCurrent(current))
+    }
+
     @Test func providerSelectionRespectsOverridesAndPlayback() {
         func choose(_ selection: MusicProvider, apple: Bool, spotify: Bool, installed: Bool = true) -> MusicProvider {
             selection.resolve(applePlaying: apple, spotifyConnected: spotify,
@@ -339,6 +382,22 @@ struct SpotifyTests {
         #expect(client.previewID == nil)
     }
 
+    @Test func spotifyProgressStopsWhenThePanelLeavesItsWindow() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: SpotifyClient(clientID: ""))
+        window.addSubview(panel)
+        panel.receive(.state(SpotifyPlayback(device: .init(is_private_session: false, is_restricted: false),
+                                            item: .init(id: id, name: "Live", type: "track", duration_ms: 120000,
+                                                        artists: nil, album: nil),
+                                            progress_ms: 1000, is_playing: true), canSeek: true))
+        panel.removeFromSuperview()
+        let position = panel.scrubber.value
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(panel.scrubber.value == position)
+    }
+
     @Test func externalTrackChangesEndPreviewOwnershipAndCancelScrubs() throws {
         let client = SpotifyClient(clientID: "")
         let panel = SpotifyMusicView(keyboardHeight: 328, client: client)
@@ -568,9 +627,9 @@ struct GroupIconTests {
         }
     }
 
-    @Test func `the ten group symbols are available and editable after saving`() throws {
-        #expect(GroupIcon.symbols.count == 10)
-        #expect(Set(GroupIcon.symbols.map(\.0)).count == 10)
+    @Test func availableGroupSymbolsAreUniqueAndEditableAfterSaving() throws {
+        #expect(!GroupIcon.symbols.isEmpty)
+        #expect(Set(GroupIcon.symbols.map(\.0)).count == GroupIcon.symbols.count)
         for (symbol, _) in GroupIcon.symbols {
             #expect(UIImage(systemName: symbol) != nil)
             let icon = GroupIcon(mark: .symbol(symbol), tint: .teal)
@@ -600,9 +659,92 @@ struct GroupIconTests {
             #expect(GroupIcon.read(from: data) == nil)
         }
     }
+
+    @Test("Group photos preserve a bounded aspect ratio without upscaling")
+    @MainActor
+    func boundedGroupPhotos() throws {
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 1200, height: 400)) == CGSize(width: 512, height: 171))
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 400, height: 1200)) == CGSize(width: 171, height: 512))
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 40, height: 80)) == CGSize(width: 40, height: 80))
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 1700, height: 100)) == nil)
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 0, height: 100)) == nil)
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 100, height: CGFloat.infinity)) == nil)
+        let scaled = try #require(makeSolidImage(size: CGSize(width: 1200, height: 400), color: .orange).groupPhoto())
+        #expect(scaled.size == CGSize(width: 512, height: 171))
+    }
+
+    @Test("Symbol rows include every available icon in groups of five")
+    @MainActor
+    func derivedSymbolRows() throws {
+        let symbols = (0..<12).map { index in
+            (GroupIcon.symbols[index % GroupIcon.symbols.count].0, "Option \(index)")
+        }
+        let editor = GroupEditorViewController(symbols: symbols)
+        editor.loadViewIfNeeded()
+        for (_, label) in symbols {
+            #expect(editor.view.descendant(UIButton.self, label: label) != nil)
+        }
+        func stacks(in view: UIView) -> [UIStackView] {
+            let current = (view as? UIStackView).map { [$0] } ?? []
+            return current + view.subviews.flatMap { stacks(in: $0) }
+        }
+        let rows = stacks(in: editor.view).filter { stack in
+            !stack.arrangedSubviews.isEmpty && stack.arrangedSubviews.allSatisfy {
+                $0.accessibilityLabel?.hasPrefix("Option ") == true
+            }
+        }
+        #expect(rows.map { $0.arrangedSubviews.count } == [5, 5, 2])
+    }
+
+    @Test("Stale photo results are ignored and failures restore editing controls")
+    @MainActor
+    func photoSelectionRecovery() async throws {
+        let editor = GroupEditorViewController()
+        editor.loadViewIfNeeded()
+        let name = try #require(editor.view.descendant(UITextField.self, label: L10n.titleGroupName))
+        name.text = "Friends"
+        name.sendActions(for: .editingChanged)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == true)
+        let preview = try #require(editor.view.descendant(GroupAvatarView.self))
+        let photoButton = try #require(editor.view.descendant(UIButton.self, label: "Photo"))
+        var completions: [(UIImage?, Error?) -> Void] = []
+        editor.loadGroupPhoto = { _, completion in completions.append(completion) }
+
+        editor.loadPhoto(from: NSItemProvider())
+        editor.loadPhoto(from: NSItemProvider())
+        #expect(completions.count == 2)
+        #expect(!name.isEnabled && !photoButton.isEnabled)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+        completions[1](makeSolidImage(size: CGSize(width: 8, height: 8), color: .red), nil)
+        for _ in 0..<10 where preview.image?.size != CGSize(width: 8, height: 8) { await Task.yield() }
+        #expect(preview.image?.size == CGSize(width: 8, height: 8))
+        completions[0](makeSolidImage(size: CGSize(width: 12, height: 12), color: .blue), nil)
+        for _ in 0..<3 { await Task.yield() }
+        #expect(preview.image?.size == CGSize(width: 8, height: 8))
+
+        editor.loadPhoto(from: NSItemProvider())
+        #expect(completions.count == 3)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+        completions[2](nil, NSError(domain: "SyntheticPhotoFixture", code: 1))
+        for _ in 0..<10 where editor.navigationItem.rightBarButtonItem?.isEnabled != true { await Task.yield() }
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == true)
+        #expect(name.isEnabled && photoButton.isEnabled)
+        #expect(photoButton.configuration?.showsActivityIndicator == false)
+        #expect(preview.image?.size == CGSize(width: 8, height: 8))
+    }
 }
 
-@Suite("Tap-to-Pair Proximity Pairing", .timeLimit(.minutes(2)))
+@MainActor
+private final class ProximitySessionFixture: ProximityPairingSession {
+    var offer: PhoneMembership?
+    private(set) var starts = 0
+    private(set) var stops = 0
+    func start() { starts += 1 }
+    func confirm() {}
+    func stop() { stops += 1 }
+}
+
+@Suite("Tap-to-Pair Proximity Pairing", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct ProximityPairingTests {
     @Test("Invite preview labels are public and never change the group opened by the app")
     func phoneInvitePreview() throws {
@@ -1070,6 +1212,72 @@ struct ProximityPairingTests {
         #expect(PhonePairingWire.readIdentity(PhonePairingWire.identity(Data(count: 32)), own: own) == nil)
         #expect(PhonePairingWire.receipt(peer) == Data("FPA1".utf8) + peer)
         #expect(PhonePairingWire.readIdentity(PhonePairingWire.receipt(peer), own: own) == nil)
+    }
+
+    @Test("Proximity sessions stop on disappearance, backgrounding and deallocation")
+    @MainActor
+    func pairingSessionLifecycle() async throws {
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        Current.cloudKitGroupsSubject.send([])
+        let fixture = ProximitySessionFixture()
+        var controller: ProximityPairingViewController?
+        controller = ProximityPairingViewController()
+        controller?.refreshGroups = {}
+        controller?.makePairingSession = { _, _ in fixture }
+        controller?.loadViewIfNeeded()
+        controller?.viewWillAppear(false)
+        #expect(fixture.starts == 1)
+        controller?.viewDidDisappear(false)
+        #expect(fixture.stops == 1)
+        controller?.viewWillAppear(false)
+        #expect(fixture.starts == 2)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        #expect(fixture.stops == 2)
+        controller?.viewWillAppear(false)
+        #expect(fixture.starts == 3)
+        controller = nil
+        for _ in 0..<20 where fixture.stops < 3 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(fixture.stops == 3)
+        Current.cloudKitGroupsSubject.send(previousGroups)
+    }
+
+    @Test("Nearby sharing waits for the first group snapshot")
+    @MainActor
+    func pairingWaitsForGroups() async throws {
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        defer { Current.cloudKitGroupsSubject.send(previousGroups) }
+        Current.cloudKitGroupsSubject.send(nil)
+        let group = CKRecord(recordType: .group, recordID: .init(recordName: UUID().uuidString))
+        let fixture = ProximitySessionFixture()
+        var requestedGroups = [UUID?]()
+        let controller = ProximityPairingViewController(initialGroup: group)
+        controller.refreshGroups = {}
+        controller.makePairingSession = { id, _ in
+            requestedGroups.append(id)
+            return fixture
+        }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UINavigationController(rootViewController: controller)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        controller.loadViewIfNeeded()
+        controller.viewWillAppear(false)
+        #expect(requestedGroups.isEmpty)
+        #expect(controller.statusTitleLabel.text == "Loading Groups…")
+        #expect(controller.actionButton.isHidden)
+
+        Current.cloudKitGroupsSubject.send([group])
+        let deadline = ContinuousClock.now + .seconds(2)
+        while requestedGroups.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(requestedGroups == [UUID(uuidString: group.recordID.recordName)])
+        #expect(fixture.starts == 1)
+        controller.viewDidDisappear(false)
+        #expect(fixture.stops == 1)
     }
 
     @Test("ProximityPairingViewController renders host, joiner, and joined states cleanly")

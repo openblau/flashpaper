@@ -7,18 +7,58 @@ import CoreImage
 import os
 import UIKit
 
-/// Keep full-resolution compositing and disk work off the UI thread while the still flies.
+nonisolated enum PhotoProcessingError: Error, LocalizedError, Sendable {
+    case invalidSource
+    case invalidWatermark
+    case watermarkEncodingFailed
+    case metadataPreparationFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidSource: "Couldn’t read the captured photo."
+        case .invalidWatermark: "Couldn’t apply your edits to the photo."
+        case .watermarkEncodingFailed: "Couldn’t encode the edited photo."
+        case .metadataPreparationFailed: "Couldn’t prepare photo metadata."
+        }
+    }
+}
+
+nonisolated struct PreparedPhoto: Sendable {
+    let data: Data
+    let uniformTypeIdentifier: String
+
+    var fileExtension: FileExtension {
+        switch uniformTypeIdentifier {
+        case "public.heic", "public.heif": .heic
+        case "public.jpeg": .jpg
+        case "public.png": .png
+        default: .dat
+        }
+    }
+}
+
+/// Keep full-resolution compositing off the UI thread while the still flies.
 nonisolated enum PhotoCompositor {
     @concurrent static func prepare(_ data: Data, watermark: UIImage?, group: String?,
-                                    sensors: CaptureSensors, at url: URL) async throws -> Data {
+                                    sensors: CaptureSensors) async throws -> PreparedPhoto {
         var base = data
-        if let watermark, let original = UIImage(data: data) {
-            base = encodeImageData(from: compositeWatermark(watermark, onto: original)) ?? data
+        if let watermark {
+            guard watermark.size.width > 0, watermark.size.height > 0 else {
+                throw PhotoProcessingError.invalidWatermark
+            }
+            guard let original = UIImage(data: data) else { throw PhotoProcessingError.invalidSource }
+            guard let encoded = encodeImageData(from: compositeWatermark(watermark, onto: original)) else {
+                throw PhotoProcessingError.watermarkEncodingFailed
+            }
+            base = encoded
         }
         // Add metadata after watermarking so the encoder cannot strip it.
-        let final = base.updateMetadata(group: group, sensors: sensors) ?? base
-        try final.write(to: url, options: .atomic)
-        return final
+        guard let final = base.updateMetadata(group: group, sensors: sensors),
+              let source = CGImageSourceCreateWithData(final as CFData, nil),
+              let type = CGImageSourceGetType(source) else {
+            throw PhotoProcessingError.metadataPreparationFailed
+        }
+        return PreparedPhoto(data: final, uniformTypeIdentifier: type as String)
     }
 
     static func compositeWatermark(_ watermarkImage: UIImage, onto originalImage: UIImage) -> UIImage {
@@ -69,12 +109,11 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
     struct PhotoCapture {
         let sendID: UUID
         let group: CKRecord?
-        let fileType: AVFileType?
         let watermark: UIImage?
         let sensors: CaptureSensors
     }
 
-    private func failPhoto(_ id: Int64) {
+    func failPhoto(_ id: Int64) {
         guard let capture = photoCaptures.removeValue(forKey: id) else { return }
         handlePreparedMessages(.failed("Couldn’t capture photo."), for: capture.sendID)
     }
@@ -94,6 +133,7 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
         Task { @MainActor [weak self] in
             guard let self, let capture = self.photoCaptures.removeValue(forKey: id) else { return }
             let sendID = capture.sendID
+            guard self.isSendPending(sendID) else { return }
             guard let targetGroup = capture.group else {
                 self.handlePreparedMessages(.failed("No group selected."), for: sendID)
                 return
@@ -102,42 +142,55 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
             let watermark = capture.watermark
             self.animateCapture(.photo(rawImageData), watermark: watermark, recipient: targetGroup.recordID, sendID: sendID)
 
-            let outputFileURL = URL.randomOutboxSaveURL(with: .heic)
-            let finalPhotoData: Data
+            let prepared: PreparedPhoto
             do {
-                finalPhotoData = try await PhotoCompositor.prepare(
-                    rawImageData, watermark: watermark, group: groupName, sensors: capture.sensors, at: outputFileURL
+                prepared = try await PhotoCompositor.prepare(
+                    rawImageData, watermark: watermark, group: groupName, sensors: capture.sensors
                 )
+            } catch {
+                self.handlePreparedMessages(.failed(error.localizedDescription), for: sendID)
+                AppLogger.fileManager.error("Failed preparing captured photo: \(error.localizedDescription, privacy: .public)")
+                return
+            }
+            guard self.isSendPending(sendID) else { return }
+
+            let outputFileURL = URL.randomOutboxSaveURL(with: prepared.fileExtension)
+            defer { self.cleanUp(url: outputFileURL) }
+            do {
+                try prepared.data.write(to: outputFileURL, options: .atomic)
             } catch {
                 self.handlePreparedMessages(.failed("Couldn’t save photo."), for: sendID)
                 AppLogger.fileManager.error("Failed writing captured photo: \(error.localizedDescription, privacy: .public)")
                 return
             }
 
-            let uti = capture.fileType?.rawValue
+            guard self.isSendPending(sendID) else { return }
             let container = CKContainer.flashpaper
             let recipients = await container.resolveRecipients(for: targetGroup)
+            guard self.isSendPending(sendID) else { return }
             let preparationResult = await container.prepareMessages(for: recipients, with: .photo(outputFileURL))
             self.handlePreparedMessages(preparationResult, for: sendID)
 
             if case .ready = preparationResult, UserDefaults.standard.bool(forKey: Constant.settingAutoSave) {
                 do {
-                    try await PhotoLibraryAsset.photo(finalPhotoData, uniformTypeIdentifier: uti).save()
+                    try await PhotoLibraryAsset.photo(
+                        prepared.data, uniformTypeIdentifier: prepared.uniformTypeIdentifier
+                    ).save()
                 } catch {
                     AppLogger.photoLibrary.error("Failed auto-saving photo to Photos: \(error.localizedDescription, privacy: .public)")
                 }
             }
-
-            self.cleanUp(url: outputFileURL)
         }
     }
 
     nonisolated func photoOutput(_: AVCapturePhotoOutput,
                                  didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings,
                                  error: Error?) {
+        let id = settings.uniqueID
+        // A successful finish normally follows processing, which already removed the capture.
+        // If processing never arrived, finish the pending send instead of leaving it stuck.
+        Task { @MainActor [weak self] in self?.failPhoto(id) }
         if let error {
-            let id = settings.uniqueID
-            Task { @MainActor [weak self] in self?.failPhoto(id) }
             AppLogger.avFoundation.error("Photo capture finished with error: \(error.localizedDescription, privacy: .public)")
         }
     }

@@ -64,7 +64,7 @@ class RecordingMeter: UIView {
         fill.transform = CGAffineTransform(scaleX: fraction, y: 1)
         fill.backgroundColor = .systemRed
         fill.isHidden = false
-        UIView.animate(withDuration: remaining, delay: 0, options: .curveLinear) {
+        UIView.animate(withDuration: remaining, delay: 0, options: [.curveLinear, .beginFromCurrentState]) {
             self.fill.transform = .identity
         } completion: { finished in
             if finished { completion() }
