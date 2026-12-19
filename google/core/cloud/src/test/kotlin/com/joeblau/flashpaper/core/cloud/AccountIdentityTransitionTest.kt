@@ -19,6 +19,7 @@ import com.joeblau.flashpaper.core.crypto.InMemorySecretKeyStore
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.CaptureMediaType
+import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.GroupMember
@@ -521,6 +522,85 @@ class AccountIdentityTransitionTest {
         assertTrue(groups.deleteGroup(group.id).isSuccess)
         assertTrue(groups.groups.value.isEmpty())
         assertNull(drive.files["alice-group-${group.id}"])
+    }
+
+    // C0252: a cached link whose invite was rotated or removed elsewhere is replaced, and the new
+    // batch never deletes a missing or foreign invite (the rules deny that and fail the batch).
+    @Test
+    fun regeneratingAnInviteOnlyDeletesInvitesTheOwnerStillHolds() = withScope { scope ->
+        val firebase = fakeFirebase()
+        val drive = FakePersonalDrive()
+        val dataStore = createDataStore(scope)
+        val group = FlashGroup(
+            id = "shared-group-1",
+            name = "Weekend",
+            ownerUid = "alice",
+            isOwned = true,
+            isReadOnly = false,
+            hasActiveInvite = true,
+            shareUrl = InviteLinkParser.buildInviteUrl("staleToken1"),
+            members = listOf(GroupMember("alice", "Alice", isOwner = true)),
+        )
+        seedGroups(dataStore, "alice", listOf(group))
+        val cloud = auth(scope, firebase, dataStore).apply { driveOverride = drive }
+        cloud.signInWithGoogle("alice-token", "Alice", "alice@example.com", null).getOrThrow()
+        val groups = CloudGroupRepository(
+            dataStore,
+            tempFolder.newFolder("groups"),
+            cloud,
+            scope = scope,
+            clockMs = { nowMs },
+        )
+
+        // Server invites, with the invites delete rule: only an existing invite owned by the caller.
+        val invites = ConcurrentHashMap<String, ServerInvite>()
+        val deleted = CopyOnWriteArrayList<String>()
+        groups.serverInviteLookup = { token -> invites[token] }
+        groups.inviteIssuer = { issued, token, invalidate ->
+            if (invalidate.any { invites[it]?.ownerUid != "alice" }) {
+                throw CloudSyncError.PermissionDenied("invites delete denied: $invalidate")
+            }
+            invalidate.forEach { invites.remove(it); deleted += it }
+            invites[token] = ServerInvite(
+                revoked = false,
+                groupId = issued.id,
+                ownerUid = issued.ownerUid,
+                createdAtEpochMs = nowMs,
+                lifetimeMs = Constants.INVITE_LIFETIME_MS,
+            )
+        }
+        fun tokenOf(url: String) = requireNotNull(InviteLinkParser.parseInviteToken(url))
+
+        // The cached token's invite is gone: a new link is minted and nothing is deleted.
+        val first = groups.ensureShareUrl(group.id)
+        assertTrue("Expected a new link, got ${first.exceptionOrNull()}", first.isSuccess)
+        val firstToken = tokenOf(first.getOrThrow())
+        assertTrue(firstToken != "staleToken1")
+        assertTrue(deleted.isEmpty())
+        assertEquals(first.getOrThrow(), groups.groups.value.single().shareUrl)
+
+        // A live link is reused as is.
+        assertEquals(first.getOrThrow(), groups.ensureShareUrl(group.id).getOrThrow())
+
+        // An expired invite this owner holds is superseded and deleted in the same batch.
+        invites[firstToken] = invites.getValue(firstToken).copy(createdAtEpochMs = nowMs - Constants.INVITE_LIFETIME_MS)
+        val second = groups.ensureShareUrl(group.id).getOrThrow()
+        assertEquals(listOf(firstToken), deleted.toList())
+        val secondToken = tokenOf(second)
+
+        // Another device took the invite over: regenerate without touching the foreign invite.
+        invites[secondToken] = invites.getValue(secondToken).copy(ownerUid = "mallory")
+        val third = groups.ensureShareUrl(group.id)
+        assertTrue("Expected a new link, got ${third.exceptionOrNull()}", third.isSuccess)
+        assertEquals(listOf(firstToken), deleted.toList())
+        assertNotNull(invites[secondToken])
+
+        // Rotation after another device removed the current invite also succeeds.
+        invites.remove(tokenOf(third.getOrThrow()))
+        val rotated = groups.createInvite(group.id, rotate = true)
+        assertTrue("Expected a rotated link, got ${rotated.exceptionOrNull()}", rotated.isSuccess)
+        assertEquals(listOf(firstToken), deleted.toList())
+        assertEquals(rotated.getOrThrow(), groups.groups.value.single().shareUrl)
     }
 
     // C0299 + G1_115: an unavailable shared-group inventory stops deletion before anything is removed.
