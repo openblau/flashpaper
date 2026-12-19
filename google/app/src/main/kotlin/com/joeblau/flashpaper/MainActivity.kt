@@ -56,8 +56,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         preferHighestRefreshRate()
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
 
         pendingPhoneLink = getPreferences(MODE_PRIVATE).getString("pendingPhoneLink", null)

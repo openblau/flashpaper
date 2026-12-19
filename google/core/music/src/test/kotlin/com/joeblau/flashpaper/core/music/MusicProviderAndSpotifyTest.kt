@@ -6,6 +6,8 @@ import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.MusicTrack
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,6 +29,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MusicProviderAndSpotifyTest {
@@ -493,6 +496,21 @@ class MusicProviderAndSpotifyTest {
             isPlaying = true,
         )
         assertNull(episodePlayback.track)
+
+        val unapprovedArtwork = SpotifyTrackItem(
+            id = sampleSpotifyId,
+            name = "Track",
+            type = "track",
+            album = SpotifyAlbum(images = listOf(SpotifyCover("https://evil.example/cover.jpg"))),
+        ).toTrack()
+        assertNull(unapprovedArtwork!!.artworkUrl)
+        val approvedArtwork = SpotifyTrackItem(
+            id = sampleSpotifyId,
+            name = "Track",
+            type = "track",
+            album = SpotifyAlbum(images = listOf(SpotifyCover("https://i.scdn.co/image/approved"))),
+        ).toTrack()
+        assertEquals("https://i.scdn.co/image/approved", approvedArtwork!!.artworkUrl)
     }
 
     // --- 6. 5-Second Rewind Clamping & Time Formatting ---
@@ -837,6 +855,71 @@ class MusicProviderAndSpotifyTest {
                 assertNull(store.readRefreshToken(accountKey))
                 assertEquals(2, tokenHits)
             }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun expiredAccessTokenRetriesWithOneCoalescedRefreshAcrossConcurrentPlaybackReads() = runTest {
+        var nowMs = 1_000_000L
+        val tokenHits = AtomicInteger(0)
+        val expiredOldRequests = AtomicInteger(0)
+        val refreshedRequests = AtomicInteger(0)
+        var rejectOldToken = false
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path.orEmpty()) {
+                    "/api/token" -> {
+                        val tokenNumber = tokenHits.incrementAndGet()
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"access_token":"access-$tokenNumber","expires_in":61}""",
+                        )
+                    }
+                    "/v1/me/player" -> when (request.getHeader("Authorization")) {
+                        "Bearer access-1" -> if (rejectOldToken) {
+                            expiredOldRequests.incrementAndGet()
+                            MockResponse().setResponseCode(401)
+                        } else {
+                            MockResponse().setResponseCode(204)
+                        }
+                        "Bearer access-2" -> {
+                            refreshedRequests.incrementAndGet()
+                            MockResponse().setResponseCode(204)
+                        }
+                        else -> MockResponse().setResponseCode(401)
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val store = InMemorySpotifyTokenStore().apply {
+                writeRefreshToken("com.joeblau.flashpaper.spotify.refresh.$validClientId", "saved-refresh")
+            }
+            val client = SpotifyAuthAndApiClient(
+                clientId = validClientId,
+                tokenStore = store,
+                accountsBaseUrl = baseUrl,
+                apiBaseUrl = baseUrl,
+                clockMs = { nowMs },
+            )
+
+            client.fetchPlayback()
+            assertEquals(1, tokenHits.get())
+            rejectOldToken = true
+            listOf(
+                async { client.fetchPlayback() },
+                async { client.fetchPlayback() },
+            ).awaitAll()
+
+            assertEquals(2, tokenHits.get())
+            assertTrue(expiredOldRequests.get() >= 1)
+            assertEquals(2, refreshedRequests.get())
+            assertEquals("saved-refresh", store.readRefreshToken("com.joeblau.flashpaper.spotify.refresh.$validClientId"))
         } finally {
             server.shutdown()
         }

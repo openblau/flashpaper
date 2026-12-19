@@ -506,7 +506,19 @@ class PublicKeyCryptography(
 
         fun isValidAgreementPublicKey(bytes: ByteArray): Boolean {
             if (bytes.size != KEY_SIZE_BYTES) return false
-            return runCatching { X25519PublicKeyParameters(bytes) }.isSuccess
+            var secret: ByteArray? = null
+            return try {
+                val agreement = X25519Agreement()
+                agreement.init(X25519PrivateKeyParameters(ByteArray(KEY_SIZE_BYTES) { 1 }))
+                val output = ByteArray(agreement.agreementSize)
+                secret = output
+                agreement.calculateAgreement(X25519PublicKeyParameters(bytes), output, 0)
+                output.any { it != 0.toByte() }
+            } catch (_: RuntimeException) {
+                false
+            } finally {
+                secret?.fill(0)
+            }
         }
 
         fun isValidSigningPublicKey(bytes: ByteArray): Boolean {

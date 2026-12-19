@@ -4,6 +4,7 @@ import com.joeblau.flashpaper.core.cloud.CloudPkiRepository
 import com.joeblau.flashpaper.core.cloud.CloudSchema
 import com.joeblau.flashpaper.core.cloud.FlashpaperCloudContainer
 import com.joeblau.flashpaper.core.cloud.InMemoryRemotePkiStoreBackend
+import com.joeblau.flashpaper.core.cloud.InviteLinkParser
 import com.joeblau.flashpaper.core.cloud.MediaStoragePaths
 import com.joeblau.flashpaper.core.crypto.DecryptionException
 import com.joeblau.flashpaper.core.crypto.DeliveryPlan
@@ -133,6 +134,33 @@ class AppParityIntegrationTest {
         assertEquals(32 * 1024, Constants.AVATAR_MAX_BYTES)
         assertEquals("CONFIRM", Constants.CONFIRM_DELETE_GROUP_KEYWORD)
         assertEquals("RESET KEYS", Constants.CONFIRM_RESET_KEYS_KEYWORD)
+    }
+
+    @Test
+    fun defaultGeneratedInviteAndFlashDomainsAreAssociatedAndVerified() {
+        val googleRoot = listOf(File("."), File(".."), File("google"))
+            .firstOrNull { File(it, "cloud/firebase.json").exists() }
+        assertNotNull("Could not locate the Google project from ${File(".").absolutePath}", googleRoot)
+        val root = requireNotNull(googleRoot)
+        val generatedInvite = InviteLinkParser.buildInviteUrl("Default123")
+        assertTrue(generatedInvite.startsWith("https://flashpaper.app/invite/"))
+
+        val association = File(root, "cloud/hosting/public/.well-known/assetlinks.json").readText()
+        assertTrue(association.contains("delegate_permission/common.handle_all_urls"))
+        assertTrue(association.contains(Constants.APP_PACKAGE))
+
+        fun hasVerifiedFilter(manifest: String, host: String, pathPrefix: String): Boolean {
+            val pattern = Regex(
+                "<intent-filter\\s+android:autoVerify=\"true\">[\\s\\S]*?" +
+                    "android:host=\"$host\"[\\s\\S]*?android:pathPrefix=\"$pathPrefix\"" +
+                    "[\\s\\S]*?</intent-filter>",
+            )
+            return pattern.containsMatchIn(manifest)
+        }
+        val appManifest = File(root, "app/src/main/AndroidManifest.xml").readText()
+        assertTrue(hasVerifiedFilter(appManifest, "flashpaper.app", "/invite/"))
+        val messagesManifest = File(root, "feature/messages/src/main/AndroidManifest.xml").readText()
+        assertTrue(hasVerifiedFilter(messagesManifest, "flashpaper.app", "/flash/"))
     }
 
     // =========================================================================

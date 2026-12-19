@@ -4,6 +4,7 @@ import android.content.Context
 import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.FlashUser
@@ -226,9 +227,10 @@ class CloudUserRepository(
      * Firestore `whereIn` limits (chunks of 30) with local cache fallback.
      */
     suspend fun fetchUserAliases(uids: Set<String>): Map<String, FlashUser> = withContext(ioDispatcher) {
-        if (uids.isEmpty()) return@withContext emptyMap()
-        val result = LinkedHashMap<String, FlashUser>(uids.size)
-        for (uid in uids) {
+        val validUids = AccountIdentifier.validDistinct(uids)
+        if (validUids.isEmpty()) return@withContext emptyMap()
+        val result = LinkedHashMap<String, FlashUser>(validUids.size)
+        for (uid in validUids) {
             localAliasCache[uid]?.let { result[uid] = it }
         }
 
@@ -238,11 +240,11 @@ class CloudUserRepository(
         }
 
         val db = FirebaseFirestore.getInstance()
-        for (chunk in uids.toList().chunked(FIRESTORE_WHERE_IN_LIMIT)) {
+        for (chunk in validUids.chunked(FIRESTORE_WHERE_IN_LIMIT)) {
             runCatching {
                 val querySnapshot = db.collection(CloudSchema.COLLECTION_USERS)
                     .whereIn(FieldPath.documentId(), chunk)
-                    .get()
+                    .get(Source.SERVER)
                     .await()
                 for (doc in querySnapshot.documents) {
                     val uid = doc.id
