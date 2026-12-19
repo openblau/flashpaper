@@ -278,9 +278,9 @@ private class TouchPointerBuffer {
  * Mirrors apple/Flashpaper/Types/World/SensorVisuzlier/SensorVisualizerWindow.swift
  * and SensorVisualizerWindow+Touch.swift using non-consuming Initial pass pointer observation.
  *
- * Short-circuits directly to [content] with zero state allocations when disabled; when enabled,
- * draws active pointers inside `Modifier.drawWithCache` backed by primitive arrays + cached
- * [Stroke] with zero recompositions per touch move.
+ * Keeps [content] in the same composition when toggled. When enabled, draws active pointers inside
+ * `Modifier.drawWithCache` backed by primitive arrays + cached [Stroke] with zero recompositions
+ * per touch move.
  */
 @Composable
 fun TouchVisualizerOverlay(
@@ -288,18 +288,14 @@ fun TouchVisualizerOverlay(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
-    if (!enabled) {
-        content()
-        return
-    }
-
     val pointerBuffer = remember { TouchPointerBuffer() }
     val pointerVersion = remember { mutableIntStateOf(0) }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .pointerInput(pointerBuffer) {
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
                 try {
                     awaitPointerEventScope {
                         while (true) {
@@ -336,7 +332,7 @@ fun TouchVisualizerOverlay(
                     drawContent()
                     // Read version strictly in Draw phase so touch moves never trigger recomposition.
                     val version = pointerVersion.intValue
-                    if (version >= 0) {
+                    if (enabled && version >= 0) {
                         val n = pointerBuffer.count
                         for (i in 0 until n) {
                             val center = Offset(pointerBuffer.xs[i], pointerBuffer.ys[i])

@@ -4,9 +4,13 @@ import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.GroupRepository
 import com.joeblau.flashpaper.core.model.MessageRepository
 import com.joeblau.flashpaper.core.model.PkiRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -188,67 +192,133 @@ class LoggedInBootstrapCoordinator(
     private val messageRepository: MessageRepository,
 ) {
     private val mutex = Mutex()
+    private val transitionLock = Any()
+    private var attemptVersion = 0L
+    private var resetVersion = 0L
+    private var activeJob: Job? = null
     private val _state = MutableStateFlow(LoggedInBootstrapState())
     val state: StateFlow<LoggedInBootstrapState> = _state.asStateFlow()
 
     suspend fun bootstrapForUser(
         uid: String,
         forceRefresh: Boolean = false,
-    ): Result<LoggedInBootstrapState> = mutex.withLock {
-        val current = _state.value
-        if (!forceRefresh && current.stage == LoggedInBootstrapStage.READY && current.bootstrappedUid == uid) {
-            return Result.success(current)
-        }
+    ): Result<LoggedInBootstrapState> {
+        val requestedResetVersion = synchronized(transitionLock) { resetVersion }
+        return mutex.withLock {
+            val job = currentCoroutineContext()[Job] ?: error("Bootstrap requires a coroutine Job")
+            val attempt = synchronized(transitionLock) {
+                if (requestedResetVersion != resetVersion) {
+                    throw CancellationException("Bootstrap was reset before starting")
+                }
+                attemptVersion += 1
+                activeJob = job
+                attemptVersion
+            }
 
-        _state.value = LoggedInBootstrapState(
-            stage = LoggedInBootstrapStage.BOOTSTRAPPING_KEYS,
-            bootstrappedUid = uid,
-        )
+        try {
+            job.ensureActive()
+            val current = _state.value
+            if (!forceRefresh && current.stage == LoggedInBootstrapStage.READY && current.bootstrappedUid == uid) {
+                job.ensureActive()
+                return@withLock Result.success(current)
+            }
 
-        // Step 1: E2EE keys MUST be ready before unread messages are fetched/decrypted.
-        val keyResult = runCatching { pkiRepository.ensureKeysBootstrapped().getOrThrow() }
-        if (keyResult.isFailure) {
-            val errorMessage = SignInRetryPolicy.sanitizeErrorMessage(keyResult.exceptionOrNull())
-            _state.value = LoggedInBootstrapState(
-                stage = LoggedInBootstrapStage.FAILED,
-                bootstrappedUid = uid,
-                lastError = errorMessage,
+            publish(
+                attempt,
+                LoggedInBootstrapState(
+                    stage = LoggedInBootstrapStage.BOOTSTRAPPING_KEYS,
+                    bootstrappedUid = uid,
+                ),
             )
-            return Result.failure(keyResult.exceptionOrNull() ?: IllegalStateException(errorMessage))
+
+            // Step 1: E2EE keys MUST be ready before unread messages are fetched/decrypted.
+            val keyResult = runCatchingCancellable { pkiRepository.ensureKeysBootstrapped().getOrThrow() }
+            if (keyResult.isFailure) {
+                val errorMessage = SignInRetryPolicy.sanitizeErrorMessage(keyResult.exceptionOrNull())
+                publish(
+                    attempt,
+                    LoggedInBootstrapState(
+                        stage = LoggedInBootstrapStage.FAILED,
+                        bootstrappedUid = uid,
+                        lastError = errorMessage,
+                    ),
+                )
+                return@withLock Result.failure(keyResult.exceptionOrNull() ?: IllegalStateException(errorMessage))
+            }
+
+            // Step 2: Fetch groups and replay pending invites in parallel.
+            publish(attempt, _state.value.copy(stage = LoggedInBootstrapStage.SYNCING_GROUPS))
+            val processedInvites = coroutineScope {
+                val groupsJob = async { runCatchingCancellable { groupRepository.fetchAllGroups() } }
+                val invitesJob = async {
+                    runCatchingCancellable { groupRepository.processPendingInvites() }.getOrDefault(0)
+                }
+                groupsJob.await()
+                invitesJob.await()
+            }
+
+            // Step 3: Fetch unread inbox messages now that keys and groups are synchronized.
+            publish(
+                attempt,
+                _state.value.copy(
+                    stage = LoggedInBootstrapStage.SYNCING_INBOX,
+                    processedInvitesCount = processedInvites,
+                ),
+            )
+            runCatchingCancellable { messageRepository.syncInbox() }
+
+            // Step 4: Auto-flush expired undownloaded messages (non-manual background pass).
+            val flushedCount = runCatchingCancellable {
+                messageRepository.flushUndownloadedMessages(manual = false).getOrDefault(0)
+            }.getOrDefault(0)
+
+            val ready = LoggedInBootstrapState(
+                stage = LoggedInBootstrapStage.READY,
+                bootstrappedUid = uid,
+                flushedExpiredCount = flushedCount,
+                processedInvitesCount = processedInvites,
+            )
+            publish(attempt, ready)
+            job.ensureActive()
+            Result.success(ready)
+        } catch (cancelled: CancellationException) {
+            synchronized(transitionLock) {
+                if (attemptVersion == attempt) {
+                    attemptVersion += 1
+                    _state.value = LoggedInBootstrapState()
+                }
+            }
+            throw cancelled
+        } finally {
+            synchronized(transitionLock) {
+                if (activeJob === job) activeJob = null
+            }
         }
-
-        // Step 2: Fetch groups and replay pending invites in parallel.
-        _state.value = _state.value.copy(stage = LoggedInBootstrapStage.SYNCING_GROUPS)
-        val processedInvites = coroutineScope {
-            val groupsJob = async { runCatching { groupRepository.fetchAllGroups() } }
-            val invitesJob = async { runCatching { groupRepository.processPendingInvites() }.getOrDefault(0) }
-            groupsJob.await()
-            invitesJob.await()
         }
+    }
 
-        // Step 3: Fetch unread inbox messages now that keys and groups are synchronized.
-        _state.value = _state.value.copy(
-            stage = LoggedInBootstrapStage.SYNCING_INBOX,
-            processedInvitesCount = processedInvites,
-        )
-        runCatching { messageRepository.syncInbox() }
-
-        // Step 4: Auto-flush expired undownloaded messages (non-manual background pass).
-        val flushedCount = runCatching {
-            messageRepository.flushUndownloadedMessages(manual = false).getOrDefault(0)
-        }.getOrDefault(0)
-
-        val ready = LoggedInBootstrapState(
-            stage = LoggedInBootstrapStage.READY,
-            bootstrappedUid = uid,
-            flushedExpiredCount = flushedCount,
-            processedInvitesCount = processedInvites,
-        )
-        _state.value = ready
-        return Result.success(ready)
+    private fun publish(attempt: Long, state: LoggedInBootstrapState) {
+        synchronized(transitionLock) {
+            if (attemptVersion != attempt) throw CancellationException("Bootstrap was reset")
+            _state.value = state
+        }
     }
 
     fun reset() {
-        _state.value = LoggedInBootstrapState()
+        val job = synchronized(transitionLock) {
+            attemptVersion += 1
+            resetVersion += 1
+            _state.value = LoggedInBootstrapState()
+            activeJob.also { activeJob = null }
+        }
+        job?.cancel()
     }
+}
+
+private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (error: Throwable) {
+    Result.failure(error)
 }

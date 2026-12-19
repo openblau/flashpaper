@@ -359,11 +359,13 @@ object AvatarCompressor {
         maxBytes: Int = MAX_BYTES,
     ): ByteArray? {
         val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        runCatching {
+        val hasUsableBounds = runCatching {
             contentResolver.openInputStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, boundsOptions)
             }
-        }.getOrNull() ?: return null
+            boundsOptions.outWidth > 0 && boundsOptions.outHeight > 0
+        }.getOrDefault(false)
+        if (!hasUsableBounds) return null
 
         val sampleSize = computeInSampleSize(
             sourceWidth = boundsOptions.outWidth,
@@ -427,7 +429,7 @@ private fun readPickedContact(
         val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         val hasBounds = openPhotoStream()?.use { input ->
             BitmapFactory.decodeStream(input, null, boundsOptions)
-            true
+            boundsOptions.outWidth > 0 && boundsOptions.outHeight > 0
         } ?: false
         if (!hasBounds) return@runCatching null
 

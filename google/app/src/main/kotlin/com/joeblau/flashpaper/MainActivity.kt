@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -25,6 +26,7 @@ import com.joeblau.flashpaper.core.cloud.NotificationHelper
 import com.joeblau.flashpaper.core.design.FlashpaperTheme
 import com.joeblau.flashpaper.core.design.TouchVisualizerOverlay
 import com.joeblau.flashpaper.core.fx.FlashpaperLaunchBurnOverlay
+import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.music.SpotifyAuthorization
 import kotlinx.coroutines.launch
 
@@ -39,11 +41,8 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private var openInboxRequestCount by mutableIntStateOf(0)
-    private var pendingPhoneLink by mutableStateOf<String?>(null)
-    private fun savePhoneLink(link: String?) {
-        pendingPhoneLink = link
-        getPreferences(MODE_PRIVATE).edit().putString("pendingPhoneLink", link).apply()
-    }
+    private lateinit var phoneLinkStore: PendingPhoneLinkStore
+    private var pendingPhoneLink by mutableStateOf<PendingPhoneLink?>(null)
 
     private val container: FlashpaperAppContainer
         get() = (application as FlashpaperApplication).container
@@ -60,7 +59,8 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
 
-        pendingPhoneLink = getPreferences(MODE_PRIVATE).getString("pendingPhoneLink", null)
+        phoneLinkStore = PendingPhoneLinkStore(getPreferences(MODE_PRIVATE))
+        pendingPhoneLink = phoneLinkStore.pendingFor(container.cloud.authRepository.currentUidOrNull())
         if (savedInstanceState == null) {
             handleIncomingIntent(intent)
         }
@@ -68,6 +68,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             val visualizerEnabled by container.cloud.preferencesRepository.visualizerEnabled
                 .collectAsStateWithLifecycle()
+            val authState by container.cloud.authRepository.authState.collectAsStateWithLifecycle()
+            val signedInUid = (authState as? AuthState.SignedIn)?.user?.uid
+            LaunchedEffect(signedInUid) {
+                pendingPhoneLink = phoneLinkStore.pendingFor(signedInUid)
+            }
             var showBurnOverlay by rememberSaveable { mutableStateOf(true) }
 
             FlashpaperTheme {
@@ -76,8 +81,8 @@ class MainActivity : ComponentActivity() {
                         FlashpaperAppRoot(
                             container = container,
                             openInboxRequestCount = openInboxRequestCount,
-                            phoneLink = pendingPhoneLink,
-                            onDismissPhoneLink = { savePhoneLink(null) },
+                            phoneLink = pendingPhoneLink?.url,
+                            onDismissPhoneLink = ::dismissPhoneLink,
                         )
                         if (showBurnOverlay) {
                             FlashpaperLaunchBurnOverlay(
@@ -138,6 +143,21 @@ class MainActivity : ComponentActivity() {
                 preferredRefreshRate = bestMode.refreshRate
             }
         }
+    }
+
+    private fun savePhoneLink(link: String) {
+        lifecycleScope.launch {
+            val state = container.cloud.authRepository.awaitSessionRestored()
+            val accountUid = (state as? AuthState.SignedIn)?.user?.uid
+            phoneLinkStore.save(accountUid, link)
+            pendingPhoneLink = phoneLinkStore.pendingFor(container.cloud.authRepository.currentUidOrNull())
+        }
+    }
+
+    private fun dismissPhoneLink(url: String) {
+        val pending = pendingPhoneLink?.takeIf { it.url == url } ?: return
+        phoneLinkStore.clear(pending)
+        pendingPhoneLink = phoneLinkStore.pendingFor(container.cloud.authRepository.currentUidOrNull())
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
