@@ -23,10 +23,12 @@ test("previews expose only display labels, with no script or fragment required",
   assert.doesNotMatch(html, /private|secret|\{\{\w+}}/);
   const url = "https://flashpaper-app.web.app/join/";
   const escaped = query.replace("&", "&amp;");
-  assert.ok(html.includes('src="/join/card.jpg' + escaped + '"'));
+  const version = html.match(/open\.js\?v=(\d+)"/)[1];
+  const image = "card.jpg" + escaped + "&amp;v=" + version;
+  assert.ok(html.includes('src="/join/' + image + '"'));
   assert.ok(html.includes('property="og:url" content="' + url + "invite" + escaped + '"'));
   for (const tag of ["og:image", "twitter:image"]) {
-    assert.ok(html.includes(tag + '" content="' + url + "card.jpg" + escaped + '"'));
+    assert.ok(html.includes(tag + '" content="' + url + image + '"'));
   }
   assert.equal(html, await (await fetch(base + "/join/" + query)).text());
 });
@@ -37,7 +39,7 @@ test("legacy, group-only, and admin-only invitations have sensible defaults", as
   assert.doesNotMatch(generic, /Invited by/);
   assert.equal(generic, await (await fetch(base + "/join/?group=%20&admin=" + "a".repeat(110))).text());
   const group = await (await fetch(base + "/join/?group=Team")).text();
-  assert.match(group, /card.jpg\?group=Team"/);
+  assert.match(group, /card.jpg\?group=Team&amp;v=\d+"/);
   assert.doesNotMatch(group, /Invited by/);
   const by = await (await fetch(base + "/join/?admin=Ava")).text();
   assert.match(by, /Invited by Ava/);

@@ -163,19 +163,21 @@ function draw(canvas, group, inviter, art = {
   }
 
   // Match the site wordmark. The bundled Newsreader subset fixes wght 405 and opsz 72.
-  set(ctx, 'Newsreader', 53, -0.03 * 53)
+  const typeSize = 46, iconSize = 48, gapToName = 11
+  set(ctx, 'Newsreader', typeSize, -0.03 * typeSize)
   const wordmark = ctx.measureText('Flashpaper')
-  const markX = cx - (55 + wordmark.actualBoundingBoxLeft + wordmark.actualBoundingBoxRight) / 2
-  const markY = 525
+  const nameOffset = iconSize + gapToName + wordmark.actualBoundingBoxLeft
+  const markX = cx - (nameOffset + wordmark.actualBoundingBoxRight) / 2
+  const markY = 547 - iconSize / 2
   ctx.save()
   ctx.beginPath()
-  ctx.roundRect(markX, markY, 44, 44, 11)
+  ctx.roundRect(markX, markY, iconSize, iconSize, iconSize / 4)
   ctx.clip()
-  ctx.drawImage(art.icon, markX, markY, 44, 44)
+  ctx.drawImage(art.icon, markX, markY, iconSize, iconSize)
   ctx.restore()
   ctx.fillStyle = '#fff6e9'
-  const baseline = markY + (44 + wordmark.actualBoundingBoxAscent - wordmark.actualBoundingBoxDescent) / 2
-  ctx.fillText('Flashpaper', markX + 55 + wordmark.actualBoundingBoxLeft, baseline)
+  const baseline = markY + (iconSize + wordmark.actualBoundingBoxAscent - wordmark.actualBoundingBoxDescent) / 2
+  ctx.fillText('Flashpaper', markX + nameOffset, baseline)
   canvas.setAttribute?.('aria-label', 'Join ' + name + (by ? '. Invited by ' + by : '') + ' on Flashpaper.')
 }
 
