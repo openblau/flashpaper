@@ -31,7 +31,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -239,6 +242,28 @@ class MenuAndSettingsTest {
         assertTrue(resumedSnapshotB.includeMotion)
         assertTrue(resumedSnapshotB.includeWeather)
         assertFalse(resumedSnapshotB.includeLocation)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun persistedGlobalPauseChangesRefreshSensorSettingsRows() = runTest {
+        val store = InMemorySensorGlobalSharingStore(
+            GlobalSensorPauses(hasMotionConsent = true),
+        )
+        val controller = SensorSettingsController(
+            sharingStore = store,
+            accessProvider = { SensorAccess.AUTHORIZED },
+            scope = backgroundScope,
+        )
+        advanceUntilIdle()
+        assertTrue(controller.uiState.value.rows.first { it.setting == SensorSetting.MOTION }.isSwitchChecked)
+
+        store.setGlobalSharing(SensorSetting.MOTION, enabled = false)
+        controller.uiState.first { it.globalPauses.motionPaused }
+
+        assertTrue(controller.uiState.value.globalPauses.motionPaused)
+        assertFalse(controller.uiState.value.rows.first { it.setting == SensorSetting.MOTION }.isSwitchChecked)
+        assertTrue(controller.uiState.value.globalPauses.hasMotionConsent)
     }
 
     // =========================================================================

@@ -361,7 +361,9 @@ private fun FlashpaperMainNavHost(
 
     var menuVisible by rememberSaveable(signedInUser.uid) { mutableStateOf(false) }
 
-    var requestedSensorPermissions by remember { mutableStateOf<Set<SensorSetting>>(emptySet()) }
+    var requestedSensorPermissions by rememberSaveable(signedInUser.uid) {
+        mutableStateOf<List<String>>(emptyList())
+    }
     var pendingPermissionCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val sensorPermissionLauncher = rememberLauncherForActivityResult(
@@ -373,7 +375,7 @@ private fun FlashpaperMainNavHost(
     }
 
     val requestSensorPermission: (SensorSetting, () -> Unit) -> Unit = { setting, onResult ->
-        requestedSensorPermissions = requestedSensorPermissions + setting
+        requestedSensorPermissions = (requestedSensorPermissions + setting.name).distinct()
         val permissions = permissionsForSensor(setting)
         if (permissions.isEmpty()) {
             onResult()
@@ -429,6 +431,7 @@ private fun FlashpaperMainNavHost(
                                 context = appContext,
                                 motionSensor = container.motionSensor,
                                 locationSensor = container.locationSensor,
+                                hasRequestedBefore = { it.name in requestedSensorPermissions },
                             ),
                             mediaProcessor = AndroidCaptureMediaProcessor(context = appContext),
                             autoSaver = AndroidCaptureAutoSaver(
@@ -533,7 +536,7 @@ private fun FlashpaperMainNavHost(
                 container = container,
                 signedInUser = signedInUser,
                 savedTapStore = savedTapStore,
-                hasRequestedPermission = { it in requestedSensorPermissions },
+                hasRequestedPermission = { it.name in requestedSensorPermissions },
                 requestSensorPermission = requestSensorPermission,
                 onDismiss = { menuVisible = false },
             )
@@ -817,6 +820,7 @@ private fun FlashpaperMenu(
                             }
                         },
                         weatherAttribution = container.weatherClient.attribution,
+                        scope = sensorScope,
                     ).also { controllerHolder[0] = it }
                 }
 

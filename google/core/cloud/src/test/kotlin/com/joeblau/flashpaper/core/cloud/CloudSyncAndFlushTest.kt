@@ -1207,6 +1207,36 @@ class CloudSyncAndFlushTest {
     }
 
     @Test
+    fun appPreferenceSensorPausesFollowTheCurrentAccount() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val accountUid = MutableStateFlow("alice")
+            val prefs = DataStoreAppPreferencesRepository(
+                dataStore = createDataStore(scope),
+                scope = scope,
+                accountUidFlow = accountUid,
+                currentAccountUid = { accountUid.value },
+            )
+            prefs.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) }
+            assertTrue(prefs.globalSensorPauses.value.hasMotionConsent)
+
+            accountUid.value = "bob"
+            prefs.globalSensorPauses.first { !it.hasMotionConsent }
+            prefs.updateGlobalSensorPauses { it.copy(hasWeatherConsent = true, weatherPaused = true) }
+            assertTrue(prefs.globalSensorPauses.value.hasWeatherConsent)
+            assertFalse(prefs.globalSensorPauses.value.hasMotionConsent)
+
+            accountUid.value = "alice"
+            val restored = prefs.globalSensorPauses.first { it.hasMotionConsent && !it.hasWeatherConsent }
+            assertTrue(restored.hasMotionConsent)
+            assertFalse(restored.hasWeatherConsent)
+            assertFalse(restored.weatherPaused)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun processedMessageStoreEnforces500IdFifoCapAndInboxCoordinatorCoalescesPushes() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {

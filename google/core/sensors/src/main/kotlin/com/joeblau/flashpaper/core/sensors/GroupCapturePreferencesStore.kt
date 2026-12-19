@@ -2,6 +2,7 @@ package com.joeblau.flashpaper.core.sensors
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
@@ -23,6 +24,7 @@ import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Effective per-group sensor policy resolved against [GlobalSensorPauses].
@@ -162,16 +164,16 @@ data class GroupCapturePreferences(
         /**
          * Matches Apple `GroupCapturePreferences[sharing:]`:
          * - [SensorSetting.LOCK] is always allowed (cannot be globally paused).
-         * - [SensorSetting.MOTION] and [SensorSetting.LOCATION] default to allowed unless paused.
-         * - [SensorSetting.WEATHER] requires explicit consent (`hasWeatherConsent`) AND `!weatherPaused`.
+         * - [SensorSetting.MOTION], [SensorSetting.WEATHER], and [SensorSetting.LOCATION]
+         *   require their explicit consent flag and must not be globally paused.
          */
         fun isGloballyAllowed(
             setting: SensorSetting,
             globalPauses: GlobalSensorPauses,
         ): Boolean = when (setting) {
             SensorSetting.LOCK -> true
-            SensorSetting.MOTION -> !globalPauses.motionPaused
-            SensorSetting.LOCATION -> !globalPauses.locationPaused
+            SensorSetting.MOTION -> globalPauses.hasMotionConsent && !globalPauses.motionPaused
+            SensorSetting.LOCATION -> globalPauses.hasLocationConsent && !globalPauses.locationPaused
             SensorSetting.WEATHER -> globalPauses.hasWeatherConsent && !globalPauses.weatherPaused
         }
     }
@@ -207,17 +209,17 @@ class GroupCapturePreferencesStore(
     suspend fun read(accountUid: String): GroupCapturePreferences =
         observe(accountUid).first()
 
-    /** Observes global sensor pause and consent flags. */
-    fun observeGlobalPauses(): Flow<GlobalSensorPauses> =
-        safeData.map { prefs -> prefs.toGlobalSensorPauses() }
+    /** Observes global sensor pause and consent flags for [accountUid]. */
+    fun observeGlobalPauses(accountUid: String): Flow<GlobalSensorPauses> =
+        safeData.map { prefs -> prefs.toGlobalSensorPauses(accountUid) }
 
-    /** Reads the current [GlobalSensorPauses] snapshot. */
-    suspend fun readGlobalPauses(): GlobalSensorPauses =
-        observeGlobalPauses().first()
+    /** Reads the current [GlobalSensorPauses] snapshot for [accountUid]. */
+    suspend fun readGlobalPauses(accountUid: String): GlobalSensorPauses =
+        observeGlobalPauses(accountUid).first()
 
-    /** Reads whether the user has explicitly decided on weather sharing (approved or declined). */
-    suspend fun hasWeatherDecision(): Boolean =
-        safeData.first().readHasWeatherDecision()
+    /** Reads whether [accountUid] has explicitly decided on weather sharing. */
+    suspend fun hasWeatherDecision(accountUid: String): Boolean =
+        safeData.first().readHasWeatherDecision(accountUid)
 
     /** Explicitly sets [setting] to [enabled] for [groupId] under [accountUid]. */
     suspend fun setEnabled(
@@ -260,13 +262,14 @@ class GroupCapturePreferencesStore(
      *   legacy migration will never re-enable it.
      */
     suspend fun setGlobalSharing(
+        accountUid: String,
         setting: SensorSetting,
         enabled: Boolean,
     ): GlobalSensorPauses {
-        if (setting == SensorSetting.LOCK) return readGlobalPauses()
+        if (setting == SensorSetting.LOCK) return readGlobalPauses(accountUid)
         var updated = GlobalSensorPauses()
         dataStore.edit { prefs ->
-            val current = prefs.toGlobalSensorPauses()
+            val current = prefs.toGlobalSensorPauses(accountUid)
             updated = when (setting) {
                 SensorSetting.MOTION -> current.copy(
                     motionPaused = !enabled,
@@ -285,25 +288,26 @@ class GroupCapturePreferencesStore(
 
                 SensorSetting.LOCK -> current
             }
-            writeGlobalPauses(prefs, updated)
+            writeGlobalPauses(prefs, accountUid, updated)
             if (setting == SensorSetting.WEATHER) {
-                prefs[KEY_HAS_WEATHER_DECISION] = true
+                prefs[weatherDecisionKey(accountUid)] = true
             }
         }
         return updated
     }
 
-    /** Applies an arbitrary atomic update to [GlobalSensorPauses]. */
+    /** Applies an arbitrary atomic update to [accountUid]'s [GlobalSensorPauses]. */
     suspend fun updateGlobalPauses(
+        accountUid: String,
         transform: (GlobalSensorPauses) -> GlobalSensorPauses,
     ): GlobalSensorPauses {
         var updated = GlobalSensorPauses()
         dataStore.edit { prefs ->
-            val current = prefs.toGlobalSensorPauses()
+            val current = prefs.toGlobalSensorPauses(accountUid)
             updated = transform(current)
-            writeGlobalPauses(prefs, updated)
+            writeGlobalPauses(prefs, accountUid, updated)
             if (updated.hasWeatherConsent || updated.weatherPaused) {
-                prefs[KEY_HAS_WEATHER_DECISION] = true
+                prefs[weatherDecisionKey(accountUid)] = true
             }
         }
         return updated
@@ -324,34 +328,36 @@ class GroupCapturePreferencesStore(
             val current = prefs.toGroupCapturePreferences(accountUid)
             val next = current.applyLegacyWeatherMigration(groupIds)
             if (next.globalPauses.hasWeatherConsent && !current.globalPauses.hasWeatherConsent) {
-                writeGlobalPauses(prefs, next.globalPauses)
-                prefs[KEY_HAS_WEATHER_DECISION] = true
+                writeGlobalPauses(prefs, accountUid, next.globalPauses)
+                prefs[weatherDecisionKey(accountUid)] = true
                 migrated = true
             }
         }
         return migrated
     }
 
-    /** Removes all stored per-group sensor bitmasks for [accountUid]. */
+    /** Removes all stored group choices, pauses, and consent for [accountUid]. */
     suspend fun clearAccount(accountUid: String) {
         dataStore.edit { prefs ->
             prefs.remove(accountPreferencesKey(accountUid))
+            globalSensorKeys(accountUid).forEach(prefs::remove)
+            prefs.remove(weatherDecisionKey(accountUid))
         }
     }
 
-    private fun Preferences.toGlobalSensorPauses(): GlobalSensorPauses = GlobalSensorPauses(
-        motionPaused = this[KEY_MOTION_PAUSED] ?: false,
-        weatherPaused = this[KEY_WEATHER_PAUSED] ?: false,
-        locationPaused = this[KEY_LOCATION_PAUSED] ?: false,
-        hasMotionConsent = this[KEY_HAS_MOTION_CONSENT] ?: false,
-        hasWeatherConsent = this[KEY_HAS_WEATHER_CONSENT] ?: false,
-        hasLocationConsent = this[KEY_HAS_LOCATION_CONSENT] ?: false,
+    private fun Preferences.toGlobalSensorPauses(accountUid: String): GlobalSensorPauses = GlobalSensorPauses(
+        motionPaused = this[motionPausedKey(accountUid)] ?: false,
+        weatherPaused = this[weatherPausedKey(accountUid)] ?: false,
+        locationPaused = this[locationPausedKey(accountUid)] ?: false,
+        hasMotionConsent = this[motionConsentKey(accountUid)] ?: false,
+        hasWeatherConsent = this[weatherConsentKey(accountUid)] ?: false,
+        hasLocationConsent = this[locationConsentKey(accountUid)] ?: false,
     )
 
-    private fun Preferences.readHasWeatherDecision(): Boolean {
-        val explicit = this[KEY_HAS_WEATHER_DECISION] ?: false
-        val consent = this[KEY_HAS_WEATHER_CONSENT] ?: false
-        val paused = this[KEY_WEATHER_PAUSED] ?: false
+    private fun Preferences.readHasWeatherDecision(accountUid: String): Boolean {
+        val explicit = this[weatherDecisionKey(accountUid)] ?: false
+        val consent = this[weatherConsentKey(accountUid)] ?: false
+        val paused = this[weatherPausedKey(accountUid)] ?: false
         return explicit || consent || paused
     }
 
@@ -367,8 +373,8 @@ class GroupCapturePreferencesStore(
         return GroupCapturePreferences(
             accountUid = accountUid,
             groupBitmasks = parsed,
-            globalPauses = toGlobalSensorPauses(),
-            hasWeatherDecision = readHasWeatherDecision(),
+            globalPauses = toGlobalSensorPauses(accountUid),
+            hasWeatherDecision = readHasWeatherDecision(accountUid),
         )
     }
 
@@ -388,27 +394,43 @@ class GroupCapturePreferencesStore(
 
     private fun writeGlobalPauses(
         prefs: MutablePreferences,
+        accountUid: String,
         pauses: GlobalSensorPauses,
     ) {
-        prefs[KEY_MOTION_PAUSED] = pauses.motionPaused
-        prefs[KEY_WEATHER_PAUSED] = pauses.weatherPaused
-        prefs[KEY_LOCATION_PAUSED] = pauses.locationPaused
-        prefs[KEY_HAS_MOTION_CONSENT] = pauses.hasMotionConsent
-        prefs[KEY_HAS_WEATHER_CONSENT] = pauses.hasWeatherConsent
-        prefs[KEY_HAS_LOCATION_CONSENT] = pauses.hasLocationConsent
+        prefs[motionPausedKey(accountUid)] = pauses.motionPaused
+        prefs[weatherPausedKey(accountUid)] = pauses.weatherPaused
+        prefs[locationPausedKey(accountUid)] = pauses.locationPaused
+        prefs[motionConsentKey(accountUid)] = pauses.hasMotionConsent
+        prefs[weatherConsentKey(accountUid)] = pauses.hasWeatherConsent
+        prefs[locationConsentKey(accountUid)] = pauses.hasLocationConsent
     }
 
     companion object {
         const val DATASTORE_FILE_NAME = "flashpaper_group_sensors"
         const val ACCOUNT_KEY_PREFIX = "camera.groupSensors."
+        private const val GLOBAL_KEY_PREFIX = "camera.sharing."
 
-        private val KEY_MOTION_PAUSED = booleanPreferencesKey("camera.sharing.motionPaused")
-        private val KEY_WEATHER_PAUSED = booleanPreferencesKey("camera.sharing.weatherPaused")
-        private val KEY_LOCATION_PAUSED = booleanPreferencesKey("camera.sharing.locationPaused")
-        private val KEY_HAS_MOTION_CONSENT = booleanPreferencesKey("camera.sharing.hasMotionConsent")
-        private val KEY_HAS_WEATHER_CONSENT = booleanPreferencesKey("camera.sharing.hasWeatherConsent")
-        private val KEY_HAS_LOCATION_CONSENT = booleanPreferencesKey("camera.sharing.hasLocationConsent")
-        private val KEY_HAS_WEATHER_DECISION = booleanPreferencesKey("camera.sharing.hasWeatherDecision")
+        private val sharedStores = ConcurrentHashMap<String, GroupCapturePreferencesStore>()
+
+        private fun globalKey(accountUid: String, suffix: String): Preferences.Key<Boolean> =
+            booleanPreferencesKey("$GLOBAL_KEY_PREFIX$accountUid.$suffix")
+
+        private fun motionPausedKey(accountUid: String) = globalKey(accountUid, "motionPaused")
+        private fun weatherPausedKey(accountUid: String) = globalKey(accountUid, "weatherPaused")
+        private fun locationPausedKey(accountUid: String) = globalKey(accountUid, "locationPaused")
+        private fun motionConsentKey(accountUid: String) = globalKey(accountUid, "hasMotionConsent")
+        private fun weatherConsentKey(accountUid: String) = globalKey(accountUid, "hasWeatherConsent")
+        private fun locationConsentKey(accountUid: String) = globalKey(accountUid, "hasLocationConsent")
+        private fun weatherDecisionKey(accountUid: String) = globalKey(accountUid, "hasWeatherDecision")
+
+        private fun globalSensorKeys(accountUid: String): Set<Preferences.Key<Boolean>> = setOf(
+            motionPausedKey(accountUid),
+            weatherPausedKey(accountUid),
+            locationPausedKey(accountUid),
+            motionConsentKey(accountUid),
+            weatherConsentKey(accountUid),
+            locationConsentKey(accountUid),
+        )
 
         /** Exact DataStore key name for [accountUid]: `"camera.groupSensors.<uid>"`. */
         fun accountPreferencesKeyName(accountUid: String): String =
@@ -417,18 +439,22 @@ class GroupCapturePreferencesStore(
         internal fun accountPreferencesKey(accountUid: String): Preferences.Key<String> =
             stringPreferencesKey(accountPreferencesKeyName(accountUid))
 
-        /** Creates a production [GroupCapturePreferencesStore] backed by Jetpack DataStore. */
+        /** Creates or returns the single store for the resolved sensor preferences file. */
         fun create(
             context: Context,
             scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
             fileName: String = DATASTORE_FILE_NAME,
         ): GroupCapturePreferencesStore {
             val appContext = context.applicationContext
-            val dataStore = PreferenceDataStoreFactory.create(
-                scope = scope,
-                produceFile = { appContext.preferencesDataStoreFile(fileName) },
-            )
-            return GroupCapturePreferencesStore(dataStore)
+            val file = appContext.preferencesDataStoreFile(fileName)
+            return sharedStores.computeIfAbsent(file.absolutePath) {
+                val dataStore = PreferenceDataStoreFactory.create(
+                    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+                    scope = scope,
+                    produceFile = { file },
+                )
+                GroupCapturePreferencesStore(dataStore)
+            }
         }
     }
 }

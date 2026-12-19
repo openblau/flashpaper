@@ -392,14 +392,21 @@ class GoogleWeatherClient(
                 pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES)
             }
             val signer = packageInfo.signingInfo?.let { info ->
-                if (info.hasMultipleSigners()) info.apkContentsSigners.firstOrNull()
-                else info.signingCertificateHistory.firstOrNull()
+                selectCurrentSigningCertificate(
+                    currentSigners = info.apkContentsSigners?.asList(),
+                    signingHistory = info.signingCertificateHistory?.asList(),
+                )
             } ?: return@runCatching null
             val digest = MessageDigest.getInstance("SHA-1").digest(signer.toByteArray())
             digest.joinToString(separator = "") { byte ->
                 String.format(Locale.US, "%02X", byte.toInt() and 0xFF)
             }
         }.getOrNull()
+
+        internal fun <T> selectCurrentSigningCertificate(
+            currentSigners: List<T>?,
+            signingHistory: List<T>?,
+        ): T? = currentSigners?.firstOrNull() ?: signingHistory?.lastOrNull()
 
         const val FUTURE_CAPTURE_TOLERANCE_MS = 300_000L // 5 minutes (Apple parity)
         const val CURRENT_CONDITIONS_WINDOW_MS = 900_000L // 15 minutes
