@@ -186,17 +186,22 @@ class FlashpaperCloudContainer(
         },
     )
 
+    private val peerPushProcessor = PeerPushProcessor(
+        awaitSessionRestored = { authRepository.awaitSessionRestored() },
+        receive = { payload -> peerPush.receive(payload) },
+        followUps = PeerPushFollowUpRunner(scope),
+    )
+
     private val pushDelegate = object : CloudPushSyncDelegate {
         override fun isAppInForeground(): Boolean = isAppInForeground.invoke()
 
-        override suspend fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult {
-            authRepository.awaitSessionRestored()
-            val result = peerPush.receive(payload)
-            kotlinx.coroutines.coroutineScope {
-                result.followUps.forEach { followUp -> launch { followUp() } }
-            }
-            return result
-        }
+        override suspend fun awaitPeerPushReady() = peerPushProcessor.awaitReady()
+
+        override suspend fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult =
+            peerPushProcessor.onPeerPushReceived(payload)
+
+        override suspend fun awaitPeerPushFollowUps(timeoutMs: Long): Boolean =
+            peerPushProcessor.awaitFollowUps(timeoutMs)
 
         override suspend fun onPeerMediaBackgroundSyncRequested(
             peerId: String?,
@@ -227,7 +232,8 @@ class FlashpaperCloudContainer(
                 targetGroupId = payload[FlashpaperMessagingService.KEY_GROUP_ID],
                 targetAccountUid = payload[FlashpaperMessagingService.KEY_RECIPIENT_UID],
             )
-            return result.isSuccess
+            // A push for another account is handled by dropping it: no retry worker, no placeholder.
+            return result.isSuccess || result.exceptionOrNull() is PushRecipientMismatch
         }
 
         override suspend fun onInvitePushReceived(groupName: String, inviteUrl: String) {

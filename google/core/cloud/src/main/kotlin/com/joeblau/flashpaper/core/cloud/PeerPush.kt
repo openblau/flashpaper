@@ -366,6 +366,16 @@ class PeerPush internal constructor(
         }
     }
 
+    private fun clearPendingPeerMediaForRoute(user: String, route: String): Boolean {
+        synchronized(pendingMediaLock) {
+            val existing = readPendingPeerMediaLocked(user)
+            val remaining = existing.filterNot { it.route == route }
+            if (remaining.size == existing.size) return false
+            writePendingPeerMediaLocked(user, remaining)
+            return true
+        }
+    }
+
     /** Opening the app acknowledges ephemeral taps without cancelling unresolved media downloads. */
     internal fun acknowledgePeerAlerts(user: String) {
         val prefix = "$user:"
@@ -715,15 +725,25 @@ class PeerPush internal constructor(
         val peer = peers(key).firstOrNull { it.web64() == id } ?: return@withContext
         val entry = Base64.getEncoder().encodeToString(key.publicKey) + "." + Base64.getEncoder().encodeToString(peer)
         val channel = PeerChannel(key, peer)
-        val lists = contacts().lists
         synchronized(this@PeerPush) {
             check(pairs.edit().remove(entry).commit())
             membershipsCache = null
             store(key, rows(key).filterNot { it.peer == id })
+            // Prune lists from their current values under the same lock as saveList, so a
+            // concurrent list change is never overwritten by an older snapshot (C0330).
+            val prefix = "list." + key.publicKey.web64() + "."
+            val lists = prefs.edit()
+            for (field in prefs.all.keys) {
+                if (!field.startsWith(prefix)) continue
+                val members = prefs.getStringSet(field, null) ?: continue
+                if (id !in members) continue
+                val remaining = members - id
+                if (remaining.isEmpty()) lists.remove(field) else lists.putStringSet(field, remaining.toSet())
+            }
+            check(lists.commit())
         }
         prefs.edit().remove("name." + key.publicKey.web64() + "." + id).apply()
         media.retireChannel(channel)
-        for ((name, members) in lists) if (id in members) saveList(name, members - id)
         registration.withLock {
             CloudPushBridge.latestFcmToken?.let { prefs.edit().remove("registered." + (it + channel.incoming).fingerprint()).apply() }
             runCatching { post(user, mapOf("action" to "revoke", "route" to channel.incoming, "owner" to channel.owner)) }
@@ -1051,7 +1071,7 @@ class PeerPush internal constructor(
             val old = prefs.getString(slot, null)?.let {
                 runCatching { Json.decodeFromString<StoredPeerProfile>(it) }.getOrNull()
             }
-            if (old != null && old.sent > profile.sent) return
+            // Requested profiles arrive in authenticated order; the sender's clock may roll back (C0343).
             val stored = StoredPeerProfile(
                 name = profile.name ?: old?.name,
                 jpeg = profile.jpeg?.let { Base64.getEncoder().encodeToString(it) } ?: old?.jpeg,
@@ -1269,6 +1289,9 @@ class PeerPush internal constructor(
             prefs.edit().remove("registered." + (it + channel.incoming).fingerprint()).apply()
         }
         media.retireRoute(channel.incoming)
+        if (clearPendingPeerMediaForRoute(user, channel.incoming)) {
+            notifyNotificationsChanged(user, alertNewArrival = false)
+        }
         val followUp: PeerPushFollowUp = {
             runCatching { post(user, mapOf("action" to "revoke", "route" to channel.incoming, "owner" to channel.owner)) }
         }

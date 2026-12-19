@@ -1591,8 +1591,9 @@ class CloudMessageRepository(
         val groupsById = groupsProvider().associateBy { it.id }
         val localItems = _inboxTaps.value.map { tap ->
             val groupId = tap.groupId ?: tapGroupIdById[tap.id]
-            val groupName = tapGroupNameById[tap.id]
-                ?: groupId?.let { groupsById[it]?.name?.takeIf(String::isNotBlank) }
+            // The current group name wins; the name captured at decrypt time may predate a rename (C0322).
+            val groupName = groupId?.let { groupsById[it]?.name?.takeIf(String::isNotBlank) }
+                ?: tapGroupNameById[tap.id]
                 ?: NotificationHelper.INBOX_BODY
             InboxNotificationItem(
                 id = tap.id,

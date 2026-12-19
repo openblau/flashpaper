@@ -4,8 +4,13 @@ import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.joeblau.flashpaper.core.model.AuthState
+import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -13,6 +18,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 /** FCM can start a process without launching the first activity. */
@@ -27,7 +33,18 @@ interface CloudPushHost {
  */
 interface CloudPushSyncDelegate {
     fun isAppInForeground(): Boolean = false
+
+    /** Suspends until persisted peer state can be read (for example until auth restoration finishes). */
+    suspend fun awaitPeerPushReady() {}
+
+    /**
+     * Processes a `peer_sync_v1` payload. Network follow-ups start in the delegate's process scope
+     * so they can outlive this call; use [awaitPeerPushFollowUps] to wait for them.
+     */
     suspend fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult = PeerPushReceiveResult()
+
+    /** Returns `true` when every follow-up started by earlier peer pushes finished within [timeoutMs]. */
+    suspend fun awaitPeerPushFollowUps(timeoutMs: Long): Boolean = true
     suspend fun onPeerMediaBackgroundSyncRequested(
         peerId: String?,
         expectedMediaId: String?,
@@ -39,6 +56,73 @@ interface CloudPushSyncDelegate {
     fun onSyncFallbackPlaceholderRequested(recordType: String?) {}
     fun onSyncFallbackExhausted() {}
 }
+
+/** Hands peer push work that did not finish inside FCM's processing window to WorkManager. */
+internal interface PeerPushWorkScheduler {
+    fun enqueuePeerPushReplay(payload: Map<String, String>)
+    fun enqueuePeerMediaSync(peerId: String?, mediaId: String?)
+    fun enqueuePeerFollowUps()
+}
+
+internal class WorkManagerPeerPushScheduler(private val context: Context) : PeerPushWorkScheduler {
+    override fun enqueuePeerPushReplay(payload: Map<String, String>) =
+        InboxSyncWorker.enqueuePeerPushReplay(context, payload)
+
+    override fun enqueuePeerMediaSync(peerId: String?, mediaId: String?) =
+        InboxSyncWorker.enqueuePeerMediaSync(context = context, peerId = peerId, mediaId = mediaId)
+
+    override fun enqueuePeerFollowUps() = InboxSyncWorker.enqueuePeerFollowUps(context)
+}
+
+/**
+ * Runs peer push network follow-ups (link confirmations, route revokes, group replies) in a
+ * process-lifetime [scope] so a slow request is never cancelled by the FCM callback's budget,
+ * and lets callers wait for whatever is still in flight.
+ */
+internal class PeerPushFollowUpRunner(private val scope: CoroutineScope) {
+    private val running: MutableSet<Job> = ConcurrentHashMap.newKeySet()
+
+    fun start(followUps: List<PeerPushFollowUp>) {
+        for (followUp in followUps) {
+            val job = scope.launch(Dispatchers.IO) {
+                runCatching { followUp() }
+                    .onFailure { if (it is CancellationException) throw it }
+            }
+            running.add(job)
+            job.invokeOnCompletion { running.remove(job) }
+        }
+    }
+
+    suspend fun await(timeoutMs: Long): Boolean = withTimeoutOrNull(timeoutMs) {
+        while (true) {
+            val pending = running.toList()
+            if (pending.isEmpty()) break
+            pending.joinAll()
+        }
+        true
+    } ?: false
+}
+
+/** Peer push handling shared by the push delegate: restore persisted state first, then receive. */
+internal class PeerPushProcessor(
+    private val awaitSessionRestored: suspend () -> Unit,
+    private val receive: (Map<String, String>) -> PeerPushReceiveResult,
+    private val followUps: PeerPushFollowUpRunner,
+) {
+    suspend fun awaitReady() = awaitSessionRestored()
+
+    suspend fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult {
+        awaitSessionRestored()
+        val result = receive(payload)
+        followUps.start(result.followUps)
+        return result
+    }
+
+    suspend fun awaitFollowUps(timeoutMs: Long): Boolean = followUps.await(timeoutMs)
+}
+
+/** A push addressed to another account: it is dropped, not retried, and shows no placeholder. */
+internal class PushRecipientMismatch : Exception("Push is addressed to a different account.")
 
 /**
  * Global hook connecting Android's system-instantiated [FlashpaperMessagingService] and
@@ -141,35 +225,8 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
         val data = message.data
         val delegate = CloudPushBridge.currentDelegate()
         if (data[KEY_TYPE] == "peer_sync_v1") {
-            val startedAt = System.nanoTime()
-            val outcome = runBlocking(Dispatchers.IO) {
-                withTimeoutOrNull(IMMEDIATE_PEER_MEDIA_TIMEOUT_MS) {
-                    runCatching { delegate?.onPeerPushReceived(data) }.getOrNull()
-                }
-            }
-            if (outcome != null && outcome.mediaPeerId != null && delegate != null && !delegate.isAppInForeground()) {
-                // Attempt a short immediate background download while the sender's phone is still awake;
-                // if transfer is still in flight or peer is waking, hand off to expedited WorkManager.
-                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
-                val remainingMs = (IMMEDIATE_PEER_MEDIA_TIMEOUT_MS - elapsedMs).coerceAtLeast(1L)
-                val downloaded = runBlocking(Dispatchers.IO) {
-                    withTimeoutOrNull(remainingMs) {
-                        runCatching {
-                            delegate.onPeerMediaBackgroundSyncRequested(
-                                peerId = outcome.mediaPeerId,
-                                expectedMediaId = outcome.mediaId,
-                                timeoutMs = remainingMs,
-                            )
-                        }.getOrDefault(false)
-                    } ?: false
-                }
-                if (!downloaded) {
-                    InboxSyncWorker.enqueuePeerMediaSync(
-                        context = applicationContext,
-                        peerId = outcome.mediaPeerId,
-                        mediaId = outcome.mediaId,
-                    )
-                }
+            runBlocking(Dispatchers.IO) {
+                handlePeerPush(delegate, data, WorkManagerPeerPushScheduler(applicationContext))
             }
             return
         }
@@ -234,6 +291,7 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
         private const val TAG = "FlashpaperFcmService"
         private const val IMMEDIATE_SYNC_TIMEOUT_MS: Long = 8_000L
         private const val IMMEDIATE_PEER_MEDIA_TIMEOUT_MS: Long = 6_000L
+        private const val PEER_FOLLOW_UP_TIMEOUT_MS: Long = 3_000L
         private const val TOKEN_REFRESH_TIMEOUT_MS: Long = 5_000L
 
         const val KEY_TYPE: String = "type"
@@ -249,6 +307,66 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
         const val TYPE_INBOX_SYNC: String = "inbox_sync"
         const val TYPE_GROUP_UPDATE: String = "group_update"
         const val TYPE_INVITE: String = "invite"
+
+        /**
+         * Handles a `peer_sync_v1` push inside FCM's processing window without losing work:
+         * 1. Waits up to [readyTimeoutMs] for persisted peer state (auth restoration). If that does
+         *    not finish, the payload is replayed later by WorkManager instead of being dropped.
+         * 2. Runs `receive()` outside any timeout so its recorded replay IDs, pending media and
+         *    media hint are never discarded.
+         * 3. Tries an immediate media download within the remaining budget, then hands off to WorkManager.
+         * 4. Waits up to [followUpTimeoutMs] for network follow-ups and hands any unfinished ones
+         *    to WorkManager, which keeps the process alive until they complete.
+         */
+        internal suspend fun handlePeerPush(
+            delegate: CloudPushSyncDelegate?,
+            data: Map<String, String>,
+            scheduler: PeerPushWorkScheduler,
+            readyTimeoutMs: Long = IMMEDIATE_PEER_MEDIA_TIMEOUT_MS,
+            mediaTimeoutMs: Long = IMMEDIATE_PEER_MEDIA_TIMEOUT_MS,
+            followUpTimeoutMs: Long = PEER_FOLLOW_UP_TIMEOUT_MS,
+        ): PeerPushReceiveResult? {
+            if (delegate == null) return null
+            val startedAt = System.nanoTime()
+            val ready = withTimeoutOrNull(readyTimeoutMs) {
+                runCatching { delegate.awaitPeerPushReady() }.isSuccess
+            } == true
+            if (!ready) {
+                scheduler.enqueuePeerPushReplay(data)
+                return null
+            }
+            val outcome = runCatching { delegate.onPeerPushReceived(data) }
+                .onFailure { error ->
+                    FirebaseRuntime.safeLogWarn(TAG, "Peer push processing failed: ${error.javaClass.simpleName}")
+                }
+                .getOrNull()
+            if (outcome == null) {
+                scheduler.enqueuePeerPushReplay(data)
+                return null
+            }
+            val mediaPeerId = outcome.mediaPeerId
+            if (mediaPeerId != null && !delegate.isAppInForeground()) {
+                // Attempt a short immediate background download while the sender's phone is still awake;
+                // if transfer is still in flight or peer is waking, hand off to expedited WorkManager.
+                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+                val remainingMs = (mediaTimeoutMs - elapsedMs).coerceAtLeast(1L)
+                val downloaded = withTimeoutOrNull(remainingMs) {
+                    runCatching {
+                        delegate.onPeerMediaBackgroundSyncRequested(
+                            peerId = mediaPeerId,
+                            expectedMediaId = outcome.mediaId,
+                            timeoutMs = remainingMs,
+                        )
+                    }.getOrDefault(false)
+                } ?: false
+                if (!downloaded) scheduler.enqueuePeerMediaSync(mediaPeerId, outcome.mediaId)
+            }
+            val followUpsFinished = withTimeoutOrNull(followUpTimeoutMs) {
+                runCatching { delegate.awaitPeerPushFollowUps(followUpTimeoutMs) }.getOrDefault(false)
+            } ?: false
+            if (!followUpsFinished) scheduler.enqueuePeerFollowUps()
+            return outcome
+        }
 
         /**
          * Cold-start-safe push sync helper:
@@ -270,7 +388,7 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
             val uid = (authState as? AuthState.SignedIn)?.user?.uid
                 ?: return@coroutineScope Result.failure(CloudSyncError.AccountUnavailable())
             if (!targetAccountUid.isNullOrBlank() && targetAccountUid != uid) {
-                return@coroutineScope Result.failure(CloudSyncError.AccountUnavailable())
+                return@coroutineScope Result.failure(PushRecipientMismatch())
             }
 
             val cachedGroups = groupRepository.ensureCachedGroupsLoaded(uid)
@@ -287,14 +405,22 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
             }
 
             val cachedSignature = cachedGroups.associate { it.id to it.members.map { m -> m.uid }.toSet() }
+            val cachedNames = cachedGroups.associate { it.id to it.name }
             val groupsJob = async { runCatching { groupRepository.fetchAllGroups() } }
             val inboxResult = messageRepository.syncInbox(silent = true, triggeredByPush = true)
             val refreshedGroups = groupsJob.await().getOrNull()?.getOrNull()
             if (refreshedGroups != null) {
                 val refreshedSignature = refreshedGroups.associate { it.id to it.members.map { m -> m.uid }.toSet() }
-                if (refreshedSignature != cachedSignature) {
-                    return@coroutineScope messageRepository.syncInbox(silent = true, triggeredByPush = true)
+                val result = if (refreshedSignature != cachedSignature) {
+                    messageRepository.syncInbox(silent = true, triggeredByPush = true)
+                } else {
+                    inboxResult
                 }
+                // A rename found by the concurrent refresh must reach already-posted notifications (C0322).
+                if (result.isSuccess && refreshedGroups.associate { it.id to it.name } != cachedNames) {
+                    messageRepository.reconcileInboxNotifications(alertNewArrival = false, uid = uid)
+                }
+                return@coroutineScope result
             }
             inboxResult
         }

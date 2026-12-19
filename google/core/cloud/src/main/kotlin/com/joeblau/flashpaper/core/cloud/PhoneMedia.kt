@@ -133,6 +133,10 @@ internal class PhoneMedia(
     private val backgroundWaiterLock = Any()
     private val backgroundWaiters = mutableMapOf<TransferKey, MutableSet<CompletableDeferred<Unit>>>()
 
+    /** Test seam: runs after chunks are staged and before memberships are rechecked for commit. */
+    @Volatile
+    internal var beforeEnqueueCommit: (suspend () -> Unit)? = null
+
     private data class TransferKey(val route: String, val mediaId: String)
 
     @Volatile
@@ -222,6 +226,10 @@ internal class PhoneMedia(
     internal fun retireRoute(route: String) {
         synchronized(this) {
             sessions.remove(route)?.cancel()
+        }
+        // Like retireChannel: an obsolete route keeps no receipts once its last membership closes.
+        synchronized(history) {
+            history.edit().remove("ids.$route").remove(route).remove("updated.$route").commit()
         }
         scope.launch(Dispatchers.IO) {
             connectionLocks.computeIfAbsent(route) { Mutex() }.withLock {
@@ -377,7 +385,10 @@ internal class PhoneMedia(
                         launch {
                             runCatching {
                                 if (backgroundConnector != null) {
-                                    backgroundConnector(user, peer, channel, BACKGROUND_IDLE_SHUTDOWN_MS)
+                                    // Injected connectors share the per-route relay session limit (C0335).
+                                    withRouteSession(channel.incoming) {
+                                        backgroundConnector(user, peer, channel, BACKGROUND_IDLE_SHUTDOWN_MS)
+                                    }
                                 } else {
                                     connect(
                                         user = user,
@@ -425,10 +436,11 @@ internal class PhoneMedia(
         id: UUID,
         sent: Long,
         sender: String? = null,
+        source: PhoneMembership? = null,
     ) {
         require(file.isFile && file.length() == size.toLong())
         java.io.RandomAccessFile(file, "r").use { input ->
-            enqueuePayload(size, type, targets, id, sent, sender) { offset, length ->
+            enqueuePayload(size, type, targets, id, sent, sender, source) { offset, length ->
                 val bytes = ByteArray(length)
                 input.seek(offset.toLong())
                 input.readFully(bytes)
@@ -444,13 +456,16 @@ internal class PhoneMedia(
         id: UUID,
         sent: Long,
         sender: String?,
+        source: PhoneMembership? = null,
         readChunk: (offset: Int, length: Int) -> ByteArray,
     ) = withContext(Dispatchers.IO) {
         require(size in 1..MediaFrame.MAX && type in 1..4)
         val user = requireNotNull(uid())
+        // A forwarded transfer also needs its sender's membership to stay current (C0341).
+        fun current(rows: List<PhoneMembership>) =
+            targets.all { it.state == MEMBER && it in rows } && (source == null || source in rows)
         val (queuedTargets, touchedRoutes) = enqueueMutex.withLock {
-            val current = push.memberships()
-            require(targets.all { it.state == MEMBER && it in current })
+            require(current(push.memberships()))
             val staged = mutableListOf<Pair<File, File>>()
             val queued = mutableListOf<PhoneMembership>()
             val touched = HashSet<String>(targets.size)
@@ -471,8 +486,8 @@ internal class PhoneMedia(
                     }
                     queued.add(row)
                 }
-                val latest = push.memberships()
-                check(user == uid() && targets.all { it.state == MEMBER && it in latest })
+                beforeEnqueueCommit?.invoke()
+                check(user == uid() && current(push.memberships()))
                 for ((tmp, final) in staged) check(tmp.renameTo(final))
             } finally {
                 staged.forEach { it.first.deleteRecursively() }
@@ -756,6 +771,7 @@ internal class PhoneMedia(
                                             id = frame.id,
                                             sent = frame.sent,
                                             sender = verifiedSender,
+                                            source = owner,
                                         )
                                     }
                                     check(user == uid() && owner in push.memberships())
