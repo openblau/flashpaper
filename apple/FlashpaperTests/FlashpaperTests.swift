@@ -1426,6 +1426,21 @@ struct ProfileSetupTests {
         #expect(pixel[2] > 240)
         #expect(pixel[0] < 15)
     }
+
+    @Test("An interrupted profile dismissal restores every editing control")
+    func interruptedDismissal() throws {
+        let profile = CKRecord(recordType: .userAlias)
+        profile[UserAliasKey.name] = "Ada"
+        let setup = ProfileSetupViewController(profile: profile)
+        setup.loadViewIfNeeded()
+        #expect(setup.continueButton.isEnabled && setup.nameField.isEnabled)
+        let skip = try #require(setup.view.descendant(UIButton.self, label: L10n.onboardingNotNow))
+        skip.sendActions(for: .touchUpInside)
+        #expect(!setup.continueButton.isEnabled && !setup.nameField.isEnabled)
+        setup.viewDidAppear(false)
+        #expect(setup.continueButton.isEnabled && setup.nameField.isEnabled)
+        #expect(setup.continueButton.configuration?.showsActivityIndicator == false)
+    }
 }
 
 @Suite("CloudKit Fresh Container & Onboarding Tests", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
@@ -1637,6 +1652,93 @@ struct CloudKitBootstrapAndOnboardingTests {
         #expect(error.maxY <= primary.minY)
         #expect(primary.maxY <= secondary.minY)
         #expect(secondary.maxY <= scroll.contentSize.height)
+    }
+
+    @Test("Existing media authorization states choose a complete onboarding action")
+    @MainActor
+    func existingMediaPermissions() {
+        #expect(RootViewController.mediaPermissionAction(.authorized, deviceAvailable: true) == .advance)
+        #expect(RootViewController.mediaPermissionAction(.notDetermined, deviceAvailable: true) == .request)
+        #expect(RootViewController.mediaPermissionAction(.denied, deviceAvailable: true) == .settings)
+        #expect(RootViewController.mediaPermissionAction(.restricted, deviceAvailable: true) == .settings)
+        #expect(RootViewController.mediaPermissionAction(.notDetermined, deviceAvailable: false) == .advance)
+    }
+
+    @Test("Skipped and superseded permission requests cannot advance onboarding")
+    @MainActor
+    func stalePermissionRequests() {
+        let root = RootViewController()
+        let page = root.onboardingNotifications
+        root.onboarding.setViewControllers([page], animated: false)
+        let skipped = root.beginPermissionRequest(for: .notifications)
+        root.cancelPermissionRequest(for: .notifications)
+        #expect(!root.finishPermissionRequest(skipped, for: .notifications, controller: page))
+
+        let stale = root.beginPermissionRequest(for: .notifications)
+        let current = root.beginPermissionRequest(for: .notifications)
+        #expect(!root.finishPermissionRequest(stale, for: .notifications, controller: page))
+        #expect(root.finishPermissionRequest(current, for: .notifications, controller: page))
+
+        let hidden = root.beginPermissionRequest(for: .notifications)
+        root.onboarding.setViewControllers([root.onboardingICloud], animated: false)
+        #expect(!root.finishPermissionRequest(hidden, for: .notifications, controller: page))
+    }
+
+    @Test("Root navigation retains the latest account across completed and cancelled dismissals")
+    func rootNavigationRequests() {
+        var state = RootNavigationState()
+        let first = UUID()
+        state.request(.loggedIn(account: "account-a"))
+        state.beginDismissal(first)
+        state.request(.loggedOut)
+        let unknownDismissal = state.finishDismissal(UUID())
+        let completedDismissal = state.finishDismissal(first)
+        #expect(!unknownDismissal && completedDismissal)
+        #expect(state.requested == .loggedOut && state.dismissalID == nil)
+
+        let interrupted = UUID()
+        state.beginDismissal(interrupted)
+        state.request(.loggedIn(account: "account-b"))
+        let interruptedDismissal = state.finishDismissal(interrupted)
+        #expect(interruptedDismissal)
+        #expect(state.requested == .loggedIn(account: "account-b") && state.dismissalID == nil)
+        let retry = UUID()
+        state.beginDismissal(retry)
+        let retriedDismissal = state.finishDismissal(retry)
+        #expect(retriedDismissal)
+    }
+
+    @Test("Profile aliases resolve to a stable creator account")
+    func stableAccountIdentity() throws {
+        let creator = CKRecord.ID(recordName: "_stable-user")
+        func alias(_ recordName: String, _ displayName: String) -> CKRecord {
+            let record = CKRecord(recordType: .userAlias, recordID: .init(recordName: recordName))
+            record[UserAliasKey.creator] = CKRecord.Reference(recordID: creator, action: .none)
+            record[UserAliasKey.name] = displayName
+            return record
+        }
+        let original = alias("legacy-alias", "Before")
+        let updated = alias("flashpaper-user-_stable-user", "After")
+        #expect(original.stableAccountIdentifier == "_stable-user")
+        #expect(updated.stableAccountIdentifier == original.stableAccountIdentifier)
+        let other = CKRecord(recordType: .userAlias, recordID: .init(recordName: "other-alias"))
+        other[UserAliasKey.creator] = CKRecord.Reference(recordID: .init(recordName: "_other-user"), action: .none)
+        #expect(other.stableAccountIdentifier != original.stableAccountIdentifier)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let legacy = SavedTapStore.resolvedDirectory(root: root, account: original.recordID.recordName)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("saved tap".utf8).write(to: legacy.appendingPathComponent("fixture.jpg"))
+        let stable = SavedTapStore.resolvedDirectory(root: root,
+                                                     account: original.stableAccountIdentifier,
+                                                     legacyAccount: original.recordID.recordName)
+        #expect(stable != legacy)
+        #expect(FileManager.default.fileExists(atPath: stable.appendingPathComponent("fixture.jpg").path))
+        let reopened = SavedTapStore.resolvedDirectory(root: root,
+                                                       account: updated.stableAccountIdentifier,
+                                                       legacyAccount: updated.recordID.recordName)
+        #expect(reopened == stable)
     }
 }
 

@@ -28,13 +28,34 @@ nonisolated struct SavedTapStore: Sendable {
         isResolved = false
     }
 
+    private static func directory(for account: String, in root: URL) -> URL {
+        let key = SHA256.hash(data: Data(account.utf8)).map { String(format: "%02x", $0) }.joined()
+        return root.appending(path: key, directoryHint: .isDirectory)
+    }
+
+    static func resolvedDirectory(root: URL, account: String, legacyAccount: String? = nil) -> URL {
+        let current = directory(for: account, in: root)
+        guard let legacyAccount, legacyAccount != account else { return current }
+        let legacy = directory(for: legacyAccount, in: root)
+        let files = FileManager.default
+        guard !files.fileExists(atPath: current.path), files.fileExists(atPath: legacy.path) else { return current }
+        do {
+            try files.createDirectory(at: root, withIntermediateDirectories: true)
+            try files.moveItem(at: legacy, to: current)
+            return current
+        } catch {
+            return legacy
+        }
+    }
+
     @MainActor static var current: Self {
-        guard let account = Current.cloudKitUserSubject.value?.recordID.recordName else {
+        let root = URL.applicationSupportDirectory.appending(path: "SavedTaps", directoryHint: .isDirectory)
+        guard let profile = Current.cloudKitUserSubject.value else {
             return Self(unresolved: ())
         }
-        let key = SHA256.hash(data: Data(account.utf8)).map { String(format: "%02x", $0) }.joined()
-        return Self(directory: URL.applicationSupportDirectory
-            .appending(path: "SavedTaps/\(key)", directoryHint: .isDirectory))
+        return Self(directory: resolvedDirectory(root: root,
+                                                 account: profile.stableAccountIdentifier,
+                                                 legacyAccount: profile.recordID.recordName))
     }
 
     private func destination(for source: URL) -> URL {
@@ -84,7 +105,7 @@ nonisolated struct SavedTapStore: Sendable {
         guard isResolved else { throw ResolutionError.accountUnavailable }
         do {
             return try FileManager.default.contentsOfDirectory(at: directory,
-                includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
+                                                               includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
                 .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
                 .sorted { $0.lastPathComponent > $1.lastPathComponent }
         } catch CocoaError.fileReadNoSuchFile {

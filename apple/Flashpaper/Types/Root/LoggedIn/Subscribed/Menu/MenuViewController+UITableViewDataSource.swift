@@ -1,5 +1,5 @@
 // MenuViewController+UITableViewDataSource.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import UIKit
 import WeatherKit
@@ -18,7 +18,8 @@ extension MenuViewController: UITableViewDataSource {
         switch indexPath {
         case IndexPath(row: 0, section: 0):
             guard let cell = tableView.dequeueReusableCell(withIdentifier: AvatarNameTableViewCell.id,
-                                                           for: indexPath) as? AvatarNameTableViewCell else {
+                                                           for: indexPath) as? AvatarNameTableViewCell
+            else {
                 fatalError("Could not create AvatarNameTableViewCell")
             }
             cell.avatarView.removeTarget(self, action: #selector(updateAvatar), for: .touchUpInside)
@@ -58,6 +59,7 @@ extension MenuViewController: UITableViewDataSource {
             let item = menuSections[indexPath.section].menuItems[indexPath.row]
             let count = inboxNotifications.pendingMediaCount
             cell.configure(menuItem: MenuItem(
+                action: item.action,
                 systemName: item.systemName,
                 titleText: count == 0 ? "Reset App Badge" : item.titleText,
                 subtitleText: count == 0 ? "Clear a stuck notification count" : "\(count) pending on this iPhone"
@@ -97,6 +99,7 @@ extension MenuViewController: UITableViewDataSource {
             let cell = tableView.dequeueReusableCell(withIdentifier: MenuCellTableViewCell.id, for: indexPath)
             let baseItem = menuSections[indexPath.section].menuItems[indexPath.row]
             let dynamicItem = MenuItem(
+                action: baseItem.action,
                 systemName: baseItem.systemName,
                 titleText: baseItem.titleText,
                 subtitleText: AutoFlushPolicy.current().subtitle

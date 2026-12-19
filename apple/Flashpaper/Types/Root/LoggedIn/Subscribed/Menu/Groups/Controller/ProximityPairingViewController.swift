@@ -5,11 +5,26 @@ import CloudKit
 import Combine
 import UIKit
 
+@MainActor
+protocol ProximityPairingSession: AnyObject {
+    var offer: PhoneMembership? { get }
+    func start()
+    func confirm()
+    func stop()
+}
+
+extension PhonePairingSession: ProximityPairingSession {}
+
 /// Use the same verified Nearby link for every combination of phones.
 final class ProximityPairingViewController: UIViewController {
     private var cancellables = Set<AnyCancellable>()
 
-    private var phonePairing: PhonePairingSession?
+    private var phonePairing: (any ProximityPairingSession)?
+    var makePairingSession: (UUID?, @escaping (PhonePairingSession.State) -> Void) -> any ProximityPairingSession = {
+        PhonePairingSession(group: $0, update: $1)
+    }
+
+    var refreshGroups: () async -> Void = { await CKContainer.flashpaper.fetchAllGroups() }
     private let fixedGroupID: CKRecord.ID?
     private var selectedGroup: CKRecord?
     private var availableGroups: [CKRecord] = []
@@ -179,8 +194,13 @@ final class ProximityPairingViewController: UIViewController {
         super.init(nibName: nil, bundle: nil)
     }
 
+    @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    isolated deinit {
+        phonePairing?.stop()
     }
 
     // MARK: - Lifecycle
@@ -195,11 +215,10 @@ final class ProximityPairingViewController: UIViewController {
             action: #selector(closeAction)
         )
         bootstrap()
-        syncAvailableGroups(Current.cloudKitGroupsSubject.value ?? [])
-        startActiveMode()
+        if let groups = Current.cloudKitGroupsSubject.value { syncAvailableGroups(groups) }
 
-        Task {
-            await CKContainer.flashpaper.fetchAllGroups()
+        Task { [refreshGroups] in
+            await refreshGroups()
         }
     }
 
@@ -210,6 +229,11 @@ final class ProximityPairingViewController: UIViewController {
         iconBadgeView.layer.cornerRadius = iconBadgeView.bounds.width / 2
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        startActiveMode()
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         startIdlePulseIfAllowed()
@@ -217,25 +241,46 @@ final class ProximityPairingViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if isBeingDismissed || navigationController?.isBeingDismissed == true {
-            stopIdlePulse()
-            phonePairing?.stop()
-        }
+        stopIdlePulse()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        stopPairing()
     }
 
     // MARK: - Mode Management
 
-    private func startActiveMode() {
-        lastHapticZone = 0
+    private func stopPairing() {
         phonePairing?.stop()
         phonePairing = nil
+    }
+
+    private func startActiveMode() {
+        lastHapticZone = 0
+        stopPairing()
+        guard UIApplication.shared.applicationState != .background else { return }
         let sharing = modeControl.selectedSegmentIndex == 1
         groupSelectorScrollView.isHidden = !sharing || fixedGroupID != nil
+        if sharing && Current.cloudKitGroupsSubject.value == nil {
+            applyLoadingGroupsState()
+            return
+        }
         let id = selectedGroup.flatMap { UUID(uuidString: $0.recordID.recordName) }
         if sharing && id == nil { applyEmptyHostState(); return }
-        let session = PhonePairingSession(group: sharing ? id : nil) { [weak self] state in self?.renderPhone(state) }
+        let session = makePairingSession(sharing ? id : nil) { [weak self] state in self?.renderPhone(state) }
         phonePairing = session
         session.start()
+    }
+
+    private func applyLoadingGroupsState() {
+        updateAccentColor(.systemBlue)
+        centerIconView.image = UIImage(systemName: "person.2.fill")
+        statusTitleLabel.text = "Loading Groups…"
+        statusSubtitleLabel.text = "Your groups will be available to share in a moment."
+        distancePillLabel.isHidden = true
+        spinnerView.startAnimating()
+        configureActionButton(mode: .none, title: nil)
     }
 
     private func applyEmptyHostState() {
@@ -266,13 +311,15 @@ final class ProximityPairingViewController: UIViewController {
             title = selectedGroup.map { GroupInvitation.name(of: $0) } ?? "Tap to Pair"
             modeControl.isHidden = true
         }
-        if modeControl.selectedSegmentIndex == 1, view.window != nil, previous != selectedGroup?.recordID {
+        if modeControl.selectedSegmentIndex == 1, view.window != nil,
+           previous != selectedGroup?.recordID || phonePairing == nil
+        {
             startActiveMode()
         }
     }
 
     private func rebuildGroupPills() {
-        groupSelectorStack.arrangedSubviews.forEach { view in
+        for view in groupSelectorStack.arrangedSubviews {
             groupSelectorStack.removeArrangedSubview(view)
             view.removeFromSuperview()
         }
@@ -311,7 +358,7 @@ final class ProximityPairingViewController: UIViewController {
     @objc private func closeAction() {
         Haptics.play(.cancel)
         stopIdlePulse()
-        phonePairing?.stop()
+        stopPairing()
         dismiss(animated: true)
     }
 
@@ -616,6 +663,16 @@ extension ProximityPairingViewController: ViewBootstrappable {
     }
 
     func configureStreams() {
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in self?.stopPairing() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                guard let self, viewIfLoaded?.window != nil else { return }
+                startActiveMode()
+            }
+            .store(in: &cancellables)
+
         PeerPush.shared.groupChanges.receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.showOffer() }
             .store(in: &cancellables)
@@ -647,6 +704,7 @@ private final class TopProximityGlowView: UIView {
         configureGradient()
     }
 
+    @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }

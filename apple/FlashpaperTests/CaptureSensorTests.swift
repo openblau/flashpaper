@@ -14,16 +14,16 @@ import WeatherKit
 @Suite("Group camera controls", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 struct CaptureSensorTests {
     #if DEBUG && FLASHPAPER_WEATHER_TESTS
-    @Test("The signed app can fetch the weather for an earlier capture hour")
-    func liveWeather() async throws {
-        let point = CLLocation(latitude: 37.7749, longitude: -122.4194)
-        let area = try #require(WeatherArea(location: point))
-        let result = try await FlashWeather.load(area: area, at: Date().addingTimeInterval(-3900))
-        let weather = try #require(result)
-        #expect(!weather.condition.isEmpty && weather.temperature.value.isFinite)
-        let source = try await WeatherService.shared.attribution
-        #expect(source.legalPageURL.scheme == "https")
-    }
+        @Test("The signed app can fetch the weather for an earlier capture hour")
+        func liveWeather() async throws {
+            let point = CLLocation(latitude: 37.7749, longitude: -122.4194)
+            let area = try #require(WeatherArea(location: point))
+            let result = try await FlashWeather.load(area: area, at: Date().addingTimeInterval(-3900))
+            let weather = try #require(result)
+            #expect(!weather.condition.isEmpty && weather.temperature.value.isFinite)
+            let source = try await WeatherService.shared.attribution
+            #expect(source.legalPageURL.scheme == "https")
+        }
     #endif
 
     @Test func weatherDisclosureAppearsDuringOnboarding() throws {
@@ -58,7 +58,7 @@ struct CaptureSensorTests {
         window.rootViewController = settings
         window.isHidden = false
         defer { window.isHidden = true }
-        let switches = try (0..<3).map { index in
+        let switches = try (0 ..< 3).map { index in
             let cell = settings.tableView(settings.tableView, cellForRowAt: IndexPath(row: index, section: 0))
             return try #require(cell.accessoryView as? UISwitch)
         }
@@ -104,6 +104,51 @@ struct CaptureSensorTests {
         status = .authorizedWhenInUse
         settings.refreshPermissions()
         #expect(requests == 2 && prefs[sharing: .weather])
+    }
+
+    @Test("Revoking location permission pauses sharing until the person opts in again")
+    func revokedLocationDoesNotResumeSharing() throws {
+        let suite = "Flashpaper.SensorTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = GroupCapturePreferences(defaults: defaults)
+        prefs[sharing: .location] = true
+        prefs[sharing: .weather] = true
+        prefs.reconcileLocationAuthorization(.denied)
+        #expect(!prefs[sharing: .location] && !prefs[sharing: .weather])
+        prefs.reconcileLocationAuthorization(.authorizedWhenInUse)
+        #expect(!prefs[sharing: .location] && !prefs[sharing: .weather])
+
+        prefs[sharing: .location] = true
+        prefs[sharing: .weather] = true
+        var status = CLAuthorizationStatus.authorizedAlways
+        let settings = SensorSettingsViewController(preferences: prefs, locationStatus: { status })
+        status = .restricted
+        settings.refreshPermissions()
+        #expect(!prefs[sharing: .location] && !prefs[sharing: .weather])
+        status = .authorizedAlways
+        settings.refreshPermissions()
+        #expect(!prefs[sharing: .location] && !prefs[sharing: .weather])
+    }
+
+    @Test("Alias replacement preserves onboarding and per-group sensor choices")
+    func migrateSensorAccountIdentity() throws {
+        let suite = "Flashpaper.SensorTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "stable-account")
+        let group = CKRecord(recordType: .group)
+        let legacyGroup = GroupCapturePreferences.key(account: "legacy-alias", group: group.recordID)
+        let currentGroup = GroupCapturePreferences.key(account: "stable-account", group: group.recordID)
+        prefs[.location, legacyGroup] = true
+        prefs[.weather, legacyGroup] = false
+        defaults.set(true, forKey: "camera.onboarding.legacy-alias.\(GroupCapturePreferences.Setting.motion.rawValue)")
+        prefs.migrateAccount("stable-account", from: "legacy-alias", groups: [group])
+        #expect(prefs[.location, currentGroup])
+        #expect(!prefs[.weather, currentGroup])
+        #expect(prefs.onboardingDecision(for: .motion) == true)
+        #expect(defaults.object(forKey: legacyGroup) == nil)
+        #expect(defaults.object(forKey: "camera.onboarding.legacy-alias.\(GroupCapturePreferences.Setting.motion.rawValue)") == nil)
     }
 
     @Test func onboardingDefaultsApplyToExistingAndNewGroupsAndRespectOptOuts() throws {
@@ -239,7 +284,7 @@ struct CaptureSensorTests {
             detail.loadViewIfNeeded()
             #expect(detail.title == group(index).accessibilityLabel)
             #expect(detail.tableView.numberOfRows(inSection: 0) == 3)
-            return try (0..<3).map { row in
+            return try (0 ..< 3).map { row in
                 let cell = detail.tableView(detail.tableView, cellForRowAt: IndexPath(row: row, section: 0))
                 return try #require(cell.accessoryView as? UISwitch)
             }
@@ -299,7 +344,9 @@ struct CaptureSensorTests {
         let prefs = GroupCapturePreferences(defaults: defaults, account: "test")
         let group = CKRecord(recordType: "Group")
         let key = GroupCapturePreferences.key(account: "test", group: group.recordID)
-        for setting in GroupCapturePreferences.Setting.allCases { prefs[setting, key] = true }
+        for setting in GroupCapturePreferences.Setting.allCases {
+            prefs[setting, key] = true
+        }
         let controls = GroupSensorControls(preferences: prefs, locationStatus: { .authorizedWhenInUse })
         controls.configure(groups: [group], account: "test")
         let target = try #require(controls.targets.first)
@@ -493,9 +540,9 @@ struct CaptureSensorTests {
                     let last = try #require(labels[1].text)
                     #expect(panel.bounds.width == 280)
                     let spoken = try #require(panel.accessibilityLabel)
-                    if motion && map { #expect(first == "Stationary in San Francisco") }
-                    if motion && !map { #expect(first == "Stationary") }
-                    if !motion && map { #expect(first == "San Francisco") }
+                    if motion, map { #expect(first == "Stationary in San Francisco") }
+                    if motion, !map { #expect(first == "Stationary") }
+                    if !motion, map { #expect(first == "San Francisco") }
                     #expect(spoken.contains("Stationary") == motion)
                     #expect(spoken.contains("San Francisco") == map)
                     #expect(spoken.contains("away") == map)
@@ -588,7 +635,9 @@ struct CaptureSensorTests {
         let third = GroupCapturePreferences.key(account: "B", group: id)
         defaults.set(true, forKey: "location_tagging_enabled")
         for key in [first, second, third] {
-            for option in GroupCapturePreferences.Setting.allCases { #expect(!prefs[option, key]) }
+            for option in GroupCapturePreferences.Setting.allCases {
+                #expect(!prefs[option, key])
+            }
         }
         prefs[.motion, first] = true
         prefs[.location, second] = true

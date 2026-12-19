@@ -35,7 +35,8 @@ struct MotionEstimate {
     private var transition: ContinuousClock.Instant?
 
     mutating func update(_ flags: Set<FlashActivity>, confidence: CMMotionActivityConfidence,
-                         at time: ContinuousClock.Instant = .now) {
+                         at time: ContinuousClock.Instant = .now)
+    {
         let activity = [FlashActivity.automotive, .cycling, .running, .walking, .stationary]
             .first { flags.contains($0) }
         guard let activity else {
@@ -213,16 +214,42 @@ struct GroupCapturePreferences {
         }
     }
 
+    func migrateAccount(_ account: String, from legacyAccount: String?, groups: [CKRecord]) {
+        guard let legacyAccount, legacyAccount != account else { return }
+        for setting in Setting.allCases {
+            let currentKey = "camera.onboarding.\(account).\(setting.rawValue)"
+            let legacyKey = "camera.onboarding.\(legacyAccount).\(setting.rawValue)"
+            if defaults.object(forKey: currentKey) == nil, let value = defaults.object(forKey: legacyKey) {
+                defaults.set(value, forKey: currentKey)
+            }
+            defaults.removeObject(forKey: legacyKey)
+        }
+        for group in groups {
+            let currentKey = Self.key(account: account, group: group.recordID)
+            let legacyKey = Self.key(account: legacyAccount, group: group.recordID)
+            if defaults.object(forKey: currentKey) == nil, let value = defaults.object(forKey: legacyKey) {
+                defaults.set(value, forKey: currentKey)
+            }
+            defaults.removeObject(forKey: legacyKey)
+        }
+    }
+
     // Map and motion already require iOS authorization. Weather also needs
     // explicit consent to send the approximate area independently of the map.
     subscript(sharing setting: Setting) -> Bool {
         get {
-            return defaults.object(forKey: sharingKey(setting)) as? Bool ?? (setting != .weather)
+            defaults.object(forKey: sharingKey(setting)) as? Bool ?? (setting != .weather)
         }
         nonmutating set {
             defaults.set(newValue, forKey: sharingKey(setting))
             NotificationCenter.default.post(name: Self.sharingDidChange, object: defaults)
         }
+    }
+
+    func reconcileLocationAuthorization(_ status: CLAuthorizationStatus) {
+        guard status == .denied || status == .restricted else { return }
+        if self[sharing: .location] { self[sharing: .location] = false }
+        if self[sharing: .weather] { self[sharing: .weather] = false }
     }
 
     static func key(account: String, group: CKRecord.ID) -> String {

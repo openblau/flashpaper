@@ -29,16 +29,26 @@ final class GroupPages {
         return records.filter { seen.insert($0.recordID).inserted }
     }
 
-    func save(_ records: [CKRecord], account: String) {
-        defaults.set(Self.uniqueRecords(records).map(identity), forKey: "camera.groupOrder.\(account)")
+    private func orderKey(_ account: String) -> String { "camera.groupOrder.\(account)" }
+
+    func save(_ records: [CKRecord], account: String, legacyAccount: String? = nil) {
+        defaults.set(Self.uniqueRecords(records).map(identity), forKey: orderKey(account))
+        if let legacyAccount, legacyAccount != account {
+            defaults.removeObject(forKey: orderKey(legacyAccount))
+        }
         changes.send(())
     }
 
-    func ordered(_ input: [CKRecord], account: String?) -> [CKRecord] {
+    func ordered(_ input: [CKRecord], account: String?, legacyAccount: String? = nil) -> [CKRecord] {
         let records = Self.uniqueRecords(input)
-        guard let account, let ids = defaults.array(forKey: "camera.groupOrder.\(account)") as? [[String]] else {
-            return records
+        guard let account else { return records }
+        if defaults.array(forKey: orderKey(account)) == nil,
+           let legacyAccount, legacyAccount != account,
+           let legacyIDs = defaults.array(forKey: orderKey(legacyAccount)) as? [[String]] {
+            defaults.set(legacyIDs, forKey: orderKey(account))
+            defaults.removeObject(forKey: orderKey(legacyAccount))
         }
+        guard let ids = defaults.array(forKey: orderKey(account)) as? [[String]] else { return records }
         var remaining: [[String]: CKRecord] = [:]
         for record in records where remaining[identity(record)] == nil {
             remaining[identity(record)] = record

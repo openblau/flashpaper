@@ -1,5 +1,5 @@
 // MyGroupsDiffableDataSource.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import UIKit
 
@@ -35,7 +35,8 @@ final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<Int, 
             }
             guard let cell = collectionView.dequeueReusableCell(withReuseIdentifier: MyGroupCollectionViewCell.id,
                                                                 for: indexPath) as? MyGroupCollectionViewCell,
-                  let record = groupValue.record else {
+                let record = groupValue.record
+            else {
                 return nil
             }
             cell.configure(record: record)
@@ -48,7 +49,8 @@ final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<Int, 
                       ofKind: kind,
                       withReuseIdentifier: GroupHeaderCollectionReusableView.id,
                       for: indexPath
-                  ) as? GroupHeaderCollectionReusableView else {
+                  ) as? GroupHeaderCollectionReusableView
+            else {
                 return nil
             }
 
@@ -61,9 +63,11 @@ final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<Int, 
             value.record?.recordType != "PhoneGroup" && Current.cloudKitUserSubject.value != nil && (self?.snapshot().numberOfItems ?? 0) > 1
         }
         reorderingHandlers.didReorder = { transaction in
-            guard let account = Current.cloudKitUserSubject.value?.recordID.recordName else { return }
-            guard let records = GroupPages.reordered(from: transaction.initialSnapshot, to: transaction.finalSnapshot) else { return }
-            Current.groupPages.save(records.filter { $0.recordType != "PhoneGroup" }, account: account)
+            guard let profile = Current.cloudKitUserSubject.value,
+                  let records = GroupPages.reordered(from: transaction.initialSnapshot, to: transaction.finalSnapshot) else { return }
+            Current.groupPages.save(records.filter { $0.recordType != "PhoneGroup" },
+                                    account: profile.stableAccountIdentifier,
+                                    legacyAccount: profile.recordID.recordName)
         }
     }
 }

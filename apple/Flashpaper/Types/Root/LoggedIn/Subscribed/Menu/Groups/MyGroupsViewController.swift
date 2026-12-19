@@ -1,5 +1,5 @@
 // MyGroupsViewController.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import CloudKit
 import Combine
@@ -164,9 +164,8 @@ extension MyGroupsViewController: ViewBootstrappable {
         Current.cameraGroupsByPage
             .sink { [weak self] snapshot in
                 guard let self else { return }
+                guard let groups = snapshot.groups else { return }
                 let pending = PeerPush.shared.memberships().filter { !$0.owned && $0.state != .member }
-                guard snapshot.groups != nil || !pending.isEmpty else { return }
-                let groups = snapshot.groups ?? []
                 self.activityIndicatorView.stopAnimating()
                 let list = self.myGroupsCollectionView
                 list.refreshControl?.endRefreshing()

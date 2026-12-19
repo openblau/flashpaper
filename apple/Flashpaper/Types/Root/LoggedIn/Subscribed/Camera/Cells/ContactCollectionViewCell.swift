@@ -1,5 +1,5 @@
 // ContactCollectionViewCell.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import CloudKit
 import CoreMedia
@@ -72,7 +72,7 @@ final class ContactCollectionViewCell: UICollectionViewCell {
         return l
     }()
 
-    private var record: CKRecord?
+    private(set) var record: CKRecord?
     private var isRecordingFromCell = false
     private var lastRecordingTouchY: CGFloat?
 
@@ -84,6 +84,7 @@ final class ContactCollectionViewCell: UICollectionViewCell {
         bootstrap()
     }
 
+    @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
@@ -141,7 +142,8 @@ final class ContactCollectionViewCell: UICollectionViewCell {
     @objc func handlePhotoAction(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended,
               let record,
-              Current.mediaActionSubject.value != .captureVideoStart else {
+              Current.mediaActionSubject.value != .captureVideoStart
+        else {
             return
         }
         Current.cloudKitSelectedGroupSubject.send(record)
