@@ -148,6 +148,8 @@ struct World {
     }
 
     let cloudKitFriendsSubject = CurrentValueSubject<[FriendContact]?, Never>(nil)
+    /// True while another device holds this account's published identity and this one can't send.
+    let identityConflictSubject = CurrentValueSubject<Bool, Never>(false)
     let cloudKitSelectedGroupSubject = CurrentValueSubject<CKRecord?, Never>(nil)
 }
 

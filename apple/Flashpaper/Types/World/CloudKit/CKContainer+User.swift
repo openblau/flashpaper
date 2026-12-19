@@ -25,7 +25,7 @@ nonisolated extension CKRecord {
 extension CKContainer {
     @MainActor private static let accountChangeRefresh = RefreshCoordinator()
 
-    private func migrateLegacyAccountData(_ recordName: String?) {
+    nonisolated private static func migrateLegacyAccountData(_ recordName: String?) {
         guard let store = IdentityKeyStore(recordName: recordName) else { return }
         do {
             try store.migrateLegacyStorage()
@@ -37,13 +37,15 @@ extension CKContainer {
         }
     }
 
-    private func clearCachedProfile() {
+    nonisolated private static func clearCachedProfile(defaults: UserDefaults) {
         for key in [Constant.userAccount, Constant.currentUserName, Constant.currentUserAvatar] {
-            UserDefaults.standard.removeObject(forKey: key)
+            defaults.removeObject(forKey: key)
         }
     }
 
-    private func resetAccountServices(account: String?) async {
+    /// Drops every in-memory service that belongs to the previous iCloud account.
+    @MainActor
+    static func resetAccountServices(account: String?, notifications: InboxNotificationReconciler = .shared) async {
         PeerPush.shared.resetForAccountChange()
         MovieSender.resetAccount()
         Current.cloudKitUserSubject.send(nil)
@@ -53,37 +55,62 @@ extension CKContainer {
         Current.inboxURLsSubject.send(.idle)
         Current.outboxRecordsSubject.send(nil)
         Current.loadingInitialGroups.send(true)
+        Current.identityConflictSubject.send(false)
         await GroupInvitationInbox.shared.switchAccount(to: account)
-        await InboxNotificationReconciler.shared.switchAccount(to: account)
+        await notifications.switchAccount(to: account)
     }
 
-    private func prepareAccountScope(for recordID: CKRecord.ID, establishedAccount: String?) async {
-        let defaults = UserDefaults.standard
+    /// The account the cached profile and keys were last established for, if any.
+    nonisolated static func establishedAccount(defaults: UserDefaults = .standard) -> String? {
+        var cachedOwner: String?
+        if let data = defaults.data(forKey: Constant.userAccount),
+           let cached = try? CKRecord.unarchive(data: data),
+           let owner = cached[UserAliasKey.creator] as? CKRecord.Reference {
+            cachedOwner = owner.recordID.recordName
+        }
+        return defaults.string(forKey: Constant.currentUserRecordName)
+            ?? defaults.string(forKey: Constant.previousUserRecordName)
+            ?? cachedOwner
+    }
+
+    @MainActor
+    static func prepareAccountScope(
+        for recordID: CKRecord.ID,
+        establishedAccount: String?,
+        defaults: UserDefaults = .standard,
+        migrate: (String?) -> Void = migrateLegacyAccountData,
+        resetServices: (String?) async -> Void = { await resetAccountServices(account: $0) }
+    ) async {
         let previous = establishedAccount
             ?? defaults.string(forKey: Constant.currentUserRecordName)
             ?? defaults.string(forKey: Constant.previousUserRecordName)
         guard previous != recordID.recordName else {
-            migrateLegacyAccountData(previous)
+            migrate(previous)
             defaults.set(recordID.recordName, forKey: Constant.previousUserRecordName)
             defaults.set(recordID.recordName, forKey: Constant.currentUserRecordName)
             return
         }
 
-        migrateLegacyAccountData(previous)
-        await resetAccountServices(account: nil)
-        clearCachedProfile()
+        migrate(previous)
+        await resetServices(nil)
+        clearCachedProfile(defaults: defaults)
         if let previous { defaults.set(previous, forKey: Constant.previousUserRecordName) }
         defaults.set(recordID.recordName, forKey: Constant.currentUserRecordName)
-        await resetAccountServices(account: recordID.recordName)
+        await resetServices(recordID.recordName)
     }
 
-    private func clearAccountSession() async {
-        let defaults = UserDefaults.standard
+    /// Forgets the signed-in account so nothing cached for it is served after an iCloud change.
+    @MainActor
+    static func clearAccountSession(
+        defaults: UserDefaults = .standard,
+        migrate: (String?) -> Void = migrateLegacyAccountData,
+        resetServices: (String?) async -> Void = { await resetAccountServices(account: $0) }
+    ) async {
         let previous = defaults.string(forKey: Constant.currentUserRecordName)
             ?? defaults.string(forKey: Constant.previousUserRecordName)
-        migrateLegacyAccountData(previous)
-        await resetAccountServices(account: nil)
-        clearCachedProfile()
+        migrate(previous)
+        await resetServices(nil)
+        clearCachedProfile(defaults: defaults)
         if let previous { defaults.set(previous, forKey: Constant.previousUserRecordName) }
         defaults.removeObject(forKey: Constant.currentUserRecordName)
     }
@@ -95,7 +122,7 @@ extension CKContainer {
     }
 
     private func refreshAccountAfterChange() async {
-        await clearAccountSession()
+        await Self.clearAccountSession()
         do {
             let status = try await accountStatus()
             guard status == .available else { return }
@@ -153,22 +180,13 @@ extension CKContainer {
             throw CloudKitSyncError.accountUnavailable(status)
         }
 
-        let defaults = UserDefaults.standard
-        var cachedOwner: String?
-        if let data = defaults.data(forKey: Constant.userAccount),
-           let cached = try? CKRecord.unarchive(data: data),
-           let owner = cached[UserAliasKey.creator] as? CKRecord.Reference {
-            cachedOwner = owner.recordID.recordName
-        }
-        let establishedAccount = defaults.string(forKey: Constant.currentUserRecordName)
-            ?? defaults.string(forKey: Constant.previousUserRecordName)
-            ?? cachedOwner
+        let establishedAccount = Self.establishedAccount()
         let recordID: CKRecord.ID = if refresh {
             try await userRecordID()
         } else {
             try await resolveUserRecordID()
         }
-        await prepareAccountScope(for: recordID, establishedAccount: establishedAccount)
+        await Self.prepareAccountScope(for: recordID, establishedAccount: establishedAccount)
         let creatorReference = CKRecord.Reference(recordID: recordID, action: .none)
 
         // If we already have a cached record matching this iCloud user, emit it immediately.

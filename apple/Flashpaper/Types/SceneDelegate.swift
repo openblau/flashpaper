@@ -60,6 +60,13 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                 Task { await PeerPush.shared.checkDeliveredGroups() }
             }
             .store(in: &cancellables)
+        Current.identityConflictSubject
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] conflict in
+                if conflict { self?.showIdentityConflict() }
+            }
+            .store(in: &cancellables)
         receivePhoneLink(connectionOptions.urlContexts)
         if let metadata = connectionOptions.cloudKitShareMetadata {
             GroupInvitationInbox.shared.receive(metadata)
@@ -195,6 +202,29 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             guard let self, self.presentingLink, presenter?.presentedViewController !== alert else { return }
             self.presentingLink = false
         }
+    }
+
+    /// Another device published this account's identity. Say why sending stopped and offer to use this device.
+    private func showIdentityConflict() {
+        guard var presenter = window?.rootViewController else { return }
+        while let next = presenter.presentedViewController {
+            presenter = next
+        }
+        guard !(presenter is UIAlertController) else { return }
+        let alert = UIAlertController(
+            title: "Flashpaper Is Active on Another Device",
+            message: "Your iCloud account set up Flashpaper on another iPhone or iPad, so this device can’t send taps. "
+                + "You can still open taps you already received. Using this device creates new keys and stops the other one from sending.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Not Now", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Use This Device", style: .destructive) { _ in
+            Task {
+                await CKContainer.flashpaper.removeAllSubscriptions()
+                await CKContainer.flashpaper.bootstrapKeys(reset: true)
+            }
+        })
+        presenter.present(alert, animated: true)
     }
 
     func sceneWillEnterForeground(_: UIScene) {

@@ -170,6 +170,27 @@ nonisolated struct IdentityKeyStore {
         defaults.data(forKey: account("identity_update_journal_v1")) != nil
     }
 
+    /// Another device published a newer identity for this account. These keys still open received taps,
+    /// but must not sign new ones until the person chooses to use this device again (a key reset).
+    var hasIdentityConflict: Bool {
+        defaults.bool(forKey: account("identity_conflict_v1"))
+    }
+
+    func setIdentityConflict(_ conflict: Bool) {
+        if conflict {
+            defaults.set(true, forKey: account("identity_conflict_v1"))
+        } else {
+            defaults.removeObject(forKey: account("identity_conflict_v1"))
+        }
+    }
+
+    /// The signing key for an outgoing tap, refused while it is not the account's published identity.
+    func activeSigningKeyForSending() throws -> Curve25519.Signing.PrivateKey? {
+        guard !hasPendingIdentityUpdate else { throw CloudKitSyncError.incompleteLocalIdentity }
+        guard !hasIdentityConflict else { throw CloudKitSyncError.identityActiveOnAnotherDevice }
+        return try readKey(Constant.privateSigningKey)
+    }
+
     func setKeyGeneration(_ generation: Int) {
         defaults.set(generation, forKey: account(Constant.pkiKeyGeneration))
     }
