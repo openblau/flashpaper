@@ -97,11 +97,16 @@ final class PeerPush: NSObject, MessagingDelegate {
     static let shared = PeerPush()
     let profiles = PhoneProfileCache()
     let groupChanges = PassthroughSubject<Void, Never>()
-    let defaults = UserDefaults.standard
+    let defaults: UserDefaults
     private let endpoint = URL(string: "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush")!
     private(set) var token: String?
     private var registration: Task<Void, Never>?
     private let log = Logger(subsystem: "com.joeblau.flashpaper", category: "PeerPush")
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        super.init()
+    }
 
     func configure() {
         if FirebaseApp.app() == nil {
@@ -256,6 +261,7 @@ final class PeerPush: NSObject, MessagingDelegate {
     // delivered group alerts too. All paths share the authenticated replay check.
     func checkDeliveredGroups() async {
         guard identity() != nil else { return }
+        await retryLinkRequests()
         let center = UNUserNotificationCenter.current()
         for notification in await center.deliveredNotifications() {
             let payload = notification.request.content.userInfo

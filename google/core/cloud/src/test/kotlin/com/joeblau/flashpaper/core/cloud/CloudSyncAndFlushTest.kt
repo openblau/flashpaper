@@ -21,6 +21,7 @@ import com.joeblau.flashpaper.core.model.GroupMember
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.MusicProviderType
+import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +59,65 @@ import java.util.concurrent.atomic.AtomicInteger
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class CloudSyncAndFlushTest {
+
+    @Test fun independentPhoneLinksCanBeClaimedOutOfOrderOnlyOnce() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val owner = PublicKeyCryptography.generateAgreementKeyPair()
+        val first = PublicKeyCryptography.generateAgreementKeyPair()
+        val second = PublicKeyCryptography.generateAgreementKeyPair()
+        val third = PublicKeyCryptography.generateAgreementKeyPair()
+        val group = FlashGroup(UUID.randomUUID().toString(), "Weekend", "owner", isOwned = true)
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(owner)
+            storeKey("pairing.owner", owner.publicKey)
+        }
+        var ready = false
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() }, // No outbound push or media tasks.
+            ownedGroup = { group.takeIf { ready } }, onInbox = {}, uid = { "owner" },
+        )
+        val now = System.currentTimeMillis()
+        fun issue(time: Long): PhoneGroupLink {
+            val offer = GroupSignal(GroupSignal.Action.INVITE, group.id, time, group.name, time / 1000)
+            return PhoneGroupLink(owner.publicKey, offer).also { push.saveLink(it, offer.id.toString(), time) }
+        }
+        fun claim(link: PhoneGroupLink, box: String) = push.receive(mapOf("route" to link.route, "box" to box))
+
+        val a = issue(now)
+        val b = issue(now)
+        assertNotEquals(a.url, b.url)
+        val secondBox = b.request(second)
+        claim(a, secondBox) // A request for B cannot burn A.
+        claim(b, secondBox)
+        assertTrue(push.memberships().isEmpty())
+        ready = true
+        push.retryLinkRequests()
+        claim(b, secondBox)
+        claim(b, b.request(third))
+        claim(a, a.request(second)) // An existing member cannot use up a new invitation.
+        assertEquals(listOf(second.publicKey.web64()), push.memberships().map { it.peer })
+        val c = issue(now + 1)
+        claim(a, a.request(first))
+        claim(c, c.request(third))
+        val members = push.memberships()
+        assertEquals(3, members.size)
+        assertTrue(members.all { it.viaLink && it.owned && it.state == PhoneMembership.State.MEMBER })
+        assertEquals(setOf(first.publicKey.web64(), second.publicKey.web64(), third.publicKey.web64()), members.map { it.peer }.toSet())
+
+        val race = issue(now + 2)
+        val competing = List(2) { PublicKeyCryptography.generateAgreementKeyPair() }
+        competing.map { async(Dispatchers.Default) { claim(race, race.request(it)) } }.forEach { it.await() }
+        assertEquals(4, push.memberships().size)
+
+        val expired = issue(now - 86_400_000)
+        val fresh = issue(now + 3)
+        val late = PublicKeyCryptography.generateAgreementKeyPair()
+        claim(expired, expired.request(late))
+        assertEquals(4, push.memberships().size)
+        claim(fresh, fresh.request(late))
+        assertEquals(5, push.memberships().size)
+    }
 
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test fun phoneRosterDecodesInlineAvatarAndKeepsNamesWhenPhotosAreMissing() {
@@ -1114,6 +1174,7 @@ class CloudSyncAndFlushTest {
                 iconPngBytes = null,
             ).getOrThrow()
 
+            assertNull(created.shareUrl)
             val initialUrl = aliceGroups.ensureShareUrl(created.id).getOrThrow()
             assertEquals(initialUrl, aliceGroups.invitationUrl(created.id).getOrThrow())
             val initialToken = InviteLinkParser.parseInviteToken(initialUrl)

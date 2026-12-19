@@ -262,6 +262,7 @@ private final class MediaConnection {
     private var publishing: Task<Void, Never>?
     private var requested = [PhoneMembership.ID: Int64]()
     private var subscribers = [PhoneMembership.ID: Int64]()
+    private var lastRosterRequest: ContinuousClock.Instant?
 
     init(local: Data, peer: Data, channel: PeerChannel) {
         self.local = local
@@ -295,6 +296,7 @@ private final class MediaConnection {
         publishing?.cancel()
         requested.removeAll()
         subscribers.removeAll()
+        lastRosterRequest = nil
         timeout?.cancel()
         sending?.cancel()
         sending = nil
@@ -379,6 +381,16 @@ private final class MediaConnection {
                     continue
                 }
                 let frame = try MediaFrame.decode(plain)
+                if frame.isRosterRequest {
+                    let id = PhoneMembership.ID(group: frame.group, peer: peer, owned: true)
+                    guard ready, subscribers[id] == frame.generation,
+                          push.memberships().contains(where: { $0.id == id && frame.matches($0, inbound: true) })
+                    else { continue }
+                    if let lastRosterRequest, lastRosterRequest.duration(to: .now) < .seconds(5) { continue }
+                    lastRosterRequest = .now
+                    syncMembers()
+                    continue
+                }
                 if frame.type == 5 {
                     guard let sent = pending, frame == sent.ack else { continue }
                     timeout?.cancel()

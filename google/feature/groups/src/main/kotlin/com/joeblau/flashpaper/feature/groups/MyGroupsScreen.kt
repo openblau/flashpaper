@@ -371,6 +371,8 @@ fun MyGroupsScreen(
     onEditGroup: (FlashGroup) -> Unit = {},
     onOpenPairing: (FlashGroup?) -> Unit = {},
     peerNotifications: PeerNotifications? = null,
+    createdGroupId: String? = null,
+    onCreatedGroupOpened: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val viewModel: MyGroupsViewModel = viewModel(
@@ -382,6 +384,12 @@ fun MyGroupsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var sheetGroupId by remember(currentUserUid) { mutableStateOf<String?>(null) }
+    LaunchedEffect(createdGroupId, state.orderedGroups) {
+        if (createdGroupId != null && state.orderedGroups.any { it.id == createdGroupId && it.isOwned }) {
+            sheetGroupId = createdGroupId
+            onCreatedGroupOpened()
+        }
+    }
     var incoming by remember(peerNotifications) { mutableStateOf(emptyList<PhoneMembership>()) }
     if (peerNotifications != null) {
         val revision by peerNotifications.groupChanges.collectAsStateWithLifecycle()

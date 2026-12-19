@@ -255,8 +255,10 @@ nonisolated struct MovieMetadataSnapshot: Sendable {
     let weatherArea: WeatherArea?
 
     var syncsAppleMusic: Bool {
-        guard let clip = music?.clip else { return false }
-        return clip.importedFile == nil
+        // Music Sync can resume the system queue even when a subscription
+        // track has no exportable audio. Only the compositor needs a clip.
+        guard let music, music.clip?.importedFile == nil else { return false }
+        return music.songId?.hasPrefix("spotify:") != true
     }
 
     var items: [AVMetadataItem] {

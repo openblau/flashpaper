@@ -74,6 +74,11 @@ internal data class MediaFrame(
         const val DAY = 86_400_000L
         val extensions = listOf("", "jpg", "heic", "mp4", "mov")
 
+        fun rosterRequest(row: PhoneMembership, now: Long): MediaFrame {
+            require(!row.owned && row.state == MEMBER)
+            return MediaFrame(ACK, row.group, row.generation, true, PROFILE_ID, now, size = 2)
+        }
+
         fun decode(data: ByteArray, now: Long = System.currentTimeMillis()): MediaFrame {
             require(data.size in HEADER..HEADER + CHUNK)
             val buf = ByteBuffer.wrap(data)
@@ -109,7 +114,13 @@ internal class PhoneMedia(
     }
     private val sessions = mutableMapOf<String, Job>()
     private val outboundSignals = ConcurrentHashMap<String, Channel<Unit>>()
+    private val eventsByPeer = ConcurrentHashMap<String, Channel<Any>>()
     private var active = false
+
+    // Offline members get a new snapshot on the next profile handshake.
+    fun requestRoster(row: PhoneMembership) {
+        if (!row.owned && row.state == MEMBER) eventsByPeer[row.peer]?.trySend(row)
+    }
 
     @Synchronized fun foreground(value: Boolean) {
         active = value
@@ -254,6 +265,7 @@ internal class PhoneMedia(
             profiles.clear()
         }
         val receipts = history.getStringSet(channel.incoming, emptySet()).orEmpty().toMutableSet()
+        eventsByPeer[peer] = events
         try {
             while (currentCoroutineContext().isActive && uid() == user) {
                 if (ready && pending == null && (cursor != null || checkOutbound)) {
@@ -318,6 +330,13 @@ internal class PhoneMedia(
                 }
 
                 when (val data = event) {
+                    is PhoneMembership -> {
+                        if (!ready || data.peer != peer || profiles[data.group to false]?.isActive != true ||
+                            data !in members() || user != uid()
+                        ) continue
+                        val frame = MediaFrame.rosterRequest(data, System.currentTimeMillis())
+                        check(socket.send(PublicKeyCryptography.sealSymmetric(frame.encode(), channel.mediaSend).toByteString()))
+                    }
                     "ready", "wait" -> {
                         stopProfiles()
                         ready = data == "ready"
@@ -397,6 +416,7 @@ internal class PhoneMedia(
             }
         } finally {
             stopProfiles()
+            eventsByPeer.remove(peer, events)
             outboundSignals.remove(channel.incoming, outboundSignal)
             outboundSignal.close()
             partial.delete()

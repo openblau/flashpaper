@@ -546,6 +546,7 @@ private fun FlashpaperMenu(
     val navController = rememberNavController()
     var showEditProfileSheet by remember { mutableStateOf(false) }
     var pairingInitialGroup by remember { mutableStateOf<FlashGroup?>(null) }
+    var createdGroupId by remember(signedInUser.uid) { mutableStateOf<String?>(null) }
 
     CameraMenuSheet(
         onDismiss = {
@@ -577,6 +578,7 @@ private fun FlashpaperMenu(
                 val googleWebClientId = remember(context) { resolveGoogleWebClientId(context) }
                 val menuController = remember(container, resolvedMusicProviderFlow, menuScope, hostActivity, googleWebClientId) {
                     MenuController(
+                        createInviteLink = container.cloud.peerPush::createPhoneLink,
                         appPreferences = container.cloud.preferencesRepository,
                         userRepository = container.cloud.userRepository,
                         groupRepository = container.cloud.groupRepository,
@@ -651,6 +653,8 @@ private fun FlashpaperMenu(
 
             composable(AppRoutes.MY_GROUPS) {
                 MyGroupsScreen(
+                    createdGroupId = createdGroupId,
+                    onCreatedGroupOpened = { createdGroupId = null },
                     peerNotifications = container.cloud.peerPush,
                     groupRepository = container.cloud.groupRepository,
                     haptics = container.haptics,
@@ -678,7 +682,10 @@ private fun FlashpaperMenu(
                     haptics = container.haptics,
                     currentUserUid = signedInUser.uid,
                     onDismiss = { navController.popBackStack() },
-                    onSaved = { navController.popBackStack() },
+                    onSaved = { group ->
+                        createdGroupId = group.id
+                        navController.popBackStack()
+                    },
                     onDeleted = { navController.popBackStack() },
                 )
             }
@@ -736,6 +743,7 @@ private fun FlashpaperMenu(
 
             composable(AppRoutes.CONTACT_SEARCH) {
                 ContactSearchScreen(
+                    createInviteLink = container.cloud.peerPush::createPhoneLink,
                     userRepository = container.cloud.userRepository,
                     groupRepository = container.cloud.groupRepository,
                     haptics = container.haptics,

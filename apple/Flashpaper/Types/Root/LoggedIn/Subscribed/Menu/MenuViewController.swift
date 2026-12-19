@@ -151,7 +151,7 @@ final class MenuViewController: UIViewController {
     }
 
     private func chooseInviteGroup(_ groups: [CKRecord]) {
-        let picker = UIAlertController(title: "Invite to a group", message: "Anyone with the link can join.", preferredStyle: .actionSheet)
+        let picker = UIAlertController(title: "Invite to a group", message: "Each link works once on iPhone or Android.", preferredStyle: .actionSheet)
         for group in groups {
             picker.addAction(UIAlertAction(title: GroupInvitation.name(of: group), style: .default) { [weak self] _ in
                 self?.startInvite(to: group)
@@ -165,13 +165,13 @@ final class MenuViewController: UIViewController {
     private func prepareInvitation(to group: CKRecord) async {
         inviteButton.title = "Preparing…"
         do {
-            let url = try await CKContainer.flashpaper.invitationURL(for: group)
+            let url = try await PeerPush.shared.createLink(for: group)
             guard !Task.isCancelled, canPresentGroupShare else { return }
             shareInvitation(GroupInvitation(group: (GroupInvitation.name(of: group), url)))
         } catch {
             guard !Task.isCancelled, canPresentGroupShare else { return }
             Haptics.play(.error)
-            let alert = UIAlertController(title: "Couldn’t create invite", message: error.localizedDescription, preferredStyle: .alert)
+            let alert = UIAlertController(title: "Couldn’t create invite", message: "Check your connection and notification settings, then try again.", preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default))
             present(alert, animated: true)
         }

@@ -60,8 +60,8 @@ nonisolated struct PhoneGroupLink {
 extension PeerPush {
     private var linkTime: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
-    private func ownedRecord(_ group: UUID) -> CKRecord? {
-        Current.cloudKitGroupsSubject.value?.first {
+    private func ownedRecord(_ group: UUID, in groups: [CKRecord]? = Current.cloudKitGroupsSubject.value) -> CKRecord? {
+        groups?.first {
             $0.isOwnedByCurrentUser && UUID(uuidString: $0.recordID.recordName) == group
         }
     }
@@ -80,7 +80,12 @@ extension PeerPush {
         let credential = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).pushBase64 }
         try await post(["action": "register", "token": token, "route": link.route, "owner": credential])
         guard identity()?.publicKey.rawRepresentation == owner, ownedRecord(group) != nil else { throw PushError.invalid }
-        let prefix = linkPrefix(owner)
+        saveLink(link, credential: credential, now: linkTime)
+        return link.url
+    }
+
+    func saveLink(_ link: PhoneGroupLink, credential: String, now: Int64) {
+        let prefix = linkPrefix(link.owner)
         for (name, value) in defaults.dictionaryRepresentation() where name.hasPrefix(prefix) {
             guard let stored = value as? [String], let text = stored.first,
                   (try? PhoneGroupLink(text, now: now)) != nil else {
@@ -89,7 +94,6 @@ extension PeerPush {
             }
         }
         defaults.set([link.url.absoluteString, credential], forKey: prefix + link.route)
-        return link.url
     }
 
     func joinLink(_ text: String) async throws {
@@ -116,23 +120,64 @@ extension PeerPush {
         }
     }
 
-    func redeemLink(route: String, box: String, key: Curve25519.KeyAgreement.PrivateKey) async -> UIBackgroundFetchResult? {
-        let owner = key.publicKey.rawRepresentation
-        let slot = linkPrefix(owner) + route
-        guard let stored = defaults.stringArray(forKey: slot), stored.count == 2 else { return nil }
-        guard let link = try? PhoneGroupLink(stored[0], now: linkTime), link.route == route,
-              let peer = try? link.claimant(box, key: key, now: linkTime),
-              ownedRecord(link.offer.group) != nil else { return .noData }
+    enum LinkResult {
+        case unknown, ignored
+        case joined(GroupEffect, credential: String)
+    }
+
+    // Keep validation, membership and consumption on the main actor without a suspension.
+    func acceptLink(route: String, box: String, key: Curve25519.KeyAgreement.PrivateKey,
+                    groups: [CKRecord]?, now: Int64) -> LinkResult {
+        let slot = linkPrefix(key.publicKey.rawRepresentation) + route
+        guard let stored = defaults.stringArray(forKey: slot), stored.count >= 2 else { return .unknown }
+        guard let link = try? PhoneGroupLink(stored[0], now: now), link.route == route else {
+            defaults.removeObject(forKey: slot)
+            return .ignored
+        }
+        guard let peer = try? link.claimant(box, key: key, now: now) else { return .ignored }
         let entry = link.membership(peer: peer, owned: true)
         if let old = rows(key).first(where: { $0.id == entry.id }),
-           old.state == .member || old.generation >= entry.generation { return .noData }
-        // No suspension between claiming this capability and recording the member.
-        defaults.removeObject(forKey: slot)
-        put(entry, key: key)
-        guard let effect = applyGroup(entry.signal(.join), peer: peer, key: key) else { return .noData }
-        refresh()
-        await sendReplies(effect, key: key)
-        try? await post(["action": "revoke", "route": route, "owner": stored[1]])
-        return .newData
+           old.state == .member || old.generation >= entry.generation { return .ignored }
+        // An alert can be opened before CloudKit loads and disappear from Notification Center.
+        // Keep one authenticated request per link alongside its URL and revocation credential.
+        guard let groups else {
+            if stored.count == 2 { defaults.set(stored + [box], forKey: slot) }
+            return .ignored
+        }
+        guard ownedRecord(entry.group, in: groups) != nil,
+              let effect = GroupEffect.apply(entry.signal(.join), from: peer, rows: [entry], now: now),
+              put(effect.entry, key: key, consumedInvite: slot) else { return .ignored }
+        return .joined(effect, credential: stored[1])
+    }
+
+    func pendingLinkRequests(for owner: Data) -> [String: String] {
+        let prefix = linkPrefix(owner)
+        var requests = [String: String]()
+        for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+            guard let stored = value as? [String], stored.count == 3 else { continue }
+            requests[String(slot.dropFirst(prefix.count))] = stored[2]
+        }
+        return requests
+    }
+
+    func retryLinkRequests() async {
+        guard Current.cloudKitGroupsSubject.value != nil, let key = identity() else { return }
+        let owner = key.publicKey.rawRepresentation
+        for (route, box) in pendingLinkRequests(for: owner) {
+            guard identity()?.publicKey.rawRepresentation == owner else { return }
+            _ = await redeemLink(route: route, box: box, key: key)
+        }
+    }
+
+    func redeemLink(route: String, box: String, key: Curve25519.KeyAgreement.PrivateKey) async -> UIBackgroundFetchResult? {
+        switch acceptLink(route: route, box: box, key: key, groups: Current.cloudKitGroupsSubject.value, now: linkTime) {
+        case .unknown: return nil
+        case .ignored: return .noData
+        case let .joined(effect, credential):
+            refresh()
+            await sendReplies(effect, key: key)
+            try? await post(["action": "revoke", "route": route, "owner": credential])
+            return .newData
+        }
     }
 }

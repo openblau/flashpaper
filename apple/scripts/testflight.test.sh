@@ -38,6 +38,9 @@ case "${!#}" in
     */Flashpaper.app) id=com.joeblau.flashpaper ;;
     *) exit 1 ;;
 esac
+if [[ $1 == -dvvv ]]; then
+    exit 0
+fi
 if [[ $1 == --verify ]]; then
     [[ $2 == --strict && $3 == "-R=identifier \"$id\" and anchor apple generic and certificate leaf[subject.OU] = \"K78G42H4U2\"" ]] || exit 1
     [[ $4 == */Payload/* && $id != "${BAD_SIGNATURE:-}" ]] || exit 1

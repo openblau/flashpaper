@@ -327,10 +327,10 @@ class MusicProviderAndSpotifyTest {
         assertFalse(MusicUrlSecurity.isAllowedArtworkUrl("https://evil.example/cover.jpg"))
     }
 
-    // --- 4. Spotify OAuth, Web API & oEmbed via MockWebServer ---
+    // --- 4. Spotify OAuth, Web API via MockWebServer ---
 
     @Test
-    fun spotifyWebApiTokenRotationCommandsErrorsAndPublicOEmbedViaMockWebServer() = runTest {
+    fun spotifyWebApiTokenRotationCommandsErrorsViaMockWebServer() = runTest {
         val recordedCommands = CopyOnWriteArrayList<String>()
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
@@ -399,12 +399,6 @@ class MusicProviderAndSpotifyTest {
                         MockResponse().setResponseCode(204)
                     }
 
-                    path.startsWith("/oembed?") -> {
-                        MockResponse().setResponseCode(200).setBody(
-                            """{"title":"Public Preview","author_name":"Indie Artist","thumbnail_url":"https://i.scdn.co/image/thumb"}""",
-                        )
-                    }
-
                     else -> MockResponse().setResponseCode(404)
                 }
             }
@@ -421,7 +415,6 @@ class MusicProviderAndSpotifyTest {
                 tokenStore = store,
                 accountsBaseUrl = baseUrl,
                 apiBaseUrl = baseUrl,
-                oEmbedBaseUrl = baseUrl,
             )
             assertTrue(client.isConfigured)
             assertTrue(client.isConnected)
@@ -467,18 +460,6 @@ class MusicProviderAndSpotifyTest {
             } catch (_: SpotifyError.SignIn) {
                 // expected
             }
-
-            // Public Spotify oEmbed works WITHOUT a connected account or configured clientId
-            val unauthenticatedClient = SpotifyAuthAndApiClient(
-                clientId = "",
-                tokenStore = InMemorySpotifyTokenStore(),
-                oEmbedBaseUrl = baseUrl,
-            )
-            assertFalse(unauthenticatedClient.isConnected)
-            val oEmbedTrack = unauthenticatedClient.preview(SpotifyTrackId.fromRaw(sampleSpotifyId)!!)
-            assertEquals("Public Preview", oEmbedTrack.title)
-            assertEquals("Indie Artist", oEmbedTrack.artist)
-            assertEquals("https://open.spotify.com/track/$sampleSpotifyId", oEmbedTrack.id.url)
         } finally {
             server.shutdown()
         }
@@ -512,43 +493,6 @@ class MusicProviderAndSpotifyTest {
             isPlaying = true,
         )
         assertNull(episodePlayback.track)
-    }
-
-    // --- 5. YouTube Music oEmbed Parsing via MockWebServer ---
-
-    @Test
-    fun youtubeMusicOEmbedParsesMetadataAndStripsTopicSuffix() = runTest {
-        val server = MockWebServer()
-        server.enqueue(
-            MockResponse().setResponseCode(200).setBody(
-                """
-                {
-                  "title": "Midnight City",
-                  "author_name": "M83 - Topic",
-                  "thumbnail_url": "https://i.ytimg.com/vi/$sampleYouTubeId/hqdefault.jpg"
-                }
-                """.trimIndent(),
-            ),
-        )
-        server.start()
-        try {
-            val client = YouTubeMusicOEmbedClient(
-                baseUrl = server.url("/").toString().trimEnd('/'),
-            )
-            val track = client.fetchTrack("https://music.youtube.com/watch?v=$sampleYouTubeId")
-            assertEquals("Midnight City", track.title)
-            assertEquals("M83", track.artist)
-            assertEquals("https://i.ytimg.com/vi/$sampleYouTubeId/hqdefault.jpg", track.artworkUrl)
-            assertEquals("https://music.youtube.com/watch?v=$sampleYouTubeId", track.externalUrl)
-            assertEquals(MusicProviderType.YOUTUBE_MUSIC, track.provider)
-            assertTrue(track.isPinnedLink)
-
-            val req = server.takeRequest()
-            assertTrue(req.path!!.startsWith("/oembed?"))
-            assertTrue(req.path!!.contains("format=json"))
-        } finally {
-            server.shutdown()
-        }
     }
 
     // --- 6. 5-Second Rewind Clamping & Time Formatting ---
@@ -615,75 +559,66 @@ class MusicProviderAndSpotifyTest {
             )
         }
 
-    // --- 7. Pinned Link Precedence Over Now Playing & Use Now Playing ---
+    @Test
+    fun musicSyncFollowsNowPlayingAndClearsUnavailableTracks() = runTest(UnconfinedTestDispatcher()) {
+        val coordinator = MusicProviderCoordinator(
+            youtubeMusicController = FakeYouTubeMusicController(),
+            spotifyClient = SpotifyAuthAndApiClient(clientId = "", tokenStore = InMemorySpotifyTokenStore()),
+            preferenceStore = InMemoryMusicPreferenceStore(MusicProviderType.SPOTIFY),
+            scope = backgroundScope,
+        )
+        fun playing(id: String) = SpotifyPlayback(
+            device = SpotifyDevice(id = "phone", isPrivateSession = false, isRestricted = false),
+            item = SpotifyTrackItem(
+                id = id, name = "Live Song", type = "track", durationMs = 140_000L,
+                artists = listOf(SpotifyArtist("Live Artist")),
+            ),
+            progressMs = 21_000L, isPlaying = true,
+        )
+        coordinator.onSpotifyPlaybackUpdate(playing(sampleSpotifyId))
+        assertNull(coordinator.applyMusicToMetadata(PlaybackMetadata()).musicUrl)
+        coordinator.setSyncEnabled(true)
+        coordinator.onSpotifyPlaybackUpdate(playing(secondSpotifyId))
+        assertEquals("https://open.spotify.com/track/$secondSpotifyId", coordinator.state.value.track?.externalUrl)
+        val video = coordinator.applyMusicToMetadata(PlaybackMetadata())
+        assertEquals("https://open.spotify.com/track/$secondSpotifyId", video.musicUrl)
+        assertEquals("Live Artist", video.musicArtist)
+        assertTrue(coordinator.state.value.syncEnabled)
+        coordinator.onSpotifyPlaybackUpdate(null)
+        assertNull(coordinator.state.value.track)
+        assertNull(coordinator.applyMusicToMetadata(video).musicUrl)
+        assertFalse(coordinator.state.value.syncEnabled)
+    }
 
     @Test
-    fun pinnedLinkTakesPrecedenceOverNowPlayingUntilUseNowPlayingCalled() =
-        runTest(UnconfinedTestDispatcher()) {
-            val server = MockWebServer()
-            server.enqueue(
-                MockResponse().setResponseCode(200).setBody(
-                    """{"title":"Pinned Song","author_name":"Pinned Artist","thumbnail_url":"https://i.scdn.co/image/pinned"}""",
-                ),
-            )
-            server.start()
-            try {
-                val baseUrl = server.url("/").toString().trimEnd('/')
-                val spotify = SpotifyAuthAndApiClient(
-                    clientId = "",
-                    tokenStore = InMemorySpotifyTokenStore(),
-                    oEmbedBaseUrl = baseUrl,
-                )
-                val coordinator = MusicProviderCoordinator(
-                    youtubeMusicController = FakeYouTubeMusicController(),
-                    spotifyClient = spotify,
-                    preferenceStore = InMemoryMusicPreferenceStore(MusicProviderType.SPOTIFY),
-                    scope = backgroundScope,
-                )
-
-                // Live Spotify track is playing
-                val livePlayback = SpotifyPlayback(
-                    device = SpotifyDevice(id = "phone", isPrivateSession = false, isRestricted = false),
-                    item = SpotifyTrackItem(
-                        id = secondSpotifyId,
-                        name = "Live Song",
-                        type = "track",
-                        durationMs = 140_000L,
-                        artists = listOf(SpotifyArtist("Live Artist")),
-                    ),
-                    progressMs = 21_000L,
-                    isPlaying = true,
-                )
-                coordinator.onSpotifyPlaybackUpdate(livePlayback, canSeek = true)
-                assertEquals("Live Song", coordinator.state.value.track?.title)
-                assertFalse(coordinator.state.value.syncEnabled)
-
-                // Pin a different Spotify track via link -> takes precedence & enables sync
-                val pinResult = coordinator.pinSongLink("https://open.spotify.com/track/$sampleSpotifyId?si=abc")
-                assertTrue(pinResult.isSuccess)
-                assertEquals("Pinned Song", coordinator.state.value.track?.title)
-                assertTrue(coordinator.state.value.syncEnabled)
-                assertTrue(coordinator.uiState.value.isPinnedLink)
-
-                // Subsequent Now Playing update for the other track MUST NOT displace the pinned link
-                coordinator.onSpotifyPlaybackUpdate(livePlayback.copy(progressMs = 25_000L), canSeek = true)
-                assertEquals("Pinned Song", coordinator.state.value.track?.title)
-                assertEquals(
-                    "https://open.spotify.com/track/$sampleSpotifyId",
-                    coordinator.applyMusicToMetadata(PlaybackMetadata()).musicUrl,
-                )
-
-                // Calling useNowPlaying() unpins and switches seamlessly to the live track
-                coordinator.useNowPlaying()
-                assertFalse(coordinator.uiState.value.isPinnedLink)
-                assertEquals("Live Song", coordinator.state.value.track?.title)
-                assertTrue(coordinator.state.value.syncEnabled)
-            } finally {
-                server.shutdown()
-            }
-        }
-
-    // --- 8. onRecordingFinished() Auto-Pause Guard (Preview Ownership) ---
+    fun recordingResumesOnlyTheSelectedPausedTrackAfterClosingThePanel() = runTest(UnconfinedTestDispatcher()) {
+        val player = FakeYouTubeMusicController()
+        val song = MusicTrack(title = "Song", artist = "Singer", durationMs = 100_000L)
+        player.setNowPlaying(track = song, isPlaying = false, positionMs = 21_000L)
+        val coordinator = MusicProviderCoordinator(
+            youtubeMusicController = player,
+            spotifyClient = SpotifyAuthAndApiClient(clientId = "", tokenStore = InMemorySpotifyTokenStore()),
+            preferenceStore = InMemoryMusicPreferenceStore(MusicProviderType.YOUTUBE_MUSIC),
+            scope = backgroundScope,
+        )
+        coordinator.onRecordingStarted(song)
+        assertFalse(player.nowPlaying.value.isPlaying)
+        coordinator.setSyncEnabled(true)
+        coordinator.onPanelClosed()
+        coordinator.onRecordingStarted(null)
+        coordinator.onRecordingStarted(song.copy(title = "Another song"))
+        assertFalse(player.nowPlaying.value.isPlaying)
+        coordinator.onRecordingStarted(song)
+        assertTrue(player.nowPlaying.value.isPlaying)
+        assertEquals(21_000L, player.nowPlaying.value.positionMs)
+        coordinator.onRecordingFinished()
+        assertFalse(player.nowPlaying.value.isPlaying)
+        player.setNowPlaying(track = song, isPlaying = true, positionMs = 35_000L)
+        coordinator.onRecordingStarted(song)
+        coordinator.onRecordingFinished()
+        assertTrue(player.nowPlaying.value.isPlaying)
+        assertEquals(1, player.pauseCalls)
+    }
 
     @Test
     fun onRecordingFinishedPausesOnlyYouTubeMusicPreviewStartedByFlashpaper() =
@@ -785,7 +720,6 @@ class MusicProviderAndSpotifyTest {
                     tokenStore = store,
                     accountsBaseUrl = baseUrl,
                     apiBaseUrl = baseUrl,
-                    oEmbedBaseUrl = baseUrl,
                 )
                 val coordinator = MusicProviderCoordinator(
                     youtubeMusicController = FakeYouTubeMusicController(),
@@ -864,7 +798,6 @@ class MusicProviderAndSpotifyTest {
                 tokenStore = store,
                 accountsBaseUrl = baseUrl,
                 apiBaseUrl = baseUrl,
-                oEmbedBaseUrl = baseUrl,
                 clockMs = { nowMs },
             )
             assertFalse(client.isConnected)
@@ -908,115 +841,6 @@ class MusicProviderAndSpotifyTest {
             server.shutdown()
         }
     }
-
-    @Test
-    fun pinnedSpotifyTrackStagesStartPositionLocallyAndStartsFromChosenPosition() =
-        runTest(UnconfinedTestDispatcher()) {
-            val commands = CopyOnWriteArrayList<String>()
-            val server = MockWebServer()
-            server.dispatcher = object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse {
-                    val path = request.path.orEmpty()
-                    return when {
-                        path == "/api/token" -> MockResponse().setResponseCode(200)
-                            .setBody("""{"access_token":"tok","expires_in":3600}""")
-
-                        path == "/v1/tracks/$sampleSpotifyId" -> MockResponse().setResponseCode(200).setBody(
-                            """
-                            {
-                              "id":"$sampleSpotifyId",
-                              "name":"Example",
-                              "type":"track",
-                              "duration_ms":180000,
-                              "artists":[{"name":"Singer"},{"name":"Guest"}],
-                              "album":{"images":[{"url":"https://i.scdn.co/image/art"}]}
-                            }
-                            """.trimIndent(),
-                        )
-
-                        path.startsWith("/v1/me/player/play") -> {
-                            commands.add("start:${request.body.readUtf8()}")
-                            MockResponse().setResponseCode(204)
-                        }
-
-                        path.startsWith("/v1/me/player/seek") -> {
-                            commands.add("seek:$path")
-                            MockResponse().setResponseCode(204)
-                        }
-
-                        path == "/v1/me/player" -> MockResponse().setResponseCode(200).setBody(
-                            """
-                            {
-                              "device":{"id":"phone","is_private_session":false,"is_restricted":false},
-                              "is_playing":true,
-                              "progress_ms":21000,
-                              "item":{
-                                "id":"$sampleSpotifyId",
-                                "name":"Example",
-                                "type":"track",
-                                "duration_ms":180000,
-                                "artists":[{"name":"Singer"},{"name":"Guest"}]
-                              }
-                            }
-                            """.trimIndent(),
-                        )
-
-                        path.startsWith("/v1/me/player/pause") -> {
-                            commands.add("pause:$path")
-                            MockResponse().setResponseCode(204)
-                        }
-
-                        else -> MockResponse().setResponseCode(404)
-                    }
-                }
-            }
-            server.start()
-            try {
-                val baseUrl = server.url("/").toString().trimEnd('/')
-                val store = InMemorySpotifyTokenStore().apply {
-                    writeRefreshToken("com.joeblau.flashpaper.spotify.refresh.$validClientId", "refresh-tok")
-                }
-                val spotify = SpotifyAuthAndApiClient(
-                    clientId = validClientId,
-                    tokenStore = store,
-                    accountsBaseUrl = baseUrl,
-                    apiBaseUrl = baseUrl,
-                    oEmbedBaseUrl = baseUrl,
-                )
-                val coordinator = MusicProviderCoordinator(
-                    youtubeMusicController = FakeYouTubeMusicController(),
-                    spotifyClient = spotify,
-                    preferenceStore = InMemoryMusicPreferenceStore(MusicProviderType.SPOTIFY),
-                    scope = backgroundScope,
-                )
-
-                val pinned = coordinator.pinSongLink("spotify:track:$sampleSpotifyId")
-                assertTrue(pinned.isSuccess)
-                assertEquals("Example", coordinator.state.value.track?.title)
-                assertEquals("Singer, Guest", coordinator.state.value.track?.artist)
-                assertEquals(180_000L, coordinator.state.value.durationMs)
-                assertTrue(coordinator.state.value.canSeek)
-
-                // Stage start position locally at 26s, rewind 5s -> 21s; NO Web API seek sent!
-                coordinator.seekTo(26_000L)
-                val staged = coordinator.rewind5Seconds()
-                assertEquals(21_000L, staged)
-                assertTrue(commands.isEmpty())
-                assertFalse(coordinator.state.value.previewStartedByFlashpaper)
-
-                // Pressing Play sends Start with position_ms = 21000 and claims preview ownership
-                coordinator.togglePlayPause()
-                assertTrue(coordinator.state.value.previewStartedByFlashpaper)
-                assertTrue(commands.any { it.startsWith("start:") && it.contains(""""position_ms":21000""") })
-
-                // Finishing recording pauses the preview cleanly
-                coordinator.onRecordingFinished()
-                assertFalse(coordinator.state.value.previewStartedByFlashpaper)
-                assertTrue(commands.any { it.startsWith("pause:") })
-            } finally {
-                server.shutdown()
-            }
-        }
 
     @Test
     fun playbackTickerUpdatesPositionFlowWithoutReemittingUiStateOrPollingInstalledChecks() =
@@ -1132,6 +956,7 @@ private class FakeYouTubeMusicController(
             canSeek = canSeek && (track?.durationMs ?: 0L) > 0L,
             lastPositionUpdateElapsedMs = lastPositionUpdateElapsedMs,
             hasActiveSession = track != null,
+            canResume = track != null && !isPlaying,
         )
     }
 
@@ -1179,20 +1004,6 @@ private class FakeYouTubeMusicController(
 
     override fun releasePreviewOwnership() {
         _previewStarted = false
-    }
-
-    override suspend fun fetchOEmbedTrack(linkOrId: String): Result<MusicTrack> {
-        val id = YouTubeMusicTrackId.fromLink(linkOrId)
-            ?: return Result.failure(YouTubeMusicError.InvalidLink)
-        return Result.success(
-            MusicTrack(
-                title = "Fetched YT Track",
-                artist = "YT Artist",
-                externalUrl = id.url,
-                provider = MusicProviderType.YOUTUBE_MUSIC,
-                isPinnedLink = true,
-            ),
-        )
     }
 
     override fun openTrack(trackId: YouTubeMusicTrackId?, searchQuery: String?): Boolean = true

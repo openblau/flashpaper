@@ -272,6 +272,8 @@ private final class CameraRotationBridge {
 /// across the serial capture queue and the `@MainActor` rotation bridge.
 nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
+    // Rebuilding video connections must never suspend or renegotiate the microphone.
+    let microphoneSession = AVCaptureSession()
     let photoOutput = AVCapturePhotoOutput()
     private let recorder = CameraMovieRecorder()
 
@@ -306,7 +308,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         super.init()
         calls.setDelegate(self, queue: queue)
         NotificationCenter.default.addObserver(self, selector: #selector(captureInterrupted),
-                                               name: AVCaptureSession.wasInterruptedNotification, object: session)
+                                               name: AVCaptureSession.wasInterruptedNotification, object: microphoneSession)
         NotificationCenter.default.addObserver(self, selector: #selector(audioInterrupted),
                                                name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
     }
@@ -330,8 +332,11 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         #else
         queue.async { [self] in
             wantsMicrophone = includeMicrophone
-            session.automaticallyConfiguresApplicationAudioSession = false
-            session.configuresApplicationAudioSessionToMixWithOthers = true
+            for capture in [session, microphoneSession] {
+                capture.automaticallyConfiguresApplicationAudioSession = false
+                capture.configuresApplicationAudioSessionToMixWithOthers = true
+            }
+            microphoneSession.beginConfiguration()
             session.beginConfiguration()
             if session.canSetSessionPreset(.hd1920x1080) {
                 session.sessionPreset = .hd1920x1080
@@ -339,7 +344,8 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             installVideoInput(preferred: .back)
             configureAudio()
             if session.canAddOutput(photoOutput) { session.addOutput(photoOutput) }
-            recorder.attach(to: session)
+            recorder.attach(to: session, microphone: microphoneSession)
+            microphoneSession.commitConfiguration()
             configureConnections(for: current?.device, captureAngle: activePortraitAngle)
             session.commitConfiguration()
             if isVideoOnly { CameraAudio.activatePlayback() }
@@ -357,6 +363,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         // An interrupted start can resume automatically even while isRunning is false.
         queue.async { [self] in
             wantsRunning = false
+            microphoneSession.stopRunning()
             session.stopRunning()
         }
     }
@@ -387,8 +394,12 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
                     refreshZoomProfile(for: current.device)
                 }
             }
-            guard !session.isRunning else { return }
+            if session.isRunning {
+                updateMicrophoneCapture()
+                return
+            }
             session.startRunning()
+            updateMicrophoneCapture()
             resetZoom(animated: false)
             Task { @MainActor [weak self] in self?.refreshOrientation() }
             // Pre-warm the opposite lens off the critical startup path.
@@ -398,7 +409,14 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         #endif
     }
 
-    // Touch events use host time. Audio and video samples use the session's synchronization clock.
+    // The movie, touch boundaries and microphone samples all use the video clock.
+    private func updateMicrophoneCapture() {
+        let shouldRun = wantsRunning && wantsMicrophone && !isVideoOnly && microphoneSession.currentAudioInputDevice != nil
+        if shouldRun && !microphoneSession.isRunning { microphoneSession.startRunning() }
+        if !shouldRun && microphoneSession.isRunning { microphoneSession.stopRunning() }
+        recorder.synchronizeAudio(from: microphoneSession.synchronizationClock, to: session.synchronizationClock)
+    }
+
     private func sampleTime(for hostTime: CMTime) -> CMTime {
         guard let clock = session.synchronizationClock else { return hostTime }
         return CMSyncConvertTime(hostTime, from: CMClock.hostTimeClock, to: clock)
@@ -431,7 +449,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             }
             let silent = isVideoOnly
             let audioSettings = silent ? nil : recorder.recommendedAudioSettings()
-            guard silent || audioSettings != nil else {
+            guard silent || (audioSettings != nil && microphoneSession.isRunning && !microphoneSession.isInterrupted) else {
                 recorder.discardPreroll()
                 Task { @MainActor in completion(.failure(RecordingError.noAudio)) }
                 return
@@ -791,7 +809,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         guard let reason = note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber,
               reason.intValue == AVCaptureSession.InterruptionReason.audioDeviceInUseByAnotherClient.rawValue else { return }
         queue.async { [weak self] in
-            guard let self, wantsRunning, session.currentAudioInputDevice != nil else { return }
+            guard let self, wantsRunning, microphoneSession.currentAudioInputDevice != nil else { return }
             refreshAudio(microphoneBusy: true)
         }
     }
@@ -808,21 +826,21 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
     private func refreshAudio(microphoneBusy: Bool = false) {
         // A call ending must never open the microphone halfway through a silent clip.
         guard silentRecording == nil else { return }
-        let restart = wantsRunning && session.isInterrupted && session.currentAudioInputDevice != nil &&
-            (microphoneBusy || hasCall)
-        if restart { session.stopRunning() }
-        session.beginConfiguration()
+        if !wantsMicrophone || microphoneBusy || hasCall {
+            microphoneSession.stopRunning()
+        }
+        microphoneSession.beginConfiguration()
         configureAudio(microphoneBusy: microphoneBusy)
-        session.commitConfiguration()
+        microphoneSession.commitConfiguration()
+        updateMicrophoneCapture()
         if isVideoOnly { CameraAudio.activatePlayback() }
-        if restart { session.startRunning() }
     }
 
     private func configureAudio(microphoneBusy: Bool = false) {
         var silent = microphoneBusy || hasCall
         if wantsMicrophone && !silent {
             do {
-                try session.addAudioInput()
+                try microphoneSession.addAudioInput()
             } catch {
                 silent = CameraAudio.isPriorityConflict(error)
                 if !silent {
@@ -830,8 +848,8 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
                 }
             }
         }
-        if (silent || !wantsMicrophone), let input = session.currentAudioInputDevice {
-            session.removeInput(input)
+        if (silent || !wantsMicrophone), let input = microphoneSession.currentAudioInputDevice {
+            microphoneSession.removeInput(input)
         }
         if silent != isVideoOnly {
             videoOnly.withLock { $0 = silent }
@@ -855,6 +873,19 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
 }
 
 nonisolated enum CameraAudio {
+    /// True when playback routes to an isolated output (headphones, AirPods,
+    /// Bluetooth, USB, etc.) rather than the phone's built-in speaker/receiver,
+    /// so monitoring music during recording cannot bleed into the microphone.
+    static var hasIsolatedMonitoringOutput: Bool {
+        hasIsolatedMonitoringOutput(for: AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType))
+    }
+
+    static func hasIsolatedMonitoringOutput(for portTypes: [AVAudioSession.Port]) -> Bool {
+        !portTypes.isEmpty && portTypes.allSatisfy {
+            $0 != .builtInSpeaker && $0 != .builtInReceiver
+        }
+    }
+
     static func isPriorityConflict(_ error: Error) -> Bool {
         let failure = error as NSError
         guard failure.domain == NSOSStatusErrorDomain else { return false }

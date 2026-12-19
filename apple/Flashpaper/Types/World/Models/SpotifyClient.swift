@@ -7,7 +7,7 @@ import CryptoKit
 import UIKit
 
 nonisolated enum SpotifyError: LocalizedError {
-    case signIn, unavailable, restricted, noDevice, busy, invalidLink
+    case signIn, unavailable, restricted, noDevice, busy
 
     var errorDescription: String? {
         switch self {
@@ -16,7 +16,6 @@ nonisolated enum SpotifyError: LocalizedError {
         case .restricted: "Spotify didn’t allow this action. Check app access and Premium."
         case .noDevice: "Start a song in Spotify first."
         case .busy: "Spotify is busy. Try again in a moment."
-        case .invalidLink: "Copy a song link from Spotify and try again."
         }
     }
 }
@@ -384,26 +383,6 @@ final class SpotifyClient {
 
     func send(_ command: Command) async throws {
         _ = try await player(command)
-    }
-
-    func preview(_ id: SpotifyTrackID) async throws -> SpotifyTrack {
-        // The public link preview usually omits the artist and duration.
-        let catalog = URL(string: "https://api.spotify.com/v1/tracks/" + id.value)!
-        if isConnected, let data = try? await request(catalog),
-           let item = try? JSONDecoder().decode(SpotifyPlayback.Item.self, from: data),
-           let track = item.track, track.id == id { return track }
-        try Task.checkCancellation()
-        struct Preview: Decodable {
-            let title: String
-            let author_name: String?
-            let thumbnail_url: URL?
-        }
-        var url = URLComponents(string: "https://open.spotify.com/oembed")!
-        url.queryItems = [URLQueryItem(name: "url", value: id.url.absoluteString)]
-        let (data, response) = try await session.data(from: url.url!)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SpotifyError.invalidLink }
-        let result = try JSONDecoder().decode(Preview.self, from: data)
-        return SpotifyTrack(id: id, title: result.title, artist: result.author_name, artworkURL: result.thumbnail_url)
     }
 
     func artwork(for track: SpotifyTrack) async -> UIImage? {

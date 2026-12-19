@@ -16,6 +16,12 @@ nonisolated extension MediaFrame {
         Self(type: 5, group: row.group, generation: row.generation, toOwner: !row.owned,
              id: profileID, sent: now, size: 1)
     }
+
+    // A second reserved ACK lets an already subscribed member refresh a stale
+    // list without reconnecting or interrupting a transfer. Older owners ignore it.
+    var isRosterRequest: Bool {
+        type == 5 && id == Self.profileID && size == 2 && offset == 0 && toOwner
+    }
 }
 
 nonisolated struct PhoneProfile: Codable, Equatable, Sendable {
@@ -128,11 +134,11 @@ nonisolated enum PhoneRoster {
               let group = Current.cloudKitGroupsSubject.value?.first(where: {
                   $0.isOwnedByCurrentUser && UUID(uuidString: $0.recordID.recordName) == row.group
               }) else { return nil }
-        let myself = Portrait(alias: owner)
-        let phones = PeerPush.shared.phonePortraits(for: group, excluding: row.peer)
-        guard let cloud = await GroupMemberGrid.portraits(for: group, limit: .max, sharing: true),
+        guard let cloud = await GroupMemberGrid.portraits(for: group, limit: .max),
               !Task.isCancelled else { return nil }
-        return await encode(group: group, people: [myself] + cloud + phones)
+        // Another phone's profile may have arrived during the CloudKit lookup.
+        let phones = PeerPush.shared.phonePortraits(for: group, excluding: row.peer)
+        return await encode(group: group, people: [Portrait(alias: owner)] + cloud + phones)
     }
 
     @concurrent private static func encode(group: CKRecord, people: [Portrait]) async -> Data? {

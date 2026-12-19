@@ -304,6 +304,8 @@ class PeerPush internal constructor(
         return File(rosterDirectory, id.fingerprint())
     }
 
+    override fun requestPhoneRoster(row: PhoneMembership) = media.requestRoster(row)
+
     override suspend fun phoneRoster(row: PhoneMembership): PhoneRoster? = withContext(Dispatchers.IO) {
         if (row.owned || row.state != State.MEMBER || row !in memberships()) return@withContext null
         val user = uid() ?: return@withContext null
@@ -331,16 +333,19 @@ class PeerPush internal constructor(
         }
     }
 
-    private fun store(key: AgreementKeyPair, entries: List<PhoneMembership>) {
+    private fun store(key: AgreementKeyPair, entries: List<PhoneMembership>, consumedInvite: String? = null) {
         val removed = rows(key).filter { !it.owned && it.state == State.MEMBER && it !in entries }
-        check(prefs.edit().putString("groups." + key.publicKey.web64(), Json.encodeToString(entries)).commit())
+        val changes = prefs.edit().putString("groups." + key.publicKey.web64(), Json.encodeToString(entries))
+        // Commit the member and burn only the matching invitation in the same write.
+        if (consumedInvite != null) changes.remove(consumedInvite).remove("deferred." + consumedInvite)
+        check(changes.commit())
         removed.forEach { rosterFile(key, it).delete() }
         membershipsCache = null
         groupChanges.update { it + 1 }
         media.refresh()
     }
 
-    private fun put(key: AgreementKeyPair, entry: PhoneMembership) {
+    private fun put(key: AgreementKeyPair, entry: PhoneMembership, consumedInvite: String? = null) {
         // Keep the just-closed row until its outbound removal has been submitted,
         // even if the original invitation is older than 24 hours.
         val now = System.currentTimeMillis()
@@ -348,36 +353,27 @@ class PeerPush internal constructor(
             it.state == State.CLOSED && it.expired(now) ||
                 it.group == entry.group && it.owned == entry.owned && it.peer == entry.peer
         }
-        store(key, others + entry)
+        store(key, others + entry, consumedInvite)
+    }
+
+    // A read started between two joins must not publish an older snapshot after the second write.
+    @Synchronized
+    private fun loadMemberships(user: String): CachedMembershipsSnapshot? {
+        if (user != uid()) return null
+        membershipsCache?.takeIf { it.uid == user }?.let { return it }
+        val key = local(user) ?: return null
+        return CachedMembershipsSnapshot(user, rows(key), peers(key).map { it.web64() }.toSet())
+            .also { membershipsCache = it }
     }
 
     override suspend fun memberships(): List<PhoneMembership> {
         val user = uid() ?: return emptyList()
-        val cached = membershipsCache
-        if (cached != null && cached.uid == user) {
-            val now = System.currentTimeMillis()
-            return cached.rawEntries.filter {
-                (it.viaLink || it.peer in cached.pairedPeerIds) && it.state != State.CLOSED && (!it.expired(now) || it.state == State.JOINING)
-            }
-        }
-        return withContext(Dispatchers.IO) {
-            val freshCached = membershipsCache
-            val snapshot = if (freshCached != null && freshCached.uid == user) {
-                freshCached
-            } else {
-                val key = local(user) ?: return@withContext emptyList<PhoneMembership>()
-                val pairedPeerIds = peers(key).map { it.web64() }.toSet()
-                val rawEntries = rows(key)
-                CachedMembershipsSnapshot(
-                    uid = user,
-                    rawEntries = rawEntries,
-                    pairedPeerIds = pairedPeerIds,
-                ).also { membershipsCache = it }
-            }
-            val now = System.currentTimeMillis()
-            snapshot.rawEntries.filter {
-                (it.viaLink || it.peer in snapshot.pairedPeerIds) && it.state != State.CLOSED && (!it.expired(now) || it.state == State.JOINING)
-            }
+        val snapshot = membershipsCache?.takeIf { it.uid == user }
+            ?: withContext(Dispatchers.IO) { loadMemberships(user) }
+            ?: return emptyList()
+        val now = System.currentTimeMillis()
+        return snapshot.rawEntries.filter {
+            (it.viaLink || it.peer in snapshot.pairedPeerIds) && it.state != State.CLOSED && (!it.expired(now) || it.state == State.JOINING)
         }
     }
 
@@ -397,7 +393,7 @@ class PeerPush internal constructor(
             "box" to channel.sealBytes(signal.encode())))
     }
 
-    private fun linkPrefix(key: AgreementKeyPair) = "invite." + key.publicKey.web64() + "."
+    private fun linkPrefix(owner: ByteArray) = "invite." + owner.web64() + "."
 
     override suspend fun createPhoneLink(group: FlashGroup): String = withContext(Dispatchers.IO) {
         val user = requireNotNull(uid())
@@ -413,7 +409,13 @@ class PeerPush internal constructor(
         post(user, mapOf("action" to "register", "token" to token, "route" to link.route, "owner" to credential))
         require(user == uid() && local(user)?.publicKey?.contentEquals(key.publicKey) == true)
         require(ownedGroup(group.id)?.ownerUid == user)
-        val prefix = linkPrefix(key)
+        saveLink(link, credential, System.currentTimeMillis())
+        link.url
+    }
+
+    @Synchronized
+    internal fun saveLink(link: PhoneGroupLink, credential: String, now: Long) {
+        val prefix = linkPrefix(link.owner)
         val changes = prefs.edit()
         for ((slot, value) in prefs.all) {
             if (slot.startsWith(prefix) && runCatching { PhoneGroupLink.parse((value as String).substringBefore(' '), now) }.isFailure) {
@@ -421,7 +423,6 @@ class PeerPush internal constructor(
             }
         }
         check(changes.putString(prefix + link.route, link.url + " " + credential).commit())
-        link.url
     }
 
     fun isPhoneLink(text: String) = text.startsWith(PhoneGroupLink.WEB) || text.startsWith(PhoneGroupLink.APP)
@@ -461,7 +462,7 @@ class PeerPush internal constructor(
     internal fun retryLinkRequests() {
         val user = uid() ?: return
         val key = local(user) ?: return
-        val prefix = "deferred." + linkPrefix(key)
+        val prefix = "deferred." + linkPrefix(key.publicKey)
         for ((slot, value) in prefs.all) {
             if (slot.startsWith(prefix) && value is String) redeemLink(user, key, slot.removePrefix(prefix), value)
         }
@@ -469,7 +470,7 @@ class PeerPush internal constructor(
 
     @Synchronized
     private fun redeemLink(user: String, key: AgreementKeyPair, route: String, box: String): Boolean {
-        val slot = linkPrefix(key) + route
+        val slot = linkPrefix(key.publicKey) + route
         val stored = prefs.getString(slot, null) ?: return false
         val now = System.currentTimeMillis()
         val link = runCatching { PhoneGroupLink.parse(stored.substringBefore(' '), now) }.getOrNull()
@@ -480,16 +481,15 @@ class PeerPush internal constructor(
         val peer = runCatching { link.claimant(box, key, now) }.getOrNull() ?: return true
         val entry = link.membership(peer, owned = true)
         if (uid() != user) return true
+        val previous = rows(key).firstOrNull { it.owned && it.group == entry.group && it.peer == entry.peer }
+        if (previous != null && (previous.state == State.MEMBER || previous.generation >= entry.generation)) return true
         if (ownedGroup(entry.group)?.ownerUid != user) {
             // A background push may arrive before the owner's roster has loaded.
             if (!prefs.contains("deferred." + slot)) prefs.edit().putString("deferred." + slot, box).apply()
             return true
         }
-        val previous = rows(key).firstOrNull { it.owned && it.group == entry.group && it.peer == entry.peer }
-        if (previous != null && (previous.state == State.MEMBER || previous.generation >= entry.generation)) return true
         val effect = applyGroupSignal(listOf(entry), entry.peer, entry.signal(GroupSignal.Action.JOIN), now) ?: return true
-        if (!prefs.edit().remove(slot).remove("deferred." + slot).commit()) return true
-        put(key, effect.entry)
+        put(key, effect.entry, consumedInvite = slot)
         scope.launch {
             runCatching { refresh() }
             runCatching { transmit(key, effect.entry, GroupSignal.Action.CONFIRM) }

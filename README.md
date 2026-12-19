@@ -26,11 +26,11 @@ Use **Share Group** and **Join Group** in **My Groups → Tap to Pair**. Verify 
 
 ## Joining groups across iPhone and Android
 
-Open **My Groups** and tap the pencil beside a group you own. Choose **Invite iPhone or Android** and copy or share the link. Each link lets one person join within 24 hours. Create another link for each additional person. Send it privately, since the first person to redeem it can join.
+After you create a group, the member list opens. You can also open a group you own in **My Groups** or tap its pencil. Choose **Invite Link** and copy or share the link privately. Tap the same button again for each additional person. You can send all the invites right away and people can join in any order. Each link stops working when one person joins or 24 hours after you create it, whichever comes first.
 
 The recipient opens the link on their phone, taps **Open in Flashpaper** if shown, checks the group name and taps **Join Group**. Both phones need the updated app. Open Flashpaper on the owner’s phone to finish confirming the new member. Check **My Groups** for the result.
 
-The existing **Invite Link** option still creates a native iCloud or Android invitation. Choose that option for people using the same platform who should join through its cloud service.
+The same link works for any combination of iPhone and Android. People who previously joined through iCloud or Android sharing keep their memberships.
 
 In **My Groups**, open a group you own and choose nearby sharing. The other person opens **Tap to Pair → Join Group**. Compare codes, then choose **Codes Match** on both phones. The recipient can join immediately or tap **Join** on the invitation in **My Groups**. To invite a phone you’ve already paired, open the group and choose **Invite a Paired Phone**. Invitations expire after 24 hours. Open Flashpaper on both phones and use **Retry** if confirmation stalls.
 
@@ -114,12 +114,12 @@ Choose **Menu → Music** to select Automatic, Apple Music, or Spotify. Automati
 
 Tap **Connect Spotify** on the song card or in Music settings. With Spotify installed, Flashpaper uses [Spotify’s iOS SDK](https://developer.spotify.com/business/documentation/ios) to request permission from the account in the Spotify app. The music panel subscribes to the local player while visible. If that player is unavailable, it checks the connected account through the Web API. Without the Spotify app, sign in through the browser. The music card and Music settings show **Connected** while authorization is saved, even with no active player. Use **Disconnect** in Music settings to remove the local token.
 
-Open **Music Sync** to see what’s playing automatically. Turn on the switch to share that song. The card follows track changes while open and keeps the last selection when closed. For a different track, choose **… → Paste Song Link**. That link stays pinned until you choose **… → Use Now Playing** or turn off the switch.
+Open **Music Sync**, turn on the switch, and use the scrubber or five-second rewind button to choose a position. To change the song, select it in your music app. Spotify also offers **Refresh Now Playing** while connected.
 
-Use the five-second rewind button or scrubber to choose a position, then press Play to listen. A connected account can load the track’s title, artists and duration before playback. When only a public link preview is available, start playback to load the missing credits and timeline. Spotify controls which songs and devices allow seeking.
+Hold a group tile to record. On iPhone, Music Sync resumes Apple Music at the current position, even when the track only supports sharing song details. Releasing the tile pauses it. Video-only mode leaves the Apple Music player alone. On Android, Flashpaper resumes the selected paused YouTube Music track if the same session is available. It leaves unrelated playback alone.
 
-Closing the keyboard leaves playback running. When recording ends, Flashpaper requests a pause for the same Spotify preview you started or adjusted. Unrelated background playback is left alone. Music Sync attaches a link, title and available artist credits to the video. Tap the artwork to open the track in Spotify. Flashpaper never copies a Spotify stream into the video or automatically starts Spotify when recording. Photos omit music.
+Start a Spotify preview with Play. Closing the keyboard leaves it running. When recording ends, Flashpaper requests a pause for the same Spotify preview you started or adjusted. Music Sync attaches a link, title and available artist credits to the video. Tap the artwork to open the track in Spotify. Photos omit music.
 
 The project uses the public `SPOTIFY_CLIENT_ID` build setting and `com.joeblau.flashpaper.spotify://callback`. The app uses authorization code with PKCE, stores the refresh token in Keychain, and requests `user-read-playback-state` and `user-modify-playback-state`. The native connection also requests `app-remote-control`. Keep client secrets out of the app.
 
-For live playback testing, check [Spotify’s access tiers](https://developer.spotify.com/documentation/web-api/concepts/access-tiers). Personal access requires Premium for the app owner and allows up to five additional accounts in User Management. Product distribution of the Web API integration requires Business access. The public [song link preview](https://developer.spotify.com/documentation/embeds/tutorials/using-the-oembed-api) works without a connected account.
+For live playback testing, check [Spotify’s access tiers](https://developer.spotify.com/documentation/web-api/concepts/access-tiers). Personal access requires Premium for the app owner and allows up to five additional accounts in User Management. Product distribution of the Web API integration requires Business access.

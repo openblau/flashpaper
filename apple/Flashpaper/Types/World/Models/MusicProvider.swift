@@ -36,17 +36,14 @@ enum MusicProvider: String, CaseIterable {
     // Freeze the choice the sender actually saw. Never switch to another app's
     // song between closing the music panel and pressing record.
     private(set) static var attachedSpotify: SpotifyTrack?
-    private(set) static var pastedLink = false
 
-    static func attach(_ track: SpotifyTrack, pasted: Bool = false) {
-        pastedLink = pasted
+    static func attach(_ track: SpotifyTrack) {
         attachedSpotify = track
         if !Current.musicSyncSubject.value { Current.musicSyncSubject.send(true) }
     }
 
     static func clearAttachment() {
         attachedSpotify = nil
-        pastedLink = false
         Current.musicSyncSubject.send(false)
     }
 

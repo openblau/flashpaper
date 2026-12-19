@@ -13,7 +13,7 @@ nonisolated enum GroupJoinOutcome: Equatable, Sendable {
 extension CKContainer {
     private static let groupRefresh = RefreshCoordinator()
 
-    /// Save the group and its invitation together. A nil avatar keeps the existing asset.
+    /// New groups stay private. Keep existing iCloud memberships when editing older groups.
     func saveGroup(recordID: CKRecord.ID?, name: String, avatar: Data?) async throws -> CKRecord {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { throw CocoaError(.validationMissingMandatoryProperty) }
@@ -34,8 +34,7 @@ extension CKContainer {
             group = CKRecord(recordType: .group, recordID: id)
             group[GroupKey.userCount] = 1
             group[GroupKey.creator] = creator
-            share = CKShare(rootRecord: group)
-            share?.publicPermission = .readWrite
+            share = nil
         }
 
         group[GroupKey.name] = title
@@ -56,38 +55,6 @@ extension CKContainer {
         }
         await fetchAllGroups(afterChange: true)
         return Current.cloudKitGroupsSubject.value?.first { $0.recordID == saved.recordID } ?? saved
-    }
-
-    // Preparing a share sheet must not change who can access a group.
-    func invitationURL(for group: CKRecord) async throws -> URL {
-        guard group.isOwnedByCurrentUser, let shareID = group.share?.recordID,
-              let share = try await privateCloudDatabase.record(for: shareID) as? CKShare else {
-            throw CloudKitSyncError.missingShareReference
-        }
-        guard share.publicPermission == .readWrite, let url = share.url else {
-            throw CloudKitSyncError.missingShareURL
-        }
-        return url
-    }
-
-    /// Only an explicit owner action can create a new link for a previously unshared group.
-    func createOrReuseInvitationURL(for group: CKRecord) async throws -> URL {
-        guard group.recordType == .group, group.isOwnedByCurrentUser else {
-            throw CloudKitSyncError.missingShareReference
-        }
-        // The editor can outlive a revoked link. Use the saved record, never unsaved edits.
-        let saved = try await privateCloudDatabase.record(for: group.recordID)
-        if saved.share != nil { return try await ensureShareURL(for: saved) }
-
-        let share = CKShare(rootRecord: saved)
-        share.publicPermission = .readWrite
-        share[CKShare.SystemFieldKey.title] = GroupInvitation.name(of: saved)
-        let result = try await privateCloudDatabase.modifyRecords(saving: [saved, share], deleting: [], atomically: true)
-        for value in result.saveResults.values { _ = try value.get() }
-        guard let created = try result.saveResults[share.recordID]?.get() as? CKShare,
-              let url = created.url else { throw CloudKitSyncError.missingShareURL }
-        Task { await fetchAllGroups(afterChange: true) }
-        return url
     }
 
     /// Resolves the CloudKit share URL for Tap to Pair.

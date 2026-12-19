@@ -38,6 +38,17 @@ private struct PairPhones: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UINavigationController, context: Context) {}
 }
 
+private struct PhoneInviteSheet: Identifiable, UIViewControllerRepresentable {
+    let url: URL
+    var id: URL { url }
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
 struct PhoneGroupsView: View {
     let selection: GroupMemberSelection
     let openSharing: (CKRecord) async -> Void
@@ -53,7 +64,7 @@ struct PhoneGroupsView: View {
     @State private var loadingCloud = false
     @State private var cloudFailed = false
     @State private var pairing = false
-    @State private var inviteURL: URL?
+    @State private var inviteSheet: PhoneInviteSheet?
     @State private var busy = false
     @State private var status = ""
     @State private var ending: PhoneMembership?
@@ -104,6 +115,7 @@ struct PhoneGroupsView: View {
             .sheet(isPresented: $pairing, onDismiss: reload) {
                 if let group { PairPhones(group: group) }
             }
+            .sheet(item: $inviteSheet) { $0 }
             .confirmationDialog(confirmationTitle, isPresented: Binding(get: { ending != nil }, set: {
                 if !$0 { ending = nil }
             }), titleVisibility: .visible, presenting: ending) { row in
@@ -122,6 +134,7 @@ struct PhoneGroupsView: View {
                     awaitingSnapshot = false
                     if group == nil {
                         pairing = false
+                        inviteSheet = nil
                         ending = nil
                         cloudMembers = []
                     }
@@ -152,13 +165,10 @@ struct PhoneGroupsView: View {
             LabeledContent("You", value: "Owner")
             ForEach(cloudMembers.indices, id: \.self) { index in
                 let person = cloudMembers[index]
-                HStack {
-                    if let photo = person.photo {
-                        Image(uiImage: photo).resizable().scaledToFill().frame(width: 32, height: 32).clipShape(Circle())
-                    } else {
-                        Image(systemName: "person.crop.circle").font(.title2).frame(width: 32)
-                    }
-                    LabeledContent(person.name ?? "Member", value: "iCloud")
+                LabeledContent {
+                    Text("iCloud")
+                } label: {
+                    memberLabel(person.name ?? "Member", photo: person.photo)
                 }
             }
             if loadingCloud { ProgressView("Loading iCloud members…") }
@@ -197,13 +207,12 @@ struct PhoneGroupsView: View {
                         Label("Invite a Paired Phone", systemImage: "person.badge.plus")
                     }
                 }
-                if let inviteURL {
-                    ShareLink(item: inviteURL) { Label("Share Invite Link", systemImage: "square.and.arrow.up") }
-                }
                 Button {
-                    run("") { inviteURL = try await push.createLink(for: group) }
+                    run("", failure: "Couldn’t create a link. Check your connection and notification settings, then try again.") {
+                        inviteSheet = PhoneInviteSheet(url: try await push.createLink(for: group))
+                    }
                 } label: {
-                    Label(inviteURL == nil ? "Invite iPhone or Android" : "Create Another Link", systemImage: "link")
+                    Label("Invite Link", systemImage: "link.badge.plus")
                 }
                 Button { pairing = true } label: {
                     Label("Share Nearby", systemImage: "iphone.gen3.radiowaves.left.and.right")
@@ -214,16 +223,16 @@ struct PhoneGroupsView: View {
                     }
                 }
             } footer: {
-                Text("Each link works once. Invitations expire after 24 hours. Keep Flashpaper open on both phones to transfer photos and videos.")
+                Text("Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. Keep Flashpaper open on both phones to transfer photos and videos.")
             }
         }
         if group.share != nil {
             Section {
                 Button { run("") { await openSharing(group) } } label: {
-                    Label("iCloud Sharing", systemImage: "person.icloud")
+                    Label("Manage iCloud Members", systemImage: "person.icloud")
                 }
             } footer: {
-                Text("Invite or remove iCloud members using Apple’s sharing controls.")
+                Text("Manage people who joined through an earlier iCloud invitation.")
             }
         }
     }
@@ -254,13 +263,17 @@ struct PhoneGroupsView: View {
     }
 
     private func phoneLabel(_ row: PhoneMembership) -> some View {
-        HStack {
-            if let photo = portraits[row.id]?.photo {
+        memberLabel(phoneName(row), photo: portraits[row.id]?.photo)
+    }
+
+    private func memberLabel(_ name: String, photo: UIImage?) -> some View {
+        HStack(spacing: 12) {
+            if let photo {
                 Image(uiImage: photo).resizable().scaledToFill().frame(width: 32, height: 32).clipShape(Circle())
             } else {
-                Image(systemName: "person.crop.circle").font(.title2).frame(width: 32)
+                Image(systemName: "person.crop.circle").font(.title2).frame(width: 32, height: 32)
             }
-            Text(phoneName(row))
+            Text(name)
         }
     }
 

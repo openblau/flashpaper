@@ -55,7 +55,6 @@ sealed class SpotifyError(override val message: String) : Exception(message) {
     data object Restricted : SpotifyError("Spotify didn’t allow this action. Check app access and Premium.")
     data object NoDevice : SpotifyError("Start a song in Spotify first.")
     data object Busy : SpotifyError("Spotify is busy. Try again in a moment.")
-    data object InvalidLink : SpotifyError("Copy a song link from Spotify and try again.")
     data object Cancelled : SpotifyError("Spotify sign-in was cancelled.")
 }
 
@@ -603,13 +602,6 @@ private data class SpotifyStartBody(
     @SerialName("position_ms") val positionMs: Long? = null,
 )
 
-@Serializable
-private data class SpotifyOEmbedResponse(
-    val title: String = "",
-    @SerialName("author_name") val authorName: String? = null,
-    @SerialName("thumbnail_url") val thumbnailUrl: String? = null,
-)
-
 private data class CachedAccessToken(
     val token: String,
     val expiresAtEpochMs: Long,
@@ -619,8 +611,7 @@ private data class CachedAccessToken(
  * Complete Android 1:1 mirror of SpotifyClient.swift & SpotifyPhonePlayer.swift:
  * - PKCE OAuth with Custom Tabs & Keystore-backed refresh token rotation
  * - Coalesced concurrent token refresh & generation guard against disconnect races
- * - Spotify Web API player & catalog endpoints with 401 retry, 403/404/429 handling
- * - Public oEmbed fallback working without a connected Spotify account
+ * - Spotify Web API player endpoints with 401 retry, 403/404/429 handling
  * - Strict preview ownership so Flashpaper only pauses playback it started/scrubbed
  */
 class SpotifyAuthAndApiClient(
@@ -629,7 +620,6 @@ class SpotifyAuthAndApiClient(
     private val httpClient: OkHttpClient = defaultMusicHttpClient(),
     private val accountsBaseUrl: String = SpotifyAuthorization.DEFAULT_ACCOUNTS_BASE_URL,
     private val apiBaseUrl: String = DEFAULT_API_BASE_URL,
-    private val oEmbedBaseUrl: String = DEFAULT_OEMBED_BASE_URL,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val appRemoteFactory: (suspend (clientId: String, accessToken: String) -> SpotifyAppRemoteBridge?)? = null,
     private val onAttachmentInvalidated: (() -> Unit)? = null,
@@ -917,7 +907,7 @@ class SpotifyAuthAndApiClient(
         return factory(clientId, token)
     }
 
-    // --- Web API & Public oEmbed ---
+    // --- Web API ---
 
     suspend fun fetchPlayback(): SpotifyPlayback? {
         val bytes = playerRequest(command = null, deviceId = null) ?: return null
@@ -932,74 +922,6 @@ class SpotifyAuthAndApiClient(
 
     suspend fun sendCommand(command: SpotifyCommand, deviceId: String? = null) {
         playerRequest(command = command, deviceId = deviceId)
-    }
-
-    suspend fun fetchTrack(trackId: SpotifyTrackId): SpotifyTrack? {
-        val url = "${apiBaseUrl.trimEnd('/')}/v1/tracks/${trackId.value}"
-        val bytes = authenticatedRequest(url = url, command = null, allowRetry = true) ?: return null
-        val item = try {
-            json.decodeFromString(SpotifyTrackItem.serializer(), bytes.toString(Charsets.UTF_8))
-        } catch (_: Throwable) {
-            return null
-        }
-        val track = item.toTrack()
-        return if (track?.id == trackId) track else null
-    }
-
-    /**
-     * Public Spotify oEmbed endpoint (`https://open.spotify.com/oembed?url=...`).
-     * Works even when the user has NOT connected a Spotify account.
-     */
-    suspend fun fetchPublicOEmbed(trackId: SpotifyTrackId): SpotifyTrack {
-        val encodedUrl = MusicUrlSecurity.percentEncodeQueryValue(trackId.url)
-        val url = "${oEmbedBaseUrl.trimEnd('/')}/oembed?url=$encodedUrl"
-        val request = Request.Builder()
-            .url(url)
-            .get()
-            .header("Accept", "application/json")
-            .build()
-        val response = try {
-            executeHttpCall(httpClient, request)
-        } catch (e: IOException) {
-            throw SpotifyError.Unavailable
-        }
-        if (response.code != 200) throw SpotifyError.InvalidLink
-        val payload = try {
-            json.decodeFromString(
-                SpotifyOEmbedResponse.serializer(),
-                response.bodyBytes.toString(Charsets.UTF_8),
-            )
-        } catch (_: Throwable) {
-            throw SpotifyError.InvalidLink
-        }
-        val cleanTitle = payload.title.trim()
-        if (cleanTitle.isEmpty()) throw SpotifyError.InvalidLink
-        val cleanArtist = payload.authorName?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanThumb = payload.thumbnailUrl?.trim()?.takeIf { it.isNotEmpty() }
-        return SpotifyTrack(
-            id = trackId,
-            title = cleanTitle,
-            artist = cleanArtist,
-            artworkUrl = cleanThumb,
-        )
-    }
-
-    /**
-     * Resolves metadata for a canonical Spotify track ID: tries authenticated catalog API first
-     * (which includes artist & duration), then falls back to public oEmbed.
-     */
-    suspend fun preview(trackId: SpotifyTrackId): SpotifyTrack {
-        if (isConnected) {
-            val catalog = try {
-                fetchTrack(trackId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                null
-            }
-            if (catalog != null && catalog.id == trackId) return catalog
-        }
-        return fetchPublicOEmbed(trackId)
     }
 
     suspend fun fetchArtworkBytes(track: SpotifyTrack): ByteArray? {
@@ -1191,7 +1113,6 @@ class SpotifyAuthAndApiClient(
 
     companion object {
         const val DEFAULT_API_BASE_URL = "https://api.spotify.com"
-        const val DEFAULT_OEMBED_BASE_URL = "https://open.spotify.com"
 
         fun isSpotifyInstalled(context: Context): Boolean =
             isPackageInstalled(context, MusicProviderMeta.SPOTIFY_PACKAGE)

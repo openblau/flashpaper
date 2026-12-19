@@ -104,7 +104,10 @@ check_bundle "$signed_app/PlugIns/FlashpaperMessages.appex" com.joeblau.flashpap
 for bundle in "$signed_app" "$signed_app"/PlugIns/*.appex "$signed_app"/Frameworks/*.framework; do
     [[ -d "$bundle" ]] || continue
     identifier=$(plutil -extract CFBundleIdentifier raw "$bundle/Info.plist")
-    codesign --verify --strict -R="identifier \"$identifier\" and anchor apple generic and certificate leaf[subject.OU] = \"$team\"" "$bundle"
+    if ! codesign --verify --strict -R="identifier \"$identifier\" and anchor apple generic and certificate leaf[subject.OU] = \"$team\"" "$bundle"; then
+        codesign -dvvv "$bundle" >&2 || true
+        exit 1
+    fi
 done
 
 if [[ $1 == upload ]]; then

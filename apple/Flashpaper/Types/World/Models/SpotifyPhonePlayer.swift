@@ -197,17 +197,6 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
         }
     }
 
-    // An installed Spotify app can still resolve pasted links when a
-    // developer account doesn't have access to the Web API catalog.
-    func fetchCredits(for id: SpotifyTrackID, completion: @escaping (String, String) -> Void) {
-        remote.contentAPI?.fetchContentItem(forURI: id.uri) { result, _ in
-            guard let item = result as? SPTAppRemoteContentItem, item.uri == id.uri,
-                  let title = item.title, !title.isEmpty,
-                  let artist = item.subtitle, !artist.isEmpty else { return }
-            completion(title, artist)
-        }
-    }
-
     func send(_ command: SpotifyClient.Command) {
         if case .start = command, !remote.isConnected {
             queuedStart = command

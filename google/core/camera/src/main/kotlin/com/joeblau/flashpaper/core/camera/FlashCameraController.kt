@@ -148,7 +148,6 @@ class FlashCameraController(
 
     private val sessionMutex = Mutex()
     private val zoomCoalescer = ZoomDeltaCoalescer()
-    private val timelineAligner = FlipGapTimelineAligner()
     private val requestedFacing = AtomicReference(CameraFacing.BACK)
 
     private var cameraProvider: ProcessCameraProvider? = null
@@ -164,8 +163,6 @@ class FlashCameraController(
     private var zoomRampJob: Job? = null
     private var isSuspended: Boolean = false
     private var primedAtMs: Long? = null
-    private var activeRecordingStartedAtMs: Long? = null
-    private var activeFlipStartUs: Long? = null
 
     /**
      * Suspends new camera bind/switch transitions (e.g. while launch choreography or permission dialog runs).
@@ -228,8 +225,7 @@ class FlashCameraController(
      * Toggles between back and front cameras. Coalesces rapid flip taps and waits up to 300ms
      * for the first live preview frame before returning (mirroring Apple's 300ms first-frame gate).
      *
-     * Supports mid-recording flips via CameraX persistent recording while recording flip-gap
-     * segments in [FlipGapTimelineAligner].
+     * Rebind the same persistent VideoCapture without touching its microphone or recording clock.
      */
     suspend fun toggleCamera(playHaptic: Boolean = false): CameraFacing =
         setCamera(requestedFacing.get().opposite, playHaptic = playHaptic)
@@ -264,9 +260,6 @@ class FlashCameraController(
 
             _state.update { it.copy(isFlipping = true) }
             val recordingActive = activeRecording != null
-            if (recordingActive) {
-                activeFlipStartUs = SystemClock.elapsedRealtimeNanos() / 1_000L
-            }
 
             try {
                 withContext(Dispatchers.Main.immediate) {
@@ -295,14 +288,6 @@ class FlashCameraController(
         // Wait for the first live streaming frame from the new lens, bounded at 300ms (Apple parity).
         awaitFirstPreviewFrame(view, timeoutMs = FIRST_FRAME_GATE_TIMEOUT_MS)
 
-        if (activeRecording != null) {
-            val startUs = activeFlipStartUs
-            activeFlipStartUs = null
-            if (startUs != null) {
-                val endUs = SystemClock.elapsedRealtimeNanos() / 1_000L
-                timelineAligner.recordExternalFlipGap(startUs, endUs)
-            }
-        }
         _state.update { it.copy(isFlipping = false) }
         return switchedFacing
     }
@@ -453,13 +438,8 @@ class FlashCameraController(
             configureMusicSyncSafeAudioRoute()
         }
 
-        val nowMs = SystemClock.elapsedRealtime()
-        val startMs = nowMs
-        activeRecordingStartedAtMs = startMs
+        val startMs = SystemClock.elapsedRealtime()
         primedAtMs = null
-
-        timelineAligner.reset()
-        timelineAligner.begin(startMs * 1_000L)
 
         val outputOptions = FileOutputOptions.Builder(outputFile)
             .setDurationLimitMillis(Constants.MAX_VIDEO_DURATION_MS)
@@ -498,16 +478,6 @@ class FlashCameraController(
                     recordingCountdownJob?.cancel()
                     recordingCountdownJob = null
                     activeRecording = null
-                    activeFlipStartUs = null
-
-                    val durationMs = (event.recordingStats.recordedDurationNanos / 1_000_000L)
-                        .coerceIn(0L, Constants.MAX_VIDEO_DURATION_MS)
-                    val startAtUs = (activeRecordingStartedAtMs ?: startMs) * 1_000L
-                    val endAtUs = startAtUs + durationMs * 1_000L + timelineAligner.totalRemovedGapUs
-                    timelineAligner.release(endAtUs)
-
-                    val segments = buildFinalSegments(durationMs * 1_000L)
-                    activeRecordingStartedAtMs = null
 
                     _state.update {
                         it.copy(
@@ -520,16 +490,19 @@ class FlashCameraController(
                     val reachedCap = event.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
                     val isSuccess = !event.hasError() || reachedCap
                     if (isSuccess && outputFile.exists() && outputFile.length() > 0L) {
-                        onFinalized(
-                            Result.success(
-                                VideoRecordingResult(
-                                    file = outputFile,
-                                    durationMs = durationMs,
-                                    segments = segments,
-                                    reachedDurationCap = reachedCap,
-                                ),
-                            ),
-                        )
+                        scope.launch {
+                            val durationMs = withContext(Dispatchers.IO) {
+                                runCatching { movieDurationMs(outputFile) }.getOrNull()?.takeIf { it > 0 }
+                                    ?: (event.recordingStats.recordedDurationNanos / 1_000_000L)
+                            }.coerceIn(0L, Constants.MAX_VIDEO_DURATION_MS)
+                            val movie = VideoRecordingResult(
+                                file = outputFile,
+                                durationMs = durationMs,
+                                segments = continuousRecordingSegments(durationMs * 1_000L),
+                                reachedDurationCap = reachedCap,
+                            )
+                            onFinalized(Result.success(movie))
+                        }
                     } else {
                         val cause = event.cause
                             ?: IllegalStateException("Video recording failed with code ${event.error}")
@@ -895,22 +868,6 @@ class FlashCameraController(
                 }
                 delay(tracker.nextTickDelayMs(elapsedMs) ?: break)
             }
-        }
-    }
-
-    private fun buildFinalSegments(totalDurationUs: Long): List<RecordedTimelineSegment> {
-        val recorded = timelineAligner.recordedSegments()
-        if (recorded.isNotEmpty()) return recorded
-        return if (totalDurationUs > 0L) {
-            listOf(
-                RecordedTimelineSegment(
-                    outputStartUs = 0L,
-                    sourceOffsetUs = 0L,
-                    durationUs = totalDurationUs,
-                ),
-            )
-        } else {
-            emptyList()
         }
     }
 

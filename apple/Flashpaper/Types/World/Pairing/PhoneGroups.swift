@@ -185,19 +185,23 @@ extension PeerPush {
         return (try? JSONDecoder().decode([PhoneMembership].self, from: data)) ?? []
     }
 
-    private func store(_ rows: [PhoneMembership], key: Curve25519.KeyAgreement.PrivateKey) {
-        guard let data = try? JSONEncoder().encode(rows) else { return }
+    @discardableResult
+    private func store(_ rows: [PhoneMembership], key: Curve25519.KeyAgreement.PrivateKey, consumedInvite: String? = nil) -> Bool {
+        guard let data = try? JSONEncoder().encode(rows) else { return false }
         for old in self.rows(key) where old.state == .member && !rows.contains(old) {
             profiles.remove(old, local: key.publicKey.rawRepresentation)
         }
         defaults.set(data, forKey: storageKey(key))
+        if let consumedInvite { defaults.removeObject(forKey: consumedInvite) }
         groupChanges.send()
         PhoneMedia.shared.refresh()
+        return true
     }
 
-    func put(_ entry: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) {
+    @discardableResult
+    func put(_ entry: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey, consumedInvite: String? = nil) -> Bool {
         let valid = rows(key).filter { $0.id != entry.id && !($0.state == .closed && $0.expired(nowMS)) }
-        store(valid + [entry], key: key)
+        return store(valid + [entry], key: key, consumedInvite: consumedInvite)
     }
 
     func removePendingLink(_ row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) {

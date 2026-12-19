@@ -178,19 +178,9 @@ object GroupInvitationFormatter {
     fun displayName(group: FlashGroup): String =
         group.name.trim().ifEmpty { "Group" }
 
-    fun formatGroupInvite(
-        groupName: String,
-        shareUrl: String,
-        playStoreLink: String? = null,
-    ): String {
+    fun formatGroupInvite(groupName: String, shareUrl: String): String {
         val cleanName = groupName.trim().ifEmpty { "Group" }
-        val base = "Join “$cleanName” on Flashpaper\n$shareUrl"
-        val cleanStore = playStoreLink?.trim()?.takeIf { it.startsWith("https://") }
-        return if (cleanStore != null) {
-            "$base\n\nNew to Flashpaper? Install it on Google Play, then tap the group link above.\n$cleanStore"
-        } else {
-            base
-        }
+        return "Join “$cleanName” on Flashpaper\n$shareUrl"
     }
 
     fun formatAppInvite(playStoreLink: String? = null): String {
@@ -262,6 +252,7 @@ data class MenuUiState(
  * - Confirmed Sign Out flow (`HapticCue.WARNING` -> `HapticCue.TAP`)
  */
 class MenuController(
+    private val createInviteLink: suspend (FlashGroup) -> String,
     private val appPreferences: AppPreferencesRepository,
     private val userRepository: UserRepository,
     private val groupRepository: GroupRepository,
@@ -375,7 +366,7 @@ class MenuController(
     /**
      * Exact 1:1 port of `MenuViewController.startInvite`:
      * - 0 owned groups -> immediately shares general Flashpaper app invitation.
-     * - 1 owned group -> fetches/creates share URL and shares group invitation.
+     * - 1 owned group -> creates a fresh single-use group invitation.
      * - >1 owned groups -> presents the group picker sheet.
      */
     suspend fun requestInvite(onShareText: (String) -> Unit) {
@@ -657,42 +648,20 @@ class MenuController(
         onShareText: (String) -> Unit,
     ) {
         try {
-            val shareUrlResult = groupRepository.ensureShareUrl(group.id)
-            shareUrlResult.fold(
-                onSuccess = { shareUrl ->
-                    _uiState.update { it.copy(isPreparingInvite = false) }
-                    val message = GroupInvitationFormatter.formatGroupInvite(
-                        groupName = GroupInvitationFormatter.displayName(group),
-                        shareUrl = shareUrl,
-                        playStoreLink = playStoreInviteUrl,
-                    )
-                    onShareText(message)
-                },
-                onFailure = { error ->
-                    haptics?.play(HapticCue.ERROR)
-                    _uiState.update {
-                        it.copy(
-                            isPreparingInvite = false,
-                            alertTitle = "Couldn’t create invite",
-                            alertMessage = error.message?.takeIf { msg -> msg.isNotBlank() }
-                                ?: "Please try again.",
-                        )
-                    }
-                },
-            )
+            val url = createInviteLink(group)
+            onShareText(GroupInvitationFormatter.formatGroupInvite(GroupInvitationFormatter.displayName(group), url))
         } catch (e: CancellationException) {
-            _uiState.update { it.copy(isPreparingInvite = false) }
             throw e
-        } catch (t: Throwable) {
+        } catch (_: Exception) {
             haptics?.play(HapticCue.ERROR)
             _uiState.update {
                 it.copy(
-                    isPreparingInvite = false,
                     alertTitle = "Couldn’t create invite",
-                    alertMessage = t.message?.takeIf { msg -> msg.isNotBlank() }
-                        ?: "Please try again.",
+                    alertMessage = "Check your connection and try again.",
                 )
             }
+        } finally {
+            _uiState.update { it.copy(isPreparingInvite = false) }
         }
     }
 
@@ -1183,7 +1152,7 @@ fun MenuScreen(
                         color = Color.White,
                     )
                     Text(
-                        text = "Anyone with the link can join.",
+                        text = "Each link works once on iPhone or Android.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -165,6 +165,9 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
         status = ""
     }
     val joined = current.state == State.MEMBER
+    LaunchedEffect(push, current) {
+        if (joined) push.requestPhoneRoster(current)
+    }
     val endAction = if (joined) "Leave Group" else "Decline Invitation"
     ModalBottomSheet(onDismissRequest = { if (!busy) close() }, sheetState = sheet) {
         Column(

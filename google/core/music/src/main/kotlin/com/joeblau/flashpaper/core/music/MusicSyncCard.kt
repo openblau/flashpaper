@@ -1,6 +1,5 @@
 package com.joeblau.flashpaper.core.music
 
-import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
@@ -35,7 +34,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.MusicNote
@@ -234,7 +232,6 @@ fun MusicCardPanel(
     onTogglePlayPause: () -> Unit,
     onRewindFiveSeconds: () -> Unit,
     onSeekTo: (Long) -> Unit,
-    onPasteSongLink: (String) -> Unit,
     onUseNowPlaying: () -> Unit,
     onConnectSpotify: () -> Unit,
     onOpenProviderApp: () -> Unit,
@@ -260,7 +257,6 @@ fun MusicCardPanel(
                 onTogglePlayPause = onTogglePlayPause,
                 onRewindFiveSeconds = onRewindFiveSeconds,
                 onSeekTo = onSeekTo,
-                onPasteSongLink = onPasteSongLink,
                 onUseNowPlaying = onUseNowPlaying,
                 onConnectSpotify = onConnectSpotify,
                 onOpenProviderApp = onOpenProviderApp,
@@ -279,7 +275,7 @@ fun MusicCardPanel(
 /**
  * Shared Music Sync Card UI mirroring Apple's `MusicSyncCard` / `MusicPlaybackView` / `SpotifyMusicView`.
  * Features frosted artwork backdrop, provider diagonal gradient, 220ms sync dimming (respecting
- * Reduce Motion), 5-second rewind, interactive timeline scrubber, and explicit-only clipboard paste.
+ * Reduce Motion), 5-second rewind and interactive timeline scrubber.
  */
 @Composable
 fun MusicSyncCard(
@@ -288,7 +284,6 @@ fun MusicSyncCard(
     onTogglePlayPause: () -> Unit,
     onRewindFiveSeconds: () -> Unit,
     onSeekTo: (Long) -> Unit,
-    onPasteSongLink: (String) -> Unit,
     onUseNowPlaying: () -> Unit,
     onConnectSpotify: () -> Unit,
     onOpenProviderApp: () -> Unit,
@@ -462,44 +457,18 @@ fun MusicSyncCard(
                                 },
                             )
                         }
-                        if (uiState.isPinnedLink || (isSpotify && playback.spotifyConnected) ||
+                        if ((isSpotify && playback.spotifyConnected) ||
                             (!isSpotify && uiState.hasActiveLiveSession)
                         ) {
                             DropdownMenuItem(
-                                text = {
-                                    Text(if (uiState.isPinnedLink) "Use Now Playing" else "Refresh Now Playing")
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = if (uiState.isPinnedLink) {
-                                            Icons.Rounded.GraphicEq
-                                        } else {
-                                            Icons.Rounded.Refresh
-                                        },
-                                        contentDescription = null,
-                                    )
-                                },
+                                text = { Text("Refresh Now Playing") },
+                                leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
                                 onClick = {
                                     optionsMenuExpanded = false
                                     onUseNowPlaying()
                                 },
                             )
                         }
-                        // Read clipboard ONLY when the user explicitly selects Paste Song Link.
-                        DropdownMenuItem(
-                            text = { Text("Paste Song Link") },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentPaste,
-                                    contentDescription = null,
-                                )
-                            },
-                            onClick = {
-                                optionsMenuExpanded = false
-                                val clipboardText = readClipboardTextExplicitly(context)
-                                onPasteSongLink(clipboardText.orEmpty())
-                            },
-                        )
                         if (isSpotify && !playback.spotifyConnected && uiState.isSpotifyConfigured) {
                             DropdownMenuItem(
                                 text = { Text("Connect Spotify") },
@@ -616,7 +585,7 @@ fun MusicSyncCard(
                         uiState.errorMessage != null -> uiState.errorMessage
                         showConnectPrompt -> "Connect to see and control your current song."
                         isSpotify -> "Start a song in Spotify to see it here."
-                        uiState.needsNotificationAccess -> "Enable Music Access or paste a song link."
+                        uiState.needsNotificationAccess -> "Enable Music Access to see Now Playing."
                         else -> "Start a song in YouTube Music to sync"
                     }
 
@@ -1225,14 +1194,4 @@ private fun rememberReduceMotionEnabled(context: Context): Boolean = remember(co
             1f,
         ) == 0f
     }.getOrDefault(false)
-}
-
-private fun readClipboardTextExplicitly(context: Context): String? {
-    val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return null
-    val clip = clipboard.primaryClip ?: return null
-    if (clip.itemCount <= 0) return null
-    val item = clip.getItemAt(0) ?: return null
-    return item.uri?.toString()
-        ?: item.text?.toString()
-        ?: item.coerceToText(context)?.toString()
 }

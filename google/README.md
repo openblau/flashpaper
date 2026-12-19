@@ -87,7 +87,7 @@ flowchart TD
 | `:core:metadata` | `FlashpaperMetadataCodec` (EXIF/QuickTime/MP4 custom tags, `v1/<row>/<col>` weather cell, lossless `stripLegacyPhotoMusic`) and `GroupIconCodec`. |
 | `:core:fx` | `BurnShaderSource` (AGSL `RuntimeShader` on API 33+, OpenGL ES 3.0 instanced 156-ember renderer on API 29–32, Canvas fallback), `FlashpaperLaunchBurnOverlay`, `FlashpaperCardDissolve`, and 9-stem 3D binaural `FlashpaperLaunchAudioEngine`. |
 | `:core:sensors` | `MotionSensor` (Activity Recognition + 3s dip hold), `LocationSensor` (`FusedLocationProviderClient` + `Geocoder`), `WeatherGridCell` (~11 km), `GoogleWeatherClient`, and `GroupCapturePreferencesStore`. |
-| `:core:music` | `YouTubeMusicController` (`FlashpaperMusicNotificationListenerService` + `MediaSessionManager` + YouTube oEmbed), `SpotifyAuthAndApiClient` (PKCE + Keystore AES-256-GCM + `SpotifyAppRemoteBridge` + Web API + oEmbed), and `MusicProviderCoordinator`. |
+| `:core:music` | `YouTubeMusicController` (`FlashpaperMusicNotificationListenerService` + `MediaSessionManager`), `SpotifyAuthAndApiClient` (PKCE + Keystore AES-256-GCM + `SpotifyAppRemoteBridge` + Web API), and `MusicProviderCoordinator`. |
 | `:core:camera` | `FlashCameraController` (CameraX + Camera2 focal-length presets, 1080p 9:16 5 Mbps persistent video recording with mid-recording flip, 10s cap, zero LED flash, continuous AF/AE), `ZoomMath`, `RecordingMeterBar`, and `MediaOverlayCompositor`. |
 | `:core:editor` | Non-focusing `DrawingCanvasView` (Pen, Marker, Highlighter, Eraser, 10 light-mode swatches, undo/redo), `TextOverlayCanvas` (44sp / 36sp ExtraBold, drag/pinch/rotate, suppressed copy/paste toolbar), and `CameraEditorBar`. |
 | `:core:pairing` | `ProximityPairingCoordinator` (Google Nearby Connections UKEY2 + Jetpack UWB ranging), `FlashpaperNfcHceService` (ISO 7816-4 AID `F0464C4153485041504552`), and ZXing QR fallback. |
@@ -119,7 +119,7 @@ flowchart TD
 | Key Storage | Keychain (`kSecAttrAccessibleAfterFirstUnlock`) | Android Keystore AES-256-GCM master key (StrongBox → TEE) + private wrapped prefs (excluded from Auto Backup) |
 | Sensors & Weather | CoreMotion + CoreLocation + WeatherKit | Activity Recognition API + `FusedLocationProviderClient` + direct Google Maps Platform Weather API (Android-restricted API key, `v1/<row>/<col>`) |
 | Maps | MapKit (15-level zoom, 3D pitch, privacy mosaic) | Google Maps Compose (15-level zoom `3.0f..20.0f`, `0°..67.5°` 3D glass tilt slider, `PrivacyMosaicView`) |
-| Music Sync | MusicKit (Apple Music) + Spotify iOS SDK / PKCE | YouTube Music (`NotificationListenerService` + `MediaSessionManager` + oEmbed) + Spotify PKCE / App Remote / Web API / oEmbed |
+| Music Sync | MusicKit (Apple Music) + Spotify iOS SDK / PKCE | YouTube Music (`NotificationListenerService` + `MediaSessionManager`) + Spotify PKCE / App Remote / Web API |
 | Tap to Pair | Nearby Connections with Share Group and Join Group. | Nearby Connections with the same group invitation protocol. |
 | Messaging Extension | iMessage App Extension (`FlashpaperMessages.appex`) | Zero-auth `FlashMessagesActivity` (`ACTION_GET_CONTENT`/`PICK`, `ACTION_SEND`, App Links, `FlashMessagesFileProvider`) |
 | Access | Free | Free |
@@ -208,11 +208,11 @@ cd google
 
 ### Personal storage and nearby pairing
 
-Private groups, their icon images, profile images and private key backups live in the signed-in user’s hidden Drive app-data folder. A paired-phone invitation keeps the group private. Creating an Android invite link publishes the group name, icon settings, owner, membership and invite metadata to Firestore. Each member’s Google delivery address is accessible to the group. Older accounts can still read legacy Firebase records. No existing cloud files are deleted during setup.
+Private groups, their icon images, profile images and private key backups live in the signed-in user’s hidden Drive app-data folder. Choose **Invite Link** to create a single-use invitation for iPhone or Android. The group stays private. Older Android groups can still use their existing Firestore memberships and Google delivery addresses. No existing cloud files are deleted during setup.
 
 Encrypted messages go into the sender’s My Drive. The sender grants reader access to the intended Google accounts. The app suppresses Drive notification emails. Firebase carries public keys, delivery references, signed headers, receipts and push notifications. A failed permission grant triggers cleanup before the app publishes a message. New uploads require Drive authorization.
 
-In **My Groups**, open the group and choose **Tap to Pair Nearby**. The recipient selects **Join Group** in Tap to Pair. Verify the code on both phones. The invitation appears directly in **My Groups** and the confirmed group becomes a camera destination. To invite someone you’ve paired with before, open the group and choose **Invite a Paired Phone**. Use the menu beside a member to remove them from that group. [Paired groups](docs/paired-notifications.md) use a live encrypted relay for photos and videos. Android group links and iCloud sharing keep their original delivery paths.
+In **My Groups**, open the group and choose **Tap to Pair Nearby**. The recipient selects **Join Group** in Tap to Pair. Verify the code on both phones. The invitation appears directly in **My Groups** and the confirmed group becomes a camera destination. To invite someone you’ve paired with before, open the group and choose **Invite a Paired Phone**. Use the menu beside a member to remove them from that group. [Paired groups](docs/paired-notifications.md) use a live encrypted relay for photos and videos. Existing memberships from earlier Android and iCloud links keep their original delivery paths.
 
 ### Shared Group Video Delivery (`VideoEnvelope` v1)
 
@@ -225,8 +225,8 @@ In **My Groups**, open the group and choose **Tap to Pair Nearby**. The recipien
 - To include audio in the next video, choose **Music → … → Add Audio File**. Select an unprotected file you have permission to share, choose the start time and preview it. Media3 mixes it with the microphone before the video is sent or saved. This works with headphones. The file replaces the provider link for that recording, and its location stays on the phone.
 
 - Choose **Automatic**, **YouTube Music**, or **Spotify** in **Menu → Music**.
-- **YouTube Music**: Uses the privacy-scoped `FlashpaperMusicNotificationListenerService` solely to obtain `MediaSessionManager.getActiveSessions` access for Now Playing metadata and `TransportControls` (5s rewind, seek, play/pause), plus public YouTube oEmbed (`https://www.youtube.com/oembed`) for pasted links. Flashpaper never reads or logs notification content from any app.
-- **Spotify**: Uses OAuth 2.0 Authorization Code with PKCE (`S256`) over Chrome Custom Tabs returning to `com.joeblau.flashpaper.spotify://callback`, requesting `user-read-playback-state user-modify-playback-state app-remote-control`. Refresh tokens are AES-256-GCM encrypted in Android Keystore (`KeystoreSpotifyTokenStore`). Connects locally via `SpotifyAppRemoteBridge`, falls back to Spotify Web API, and supports unauthenticated pasted-link previews via Spotify oEmbed (`https://open.spotify.com/oembed`).
+- **YouTube Music**: Uses the privacy-scoped `FlashpaperMusicNotificationListenerService` solely to obtain `MediaSessionManager.getActiveSessions` access for Now Playing metadata and `TransportControls` (5s rewind, seek, play/pause). When Music Sync is on, holding a group tile resumes the selected paused track if it still matches the current session. Flashpaper never reads or logs notification content from any app.
+- **Spotify**: Uses OAuth 2.0 Authorization Code with PKCE (`S256`) over Chrome Custom Tabs returning to `com.joeblau.flashpaper.spotify://callback`, requesting `user-read-playback-state user-modify-playback-state app-remote-control`. Refresh tokens are AES-256-GCM encrypted in Android Keystore (`KeystoreSpotifyTokenStore`). Connects locally via `SpotifyAppRemoteBridge` and falls back to the Spotify Web API.
 - Flashpaper never embeds a Spotify or YouTube Music audio stream in video files, pauses only previews it initiated when recording stops, and strips/omits music metadata from photos.
 
 ---

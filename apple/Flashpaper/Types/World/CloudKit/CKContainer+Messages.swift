@@ -347,7 +347,8 @@ extension CKContainer {
         let start = ContinuousClock.now
         defer { AppLogger.cloudKit.info("Recipient lookup took \(String(describing: start.duration(to: .now)), privacy: .public)") }
         let groupName = (group[GroupKey.name] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Group"
-        if group.recordType == "PhoneGroup" {
+        // A private group can have phone members without a CloudKit share.
+        if group.recordType == "PhoneGroup" || (group.isOwnedByCurrentUser && group.share == nil) {
             return .success(MessageRecipients(group: group, groupName: groupName, scope: .private, expectedCount: 0, publicKeys: []))
         }
         guard let shareRecordID = group.share?.recordID else {

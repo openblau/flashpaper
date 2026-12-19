@@ -214,9 +214,6 @@ class CloudGroupRepository(
             val renderedPng = iconPngBytes ?: GroupIconCodec.renderGroupIconPng(iconSpec)
             val iconUrl = saveGroupIcon(groupId = groupId, pngBytes = renderedPng)
 
-            // A personal group has no Firestore record until the owner asks for an invitation.
-            val shareUrl = if (useFirebase()) null else InviteLinkParser.buildInviteUrl(generateSecureInviteToken())
-
             val ownerMember = GroupMember(
                 uid = user.uid,
                 displayName = user.displayName,
@@ -234,13 +231,11 @@ class CloudGroupRepository(
                 iconUrl = iconUrl,
                 iconSpec = iconSpec,
                 members = listOf(ownerMember),
-                shareUrl = shareUrl,
                 createdAtEpochMs = now,
                 updatedAtEpochMs = now,
             )
 
             if (useFirebase()) savePersonalGroup(created)
-            registerLocalInvite(created)
             val updatedList = deduplicatedSortedGroups(_groups.value + created)
             persistLocalGroups(user.uid, updatedList)
             _groups.value = updatedList

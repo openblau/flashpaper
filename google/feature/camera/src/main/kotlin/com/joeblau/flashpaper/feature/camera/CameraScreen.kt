@@ -467,7 +467,6 @@ fun CameraScreen(
                             onTogglePlayPause = viewModel::toggleMusicPlayPause,
                             onRewindFiveSeconds = viewModel::rewindMusicFiveSeconds,
                             onSeekTo = viewModel::seekMusicTo,
-                            onPasteSongLink = viewModel::pasteMusicLink,
                             onUseNowPlaying = viewModel::useMusicNowPlaying,
                             onConnectSpotify = { onConnectSpotify?.invoke() },
                             onOpenProviderApp = {
