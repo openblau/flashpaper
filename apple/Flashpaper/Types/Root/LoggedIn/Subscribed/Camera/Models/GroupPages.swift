@@ -21,7 +21,7 @@ final class GroupPages {
 
     private func identity(_ record: CKRecord) -> [String] {
         let id = record.recordID
-        return [id.zoneID.ownerName, id.zoneID.zoneName, id.recordName]
+        return [id.zoneID.ownerName, id.zoneID.zoneName, id.recordName, record.isOwnedByCurrentUser ? "private" : "shared"]
     }
 
     func save(_ records: [CKRecord], account: String) {
@@ -34,7 +34,11 @@ final class GroupPages {
             return records
         }
         var remaining = Dictionary(uniqueKeysWithValues: records.map { (identity($0), $0) })
-        var ordered = ids.compactMap { remaining.removeValue(forKey: $0) }
+        var ordered = ids.compactMap { saved in
+            remaining.removeValue(forKey: saved)
+                ?? remaining.removeValue(forKey: saved + ["private"])
+                ?? remaining.removeValue(forKey: saved + ["shared"])
+        }
         // Append new groups in the existing creation order. A partial fetch
         // must never erase the saved positions of temporarily missing groups.
         ordered += records.filter { remaining[identity($0)] != nil }

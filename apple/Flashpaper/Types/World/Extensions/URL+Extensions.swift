@@ -21,17 +21,41 @@ nonisolated extension URL {
 
     // MARK: - Inbox
 
-    static func randomInboxSaveURL(fileExtension: FileExtension, date: Date = Date()) -> URL {
-        ensureDirectoryExists(inboxURL)
-        return inboxURL
+    static func randomInboxSaveURL(fileExtension: FileExtension, date: Date = Date(),
+                                   account: String? = AccountScope.current()?.recordName) -> URL {
+        let destination = inboxURL(account: account)
+        ensureDirectoryExists(destination)
+        return destination
             .appendingPathComponent(sortableTimestampUUID(for: date))
             .appendingPathExtension(fileExtension.rawValue)
     }
 
     static var inboxURL: URL {
+        inboxURL(account: AccountScope.current()?.recordName)
+    }
+
+    static func inboxURL(account: String?) -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("inbox", isDirectory: true)
+        return inboxURL(base: base, account: account)
+    }
+
+    static func inboxURL(base: URL, account: String?) -> URL {
+        guard let scope = AccountScope(recordName: account) else {
+            return base.appendingPathComponent("unauthenticated/inbox", isDirectory: true)
+        }
+        return base
+            .appendingPathComponent("accounts/\(scope.identifier)/inbox", isDirectory: true)
+    }
+
+    static func migrateLegacyInbox(base: URL, account: String, fileManager: FileManager = .default) throws {
+        guard AccountScope(recordName: account) != nil else { return }
+        let legacy = base.appendingPathComponent("inbox", isDirectory: true)
+        let destination = inboxURL(base: base, account: account)
+        guard fileManager.fileExists(atPath: legacy.path),
+              !fileManager.fileExists(atPath: destination.path) else { return }
+        try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fileManager.moveItem(at: legacy, to: destination)
     }
 
     // MARK: - Encrypted Outbox

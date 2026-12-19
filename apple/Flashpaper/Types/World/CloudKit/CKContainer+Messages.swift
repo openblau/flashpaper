@@ -8,6 +8,42 @@ import os
 import UIKit
 import UserNotifications
 
+nonisolated struct ScopedCloudKitRecordID: Hashable, Sendable {
+    let scope: CKDatabase.Scope
+    let recordID: CKRecord.ID
+
+    init(scope: CKDatabase.Scope, recordID: CKRecord.ID) {
+        self.scope = scope
+        self.recordID = recordID
+    }
+
+    init(record: CKRecord) {
+        scope = record.isOwnedByCurrentUser ? .private : .shared
+        recordID = record.recordID
+    }
+}
+
+nonisolated enum MessageCryptoPolicy {
+    static func aad(recipientCryptoVersion: Int, scope: CKDatabase.Scope,
+                    groupRecordName: String, recipientRecordName: String) -> Data {
+        guard recipientCryptoVersion >= CKContainer.currentCryptoProtocolVersion else { return Data() }
+        return CKContainer.messageContextAAD(
+            groupRecordName: scope == .public ? nil : groupRecordName,
+            recipientRecordName: recipientRecordName
+        )
+    }
+
+    static func allowsLegacyUnbound(senderCryptoVersion: Int, usedPreviousSigning: Bool) -> Bool {
+        senderCryptoVersion < CKContainer.currentCryptoProtocolVersion || usedPreviousSigning
+    }
+
+    static func hasValidParent(_ message: CKRecord, group: CKRecord, scope: CKDatabase.Scope) -> Bool {
+        guard scope == .private || scope == .shared,
+              scope == (group.isOwnedByCurrentUser ? CKDatabase.Scope.private : CKDatabase.Scope.shared) else { return false }
+        return message.recordID.zoneID == group.recordID.zoneID && message.parent?.recordID == group.recordID
+    }
+}
+
 nonisolated struct MessageRecipients: Sendable {
     let group: CKRecord
     let groupName: String
@@ -169,8 +205,12 @@ nonisolated struct ProcessedMessageStore: Sendable {
     private static let maxStoredIDs = 500
     private let key: String
 
-    init(key: String = Constant.processedMessageRecordNames) {
+    init(key: String) {
         self.key = key
+    }
+
+    init(account: String?) {
+        key = AccountScope.key(Constant.processedMessageRecordNames, account: account)
     }
 
     func recordNames(defaults: UserDefaults = .standard) -> Set<String> {
@@ -355,8 +395,12 @@ final class InboxRefreshCoordinator {
 
 extension CKContainer {
     private static let inboxRefresh = InboxRefreshCoordinator()
-    private static let privateDBSubscriptionID = "flashpaper-private-db-changes"
-    private static let sharedDBSubscriptionID = "flashpaper-shared-db-changes"
+    static let privateDBSubscriptionID = "flashpaper-private-db-changes"
+    static let sharedDBSubscriptionID = "flashpaper-shared-db-changes"
+
+    nonisolated static func subscriptionIsRequired(_ id: String, existing: Set<String>) -> Bool {
+        !existing.contains(id)
+    }
 
     /// Resolve fresh membership and keys for this capture while the movie is being finalized.
     func resolveRecipients(for group: CKRecord) async -> Result<MessageRecipients, Error> {
@@ -483,7 +527,11 @@ extension CKContainer {
             }
 
             if savedCount == batch.records.count {
-                if !UserDefaults.standard.bool(forKey: Constant.databaseSubscriptionsCached) {
+                let subscriptionFlag = AccountScope.key(
+                    Constant.databaseSubscriptionsCached,
+                    account: AccountScope.current()?.recordName
+                )
+                if !UserDefaults.standard.bool(forKey: subscriptionFlag) {
                     Task(priority: .utility) { await self.subscribeToInbox() }
                 }
                 return .sent(count: savedCount + phoneCount, groupName: batch.groupName)
@@ -535,8 +583,8 @@ extension CKContainer {
     }
 
     @concurrent
-    private func loadAuthorizedGroupMembers(currentUserID: CKRecord.ID) async -> (byGroup: [String: Set<String>], allMembers: Set<String>) {
-        var byGroup = [String: Set<String>]()
+    private func loadAuthorizedGroupMembers(currentUserID: CKRecord.ID) async -> (byGroup: [ScopedCloudKitRecordID: Set<String>], allMembers: Set<String>) {
+        var byGroup = [ScopedCloudKitRecordID: Set<String>]()
         var allMembers = Set<String>()
         var groups = await MainActor.run { Current.cloudKitGroupsSubject.value }
         if groups == nil || groups?.isEmpty == true {
@@ -565,7 +613,7 @@ extension CKContainer {
                 }
             }
             if !members.isEmpty {
-                byGroup[group.recordID.recordName] = members
+                byGroup[ScopedCloudKitRecordID(record: group)] = members
             }
         }
         return (byGroup, allMembers)
@@ -615,7 +663,18 @@ extension CKContainer {
         let saved = processed.contains(id)
         let keys = await localDecryptionKeys()
         guard !keys.isEmpty else { throw CloudKitSyncError.missingEncryptionKey }
-        let (receipt, outputURL) = try envelope.receive(for: recipient, using: keys, processed: processed)
+        guard recipient == AccountScope.current()?.recordName else { throw CloudKitSyncError.remoteIdentityChanged }
+        let destination = URL.randomInboxSaveURL(
+            fileExtension: .mov,
+            date: record.creationDate ?? Date(),
+            account: recipient
+        )
+        let (receipt, outputURL) = try envelope.receive(
+            for: recipient,
+            using: keys,
+            processed: processed,
+            destination: destination
+        )
         let title: String? = if saved {
             nil
         } else if let outputURL {
@@ -659,12 +718,12 @@ extension CKContainer {
             groupRecordName: message.parent?.recordID.recordName,
             recipientRecordName: recipientRecordName
         )
-        // Allow v1 unbound fallback for senders on older apps, in-flight messages signed by their
-        // previous grace key, or messages encrypted to our pre-upgrade record during our grace window.
+        // Only an older sender or its advertised grace key can select the unbound wire format.
         let isPreviousKey = sender.previousSigning?.rawRepresentation == matchedSigner.rawRepresentation
-        let allowLegacyUnbound = sender.cryptoVersion < Self.currentCryptoProtocolVersion
-            || isPreviousKey
-            || isWithinRollingUpgradeGrace
+        let allowLegacyUnbound = MessageCryptoPolicy.allowsLegacyUnbound(
+            senderCryptoVersion: sender.cryptoVersion,
+            usedPreviousSigning: isPreviousKey
+        )
 
         guard let output = await decrypt(
             sealed: sealedMessage,
@@ -687,14 +746,14 @@ extension CKContainer {
             let currentUserID = try await resolveUserRecordID()
             let myRecordName = currentUserID.recordName
 
-            let processedStore = ProcessedMessageStore()
+            let processedStore = ProcessedMessageStore(account: myRecordName)
             let processed = processedStore.recordNames()
             async let owned = inboxMessages(in: privateCloudDatabase, zoneID: sharedZoneID, for: myRecordName, processed: processed)
             async let joined = sharedInboxMessages(for: myRecordName, processed: processed)
             async let legacy = legacyInboxMessages(for: currentUserID)
 
             var candidates: [(record: CKRecord, scope: CKDatabase.Scope)] = []
-            var seen = Set<CKRecord.ID>()
+            var seen = Set<ScopedCloudKitRecordID>()
             var idsToDeleteByScope: [CKDatabase.Scope: [CKRecord.ID]] = [:]
             var receipts: [CKDatabase.Scope: [CKRecord]] = [:]
             let sources: [(CKDatabase.Scope, InboxScan)] = await [
@@ -702,20 +761,25 @@ extension CKContainer {
             ]
             for (scope, scan) in sources {
                 idsToDeleteByScope[scope] = scan.completedVideos
-                for record in scan.messages where seen.insert(record.recordID).inserted {
+                for record in scan.messages where seen.insert(ScopedCloudKitRecordID(scope: scope, recordID: record.recordID)).inserted {
                     candidates.append((record, scope))
                 }
             }
+            guard myRecordName == AccountScope.current()?.recordName else { return .noData }
             var newlyProcessedRecordNames = [String]()
             var deliveredTaps = [DeliveredTapNotification]()
 
             let authorized = await loadAuthorizedGroupMembers(currentUserID: currentUserID)
-            let groupNamesByID: [String: String] = Dictionary(
-                uniqueKeysWithValues: (Current.cloudKitGroupsSubject.value ?? []).compactMap { group in
-                    guard let name = group[GroupKey.name] as? String, !name.isEmpty else { return nil }
-                    return (group.recordID.recordName, name)
+            let groups = Current.cloudKitGroupsSubject.value ?? []
+            var groupsByID = [ScopedCloudKitRecordID: CKRecord]()
+            var groupNamesByID = [ScopedCloudKitRecordID: String]()
+            for group in groups {
+                let id = ScopedCloudKitRecordID(record: group)
+                groupsByID[id] = group
+                if let name = group[GroupKey.name] as? String, !name.isEmpty {
+                    groupNamesByID[id] = name
                 }
-            )
+            }
             let candidateSenders = Set(candidates.compactMap { $0.record.creatorUserRecordID?.recordName })
             let verifiedSenders = await fetchAuthoritativeSenders(for: candidateSenders, currentUserID: currentUserID)
 
@@ -725,13 +789,22 @@ extension CKContainer {
                     AppLogger.cloudKit.error("Ignoring incoming record with unverified sender signing key")
                     continue
                 }
-                let isAuthorizedSender: Bool = if scope == .public {
-                    authorized.allMembers.contains(senderName)
-                } else if let groupName = message.parent?.recordID.recordName,
-                          let members = authorized.byGroup[groupName] {
-                    members.contains(senderName)
+                let deliveryGroupID = ScopedCloudKitRecordID(
+                    scope: scope,
+                    recordID: message.parent?.recordID ?? message.recordID
+                )
+                let isAuthorizedSender: Bool
+                if scope == .public {
+                    isAuthorizedSender = authorized.allMembers.contains(senderName)
                 } else {
-                    authorized.allMembers.contains(senderName)
+                    let parentID = deliveryGroupID
+                    guard let group = groupsByID[parentID],
+                          MessageCryptoPolicy.hasValidParent(message, group: group, scope: scope),
+                          let members = authorized.byGroup[parentID] else {
+                        AppLogger.cloudKit.error("Ignoring nonpublic record without a verified group parent")
+                        continue
+                    }
+                    isAuthorizedSender = members.contains(senderName)
                 }
                 guard isAuthorizedSender else {
                     AppLogger.cloudKit.error("Ignoring incoming record from non-member sender")
@@ -751,7 +824,7 @@ extension CKContainer {
                                     tapID: tapID,
                                     title: title,
                                     groupID: groupID,
-                                    groupName: groupID.flatMap { groupNamesByID[$0] }
+                                    groupName: groupID == nil ? nil : groupNamesByID[deliveryGroupID]
                                 )
                             )
                         }
@@ -776,7 +849,7 @@ extension CKContainer {
                             tapID: received.outputURL.lastPathComponent,
                             title: received.title,
                             groupID: groupID,
-                            groupName: groupID.flatMap { groupNamesByID[$0] }
+                            groupName: groupID == nil ? nil : groupNamesByID[deliveryGroupID]
                         )
                     )
                     idsToDeleteByScope[scope, default: []].append(message.recordID)
@@ -785,6 +858,7 @@ extension CKContainer {
             }
 
             processedStore.markProcessed(newlyProcessedRecordNames)
+            guard myRecordName == AccountScope.current()?.recordName else { return .noData }
 
             // Make newly decrypted taps available to an open viewer and reconcile badges/notifications
             // BEFORE server ack/delete round trips and before iOS can suspend the background wakeup.
@@ -909,11 +983,11 @@ extension CKContainer {
 
         var scannedCount = 0
         var idsToDeleteByScope: [CKDatabase.Scope: [CKRecord.ID]] = [:]
-        var seenRecordNames = Set<String>()
+        var seenRecords = Set<ScopedCloudKitRecordID>()
 
         func collect(_ records: [CKRecord], scope: CKDatabase.Scope) {
             for record in records {
-                guard seenRecordNames.insert(record.recordID.recordName).inserted else { continue }
+                guard seenRecords.insert(ScopedCloudKitRecordID(scope: scope, recordID: record.recordID)).inserted else { continue }
                 scannedCount += 1
                 if MessageRoutingHelper.shouldFlush(
                     record: record,
@@ -973,6 +1047,7 @@ extension CKContainer {
             AppLogger.cloudKit.notice("Skipping public DB fallback during flush: \(error.localizedDescription, privacy: .public)")
         }
 
+        guard myRecordName == AccountScope.current()?.recordName else { throw CloudKitSyncError.remoteIdentityChanged }
         let matchedCount = idsToDeleteByScope.values.reduce(0) { $0 + $1.count }
         guard matchedCount > 0 else {
             return MessageFlushReport(scannedCount: scannedCount, matchedCount: 0, deletedCount: 0, failedCount: 0)
@@ -1059,31 +1134,50 @@ extension CKContainer {
         }
     }
 
-    /// Subscribes to both Private and Shared CloudKit database changes via `CKDatabaseSubscription`
-    /// (requires zero CloudKit Console queryable indexes and delivers instant push wakeups).
+    /// Reconciles both required subscriptions with CloudKit. Local flags are only diagnostics;
+    /// a restored device, deleted subscription or stale flag cannot suppress the server check.
     func subscribeToInbox(forceRefresh: Bool = false) async {
+        let defaults = UserDefaults.standard
+        var cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: AccountScope.current()?.recordName)
         do {
             let status = try await accountStatus()
             guard status == .available else { return }
+            let account = try await resolveUserRecordID().recordName
+            cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: account)
 
-            if !forceRefresh && UserDefaults.standard.bool(forKey: Constant.databaseSubscriptionsCached) {
-                return
+            let privateExisting = Set(try await privateCloudDatabase.allSubscriptions().map(\.subscriptionID))
+            let sharedExisting = Set(try await sharedCloudDatabase.allSubscriptions().map(\.subscriptionID))
+            let needsPrivate = forceRefresh || Self.subscriptionIsRequired(Self.privateDBSubscriptionID, existing: privateExisting)
+            let needsShared = forceRefresh || Self.subscriptionIsRequired(Self.sharedDBSubscriptionID, existing: sharedExisting)
+
+            if needsPrivate {
+                let subscription = CKDatabaseSubscription(subscriptionID: Self.privateDBSubscriptionID)
+                let silentInfo = CKSubscription.NotificationInfo()
+                silentInfo.shouldSendContentAvailable = true
+                subscription.notificationInfo = silentInfo
+                let result = try await privateCloudDatabase.modifySubscriptions(saving: [subscription], deleting: [])
+                guard let saved = result.saveResults[subscription.subscriptionID] else { throw CKError(.unknownItem) }
+                _ = try saved.get()
+            }
+            if needsShared {
+                let subscription = CKDatabaseSubscription(subscriptionID: Self.sharedDBSubscriptionID)
+                let silentInfo = CKSubscription.NotificationInfo()
+                silentInfo.shouldSendContentAvailable = true
+                subscription.notificationInfo = silentInfo
+                let result = try await sharedCloudDatabase.modifySubscriptions(saving: [subscription], deleting: [])
+                guard let saved = result.saveResults[subscription.subscriptionID] else { throw CKError(.unknownItem) }
+                _ = try saved.get()
             }
 
-            let silentInfo = CKSubscription.NotificationInfo()
-            silentInfo.shouldSendContentAvailable = true
-
-            let privateSub = CKDatabaseSubscription(subscriptionID: Self.privateDBSubscriptionID)
-            privateSub.notificationInfo = silentInfo
-
-            let sharedSub = CKDatabaseSubscription(subscriptionID: Self.sharedDBSubscriptionID)
-            sharedSub.notificationInfo = silentInfo
-
-            _ = try await privateCloudDatabase.modifySubscriptions(saving: [privateSub], deleting: [])
-            _ = try await sharedCloudDatabase.modifySubscriptions(saving: [sharedSub], deleting: [])
-
-            UserDefaults.standard.set(true, forKey: Constant.databaseSubscriptionsCached)
+            let privateVerified = Set(try await privateCloudDatabase.allSubscriptions().map(\.subscriptionID))
+            let sharedVerified = Set(try await sharedCloudDatabase.allSubscriptions().map(\.subscriptionID))
+            guard !Self.subscriptionIsRequired(Self.privateDBSubscriptionID, existing: privateVerified),
+                  !Self.subscriptionIsRequired(Self.sharedDBSubscriptionID, existing: sharedVerified) else {
+                throw CKError(.unknownItem)
+            }
+            defaults.set(true, forKey: cacheKey)
         } catch {
+            defaults.removeObject(forKey: cacheKey)
             AppLogger.cloudKit.error("Failed subscribing to database changes: \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -1099,7 +1193,10 @@ extension CKContainer {
                 AppLogger.cloudKit.error("Failed removing subscriptions: \(error.localizedDescription, privacy: .public)")
             }
         }
+        let cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: AccountScope.current()?.recordName)
+        UserDefaults.standard.removeObject(forKey: cacheKey)
         UserDefaults.standard.removeObject(forKey: Constant.databaseSubscriptionsCached)
+        UserDefaults.standard.removeObject(forKey: AccountScope.key(Constant.messagePublicSubscriptionCached, account: AccountScope.current()?.recordName))
         UserDefaults.standard.removeObject(forKey: Constant.messagePublicSubscriptionCached)
     }
 
@@ -1186,12 +1283,14 @@ extension CKContainer {
         let start = ContinuousClock.now
         let group = recipients.group
         let targetScope = recipients.scope
-        let store = GenericPasswordStore()
-        var pvSigning: Curve25519.Signing.PrivateKey? = try? store.readKey(account: Constant.privateSigningKey)
+        guard let store = IdentityKeyStore.current() else { throw CloudKitSyncError.missingSigningKeys }
+        if store.hasPendingIdentityUpdate { await bootstrapKeys(reset: false) }
+        guard !store.hasPendingIdentityUpdate else { throw CloudKitSyncError.incompleteLocalIdentity }
+        var pvSigning: Curve25519.Signing.PrivateKey? = try store.readKey(Constant.privateSigningKey)
 
         if pvSigning == nil {
             await bootstrapKeys(reset: false)
-            pvSigning = try? store.readKey(account: Constant.privateSigningKey)
+            pvSigning = try store.readKey(Constant.privateSigningKey)
         }
 
         guard let signingPrivateKey = pvSigning else {
@@ -1221,11 +1320,12 @@ extension CKContainer {
         for (name, pkEncryption) in keys {
             let sealed = URL.sealedURL
             do {
-                let supportsAAD = (recipientVersions[name] ?? 1) >= Self.currentCryptoProtocolVersion
-                let aad = supportsAAD ? Self.messageContextAAD(
-                    groupRecordName: targetScope == .public ? nil : group.recordID.recordName,
+                let aad = MessageCryptoPolicy.aad(
+                    recipientCryptoVersion: recipientVersions[name] ?? 1,
+                    scope: targetScope,
+                    groupRecordName: group.recordID.recordName,
                     recipientRecordName: name
-                ) : Data()
+                )
                 let sealedMessage = try pki.encrypt(mediaData, to: pkEncryption, signedBy: signingPrivateKey,
                                                     authenticating: aad)
 

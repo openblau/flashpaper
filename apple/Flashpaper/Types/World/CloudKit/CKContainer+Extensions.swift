@@ -39,6 +39,10 @@ nonisolated enum CloudKitSyncError: Error, LocalizedError, Sendable {
     case missingSigningKeys
     case missingEncryptionKey
     case noRecipientsInGroup
+    case incompleteLocalIdentity
+    case identityPublicationMismatch
+    case invalidRecordOwnership
+    case remoteIdentityChanged
 
     var errorDescription: String? {
         switch self {
@@ -67,6 +71,14 @@ nonisolated enum CloudKitSyncError: Error, LocalizedError, Sendable {
             return "Local encryption key is unavailable."
         case .noRecipientsInGroup:
             return "There are no other participants in this group yet."
+        case .incompleteLocalIdentity:
+            return "The saved identity is incomplete. Keep the current keys and retry after unlocking this device."
+        case .identityPublicationMismatch:
+            return "iCloud did not preserve the identity update. The previous local keys are still active."
+        case .invalidRecordOwnership:
+            return "The CloudKit identity record belongs to a different account."
+        case .remoteIdentityChanged:
+            return "This account’s identity changed on another device. Review the change before rotating keys again."
         }
     }
 }

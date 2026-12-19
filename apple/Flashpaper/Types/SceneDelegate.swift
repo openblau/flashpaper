@@ -172,11 +172,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             return
         }
         Task {
+            _ = try? await CKContainer.flashpaper.ensureCurrentUser(refresh: true)
+            guard Current.cloudKitUserSubject.value != nil else { return }
             await CKContainer.flashpaper.bootstrapKeys()
             await CKContainer.flashpaper.fetchAllGroups()
-            if !UserDefaults.standard.bool(forKey: Constant.databaseSubscriptionsCached) {
-                await CKContainer.flashpaper.subscribeToInbox()
-            }
+            await CKContainer.flashpaper.subscribeToInbox()
             await CKContainer.flashpaper.fetchUnreadMessages(silent: true)
             await CKContainer.flashpaper.autoFlushExpiredMessagesIfEnabled()
         }

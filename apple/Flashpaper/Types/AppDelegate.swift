@@ -40,7 +40,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
         // Restore cached user account
         if let data = UserDefaults.standard.data(forKey: Constant.userAccount),
-           let record = try? CKRecord.unarchive(data: data) {
+           let record = try? CKRecord.unarchive(data: data),
+           let owner = record[UserAliasKey.creator] as? CKRecord.Reference,
+           owner.recordID.recordName == UserDefaults.standard.string(forKey: Constant.currentUserRecordName) {
             Current.cloudKitUserSubject.send(record)
         }
 
@@ -112,6 +114,12 @@ nonisolated extension ProcessInfo {
 
 extension AppDelegate: ViewBootstrappable {
     func configureStreams() {
+        NotificationCenter.default.publisher(for: .CKAccountChanged)
+            .sink { _ in
+                Task { await CKContainer.flashpaper.handleAccountChange() }
+            }
+            .store(in: &cancellables)
+
         Current.cloudKitUserSubject
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
