@@ -96,6 +96,7 @@ import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.MessageRepository
 import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.UserRepository
+import com.joeblau.flashpaper.core.model.profileAvatarCacheKey
 import com.joeblau.flashpaper.core.music.MusicProviderMeta
 import com.joeblau.flashpaper.core.music.ProviderBadgeIcon
 import kotlinx.coroutines.CancellationException
@@ -172,9 +173,6 @@ enum class AutoFlushPolicy(
         flushWindow = MessageFlushWindow.ONE_YEAR,
     ),
 }
-
-internal fun profileAvatarCacheKey(user: FlashUser): String =
-    "${user.uid}:${user.updatedAtEpochMs}:${user.localAvatarPath.orEmpty()}:${user.avatarUrl.orEmpty()}"
 
 /**
  * Pure invitation message builder mirroring `apple/Flashpaper/Types/World/CloudKit/GroupInvitation.swift`.
@@ -1529,7 +1527,7 @@ fun MenuScreen(
  *   right vertical stack with user display name + `"Edit profile or use your contact card"`.
  */
 @Composable
-private fun ProfileHeaderRow(
+internal fun ProfileHeaderRow(
     user: FlashUser?,
     displayName: String,
     onRowClick: () -> Unit,

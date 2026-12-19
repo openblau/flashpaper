@@ -83,8 +83,17 @@ class CloudUserRepository(
         val user = authRepository.currentUserOrNull()?.takeIf { it.uid == uid } ?: return@withContext
         if (authRepository.isDemoSession()) return@withContext
         val avatar = authRepository.drive.read(uid, "avatar")
+        applyRestoredPrivateAvatar(user, avatar)
+    }
+
+    /**
+     * Stores the private Drive avatar for [user]. New bytes always land at the same
+     * `avatars/<uid>.jpg` path, so the profile revision is bumped whenever they change: image
+     * caches keyed by path alone would otherwise keep showing the replaced photo.
+     */
+    internal suspend fun applyRestoredPrivateAvatar(user: FlashUser, avatar: ByteArray?) = withContext(ioDispatcher) {
         if (authRepository.currentUserOrNull() != user) return@withContext
-        val file = File(MediaStoragePaths.avatarsDirectory(rootDir), "$uid.jpg")
+        val file = File(MediaStoragePaths.avatarsDirectory(rootDir), "${user.uid}.jpg")
         if (avatar == null) {
             if (user.avatarUrl == null && user.localAvatarPath != null) {
                 if (file.exists() && !file.delete()) return@withContext
@@ -96,8 +105,19 @@ class CloudUserRepository(
             return@withContext
         }
         if (avatar.size > 32 * 1024) return@withContext
-        MediaStoragePaths.writeAtomically(file, avatar)
-        val updated = user.copy(localAvatarPath = file.absolutePath, avatarUrl = null)
+        val bytesUnchanged = file.isFile && runCatching { file.readBytes().contentEquals(avatar) }.getOrDefault(false)
+        if (!bytesUnchanged) {
+            MediaStoragePaths.writeAtomically(file, avatar)
+        }
+        val updated = user.copy(
+            localAvatarPath = file.absolutePath,
+            avatarUrl = null,
+            updatedAtEpochMs = if (bytesUnchanged) {
+                user.updatedAtEpochMs
+            } else {
+                maxOf(clockMs(), user.updatedAtEpochMs + 1)
+            },
+        )
         if (user != updated) {
             authRepository.updateCachedUser(updated, markProfileSetupComplete = false)
         }

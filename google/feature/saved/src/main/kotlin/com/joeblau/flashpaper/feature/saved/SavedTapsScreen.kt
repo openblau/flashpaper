@@ -100,7 +100,9 @@ fun SavedTapsRoute(
     val factory = remember(store, haptics) {
         SavedTapsViewModel.factory(store = store, haptics = haptics)
     }
-    val viewModel: SavedTapsViewModel = viewModel(factory = factory)
+    // Key the ViewModel to the account-scoped store so the list and the pager it opens always
+    // share one store, even if the store changes while this back-stack entry stays alive.
+    val viewModel: SavedTapsViewModel = viewModel(key = savedTapsViewModelKey(store), factory = factory)
 
     SavedTapsScreen(
         viewModel = viewModel,
@@ -116,6 +118,9 @@ fun SavedTapsRoute(
         onOpenPager = onOpenPager,
     )
 }
+
+internal fun savedTapsViewModelKey(store: SavedTapRepository): String =
+    "saved_taps_" + ((store as? SavedTapStore)?.directory?.absolutePath ?: System.identityHashCode(store).toString())
 
 /**
  * Saved Taps segmented gallery & Edit Mode screen mirroring

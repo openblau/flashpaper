@@ -46,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -456,10 +457,15 @@ fun SavedTapPagerScreen(
         return
     }
 
-    val pagerState = rememberPagerState(
-        initialPage = controller.safeInitialIndex,
-        pageCount = { controller.snapshot.size },
-    )
+    // rememberPagerState is saveable and ignores later initialPage values, so key it to the
+    // session: a new (items, initialIndex) request must open at its own page, never inherit the
+    // previous session's page while this screen stays composed (e.g. during an exit animation).
+    val pagerState = key(items, initialIndex) {
+        rememberPagerState(
+            initialPage = controller.safeInitialIndex,
+            pageCount = { controller.snapshot.size },
+        )
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     // Single shared ExoPlayer hoisted at pager level (eliminates 3 concurrent hardware MediaCodec

@@ -21,6 +21,7 @@ import com.joeblau.flashpaper.core.model.PkiRepository
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.model.SensorSetting
 import com.joeblau.flashpaper.core.model.UserRepository
+import com.joeblau.flashpaper.core.model.profileAvatarCacheKey
 import com.joeblau.flashpaper.core.music.InMemoryMusicPreferenceStore
 import com.joeblau.flashpaper.core.music.SpotifyError
 import com.joeblau.flashpaper.core.sensors.GroupCapturePreferences
