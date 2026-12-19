@@ -19,6 +19,7 @@ import com.joeblau.flashpaper.core.pairing.PhonePairingState
 import com.joeblau.flashpaper.core.pairing.ProximityPairingCoordinator
 import com.joeblau.flashpaper.core.pairing.UwbRangingEngine
 import com.joeblau.flashpaper.core.pairing.UwbRangingSessionHandle
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -159,10 +160,54 @@ class ProximityPairingViewModelTest {
         }
     }
 
+    @Test
+    fun phoneLinkJoinRetiresCoordinatorJoinAndDeduplicatesRepeatedReads() = runTest(dispatcher) {
+        val fixture = Fixture(ByteArray(32) { 1 })
+        try {
+            fixture.viewModel.updateNearbyAccess(true)
+            advanceUntilIdle()
+            val first = fixture.deviceFactory.devices.single()
+
+            // A legacy QR join is still exchanging when the phone link is read.
+            fixture.cloud.acceptGate = CompletableDeferred()
+            assertTrue(fixture.viewModel.acceptScannedInvite("https://flashpaper.app/invite/qr_synthetic"))
+            advanceUntilIdle()
+            assertEquals(PairingState.EXCHANGING, fixture.viewModel.pairingState.value.state)
+
+            fixture.push.joinGate = CompletableDeferred()
+            assertTrue(fixture.viewModel.acceptScannedInvite(SYNTHETIC_PHONE_LINK))
+            advanceUntilIdle()
+            assertEquals(1, first.stopCount)
+            assertEquals(PairingState.IDLE, fixture.viewModel.pairingState.value.state)
+            assertEquals(listOf(SYNTHETIC_PHONE_LINK), fixture.push.joinedLinks)
+            assertTrue(fixture.viewModel.phone.value is PhonePairingState.Exchanging)
+
+            // A second read while the first join is in flight must neither cancel nor repeat it.
+            assertTrue(fixture.viewModel.acceptScannedInvite(SYNTHETIC_PHONE_LINK))
+            advanceUntilIdle()
+            assertEquals(1, fixture.push.joinedLinks.size)
+            assertEquals(0, fixture.push.cancelledJoins)
+
+            fixture.push.joinGate?.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(PhonePairingState.Paired(fixture.push.linkMembership), fixture.viewModel.phone.value)
+
+            assertTrue(fixture.viewModel.acceptScannedInvite(SYNTHETIC_PHONE_LINK))
+            advanceUntilIdle()
+            assertEquals(1, fixture.push.joinedLinks.size)
+            assertEquals(PhonePairingState.Paired(fixture.push.linkMembership), fixture.viewModel.phone.value)
+            assertEquals(PairingState.IDLE, fixture.viewModel.pairingState.value.state)
+        } finally {
+            fixture.close()
+            advanceUntilIdle()
+        }
+    }
+
     private inner class Fixture(key: ByteArray) {
         val pki = FakePkiRepository(key)
         val cloud = FakePairingCloud()
         val deviceFactory = FakeDeviceFactory()
+        val push = FakePeerNotifications()
         private val groupRepository = FakeGroupRepository()
         val coordinator = ProximityPairingCoordinator(
             pairingCloudRepository = cloud,
@@ -176,7 +221,7 @@ class ProximityPairingViewModelTest {
             groupRepository = groupRepository,
             appContext = RuntimeEnvironment.getApplication(),
             pkiRepository = pki,
-            peerNotifications = FakePeerNotifications(),
+            peerNotifications = push,
             phoneSessionFactory = deviceFactory,
         )
 
@@ -195,12 +240,14 @@ class ProximityPairingViewModelTest {
 
     private class FakePairingCloud : PairingCloudRepository {
         var acceptCount = 0
+        var acceptGate: CompletableDeferred<Unit>? = null
         private val group = FlashGroup("grp-external", "", "host", isOwned = false)
         override suspend fun generateInviteUrl(groupId: String): Result<String> =
             Result.success("https://flashpaper.app/invite/$groupId")
 
         override suspend fun acceptTapToPairInvite(inviteUrl: String): Result<FlashGroup> {
             acceptCount += 1
+            acceptGate?.await()
             return Result.success(group)
         }
     }
@@ -248,7 +295,34 @@ class ProximityPairingViewModelTest {
 
     private class FakePeerNotifications : PeerNotifications {
         override val groupChanges: StateFlow<Long> = MutableStateFlow(0L)
-        override suspend fun memberships(): List<PhoneMembership> = emptyList()
+        val joinedLinks = mutableListOf<String>()
+        var cancelledJoins = 0
+        var joinGate: CompletableDeferred<Unit>? = null
+        val linkMembership = PhoneMembership(
+            "12345678-abcd-4000-8000-000000000003",
+            "Link Group",
+            "cGVlcg",
+            false,
+            10L,
+            PhoneMembership.State.JOINING,
+            viaLink = true,
+        )
+
+        override fun canonicalPhoneLink(text: String): String? = text.takeIf { it == SYNTHETIC_PHONE_LINK }
+
+        override suspend fun joinPhoneLink(text: String): PhoneMembership {
+            joinedLinks += text
+            try {
+                joinGate?.await()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                cancelledJoins += 1
+                throw cancelled
+            }
+            linkJoined = true
+            return linkMembership
+        }
+        private var linkJoined = false
+        override suspend fun memberships(): List<PhoneMembership> = listOfNotNull(linkMembership.takeIf { linkJoined })
         override suspend fun invitePhone(group: FlashGroup, peer: String) = Unit
         override suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray): NearbyPairingOffer =
             error("Unexpected offer")
@@ -265,6 +339,10 @@ class ProximityPairingViewModelTest {
         override suspend fun unpair(id: String) = Unit
         override suspend fun refresh() = Unit
         override suspend fun sendTap(peer: ByteArray) = Unit
+    }
+
+    private companion object {
+        const val SYNTHETIC_PHONE_LINK = "https://flashpaper.app/p/synthetic-link"
     }
 
     private class FakeGroupRepository : GroupRepository {

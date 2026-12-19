@@ -18,6 +18,7 @@ import com.joeblau.flashpaper.core.model.NearbyPairingOffer
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhonePairingIdentity
 import java.util.Base64
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -306,43 +307,57 @@ class PhonePairingSession internal constructor(
         if (peerKey != null) return fail()
         peerKey = key
         scope.launch {
-            val alreadyPaired = withContext(NonCancellable + ioDispatcher) {
-                val encoder = Base64.getEncoder()
-                val keyEntry = encoder.encodeToString(ownKey) + "." + encoder.encodeToString(key)
-                val exists = records.contains(keyEntry)
-                val stored = exists || records.put(keyEntry)
-                if (stored && !exists) newlyPersistedEntry = keyEntry
-                if (stored) exists else null
-            }
-            if (finished) {
+            try {
+                exchangeIdentity(id, key)
+            } catch (cancelled: CancellationException) {
+                // The owner's scope can be cancelled (and stop() can run) while the record write or the
+                // offer is in flight; withContext then throws on resume, so undo provisional state here.
                 rollbackPendingPair()
-                return@launch
+                withdrawPendingHostOffer()
+                throw cancelled
             }
-            val extra = if (discover) {
-                byteArrayOf()
-            } else {
-                val nearbyOffer = withContext(NonCancellable) {
-                    runCatching { offer(key) }.getOrNull()
-                } ?: return@launch fail()
-                pendingHostOffer = nearbyOffer.membership.takeIf {
-                    it.owned && it.state == PhoneMembership.State.INVITED
+        }
+    }
+
+    private suspend fun exchangeIdentity(id: String, key: ByteArray) {
+        val alreadyPaired = withContext(NonCancellable + ioDispatcher) {
+            val encoder = Base64.getEncoder()
+            val keyEntry = encoder.encodeToString(ownKey) + "." + encoder.encodeToString(key)
+            val exists = records.contains(keyEntry)
+            val stored = exists || records.put(keyEntry)
+            if (stored && !exists) newlyPersistedEntry = keyEntry
+            if (stored) exists else null
+        }
+        if (finished) {
+            rollbackPendingPair()
+            return
+        }
+        val extra = if (discover) {
+            byteArrayOf()
+        } else {
+            val nearbyOffer = withContext(NonCancellable) {
+                runCatching { offer(key) }.getOrNull()?.also { created ->
+                    // Track it before resuming so a cancelled resume can still withdraw it.
+                    pendingHostOffer = created.membership.takeIf {
+                        it.owned && it.state == PhoneMembership.State.INVITED
+                    }
                 }
-                if (finished) {
-                    rollbackPendingPair()
-                    withdrawPendingHostOffer()
-                    return@launch
-                }
-                nearbyOffer.payload
-            }
+            } ?: return fail()
             if (finished) {
                 rollbackPendingPair()
                 withdrawPendingHostOffer()
-                return@launch
+                return
             }
-            known = alreadyPaired ?: return@launch fail()
-            if (!discover) send(id, PhonePairingWire.receipt(key) + extra)
-            completeIfReady()
+            nearbyOffer.payload
         }
+        if (finished) {
+            rollbackPendingPair()
+            withdrawPendingHostOffer()
+            return
+        }
+        known = alreadyPaired ?: return fail()
+        if (!discover) send(id, PhonePairingWire.receipt(key) + extra)
+        completeIfReady()
     }
 
     override fun start() {
