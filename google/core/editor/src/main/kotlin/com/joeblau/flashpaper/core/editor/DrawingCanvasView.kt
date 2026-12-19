@@ -290,8 +290,8 @@ internal class LiveStrokeBuffer {
  * NonFocusingCanvasView (`DrawingToolsView.swift` & `CameraOverlayView.swift`).
  *
  * - Never steals keyboard or accessibility focus (`focusable(false)`).
- * - Preserves light-mode ink color values verbatim even in dark mode (matching Apple's
- *   `overrideUserInterfaceStyle = .light`).
+ * - Draws ink colors verbatim and never inverts them for system dark mode (Apple's canvas
+ *   uses `overrideUserInterfaceStyle = .light`).
  * - Early-returns without allocating a canvas whenever drawing is disabled and empty.
  * - Draws only pen strokes, like iOS: ink is removed solely by clearing the whole drawing.
  * - Touches pass completely through whenever [isDrawingEnabled] is `false`.
