@@ -41,6 +41,7 @@ dependencies {
     implementation(project(":core:design"))
     implementation(project(":core:haptics"))
     implementation(project(":core:metadata"))
+    implementation(project(":core:music"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)

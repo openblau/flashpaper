@@ -366,6 +366,7 @@ fun MusicSyncCard(
             } else if (!artworkUrl.isNullOrBlank()) {
                 AsyncImage(
                     model = artworkUrl,
+                    imageLoader = rememberMusicArtworkImageLoader(),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = blurModifier,
@@ -555,6 +556,7 @@ fun MusicSyncCard(
                     } else if (!artworkUrl.isNullOrBlank()) {
                         AsyncImage(
                             model = artworkUrl,
+                            imageLoader = rememberMusicArtworkImageLoader(),
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),

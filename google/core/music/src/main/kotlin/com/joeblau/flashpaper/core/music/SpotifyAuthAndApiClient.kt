@@ -22,6 +22,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -707,6 +708,12 @@ class SpotifyAuthAndApiClient(
     @Volatile
     private var pendingAuthorization: Pair<Int, SpotifyAuthorization>? = null
 
+    /** The pending attempt whose Custom Tab was launched; guarded by `this`. */
+    private var launchedAuthorization: SpotifyAuthorization? = null
+
+    /** The pending attempt whose redirect callback has been delivered; guarded by `this`. */
+    private var callbackAuthorization: SpotifyAuthorization? = null
+
     @Volatile
     private var _previewTrackId: SpotifyTrackId? = null
 
@@ -799,8 +806,27 @@ class SpotifyAuthAndApiClient(
             customTabsIntent.launchUrl(context, uri)
             true
         }.getOrDefault(false)
-        if (!launched) cancelAuthorization(authorization)
+        if (launched) {
+            synchronized(this) {
+                if (pendingAuthorization?.second == authorization) launchedAuthorization = authorization
+            }
+        } else {
+            cancelAuthorization(authorization)
+        }
         return launched
+    }
+
+    /**
+     * Ends a sign-in the user abandoned. Call when the host activity resumes: a launched attempt
+     * whose redirect callback has not arrived by then was dismissed (Custom Tab closed, back
+     * pressed, app switched), because Android delivers the callback through `onNewIntent` before
+     * `onResume`. Only that attempt is cancelled; an attempt whose callback is being exchanged is kept.
+     */
+    @Synchronized
+    fun onAuthorizationHostResumed() {
+        val pending = pendingAuthorization?.second ?: return
+        if (launchedAuthorization != pending || callbackAuthorization == pending) return
+        cancelAuthorization(pending)
     }
 
     @Synchronized
@@ -809,6 +835,8 @@ class SpotifyAuthAndApiClient(
         if (authorization != null && pending?.second != authorization) return
         val hadActiveAttempt = pending != null || _isConnecting.value
         pendingAuthorization = null
+        launchedAuthorization = null
+        callbackAuthorization = null
         _isConnecting.value = false
         if (hadActiveAttempt) generation.incrementAndGet()
     }
@@ -816,6 +844,23 @@ class SpotifyAuthAndApiClient(
     suspend fun completeAuthorization(
         callbackUri: String,
         authorization: SpotifyAuthorization? = null,
+    ): Result<Unit> {
+        // Record the delivery before suspending so a resume that follows the callback intent does
+        // not mistake this attempt for an abandoned one.
+        synchronized(this) {
+            val pending = pendingAuthorization?.second
+            if (pending != null && (authorization == null || authorization == pending) &&
+                pending.hasMatchingCallbackState(callbackUri)
+            ) {
+                callbackAuthorization = pending
+            }
+        }
+        return completeAuthorizationLocked(callbackUri, authorization)
+    }
+
+    private suspend fun completeAuthorizationLocked(
+        callbackUri: String,
+        authorization: SpotifyAuthorization?,
     ): Result<Unit> = authorizationCompletionMutex.withLock {
         val pending = synchronized(this) { pendingAuthorization }
         val activeAuth = authorization ?: pending?.second
@@ -838,13 +883,18 @@ class SpotifyAuthAndApiClient(
                 )
                 Result.success(Unit)
             } catch (e: CancellationException) {
-                throw e
+                // The caller being cancelled propagates; the attempt being cancelled, or the session
+                // changing under it, is an ordinary failed sign-in.
+                ensureActive()
+                Result.failure(SpotifyError.Cancelled)
             } catch (t: Throwable) {
                 Result.failure(t as? SpotifyError ?: SpotifyError.SignIn)
             } finally {
                 synchronized(this@SpotifyAuthAndApiClient) {
                     if (pendingAuthorization?.second == activeAuth) {
                         pendingAuthorization = null
+                        launchedAuthorization = null
+                        callbackAuthorization = null
                         _isConnecting.value = false
                     }
                 }
@@ -856,6 +906,8 @@ class SpotifyAuthAndApiClient(
         releasePreview()
         synchronized(this) {
             pendingAuthorization = null
+            launchedAuthorization = null
+            callbackAuthorization = null
             _isConnecting.value = false
         }
         return synchronized(sessionLock) {
@@ -1114,8 +1166,12 @@ class SpotifyAuthAndApiClient(
             if (latest != null && latest.expiresAtElapsedMs > clockMs() && latest.token != invalidatedToken) {
                 return@withLock latest.token
             }
-            val tokenToUse = refreshToken ?: throw SpotifyError.SignIn
-            val expectedGen = generation.get()
+            // Read the credential and the generation it belongs to as one snapshot. Reading them
+            // separately lets a disconnect slip in between, pairing a pre-disconnect refresh token
+            // with the post-disconnect generation so the rotated token would be saved and published.
+            val (tokenToUse, expectedGen) = synchronized(sessionLock) {
+                (refreshToken ?: throw SpotifyError.SignIn) to generation.get()
+            }
             exchangeToken(
                 fields = mapOf(
                     "grant_type" to "refresh_token",
@@ -1207,14 +1263,24 @@ class SpotifyAuthAndApiClient(
                     throw CancellationException("Spotify session changed before credential write")
                 }
                 tokenStore.writeRefreshToken(accountKey, token)
+                // Publish while still holding the store lock so a queued disconnect delete cannot run
+                // between this write and its publication and erase a newer session's credential.
+                val published = synchronized(sessionLock) {
+                    if (generation.get() == expectedGeneration) {
+                        refreshToken = token
+                        _connectedState.value = isConnected
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!published) {
+                    // The session ended (disconnect or cancelled sign-in) while the write was running.
+                    // Remove the credential it left behind so it cannot resurrect on the next launch.
+                    if (refreshToken == null) runCatching { tokenStore.deleteRefreshToken(accountKey) }
+                    throw CancellationException("Spotify session changed during credential write")
+                }
             }
-        }
-        synchronized(sessionLock) {
-            if (generation.get() != expectedGeneration) {
-                throw CancellationException("Spotify session changed during credential write")
-            }
-            refreshToken = token
-            _connectedState.value = isConnected
         }
     }
 
