@@ -1875,9 +1875,21 @@ var cameraPixelAttributes: CFDictionary {
 
 extension UIView {
     func descendant<T: UIView>(_ type: T.Type, label: String? = nil) -> T? {
-        if let view = self as? T, label == nil || accessibilityLabel == label { return view }
+        if let match = descendant(type, where: { label == nil || $0.accessibilityLabel == label }) { return match }
+        // UIKit only derives a configuration button's accessibilityLabel from its title when the
+        // accessibility runtime is active, which varies between simulators. Fall back to the
+        // visible title so lookups don't depend on that state.
+        guard let label else { return nil }
+        return descendant(type, where: { view in
+            guard let button = view as? UIButton else { return false }
+            return button.configuration?.title == label || button.currentTitle == label
+        })
+    }
+
+    private func descendant<T: UIView>(_ type: T.Type, where matches: (UIView) -> Bool) -> T? {
+        if let view = self as? T, matches(view) { return view }
         for child in subviews {
-            if let match = child.descendant(type, label: label) { return match }
+            if let match = child.descendant(type, where: matches) { return match }
         }
         return nil
     }

@@ -1430,8 +1430,8 @@ struct CameraFlipAnimationTests {
     func photoCaptureFinishesWithoutProcessing() {
         let controller = CameraViewController()
         let sensors = CaptureSensors(location: nil, address: nil, activity: nil, weatherArea: nil)
-        controller.photoCaptures[41] = .init(sendID: UUID(), group: nil, fileType: nil, watermark: nil, sensors: sensors)
-        controller.photoCaptures[42] = .init(sendID: UUID(), group: nil, fileType: nil, watermark: nil, sensors: sensors)
+        controller.photoCaptures[41] = .init(sendID: UUID(), group: nil, watermark: nil, sensors: sensors)
+        controller.photoCaptures[42] = .init(sendID: UUID(), group: nil, watermark: nil, sensors: sensors)
         controller.failPhoto(41)
         #expect(controller.photoCaptures[41] == nil)
         #expect(controller.photoCaptures[42] != nil)

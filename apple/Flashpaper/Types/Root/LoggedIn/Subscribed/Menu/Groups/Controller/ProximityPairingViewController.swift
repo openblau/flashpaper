@@ -20,6 +20,9 @@ final class ProximityPairingViewController: UIViewController {
     private var cancellables = Set<AnyCancellable>()
 
     private var phonePairing: (any ProximityPairingSession)?
+    /// True from viewWillAppear until viewDidDisappear. UIKit attaches the view to its window only
+    /// after viewWillAppear, so a group snapshot arriving in between must still start sharing.
+    private var isVisible = false
     var makePairingSession: (UUID?, @escaping (PhonePairingSession.State) -> Void) -> any ProximityPairingSession = {
         PhonePairingSession(group: $0, update: $1)
     }
@@ -231,6 +234,7 @@ final class ProximityPairingViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        isVisible = true
         startActiveMode()
     }
 
@@ -246,6 +250,7 @@ final class ProximityPairingViewController: UIViewController {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        isVisible = false
         stopPairing()
     }
 
@@ -311,7 +316,7 @@ final class ProximityPairingViewController: UIViewController {
             title = selectedGroup.map { GroupInvitation.name(of: $0) } ?? "Tap to Pair"
             modeControl.isHidden = true
         }
-        if modeControl.selectedSegmentIndex == 1, view.window != nil,
+        if modeControl.selectedSegmentIndex == 1, isVisible,
            previous != selectedGroup?.recordID || phonePairing == nil
         {
             startActiveMode()
