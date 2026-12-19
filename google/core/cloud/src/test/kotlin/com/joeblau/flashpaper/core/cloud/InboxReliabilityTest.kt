@@ -10,7 +10,9 @@ import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.GroupMember
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
+import com.joeblau.flashpaper.core.model.AuthState
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +39,7 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -443,6 +446,9 @@ class InboxReliabilityTest {
             assertTrue(failure is CloudSyncError.PartialCleanup)
             assertEquals(0, (failure as CloudSyncError.PartialCleanup).deletedCount)
             assertEquals(1, failure.failedCount)
+            // The menu flushes one chosen window; its partial result must fail the same way.
+            val windowed = messages.flushUndownloadedMessagesCompletely(MessageFlushWindow.ONE_WEEK)
+            assertTrue(windowed.exceptionOrNull() is CloudSyncError.PartialCleanup)
         } finally {
             scope.cancel()
         }
@@ -454,5 +460,216 @@ class InboxReliabilityTest {
             listOf("recipientRecordName", "recipientUid"),
             FirestoreMessageStoreBackend.RECIPIENT_QUERY_FIELDS,
         )
+    }
+
+    @Test
+    fun legacyRecipientOnlyRecordIsMappedAndFlushed() {
+        val now = 1_800_000_000_000L
+        val legacyFields = mapOf(
+            "recordType" to CloudRecordType.MESSAGE,
+            "createdAtEpochMs" to now - 400L * 86_400_000L,
+            "recipientUid" to "bob",
+            "creatorUid" to "alice",
+        )
+        val header = FirestoreMessageStoreBackend.flushableHeader(
+            recordId = "legacy-photo",
+            scope = CloudDatabaseScope.PUBLIC,
+            groupId = null,
+            field = legacyFields::get,
+        )
+        assertEquals("bob", header.recipientUid)
+        assertEquals(now - 400L * 86_400_000L, header.createdAtEpochMs)
+        for (window in MessageFlushWindow.entries) {
+            assertTrue(window.name, MessageRoutingHelper.shouldFlush(header, "bob", window, now))
+        }
+        assertFalse(MessageRoutingHelper.shouldFlush(header, "carol", MessageFlushWindow.ALL, now))
+
+        // The current field wins when both are present, so a re-addressed record is not misrouted.
+        val both = FirestoreMessageStoreBackend.flushableHeader(
+            recordId = "current-photo",
+            scope = CloudDatabaseScope.SHARED,
+            groupId = "group",
+            field = (legacyFields + ("recipientRecordName" to "carol"))::get,
+        )
+        assertEquals("carol", both.recipientUid)
+    }
+
+    @Test
+    fun messageAndGroupFirestoreReadsRequireServerFreshness() {
+        val sources = listOf("CloudMessageRepository.kt", "CloudGroupRepository.kt").map { name ->
+            val file = File("src/main/kotlin/com/joeblau/flashpaper/core/cloud/$name")
+            assertTrue("Missing source $file", file.isFile)
+            name to file.readText()
+        }
+        // Every Firestore get() in message and group code must name Source.SERVER (or its local
+        // alias), so a cached or pending-write snapshot can never stand in for the server. The only
+        // argument-free get() allowed is the download budget's AtomicLong.
+        val unsourcedGet = Regex("""(?<!reservedBytes)\.get\(\s*\)""")
+        val cachedGet = Regex("""Source\.(CACHE|DEFAULT)""")
+        for ((name, text) in sources) {
+            assertNull("$name has a Firestore get() without a Source", unsourcedGet.find(text)?.value)
+            assertNull("$name reads Firestore from a non-server source", cachedGet.find(text)?.value)
+            val sourcedGets = Regex("""\.get\(\s*([A-Za-z_.]+)\s*\)\s*\.await\(\)""").findAll(text)
+            for (match in sourcedGets) {
+                val argument = match.groupValues[1]
+                assertTrue(
+                    "$name passes $argument to a Firestore get()",
+                    argument.endsWith("Source.SERVER") || argument == "server",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun operationsWaitForPersistedSessionRestoreInsteadOfFailing() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // The restore launched by GoogleAuthRepository.init never runs on this scope, so every
+        // repository built on it stays in AuthState.Loading, like a process cold-started by a push.
+        val stalled = CoroutineScope(
+            SupervisorJob() + object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) = Unit
+            },
+        )
+        try {
+            val dataStore = createDataStore(scope)
+            val seeded = GoogleAuthRepository(dataStore, scope = scope)
+            seeded.signInWithGoogle("restore-token", "Alice", "alice@example.com", null).getOrThrow()
+            val uid = seeded.currentUidOrNull()!!
+            seeded.close()
+            val pki = CloudPkiRepository(InMemorySecretKeyStore(), { uid })
+            pki.ensureKeysBootstrapped().getOrThrow()
+
+            fun coldAuth(): GoogleAuthRepository = GoogleAuthRepository(dataStore, scope = stalled).also {
+                assertEquals(AuthState.Loading, it.authState.value)
+            }
+            fun messages(auth: GoogleAuthRepository) = repository(
+                dataStore,
+                tempFolder.newFolder(),
+                auth,
+                pki,
+                { emptyList() },
+                InMemoryMessageStoreBackend(),
+                scope,
+            )
+
+            val syncAuth = coldAuth()
+            val sync = messages(syncAuth).syncInbox()
+            assertTrue("syncInbox failed: ${sync.exceptionOrNull()}", sync.isSuccess)
+            assertEquals(uid, syncAuth.currentUidOrNull())
+
+            val flush = messages(coldAuth()).flushUndownloadedMessages(manual = true)
+            assertEquals(0, flush.getOrThrow())
+
+            val autoFlush = messages(coldAuth()).autoFlushExpiredMessagesIfEnabled()
+            assertNull(autoFlush.getOrThrow())
+
+            val policyAuth = coldAuth()
+            messages(policyAuth).setAutoFlushPolicy(AutoFlushPolicy.ONE_WEEK)
+            assertEquals(uid, policyAuth.currentUidOrNull())
+
+            val groups = CloudGroupRepository(
+                dataStore = dataStore,
+                rootDir = tempFolder.newFolder(),
+                authRepository = coldAuth(),
+                pkiRepository = pki,
+                scope = scope,
+            )
+            val fetched = groups.fetchAllGroups()
+            assertTrue("fetchAllGroups failed: ${fetched.exceptionOrNull()}", fetched.isSuccess)
+        } finally {
+            stalled.cancel()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun sameEnvelopeIdInAnotherGroupIsNeitherDownloadedNorCleanedUp() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val pkiBackend = InMemoryRemotePkiStoreBackend()
+            val store = InMemoryMessageStoreBackend()
+            val downloads = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val deletions = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val backend = object : RemoteMessageStoreBackend by store {
+                override suspend fun downloadVideoEnvelopeCiphertext(
+                    groupId: String,
+                    envelopeId: String,
+                    downloadBudget: InboxDownloadBudget?,
+                ): ByteArray? {
+                    downloads += groupId
+                    return store.downloadVideoEnvelopeCiphertext(groupId, envelopeId, downloadBudget)
+                }
+
+                override suspend fun deleteVideoEnvelope(
+                    scope: CloudDatabaseScope,
+                    groupId: String,
+                    envelopeId: String,
+                ): Boolean {
+                    deletions += groupId
+                    return store.deleteVideoEnvelope(scope, groupId, envelopeId)
+                }
+            }
+            val aliceAuth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            val bobAuth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            aliceAuth.signInWithGoogle("env-alice", "Alice", "alice@example.com", null).getOrThrow()
+            bobAuth.signInWithGoogle("env-bob", "Bob", "bob@example.com", null).getOrThrow()
+            val aliceUid = aliceAuth.currentUidOrNull()!!
+            val bobUid = bobAuth.currentUidOrNull()!!
+            val alicePki = CloudPkiRepository(InMemorySecretKeyStore(), { aliceUid }, remoteBackendOverride = pkiBackend)
+            val bobPki = CloudPkiRepository(InMemorySecretKeyStore(), { bobUid }, remoteBackendOverride = pkiBackend)
+            alicePki.ensureKeysBootstrapped().getOrThrow()
+            bobPki.ensureKeysBootstrapped().getOrThrow()
+            fun group(id: String) = FlashGroup(
+                id = id,
+                name = id,
+                ownerUid = aliceUid,
+                isOwned = true,
+                members = listOf(
+                    GroupMember(aliceUid, "Alice", isOwner = true, isAccepted = true),
+                    GroupMember(bobUid, "Bob", isAccepted = true),
+                ),
+            )
+            val groupA = group("group-a")
+            val groupB = group("group-b")
+            val aliceRoot = tempFolder.newFolder("envelope-alice")
+            val aliceMessages = repository(
+                createDataStore(scope), aliceRoot, aliceAuth, alicePki, { listOf(groupA) }, backend, scope,
+            )
+            val video = File(aliceRoot, "clip.mp4").apply {
+                writeBytes(byteArrayOf(0, 0, 0, 12) + "mdat".toByteArray() + byteArrayOf(9, 8, 7, 6))
+            }
+            aliceMessages.sendMedia(video, CaptureMediaType.VIDEO, groupA, PlaybackMetadata()).getOrThrow()
+            val original = store.videoEnvelopeRecordForTesting(store.allVideoEnvelopeIds().single())!!
+            assertEquals(groupA.id, original.groupId)
+            // The same record ID stored under group B, as a copied or forged record would be.
+            store.uploadVideoEnvelope(
+                original.copy(groupId = groupB.id),
+                store.downloadVideoEnvelopeCiphertext(groupA.id, original.envelopeId)!!,
+            )
+
+            val bobMessages = repository(
+                createDataStore(scope),
+                tempFolder.newFolder("envelope-bob"),
+                bobAuth,
+                bobPki,
+                { listOf(groupA.copy(isOwned = false), groupB.copy(isOwned = false)) },
+                backend,
+                scope,
+            )
+            val first = bobMessages.syncInbox()
+            assertTrue("sync failed: ${first.exceptionOrNull()}", first.isSuccess)
+            assertEquals(1, bobMessages.inboxTaps.value.size)
+            assertEquals(listOf(groupA.id), downloads.toList())
+            assertEquals(listOf(groupA.id), deletions.toList())
+            assertNull(store.downloadVideoEnvelopeCiphertext(groupA.id, original.envelopeId))
+            assertNotNull(store.downloadVideoEnvelopeCiphertext(groupB.id, original.envelopeId))
+
+            // The group B record keeps failing its group binding, but never fails later syncs.
+            val second = bobMessages.syncInbox()
+            assertTrue("repeat sync failed: ${second.exceptionOrNull()}", second.isSuccess)
+            assertEquals(listOf(groupA.id), downloads.toList())
+        } finally {
+            scope.cancel()
+        }
     }
 }

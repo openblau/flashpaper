@@ -416,6 +416,7 @@ internal class PhoneMedia(
             }
 
             val failedConnections = AtomicInteger(0)
+            val foreground = active
             withTimeoutOrNull(timeoutMs) {
                 coroutineScope {
                     val jobs = channels.map { (peer, channel) ->
@@ -423,6 +424,10 @@ internal class PhoneMedia(
                             runCatching {
                                 if (backgroundConnector != null) {
                                     backgroundConnector(user, peer, channel, BACKGROUND_IDLE_SHUTDOWN_MS)
+                                } else if (foreground) {
+                                    // A live foreground session holds the route and is already
+                                    // transferring; waiting for its lock would only time out.
+                                    connectIfRouteIdle(user, peer, channel, BACKGROUND_IDLE_SHUTDOWN_MS)
                                 } else {
                                     connect(
                                         user = user,
@@ -571,6 +576,17 @@ internal class PhoneMedia(
     ) = withRouteSession(channel.incoming) {
         if (user != uid()) return@withRouteSession
         connectSession(user, peer, channel, idleShutdownMs)
+    }
+
+    /** Runs a bounded session only when no other session holds the route; otherwise returns at once. */
+    private suspend fun connectIfRouteIdle(user: String, peer: String, channel: PeerChannel, idleShutdownMs: Long) {
+        val lock = connectionLocks.computeIfAbsent(channel.incoming) { Mutex() }
+        if (!lock.tryLock()) return
+        try {
+            if (user == uid()) connectSession(user, peer, channel, idleShutdownMs)
+        } finally {
+            lock.unlock()
+        }
     }
 
     private suspend fun connectSession(

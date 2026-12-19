@@ -833,16 +833,7 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
                 val msgSnap = groupRef.collection(CloudSchema.SUBCOLLECTION_MESSAGES)
                     .get(com.google.firebase.firestore.Source.SERVER).await()
                 msgSnap.documents.map { doc ->
-                    FlushableServerRecord(
-                        recordId = doc.id,
-                        recordType = doc.getString("recordType") ?: CloudRecordType.MESSAGE,
-                        scope = scope,
-                        groupId = group.id,
-                        createdAtEpochMs = doc.getLong("createdAtEpochMs"),
-                        recipientUid = doc.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue)
-                            ?: doc.getString(LEGACY_RECIPIENT_UID_FIELD),
-                        creatorUid = doc.getString("creatorUid"),
-                    )
+                    flushableHeader(recordId = doc.id, scope = scope, groupId = group.id, field = doc::get)
                 }
             }
         }
@@ -854,15 +845,11 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
                     .await()
             }
             snapshots.flatMap { it.documents }.distinctBy { it.reference.path }.map { doc ->
-                FlushableServerRecord(
+                flushableHeader(
                     recordId = doc.id,
-                    recordType = doc.getString("recordType") ?: CloudRecordType.MESSAGE,
                     scope = CloudDatabaseScope.PUBLIC,
                     groupId = doc.getString("groupId"),
-                    createdAtEpochMs = doc.getLong("createdAtEpochMs"),
-                    recipientUid = doc.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue)
-                        ?: doc.getString(LEGACY_RECIPIENT_UID_FIELD),
-                    creatorUid = doc.getString("creatorUid"),
+                    field = doc::get,
                 )
             }
         }
@@ -916,6 +903,26 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         internal val RECIPIENT_QUERY_FIELDS = listOf(
             CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue,
             LEGACY_RECIPIENT_UID_FIELD,
+        )
+
+        /**
+         * Maps one scanned message document to its flush header. Records written before
+         * `recipientRecordName` existed carry only the legacy `recipientUid` field.
+         */
+        internal fun flushableHeader(
+            recordId: String,
+            scope: CloudDatabaseScope,
+            groupId: String?,
+            field: (String) -> Any?,
+        ) = FlushableServerRecord(
+            recordId = recordId,
+            recordType = field("recordType") as? String ?: CloudRecordType.MESSAGE,
+            scope = scope,
+            groupId = groupId,
+            createdAtEpochMs = (field("createdAtEpochMs") as? Number)?.toLong(),
+            recipientUid = field(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue) as? String
+                ?: field(LEGACY_RECIPIENT_UID_FIELD) as? String,
+            creatorUid = field("creatorUid") as? String,
         )
     }
 }
@@ -1339,10 +1346,17 @@ class CloudMessageRepository(
      */
     override suspend fun flushUndownloadedMessages(manual: Boolean): Result<Int> =
         if (manual) {
-            flushUndownloadedMessages(window = MessageFlushWindow.ALL).mapCatching { it.requireCompleteCleanup() }
+            flushUndownloadedMessagesCompletely(MessageFlushWindow.ALL)
         } else {
             autoFlushExpiredMessagesIfEnabled().mapCatching { it?.requireCompleteCleanup() ?: 0 }
         }
+
+    /**
+     * User-initiated flush for one [window]. Returns the deleted count only when every matched
+     * record was removed; any failed deletion is reported as [CloudSyncError.PartialCleanup].
+     */
+    suspend fun flushUndownloadedMessagesCompletely(window: MessageFlushWindow): Result<Int> =
+        flushUndownloadedMessages(window = window).mapCatching { it.requireCompleteCleanup() }
 
     private fun MessageFlushReport.requireCompleteCleanup(): Int {
         if (failedCount > 0) throw CloudSyncError.PartialCleanup(deletedCount, failedCount)
@@ -1659,8 +1673,8 @@ class CloudMessageRepository(
             processedIds = processed,
         )
 
-        val completedIds = videoPlan.completed.toSet()
-        for (env in envelopeById.values.filter { it.envelopeId in completedIds }) {
+        for (key in videoPlan.completed.distinct()) {
+            val env = envelopeById[key.groupId to key.envelopeId] ?: continue
             completedEnvelopesToCleanup.add(env.scope to (env.groupId to env.envelopeId))
         }
 
@@ -1693,8 +1707,8 @@ class CloudMessageRepository(
         }
 
         // Unread VideoEnvelopes: download once, verify manifest + ciphertext hash, open atomically to inbox.
-        val downloadIds = videoPlan.downloads.toSet()
-        for (env in envelopeById.values.filter { it.envelopeId in downloadIds }) {
+        for (key in videoPlan.downloads.distinct()) {
+            val env = envelopeById[key.groupId to key.envelopeId] ?: continue
             val allowedSenders = authorizedMembersByGroup[env.groupId] ?: continue
             if (env.senderUid !in allowedSenders) continue
             val senderKey = authoritativeSenders[env.senderUid] ?: continue
@@ -1879,8 +1893,8 @@ class CloudMessageRepository(
                 recipientUid = uid,
                 processedIds = processed,
             )
-            val postCompletedIds = postReceiptPlan.completed.toSet()
-            for (env in envelopeById.values.filter { it.envelopeId in postCompletedIds }) {
+            for (key in postReceiptPlan.completed) {
+                val env = envelopeById[key.groupId to key.envelopeId] ?: continue
                 val pair = env.scope to (env.groupId to env.envelopeId)
                 if (pair !in completedEnvelopesToCleanup) {
                     completedEnvelopesToCleanup.add(pair)

@@ -259,6 +259,16 @@ internal data class PendingPeerMediaRecord(
 @Serializable
 private data class StoredPeerProfile(val name: String?, val jpeg: String?, val sent: Long)
 
+/**
+ * Persisted wall-clock throttles (mirrors Apple's `WallClock`). A stamp later than [now] means
+ * the clock moved back, so the throttle is treated as expired instead of holding work off
+ * until the clock catches up.
+ */
+internal object WallClock {
+    fun isDue(stamp: Long, now: Long, intervalMs: Long): Boolean =
+        stamp <= 0L || stamp > now || now - stamp >= intervalMs
+}
+
 internal fun <T> deduplicatePeerDeliveryTargets(targets: List<Pair<T, PhoneMembership>>): List<Pair<T, PhoneMembership>> =
     targets.distinctBy { (_, row) -> row.peer }
 
@@ -385,11 +395,13 @@ class PeerPush internal constructor(
         return runCatching { Json.decodeFromString<List<PendingPeerMediaRecord>>(raw) }.getOrDefault(emptyList())
     }
 
+    // Written synchronously: a background push may be the process's last act before it is killed,
+    // and the unresolved-media record must survive to drive the next retry and notification.
     private fun writePendingPeerMediaLocked(user: String, records: List<PendingPeerMediaRecord>) {
         if (records.isEmpty()) {
-            prefs.edit().remove("pending.media.$user").apply()
+            prefs.edit().remove("pending.media.$user").commit()
         } else {
-            prefs.edit().putString("pending.media.$user", Json.encodeToString(records)).apply()
+            prefs.edit().putString("pending.media.$user", Json.encodeToString(records)).commit()
         }
     }
 
@@ -891,8 +903,8 @@ class PeerPush internal constructor(
 
     private suspend fun registerChannel(user: String, token: String, channel: PeerChannel) {
         val stamp = "registered." + (token + channel.incoming).fingerprint()
-        val now = System.currentTimeMillis()
-        if (prefs.getLong(stamp, 0) > now - 86400000) return
+        val now = clockMs()
+        if (!WallClock.isDue(prefs.getLong(stamp, 0), now, ROUTE_REGISTRATION_INTERVAL_MS)) return
         post(user, mapOf("action" to "register", "token" to token, "route" to channel.incoming, "owner" to channel.owner))
         prefs.edit().putLong(stamp, now).apply()
         FirebaseRuntime.safeLogInfo("PeerPush", "Peer push route registered")
@@ -974,8 +986,8 @@ class PeerPush internal constructor(
             suspend fun registerRoute(route: String, owner: String, isValid: () -> Boolean): Boolean {
                 if (!identityIsCurrent() || !isValid()) return false
                 val stamp = "registered." + (token + route).fingerprint()
-                val now = System.currentTimeMillis()
-                if (prefs.getLong(stamp, 0) > now - 86400000) return true
+                val now = clockMs()
+                if (!WallClock.isDue(prefs.getLong(stamp, 0), now, ROUTE_REGISTRATION_INTERVAL_MS)) return true
                 post(user, mapOf("action" to "register", "token" to token, "route" to route, "owner" to owner))
                 prefs.edit().remove(PENDING_REVOKE + route).apply()
                 if (!identityIsCurrent() || !isValid()) {
@@ -1018,9 +1030,9 @@ class PeerPush internal constructor(
                         // Pre-register incoming v2 route so the peer's FPK2 ack lands immediately.
                         registerChannel(legacy, peer, nextChannel)
                         val sentKey = "rotate.sent." + peer.web64()
-                        val now = System.currentTimeMillis()
+                        val now = clockMs()
                         if (identityIsCurrent() && deliveryPeers(legacy).any { it.contentEquals(peer) } &&
-                            prefs.getLong(sentKey, 0L) < now - 21_600_000L
+                            WallClock.isDue(prefs.getLong(sentKey, 0L), now, KEY_ROTATION_RESEND_INTERVAL_MS)
                         ) {
                             val packet = PeerKeyRotate.create(legacy, current, peer)
                             val box = oldChannel.sealBytes(packet)
@@ -2015,6 +2027,8 @@ class PeerPush internal constructor(
     }
 
     companion object {
+        private const val ROUTE_REGISTRATION_INTERVAL_MS = 86_400_000L
+        private const val KEY_ROTATION_RESEND_INTERVAL_MS = 21_600_000L
         private const val REPLAY_WINDOW_MS = 2 * 86_400_000L
         private const val MAX_CLOSED_PER_PEER = 32
         private const val MAX_PENDING_PEER_MEDIA = 128

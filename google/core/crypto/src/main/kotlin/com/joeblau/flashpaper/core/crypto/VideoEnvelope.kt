@@ -368,15 +368,21 @@ sealed interface DeliveryPlan {
 
 /**
  * Offline-safe inbox sync plan mirroring Apple's `VideoEnvelope.InboxPlan`:
- * - [downloads]: unread envelope IDs needing full ciphertext download.
+ * - [downloads]: unread envelopes needing full ciphertext download.
  * - [receiptRetries]: already-decrypted headers whose receipt write still needs retry (no blob re-download).
- * - [completed]: envelope IDs where every distinct recipient receipt proof is present and cleanup is authorized.
+ * - [completed]: envelopes where every distinct recipient receipt proof is present and cleanup is authorized.
+ *
+ * Envelopes are identified by group and record ID together, so a record with the same ID in
+ * another group is never downloaded or cleaned up on behalf of this one.
  */
 data class InboxDeliveryPlan(
-    val downloads: List<String> = emptyList(),
+    val downloads: List<VideoEnvelopeKey> = emptyList(),
     val receiptRetries: List<VideoEnvelopeHeader> = emptyList(),
-    val completed: List<String> = emptyList(),
+    val completed: List<VideoEnvelopeKey> = emptyList(),
 )
+
+/** Identity of one stored `VideoEnvelope` record: its group plus its envelope ID. */
+data class VideoEnvelopeKey(val groupId: String, val envelopeId: String)
 
 /**
  * 1:1 port of `apple/Flashpaper/Types/World/CloudKit/VideoEnvelope.swift` for Android + Google Cloud.
@@ -1014,9 +1020,9 @@ class VideoEnvelopeCodec(
             recipientUid: String,
             processedIds: Set<String>,
         ): InboxDeliveryPlan {
-            val downloads = ArrayList<String>()
+            val downloads = ArrayList<VideoEnvelopeKey>()
             val receiptRetries = ArrayList<VideoEnvelopeHeader>()
-            val completed = ArrayList<String>()
+            val completed = ArrayList<VideoEnvelopeKey>()
 
             for (header in headers) {
                 val manifest = runCatching { verifyHeader(header) }.getOrNull() ?: continue
@@ -1032,7 +1038,7 @@ class VideoEnvelopeCodec(
 
                 val packet = manifest.packets[recipientUid] ?: continue
                 if (canCleanupEnvelope(manifest, validReceiptIds)) {
-                    completed.add(header.envelopeId)
+                    completed.add(VideoEnvelopeKey(header.groupId, header.envelopeId))
                     continue
                 }
 
@@ -1043,7 +1049,7 @@ class VideoEnvelopeCodec(
                     if (processedId(recipientUid, header.envelopeId, header.groupId) in processedIds) {
                         receiptRetries.add(header)
                     } else {
-                        downloads.add(header.envelopeId)
+                        downloads.add(VideoEnvelopeKey(header.groupId, header.envelopeId))
                     }
                 }
             }
