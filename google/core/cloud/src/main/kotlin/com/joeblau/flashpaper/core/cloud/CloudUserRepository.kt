@@ -144,6 +144,7 @@ class CloudUserRepository(
                 )
                 if (processedAvatarBytes != null) {
                     updates[CloudSchema.UserAliasKey.AVATAR.rawValue] = com.google.firebase.firestore.FieldValue.delete()
+                    updates["avatarUrl"] = com.google.firebase.firestore.FieldValue.delete()
                 }
                 FirebaseFirestore.getInstance()
                     .collection(CloudSchema.COLLECTION_USERS)

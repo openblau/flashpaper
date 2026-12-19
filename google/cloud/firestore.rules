@@ -323,7 +323,8 @@ service cloud.firestore {
 
       // Individually Addressed Encrypted Messages (photos & legacy movie-* fallback)
       match /messages/{messageId} {
-        allow read: if canReadGroup(groupId);
+        allow read: if canReadGroup(groupId)
+          || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
 
         allow create: if canWriteGroup(groupId)
           && request.resource.data.creatorUid == request.auth.uid
@@ -350,7 +351,8 @@ service cloud.firestore {
       // Mirrors Apple CloudKit client-side sync: members verify all capability receipts
       // cryptographically against the signed manifest before deleting a completed envelope.
       match /videoEnvelopes/{envelopeId} {
-        allow read: if canReadGroup(groupId);
+        allow read: if canReadGroup(groupId)
+          || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
 
         allow create: if canWriteGroup(groupId)
           && envelopeId.matches('^video-[0-9a-f]{64}$')

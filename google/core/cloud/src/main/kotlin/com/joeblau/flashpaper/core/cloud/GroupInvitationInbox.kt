@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper.core.cloud
 
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.crypto.SecretKeyStore
 import com.joeblau.flashpaper.core.model.Constants
@@ -381,6 +382,17 @@ class GroupInvitationInbox(
          * rejecting invalid/expired/revoked invite errors permanently.
          */
         fun shouldRetry(error: Throwable): Boolean = when (error) {
+            is FirebaseFirestoreException -> when (error.code) {
+                FirebaseFirestoreException.Code.CANCELLED,
+                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED,
+                FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED,
+                FirebaseFirestoreException.Code.ABORTED,
+                FirebaseFirestoreException.Code.INTERNAL,
+                FirebaseFirestoreException.Code.UNAVAILABLE,
+                FirebaseFirestoreException.Code.UNAUTHENTICATED,
+                -> true
+                else -> false
+            }
             is CloudSyncError.NetworkError,
             is CloudSyncError.AccountUnavailable,
             is IOException,

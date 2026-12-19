@@ -173,11 +173,24 @@ internal class PersonalDrive(
     private suspend fun privateEntries(uid: String, name: String) =
         list(uid, "appDataFolder", "name = '${safe(uid)}-${safe(name)}'")
 
-    suspend fun groupIndex(uid: String) =
-        list(uid, "appDataFolder", "name contains '${safe(uid)}-'").distinctBy { it.name }
+    private suspend fun deduplicate(uid: String, entries: List<Entry>): List<Entry> {
+        val canonical = LinkedHashMap<String, Entry>()
+        val duplicates = mutableListOf<Entry>()
+        for (entry in entries) {
+            if (canonical.putIfAbsent(entry.name, entry) != null) duplicates += entry
+        }
+        for (duplicate in duplicates) delete(uid, duplicate.id)
+        return canonical.values.toList()
+    }
 
-    suspend fun read(uid: String, name: String): ByteArray? =
-        privateEntries(uid, name).firstOrNull()?.let { download(uid, it.id, 2_097_152) }
+    suspend fun groupIndex(uid: String): List<Entry> = writes.withLock {
+        deduplicate(uid, list(uid, "appDataFolder", "name contains '${safe(uid)}-'"))
+    }
+
+    suspend fun read(uid: String, name: String): ByteArray? = writes.withLock {
+        deduplicate(uid, privateEntries(uid, name)).firstOrNull()
+            ?.let { download(uid, it.id, 2_097_152) }
+    }
 
     suspend fun download(uid: String, id: String, limit: Long) =
         call(uid, file(id), query = mapOf("alt" to "media"), limit = limit)
@@ -199,7 +212,7 @@ internal class PersonalDrive(
     }
 
     suspend fun put(uid: String, name: String, bytes: ByteArray) = writes.withLock {
-        val existing = privateEntries(uid, name).firstOrNull()
+        val existing = deduplicate(uid, privateEntries(uid, name)).firstOrNull()
         if (existing == null) {
             create(uid, buildJsonObject {
                 put("name", "$uid-$name")
@@ -219,6 +232,7 @@ internal class PersonalDrive(
         publish: suspend (String) -> Unit,
     ) {
         require(addresses.isNotEmpty() && addresses.all { it.isNotBlank() && '@' in it })
+        require(CloudSchema.deliveryFolderForDocumentPath(documentPath) != null)
         val id = create(uid, buildJsonObject {
             put("name", "Flashpaper encrypted message")
             putJsonObject("appProperties") {
