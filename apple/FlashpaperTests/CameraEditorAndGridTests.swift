@@ -2076,7 +2076,10 @@ struct PairedReliabilityTests {
         }
         #expect(push.hasSeenMedia("media-0", route: "synthetic-route", now: now + 100))
         #expect(push.hasSeenMedia("media-4099", route: "synthetic-route", now: now + 100))
-        #expect(!push.hasSeenMedia("media-0", route: "synthetic-route", now: now + 86_401))
+        // Retention covers the one-day freshness window plus the allowed future clock skew (#85 C0134).
+        #expect(push.hasSeenMedia("media-0", route: "synthetic-route", now: now + 86_401))
+        #expect(push.hasSeenMedia("media-0", route: "synthetic-route", now: now + PeerPush.replayRetentionSeconds))
+        #expect(!push.hasSeenMedia("media-0", route: "synthetic-route", now: now + PeerPush.replayRetentionSeconds + 1))
     }
 
     @Test("Incomplete staged directories are removed and can be staged again with background-readable protection")

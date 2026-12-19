@@ -30,7 +30,7 @@ nonisolated struct PhoneGroupLink {
 
     init(owner: Data, offer: GroupSignal) throws {
         guard owner.count == 32, offer.action == .invite, offer.generation / 1000 == offer.sentAt,
-              offer.title == FlashPreview.groupTitle(offer.title) else { throw PushError.invalid }
+              offer.title == normalizeGroupTitle(offer.title) else { throw PushError.invalid }
         self.owner = owner
         self.offer = offer
         bytes = try owner + offer.encode()
@@ -201,10 +201,10 @@ extension PeerPush {
         guard let key = identity(), let token, let group = UUID(uuidString: record.recordID.recordName),
               let saved = ownedRecord(group), saved.recordID == record.recordID else { throw PushError.unavailable }
         let owner = key.publicKey.rawRepresentation
-        let now = linkTime
-        let name = FlashPreview.groupTitle(saved[GroupKey.name] as? String)
-        let offer = GroupSignal(action: .invite, group: group, generation: now,
-                                title: name.isEmpty ? "Group" : name, sentAt: now / 1000)
+        let generation = nextInvitationGeneration(for: group, key: key, now: linkTime)
+        let name = normalizeGroupTitle(saved[GroupKey.name] as? String)
+        let offer = GroupSignal(action: .invite, group: group, generation: generation,
+                                title: name, sentAt: generation / 1000)
         let link = try PhoneGroupLink(owner: owner, offer: offer)
         let credential = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).pushBase64 }
         try await post(["action": "register", "token": token, "route": link.route, "owner": credential])
@@ -229,6 +229,9 @@ extension PeerPush {
                 continue
             }
         }
+        let generationSlot = "peer.invite.generation." + link.owner.pushBase64 + "." + link.offer.group.uuidString
+        let previous = Int64(defaults.double(forKey: generationSlot))
+        defaults.set(max(previous, link.offer.generation), forKey: generationSlot)
         try saveCredential([link.url.absoluteString, credential], for: prefix + link.route)
     }
 

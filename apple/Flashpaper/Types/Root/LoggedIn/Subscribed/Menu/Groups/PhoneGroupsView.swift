@@ -57,6 +57,7 @@ struct PhoneGroupsView: View {
     @State private var contacts = PeerPush.Contacts()
     @State private var portraits = [PhoneMembership.ID: GroupMemberGrid.Portrait]()
     @State private var rows = [PhoneMembership]()
+    @State private var roster: PhoneRoster.Snapshot?
     @State private var group: CKRecord?
     @State private var awaitingSnapshot = true
     @State private var cloudMembers = [GroupMemberGrid.Portrait]()
@@ -79,6 +80,7 @@ struct PhoneGroupsView: View {
     private func reload() {
         contacts = push.contacts()
         rows = selection.memberships(in: push.memberships())
+        roster = rows.first.flatMap { push.roster(for: $0) }
         portraits = Dictionary(uniqueKeysWithValues: rows.map { row in
             let person = push.profile(for: row)?.portrait
             return (row.id, GroupMemberGrid.Portrait(name: push.customLabel(row.peer) ?? person?.name, photo: person?.photo))
@@ -124,6 +126,7 @@ struct PhoneGroupsView: View {
             .onAppear {
                 reload()
                 push.refresh()
+                if let row = rows.first { push.requestPhoneRoster(row) }
             }
             .onReceive(push.groupChanges) { reload() }
             .task {
@@ -242,6 +245,11 @@ struct PhoneGroupsView: View {
             LabeledContent { Text("Owner") } label: { phoneLabel(row) }
             if row.state == .member {
                 LabeledContent("You", value: "Member")
+                if let roster {
+                    ForEach(Array(roster.people.enumerated()), id: \.offset) { index, person in
+                        if index > 0 { memberLabel(person.name ?? "Member", photo: person.photo) }
+                    }
+                }
             } else if row.state == .joining {
                 Text("Waiting for confirmation").foregroundStyle(.secondary)
             }

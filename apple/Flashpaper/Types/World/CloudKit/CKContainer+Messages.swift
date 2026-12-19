@@ -770,7 +770,8 @@ extension CKContainer {
                                 sender: AuthoritativeSender) async -> (title: String, outputURL: URL)? {
         guard let ciphertextAsset = message[MessageKey.ciphertext] as? CKAsset,
               let ciphertextURL = ciphertextAsset.fileURL,
-              let ciphertextData = try? Self.readAssetData(at: ciphertextURL, maximumBytes: Self.maximumMediaBytes + 4096),
+              // Legacy ChaChaPoly combined boxes add exactly 28 bytes to the plaintext movie.
+              let ciphertextData = try? Self.readAssetData(at: ciphertextURL, maximumBytes: VideoEnvelope.maximumMovieBytes + 28),
 
               let signatureAsset = message[MessageKey.signature] as? CKAsset,
               let signatureURL = signatureAsset.fileURL,

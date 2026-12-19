@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import com.joeblau.flashpaper.core.crypto.InMemorySecretKeyStore
+import com.joeblau.flashpaper.core.crypto.KeyStoreAliases
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.crypto.RecipientPublicKey
 import com.joeblau.flashpaper.core.crypto.VideoEnvelopeCodec
@@ -117,6 +118,87 @@ class CloudSyncAndFlushTest {
         assertEquals(4, push.memberships().size)
         claim(fresh, fresh.request(late))
         assertEquals(5, push.memberships().size)
+    }
+
+    @Test fun remoteIdentityMigrationPreservesContactLabelsAndLists() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val current = PublicKeyCryptography.generateAgreementKeyPair()
+        val oldPeer = PublicKeyCryptography.generateAgreementKeyPair()
+        val newPeer = PublicKeyCryptography.generateAgreementKeyPair()
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(current)
+            storeKey("pairing.owner", current.publicKey)
+        }
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() }, ownedGroup = { null }, onInbox = {}, uid = { "owner" },
+        )
+        val ownerId = current.publicKey.web64()
+        val oldId = oldPeer.publicKey.web64()
+        val newId = newPeer.publicKey.web64()
+        val pairSlot = java.util.Base64.getEncoder().encodeToString(current.publicKey) + "." +
+            java.util.Base64.getEncoder().encodeToString(oldPeer.publicKey)
+        app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(pairSlot, true).commit()
+        val prefs = app.getSharedPreferences("peer_push_v1", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putString("name.$ownerId.$oldId", "Kitchen phone")
+            .putStringSet("list.$ownerId.Family", setOf(oldId)).commit()
+
+        push.migrateRemotePeer(oldPeer.publicKey, newPeer.publicKey, current)
+        val contacts = push.contacts()
+        assertEquals("Kitchen phone", contacts.names[newId])
+        assertEquals(setOf(newId), contacts.lists["Family"])
+        assertFalse(contacts.names.containsKey(oldId))
+    }
+
+    @Test fun invitationGenerationTransitionWindowAndRouteRetentionStayBounded() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val current = PublicKeyCryptography.generateAgreementKeyPair()
+        val legacy = PublicKeyCryptography.generateAgreementKeyPair()
+        val peer = PublicKeyCryptography.generateAgreementKeyPair()
+        val now = 1_800_000_000_123L
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(current)
+            storeKey("pairing.owner", current.publicKey)
+            storeKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, legacy.privateKey)
+            storeKey("legacyPairing.owner", legacy.publicKey)
+            storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:${now - CloudPkiRepository.LEGACY_KEY_MAX_GRACE_MS + 1_000}")
+        }
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() }, ownedGroup = { null }, onInbox = {}, uid = { "owner" }, clockMs = { now },
+        )
+        val group = UUID.randomUUID().toString()
+        val first = push.nextInvitationGeneration(current, group, now)
+        val second = push.nextInvitationGeneration(current, group, now - 100_000_000L)
+        assertTrue(second > first)
+
+        val pairSlot = java.util.Base64.getEncoder().encodeToString(legacy.publicKey) + "." +
+            java.util.Base64.getEncoder().encodeToString(peer.publicKey)
+        app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(pairSlot, true).commit()
+        assertTrue(push.hasLegacyPeers())
+        keys.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:${now - CloudPkiRepository.LEGACY_KEY_MAX_GRACE_MS - 1}")
+        assertFalse(push.hasLegacyPeers())
+
+        val prefs = app.getSharedPreferences("peer_push_v1", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putString("received.expired", "id:1")
+            .putLong("registered.expired", now - 32L * 86_400_000L)
+            .putLong("rotate.sent.expired", now - 31L * 86_400_000L).commit()
+        push.pruneRouteMetadata(now)
+        assertFalse(prefs.contains("received.expired"))
+        assertFalse(prefs.contains("registered.expired"))
+        assertFalse(prefs.contains("rotate.sent.expired"))
+
+        keys.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:$now")
+        val ownerId = current.publicKey.web64()
+        val peerId = peer.publicKey.web64()
+        prefs.edit().putString("name.$ownerId.$peerId", "Phone")
+            .putStringSet("list.$ownerId.Family", setOf(peerId)).commit()
+        push.revokeAllForKeyReset()
+        assertFalse(prefs.contains("name.$ownerId.$peerId"))
+        assertFalse(prefs.contains("list.$ownerId.Family"))
+        assertFalse(app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE).contains(pairSlot))
     }
 
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
