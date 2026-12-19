@@ -347,7 +347,7 @@ data class SpotifyTrackItem(
             title = name,
             artist = artistNames,
             album = album?.name?.trim()?.takeIf { it.isNotEmpty() },
-            artworkUrl = chosenArtwork?.takeIf { it.isNotBlank() },
+            artworkUrl = chosenArtwork?.takeIf(MusicUrlSecurity::isAllowedSpotifyArtworkUrl),
             durationMs = durationMs.takeIf { it > 0L },
         )
     }
@@ -960,10 +960,11 @@ class SpotifyAuthAndApiClient(
         url: String,
         command: SpotifyCommand?,
         allowRetry: Boolean,
+        invalidatedToken: String? = null,
     ): ByteArray? {
         if (retryAfterEpochMs > clockMs()) throw SpotifyError.Busy
         val expectedGen = generation.get()
-        val token = getValidAccessToken()
+        val token = getValidAccessToken(invalidatedToken)
 
         val builder = Request.Builder()
             .url(url)
@@ -996,8 +997,12 @@ class SpotifyAuthAndApiClient(
             in 200..299 -> response.bodyBytes.takeIf { it.isNotEmpty() }
             401 -> {
                 if (allowRetry) {
-                    cachedAccess = null
-                    authenticatedRequest(url = url, command = command, allowRetry = false)
+                    authenticatedRequest(
+                        url = url,
+                        command = command,
+                        allowRetry = false,
+                        invalidatedToken = token,
+                    )
                 } else {
                     throw SpotifyError.SignIn
                 }
@@ -1013,16 +1018,16 @@ class SpotifyAuthAndApiClient(
         }
     }
 
-    private suspend fun getValidAccessToken(): String {
+    private suspend fun getValidAccessToken(invalidatedToken: String? = null): String {
         initialLoadDeferred.await()
         val currentRefresh = refreshToken ?: throw SpotifyError.SignIn
         val existing = cachedAccess
-        if (existing != null && existing.expiresAtEpochMs > clockMs()) {
+        if (existing != null && existing.expiresAtEpochMs > clockMs() && existing.token != invalidatedToken) {
             return existing.token
         }
         return refreshMutex.withLock {
             val latest = cachedAccess
-            if (latest != null && latest.expiresAtEpochMs > clockMs()) {
+            if (latest != null && latest.expiresAtEpochMs > clockMs() && latest.token != invalidatedToken) {
                 return@withLock latest.token
             }
             val tokenToUse = refreshToken ?: currentRefresh

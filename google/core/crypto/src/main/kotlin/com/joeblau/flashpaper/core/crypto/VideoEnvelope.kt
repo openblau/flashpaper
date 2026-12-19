@@ -54,7 +54,7 @@ sealed class VideoEnvelopeException(
 }
 
 @Serializable
-private class VideoKeyMaterial(
+internal class VideoKeyMaterial(
     @Serializable(with = Base64ByteArraySerializer::class)
     val key: ByteArray,
     val receiptId: String,
@@ -217,7 +217,7 @@ data class SealedVideoEnvelope(
     )
 
     fun processedId(recipientUid: String): String =
-        VideoEnvelopeCodec.processedId(recipientUid, envelopeId)
+        VideoEnvelopeCodec.processedId(recipientUid, envelopeId, groupId)
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -345,14 +345,17 @@ sealed interface DeliveryPlan {
 
     data class LegacyPerRecipient(
         val recipientAgreementKeys: Map<String, ByteArray>,
+        val recipientDeviceKeys: List<RecipientPublicKey> = emptyList(),
     ) : DeliveryPlan {
         override fun equals(other: Any?): Boolean =
-            this === other || (other is LegacyPerRecipient && byteArrayMapsEqual(recipientAgreementKeys, other.recipientAgreementKeys))
+            this === other || (other is LegacyPerRecipient &&
+                byteArrayMapsEqual(recipientAgreementKeys, other.recipientAgreementKeys) &&
+                recipientDeviceKeys == other.recipientDeviceKeys)
 
-        override fun hashCode(): Int = byteArrayMapHashCode(recipientAgreementKeys)
+        override fun hashCode(): Int = 31 * byteArrayMapHashCode(recipientAgreementKeys) + recipientDeviceKeys.hashCode()
 
         override fun toString(): String =
-            "LegacyPerRecipient(recipients=${recipientAgreementKeys.keys})"
+            "LegacyPerRecipient(recipients=${recipientAgreementKeys.keys}, deviceRecords=${recipientDeviceKeys.size})"
     }
 
     data class MissingRecipientKeys(
@@ -382,7 +385,8 @@ data class InboxDeliveryPlan(
  * a per-recipient random `"receipt-<UUID>"` capability independently for each recipient using
  * domain-separated `PublicKeyCryptography("Flashpaper/video-key/v1")`, binds the content-addressed
  * manifest ID `"video-" + sha256Hex(manifestBytes)`, and signs `"Flashpaper/video-manifest/v1" || manifestBytes`
- * with the sender's Ed25519 private key.
+ * with the sender's Ed25519 private key. Manifests and key packets use Apple's binary property-list
+ * representation; Android's earlier JSON representation remains accepted when reading existing envelopes.
  */
 class VideoEnvelopeCodec(
     private val secureRandom: SecureRandom = SecureRandom(),
@@ -434,13 +438,12 @@ class VideoEnvelopeCodec(
             val packets = LinkedHashMap<String, WrappedRecipientPacket>(recipients.size)
             for ((uid, recipientPublicKey) in recipients.toSortedMap()) {
                 require(uid.isNotBlank()) { "Recipient UID must not be blank." }
-                require(recipientPublicKey.size == PublicKeyCryptography.KEY_SIZE_BYTES) {
-                    "Recipient '$uid' X25519 public key must be ${PublicKeyCryptography.KEY_SIZE_BYTES} bytes."
+                require(PublicKeyCryptography.isValidAgreementPublicKey(recipientPublicKey)) {
+                    "Recipient '$uid' X25519 public key is invalid."
                 }
                 val receiptId = RECEIPT_ID_PREFIX + UUID.randomUUID().toString().uppercase(Locale.US)
                 val material = VideoKeyMaterial(key = contentKey.copyOf(), receiptId = receiptId)
-                val materialBytes = manifestJson.encodeToString(VideoKeyMaterial.serializer(), material)
-                    .toByteArray(Charsets.UTF_8)
+                val materialBytes = encodeKeyMaterial(material)
                 val wrapped = try {
                     keyWrapper.encrypt(
                         plaintext = materialBytes,
@@ -715,10 +718,7 @@ class VideoEnvelopeCodec(
         }
         val materialBytes = unwrapped ?: throw (lastError ?: DecryptionException.AuthenticationError())
         val material = try {
-            manifestJson.decodeFromString(
-                VideoKeyMaterial.serializer(),
-                materialBytes.toString(Charsets.UTF_8),
-            )
+            decodeKeyMaterial(materialBytes)
         } catch (e: RuntimeException) {
             throw DecryptionException.AuthenticationError("Failed to decode wrapped key material.", e)
         } finally {
@@ -803,9 +803,8 @@ class VideoEnvelopeCodec(
         fun envelopeIdFor(manifestBytes: ByteArray): String =
             ENVELOPE_ID_PREFIX + PublicKeyCryptography.sha256Hex(manifestBytes)
 
-        /** Local processed-delivery key matching Apple's `"\(recipient)/\(record.recordID.recordName)"`. */
-        fun processedId(recipientUid: String, envelopeId: String): String =
-            "$recipientUid/$envelopeId"
+        fun processedId(recipientUid: String, envelopeId: String, groupId: String? = null): String =
+            if (groupId == null) "$recipientUid/$envelopeId" else "$recipientUid/$groupId/$envelopeId"
 
         fun isValidReceiptId(receiptId: String): Boolean {
             if (receiptId.length != RECEIPT_ID_PREFIX.length + 36 || !receiptId.startsWith(RECEIPT_ID_PREFIX)) return false
@@ -818,15 +817,59 @@ class VideoEnvelopeCodec(
         fun receiptHash(receiptId: String): ByteArray =
             PublicKeyCryptography.sha256(receiptId.toByteArray(Charsets.UTF_8))
 
-        fun encodeManifest(manifest: VideoEnvelopeManifest): ByteArray =
-            manifestJson.encodeToString(VideoEnvelopeManifest.serializer(), manifest)
-                .toByteArray(Charsets.UTF_8)
-
-        fun decodeManifest(manifestBytes: ByteArray): VideoEnvelopeManifest =
-            manifestJson.decodeFromString(
-                VideoEnvelopeManifest.serializer(),
-                manifestBytes.toString(Charsets.UTF_8),
+        fun encodeManifest(manifest: VideoEnvelopeManifest): ByteArray {
+            val packets = LinkedHashMap<String, Any?>(manifest.packets.size)
+            for ((uid, packet) in manifest.packets.toSortedMap()) {
+                packets[uid] = linkedMapOf<String, Any?>(
+                    "wrapped" to linkedMapOf(
+                        "ephemeralPublicKeyData" to packet.ephemeralPublicKey,
+                        "ciphertextData" to packet.ciphertext,
+                        "signatureData" to packet.signature,
+                    ),
+                    "receiptHash" to packet.receiptHash,
+                )
+            }
+            val root = linkedMapOf<String, Any?>(
+                "version" to manifest.version.toLong(),
+                "group" to manifest.groupId,
+                "senderSigningKey" to manifest.senderSigningKey,
+                "notification" to manifest.notification,
+                "ciphertextHash" to manifest.ciphertextHash,
+                "packets" to packets,
             )
+            if (manifest.aadBound != null) root["aadBound"] = manifest.aadBound
+            return BinaryPropertyList.encode(root)
+        }
+
+        fun decodeManifest(manifestBytes: ByteArray): VideoEnvelopeManifest {
+            if (!BinaryPropertyList.isBinary(manifestBytes)) {
+                return manifestJson.decodeFromString(
+                    VideoEnvelopeManifest.serializer(),
+                    manifestBytes.toString(Charsets.UTF_8),
+                )
+            }
+            val root = BinaryPropertyList.decodeRootDictionary(manifestBytes)
+            val packets = LinkedHashMap<String, WrappedRecipientPacket>()
+            for ((uid, rawPacket) in root.requiredMap("packets")) {
+                val packet = rawPacket.asPropertyListMap()
+                val wrapped = packet.requiredMap("wrapped")
+                packets[uid] = WrappedRecipientPacket(
+                    ephemeralPublicKey = wrapped.requiredBytes("ephemeralPublicKeyData"),
+                    ciphertext = wrapped.requiredBytes("ciphertextData"),
+                    signature = wrapped.requiredBytes("signatureData"),
+                    receiptHash = packet.requiredBytes("receiptHash"),
+                )
+            }
+            return VideoEnvelopeManifest(
+                version = root.requiredLong("version").toInt(),
+                groupId = root.requiredString("group"),
+                senderSigningKey = root.requiredBytes("senderSigningKey"),
+                notification = root.requiredString("notification"),
+                ciphertextHash = root.requiredBytes("ciphertextHash"),
+                packets = packets,
+                aadBound = root["aadBound"] as? Boolean,
+            )
+        }
 
         @Throws(VideoEnvelopeException::class)
         fun seal(
@@ -904,34 +947,44 @@ class VideoEnvelopeCodec(
             }
 
             val validatedKeys = LinkedHashMap<String, ByteArray>(recipientKeys.size)
-            var duplicateOrMalformed = false
+            val deviceKeys = mutableListOf<RecipientPublicKey>()
+            val agreementsByUid = mutableMapOf<String, MutableList<ByteArray>>()
+            var malformed = false
             for (recipient in recipientKeys) {
                 if (recipient.uid.isBlank() ||
-                    validatedKeys.containsKey(recipient.uid) ||
                     !PublicKeyCryptography.isValidAgreementPublicKey(recipient.agreementPublicKey)
                 ) {
-                    duplicateOrMalformed = true
+                    malformed = true
                     continue
                 }
-                validatedKeys[recipient.uid] = recipient.agreementPublicKey.copyOf()
+                val agreements = agreementsByUid.getOrPut(recipient.uid) { mutableListOf() }
+                if (agreements.any { it.contentEquals(recipient.agreementPublicKey) }) continue
+                agreements += recipient.agreementPublicKey
+                validatedKeys.putIfAbsent(recipient.uid, recipient.agreementPublicKey.copyOf())
+                deviceKeys += recipient
             }
 
-            if (duplicateOrMalformed || recipientKeys.size != expectedCount || validatedKeys.size != expectedCount) {
+            if (malformed || validatedKeys.size != expectedCount) {
                 return DeliveryPlan.MissingRecipientKeys(
                     expectedCount = expectedCount,
                     resolvedCount = validatedKeys.size,
                 )
             }
 
-            val allSupportVideoEnvelope = recipientKeys.all { it.videoEnvelopeVersion == VERSION }
+            val hasMultipleDeviceKeys = deviceKeys.size != validatedKeys.size
+            val allSupportVideoEnvelope = deviceKeys.all { it.videoEnvelopeVersion == VERSION }
             val useSharedEnvelope = captureMediaType == CaptureMediaType.VIDEO &&
                 !isReadOnly &&
+                !hasMultipleDeviceKeys &&
                 allSupportVideoEnvelope
 
             return if (useSharedEnvelope) {
                 DeliveryPlan.SharedVideoEnvelope(validatedKeys)
             } else {
-                DeliveryPlan.LegacyPerRecipient(validatedKeys)
+                DeliveryPlan.LegacyPerRecipient(
+                    recipientAgreementKeys = validatedKeys,
+                    recipientDeviceKeys = deviceKeys.takeIf { hasMultipleDeviceKeys }.orEmpty(),
+                )
             }
         }
 
@@ -977,17 +1030,17 @@ class VideoEnvelopeCodec(
                     .filter { isValidReceiptId(it) }
                     .toList()
 
+                val packet = manifest.packets[recipientUid] ?: continue
                 if (canCleanupEnvelope(manifest, validReceiptIds)) {
                     completed.add(header.envelopeId)
                     continue
                 }
 
-                val packet = manifest.packets[recipientUid] ?: continue
                 val deliveredHashes = validReceiptIds
                     .mapTo(HashSet(validReceiptIds.size)) { ByteArrayKey(receiptHash(it)) }
 
                 if (ByteArrayKey(packet.receiptHash) !in deliveredHashes) {
-                    if (processedId(recipientUid, header.envelopeId) in processedIds) {
+                    if (processedId(recipientUid, header.envelopeId, header.groupId) in processedIds) {
                         receiptRetries.add(header)
                     } else {
                         downloads.add(header.envelopeId)
@@ -1003,6 +1056,51 @@ class VideoEnvelopeCodec(
         }
     }
 }
+
+private val legacyKeyMaterialJson: Json = Json {
+    ignoreUnknownKeys = false
+}
+
+internal fun encodeKeyMaterial(material: VideoKeyMaterial): ByteArray {
+    val receiptUuid = UUID.fromString(material.receiptId.removePrefix(VideoEnvelopeCodec.RECEIPT_ID_PREFIX))
+    return BinaryPropertyList.encode(
+        linkedMapOf(
+            "key" to material.key,
+            "receiptID" to receiptUuid.toString().uppercase(Locale.US),
+        ),
+    )
+}
+
+internal fun decodeKeyMaterial(bytes: ByteArray): VideoKeyMaterial {
+    if (!BinaryPropertyList.isBinary(bytes)) {
+        return legacyKeyMaterialJson.decodeFromString(
+            VideoKeyMaterial.serializer(),
+            bytes.toString(Charsets.UTF_8),
+        )
+    }
+    val root = BinaryPropertyList.decodeRootDictionary(bytes)
+    val receiptUuid = UUID.fromString(root.requiredString("receiptID"))
+    return VideoKeyMaterial(
+        key = root.requiredBytes("key"),
+        receiptId = VideoEnvelopeCodec.RECEIPT_ID_PREFIX + receiptUuid.toString().uppercase(Locale.US),
+    )
+}
+
+@Suppress("UNCHECKED_CAST")
+private fun Any?.asPropertyListMap(): Map<String, Any?> =
+    this as? Map<String, Any?> ?: throw IllegalArgumentException("Expected a property-list dictionary.")
+
+private fun Map<String, Any?>.requiredMap(key: String): Map<String, Any?> =
+    get(key).asPropertyListMap()
+
+private fun Map<String, Any?>.requiredBytes(key: String): ByteArray =
+    get(key) as? ByteArray ?: throw IllegalArgumentException("Expected binary property-list data for '$key'.")
+
+private fun Map<String, Any?>.requiredString(key: String): String =
+    get(key) as? String ?: throw IllegalArgumentException("Expected a property-list string for '$key'.")
+
+private fun Map<String, Any?>.requiredLong(key: String): Long =
+    get(key) as? Long ?: throw IllegalArgumentException("Expected a property-list integer for '$key'.")
 
 private class ByteArrayKey(val bytes: ByteArray) {
     override fun equals(other: Any?): Boolean =

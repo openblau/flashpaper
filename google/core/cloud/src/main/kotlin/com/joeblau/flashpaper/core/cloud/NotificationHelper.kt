@@ -56,8 +56,12 @@ class NotificationHelper(
 ) {
     private val appContext: Context = context.applicationContext
     private val notificationIdCounter = AtomicInteger(1000)
+    private val groupEventNotificationIdCounter = AtomicInteger(GROUP_EVENT_NOTIFICATION_ID_BASE)
+    private val inviteNotificationIdCounter = AtomicInteger(INVITE_NOTIFICATION_ID_BASE)
     private val channelsCreated = AtomicBoolean(false)
+    private val channelCreationLock = Any()
     private val reconcileLock = Any()
+    private val offlineAlertGeneration = AtomicInteger(0)
 
     @Volatile
     private var offlineAlertJob: Job? = null
@@ -83,54 +87,56 @@ class NotificationHelper(
      * - [CHANNEL_SYNC]: Connectivity alerts ("No Connectivity") & background sync status.
      */
     fun createChannels() {
-        if (!channelsCreated.compareAndSet(false, true)) return
-        val created = runCatching {
-            val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                ?: return@runCatching false
-            val defaultSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            val audioAttrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
+        if (channelsCreated.get()) return
+        synchronized(channelCreationLock) {
+            if (channelsCreated.get()) return
+            val created = runCatching {
+                val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return@runCatching false
+                val defaultSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val audioAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
 
-            val tapsChannel = NotificationChannel(
-                CHANNEL_TAPS,
-                "New Taps",
-                NotificationManager.IMPORTANCE_HIGH,
-            ).apply {
-                description = "Incoming Flashpaper photos and videos"
-                enableVibration(true)
-                setShowBadge(true)
-                setSound(defaultSoundUri, audioAttrs)
-            }
+                val tapsChannel = NotificationChannel(
+                    CHANNEL_TAPS,
+                    "New Taps",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = "Incoming Flashpaper photos and videos"
+                    enableVibration(true)
+                    setShowBadge(true)
+                    setSound(defaultSoundUri, audioAttrs)
+                }
 
-            val invitesChannel = NotificationChannel(
-                CHANNEL_INVITES,
-                "Group Invites",
-                NotificationManager.IMPORTANCE_HIGH,
-            ).apply {
-                description = "Invitations to join Flashpaper groups"
-                enableVibration(true)
-                setShowBadge(true)
-                setSound(defaultSoundUri, audioAttrs)
-            }
+                val invitesChannel = NotificationChannel(
+                    CHANNEL_INVITES,
+                    "Group Invites",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = "Invitations to join Flashpaper groups"
+                    enableVibration(true)
+                    setShowBadge(true)
+                    setSound(defaultSoundUri, audioAttrs)
+                }
 
-            val syncChannel = NotificationChannel(
-                CHANNEL_SYNC,
-                "Connectivity & Sync",
-                NotificationManager.IMPORTANCE_HIGH,
-            ).apply {
-                description = "Offline connectivity alerts and background sync status"
-                enableVibration(false)
-                setShowBadge(false)
-                setSound(defaultSoundUri, audioAttrs)
-            }
+                val syncChannel = NotificationChannel(
+                    CHANNEL_SYNC,
+                    "Connectivity & Sync",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = "Offline connectivity alerts and background sync status"
+                    enableVibration(false)
+                    setShowBadge(false)
+                    setSound(defaultSoundUri, audioAttrs)
+                }
 
-            manager.createNotificationChannels(listOf(tapsChannel, invitesChannel, syncChannel))
-            true
-        }.getOrDefault(false)
-        if (!created) {
-            channelsCreated.set(false)
+                val channels = listOf(tapsChannel, invitesChannel, syncChannel)
+                manager.createNotificationChannels(channels)
+                channels.all { manager.getNotificationChannel(it.id) != null }
+            }.getOrDefault(false)
+            channelsCreated.set(created)
         }
     }
 
@@ -520,29 +526,32 @@ class NotificationHelper(
         val cleanTitle = title.trim().ifEmpty { "Flashpaper" }
         val cleanBody = body.trim().ifEmpty { return }
         runOffMainThread {
-            if (isAppInForeground() || !hasNotificationPermission()) return@runOffMainThread
-            createChannels()
-            val requestCode = notificationIdCounter.incrementAndGet()
-            val contentIntent = buildInboxDeepLinkIntent(
-                tapId = null,
-                groupId = groupId,
-                requestCode = requestCode,
-            )
-            val notification = NotificationCompat.Builder(appContext, CHANNEL_INVITES)
-                .setSmallIcon(smallIconResId)
-                .setContentTitle(cleanTitle)
-                .setContentText(cleanBody)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_SOCIAL)
-                .setAutoCancel(true)
-                .setDefaults(NotificationCompat.DEFAULT_ALL)
-                .apply {
-                    if (contentIntent != null) setContentIntent(contentIntent)
-                }
-                .build()
+            synchronized(reconcileLock) {
+                if (isAppInForeground() || !hasNotificationPermission()) return@synchronized
+                createChannels()
+                val notificationId = groupEventNotificationIdCounter.incrementAndGet()
+                val contentIntent = buildInboxDeepLinkIntent(
+                    tapId = null,
+                    groupId = groupId,
+                    requestCode = notificationId,
+                )
+                val notification = NotificationCompat.Builder(appContext, CHANNEL_INVITES)
+                    .setSmallIcon(smallIconResId)
+                    .setContentTitle(cleanTitle)
+                    .setContentText(cleanBody)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+                    .setAutoCancel(true)
+                    .setDefaults(NotificationCompat.DEFAULT_ALL)
+                    .apply {
+                        if (contentIntent != null) setContentIntent(contentIntent)
+                    }
+                    .build()
 
-            runCatching {
-                NotificationManagerCompat.from(appContext).notify(requestCode, notification)
+                runCatching {
+                    NotificationManagerCompat.from(appContext)
+                        .notify(GROUP_EVENT_NOTIFICATION_TAG, notificationId, notification)
+                }
             }
         }
     }
@@ -555,26 +564,29 @@ class NotificationHelper(
         val canonicalUrl = InviteLinkParser.canonicalizeInviteUrl(inviteUrl) ?: return
         val cleanName = groupName.trim().ifEmpty { "Flashpaper group" }
         runOffMainThread {
-            if (isAppInForeground() || !hasNotificationPermission()) return@runOffMainThread
-            createChannels()
-            val contentIntent = buildInviteDeepLinkIntent(canonicalUrl)
+            synchronized(reconcileLock) {
+                if (isAppInForeground() || !hasNotificationPermission()) return@synchronized
+                createChannels()
+                val notificationId = inviteNotificationIdCounter.incrementAndGet()
+                val contentIntent = buildInviteDeepLinkIntent(canonicalUrl, notificationId)
 
-            val notification = NotificationCompat.Builder(appContext, CHANNEL_INVITES)
-                .setSmallIcon(smallIconResId)
-                .setContentTitle("Join Flashpaper group")
-                .setContentText("You’re invited to join “$cleanName”.")
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setCategory(NotificationCompat.CATEGORY_SOCIAL)
-                .setAutoCancel(true)
-                .setDefaults(NotificationCompat.DEFAULT_ALL)
-                .apply {
-                    if (contentIntent != null) setContentIntent(contentIntent)
+                val notification = NotificationCompat.Builder(appContext, CHANNEL_INVITES)
+                    .setSmallIcon(smallIconResId)
+                    .setContentTitle("Join Flashpaper group")
+                    .setContentText("You’re invited to join “$cleanName”.")
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+                    .setAutoCancel(true)
+                    .setDefaults(NotificationCompat.DEFAULT_ALL)
+                    .apply {
+                        if (contentIntent != null) setContentIntent(contentIntent)
+                    }
+                    .build()
+
+                runCatching {
+                    NotificationManagerCompat.from(appContext)
+                        .notify(INVITE_NOTIFICATION_TAG, notificationId, notification)
                 }
-                .build()
-
-            runCatching {
-                NotificationManagerCompat.from(appContext)
-                    .notify(notificationIdCounter.incrementAndGet(), notification)
             }
         }
     }
@@ -585,19 +597,25 @@ class NotificationHelper(
      * automatically cancelled if connectivity recovers within the 2-second grace window.
      */
     fun scheduleNoConnectivityAlert(delayMs: Long = NO_CONNECTIVITY_DELAY_MS) {
+        val generation = offlineAlertGeneration.incrementAndGet()
         offlineAlertJob?.cancel()
         offlineAlertJob = scope.launch(ioDispatcher) {
             if (delayMs > 0L) delay(delayMs)
-            postNoConnectivityAlertNow()
+            synchronized(reconcileLock) {
+                if (generation == offlineAlertGeneration.get()) postNoConnectivityAlertNow()
+            }
         }
     }
 
     fun cancelNoConnectivityAlert() {
+        offlineAlertGeneration.incrementAndGet()
         offlineAlertJob?.cancel()
         offlineAlertJob = null
         runOffMainThread {
-            runCatching {
-                NotificationManagerCompat.from(appContext).cancel(NO_CONNECTIVITY_NOTIFICATION_ID)
+            synchronized(reconcileLock) {
+                runCatching {
+                    NotificationManagerCompat.from(appContext).cancel(NO_CONNECTIVITY_NOTIFICATION_ID)
+                }
             }
         }
     }
@@ -656,7 +674,7 @@ class NotificationHelper(
         }.getOrNull()
     }
 
-    private fun buildInviteDeepLinkIntent(canonicalInviteUrl: String): PendingIntent? {
+    private fun buildInviteDeepLinkIntent(canonicalInviteUrl: String, requestCode: Int): PendingIntent? {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(canonicalInviteUrl)).apply {
             setPackage(appContext.packageName)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -665,7 +683,7 @@ class NotificationHelper(
         return runCatching {
             PendingIntent.getActivity(
                 appContext,
-                notificationIdCounter.incrementAndGet(),
+                requestCode,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
@@ -680,6 +698,8 @@ class NotificationHelper(
         const val GROUP_KEY_TAPS: String = "com.joeblau.flashpaper.group.TAPS"
         const val TAP_NOTIFICATION_TAG: String = "flashpaper_tap"
         const val PENDING_SYNC_TAG: String = "flashpaper_pending_sync"
+        const val GROUP_EVENT_NOTIFICATION_TAG: String = "flashpaper_group_event"
+        const val INVITE_NOTIFICATION_TAG: String = "flashpaper_group_invite"
         const val SUMMARY_NOTIFICATION_ID: Int = 2000
         const val PENDING_SYNC_NOTIFICATION_ID: Int = 2001
         const val SYNC_FOREGROUND_NOTIFICATION_ID: Int = 2002
@@ -701,9 +721,11 @@ class NotificationHelper(
         const val NO_CONNECTIVITY_DELAY_MS: Long = 2_000L
 
         private const val NO_CONNECTIVITY_NOTIFICATION_ID: Int = 9001
+        private const val GROUP_EVENT_NOTIFICATION_ID_BASE: Int = 110_000_000
+        private const val INVITE_NOTIFICATION_ID_BASE: Int = 200_000_000
 
         fun stableTapNotificationId(tapId: String): Int {
-            val hash = (tapId.hashCode() and 0x7FFFFFFF) % 1_000_000_000
+            val hash = (tapId.hashCode() and 0x7FFFFFFF) % 100_000_000
             return 10_000 + hash
         }
 

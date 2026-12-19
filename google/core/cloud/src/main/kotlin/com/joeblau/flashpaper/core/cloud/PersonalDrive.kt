@@ -11,11 +11,13 @@ import com.google.android.gms.common.api.Scope
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import okhttp3.Call
 import okhttp3.Callback
@@ -32,6 +34,16 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+internal object DriveStartupPolicy {
+    const val CONSENT_TIMEOUT_MS = 10_000L
+
+    suspend fun <T> withConsentTimeout(block: suspend () -> T): T = try {
+        withTimeout(CONSENT_TIMEOUT_MS) { block() }
+    } catch (error: TimeoutCancellationException) {
+        throw CloudSyncError.NetworkError("Google Drive setup timed out. Try again.", error)
+    }
+}
 
 /** Credentials stay in Google Play services. Always bind the grant to the signed-in Google account. */
 class DriveAccess(
@@ -51,10 +63,15 @@ class DriveAccess(
 
     internal fun readerEmail(uid: String) = account(uid).name
 
+    companion object {
+        fun consentMatchesAccount(initiatingUid: String?, currentUid: String?): Boolean =
+            !initiatingUid.isNullOrBlank() && initiatingUid == currentUid
+    }
+
     private suspend fun request(uid: String): AuthorizationResult = lock.withLock {
         val account = account(uid)
         val request = AuthorizationRequest.builder().setAccount(account).setRequestedScopes(scopes).build()
-        val result = client.authorize(request).await()
+        val result = DriveStartupPolicy.withConsentTimeout { client.authorize(request).await() }
         check(account(uid) == account)
         result
     }
@@ -173,11 +190,24 @@ internal class PersonalDrive(
     private suspend fun privateEntries(uid: String, name: String) =
         list(uid, "appDataFolder", "name = '${safe(uid)}-${safe(name)}'")
 
-    suspend fun groupIndex(uid: String) =
-        list(uid, "appDataFolder", "name contains '${safe(uid)}-'").distinctBy { it.name }
+    private suspend fun deduplicate(uid: String, entries: List<Entry>): List<Entry> {
+        val canonical = LinkedHashMap<String, Entry>()
+        val duplicates = mutableListOf<Entry>()
+        for (entry in entries) {
+            if (canonical.putIfAbsent(entry.name, entry) != null) duplicates += entry
+        }
+        for (duplicate in duplicates) delete(uid, duplicate.id)
+        return canonical.values.toList()
+    }
 
-    suspend fun read(uid: String, name: String): ByteArray? =
-        privateEntries(uid, name).firstOrNull()?.let { download(uid, it.id, 2_097_152) }
+    suspend fun groupIndex(uid: String): List<Entry> = writes.withLock {
+        deduplicate(uid, list(uid, "appDataFolder", "name contains '${safe(uid)}-'"))
+    }
+
+    suspend fun read(uid: String, name: String): ByteArray? = writes.withLock {
+        deduplicate(uid, privateEntries(uid, name)).firstOrNull()
+            ?.let { download(uid, it.id, 2_097_152) }
+    }
 
     suspend fun download(uid: String, id: String, limit: Long) =
         call(uid, file(id), query = mapOf("alt" to "media"), limit = limit)
@@ -199,7 +229,7 @@ internal class PersonalDrive(
     }
 
     suspend fun put(uid: String, name: String, bytes: ByteArray) = writes.withLock {
-        val existing = privateEntries(uid, name).firstOrNull()
+        val existing = deduplicate(uid, privateEntries(uid, name)).firstOrNull()
         if (existing == null) {
             create(uid, buildJsonObject {
                 put("name", "$uid-$name")
@@ -213,12 +243,16 @@ internal class PersonalDrive(
 
     suspend fun deliveries(uid: String) = list(uid, "drive", "appProperties has { key='sender' and value='${safe(uid)}' }")
 
+    suspend fun <T> withDeliveryLock(block: suspend () -> T): T = writes.withLock { block() }
+
     /** Publish the delivery reference only after every named reader has access. Never use link sharing. */
     suspend fun deliver(
         uid: String, addresses: Set<String>, ciphertext: ByteArray, documentPath: String,
+        reconcilePublication: (suspend (String) -> Boolean)? = null,
         publish: suspend (String) -> Unit,
-    ) {
+    ) = withDeliveryLock {
         require(addresses.isNotEmpty() && addresses.all { it.isNotBlank() && '@' in it })
+        require(CloudSchema.deliveryFolderForDocumentPath(documentPath) != null)
         val id = create(uid, buildJsonObject {
             put("name", "Flashpaper encrypted message")
             putJsonObject("appProperties") {
@@ -228,6 +262,7 @@ internal class PersonalDrive(
                 put("created", System.currentTimeMillis().toString())
             }
         }, ciphertext)
+        var publishStarted = false
         try {
             for (address in addresses) {
                 val grant = buildJsonObject {
@@ -238,9 +273,17 @@ internal class PersonalDrive(
                 call(uid, file(id) + "/permissions", "POST", grant.toString().toRequestBody(jsonType),
                     mapOf("sendNotificationEmail" to "false"))
             }
+            publishStarted = true
             publish("drive:$id")
         } catch (error: Exception) {
-            withContext(NonCancellable) { runCatching { delete(uid, id) } }
+            val preserveUpload = if (publishStarted && reconcilePublication != null) {
+                runCatching { reconcilePublication("drive:$id") }.getOrDefault(true)
+            } else {
+                false
+            }
+            if (!preserveUpload) {
+                withContext(NonCancellable) { runCatching { delete(uid, id) } }
+            }
             throw error
         }
     }

@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper.core.cloud
 
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.crypto.SecretKeyStore
 import com.joeblau.flashpaper.core.model.Constants
@@ -156,6 +157,7 @@ private data class PendingInviteEntry(
     val canonicalUrl: String,
     val receivedAtEpochMs: Long,
     val opened: Boolean = false,
+    val accountUid: String? = null,
 )
 
 /**
@@ -165,7 +167,7 @@ private data class PendingInviteEntry(
  * 1:1 port of `GroupInvitationInbox` in `apple/Flashpaper/Types/World/CloudKit/GroupInvitation.swift`:
  * - Encrypts the queue at rest using a 256-bit symmetric key stored in [SecretKeyStore] +
  *   ChaCha20-Poly1305 AEAD, written atomically and removed completely once empty.
- * - Deduplicates invitations by invite token while preserving FIFO order.
+ * - Deduplicates invitations by invite token and intended account while preserving FIFO order.
  * - Retries transient network/auth/service failures automatically on sign-in or reconnect.
  * - Discards permanently invalid/expired invites and emits the exact Apple error string
  *   `"Couldn’t join the group. Ask for a new invite."` on [errorMessage].
@@ -175,6 +177,7 @@ class GroupInvitationInbox(
     private val storageFile: File,
     private val secretKeyStore: SecretKeyStore,
     private val isSignedIn: () -> Boolean,
+    private val currentAccountUid: () -> String? = { null },
     private val acceptInvite: suspend (canonicalInviteUrl: String) -> Result<GroupInvitationOutcome>,
     private val hapticsEngine: HapticsEngine? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
@@ -201,9 +204,21 @@ class GroupInvitationInbox(
     private val _hasOpenedInvite = MutableStateFlow(false)
     val hasOpenedInvite: StateFlow<Boolean> = _hasOpenedInvite.asStateFlow()
 
+    private fun isVisibleLocked(entry: PendingInviteEntry): Boolean {
+        val accountUid = currentAccountUid()
+        return entry.accountUid == null || entry.accountUid == accountUid ||
+            (accountUid == null && entry.accountUid == LEGACY_TEST_ACCOUNT_UID && isSignedIn())
+    }
+
     private fun publishPendingLocked() {
-        _pendingUrls.value = pending.map { it.canonicalUrl }
-        _hasOpenedInvite.value = pending.any { it.opened }
+        val visible = pending.filter(::isVisibleLocked)
+        _pendingUrls.value = visible.map { it.canonicalUrl }
+        _hasOpenedInvite.value = visible.any { it.opened }
+    }
+
+    private fun eligibleAccountUid(): String? {
+        if (!isSignedIn()) return null
+        return currentAccountUid() ?: LEGACY_TEST_ACCOUNT_UID
     }
 
     init {
@@ -224,7 +239,10 @@ class GroupInvitationInbox(
         withContext(ioDispatcher) {
             queueMutex.withLock {
                 ensureLoadedLocked()
-                val index = pending.indexOfFirst { it.token == token }
+                val accountUid = currentAccountUid()
+                val index = pending.indexOfFirst {
+                    it.token == token && (it.accountUid == accountUid || it.accountUid == null)
+                }
                 if (index < 0) {
                     pending.add(
                         PendingInviteEntry(
@@ -232,13 +250,17 @@ class GroupInvitationInbox(
                             canonicalUrl = canonical,
                             receivedAtEpochMs = clockMs(),
                             opened = opened,
+                            accountUid = accountUid,
                         ),
                     )
-                } else if (opened && !pending[index].opened) {
-                    // A notification can arrive before the user taps it.
-                    pending[index] = pending[index].copy(opened = true)
                 } else {
-                    return@withLock
+                    val existing = pending[index]
+                    val updated = existing.copy(
+                        opened = existing.opened || opened,
+                        accountUid = existing.accountUid ?: accountUid,
+                    )
+                    if (updated == existing) return@withLock
+                    pending[index] = updated
                 }
                 persistLocked()
                 publishPendingLocked()
@@ -252,22 +274,35 @@ class GroupInvitationInbox(
      * Returns the number of invites that succeeded (`Joined` or `AlreadyMember`) in this pass.
      */
     suspend fun processPending(): Int {
-        if (!isSignedIn()) return 0
+        val initialUid = eligibleAccountUid() ?: return 0
         return processMutex.withLock {
             withContext(ioDispatcher) {
                 queueMutex.withLock {
                     ensureLoadedLocked()
+                    var changed = false
+                    for (index in pending.indices) {
+                        if (pending[index].accountUid == null) {
+                            pending[index] = pending[index].copy(accountUid = initialUid)
+                            changed = true
+                        }
+                    }
+                    if (changed) {
+                        persistLocked()
+                        publishPendingLocked()
+                    }
                 }
             }
             var acceptedCount = 0
             val attempted = HashSet<String>()
 
-            while (isSignedIn()) {
+            while (eligibleAccountUid() == initialUid) {
                 val nextEntry = queueMutex.withLock {
-                    pending.firstOrNull { it.token !in attempted }
+                    pending.firstOrNull {
+                        it.accountUid == initialUid && "${it.accountUid}:${it.token}" !in attempted
+                    }
                 } ?: break
 
-                attempted.add(nextEntry.token)
+                attempted.add("$initialUid:${nextEntry.token}")
 
                 val outcomeResult = acceptInvite(nextEntry.canonicalUrl)
                 if (outcomeResult.isSuccess) {
@@ -276,7 +311,7 @@ class GroupInvitationInbox(
                     if (outcome is GroupInvitationOutcome.Joined) {
                         hapticsEngine?.play(HapticCue.SUCCESS)
                     }
-                    removeEntry(nextEntry.token)
+                    removeEntry(nextEntry.token, initialUid)
                 } else {
                     val error = outcomeResult.exceptionOrNull()
                     if (error != null && shouldRetry(error)) {
@@ -287,10 +322,17 @@ class GroupInvitationInbox(
                         continue
                     }
                     _errorMessage.value = PERMANENT_JOIN_FAILURE_MESSAGE
-                    removeEntry(nextEntry.token)
+                    removeEntry(nextEntry.token, initialUid)
                 }
             }
             acceptedCount
+        }
+    }
+
+    suspend fun refreshAccountScope() = withContext(ioDispatcher) {
+        queueMutex.withLock {
+            ensureLoadedLocked()
+            publishPendingLocked()
         }
     }
 
@@ -301,14 +343,30 @@ class GroupInvitationInbox(
     suspend fun pendingCount(): Int = withContext(ioDispatcher) {
         queueMutex.withLock {
             ensureLoadedLocked()
-            pending.size
+            pending.count(::isVisibleLocked)
         }
     }
 
-    private suspend fun removeEntry(token: String) = withContext(ioDispatcher) {
+    internal suspend fun pendingCountForAccount(uid: String): Int = withContext(ioDispatcher) {
         queueMutex.withLock {
             ensureLoadedLocked()
-            pending.removeAll { it.token == token }
+            pending.count { it.accountUid == uid }
+        }
+    }
+
+    suspend fun clearForAccount(uid: String) = withContext(ioDispatcher) {
+        queueMutex.withLock {
+            ensureLoadedLocked()
+            pending.removeAll { it.accountUid == uid }
+            persistLocked()
+            publishPendingLocked()
+        }
+    }
+
+    private suspend fun removeEntry(token: String, accountUid: String) = withContext(ioDispatcher) {
+        queueMutex.withLock {
+            ensureLoadedLocked()
+            pending.removeAll { it.token == token && it.accountUid == accountUid }
             persistLocked()
             publishPendingLocked()
         }
@@ -372,6 +430,7 @@ class GroupInvitationInbox(
 
     companion object {
         private const val TAG = "GroupInvitationInbox"
+        private const val LEGACY_TEST_ACCOUNT_UID = "__legacy_test_account__"
         const val INVITE_QUEUE_KEY_ALIAS: String = "pending_group_invites_key"
         const val PERMANENT_JOIN_FAILURE_MESSAGE: String = "Couldn’t join the group. Ask for a new invite."
 
@@ -381,6 +440,17 @@ class GroupInvitationInbox(
          * rejecting invalid/expired/revoked invite errors permanently.
          */
         fun shouldRetry(error: Throwable): Boolean = when (error) {
+            is FirebaseFirestoreException -> when (error.code) {
+                FirebaseFirestoreException.Code.CANCELLED,
+                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED,
+                FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED,
+                FirebaseFirestoreException.Code.ABORTED,
+                FirebaseFirestoreException.Code.INTERNAL,
+                FirebaseFirestoreException.Code.UNAVAILABLE,
+                FirebaseFirestoreException.Code.UNAUTHENTICATED,
+                -> true
+                else -> false
+            }
             is CloudSyncError.NetworkError,
             is CloudSyncError.AccountUnavailable,
             is IOException,

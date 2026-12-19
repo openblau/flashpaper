@@ -89,7 +89,7 @@ data class GroupIconSpec(
             "airplane",
             "music.note",
             "gamecontroller.fill",
-            "cup.and.saucer.fill",
+            "pawprint.fill",
         )
     }
 }
@@ -216,11 +216,15 @@ data class WeatherArea(
         fun fromCoordinates(latitude: Double, longitude: Double): WeatherArea? {
             if (!latitude.isFinite() || !longitude.isFinite()) return null
             if (latitude < -90.0 || latitude > 90.0 || longitude < -180.0 || longitude > 180.0) return null
-            val lat = (latitude / GRID_STEP_DEGREES).roundToInt() * GRID_STEP_DEGREES
-            val lon = (longitude / GRID_STEP_DEGREES).roundToInt() * GRID_STEP_DEGREES
+            val row = ((latitude + 90.0) * 10.0).toInt().coerceIn(0, 1799)
+            val centerLatitude = (row.toDouble() + 0.5) / 10.0 - 90.0
+            val columnCount = maxOf(1, (3600.0 * cos(centerLatitude * Math.PI / 180.0)).toInt())
+            val column = (((longitude + 180.0) * columnCount.toDouble()) / 360.0)
+                .toInt().coerceIn(0, columnCount - 1)
+            val centerLongitude = (column.toDouble() + 0.5) * 360.0 / columnCount.toDouble() - 180.0
             return WeatherArea(
-                latitudeCell = (lat * 10.0).roundToInt() / 10.0,
-                longitudeCell = (lon * 10.0).roundToInt() / 10.0,
+                latitudeCell = centerLatitude,
+                longitudeCell = centerLongitude,
             )
         }
     }

@@ -32,16 +32,12 @@ internal fun normalizeGroupTitle(value: String?): String {
 }
 
 internal fun mergeMembershipHistory(rows: List<PhoneMembership>): List<PhoneMembership> {
+    // One merge rule for migrations, rejoins and multi-identity snapshots (#85 C0131, #94):
+    // a confirmed membership is not demoted by a stale invitation; otherwise the newer generation
+    // wins, and at equal generations CLOSED beats MEMBER.
     val merged = LinkedHashMap<Triple<String, String, Boolean>, PhoneMembership>()
     for (row in rows) {
-        val id = Triple(row.group, row.peer, row.owned)
-        val old = merged[id]
-        merged[id] = when {
-            old == null || row.generation > old.generation -> row
-            row.generation < old.generation -> old
-            row.state == State.CLOSED || old.state != State.CLOSED && row.state == State.MEMBER -> row
-            else -> old
-        }
+        merged.merge(Triple(row.group, row.peer, row.owned), row, ::mergeMigratedMembership)
     }
     return merged.values.toList()
 }

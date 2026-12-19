@@ -335,6 +335,24 @@ class MusicProviderCoordinator(
         publishState()
     }
 
+    fun resetForAccountTransition() {
+        panelVisible = false
+        stopTicker()
+        webPollJob?.cancel()
+        webPollJob = null
+        stopSpotifyObservation(detachPreview = true)
+        youtubeMusicController.resetForAccountTransition()
+        spotifyClient.disconnect()
+        clearAttachmentInternal()
+        latestSpotifyPlayback = null
+        latestSpotifyCanSeek = true
+        latestSpotifyUpdateElapsedMs = 0L
+        isCheckingPlayback = false
+        _playbackPositionMs.value = 0L
+        activeProvider = computeCurrentProvider()
+        publishState()
+    }
+
     fun useNowPlaying() {
         haptics?.play(HapticCue.SELECTION)
         errorMessage = null
@@ -567,7 +585,7 @@ class MusicProviderCoordinator(
             musicTitle = track.title,
             musicArtist = track.artist.takeIf { it.isNotBlank() },
             musicUrl = track.externalUrl,
-            musicArtworkUrl = track.artworkUrl,
+            musicArtworkUrl = track.artworkUrl?.takeIf(MusicUrlSecurity::isAllowedArtworkUrl),
             musicProvider = track.provider,
         )
     }

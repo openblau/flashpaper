@@ -1,14 +1,19 @@
 package com.joeblau.flashpaper.core.cloud
 
 import com.joeblau.flashpaper.core.model.FlashGroup
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
 
 class PersonalDriveTest {
-    private fun withDrive(test: suspend (PersonalDrive, MockWebServer) -> Unit) = runBlocking {
+    private fun withDrive(test: suspend CoroutineScope.(PersonalDrive, MockWebServer) -> Unit) = runBlocking {
         MockWebServer().use { server ->
             val drive = PersonalDrive(authorization = { uid ->
                 assertEquals("owner", uid)
@@ -84,6 +89,74 @@ class PersonalDriveTest {
         assertFalse(published)
         repeat(2) { server.takeRequest() }
         assertEquals("DELETE", server.takeRequest().method)
+    }
+
+    @Test fun duplicatePrivateFilesKeepNewestAndRemoveOlderCopies() = withDrive { drive, server ->
+        server.enqueue(MockResponse().setBody(
+            """{"files":[{"id":"newest","name":"owner-group-id"},{"id":"older","name":"owner-group-id"}]}""",
+        ))
+        server.enqueue(MockResponse().setBody("{}"))
+        server.enqueue(MockResponse().setResponseCode(204))
+        drive.put("owner", "group-id", byteArrayOf(9))
+        server.takeRequest()
+        val cleanup = server.takeRequest()
+        assertEquals("DELETE", cleanup.method)
+        assertEquals("/drive/v3/files/older", cleanup.requestUrl!!.encodedPath)
+        assertEquals("/upload/drive/v3/files/newest", server.takeRequest().requestUrl!!.encodedPath)
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test fun deliveryRejectsUnsupportedGroupIdBeforeUpload() = withDrive { drive, server ->
+        val groupId = "g".repeat(129)
+        val result = runCatching {
+            drive.deliver("owner", setOf("one@example.com"), byteArrayOf(5), "groups/$groupId/messages/a") {}
+        }
+        assertTrue(result.isFailure)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun ambiguousPublishResultIsReconciledWithoutRollingBackLiveMedia() = withDrive { drive, server ->
+        server.enqueue(MockResponse().setBody("""{"id":"abc"}"""))
+        server.enqueue(MockResponse().setBody("{}"))
+        val attempt = runCatching {
+            drive.deliver(
+                uid = "owner",
+                addresses = setOf("one@example.com"),
+                ciphertext = byteArrayOf(5),
+                documentPath = "publicMessages/a",
+                reconcilePublication = { path ->
+                    assertEquals("drive:abc", path)
+                    true
+                },
+                publish = { throw IOException("Publish outcome is unknown") },
+            )
+        }
+        assertTrue(attempt.isFailure)
+        assertEquals(2, server.requestCount)
+        assertEquals("POST", server.takeRequest().method)
+        assertEquals("POST", server.takeRequest().method)
+    }
+
+    @Test fun collectionLockWaitsForPublicationToFinish() = withDrive { drive, server ->
+        server.enqueue(MockResponse().setBody("""{"id":"abc"}"""))
+        server.enqueue(MockResponse().setBody("{}"))
+        val publishing = CompletableDeferred<Unit>()
+        val finishPublishing = CompletableDeferred<Unit>()
+        val delivery = async {
+            drive.deliver("owner", setOf("one@example.com"), byteArrayOf(5), "publicMessages/a") {
+                publishing.complete(Unit)
+                finishPublishing.await()
+            }
+        }
+        publishing.await()
+        val collection = async {
+            drive.withDeliveryLock { "collected" }
+        }
+        delay(100)
+        assertFalse(collection.isCompleted)
+        finishPublishing.complete(Unit)
+        delivery.await()
+        assertEquals("collected", collection.await())
     }
 
     @Test fun privateKeysRoundTripAndTruncationFailsClosed() {

@@ -3,7 +3,9 @@ package com.joeblau.flashpaper.core.cloud
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import coil3.imageLoader
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.SetOptions
 import com.joeblau.flashpaper.core.crypto.AndroidKeyStoreSecretKeyStore
 import com.joeblau.flashpaper.core.crypto.SecretKeyStore
@@ -21,6 +23,7 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 /**
@@ -184,8 +187,14 @@ class FlashpaperCloudContainer(
     private val pushDelegate = object : CloudPushSyncDelegate {
         override fun isAppInForeground(): Boolean = isAppInForeground.invoke()
 
-        override fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult =
-            peerPush.receive(payload)
+        override suspend fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult {
+            authRepository.awaitSessionRestored()
+            val result = peerPush.receive(payload)
+            kotlinx.coroutines.coroutineScope {
+                result.followUps.forEach { followUp -> launch { followUp() } }
+            }
+            return result
+        }
 
         override suspend fun onPeerMediaBackgroundSyncRequested(
             peerId: String?,
@@ -214,6 +223,7 @@ class FlashpaperCloudContainer(
                 groupRepository = groupRepository,
                 messageRepository = messageRepository,
                 targetGroupId = payload[FlashpaperMessagingService.KEY_GROUP_ID],
+                targetAccountUid = payload[FlashpaperMessagingService.KEY_RECIPIENT_UID],
             )
             return result.isSuccess
         }
@@ -355,29 +365,32 @@ class FlashpaperCloudContainer(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         authRepository.deleteAccountInternal(
             beforeAuthDelete = { uid, useFirebase ->
-                // 1. Delete owned groups and leave joined groups while authenticated.
-                val groups = groupRepository.groups.value.ifEmpty {
-                    groupRepository.fetchAllGroups().getOrDefault(emptyList())
-                }
+                // 1. Resolve and reconcile the complete authoritative group inventory.
+                val groups = groupRepository.loadGroupsForAccountDeletion(uid)
                 for (group in groups) {
-                    runCatching {
-                        if (group.isOwned || group.ownerUid == uid) {
-                            groupRepository.deleteGroup(group.id)
-                        } else {
-                            groupRepository.leaveGroup(group.id)
-                        }
+                    val result = if (group.isOwned || group.ownerUid == uid) {
+                        groupRepository.deleteGroup(group.id)
+                    } else {
+                        groupRepository.leaveGroup(group.id)
                     }
+                    result.getOrThrow()
+                }
+                check(groupRepository.loadGroupsForAccountDeletion(uid).isEmpty()) {
+                    "Some cloud groups could not be removed. Account deletion was stopped."
                 }
 
-                // 2. Clear undownloaded messages and revoke all paired-phone & link push routes.
-                runCatching { messageRepository.flushUndownloadedMessages(manual = true) }
-                runCatching {
-                    val peerIds = peerPush.contacts().names.keys.toList()
-                    for (peerId in peerIds) {
-                        runCatching { peerPush.unpair(peerId) }
-                    }
+                // 2. Delete eligible undownloaded messages and all local peer transfer state.
+                val flush = messageRepository.flushUndownloadedMessages(
+                    window = MessageFlushWindow.ALL,
+                ).getOrThrow()
+                if (flush.failedCount != 0) {
+                    throw IOException("Some cloud messages could not be deleted. Account deletion was stopped.")
                 }
-                runCatching { peerPush.revokeAllForKeyReset() }
+                peerPush.deleteLocalTransferDataForAccount(uid)
+                for (peerId in peerPush.contacts().names.keys.toList()) {
+                    peerPush.unpair(peerId)
+                }
+                peerPush.revokeAllForKeyReset()
 
                 // 3. Delete cloud and local PKI keys.
                 pkiRepository.deleteKeysForAccount(uid)
@@ -385,70 +398,58 @@ class FlashpaperCloudContainer(
                 // 4. Delete Firestore user records, device registrations, and Drive app data.
                 if (useFirebase) {
                     val db = FirebaseFirestore.getInstance()
-                    runCatching {
-                        val devices = db.collection(CloudSchema.COLLECTION_USERS)
-                            .document(uid)
-                            .collection(CloudSchema.SUBCOLLECTION_DEVICES)
-                            .get()
-                            .await()
-                        for (doc in devices.documents) {
-                            runCatching { doc.reference.delete().await() }
-                        }
+                    val userRef = db.collection(CloudSchema.COLLECTION_USERS).document(uid)
+                    val devicesRef = userRef.collection(CloudSchema.SUBCOLLECTION_DEVICES)
+                    val devices = devicesRef.get(Source.SERVER).await()
+                    for (doc in devices.documents) doc.reference.delete().await()
+                    check(devicesRef.get(Source.SERVER).await().isEmpty) {
+                        "Device registrations could not be removed."
                     }
-                    runCatching {
-                        val sentPublic = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
-                            .whereEqualTo("creatorUid", uid)
-                            .get()
-                            .await()
-                        for (doc in sentPublic.documents) {
-                            if (!doc.id.startsWith("movie-")) {
-                                runCatching { doc.reference.delete().await() }
-                            }
-                        }
+
+                    val publicMessages = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
+                    val sentPublic = publicMessages.whereEqualTo("creatorUid", uid).get(Source.SERVER).await()
+                    for (doc in sentPublic.documents) {
+                        if (!doc.id.startsWith("movie-")) doc.reference.delete().await()
                     }
-                    runCatching {
-                        val receivedByRecordName = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
-                            .whereEqualTo(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue, uid)
-                            .get()
-                            .await()
-                        for (doc in receivedByRecordName.documents) {
-                            runCatching { doc.reference.delete().await() }
-                        }
+                    val receivedByRecordName = publicMessages
+                        .whereEqualTo(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue, uid)
+                        .get(Source.SERVER)
+                        .await()
+                    for (doc in receivedByRecordName.documents) doc.reference.delete().await()
+                    val receivedPublic = publicMessages.whereEqualTo("recipientUid", uid).get(Source.SERVER).await()
+                    for (doc in receivedPublic.documents) doc.reference.delete().await()
+
+                    userRef.delete().await()
+                    check(!userRef.get(Source.SERVER).await().exists()) {
+                        "The cloud profile could not be removed."
                     }
-                    runCatching {
-                        val receivedPublic = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
-                            .whereEqualTo("recipientUid", uid)
-                            .get()
-                            .await()
-                        for (doc in receivedPublic.documents) {
-                            runCatching { doc.reference.delete().await() }
-                        }
+                    for (entry in authRepository.drive.groupIndex(uid)) {
+                        authRepository.drive.delete(uid, entry.id)
                     }
-                    runCatching {
-                        db.collection(CloudSchema.COLLECTION_USERS)
-                            .document(uid)
-                            .delete()
-                            .await()
+                    for (entry in authRepository.drive.deliveries(uid)) {
+                        authRepository.drive.delete(uid, entry.id)
                     }
-                    runCatching {
-                        for (entry in authRepository.drive.groupIndex(uid)) {
-                            runCatching { authRepository.drive.delete(uid, entry.id) }
-                        }
+                    check(authRepository.drive.groupIndex(uid).isEmpty()) {
+                        "Some private Drive files could not be removed."
                     }
-                    runCatching {
-                        for (entry in authRepository.drive.deliveries(uid)) {
-                            runCatching { authRepository.drive.delete(uid, entry.id) }
-                        }
+                    check(authRepository.drive.deliveries(uid).isEmpty()) {
+                        "Some Drive deliveries could not be removed."
                     }
                 }
 
-                // 5. Remove local ephemeral media, cached avatar, and pending invite queue.
-                runCatching { MediaStoragePaths.inboxDirectory(rootDir, uid).deleteRecursively() }
-                runCatching { File(MediaStoragePaths.avatarsDirectory(rootDir), "$uid.jpg").delete() }
-                runCatching { MediaStoragePaths.pendingInvitesFile(rootDir).delete() }
-                runCatching { File(appContext.cacheDir, "outbox").deleteRecursively() }
-                runCatching { File(appContext.cacheDir, "FlashpaperDrafts").deleteRecursively() }
-                runCatching { onLocalCleanup?.invoke(uid) }
+                // 5. Verify local account media, icons, invitations, and image caches are gone.
+                deleteRequired(MediaStoragePaths.inboxDirectory(rootDir, uid))
+                deleteRequired(MediaStoragePaths.outboxDirectory(rootDir, uid))
+                deleteRequired(MediaStoragePaths.encryptedOutboxDirectory(rootDir, uid))
+                deleteRequired(File(MediaStoragePaths.avatarsDirectory(rootDir), "$uid.jpg"))
+                for (group in groups) {
+                    deleteRequired(File(MediaStoragePaths.groupIconsDirectory(rootDir), "${group.id}.png"))
+                }
+                groupRepository.invitationInbox.clearForAccount(uid)
+                appContext.imageLoader.memoryCache?.clear()
+                appContext.imageLoader.diskCache?.clear()
+                deleteRequired(File(appContext.cacheDir, "FlashpaperDrafts"))
+                onLocalCleanup?.invoke(uid)
             },
             reauthenticate = reauthenticate,
         )
@@ -456,12 +457,22 @@ class FlashpaperCloudContainer(
 
     fun close() {
         CloudPushBridge.unregister(pushDelegate)
+        authRepository.accountDeletionHandler = null
+        authRepository.accountIdentityChangeHandler = null
+        authRepository.close()
         reachabilityMonitor.stop()
         scope.cancel()
     }
 
     companion object {
         private const val HEX_CHARS = "0123456789abcdef"
+
+        internal fun deleteRequired(file: File) {
+            if (file.exists() && !file.deleteRecursively()) {
+                throw IOException("Unable to delete local account data at ${file.name}.")
+            }
+            if (file.exists()) throw IOException("Local account data remains at ${file.name}.")
+        }
 
         /**
          * Computes the deterministic Firestore document ID (`sha256(token)` lowercase hex)

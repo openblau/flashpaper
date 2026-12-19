@@ -73,7 +73,7 @@ class CloudSyncAndFlushTest {
             storeKey("pairing.owner", owner.publicKey)
         }
         var ready = false
-        val push = PeerPush(
+        var push = PeerPush(
             MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
             CoroutineScope(SupervisorJob()).apply { cancel() }, // No outbound push or media tasks.
             ownedGroup = { group.takeIf { ready } }, onInbox = {}, uid = { "owner" },
@@ -93,6 +93,11 @@ class CloudSyncAndFlushTest {
         claim(b, secondBox)
         assertTrue(push.memberships().isEmpty())
         ready = true
+        push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() },
+            ownedGroup = { group.takeIf { ready } }, onInbox = {}, uid = { "owner" },
+        )
         push.retryLinkRequests()
         claim(b, secondBox)
         claim(b, b.request(third))
@@ -201,6 +206,50 @@ class CloudSyncAndFlushTest {
         assertFalse(app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE).contains(pairSlot))
     }
 
+    @Test fun nearbyOfferEnrollmentRejectsInvalidPeersAndWithdrawsExactInvitation() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val owner = PublicKeyCryptography.generateAgreementKeyPair()
+        val peer = PublicKeyCryptography.generateAgreementKeyPair()
+        val group = FlashGroup(UUID.randomUUID().toString(), "Synthetic", "owner", isOwned = true)
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(owner)
+            storeKey("pairing.owner", owner.publicKey)
+        }
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() },
+            ownedGroup = { group }, onInbox = {}, uid = { "owner" },
+        )
+        val preferences = app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE)
+        val encoder = java.util.Base64.getEncoder()
+        val prefix = encoder.encodeToString(owner.publicKey) + "."
+        preferences.edit().clear()
+            .putBoolean(prefix + encoder.encodeToString(peer.publicKey), true)
+            .putBoolean(prefix + encoder.encodeToString(ByteArray(32)), true)
+            .putBoolean(prefix + encoder.encodeToString(owner.publicKey), true)
+            .commit()
+
+        try {
+            assertTrue(runCatching { push.nearbyOffer(group, ByteArray(32)) }.isFailure)
+            assertTrue(runCatching { push.nearbyOffer(group, owner.publicKey) }.isFailure)
+            val offer = push.nearbyOffer(group, peer.publicKey)
+            assertEquals(PhoneMembership.State.INVITED, offer.membership.state)
+            assertEquals(1, push.memberships().size)
+
+            push.withdrawNearbyOffer(offer.membership)
+            assertTrue(push.memberships().isEmpty())
+
+            val retained = push.nearbyOffer(group, peer.publicKey)
+            push.withdrawNearbyOffer(retained.membership.copy(generation = retained.membership.generation - 1))
+            push.withdrawNearbyOffer(retained.membership.copy(state = PhoneMembership.State.MEMBER))
+            assertEquals(1, push.memberships().size)
+            push.withdrawNearbyOffer(retained.membership)
+            assertTrue(push.memberships().isEmpty())
+        } finally {
+            preferences.edit().clear().commit()
+        }
+    }
+
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test fun phoneRosterDecodesInlineAvatarAndKeepsNamesWhenPhotosAreMissing() {
         val image = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
@@ -290,6 +339,11 @@ class CloudSyncAndFlushTest {
             "https://flashpaper.app/invite/AbCd1234_-xyz",
             InviteLinkParser.canonicalizeInviteUrl("  https://FLASHPAPER.APP/invite/AbCd1234_-xyz/  "),
         )
+        assertEquals(
+            "https://flashpaper.app/invite/AbCd1234_-xyz",
+            InviteLinkParser.canonicalizeInviteUrl("https://flashpaper.joeblau.com/invite/AbCd1234_-xyz"),
+        )
+        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper-app.web.app/invite/AbCd1234_-xyz"))
 
         // Reject untrusted hosts, http scheme, short tokens, nested paths, userinfo
         assertNull(InviteLinkParser.parseInviteToken("http://flashpaper.app/invite/AbCd123456"))
@@ -604,20 +658,22 @@ class CloudSyncAndFlushTest {
     // =========================================================================
 
     @Test
-    fun loadingInboxDiscardsLegacyMetadataWithoutReadingItIntoTaps() {
+    fun loadingInboxDiscardsLegacyMetadataWithoutReadingItIntoTaps() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val store = createDataStore(scope)
             val root = tempFolder.newFolder("legacy-inbox")
+            val auth = GoogleAuthRepository(store, scope = scope)
+            val uid = auth.signInDemoOffline().getOrThrow().uid
             val messages = CloudMessageRepository(
                 dataStore = store,
                 rootDir = root,
-                authRepository = GoogleAuthRepository(store, scope = scope),
-                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { "bob" }),
+                authRepository = auth,
+                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { uid }),
                 groupsProvider = { emptyList() },
                 scope = scope,
             )
-            val photo = MediaStoragePaths.nextInboxFile(root, "bob", CaptureMediaType.PHOTO)
+            val photo = MediaStoragePaths.nextInboxFile(root, uid, CaptureMediaType.PHOTO)
             val original = createJpeg(photo)
             val directory = photo.parentFile!!
             val legacy = File(directory, ".${photo.name}.meta.json")
@@ -625,7 +681,7 @@ class CloudSyncAndFlushTest {
             val orphan = File(directory, ".gone.mp4.meta.json").apply { writeText("{}") }
             val unrelated = File(directory, ".other.meta.json").apply { writeText("{}") }
 
-            val tap = messages.loadLocalInbox("bob").single()
+            val tap = messages.loadLocalInbox(uid).single()
             assertNull(tap.senderUid)
             assertNull(tap.metadata.latitude)
             assertNull(tap.metadata.longitude)
@@ -1369,11 +1425,12 @@ class CloudSyncAndFlushTest {
             assertEquals(demo.uid, auth.currentUidOrNull())
 
             auth.signOut()
-            auth.updateCachedUser(demo.copy(displayName = "Late profile save"))
+            assertFalse(auth.updateCachedUser(demo.copy(displayName = "Late profile save")))
             assertEquals(AuthState.SignedOut, auth.authState.value)
             assertEquals(AuthState.SignedOut, auth.refreshSession())
             assertEquals(0, groups.processPendingInvites())
-            assertEquals(listOf(link), inbox.pendingUrls.value)
+            assertEquals(emptyList<String>(), inbox.pendingUrls.value)
+            assertEquals(1, inbox.pendingCountForAccount(demo.uid))
         } finally {
             scope.cancel()
         }
@@ -1460,9 +1517,13 @@ class CloudSyncAndFlushTest {
             var failReceiptSave = true
 
             val flakyReceiptBackend = object : RemoteMessageStoreBackend by delegateBackend {
-                override suspend fun downloadVideoEnvelopeCiphertext(groupId: String, envelopeId: String): ByteArray? {
+                override suspend fun downloadVideoEnvelopeCiphertext(
+                    groupId: String,
+                    envelopeId: String,
+                    downloadBudget: InboxDownloadBudget?,
+                ): ByteArray? {
                     downloadCount.incrementAndGet()
-                    return delegateBackend.downloadVideoEnvelopeCiphertext(groupId, envelopeId)
+                    return delegateBackend.downloadVideoEnvelopeCiphertext(groupId, envelopeId, downloadBudget)
                 }
 
                 override suspend fun saveVideoReceipts(receipts: List<RemoteVideoReceiptRecord>) {
@@ -1527,8 +1588,10 @@ class CloudSyncAndFlushTest {
             assertTrue(aliceMessages.sendMedia(videoFile, CaptureMediaType.VIDEO, group, PlaybackMetadata()).isSuccess)
             val envelopeId = delegateBackend.allVideoEnvelopeIds().single()
 
-            // First sync: Bob decrypts the video, but Firestore receipt write fails -> envelope MUST stay alive!
-            assertEquals(1, bobMessages.syncInbox().getOrThrow().size)
+            // First sync persists the tap and processed state, reports the receipt failure, and keeps the envelope alive.
+            val firstSync = bobMessages.syncInbox()
+            assertTrue(firstSync.exceptionOrNull() is IOException)
+            assertEquals(1, bobMessages.inboxTaps.value.size)
             assertEquals(1, downloadCount.get())
             assertEquals(1, bobHaptics.playedCues.size)
             assertTrue(delegateBackend.allVideoEnvelopeIds().contains(envelopeId))
@@ -1630,6 +1693,103 @@ class CloudSyncAndFlushTest {
     }
 
     @Test
+    fun accountSwitchRestoresIndependentIdentitySnapshots() = runBlocking {
+        var uid = "alice"
+        val store = InMemorySecretKeyStore()
+        val backend = InMemoryRemotePkiStoreBackend()
+        val pki = CloudPkiRepository(store, { uid }, remoteBackendOverride = backend)
+
+        pki.ensureKeysBootstrapped().getOrThrow()
+        val aliceAgreement = pki.localAgreementKeyPair()!!
+        val aliceSigning = pki.localSigningKeyPair()!!
+
+        uid = "bob"
+        pki.ensureKeysBootstrapped().getOrThrow()
+        val bobAgreement = pki.localAgreementKeyPair()!!
+        val bobSigning = pki.localSigningKeyPair()!!
+        assertNotEquals(aliceAgreement, bobAgreement)
+        assertNotEquals(aliceSigning, bobSigning)
+
+        uid = "alice"
+        pki.ensureKeysBootstrapped().getOrThrow()
+        assertEquals(aliceAgreement, pki.localAgreementKeyPair())
+        assertEquals(aliceSigning, pki.localSigningKeyPair())
+        assertArrayEquals(
+            aliceAgreement.publicKey,
+            backend.fetchPublicKey("alice")!!.agreementPublicKey,
+        )
+        assertArrayEquals(
+            bobAgreement.publicKey,
+            backend.fetchPublicKey("bob")!!.agreementPublicKey,
+        )
+    }
+
+    @Test
+    fun failedRemoteResetRestoresExistingLocalKeyPairs() = runBlocking {
+        val store = InMemorySecretKeyStore()
+        val originalAgreement = PublicKeyCryptography.generateAgreementKeyPair()
+        val originalSigning = PublicKeyCryptography.generateSigningKeyPair()
+        store.storeAgreementKeyPair(originalAgreement)
+        store.storeSigningKeyPair(originalSigning)
+        val delegate = InMemoryRemotePkiStoreBackend()
+        val backend = object : RemotePkiStoreBackend by delegate {
+            override suspend fun savePublicKey(record: RemotePublicKeyRecord) {
+                throw IOException("Synthetic recoverable backend failure")
+            }
+        }
+        val pki = CloudPkiRepository(store, { "alice" }, remoteBackendOverride = backend)
+
+        assertTrue(pki.resetKeys().isFailure)
+        assertEquals(originalAgreement, store.readAgreementKeyPair())
+        assertEquals(originalSigning, store.readSigningKeyPair())
+    }
+
+    @Test
+    fun cloudBatchesAcceptOnlyDistinctValidAccountIdentifiersAndLibraryValidatedKeys() = runBlocking {
+        val requested = mutableListOf<List<String>>()
+        val delegate = InMemoryRemotePkiStoreBackend()
+        val backend = object : RemotePkiStoreBackend by delegate {
+            override suspend fun fetchPublicKeys(uids: List<String>): List<RemotePublicKeyRecord> {
+                requested.add(uids)
+                return emptyList()
+            }
+        }
+        val pki = CloudPkiRepository(InMemorySecretKeyStore(), { "alice" }, remoteBackendOverride = backend)
+        val resolved = pki.fetchRecipientPublicKeys(
+            listOf("alice", "", "bad/id", " alice ", "alice", "bob.smith"),
+        )
+        assertTrue(resolved.isEmpty())
+        assertEquals(listOf(listOf("alice", "bob.smith")), requested)
+        assertEquals(
+            listOf("alice", "bob.smith"),
+            AccountIdentifier.validDistinct(listOf("alice", "bad/id", "alice", "bob.smith")),
+        )
+
+        val agreement = PublicKeyCryptography.generateAgreementKeyPair()
+        val signing = PublicKeyCryptography.generateSigningKeyPair()
+        val validRecord = RemotePublicKeyRecord(
+            documentId = CloudSchema.publicKeyDocumentId("alice"),
+            ownerUid = "alice",
+            creatorUid = "alice",
+            agreementPublicKey = agreement.publicKey,
+            signingPublicKey = signing.publicKey,
+            videoEnvelopeVersion = 1,
+            updatedAtEpochMs = 1L,
+        )
+        val lowOrderRecord = validRecord.copy(
+            documentId = CloudSchema.publicKeyDocumentId("low-order"),
+            ownerUid = "low-order",
+            creatorUid = "low-order",
+            agreementPublicKey = ByteArray(32),
+        )
+        val filtered = CloudPkiRepository.filterAndDeduplicateRecipientKeys(
+            records = listOf(validRecord, lowOrderRecord),
+            expectedUids = setOf("alice", "low-order"),
+        )
+        assertEquals(listOf("alice"), filtered.map { it.uid })
+    }
+
+    @Test
     fun deleteAccountWipesGroupsKeysLocalMediaAndSignsOut() = runBlocking {
         val context = RuntimeEnvironment.getApplication()
         val keyStore = InMemorySecretKeyStore()
@@ -1653,6 +1813,14 @@ class CloudSyncAndFlushTest {
             val inboxFile = File(inboxDir, "tap-1.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
             val avatarFile = File(MediaStoragePaths.avatarsDirectory(context.filesDir).apply { mkdirs() }, "${user.uid}.jpg")
                 .apply { writeBytes(byteArrayOf(4, 5, 6)) }
+            val outboxDir = MediaStoragePaths.outboxDirectory(context.filesDir, user.uid).apply { mkdirs() }
+            val outboxFile = File(outboxDir, "pending.mp4").apply { writeBytes(byteArrayOf(7, 8)) }
+            val encryptedDir = MediaStoragePaths.encryptedOutboxDirectory(context.filesDir, user.uid).apply { mkdirs() }
+            File(encryptedDir, "pending.dat").writeBytes(byteArrayOf(9))
+            val otherOutbox = MediaStoragePaths.outboxDirectory(context.filesDir, "other-account").apply { mkdirs() }
+            val otherPending = File(otherOutbox, "pending.jpg").apply { writeBytes(byteArrayOf(10)) }
+            val iconFile = File(MediaStoragePaths.groupIconsDirectory(context.filesDir), "${createdGroup.id}.png")
+            assertTrue(iconFile.exists())
             var cleanedUid: String? = null
 
             val result = container.deleteAccount(
@@ -1665,6 +1833,12 @@ class CloudSyncAndFlushTest {
             assertEquals(0, container.pkiRepository.keyByteCount())
             assertFalse(inboxFile.exists())
             assertFalse(avatarFile.exists())
+            assertFalse(outboxFile.exists())
+            assertFalse(encryptedDir.exists())
+            assertFalse(iconFile.exists())
+            assertTrue(otherPending.exists())
+            otherOutbox.deleteRecursively()
+            Unit
         } finally {
             container.close()
         }
@@ -1882,6 +2056,41 @@ class CloudSyncAndFlushTest {
             val taps = bobMessages.syncInbox().getOrThrow()
             assertEquals(1, taps.size)
             assertArrayEquals(jpegBytes, File(taps[0].filePath).readBytes())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun coalescedFollowUpFailureIsReturnedToEveryWaiter() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val coordinator = InboxRefreshCoordinator(scope)
+            val firstStarted = CompletableDeferred<Unit>()
+            val releaseFirst = CompletableDeferred<Unit>()
+            val scans = AtomicInteger(0)
+            val first = async {
+                coordinator.request(triggeredByPush = false) {
+                    if (scans.incrementAndGet() == 1) {
+                        firstStarted.complete(Unit)
+                        releaseFirst.await()
+                        InboxSyncOutcome.NO_DATA
+                    } else {
+                        InboxSyncOutcome.FAILED
+                    }
+                }
+            }
+            firstStarted.await()
+            val pushed = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                coordinator.request(triggeredByPush = true) {
+                    InboxSyncOutcome.NO_DATA
+                }
+            }
+            kotlinx.coroutines.yield()
+            releaseFirst.complete(Unit)
+            assertEquals(InboxSyncOutcome.FAILED, first.await())
+            assertEquals(InboxSyncOutcome.FAILED, pushed.await())
+            assertEquals(2, scans.get())
         } finally {
             scope.cancel()
         }

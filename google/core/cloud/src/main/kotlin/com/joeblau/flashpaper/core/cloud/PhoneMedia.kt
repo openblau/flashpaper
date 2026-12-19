@@ -11,12 +11,15 @@ import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.*
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
@@ -102,6 +105,8 @@ internal data class MediaFrame(
     }
 }
 
+internal typealias PeerMediaConnector = suspend (user: String, peer: String, channel: PeerChannel, idleShutdownMs: Long?) -> Unit
+
 internal class PhoneMedia(
     private val context: Context,
     private val scope: CoroutineScope,
@@ -109,6 +114,7 @@ internal class PhoneMedia(
     private val uid: () -> String?,
     private val onInbox: (String) -> Unit,
     private val httpClientProvider: (() -> OkHttpClient)? = null,
+    private val backgroundConnector: PeerMediaConnector? = null,
 ) {
     private val root = File(context.noBackupFilesDir, "peer-media")
     private val files = context.filesDir
@@ -120,9 +126,15 @@ internal class PhoneMedia(
             .build()
     }
     private val sessions = mutableMapOf<String, Job>()
+    private val connectionLocks = ConcurrentHashMap<String, Mutex>()
     private val outboundSignals = ConcurrentHashMap<String, Channel<Unit>>()
     private val eventsByPeer = ConcurrentHashMap<String, Channel<Any>>()
-    private val backgroundWaiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    private val enqueueMutex = Mutex()
+    private val backgroundWaiterLock = Any()
+    private val backgroundWaiters = mutableMapOf<TransferKey, MutableSet<CompletableDeferred<Unit>>>()
+
+    private data class TransferKey(val route: String, val mediaId: String)
+
     @Volatile
     private var active = false
 
@@ -151,14 +163,45 @@ internal class PhoneMedia(
         sessions.clear()
     }
 
+    @Synchronized
+    fun onAccountTransition() {
+        sessions.values.forEach { it.cancel() }
+        sessions.clear()
+        outboundSignals.values.forEach { it.close() }
+        outboundSignals.clear()
+        eventsByPeer.values.forEach { it.close() }
+        eventsByPeer.clear()
+        val waiters = synchronized(backgroundWaiterLock) {
+            backgroundWaiters.values.flatMap { it.toList() }.also { backgroundWaiters.clear() }
+        }
+        waiters.forEach { it.cancel() }
+    }
+
+    @Synchronized
+    fun deleteAccountTransferData(routes: Set<String>) {
+        onAccountTransition()
+        val editor = history.edit()
+        for (route in routes) {
+            val directory = File(root, route)
+            if (directory.exists() && !directory.deleteRecursively()) {
+                throw java.io.IOException("Unable to delete account peer media.")
+            }
+            editor.remove("ids.$route").remove(route).remove("updated.$route")
+        }
+        check(editor.commit()) { "Unable to delete account peer transfer receipts." }
+    }
+
     fun refresh() {
         pruneRouteMetadata(System.currentTimeMillis())
         scope.launch(Dispatchers.IO) {
             val user = uid()
+            val revision = push.groupChanges.value
             val members = if (user != null) push.memberships().filter { it.state == MEMBER } else emptyList()
-            val routes = members.associateBy { push.channel(requireNotNull(user), it.peer).incoming }
+            val routes = members.distinctBy { it.peer }.mapNotNull { row ->
+                runCatching { push.channel(requireNotNull(user), row.peer).incoming to row }.getOrNull()
+            }.toMap()
             synchronized(this@PhoneMedia) {
-                if (!active || user != uid()) return@launch
+                if (!active || user != uid() || revision != push.groupChanges.value) return@launch
                 for (route in sessions.keys - routes.keys) sessions.remove(route)?.cancel()
                 for ((route, row) in routes) {
                     if (sessions[route]?.isActive == true) continue
@@ -172,10 +215,30 @@ internal class PhoneMedia(
                     }
                 }
             }
-            root.listFiles().orEmpty().forEach { dir ->
-                dir.listFiles().orEmpty().filter { it.lastModified() < System.currentTimeMillis() - MediaFrame.DAY }
-                    .forEach { it.deleteRecursively() }
+            pruneExpiredTransfers()
+        }
+    }
+
+    internal fun retireRoute(route: String) {
+        synchronized(this) {
+            sessions.remove(route)?.cancel()
+        }
+        scope.launch(Dispatchers.IO) {
+            connectionLocks.computeIfAbsent(route) { Mutex() }.withLock {
+                File(root, route).deleteRecursively()
             }
+        }
+    }
+
+    internal fun pruneExpiredTransfers(now: Long = System.currentTimeMillis()) {
+        val activeRoutes = synchronized(this) {
+            sessions.filterValues { it.isActive }.keys.toSet()
+        } + connectionLocks.filterValues { it.isLocked }.keys
+        root.listFiles().orEmpty().forEach { dir ->
+            if (dir.name in activeRoutes) return@forEach
+            dir.listFiles().orEmpty()
+                .filter { it.lastModified() < now - MediaFrame.DAY }
+                .forEach { it.deleteRecursively() }
         }
     }
 
@@ -238,6 +301,30 @@ internal class PhoneMedia(
      * so the photo/video downloads immediately while the sender's phone is still online.
      * Returns `true` when the expected media (or an idle drain) completed.
      */
+    internal fun installBackgroundWaiter(route: String, mediaId: String): CompletableDeferred<Unit>? =
+        synchronized(backgroundWaiterLock) {
+            if (alreadyReceived(route, mediaId)) return@synchronized null
+            val key = TransferKey(route, mediaId)
+            val waiter = CompletableDeferred<Unit>()
+            backgroundWaiters.getOrPut(key) { mutableSetOf() }.add(waiter)
+            waiter
+        }
+
+    private fun removeBackgroundWaiter(key: TransferKey, waiter: CompletableDeferred<Unit>) {
+        synchronized(backgroundWaiterLock) {
+            val waiters = backgroundWaiters[key] ?: return@synchronized
+            waiters.remove(waiter)
+            if (waiters.isEmpty()) backgroundWaiters.remove(key)
+        }
+    }
+
+    internal fun completeBackgroundWaiters(route: String, mediaId: String) {
+        val waiters = synchronized(backgroundWaiterLock) {
+            backgroundWaiters.remove(TransferKey(route, mediaId))?.toList().orEmpty()
+        }
+        waiters.forEach { it.complete(Unit) }
+    }
+
     suspend fun syncInBackground(
         peerId: String?,
         expectedMediaId: String? = null,
@@ -257,107 +344,151 @@ internal class PhoneMedia(
         }
         if (channels.isEmpty()) return@withContext false
 
-        if (expectedMediaId != null && channels.any { (_, ch) -> alreadyReceived(ch.incoming, expectedMediaId) }) {
-            return@withContext true
+        val registrations = if (expectedMediaId == null) {
+            emptyList()
+        } else {
+            channels.map { (_, channel) ->
+                val key = TransferKey(channel.incoming, expectedMediaId)
+                key to installBackgroundWaiter(channel.incoming, expectedMediaId)
+            }
         }
-
-        if (active) {
-            refresh()
-            if (expectedMediaId == null) return@withContext true
-            val waiter = backgroundWaiters.computeIfAbsent(expectedMediaId) { CompletableDeferred() }
-            return@withContext withTimeoutOrNull(timeoutMs) { waiter.await(); true } ?: false
-        }
-
-        val waiter = expectedMediaId?.let { id ->
-            backgroundWaiters.computeIfAbsent(id) { CompletableDeferred() }
-        }
+        val waiters = registrations.mapNotNull { (key, waiter) -> waiter?.let { key to it } }
         try {
+            if (expectedMediaId != null && registrations.any { it.second == null }) {
+                return@withContext true
+            }
+            if (active) {
+                refresh()
+                if (expectedMediaId != null) {
+                    return@withContext withTimeoutOrNull(timeoutMs) {
+                        select<Unit> {
+                            waiters.forEach { (_, waiter) -> waiter.onAwait { } }
+                        }
+                        true
+                    } ?: false
+                }
+                // Without a media ID, fall through and wait for actual transfer activity.
+            }
+
+            val failedConnections = AtomicInteger(0)
             withTimeoutOrNull(timeoutMs) {
                 coroutineScope {
                     val jobs = channels.map { (peer, channel) ->
                         launch {
                             runCatching {
-                                connect(
-                                    user = user,
-                                    peer = peer,
-                                    channel = channel,
-                                    idleShutdownMs = BACKGROUND_IDLE_SHUTDOWN_MS,
-                                )
-                            }
+                                if (backgroundConnector != null) {
+                                    backgroundConnector(user, peer, channel, BACKGROUND_IDLE_SHUTDOWN_MS)
+                                } else {
+                                    connect(
+                                        user = user,
+                                        peer = peer,
+                                        channel = channel,
+                                        idleShutdownMs = BACKGROUND_IDLE_SHUTDOWN_MS,
+                                    )
+                                }
+                            }.onFailure { failedConnections.incrementAndGet() }
                         }
                     }
-                    if (waiter != null) {
-                        waiter.await()
-                        // Brief grace so the final ACK flushes cleanly over the socket.
+                    if (waiters.isNotEmpty()) {
+                        select<Unit> {
+                            waiters.forEach { (_, waiter) -> waiter.onAwait { } }
+                        }
                         delay(200L)
                         jobs.forEach { it.cancel() }
                     } else {
                         jobs.joinAll()
                     }
                 }
-                true
+                waiters.isNotEmpty() || failedConnections.get() == 0
             } ?: false
         } finally {
-            if (expectedMediaId != null && waiter != null) {
-                backgroundWaiters.remove(expectedMediaId, waiter)
+            waiters.forEach { (key, waiter) -> removeBackgroundWaiter(key, waiter) }
+        }
+    }
+
+    suspend fun enqueue(
+        bytes: ByteArray,
+        type: Int,
+        targets: List<PhoneMembership>,
+        id: UUID = UUID.randomUUID(),
+        sent: Long = System.currentTimeMillis(),
+        sender: String? = null,
+    ) = enqueuePayload(bytes.size, type, targets, id, sent, sender) { offset, length ->
+        bytes.copyOfRange(offset, offset + length)
+    }
+
+    internal suspend fun enqueue(
+        file: File,
+        size: Int,
+        type: Int,
+        targets: List<PhoneMembership>,
+        id: UUID,
+        sent: Long,
+        sender: String? = null,
+    ) {
+        require(file.isFile && file.length() == size.toLong())
+        java.io.RandomAccessFile(file, "r").use { input ->
+            enqueuePayload(size, type, targets, id, sent, sender) { offset, length ->
+                val bytes = ByteArray(length)
+                input.seek(offset.toLong())
+                input.readFully(bytes)
+                bytes
             }
         }
     }
 
-    suspend fun enqueue(bytes: ByteArray, type: Int, targets: List<PhoneMembership>, id: UUID = UUID.randomUUID(),
-                        sent: Long = System.currentTimeMillis(), sender: String? = null) =
-        enqueueInternal(bytes.size, type, targets, id, sent, sender) { offset, size -> bytes.copyOfRange(offset, offset + size) }
-
-    suspend fun enqueue(file: File, type: Int, targets: List<PhoneMembership>, id: UUID = UUID.randomUUID(),
-                        sent: Long = System.currentTimeMillis(), sender: String? = null) = withContext(Dispatchers.IO) {
-        val user = requireNotNull(uid())
-        val current = push.memberships()
-        require(targets.all { it.state == MEMBER && it in current })
-        val channels = targets.map { push.channel(user, it.peer) }
-        val touchedRoutes = stageMediaFile(file, root, type, targets, channels, id, sent)
-        check(user == uid())
-        for (route in touchedRoutes) outboundSignals[route]?.trySend(Unit)
-        refresh()
-        val preview = FlashPreview.from(sender, type)
-        for (row in targets) scope.launch(Dispatchers.IO) { runCatching { push.mediaPending(row, id, preview) } }
-        Unit
-    }
-
-    private suspend fun enqueueInternal(
-        size: Int, type: Int, targets: List<PhoneMembership>, id: UUID, sent: Long, sender: String?,
-        read: (Int, Int) -> ByteArray,
+    private suspend fun enqueuePayload(
+        size: Int,
+        type: Int,
+        targets: List<PhoneMembership>,
+        id: UUID,
+        sent: Long,
+        sender: String?,
+        readChunk: (offset: Int, length: Int) -> ByteArray,
     ) = withContext(Dispatchers.IO) {
         require(size in 1..MediaFrame.MAX && type in 1..4)
         val user = requireNotNull(uid())
-        val current = push.memberships()
-        require(targets.all { it.state == MEMBER && it in current })
-        val staged = mutableListOf<Pair<File, File>>()
-        val touchedRoutes = HashSet<String>(targets.size)
-        try {
-            for (row in targets) {
-                val channel = push.channel(user, row.peer)
-                touchedRoutes.add(channel.incoming)
-                val directory = File(root, channel.incoming)
-                val final = File(directory, id.toString())
-                if (final.exists()) continue
-                val tmp = File(directory, "." + UUID.randomUUID())
-                check(tmp.mkdirs())
-                staged.add(tmp to final)
-                for (offset in 0 until size step MediaFrame.CHUNK) {
-                    val header = MediaFrame(type, row.group, row.generation, !row.owned, id, sent, size, offset)
-                    val plain = header.encode(read(offset, header.end - offset))
-                    File(tmp, offset.toString()).writeBytes(PublicKeyCryptography.sealSymmetric(plain, channel.mediaSend))
+        val (queuedTargets, touchedRoutes) = enqueueMutex.withLock {
+            val current = push.memberships()
+            require(targets.all { it.state == MEMBER && it in current })
+            val staged = mutableListOf<Pair<File, File>>()
+            val queued = mutableListOf<PhoneMembership>()
+            val touched = HashSet<String>(targets.size)
+            try {
+                for (row in targets) {
+                    val channel = push.channel(user, row.peer)
+                    touched.add(channel.incoming)
+                    val directory = File(root, channel.incoming)
+                    val final = File(directory, id.toString())
+                    if (final.exists()) continue
+                    val tmp = File(directory, "." + UUID.randomUUID())
+                    check(tmp.mkdirs())
+                    staged.add(tmp to final)
+                    for (offset in 0 until size step MediaFrame.CHUNK) {
+                        val header = MediaFrame(type, row.group, row.generation, !row.owned, id, sent, size, offset)
+                        val plain = header.encode(readChunk(offset, header.end - offset))
+                        File(tmp, offset.toString()).writeBytes(PublicKeyCryptography.sealSymmetric(plain, channel.mediaSend))
+                    }
+                    queued.add(row)
                 }
+                val latest = push.memberships()
+                check(user == uid() && targets.all { it.state == MEMBER && it in latest })
+                for ((tmp, final) in staged) check(tmp.renameTo(final))
+            } finally {
+                staged.forEach { it.first.deleteRecursively() }
             }
-            check(user == uid())
-            for ((tmp, final) in staged) check(tmp.renameTo(final))
-        } finally { staged.forEach { it.first.deleteRecursively() } }
+            queued to touched
+        }
         for (route in touchedRoutes) {
             outboundSignals[route]?.trySend(Unit)
         }
         refresh()
         val preview = FlashPreview.from(sender, type)
-        for (row in targets) scope.launch(Dispatchers.IO) { runCatching { push.mediaPending(row, id, preview) } }
+        coroutineScope {
+            queuedTargets.map { row ->
+                launch(Dispatchers.IO) { runCatching { push.mediaPending(row, id, preview) } }
+            }.joinAll()
+        }
         Unit
     }
 
@@ -384,11 +515,24 @@ internal class PhoneMedia(
         }
     }
 
+    internal suspend fun withRouteSession(route: String, block: suspend () -> Unit) =
+        connectionLocks.computeIfAbsent(route) { Mutex() }.withLock { block() }
+
     private suspend fun connect(
         user: String,
         peer: String,
         channel: PeerChannel,
         idleShutdownMs: Long? = null,
+    ) = withRouteSession(channel.incoming) {
+        if (user != uid()) return@withRouteSession
+        connectSession(user, peer, channel, idleShutdownMs)
+    }
+
+    private suspend fun connectSession(
+        user: String,
+        peer: String,
+        channel: PeerChannel,
+        idleShutdownMs: Long?,
     ) = coroutineScope {
         val ticket = push.requestStreamTicket(user, channel)
         val request = Request.Builder().url("wss://flashpaper-live.smelt-cash.workers.dev/v1")
@@ -427,11 +571,7 @@ internal class PhoneMedia(
             return roster
         }
         val profiles = mutableMapOf<Pair<String, Boolean>, Job>()
-        val lastProfileRequestSent = mutableMapOf<Pair<String, Boolean>, Long>()
         val requestedProfiles = mutableMapOf<Pair<String, Boolean>, Long>()
-        val lastProfileReceived = mutableMapOf<Pair<String, Boolean>, Long>()
-        val lastRosterRequests = mutableMapOf<String, Long>()
-        val lastRosterSent = mutableMapOf<String, Long>()
         fun stopProfiles() {
             profiles.values.forEach { it.cancel() }
             profiles.clear()
@@ -549,27 +689,21 @@ internal class PhoneMedia(
                         if (plain.firstOrNull()?.toInt() == MediaFrame.ROSTER) {
                             val frame = runCatching { MediaFrame.decode(plain) }.getOrNull() ?: continue
                             if (!ready || requestedProfiles[frame.group to !frame.toOwner] != frame.generation) continue
-                            val prevSent = lastRosterSent[frame.group]
-                            if (prevSent != null && frame.sent <= prevSent) continue
                             val owner = members().singleOrNull { it.peer == peer && frame.matches(it, true) } ?: continue
-                            lastRosterSent[frame.group] = frame.sent
                             push.storeRoster(user, owner, frame.sent, plain.copyOfRange(MediaFrame.HEADER, plain.size))
                             continue
                         }
                         val frame = MediaFrame.decode(plain)
                         if (frame.isProfile) {
                             val key = frame.group to !frame.toOwner
-                            if (!ready || requestedProfiles[key] != frame.generation ||
-                                frame.sent <= (lastProfileReceived[key] ?: 0L)) continue
+                            // Authenticated arrival order wins; sender clocks can roll back (C0343).
+                            if (!ready || requestedProfiles[key] != frame.generation) continue
                             val row = members().singleOrNull { it.peer == peer && frame.matches(it, true) } ?: continue
                             val profile = decodePeerProfile(plain.copyOfRange(MediaFrame.HEADER, plain.size), frame.sent) ?: continue
-                            lastProfileReceived[key] = frame.sent
                             push.storePeerProfile(user, row, profile)
                         } else if (frame.isRosterRequest) {
                             if (!ready) continue
                             val owner = members().singleOrNull { it.peer == peer && frame.matches(it, true) } ?: continue
-                            if (frame.sent <= (lastRosterRequests[frame.group] ?: 0L)) continue
-                            lastRosterRequests[frame.group] = frame.sent
                             val payload = push.rosterSnapshot(user, owner) ?: continue
                             val response = MediaFrame(MediaFrame.ROSTER, frame.group, frame.generation, false,
                                 frame.id, System.currentTimeMillis(), payload.size)
@@ -580,9 +714,6 @@ internal class PhoneMedia(
                                     it.owned == frame.toOwner && it.state == MEMBER
                             }) continue
                             val key = frame.group to frame.toOwner
-                            val prevSent = lastProfileRequestSent[key]
-                            if (prevSent != null && frame.sent <= prevSent) continue
-                            lastProfileRequestSent[key] = frame.sent
                             profiles.remove(key)?.cancel()
                             profiles[key] = launch {
                                 try { sendProfileUpdates(user, peer, channel, socket, frame) }
@@ -600,7 +731,7 @@ internal class PhoneMedia(
                             pending = null
                         } else {
                             val members = members()
-                            val owner = members.single { it.peer == peer && frame.matches(it, true) }
+                            val owner = members.singleOrNull { it.peer == peer && frame.matches(it, true) } ?: continue
                             if (frame.id.toString() !in receipts) {
                                 directory.mkdirs()
                                 if (frame.offset == 0) {
@@ -613,10 +744,19 @@ internal class PhoneMedia(
                                 if (frame.end == frame.size) {
                                     val others = frame.forwardingTargets(owner, members)
                                     if (others.isNotEmpty()) {
+                                        check(user == uid() && owner in push.memberships())
                                         // Never trust unverified EXIF author strings when forwarding notifications;
                                         // use only the owner's local peer label if assigned.
                                         val verifiedSender = push.labelForPeer(user, peer)
-                                        enqueue(partial, frame.type, others, frame.id, frame.sent, sender = verifiedSender)
+                                        enqueue(
+                                            file = partial,
+                                            size = frame.size,
+                                            type = frame.type,
+                                            targets = others,
+                                            id = frame.id,
+                                            sent = frame.sent,
+                                            sender = verifiedSender,
+                                        )
                                     }
                                     check(user == uid() && owner in push.memberships())
                                     val inbox = MediaStoragePaths.inboxDirectory(files, user).apply { mkdirs() }
@@ -631,7 +771,11 @@ internal class PhoneMedia(
                                         .putLong("updated.${channel.incoming}", System.currentTimeMillis())
                                         .remove(channel.incoming)
                                         .commit()
-                                    val wasPending = push.markPendingPeerMediaResolved(user, frame.id.toString())
+                                    val wasPending = push.markPendingPeerMediaResolved(
+                                        user = user,
+                                        mediaId = frame.id.toString(),
+                                        route = channel.incoming,
+                                    )
                                     onInbox(user)
                                     push.notifyNotificationsChanged(user, alertNewArrival = !wasPending)
                                     receiving = null
@@ -639,7 +783,7 @@ internal class PhoneMedia(
                             }
                             check(socket.send(PublicKeyCryptography.sealSymmetric(frame.ack.encode(), channel.mediaSend).toByteString()))
                             if (frame.end == frame.size) {
-                                backgroundWaiters.remove(frame.id.toString())?.complete(Unit)
+                                completeBackgroundWaiters(channel.incoming, frame.id.toString())
                             }
                         }
                     }

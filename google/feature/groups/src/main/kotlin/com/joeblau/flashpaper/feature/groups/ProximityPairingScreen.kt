@@ -146,6 +146,10 @@ import com.joeblau.flashpaper.core.pairing.PairingQrCodec
 import com.joeblau.flashpaper.core.pairing.PairingState
 import com.joeblau.flashpaper.core.pairing.PairingUiSnapshot
 import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.PhonePairingIdentity
+import com.joeblau.flashpaper.core.pairing.NfcInvitePayload
+import com.joeblau.flashpaper.core.pairing.PhonePairingDevice
+import com.joeblau.flashpaper.core.pairing.PhonePairingDeviceFactory
 import com.joeblau.flashpaper.core.pairing.PhonePairingSession
 import com.joeblau.flashpaper.core.pairing.PhonePairingState
 import com.joeblau.flashpaper.core.pairing.ProximityPairingCoordinator
@@ -157,6 +161,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal fun requiredPairingPermissions(sdk: Int): List<String> = buildList {
@@ -527,11 +533,15 @@ class ProximityPairingViewModel(
     private val appContext: Context,
     private val pkiRepository: PkiRepository?,
     private val peerNotifications: PeerNotifications? = null,
+    private val phoneSessionFactory: PhonePairingDeviceFactory? = null,
 ) : ViewModel() {
     private val _phone = MutableStateFlow<PhonePairingState>(PhonePairingState.Searching)
     val phone = _phone.asStateFlow()
-    private var device: PhonePairingSession? = null
+    private var device: PhonePairingDevice? = null
     private var preparation: Job? = null
+    private val sessionCommandMutex = Mutex()
+    private var commandGeneration = 0L
+    private var externalJoinUrl: String? = null
 
     fun confirmPhone() = device?.confirm()
 
@@ -550,7 +560,9 @@ class ProximityPairingViewModel(
     }
 
     private fun stopPhone() {
+        commandGeneration += 1L
         preparation?.cancel()
+        preparation = null
         device?.stop()
         device = null
     }
@@ -623,36 +635,71 @@ class ProximityPairingViewModel(
     fun startActiveMode() {
         val canDiscover = nearbyAllowed ?: return
         stopPhone()
+        externalJoinUrl = null
+        val generation = commandGeneration
         val current = _screenState.value
         val discoverPhone = current.selectedMode == PairingMode.JOIN
         if (discoverPhone || current.selectedGroup?.isOwned == true) {
             _phone.value = if (discoverPhone) PhonePairingState.Discovering else PhonePairingState.Searching
             preparation = viewModelScope.launch {
-                coordinator.stopAndAwait()
-                if (!canDiscover) return@launch
-                val key = try {
-                    pkiRepository?.pairingPublicKey()
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    null
-                }
-                if (key == null || key.size != 32) {
-                    _phone.value = PhonePairingState.Failed("Unlock your account to load your encryption key, then try again.")
-                    return@launch
-                }
-                val push = requireNotNull(peerNotifications)
-                device = PhonePairingSession(appContext, viewModelScope, key, discoverPhone,
-                    offer = { push.nearbyOffer(requireNotNull(current.selectedGroup), it) },
-                    receiveOffer = push::receiveOffer,
-                ) { state ->
-                    _phone.value = state
-                    if (state is PhonePairingState.Paired) {
-                        viewModelScope.launch { runCatching { push.refresh() } }
+                sessionCommandMutex.withLock {
+                    if (generation != commandGeneration) return@launch
+                    coordinator.stopAndAwait()
+                    if (!canDiscover || generation != commandGeneration) return@launch
+                    val key = try {
+                        pkiRepository?.pairingPublicKey()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
                     }
+                    if (key == null || !PhonePairingIdentity.isValidPublicKey(key)) {
+                        _phone.value = PhonePairingState.Failed("Unlock your account to load your encryption key, then try again.")
+                        return@launch
+                    }
+                    val push = peerNotifications ?: run {
+                        _phone.value = PhonePairingState.Failed("Nearby pairing is unavailable for this account.")
+                        return@launch
+                    }
+                    val newDevice = phoneSessionFactory?.create(
+                        viewModelScope,
+                        key,
+                        discoverPhone,
+                        { push.nearbyOffer(requireNotNull(current.selectedGroup), it) },
+                        push::receiveOffer,
+                        push::withdrawNearbyOffer,
+                    ) { state ->
+                        if (generation != commandGeneration) return@create
+                        _phone.value = state
+                        if (state is PhonePairingState.Paired) {
+                            viewModelScope.launch { runCatching { push.refresh() } }
+                        }
+                    } ?: PhonePairingSession(
+                        appContext,
+                        viewModelScope,
+                        key,
+                        discoverPhone,
+                        offer = { push.nearbyOffer(requireNotNull(current.selectedGroup), it) },
+                        receiveOffer = push::receiveOffer,
+                        withdrawOffer = push::withdrawNearbyOffer,
+                    ) { state ->
+                        if (generation != commandGeneration) return@PhonePairingSession
+                        _phone.value = state
+                        if (state is PhonePairingState.Paired) {
+                            viewModelScope.launch { runCatching { push.refresh() } }
+                        }
+                    }
+                    if (generation != commandGeneration) {
+                        newDevice.stop()
+                        return@launch
+                    }
+                    device = newDevice
+                    newDevice.start()
                 }
-                device?.start()
+                if (generation != commandGeneration) return@launch
+                val push = peerNotifications ?: return@launch
                 push.groupChanges.collect {
+                    if (generation != commandGeneration) return@collect
                     val row = (_phone.value as? PhonePairingState.Paired)?.membership ?: return@collect
                     val next = push.memberships().firstOrNull {
                         !it.owned && it.group == row.group && it.peer == row.peer && it.generation == row.generation
@@ -661,7 +708,13 @@ class ProximityPairingViewModel(
                         ?: PhonePairingState.Failed("This invitation is no longer available.")
                 }
             }
-        } else coordinator.stop()
+        } else {
+            preparation = viewModelScope.launch {
+                sessionCommandMutex.withLock {
+                    if (generation == commandGeneration) coordinator.stopAndAwait()
+                }
+            }
+        }
     }
 
     fun sendInviteManually() {
@@ -675,14 +728,50 @@ class ProximityPairingViewModel(
             return false
         }
         _screenState.update { it.copy(selectedMode = PairingMode.JOIN) }
-        coordinator.acceptExternalInvite(normalized)
+        startExternalJoin(normalized)
         return true
+    }
+
+    fun acceptNfcPayload(payload: NfcInvitePayload) {
+        val normalized = PairingQrCodec.parseScannedPayload(payload.inviteUrl) ?: run {
+            haptics?.play(HapticCue.ERROR)
+            return
+        }
+        _screenState.update { it.copy(selectedMode = PairingMode.JOIN) }
+        startExternalJoin(normalized, payload.groupName, payload.hostName)
+    }
+
+    private fun startExternalJoin(
+        inviteUrl: String,
+        groupNameHint: String? = null,
+        hostNameHint: String? = null,
+    ) {
+        if (externalJoinUrl == inviteUrl && coordinator.uiState.value.state in setOf(PairingState.EXCHANGING, PairingState.JOINED)) {
+            return
+        }
+        stopPhone()
+        externalJoinUrl = inviteUrl
+        val generation = commandGeneration
+        preparation = viewModelScope.launch {
+            sessionCommandMutex.withLock {
+                if (generation != commandGeneration) return@launch
+                coordinator.stopAndAwait()
+                if (generation != commandGeneration) return@launch
+                coordinator.acceptExternalInvite(inviteUrl, groupNameHint, hostNameHint)
+            }
+        }
     }
 
     fun stopSession() {
         stopPhone()
+        externalJoinUrl = null
         nearbyAllowed = null
-        coordinator.stop()
+        val generation = commandGeneration
+        preparation = viewModelScope.launch {
+            sessionCommandMutex.withLock {
+                if (generation == commandGeneration) coordinator.stopAndAwait()
+            }
+        }
     }
 
     private fun syncAvailableGroups(all: List<FlashGroup>) {
@@ -865,7 +954,7 @@ fun ProximityPairingScreen(
                     val result = NfcPairingReader.readInvite(tag)
                     withContext(Dispatchers.Main) {
                         result.onSuccess { payload ->
-                            viewModel.coordinator.acceptNfcPayload(payload)
+                            viewModel.acceptNfcPayload(payload)
                         }.onFailure {
                             haptics?.play(HapticCue.ERROR)
                         }

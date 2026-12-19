@@ -22,6 +22,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import android.icu.text.BreakIterator
 import java.util.Base64
 import java.util.Locale
 import java.util.zip.CRC32
@@ -123,15 +124,8 @@ object GroupIconCodec {
     private const val COLOR_GLOSS_BOTTOM_ARGB: Int = 0x40000000
     private const val COLOR_SCRIM_BOTTOM_ARGB: Int = 0xB8000000.toInt()
 
-    /**
-     * Union of Android's [GroupIconSpec.CURATED_SYMBOLS] and Apple's `GroupIcon.symbols`
-     * (includes `"pawprint.fill"` for cross-platform iOS -> Android icon decoding and
-     * `"cup.and.saucer.fill"` from `:core:model`).
-     */
-    val ALLOWED_SYMBOLS: Set<String> = LinkedHashSet<String>().apply {
-        addAll(GroupIconSpec.CURATED_SYMBOLS)
-        add("pawprint.fill")
-    }
+    /** Exact shared symbol set accepted by both Android and Apple's `GroupIcon.symbols`. */
+    val ALLOWED_SYMBOLS: Set<String> = GroupIconSpec.CURATED_SYMBOLS.toSet()
 
     val CURATED_SYMBOL_LABELS: Map<String, String> = mapOf(
         "person.2.fill" to "Friends",
@@ -144,7 +138,6 @@ object GroupIconCodec {
         "gamecontroller.fill" to "Games",
         "music.note" to "Music",
         "airplane" to "Travel",
-        "cup.and.saucer.fill" to "Coffee",
     )
 
     private val json: Json = Json {
@@ -200,7 +193,7 @@ object GroupIconCodec {
      * and multi-emoji strings like `"🌵🌵"`. Mirrors `GroupIcon.isEmoji` + `value.count == 1`.
      */
     fun isValidEmoji(value: String): Boolean {
-        if (value.isEmpty()) return false
+        if (value.isEmpty() || !isSingleGraphemeCluster(value)) return false
         val codePoints = extractCodePoints(value)
         if (codePoints.isEmpty()) return false
 
@@ -219,9 +212,9 @@ object GroupIconCodec {
             }
         }
 
-        // Case 2: Regional Indicator flag pair (e.g. "🇮🇹") — must be exactly 2 regional indicators.
+        // Case 2: Regional Indicator symbol or flag pair, with no extra joined code points.
         if (isRegionalIndicator(first)) {
-            return codePoints.size == 2 && isRegionalIndicator(codePoints[1])
+            return codePoints.size in 1..2 && codePoints.all(::isRegionalIndicator)
         }
 
         // Case 3: Subdivision tag flag (U+1F3F4 + tag chars U+E0020..U+E007E + cancel tag U+E007F).
@@ -1074,6 +1067,14 @@ object GroupIconCodec {
             ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
             ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
             (bytes[offset + 3].toInt() and 0xFF)
+
+    private fun isSingleGraphemeCluster(value: String): Boolean {
+        val iterator = runCatching { BreakIterator.getCharacterInstance(Locale.ROOT) }.getOrNull()
+            ?: return true
+        iterator.setText(value)
+        if (iterator.first() != 0) return false
+        return iterator.next() == value.length && iterator.next() == BreakIterator.DONE
+    }
 
     private fun extractCodePoints(value: String): IntArray {
         val count = value.codePointCount(0, value.length)

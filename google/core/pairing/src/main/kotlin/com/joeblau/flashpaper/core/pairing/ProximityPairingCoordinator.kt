@@ -63,6 +63,7 @@ interface PairingTransportListener {
     fun onFoundHost(peerKey: String, hostName: String?, groupName: String?)
     fun onPeerConnected(peerKey: String)
     fun onPeerDisconnected(peerKey: String)
+    fun onDeliveryFailed(peerKey: String)
     fun onReceiveMessage(message: PairingWireMessage, peerKey: String)
     fun onTransportError(message: String)
 }
@@ -94,6 +95,7 @@ class NearbyConnectionsTransport(
     private val ephemeralId: String = "TS-${UUID.randomUUID().toString().replace("-", "").take(8).uppercase()}"
     private val connectedEndpoints: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val requestedEndpoints: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val payloadEndpoints = ConcurrentHashMap<Long, String>()
 
     @Volatile
     private var localEndpointName: String = EndpointMetadataCodec.encode(ephemeralId, null, null)
@@ -112,7 +114,18 @@ class NearbyConnectionsTransport(
                 }
         }
 
-        override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) = Unit
+        override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
+            when (update.status) {
+                PayloadTransferUpdate.Status.SUCCESS -> payloadEndpoints.remove(update.payloadId)
+                PayloadTransferUpdate.Status.FAILURE,
+                PayloadTransferUpdate.Status.CANCELED,
+                -> {
+                    payloadEndpoints.remove(update.payloadId)
+                    if (!isStopped) listener.onDeliveryFailed(endpointId)
+                }
+                else -> Unit
+            }
+        }
     }
 
     private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
@@ -242,20 +255,30 @@ class NearbyConnectionsTransport(
     }
 
     override fun send(message: PairingWireMessage, peerKey: String) {
-        if (isStopped || peerKey !in connectedEndpoints) return
+        if (isStopped) return
+        if (peerKey !in connectedEndpoints) {
+            listener.onDeliveryFailed(peerKey)
+            return
+        }
         val bytes = try {
             PairingWireCodec.encode(message)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed encoding pairing message for $peerKey: ${t.localizedMessage}")
+            listener.onDeliveryFailed(peerKey)
             return
         }
         try {
-            connectionsClient.sendPayload(peerKey, Payload.fromBytes(bytes))
+            val payload = Payload.fromBytes(bytes)
+            payloadEndpoints[payload.id] = peerKey
+            connectionsClient.sendPayload(peerKey, payload)
                 .addOnFailureListener { error ->
+                    payloadEndpoints.remove(payload.id)
                     Log.w(TAG, "Failed sending pairing payload to $peerKey: ${error.localizedMessage}")
+                    if (!isStopped) listener.onDeliveryFailed(peerKey)
                 }
         } catch (t: Throwable) {
             Log.w(TAG, "Exception sending pairing payload to $peerKey: ${t.localizedMessage}")
+            if (!isStopped) listener.onDeliveryFailed(peerKey)
         }
     }
 
@@ -265,6 +288,7 @@ class NearbyConnectionsTransport(
         runCatching { connectionsClient.stopAllEndpoints() }
         connectedEndpoints.clear()
         requestedEndpoints.clear()
+        payloadEndpoints.clear()
     }
 
     private fun stopDiscoveryAndAdvertising() {
@@ -342,6 +366,25 @@ data class UwbRemoteCredentials(
         result = 31 * result + (sessionKeyInfo?.contentHashCode() ?: 0)
         return result
     }
+}
+
+internal fun validateUwbRangingCredentials(
+    local: UwbLocalCredentials,
+    remote: UwbRemoteCredentials,
+): String? {
+    if (local.addressBytes.size !in setOf(2, 8) || remote.addressBytes.size !in setOf(2, 8)) {
+        return "UWB addresses must contain 2 or 8 bytes"
+    }
+    if (local.addressBytes.contentEquals(remote.addressBytes)) return "UWB peer address matches the local address"
+    val channel = if (local.isController) local.channel else remote.channel
+    val preambleIndex = if (local.isController) local.preambleIndex else remote.preambleIndex
+    val sessionId = if (local.isController) local.sessionId else remote.sessionId
+    val sessionKeyInfo = if (local.isController) local.sessionKeyInfo else remote.sessionKeyInfo
+    if (channel == null || channel <= 0 || preambleIndex == null || preambleIndex <= 0 || sessionId == null || sessionId == 0) {
+        return "Incomplete UWB complex channel or session ID"
+    }
+    if (sessionKeyInfo?.size != 8) return "UWB session key must contain 8 bytes"
+    return null
 }
 
 /**
@@ -447,18 +490,14 @@ class AndroidUwbRangingEngine(
     ) : UwbRangingSessionHandle {
 
         override fun startRanging(remote: UwbRemoteCredentials): Flow<UwbRangingEvent> {
-            if (remote.addressBytes.isEmpty()) {
-                return flowOf(UwbRangingEvent.Unavailable("Remote UWB address is empty"))
+            validateUwbRangingCredentials(localCredentials, remote)?.let { reason ->
+                return flowOf(UwbRangingEvent.Unavailable(reason))
             }
 
-            val channel = if (localCredentials.isController) localCredentials.channel else remote.channel
-            val preambleIndex = if (localCredentials.isController) localCredentials.preambleIndex else remote.preambleIndex
-            val sessionId = if (localCredentials.isController) localCredentials.sessionId else remote.sessionId
+            val channel = requireNotNull(if (localCredentials.isController) localCredentials.channel else remote.channel)
+            val preambleIndex = requireNotNull(if (localCredentials.isController) localCredentials.preambleIndex else remote.preambleIndex)
+            val sessionId = requireNotNull(if (localCredentials.isController) localCredentials.sessionId else remote.sessionId)
             val sessionKeyInfo = if (localCredentials.isController) localCredentials.sessionKeyInfo else remote.sessionKeyInfo
-
-            if (channel == null || preambleIndex == null || sessionId == null) {
-                return flowOf(UwbRangingEvent.Unavailable("Incomplete UWB complex channel or session ID"))
-            }
 
             val parameters = RangingParameters(
                 uwbConfigType = RangingParameters.CONFIG_UNICAST_DS_TWR,
@@ -591,9 +630,16 @@ class ProximityPairingCoordinator(
     private val peerGroups = mutableMapOf<String, String>()
     private val peerUwbAvailable = mutableMapOf<String, Boolean>()
     private val peerDistances = mutableMapOf<String, Float>()
+    private val peerDistanceTimestamps = mutableMapOf<String, Long>()
     private val peerCloseness = mutableMapOf<String, Float>()
     private val peerZones = mutableMapOf<String, PairingZone>()
+    private val peerSessionIds = mutableMapOf<String, Long>()
+    private var nextPeerSessionId = 0L
     private val sentInvitePeers = mutableSetOf<String>()
+    private val acknowledgedInvitePeers = mutableSetOf<String>()
+    private var acceptanceInFlightKey: String? = null
+    private val completedAcceptanceKeys = mutableSetOf<String>()
+    private var externalInviteUrl: String? = null
     private var primaryConnectedPeerKey: String? = null
 
     private val resolvedLocalDisplayName: String
@@ -765,6 +811,11 @@ class ProximityPairingCoordinator(
 
         coordinatorScope.launch {
             val job = stateMutex.withLock {
+                if (mode == PairingMode.JOIN && externalInviteUrl == normalizedUrl &&
+                    _uiState.value.state in setOf(PairingState.EXCHANGING, PairingState.JOINED)
+                ) {
+                    return@withLock null
+                }
                 resetSessionLocked(keepMode = PairingMode.JOIN)
                 prepareAcceptIncomingInviteLocked(
                     expectedGen = sessionGeneration,
@@ -774,7 +825,7 @@ class ProximityPairingCoordinator(
                     fromPeerKey = null,
                 )
             }
-            job.start()
+            job?.start()
         }
     }
 
@@ -869,9 +920,16 @@ class ProximityPairingCoordinator(
         peerGroups.clear()
         peerUwbAvailable.clear()
         peerDistances.clear()
+        peerDistanceTimestamps.clear()
         peerCloseness.clear()
         peerZones.clear()
+        peerSessionIds.clear()
         sentInvitePeers.clear()
+        acknowledgedInvitePeers.clear()
+        acceptanceInFlightKey = null
+        completedAcceptanceKeys.clear()
+        externalInviteUrl = null
+        _pairedMembers.value = emptyList()
 
         primaryConnectedPeerKey = null
         activeGroupId = null
@@ -915,6 +973,15 @@ class ProximityPairingCoordinator(
                 }
             }
 
+            override fun onDeliveryFailed(peerKey: String) {
+                coordinatorScope.launch {
+                    stateMutex.withLock {
+                        if (gen != sessionGeneration) return@withLock
+                        handlePeerDisconnectedLocked(peerKey)
+                    }
+                }
+            }
+
             override fun onReceiveMessage(message: PairingWireMessage, peerKey: String) {
                 coordinatorScope.launch {
                     handleMessage(gen, message, peerKey)
@@ -941,7 +1008,9 @@ class ProximityPairingCoordinator(
 
     private suspend fun handlePeerConnected(gen: Long, peerKey: String) {
         val setupJobToStart = stateMutex.withLock {
-            if (gen != sessionGeneration) return@withLock null
+            if (gen != sessionGeneration || peerKey in detectorsByPeer) return@withLock null
+            val peerSessionId = ++nextPeerSessionId
+            peerSessionIds[peerKey] = peerSessionId
             primaryConnectedPeerKey = peerKey
             detectorsByPeer[peerKey] = ProximityTapDetector()
             val supported = uwbEngine.isHardwareSupported()
@@ -985,7 +1054,7 @@ class ProximityPairingCoordinator(
                 }
 
                 val rangingJobToStart = stateMutex.withLock {
-                    if (gen != sessionGeneration) {
+                    if (gen != sessionGeneration || peerSessionIds[peerKey] != peerSessionId) {
                         handle?.close()
                         return@withLock null
                     }
@@ -1023,7 +1092,7 @@ class ProximityPairingCoordinator(
 
                     val pendingRemote = pendingRemoteUwbByPeer.remove(peerKey)
                     if (pendingRemote != null && peerUwbAvailable[peerKey] == true) {
-                        prepareUwbRangingLocked(gen, peerKey, handle, pendingRemote)
+                        prepareUwbRangingLocked(gen, peerSessionId, peerKey, handle, pendingRemote)
                     } else {
                         null
                     }
@@ -1039,13 +1108,19 @@ class ProximityPairingCoordinator(
     private fun handlePeerDisconnectedLocked(peerKey: String) {
         uwbSetupJobsByPeer.remove(peerKey)?.cancel()
         uwbRangingJobsByPeer.remove(peerKey)?.cancel()
-        uwbHandlesByPeer.remove(peerKey)?.close()
+        uwbHandlesByPeer.remove(peerKey)?.let { runCatching { it.close() } }
         pendingRemoteUwbByPeer.remove(peerKey)
         detectorsByPeer.remove(peerKey)
         peerDistances.remove(peerKey)
+        peerDistanceTimestamps.remove(peerKey)
         peerCloseness.remove(peerKey)
         peerZones.remove(peerKey)
         peerUwbAvailable.remove(peerKey)
+        peerSessionIds.remove(peerKey)
+        peerNames.remove(peerKey)
+        peerGroups.remove(peerKey)
+        sentInvitePeers.remove(peerKey)
+        acknowledgedInvitePeers.remove(peerKey)
 
         if (primaryConnectedPeerKey == peerKey) {
             primaryConnectedPeerKey = detectorsByPeer.keys.firstOrNull()
@@ -1053,9 +1128,9 @@ class ProximityPairingCoordinator(
 
         when (_uiState.value.state) {
             PairingState.JOINED,
-            PairingState.EXCHANGING,
             PairingState.IDLE,
             -> return
+            PairingState.EXCHANGING -> if (mode == PairingMode.JOIN) return
             else -> Unit
         }
 
@@ -1080,7 +1155,7 @@ class ProximityPairingCoordinator(
         when (message) {
             is PairingWireMessage.Hello -> {
                 stateMutex.withLock {
-                    if (gen != sessionGeneration) return@withLock
+                    if (gen != sessionGeneration || peerKey !in detectorsByPeer || message.mode == mode) return@withLock
                     if (message.displayName.isNotBlank()) {
                         peerNames[peerKey] = message.displayName.trim()
                     }
@@ -1096,7 +1171,11 @@ class ProximityPairingCoordinator(
 
             is PairingWireMessage.UwbAddress -> {
                 val rangingJobToStart = stateMutex.withLock {
-                    if (gen != sessionGeneration) return@withLock null
+                    if (gen != sessionGeneration || peerKey !in detectorsByPeer) return@withLock null
+                    if (message.isController != mode.isJoin) {
+                        markPeerUwbUnavailableLocked(peerKey)
+                        return@withLock null
+                    }
                     if (message.displayName.isNotBlank()) {
                         peerNames[peerKey] = message.displayName.trim()
                     }
@@ -1114,8 +1193,9 @@ class ProximityPairingCoordinator(
                     )
 
                     val handle = uwbHandlesByPeer[peerKey]
-                    val job = if (handle != null && peerUwbAvailable[peerKey] == true) {
-                        prepareUwbRangingLocked(gen, peerKey, handle, remote)
+                    val peerSessionId = peerSessionIds[peerKey]
+                    val job = if (handle != null && peerSessionId != null && peerUwbAvailable[peerKey] == true) {
+                        prepareUwbRangingLocked(gen, peerSessionId, peerKey, handle, remote)
                     } else {
                         if (peerUwbAvailable[peerKey] != false) {
                             pendingRemoteUwbByPeer[peerKey] = remote
@@ -1130,13 +1210,17 @@ class ProximityPairingCoordinator(
 
             is PairingWireMessage.TapDetected -> {
                 stateMutex.withLock {
-                    if (gen != sessionGeneration || mode != PairingMode.SHARE) return@withLock
+                    if (gen != sessionGeneration || mode != PairingMode.SHARE || peerKey !in detectorsByPeer) return@withLock
                     // Require locally verified UWB proximity (<= 0.35m). When UWB is unavailable,
                     // never auto-deliver an invite from an unverified remote TapDetected packet —
                     // the host must explicitly confirm via sendInviteManually().
                     val localDistance = peerDistances[peerKey]
+                    val measuredAt = peerDistanceTimestamps[peerKey]
+                    val measurementAge = measuredAt?.let { clockMs() - it }
                     val localUwb = peerUwbAvailable[peerKey] ?: false
-                    if (localUwb && localDistance != null && localDistance <= HOST_TAP_CONFIRM_MAX_METERS) {
+                    if (localUwb && localDistance != null && localDistance <= HOST_TAP_CONFIRM_MAX_METERS &&
+                        measurementAge != null && measurementAge in 0L..HOST_TAP_CONFIRM_MAX_AGE_MS
+                    ) {
                         _uiState.value = _uiState.value.copy(
                             state = PairingState.TAPPED,
                             zone = PairingZone.TAP_THRESHOLD,
@@ -1149,7 +1233,7 @@ class ProximityPairingCoordinator(
 
             is PairingWireMessage.GroupOffer -> {
                 val acceptJobToStart = stateMutex.withLock {
-                    if (gen != sessionGeneration || mode != PairingMode.JOIN) return@withLock null
+                    if (gen != sessionGeneration || mode != PairingMode.JOIN || peerKey !in detectorsByPeer) return@withLock null
                     prepareAcceptIncomingInviteLocked(
                         expectedGen = gen,
                         inviteUrl = message.inviteUrl,
@@ -1163,7 +1247,22 @@ class ProximityPairingCoordinator(
 
             is PairingWireMessage.AcceptAck -> {
                 val shouldRefreshCloud = stateMutex.withLock {
-                    if (gen != sessionGeneration || mode != PairingMode.SHARE) return@withLock false
+                    if (gen != sessionGeneration || mode != PairingMode.SHARE ||
+                        peerKey !in sentInvitePeers || peerKey in acknowledgedInvitePeers
+                    ) return@withLock false
+                    when (message.outcome) {
+                        is PairingJoinResult.Joined,
+                        is PairingJoinResult.AlreadyMember,
+                        -> {
+                            acknowledgedInvitePeers.add(peerKey)
+                            haptics?.play(HapticCue.SUCCESS)
+                        }
+                        is PairingJoinResult.Failed -> {
+                            sentInvitePeers.remove(peerKey)
+                            detectorsByPeer[peerKey]?.reset()
+                            haptics?.play(HapticCue.ERROR)
+                        }
+                    }
                     val event = PairedMemberEvent(
                         displayName = message.displayName.ifBlank { peerNames[peerKey] ?: DEFAULT_FRIEND_NAME },
                         outcome = message.outcome,
@@ -1172,14 +1271,6 @@ class ProximityPairingCoordinator(
                     val updatedMembers = listOf(event) + _pairedMembers.value
                     _pairedMembers.value = updatedMembers
 
-                    when (message.outcome) {
-                        is PairingJoinResult.Joined,
-                        is PairingJoinResult.AlreadyMember,
-                        -> haptics?.play(HapticCue.SUCCESS)
-                        is PairingJoinResult.Failed -> haptics?.play(HapticCue.ERROR)
-                    }
-
-                    // Return Host to SEARCHING so Host can immediately tap another friend's phone too.
                     _uiState.value = PairingUiSnapshot(
                         mode = PairingMode.SHARE,
                         state = PairingState.SEARCHING,
@@ -1190,6 +1281,9 @@ class ProximityPairingCoordinator(
                         shareUrl = activeShareUrl,
                         pairedMembers = updatedMembers,
                     )
+                    if (message.outcome is PairingJoinResult.Failed && peerKey in detectorsByPeer) {
+                        emitConnectedStateLocked(peerKey)
+                    }
 
                     message.outcome is PairingJoinResult.Joined
                 }
@@ -1204,7 +1298,7 @@ class ProximityPairingCoordinator(
 
             is PairingWireMessage.Cancel -> {
                 stateMutex.withLock {
-                    if (gen != sessionGeneration) return@withLock
+                    if (gen != sessionGeneration || peerKey !in detectorsByPeer) return@withLock
                     handlePeerDisconnectedLocked(peerKey)
                 }
             }
@@ -1213,24 +1307,26 @@ class ProximityPairingCoordinator(
 
     private fun prepareUwbRangingLocked(
         gen: Long,
+        peerSessionId: Long,
         peerKey: String,
         handle: UwbRangingSessionHandle,
         remote: UwbRemoteCredentials,
-    ): Job {
+    ): Job? {
+        validateUwbRangingCredentials(handle.localCredentials, remote)?.let {
+            markPeerUwbUnavailableLocked(peerKey)
+            return null
+        }
         uwbRangingJobsByPeer[peerKey]?.cancel()
         val job = coordinatorScope.launch(start = CoroutineStart.LAZY) {
             handle.startRanging(remote).collect { event ->
                 stateMutex.withLock {
-                    if (gen != sessionGeneration) return@withLock
+                    if (gen != sessionGeneration || peerSessionIds[peerKey] != peerSessionId) return@withLock
                     when (event) {
                         is UwbRangingEvent.Distance -> {
                             processDistanceSampleLocked(peerKey, event.meters)
                         }
                         UwbRangingEvent.PeerDisconnected -> {
-                            peerDistances.remove(peerKey)
-                            peerCloseness[peerKey] = 0f
-                            peerZones[peerKey] = PairingZone.FAR
-                            emitConnectedStateLocked(peerKey)
+                            markPeerUwbUnavailableLocked(peerKey)
                         }
                         is UwbRangingEvent.Unavailable -> {
                             markPeerUwbUnavailableLocked(peerKey)
@@ -1248,17 +1344,25 @@ class ProximityPairingCoordinator(
         pendingRemoteUwbByPeer.remove(peerKey)
         peerUwbAvailable[peerKey] = false
         peerDistances.remove(peerKey)
+        peerDistanceTimestamps.remove(peerKey)
         peerCloseness[peerKey] = 0f
         peerZones[peerKey] = PairingZone.FAR
+        detectorsByPeer[peerKey]?.reset()
         emitConnectedStateLocked(peerKey)
     }
 
     private fun processDistanceSampleLocked(peerKey: String, distanceMeters: Float) {
-        val detector = detectorsByPeer.getOrPut(peerKey) { ProximityTapDetector() }
-        val reading = detector.record(distanceMeters = distanceMeters, timestampMs = clockMs())
-        if (!distanceMeters.isFinite() || distanceMeters <= 0f) return
+        val detector = detectorsByPeer[peerKey] ?: return
+        if (!distanceMeters.isFinite() || distanceMeters <= 0f) {
+            peerDistances.remove(peerKey)
+            peerDistanceTimestamps.remove(peerKey)
+            return
+        }
+        val measuredAt = clockMs()
+        val reading = detector.record(distanceMeters = distanceMeters, timestampMs = measuredAt)
 
         peerDistances[peerKey] = reading.distanceMeters
+        peerDistanceTimestamps[peerKey] = measuredAt
         peerCloseness[peerKey] = reading.closeness
         peerZones[peerKey] = reading.zone
         primaryConnectedPeerKey = peerKey
@@ -1290,7 +1394,7 @@ class ProximityPairingCoordinator(
     }
 
     private fun deliverInviteLocked(peerKey: String) {
-        if (mode != PairingMode.SHARE) return
+        if (mode != PairingMode.SHARE || peerKey !in detectorsByPeer) return
         if (peerKey in sentInvitePeers) return
         val shareUrl = activeShareUrl ?: return
         val groupName = activeGroupName ?: return
@@ -1332,7 +1436,13 @@ class ProximityPairingCoordinator(
         groupName: String,
         hostName: String,
         fromPeerKey: String?,
-    ): Job {
+    ): Job? {
+        val acceptanceKey = "${fromPeerKey ?: "external"}:${PairingQrCodec.extractInviteToken(inviteUrl) ?: inviteUrl}"
+        if (acceptanceInFlightKey != null || acceptanceKey in completedAcceptanceKeys ||
+            _uiState.value.state == PairingState.JOINED
+        ) return null
+        acceptanceInFlightKey = acceptanceKey
+        if (fromPeerKey == null) externalInviteUrl = inviteUrl
         acceptJob?.cancel()
         haptics?.play(HapticCue.TAP)
         _uiState.value = PairingUiSnapshot(
@@ -1368,6 +1478,8 @@ class ProximityPairingCoordinator(
 
                 stateMutex.withLock {
                     if (expectedGen != sessionGeneration) return@withLock
+                    acceptanceInFlightKey = null
+                    completedAcceptanceKeys.add(acceptanceKey)
                     val outcome = if (alreadyMember) PairingJoinResult.AlreadyMember else PairingJoinResult.Joined
                     if (fromPeerKey != null) {
                         transport?.send(
@@ -1399,6 +1511,7 @@ class ProximityPairingCoordinator(
                 val message = t.localizedMessage ?: "Failed accepting group invite."
                 stateMutex.withLock {
                     if (expectedGen != sessionGeneration) return@withLock
+                    acceptanceInFlightKey = null
                     if (fromPeerKey != null) {
                         transport?.send(
                             PairingWireMessage.AcceptAck(
@@ -1467,6 +1580,7 @@ class ProximityPairingCoordinator(
 
     companion object {
         const val HOST_TAP_CONFIRM_MAX_METERS: Float = 0.35f
+        const val HOST_TAP_CONFIRM_MAX_AGE_MS: Long = 1_200L
         const val DEFAULT_DISPLAY_NAME: String = "Flashpaper User"
         const val DEFAULT_GROUP_NAME: String = "Flashpaper Group"
         const val DEFAULT_FRIEND_NAME: String = "Friend"

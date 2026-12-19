@@ -137,10 +137,13 @@ class PeerPushTest {
         val member = com.joeblau.flashpaper.core.model.PhoneMembership(f.group, "Media", "peer", true, now,
             com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER)
         val other = member.copy(peer = "other", generation = now - 1)
-        val rows = listOf(member, other, other.copy(peer = "new", generation = now + MediaFrame.DAY + 1),
+        // #94 (C0342): a member whose generation is ahead of the sender's clock is still forwarded.
+        // #85 (C0134): only a generation beyond the accepted one-day skew window is excluded.
+        val rows = listOf(member, other, other.copy(peer = "new", generation = now + 1),
+            other.copy(peer = "late", generation = now + MediaFrame.DAY + 1),
             other.copy(group = java.util.UUID.randomUUID().toString()),
             other.copy(state = com.joeblau.flashpaper.core.model.PhoneMembership.State.INVITED))
-        assertEquals(listOf(other), f.forwardingTargets(member, rows))
+        assertEquals(listOf(other, other.copy(peer = "new", generation = now + 1)), f.forwardingTargets(member, rows))
         assertTrue(f.forwardingTargets(member.copy(owned = false), rows).isEmpty())
         assertTrue(f.matches(member, true))
         assertFalse(f.matches(member, false))
@@ -261,5 +264,26 @@ class PeerPushTest {
         } finally {
             root.deleteRecursively()
         }
+    }
+
+    @Test fun migrationMergesConfirmedMembersAndToleratesFutureMembershipFields() {
+        val now = 1_700_000_000_000L
+        val member = PhoneMembership(
+            java.util.UUID.randomUUID().toString(), "Crew", b.publicKey.web64(), true, now, State.MEMBER,
+        )
+        val invited = member.copy(generation = now + 10_000L, state = State.INVITED)
+        assertEquals(member, mergeMigratedMembership(member, invited))
+        assertEquals(member, mergeMigratedMembership(invited, member))
+        assertEquals(
+            member.copy(state = State.CLOSED, generation = invited.generation),
+            mergeMigratedMembership(member, invited.copy(state = State.CLOSED)),
+        )
+        val deduplicated = deduplicatePeerDeliveryTargets(listOf(a to member, b to member, a to member.copy(peer = "other")))
+        assertEquals(2, deduplicated.size)
+        assertEquals(a, deduplicated.first().first)
+
+        val encoded = phoneMembershipJson.encodeToString(listOf(member))
+        val withFutureFields = encoded.substringBeforeLast("}") + ",\"futureField\":{\"enabled\":true}}]"
+        assertEquals(listOf(member), phoneMembershipJson.decodeFromString<List<PhoneMembership>>(withFutureFields))
     }
 }

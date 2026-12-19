@@ -236,17 +236,24 @@ class SavedTapsAndEditModeTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val inbox = tempFolder.newFolder("inbox_copy")
         val archiveDir = File(tempFolder.root, "SavedTaps/copy_fallback")
+        val attributes = mutableMapOf<Pair<File, String>, ByteArray>()
         val store = SavedTapStore(
             directory = archiveDir,
             ioDispatcher = dispatcher,
             linkFile = { src, dst -> SavedTapStore.DefaultFileLinker.atomicCopy(src, dst) },
+            readExtendedAttribute = { file, name -> attributes[file to name] },
+            writeExtendedAttribute = { file, name, value -> attributes[file to name] = value },
         )
 
         val bytes = "cross-filesystem-video".toByteArray()
         val src = File(inbox, "0005-copy.mp4").apply { writeBytes(bytes) }
+        attributes[src to "user.flashpaper.sender"] = "sender-uid".toByteArray()
+        attributes[src to "user.flashpaper.group"] = "group-id".toByteArray()
         val saved = store.save(src).getOrThrow()
 
         assertArrayEquals(bytes, saved.readBytes())
+        assertArrayEquals("sender-uid".toByteArray(), attributes[saved to "user.flashpaper.sender"])
+        assertArrayEquals("group-id".toByteArray(), attributes[saved to "user.flashpaper.group"])
         assertEquals(listOf("0005-copy.mp4"), store.listItems().getOrThrow().map { it.name })
         val tempFiles = archiveDir.listFiles()?.filter { it.name.startsWith(".tmp_") }.orEmpty()
         assertTrue(tempFiles.isEmpty())

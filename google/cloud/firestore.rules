@@ -291,7 +291,9 @@ service cloud.firestore {
     match /publicKeys/{docId} {
       allow read: if isSignedIn();
       allow create, update: if isSignedIn()
-        && (docId == request.auth.uid || docId == ('flashpaper-public-key-' + request.auth.uid))
+        && (docId == request.auth.uid || docId == ('flashpaper-public-key-' + request.auth.uid)
+          || (docId.size() == ('flashpaper-public-key-' + request.auth.uid).size() + 65
+            && docId.startsWith('flashpaper-public-key-' + request.auth.uid + '-')))
         && matchesCreator(request.resource.data, request.auth.uid)
         && (!('ownerUid' in request.resource.data) || request.resource.data.ownerUid == request.auth.uid)
         && (
@@ -307,7 +309,9 @@ service cloud.firestore {
         && request.resource.data.videoEnvelopeVersion is int
         && request.resource.data.videoEnvelopeVersion >= 1;
       allow delete: if isSignedIn()
-        && (docId == request.auth.uid || docId == ('flashpaper-public-key-' + request.auth.uid));
+        && (docId == request.auth.uid || docId == ('flashpaper-public-key-' + request.auth.uid)
+          || (docId.size() == ('flashpaper-public-key-' + request.auth.uid).size() + 65
+            && docId.startsWith('flashpaper-public-key-' + request.auth.uid + '-')));
     }
 
     match /privateKeys/{uid} {
@@ -472,7 +476,8 @@ service cloud.firestore {
       }
 
       match /messages/{messageId} {
-        allow read: if canReadGroup(groupId);
+        allow read: if canReadGroup(groupId)
+          || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
         allow create: if canWriteGroup(groupId)
           && request.resource.data.creatorUid == request.auth.uid
           && request.resource.data.groupId == groupId
@@ -491,7 +496,8 @@ service cloud.firestore {
       }
 
       match /videoEnvelopes/{envelopeId} {
-        allow read: if canReadGroup(groupId);
+        allow read: if canReadGroup(groupId)
+          || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
         allow create: if canWriteGroup(groupId)
           && envelopeId.matches('^video-[0-9a-f]{64}$')
           && request.resource.data.creatorUid == request.auth.uid

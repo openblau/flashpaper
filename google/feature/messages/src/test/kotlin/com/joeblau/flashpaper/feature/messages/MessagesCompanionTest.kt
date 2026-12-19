@@ -193,6 +193,20 @@ class MessagesCompanionTest {
         assertTrue(open.shouldExpire)
         assertNotNull(open.mediaUriString)
 
+        for (sharedLink in listOf(
+            FlashMessageLink.encodeCustomScheme(id),
+            FlashMessageLink.encodeAppleCanonicalLink(id),
+        )) {
+            val route = FlashIncomingIntentRouter.resolve(
+                action = Intent.ACTION_VIEW,
+                dataUriString = sharedLink,
+                mimeType = "video/mp4",
+                extraMediaUriString = "content://com.joeblau.flashpaper.messages.fileprovider/flashpaper_messages_drafts/a/capture.mp4",
+            )
+            assertTrue(route is FlashIncomingRoute.OpenReceivedFlash)
+            assertEquals(id, (route as FlashIncomingRoute.OpenReceivedFlash).link?.id)
+        }
+
         // Spoofed/invalid remote URL falls back safely to DirectCompose with unavailable message.
         val invalidRoute = FlashIncomingIntentRouter.resolve(
             action = Intent.ACTION_VIEW,

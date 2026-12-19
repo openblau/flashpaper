@@ -16,6 +16,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.google.firebase.firestore.Blob
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import com.google.firebase.storage.FirebaseStorage
 import com.google.firebase.storage.StorageException
 import com.joeblau.flashpaper.core.crypto.DeliveryPlan
@@ -35,6 +36,7 @@ import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.InboxTap
 import com.joeblau.flashpaper.core.model.MessageRepository
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,12 +50,16 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Encrypted individual `Message` envelope (used for photos, read-only groups, and legacy video fallback).
@@ -113,14 +119,113 @@ data class RemoteVideoReceiptRecord(
     )
 }
 
-/**
- * Scan result returned by a single remote group / public inbox scan pass.
- */
+internal fun remoteVideoReceiptPayload(receipt: RemoteVideoReceiptRecord): Map<String, Any> = mapOf(
+    "receiptId" to receipt.receiptId,
+    "recordType" to CloudRecordType.VIDEO_RECEIPT,
+    "envelopeId" to receipt.envelopeId,
+    CloudSchema.MessageKey.VIDEO_REFERENCE.rawValue to receipt.envelopeId,
+    "groupId" to receipt.groupId,
+    "createdAtEpochMs" to receipt.createdAtEpochMs,
+)
+
+internal suspend fun persistVideoReceiptBatches(
+    receipts: List<RemoteVideoReceiptRecord>,
+    exists: suspend (RemoteVideoReceiptRecord) -> Boolean,
+    writeBatch: suspend (List<RemoteVideoReceiptRecord>) -> Unit,
+) {
+    val unique = LinkedHashMap<Pair<String, String>, RemoteVideoReceiptRecord>()
+    for (receipt in receipts) {
+        val key = receipt.groupId to receipt.receiptId
+        val previous = unique.putIfAbsent(key, receipt)
+        require(previous == null || previous == receipt) { "Conflicting video receipt references." }
+    }
+    for (chunk in unique.values.chunked(50)) {
+        val missing = chunk.filterNot { exists(it) }
+        if (missing.isEmpty()) continue
+        try {
+            writeBatch(missing)
+        } catch (batchError: Throwable) {
+            if (batchError is CancellationException) throw batchError
+            for (receipt in missing) {
+                if (exists(receipt)) continue
+                try {
+                    writeBatch(listOf(receipt))
+                } catch (writeError: Throwable) {
+                    if (writeError is CancellationException) throw writeError
+                    if (!exists(receipt)) throw writeError
+                }
+            }
+        }
+    }
+}
+
+internal suspend fun collectOrphanedDriveDeliveries(
+    deliveries: List<PersonalDrive.Entry>,
+    currentUid: String,
+    nowEpochMs: Long,
+    liveStoragePaths: suspend (String) -> Set<String>?,
+    delete: suspend (String) -> Unit,
+) {
+    val eligible = deliveries.filter { entry ->
+        val created = entry.properties["created"]?.toLongOrNull()
+        created != null && nowEpochMs - created > 60_000 && entry.properties["sender"] == currentUid
+    }
+    for ((folder, files) in eligible.groupBy { it.properties["folder"] }) {
+        if (folder == null || !CloudSchema.isSupportedDeliveryFolder(folder)) continue
+        val live = liveStoragePaths(folder) ?: continue
+        for (file in files) {
+            if ("drive:${file.id}" !in live) delete(file.id)
+        }
+    }
+}
+
+/** Scan result returned by a single remote group / public inbox scan pass. */
 data class RemoteInboxScanResult(
     val messages: List<RemoteEncryptedMessage> = emptyList(),
     val videoEnvelopeHeaders: List<RemoteVideoEnvelopeRecord> = emptyList(),
     val videoReceipts: List<RemoteVideoReceiptRecord> = emptyList(),
+    val failures: List<Throwable> = emptyList(),
+    val downloadBudget: InboxDownloadBudget? = null,
 )
+
+class InboxDownloadBudget internal constructor(
+    private val maxAggregateBytes: Long = DEFAULT_AGGREGATE_BYTES,
+    maxConcurrentDownloads: Int = DEFAULT_CONCURRENT_DOWNLOADS,
+) {
+    private val semaphore = Semaphore(maxConcurrentDownloads)
+    private val reservedBytes = AtomicLong(0L)
+
+    internal val aggregateBytes: Long get() = reservedBytes.get()
+
+    suspend fun <T> withDownload(limitBytes: Long, download: suspend () -> T): T = semaphore.withPermit {
+        reserve(limitBytes)
+        try {
+            val result = download()
+            val actualBytes = (result as? ByteArray)?.size?.toLong() ?: 0L
+            reservedBytes.addAndGet(-(limitBytes - actualBytes))
+            result
+        } catch (t: Throwable) {
+            reservedBytes.addAndGet(-limitBytes)
+            throw t
+        }
+    }
+
+    private fun reserve(limitBytes: Long) {
+        require(limitBytes >= 0L)
+        while (true) {
+            val current = reservedBytes.get()
+            if (limitBytes > maxAggregateBytes - current) {
+                throw IOException("Inbox downloads exceed the aggregate byte limit.")
+            }
+            if (reservedBytes.compareAndSet(current, current + limitBytes)) return
+        }
+    }
+
+    companion object {
+        internal const val DEFAULT_AGGREGATE_BYTES = 256L * 1024L * 1024L
+        internal const val DEFAULT_CONCURRENT_DOWNLOADS = 2
+    }
+}
 
 /**
  * Pluggable transport backend abstracting Firestore and personal Drive delivery for production
@@ -132,8 +237,13 @@ interface RemoteMessageStoreBackend {
 
     suspend fun uploadEncryptedMessages(messages: List<RemoteEncryptedMessage>)
     suspend fun uploadVideoEnvelope(record: RemoteVideoEnvelopeRecord, ciphertext: ByteArray)
+    suspend fun validateRecipients(groupId: String?, recipientUids: List<String>) = Unit
     suspend fun scanInbox(groups: List<FlashGroup>, recipientUid: String): RemoteInboxScanResult
-    suspend fun downloadVideoEnvelopeCiphertext(groupId: String, envelopeId: String): ByteArray?
+    suspend fun downloadVideoEnvelopeCiphertext(
+        groupId: String,
+        envelopeId: String,
+        downloadBudget: InboxDownloadBudget? = null,
+    ): ByteArray?
     suspend fun saveVideoReceipts(receipts: List<RemoteVideoReceiptRecord>)
     suspend fun deleteMessages(scope: CloudDatabaseScope, groupId: String?, recordIds: List<String>): Int
     suspend fun deleteVideoEnvelope(scope: CloudDatabaseScope, groupId: String, envelopeId: String): Boolean
@@ -147,9 +257,9 @@ interface RemoteMessageStoreBackend {
  */
 class InMemoryMessageStoreBackend : RemoteMessageStoreBackend {
     private val messages = ConcurrentHashMap<String, RemoteEncryptedMessage>()
-    private val videoEnvelopes = ConcurrentHashMap<String, RemoteVideoEnvelopeRecord>()
-    private val videoCiphertexts = ConcurrentHashMap<String, ByteArray>()
-    private val videoReceipts = ConcurrentHashMap<String, RemoteVideoReceiptRecord>()
+    private val videoEnvelopes = ConcurrentHashMap<Pair<String, String>, RemoteVideoEnvelopeRecord>()
+    private val videoCiphertexts = ConcurrentHashMap<Pair<String, String>, ByteArray>()
+    private val videoReceipts = ConcurrentHashMap<Pair<String, String>, RemoteVideoReceiptRecord>()
 
     override suspend fun uploadEncryptedMessages(messages: List<RemoteEncryptedMessage>) {
         for (msg in messages) {
@@ -158,8 +268,9 @@ class InMemoryMessageStoreBackend : RemoteMessageStoreBackend {
     }
 
     override suspend fun uploadVideoEnvelope(record: RemoteVideoEnvelopeRecord, ciphertext: ByteArray) {
-        videoEnvelopes[record.envelopeId] = record.copy(ciphertext = null)
-        videoCiphertexts[record.envelopeId] = ciphertext.copyOf()
+        val key = record.groupId to record.envelopeId
+        videoEnvelopes[key] = record.copy(ciphertext = null)
+        videoCiphertexts[key] = ciphertext.copyOf()
     }
 
     override suspend fun scanInbox(groups: List<FlashGroup>, recipientUid: String): RemoteInboxScanResult {
@@ -176,12 +287,15 @@ class InMemoryMessageStoreBackend : RemoteMessageStoreBackend {
         )
     }
 
-    override suspend fun downloadVideoEnvelopeCiphertext(groupId: String, envelopeId: String): ByteArray? =
-        videoCiphertexts[envelopeId]?.copyOf()
+    override suspend fun downloadVideoEnvelopeCiphertext(
+        groupId: String,
+        envelopeId: String,
+        downloadBudget: InboxDownloadBudget?,
+    ): ByteArray? = videoCiphertexts[groupId to envelopeId]?.copyOf()
 
     override suspend fun saveVideoReceipts(receipts: List<RemoteVideoReceiptRecord>) {
         for (receipt in receipts) {
-            videoReceipts[receipt.receiptId] = receipt
+            videoReceipts[receipt.groupId to receipt.receiptId] = receipt
         }
     }
 
@@ -202,9 +316,10 @@ class InMemoryMessageStoreBackend : RemoteMessageStoreBackend {
         groupId: String,
         envelopeId: String,
     ): Boolean {
-        val removedHeader = videoEnvelopes.remove(envelopeId) != null
-        videoCiphertexts.remove(envelopeId)
-        videoReceipts.values.removeIf { it.envelopeId == envelopeId }
+        val key = groupId to envelopeId
+        val removedHeader = videoEnvelopes.remove(key) != null
+        videoCiphertexts.remove(key)
+        videoReceipts.values.removeIf { it.groupId == groupId && it.envelopeId == envelopeId }
         return removedHeader
     }
 
@@ -262,10 +377,12 @@ class InMemoryMessageStoreBackend : RemoteMessageStoreBackend {
     }
 
     fun allMessageIds(): Set<String> = messages.keys.toSet()
-    fun allVideoEnvelopeIds(): Set<String> = videoEnvelopes.keys.toSet()
-    fun allVideoReceiptIds(): Set<String> = videoReceipts.keys.toSet()
-    fun videoEnvelopeRecordForTesting(envelopeId: String): RemoteVideoEnvelopeRecord? = videoEnvelopes[envelopeId]
-    fun hasVideoCiphertext(envelopeId: String): Boolean = videoCiphertexts.containsKey(envelopeId)
+    fun allVideoEnvelopeIds(): Set<String> = videoEnvelopes.values.mapTo(HashSet()) { it.envelopeId }
+    fun allVideoReceiptIds(): Set<String> = videoReceipts.values.mapTo(HashSet()) { it.receiptId }
+    fun videoEnvelopeRecordForTesting(envelopeId: String): RemoteVideoEnvelopeRecord? =
+        videoEnvelopes.values.firstOrNull { it.envelopeId == envelopeId }
+    fun hasVideoCiphertext(envelopeId: String): Boolean =
+        videoCiphertexts.keys.any { (_, id) -> id == envelopeId }
 }
 
 internal object DeliveredMediaCleanup {
@@ -325,11 +442,12 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         return participants - senderUid
     }
 
-    private suspend fun addresses(groupId: String?, uids: List<String>): Set<String> {
+    private suspend fun addresses(groupId: String?, uids: List<String>): Map<String, String> {
         val id = groupId ?: throw CloudSyncError.PermissionDenied("The group is unavailable.")
         val groupRef = db.collection(CloudSchema.COLLECTION_GROUPS).document(id)
         val (roster, participants) = activeRoster(id)
-        return uids.distinct().map { uid ->
+        val resolved = LinkedHashMap<String, String>()
+        for (uid in uids.distinct()) {
             if (uid !in participants) {
                 throw CloudSyncError.PermissionDenied("The group membership changed. Refresh the group and try again.")
             }
@@ -343,9 +461,14 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
                     ?.getString("driveEmail")
                 ?: db.collection(CloudSchema.COLLECTION_USERS).document(uid)
                     .get(com.google.firebase.firestore.Source.SERVER).await().getString("email")
-            address?.trim()?.takeIf { it.isNotEmpty() }
+            resolved[uid] = address?.trim()?.takeIf { it.isNotEmpty() }
                 ?: throw CloudSyncError.PermissionDenied("A recipient needs to reconnect their Google account.")
-        }.toSet()
+        }
+        return resolved
+    }
+
+    override suspend fun validateRecipients(groupId: String?, recipientUids: List<String>) {
+        if (recipientUids.isNotEmpty()) addresses(groupId, recipientUids)
     }
 
     private suspend fun download(path: String, limit: Long): ByteArray {
@@ -356,31 +479,41 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
 
     // Only the Drive owner can remove a delivery. Confirm receipt cleanup against the server,
     // never a stale offline cache, and only consider files this app created for this account.
-    suspend fun collectDeliveredFiles(uid: String, deletedGroupId: String? = null) {
-        val deliveries = auth.drive.deliveries(uid)
-        for ((folder, files) in deliveries.groupBy { it.properties["folder"] }) {
-            if (folder == null || !Regex("groups/[A-Za-z0-9_-]+/(messages|videoEnvelopes)|publicMessages").matches(folder)) continue
-            val pending = runCatching {
-                db.collection(folder).whereEqualTo("creatorUid", uid)
-                    .get(com.google.firebase.firestore.Source.SERVER).await()
-            }.getOrNull()
-            if (pending == null) {
-                if (deletedGroupId != null && folder.startsWith("groups/$deletedGroupId/")) {
-                    val orphaned = DeliveredMediaCleanup.orphanedDeliveryIds(files, uid, emptySet(), System.currentTimeMillis())
-                    for (id in orphaned) auth.drive.delete(uid, id)
+    suspend fun collectDeliveredFiles(uid: String, deletedGroupId: String? = null) = auth.drive.withDeliveryLock {
+        check(auth.currentUidOrNull() == uid)
+        collectOrphanedDriveDeliveries(
+            deliveries = auth.drive.deliveries(uid),
+            currentUid = uid,
+            nowEpochMs = System.currentTimeMillis(),
+            liveStoragePaths = { folder ->
+                val pending = runCatching {
+                    db.collection(folder).whereEqualTo("creatorUid", uid).get(Source.SERVER).await()
+                }.getOrNull()
+                if (pending == null) {
+                    if (deletedGroupId != null && folder.startsWith("groups/$deletedGroupId/")) {
+                        emptySet()
+                    } else {
+                        null
+                    }
+                } else if (pending.metadata.hasPendingWrites() || pending.metadata.isFromCache) {
+                    null
+                } else {
+                    pending.documents.flatMap {
+                        listOfNotNull(it.getString("ciphertextStoragePath"), it.getString("ciphertextPath"))
+                    }.toSet()
                 }
-                continue
-            }
-            if (pending.metadata.hasPendingWrites() || pending.metadata.isFromCache) continue
-            val live = pending.documents.flatMap {
-                listOfNotNull(it.getString("ciphertextStoragePath"), it.getString("ciphertextPath"))
-            }.toSet()
-            val orphaned = DeliveredMediaCleanup.orphanedDeliveryIds(files, uid, live, System.currentTimeMillis())
-            for (id in orphaned) auth.drive.delete(uid, id)
-        }
+            },
+            delete = {
+                check(auth.currentUidOrNull() == uid)
+                auth.drive.delete(uid, it)
+            },
+        )
     }
 
     override suspend fun uploadEncryptedMessages(messages: List<RemoteEncryptedMessage>) {
+        val addressesByGroup = messages.groupBy { it.groupId }.mapValues { (groupId, records) ->
+            addresses(groupId, records.map { it.recipientUid })
+        }
         for (chunk in messages.chunked(BATCH_CHUNK_SIZE)) {
             for (msg in chunk) {
                 val payload = hashMapOf<String, Any?>(
@@ -406,10 +539,21 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
                     db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
                         .document(msg.recordId)
                 }
-                auth.drive.deliver(msg.senderUid, addresses(msg.groupId, listOf(msg.recipientUid)), msg.ciphertext, docRef.path) { path ->
-                    payload["ciphertextStoragePath"] = path
-                    docRef.set(payload, SetOptions.merge()).await()
-                }
+                val recipientAddress = addressesByGroup.getValue(msg.groupId).getValue(msg.recipientUid)
+                auth.drive.deliver(
+                    uid = msg.senderUid,
+                    addresses = setOf(recipientAddress),
+                    ciphertext = msg.ciphertext,
+                    documentPath = docRef.path,
+                    publish = { path ->
+                        payload["ciphertextStoragePath"] = path
+                        docRef.set(payload, SetOptions.merge()).await()
+                    },
+                    reconcilePublication = { path ->
+                        val snapshot = docRef.get(com.google.firebase.firestore.Source.SERVER).await()
+                        snapshot.exists() && snapshot.getString("ciphertextStoragePath") == path
+                    },
+                )
             }
         }
     }
@@ -431,14 +575,61 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
             .document(record.groupId)
             .collection(CloudSchema.SUBCOLLECTION_VIDEO_ENVELOPES)
             .document(record.envelopeId)
-        auth.drive.deliver(record.senderUid, addresses(record.groupId, record.recipientUids), ciphertext, doc.path) { path ->
-            payload["ciphertextStoragePath"] = path
-            doc.set(payload, SetOptions.merge()).await()
-        }
+        val recipientAddresses = addresses(record.groupId, record.recipientUids).values.toSet()
+        auth.drive.deliver(
+            uid = record.senderUid,
+            addresses = recipientAddresses,
+            ciphertext = ciphertext,
+            documentPath = doc.path,
+            publish = { path ->
+                payload["ciphertextStoragePath"] = path
+                doc.set(payload, SetOptions.merge()).await()
+            },
+            reconcilePublication = { path ->
+                val snapshot = doc.get(com.google.firebase.firestore.Source.SERVER).await()
+                snapshot.exists() && snapshot.getString("ciphertextStoragePath") == path
+            },
+        )
+    }
+
+    private data class ScanItems<T>(
+        val items: List<T>,
+        val failures: List<Throwable> = emptyList(),
+    )
+
+    private suspend fun <T> captureScan(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    private suspend fun scanAddressedMessages(
+        collection: com.google.firebase.firestore.CollectionReference,
+        recipientUid: String,
+        scope: CloudDatabaseScope,
+        groupId: (com.google.firebase.firestore.DocumentSnapshot) -> String?,
+        budget: InboxDownloadBudget,
+    ): ScanItems<RemoteEncryptedMessage> = coroutineScope {
+        val queries = RECIPIENT_QUERY_FIELDS.map { field ->
+            async { captureScan { collection.whereEqualTo(field, recipientUid).get(com.google.firebase.firestore.Source.SERVER).await() } }
+        }.awaitAll()
+        val documents = queries.mapNotNull { it.getOrNull() }
+            .flatMap { it.documents }
+            .distinctBy { it.reference.path }
+        val parsed = documents.map { doc ->
+            async { captureScan { parseMessageDoc(doc, groupId(doc), scope, budget) } }
+        }.awaitAll()
+        ScanItems(
+            items = parsed.mapNotNull { it.getOrNull() },
+            failures = queries.mapNotNull { it.exceptionOrNull() } + parsed.mapNotNull { it.exceptionOrNull() },
+        )
     }
 
     override suspend fun scanInbox(groups: List<FlashGroup>, recipientUid: String): RemoteInboxScanResult =
         coroutineScope {
+            val budget = InboxDownloadBudget()
             val eligibleGroups = groups.filterNot {
                 it.isOwned && it.shareUrl == null && it.members.none { m -> m.uid != it.ownerUid }
             }
@@ -446,129 +637,137 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
                 async {
                     val scope = if (group.isOwned) CloudDatabaseScope.PRIVATE else CloudDatabaseScope.SHARED
                     val groupRef = db.collection(CloudSchema.COLLECTION_GROUPS).document(group.id)
+                    val server = com.google.firebase.firestore.Source.SERVER
 
-                    // 1. Addressed individual messages in this group
                     val messagesDeferred = async {
-                        runCatching {
-                            val msgSnap = groupRef.collection(CloudSchema.SUBCOLLECTION_MESSAGES)
-                                .whereEqualTo(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue, recipientUid)
-                                .get()
-                                .await()
-                            msgSnap.documents.map { doc ->
-                                async { parseMessageDoc(doc, group.id, scope) }
-                            }.awaitAll().filterNotNull()
-                        }.getOrDefault(emptyList())
+                        scanAddressedMessages(
+                            collection = groupRef.collection(CloudSchema.SUBCOLLECTION_MESSAGES),
+                            recipientUid = recipientUid,
+                            scope = scope,
+                            groupId = { group.id },
+                            budget = budget,
+                        )
                     }
-
-                    // 2. Shared VideoEnvelope headers (excludes large video blob!)
                     val envelopesDeferred = async {
-                        runCatching {
-                            val envSnap = groupRef.collection(CloudSchema.SUBCOLLECTION_VIDEO_ENVELOPES).get().await()
-                            envSnap.documents.mapNotNull { doc ->
-                                val manifest = doc.getBlob(CloudSchema.MessageKey.VIDEO_MANIFEST.rawValue)?.toBytes()
-                                    ?: return@mapNotNull null
-                                val signature = doc.getBlob(CloudSchema.MessageKey.MANIFEST_SIGNATURE.rawValue)?.toBytes()
-                                    ?: return@mapNotNull null
-                                RemoteVideoEnvelopeRecord(
-                                    envelopeId = doc.id,
-                                    groupId = group.id,
-                                    scope = scope,
-                                    senderUid = doc.getString("creatorUid").orEmpty(),
-                                    manifestBytes = manifest,
-                                    manifestSignature = signature,
-                                    createdAtEpochMs = doc.getLong("createdAtEpochMs") ?: System.currentTimeMillis(),
-                                )
-                            }
-                        }.getOrDefault(emptyList())
+                        val result = captureScan {
+                            groupRef.collection(CloudSchema.SUBCOLLECTION_VIDEO_ENVELOPES).get(server).await()
+                                .documents.mapNotNull { doc ->
+                                    val manifest = doc.getBlob(CloudSchema.MessageKey.VIDEO_MANIFEST.rawValue)?.toBytes()
+                                        ?: return@mapNotNull null
+                                    val signature = doc.getBlob(CloudSchema.MessageKey.MANIFEST_SIGNATURE.rawValue)?.toBytes()
+                                        ?: return@mapNotNull null
+                                    RemoteVideoEnvelopeRecord(
+                                        envelopeId = doc.id,
+                                        groupId = group.id,
+                                        scope = scope,
+                                        senderUid = doc.getString("creatorUid").orEmpty(),
+                                        manifestBytes = manifest,
+                                        manifestSignature = signature,
+                                        createdAtEpochMs = doc.getLong("createdAtEpochMs") ?: System.currentTimeMillis(),
+                                    )
+                                }
+                        }
+                        ScanItems(result.getOrDefault(emptyList()), listOfNotNull(result.exceptionOrNull()))
                     }
-
-                    // 3. VideoReceipt headers
                     val receiptsDeferred = async {
-                        runCatching {
-                            val receiptSnap = groupRef.collection(CloudSchema.SUBCOLLECTION_VIDEO_RECEIPTS).get().await()
-                            receiptSnap.documents.mapNotNull { doc ->
-                                val envId = doc.getString(CloudSchema.MessageKey.VIDEO_REFERENCE.rawValue)
-                                    ?: doc.getString("envelopeId")
-                                    ?: return@mapNotNull null
-                                RemoteVideoReceiptRecord(
-                                    receiptId = doc.id,
-                                    envelopeId = envId,
-                                    groupId = group.id,
-                                    scope = scope,
-                                    createdAtEpochMs = doc.getLong("createdAtEpochMs") ?: 0L,
-                                )
-                            }
-                        }.getOrDefault(emptyList())
+                        val result = captureScan {
+                            groupRef.collection(CloudSchema.SUBCOLLECTION_VIDEO_RECEIPTS).get(server).await()
+                                .documents.mapNotNull { doc ->
+                                    val envId = doc.getString(CloudSchema.MessageKey.VIDEO_REFERENCE.rawValue)
+                                        ?: doc.getString("envelopeId")
+                                        ?: return@mapNotNull null
+                                    RemoteVideoReceiptRecord(
+                                        receiptId = doc.id,
+                                        envelopeId = envId,
+                                        groupId = group.id,
+                                        scope = scope,
+                                        createdAtEpochMs = doc.getLong("createdAtEpochMs") ?: 0L,
+                                    )
+                                }
+                        }
+                        ScanItems(result.getOrDefault(emptyList()), listOfNotNull(result.exceptionOrNull()))
                     }
-
-                    Triple(
-                        messagesDeferred.await(),
-                        envelopesDeferred.await(),
-                        receiptsDeferred.await(),
-                    )
+                    Triple(messagesDeferred.await(), envelopesDeferred.await(), receiptsDeferred.await())
                 }
             }
 
-            // 4. Legacy / read-only public fallback messages
             val publicMessagesDeferred = async {
-                runCatching {
-                    val pubSnap = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
-                        .whereEqualTo(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue, recipientUid)
-                        .get()
-                        .await()
-                    pubSnap.documents.map { doc ->
-                        async { parseMessageDoc(doc, doc.getString("groupId"), CloudDatabaseScope.PUBLIC) }
-                    }.awaitAll().filterNotNull()
-                }.getOrDefault(emptyList())
+                scanAddressedMessages(
+                    collection = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES),
+                    recipientUid = recipientUid,
+                    scope = CloudDatabaseScope.PUBLIC,
+                    groupId = { doc -> doc.getString("groupId") },
+                    budget = budget,
+                )
             }
 
             val groupResults = groupScans.awaitAll()
             val collectedMessages = ArrayList<RemoteEncryptedMessage>()
             val collectedEnvelopes = ArrayList<RemoteVideoEnvelopeRecord>()
             val collectedReceipts = ArrayList<RemoteVideoReceiptRecord>()
-            for ((msgs, envs, recs) in groupResults) {
-                collectedMessages.addAll(msgs)
-                collectedEnvelopes.addAll(envs)
-                collectedReceipts.addAll(recs)
+            val failures = ArrayList<Throwable>()
+            for ((messages, envelopes, receipts) in groupResults) {
+                collectedMessages.addAll(messages.items)
+                collectedEnvelopes.addAll(envelopes.items)
+                collectedReceipts.addAll(receipts.items)
+                failures.addAll(messages.failures + envelopes.failures + receipts.failures)
             }
-            collectedMessages.addAll(publicMessagesDeferred.await())
+            val publicMessages = publicMessagesDeferred.await()
+            collectedMessages.addAll(publicMessages.items)
+            failures.addAll(publicMessages.failures)
 
             RemoteInboxScanResult(
                 messages = collectedMessages,
                 videoEnvelopeHeaders = collectedEnvelopes,
                 videoReceipts = collectedReceipts,
+                failures = failures,
+                downloadBudget = budget,
             )
         }
 
-    override suspend fun downloadVideoEnvelopeCiphertext(groupId: String, envelopeId: String): ByteArray? =
-        runCatching {
-            val path = db.collection(CloudSchema.COLLECTION_GROUPS).document(groupId)
-                .collection(CloudSchema.SUBCOLLECTION_VIDEO_ENVELOPES).document(envelopeId)
-                .get().await().getString("ciphertextStoragePath")
-                ?: CloudSchema.videoEnvelopeStoragePath(groupId, envelopeId)
+    override suspend fun downloadVideoEnvelopeCiphertext(
+        groupId: String,
+        envelopeId: String,
+        downloadBudget: InboxDownloadBudget?,
+    ): ByteArray? {
+        val snapshot = db.collection(CloudSchema.COLLECTION_GROUPS).document(groupId)
+            .collection(CloudSchema.SUBCOLLECTION_VIDEO_ENVELOPES).document(envelopeId)
+            .get(com.google.firebase.firestore.Source.SERVER).await()
+        if (!snapshot.exists()) return null
+        val path = snapshot.getString("ciphertextStoragePath")
+            ?: CloudSchema.videoEnvelopeStoragePath(groupId, envelopeId)
+        return (downloadBudget ?: InboxDownloadBudget()).withDownload(MAX_VIDEO_DOWNLOAD_BYTES) {
             download(path, MAX_VIDEO_DOWNLOAD_BYTES)
-        }.getOrNull()
+        }
+    }
 
     override suspend fun saveVideoReceipts(receipts: List<RemoteVideoReceiptRecord>) {
-        for (chunk in receipts.chunked(BATCH_CHUNK_SIZE)) {
-            val batch = db.batch()
-            for (receipt in chunk) {
-                val payload = hashMapOf<String, Any>(
-                    "receiptId" to receipt.receiptId,
-                    "recordType" to CloudRecordType.VIDEO_RECEIPT,
-                    "envelopeId" to receipt.envelopeId,
-                    CloudSchema.MessageKey.VIDEO_REFERENCE.rawValue to receipt.envelopeId,
-                    "groupId" to receipt.groupId,
-                    "createdAtEpochMs" to receipt.createdAtEpochMs,
-                )
-                val docRef = db.collection(CloudSchema.COLLECTION_GROUPS)
-                    .document(receipt.groupId)
-                    .collection(CloudSchema.SUBCOLLECTION_VIDEO_RECEIPTS)
-                    .document(receipt.receiptId)
-                batch.set(docRef, payload, SetOptions.merge())
-            }
-            batch.commit().await()
-        }
+        fun reference(receipt: RemoteVideoReceiptRecord) = db.collection(CloudSchema.COLLECTION_GROUPS)
+            .document(receipt.groupId)
+            .collection(CloudSchema.SUBCOLLECTION_VIDEO_RECEIPTS)
+            .document(receipt.receiptId)
+
+        persistVideoReceiptBatches(
+            receipts = receipts,
+            exists = { receipt ->
+                val document = reference(receipt).get(Source.SERVER).await()
+                if (!document.exists()) {
+                    false
+                } else {
+                    val envelopeId = document.getString("envelopeId")
+                        ?: document.getString(CloudSchema.MessageKey.VIDEO_REFERENCE.rawValue)
+                    check(envelopeId == receipt.envelopeId) { "Conflicting video receipt reference." }
+                    true
+                }
+            },
+            writeBatch = { chunk ->
+                val batch = db.batch()
+                for (receipt in chunk) {
+                    batch.set(reference(receipt), remoteVideoReceiptPayload(receipt), SetOptions.merge())
+                }
+                batch.commit().await()
+            },
+        )
     }
 
     override suspend fun deleteMessages(
@@ -576,9 +775,10 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         groupId: String?,
         recordIds: List<String>,
     ): Int = coroutineScope {
+        val currentUid = auth.currentUidOrNull() ?: throw CloudSyncError.AccountUnavailable()
         var deleted = 0
         for (chunk in recordIds.chunked(BATCH_CHUNK_SIZE)) {
-            val docRefs = chunk.map { id ->
+            val candidates = chunk.map { id ->
                 id to if (groupId != null && scope != CloudDatabaseScope.PUBLIC) {
                     db.collection(CloudSchema.COLLECTION_GROUPS)
                         .document(groupId)
@@ -588,12 +788,19 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
                     db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES).document(id)
                 }
             }
-            val deletableRefs = docRefs.mapNotNull { (id, docRef) ->
+            val docRefs = candidates.map { (id, docRef) ->
                 async {
-                    val clean = runCatching {
-                        val snapshot = docRef.get(com.google.firebase.firestore.Source.SERVER).await()
-                        val pointer = snapshot.getString("ciphertextStoragePath")
-                            ?: snapshot.getString("ciphertextPath")
+                    runCatching {
+                        val document = docRef.get(Source.SERVER).await()
+                        val recipientUid = document.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue)
+                            ?: document.getString("recipientUid")
+                        if (document.exists() && id.startsWith(MessageRoutingHelper.LEGACY_MOVIE_PREFIX) &&
+                            recipientUid != currentUid
+                        ) {
+                            return@runCatching null
+                        }
+                        val pointer = document.getString("ciphertextStoragePath")
+                            ?: document.getString("ciphertextPath")
                             ?: CloudSchema.messageAssetStoragePath(groupId ?: "public", id, "ciphertext")
                         if (!pointer.startsWith("drive:")) {
                             try {
@@ -602,23 +809,22 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
                                 if (error.errorCode != StorageException.ERROR_OBJECT_NOT_FOUND) throw error
                             }
                         }
-                    }.isSuccess
-                    docRef.takeIf { clean }
+                        docRef
+                    }.getOrNull()
                 }
             }.awaitAll().filterNotNull()
 
-            if (deletableRefs.isNotEmpty()) {
-                val batchOk = runCatching {
-                    val batch = db.batch()
-                    for (docRef in deletableRefs) batch.delete(docRef)
-                    batch.commit().await()
-                }.isSuccess
-                if (batchOk) {
-                    deleted += deletableRefs.size
-                } else {
-                    for (docRef in deletableRefs) {
-                        if (runCatching { docRef.delete().await() }.isSuccess) deleted += 1
-                    }
+            if (docRefs.isEmpty()) continue
+            val batchOk = runCatching {
+                val batch = db.batch()
+                for (docRef in docRefs) batch.delete(docRef)
+                batch.commit().await()
+            }.isSuccess
+            if (batchOk) {
+                deleted += docRefs.size
+            } else {
+                for (docRef in docRefs) {
+                    if (runCatching { docRef.delete().await() }.isSuccess) deleted += 1
                 }
             }
         }
@@ -647,40 +853,41 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
             async {
                 val scope = if (group.isOwned) CloudDatabaseScope.PRIVATE else CloudDatabaseScope.SHARED
                 val groupRef = db.collection(CloudSchema.COLLECTION_GROUPS).document(group.id)
-                runCatching {
-                    val msgSnap = groupRef.collection(CloudSchema.SUBCOLLECTION_MESSAGES).get().await()
-                    msgSnap.documents.map { doc ->
-                        FlushableServerRecord(
-                            recordId = doc.id,
-                            recordType = doc.getString("recordType") ?: CloudRecordType.MESSAGE,
-                            scope = scope,
-                            groupId = group.id,
-                            createdAtEpochMs = doc.getLong("createdAtEpochMs"),
-                            recipientUid = doc.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue),
-                            creatorUid = doc.getString("creatorUid"),
-                        )
-                    }
-                }.getOrDefault(emptyList())
-            }
-        }
-        val publicDeferred = async {
-            runCatching {
-                val pubSnap = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
-                    .whereEqualTo(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue, currentUserUid)
-                    .get()
-                    .await()
-                pubSnap.documents.map { doc ->
+                val msgSnap = groupRef.collection(CloudSchema.SUBCOLLECTION_MESSAGES)
+                    .get(com.google.firebase.firestore.Source.SERVER).await()
+                msgSnap.documents.map { doc ->
                     FlushableServerRecord(
                         recordId = doc.id,
                         recordType = doc.getString("recordType") ?: CloudRecordType.MESSAGE,
-                        scope = CloudDatabaseScope.PUBLIC,
-                        groupId = doc.getString("groupId"),
+                        scope = scope,
+                        groupId = group.id,
                         createdAtEpochMs = doc.getLong("createdAtEpochMs"),
-                        recipientUid = doc.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue),
+                        recipientUid = doc.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue)
+                            ?: doc.getString(LEGACY_RECIPIENT_UID_FIELD),
                         creatorUid = doc.getString("creatorUid"),
                     )
                 }
-            }.getOrDefault(emptyList())
+            }
+        }
+        val publicDeferred = async {
+            val snapshots = RECIPIENT_QUERY_FIELDS.map { field ->
+                db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
+                    .whereEqualTo(field, currentUserUid)
+                    .get(com.google.firebase.firestore.Source.SERVER)
+                    .await()
+            }
+            snapshots.flatMap { it.documents }.distinctBy { it.reference.path }.map { doc ->
+                FlushableServerRecord(
+                    recordId = doc.id,
+                    recordType = doc.getString("recordType") ?: CloudRecordType.MESSAGE,
+                    scope = CloudDatabaseScope.PUBLIC,
+                    groupId = doc.getString("groupId"),
+                    createdAtEpochMs = doc.getLong("createdAtEpochMs"),
+                    recipientUid = doc.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue)
+                        ?: doc.getString(LEGACY_RECIPIENT_UID_FIELD),
+                    creatorUid = doc.getString("creatorUid"),
+                )
+            }
         }
         val headers = ArrayList<FlushableServerRecord>()
         for (groupHeaders in groupDeferreds.awaitAll()) {
@@ -694,14 +901,15 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         doc: com.google.firebase.firestore.DocumentSnapshot,
         groupId: String?,
         scope: CloudDatabaseScope,
+        budget: InboxDownloadBudget,
     ): RemoteEncryptedMessage? {
         val senderSigning = doc.getBlob(CloudSchema.MessageKey.SENDER_SIGNING_KEY.rawValue)?.toBytes() ?: return null
         val ephemeral = doc.getBlob(CloudSchema.MessageKey.MEDIA.rawValue)?.toBytes() ?: return null
         val signature = doc.getBlob(CloudSchema.MessageKey.SIGNATURE.rawValue)?.toBytes() ?: return null
         val storagePath = doc.getString("ciphertextStoragePath") ?: return null
-        val ciphertext = runCatching {
+        val ciphertext = budget.withDownload(MAX_MEDIA_DOWNLOAD_BYTES) {
             download(storagePath, MAX_MEDIA_DOWNLOAD_BYTES)
-        }.getOrNull() ?: return null
+        }
         val mediaType = runCatching {
             CaptureMediaType.valueOf(doc.getString("mediaType") ?: CaptureMediaType.PHOTO.name)
         }.getOrDefault(CaptureMediaType.PHOTO)
@@ -711,7 +919,8 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
             groupId = groupId,
             scope = scope,
             senderUid = doc.getString("creatorUid").orEmpty(),
-            recipientUid = doc.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue).orEmpty(),
+            recipientUid = doc.getString(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue)
+                ?: doc.getString(LEGACY_RECIPIENT_UID_FIELD).orEmpty(),
             mediaType = mediaType,
             notificationTitle = doc.getString(CloudSchema.MessageKey.NOTIFICATION.rawValue).orEmpty(),
             senderSigningPublicKey = senderSigning,
@@ -726,6 +935,11 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         private const val BATCH_CHUNK_SIZE = 50
         private const val MAX_MEDIA_DOWNLOAD_BYTES = 50L * 1024L * 1024L
         private const val MAX_VIDEO_DOWNLOAD_BYTES = VideoEnvelopeCodec.MAX_VIDEO_BYTES + 28L
+        private const val LEGACY_RECIPIENT_UID_FIELD = "recipientUid"
+        internal val RECIPIENT_QUERY_FIELDS = listOf(
+            CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue,
+            LEGACY_RECIPIENT_UID_FIELD,
+        )
     }
 }
 
@@ -826,15 +1040,6 @@ class CloudMessageRepository(
 
     init {
         scope.launch {
-            dataStore.data
-                .catch { error ->
-                    if (error is java.io.IOException) emit(emptyPreferences()) else throw error
-                }
-                .collect { prefs ->
-                    _autoFlushPolicy.value = AutoFlushPolicy.fromRaw(prefs[KEY_AUTO_FLUSH_POLICY])
-                }
-        }
-        scope.launch {
             authRepository.authState.collect { state ->
                 if (state is AuthState.Loading) return@collect
                 val user = (state as? AuthState.SignedIn)?.user
@@ -844,8 +1049,12 @@ class CloudMessageRepository(
                     tapGroupNameById.clear()
                     tapGroupIdById.clear()
                     _inboxTaps.value = emptyList()
+                    _autoFlushPolicy.value = AutoFlushPolicy.OFF
                     notificationHelper?.reconcileInboxNotifications(emptyList(), alertNewArrival = false)
                 } else {
+                    val prefs = safeReadPreferences()
+                    if (authRepository.currentUidOrNull() != user.uid) return@collect
+                    _autoFlushPolicy.value = AutoFlushPolicy.fromRaw(prefs[autoFlushPolicyKey(user.uid)])
                     loadLocalInbox(user.uid)
                 }
             }
@@ -853,6 +1062,7 @@ class CloudMessageRepository(
     }
 
     suspend fun collectDeliveredFiles(uid: String, deletedGroupId: String? = null) = withContext(ioDispatcher) {
+        authRepository.awaitSessionRestored()
         if (!authRepository.isDemoSession() && authRepository.currentUidOrNull() == uid) {
             firestoreBackend.collectDeliveredFiles(uid, deletedGroupId)
         }
@@ -876,15 +1086,15 @@ class CloudMessageRepository(
             )
         }
 
+        val user = authRepository.currentUserOrNull()
+            ?: return@withContext Result.failure(CloudSyncError.AccountUnavailable())
         _isUploading.value = true
         val workingFile = File(
-            MediaStoragePaths.outboxDirectory(rootDir).apply { mkdirs() },
+            MediaStoragePaths.outboxDirectory(rootDir, user.uid).apply { mkdirs() },
             "${MediaStoragePaths.sortableTimestampUuid(clockMs())}.${if (mediaType == CaptureMediaType.PHOTO) "jpg" else "mp4"}",
         )
         try {
             runCatching {
-                val user = authRepository.currentUserOrNull()
-                    ?: throw CloudSyncError.AccountUnavailable()
                 val backend = activeBackend()
                 val recipientUids = backend.refreshRecipientUids(group, user.uid)
                 val groupName = group.name.trim().ifEmpty { "Group" }
@@ -929,10 +1139,6 @@ class CloudMessageRepository(
                     recipientKeys = recipientKeys,
                     expectedCount = recipientUids.size,
                 )
-                if (phones.isNotEmpty() && plan !is DeliveryPlan.MissingRecipientKeys && plan !is DeliveryPlan.NoRecipients) {
-                    queuePhones()
-                }
-
                 val senderDisplayName = enrichedMetadata.senderName ?: "Flashpaper"
                 val notificationTitle = when (mediaType) {
                     CaptureMediaType.PHOTO -> NotificationHelper.formatPhotoFrom(senderDisplayName)
@@ -945,8 +1151,14 @@ class CloudMessageRepository(
                     else -> CloudDatabaseScope.SHARED
                 }
 
+                if (authRepository.currentUidOrNull() != user.uid) {
+                    throw CloudSyncError.AccountUnavailable("Signed-in account changed during media upload.")
+                }
+                if (plan !is DeliveryPlan.MissingRecipientKeys && plan !is DeliveryPlan.NoRecipients) {
+                    backend.validateRecipients(group.id, recipientUids.toList())
+                    if (phones.isNotEmpty()) queuePhones()
+                }
                 val now = clockMs()
-                val recipientCryptoVersions = recipientKeys.associate { it.uid to (it.cryptoVersion ?: 1) }
                 val allSupportContextAad = recipientKeys.isNotEmpty() &&
                     recipientKeys.all { (it.cryptoVersion ?: 1) >= CloudPkiRepository.CURRENT_CRYPTO_VERSION }
 
@@ -987,19 +1199,24 @@ class CloudMessageRepository(
                             },
                             createdAtEpochMs = now,
                         )
+                        if (authRepository.currentUidOrNull() != user.uid) {
+                            throw CloudSyncError.AccountUnavailable("Signed-in account changed during media upload.")
+                        }
                         backend.uploadVideoEnvelope(record, sealed.ciphertext)
                         // Silent FCM push to group recipients is dispatched automatically by the
                         // Firestore onDocumentCreated Cloud Function trigger.
                     }
 
                     is DeliveryPlan.LegacyPerRecipient -> {
-                        val encryptedRecords = ArrayList<RemoteEncryptedMessage>(plan.recipientAgreementKeys.size)
-                        for ((recipientUid, recipientAgreementPublicKey) in plan.recipientAgreementKeys) {
-                            val supportsAad = (recipientCryptoVersions[recipientUid] ?: 1) >= CloudPkiRepository.CURRENT_CRYPTO_VERSION
+                        val deliveryKeys = plan.recipientDeviceKeys.ifEmpty { recipientKeys }
+                        val encryptedRecords = ArrayList<RemoteEncryptedMessage>(deliveryKeys.size)
+                        for (recipientKey in deliveryKeys) {
+                            val recipientUid = recipientKey.uid
+                            val supportsAad = (recipientKey.cryptoVersion ?: 1) >= CloudPkiRepository.CURRENT_CRYPTO_VERSION
                             val aad = if (supportsAad) messageContextAad(groupId = group.id, recipientUid = recipientUid) else null
                             val sealed = pkiCrypto.encrypt(
                                 plaintext = payloadBytes,
-                                recipientAgreementPublicKey = recipientAgreementPublicKey,
+                                recipientAgreementPublicKey = recipientKey.agreementPublicKey,
                                 senderSigningPrivateKey = signingPair.privateKey,
                                 additionalData = aad,
                             )
@@ -1027,6 +1244,9 @@ class CloudMessageRepository(
                                 ),
                             )
                         }
+                        if (authRepository.currentUidOrNull() != user.uid) {
+                            throw CloudSyncError.AccountUnavailable("Signed-in account changed during media upload.")
+                        }
                         backend.uploadEncryptedMessages(encryptedRecords)
                         // Silent FCM push to group recipients is dispatched automatically by the
                         // Firestore onDocumentCreated Cloud Function trigger.
@@ -1035,7 +1255,7 @@ class CloudMessageRepository(
             }
         } finally {
             workingFile.delete()
-            MediaStoragePaths.cleanUpEncryptedOutbox(rootDir)
+            MediaStoragePaths.cleanUpEncryptedOutbox(rootDir, user.uid)
             _isUploading.value = false
         }
     }
@@ -1047,37 +1267,35 @@ class CloudMessageRepository(
         silent: Boolean = false,
         triggeredByPush: Boolean = false,
     ): Result<List<InboxTap>> = withContext(ioDispatcher) {
+        authRepository.awaitSessionRestored()
         val uid = authRepository.currentUidOrNull()
             ?: return@withContext Result.failure(CloudSyncError.AccountUnavailable())
 
-        var failure: Throwable? = null
-        val outcome = refreshCoordinator.request(triggeredByPush = triggeredByPush) {
+        val result = refreshCoordinator.requestResult(accountUid = uid, triggeredByPush = triggeredByPush) {
             if (!silent) _isSyncing.value = true
             var passOutcome = InboxSyncOutcome.FAILED
             try {
-                passOutcome = performSyncPass(uid)
-                passOutcome
+                val passResult = performSyncPass(uid)
+                passOutcome = passResult.outcome
+                passResult
             } catch (t: Throwable) {
-                failure = t
-                InboxSyncOutcome.FAILED
+                InboxSyncResult(InboxSyncOutcome.FAILED, t)
             } finally {
-                // performSyncPass() already called loadLocalInbox(uid) on NEW_DATA; skip redundant
-                // disk rescans on NO_DATA once this account's inbox has been loaded.
                 if (passOutcome != InboxSyncOutcome.NEW_DATA &&
-                    passOutcome != InboxSyncOutcome.NO_DATA &&
-                    loadedInboxUid != uid
+                    loadedInboxUid != uid &&
+                    authRepository.currentUidOrNull() == uid
                 ) {
-                    loadLocalInbox(uid)
-                } else if (passOutcome == InboxSyncOutcome.NO_DATA && loadedInboxUid != uid) {
                     loadLocalInbox(uid)
                 }
                 if (!silent) _isSyncing.value = false
             }
         }
 
-        val err = failure
-        if (outcome == InboxSyncOutcome.FAILED && err != null) {
-            Result.failure(err)
+        val failure = result.failure
+        if (failure != null) {
+            Result.failure(failure)
+        } else if (result.outcome == InboxSyncOutcome.FAILED) {
+            Result.failure(IOException("Inbox synchronization failed."))
         } else {
             Result.success(_inboxTaps.value)
         }
@@ -1118,10 +1336,21 @@ class CloudMessageRepository(
      */
     override suspend fun flushUndownloadedMessages(manual: Boolean): Result<Int> =
         if (manual) {
-            flushUndownloadedMessages(window = MessageFlushWindow.ALL).map { it.deletedCount }
+            flushUndownloadedMessages(window = MessageFlushWindow.ALL).mapCatching { it.requireCompleteCleanup() }
         } else {
-            autoFlushExpiredMessagesIfEnabled().map { it?.deletedCount ?: 0 }
+            autoFlushExpiredMessagesIfEnabled().mapCatching { it?.requireCompleteCleanup() ?: 0 }
         }
+
+    private fun MessageFlushReport.requireCompleteCleanup(): Int {
+        if (failedCount > 0) throw CloudSyncError.PartialCleanup(deletedCount, failedCount)
+        return deletedCount
+    }
+
+    private fun ensureActiveAccount(uid: String) {
+        if (authRepository.currentUidOrNull() != uid) {
+            throw CloudSyncError.AccountUnavailable("The signed-in account changed. Sync again for the current account.")
+        }
+    }
 
     /**
      * Full Apple-parity manual flush with exact Gregorian window cutoffs, scope ownership checks,
@@ -1132,17 +1361,19 @@ class CloudMessageRepository(
         nowEpochMs: Long = clockMs(),
     ): Result<MessageFlushReport> = withContext(ioDispatcher) {
         runCatching {
+            authRepository.awaitSessionRestored()
             val uid = authRepository.currentUidOrNull()
                 ?: throw CloudSyncError.AccountUnavailable()
             val backend = activeBackend()
             val headers = backend.scanFlushableHeaders(groups = groupsProvider(), currentUserUid = uid)
+            ensureActiveAccount(uid)
 
-            val seen = HashSet<String>(headers.size)
+            val seen = HashSet<Triple<CloudDatabaseScope, String?, String>>(headers.size)
             var scannedCount = 0
             val matchedByBucket = LinkedHashMap<Pair<CloudDatabaseScope, String?>, MutableList<String>>()
 
             for (header in headers) {
-                if (!seen.add(header.recordId)) continue
+                if (!seen.add(Triple(header.scope, header.groupId, header.recordId))) continue
                 scannedCount += 1
                 if (MessageRoutingHelper.shouldFlush(
                         record = header,
@@ -1171,6 +1402,7 @@ class CloudMessageRepository(
             for ((bucket, ids) in matchedByBucket) {
                 val (scope, groupId) = bucket
                 for (chunk in ids.chunked(BATCH_CHUNK_SIZE)) {
+                    ensureActiveAccount(uid)
                     val deleted = runCatching {
                         backend.deleteMessages(scope = scope, groupId = groupId, recordIds = chunk)
                     }.getOrElse { 0 }
@@ -1195,32 +1427,42 @@ class CloudMessageRepository(
     suspend fun autoFlushExpiredMessagesIfEnabled(
         nowEpochMs: Long = clockMs(),
     ): Result<MessageFlushReport?> = withContext(ioDispatcher) {
+        authRepository.awaitSessionRestored()
+        val uid = authRepository.currentUidOrNull()
+            ?: return@withContext Result.failure(CloudSyncError.AccountUnavailable())
         val prefs = safeReadPreferences()
-        val policy = AutoFlushPolicy.fromRaw(prefs[KEY_AUTO_FLUSH_POLICY])
+        val policy = AutoFlushPolicy.fromRaw(prefs[autoFlushPolicyKey(uid)])
         val window = policy.flushWindow ?: return@withContext Result.success(null)
 
-        val lastRun = prefs[KEY_LAST_AUTO_FLUSH_EPOCH_MS]
-        if (lastRun != null && (nowEpochMs - lastRun) < Constants.AUTO_FLUSH_AGE_MS) {
+        val lastRun = prefs[lastAutoFlushKey(uid)]
+        if (lastRun != null && nowEpochMs >= lastRun &&
+            nowEpochMs - lastRun < Constants.AUTO_FLUSH_AGE_MS
+        ) {
             return@withContext Result.success(null)
         }
 
         val reportResult = flushUndownloadedMessages(window = window, nowEpochMs = nowEpochMs)
-        if (reportResult.isSuccess) {
+        val report = reportResult.getOrNull()
+        if (report != null && report.failedCount == 0 && authRepository.currentUidOrNull() == uid) {
             dataStore.edit { mutable ->
-                mutable[KEY_LAST_AUTO_FLUSH_EPOCH_MS] = nowEpochMs
+                mutable[lastAutoFlushKey(uid)] = nowEpochMs
             }
         }
-        reportResult.map { it }
+        reportResult
     }
 
     suspend fun setAutoFlushPolicy(policy: AutoFlushPolicy) {
+        authRepository.awaitSessionRestored()
+        val uid = authRepository.currentUidOrNull() ?: throw CloudSyncError.AccountUnavailable()
         dataStore.edit { prefs ->
-            prefs[KEY_AUTO_FLUSH_POLICY] = policy.rawValue
+            prefs[autoFlushPolicyKey(uid)] = policy.rawValue
+            prefs.remove(lastAutoFlushKey(uid))
         }
-        _autoFlushPolicy.value = policy
+        if (authRepository.currentUidOrNull() == uid) _autoFlushPolicy.value = policy
     }
 
     fun loadLocalInbox(uid: String? = authRepository.currentUidOrNull()): List<InboxTap> {
+        if (uid != authRepository.currentUidOrNull()) return _inboxTaps.value
         val inboxDir = MediaStoragePaths.inboxDirectory(rootDir, uid)
         if (!inboxDir.exists()) {
             inboxDir.mkdirs()
@@ -1280,6 +1522,7 @@ class CloudMessageRepository(
         uid: String? = authRepository.currentUidOrNull(),
     ) {
         val helper = notificationHelper ?: return
+        if (uid != authRepository.currentUidOrNull()) return
         if (uid != null && loadedInboxUid != uid) {
             loadLocalInbox(uid)
         }
@@ -1320,15 +1563,18 @@ class CloudMessageRepository(
         }
     }
 
-    private suspend fun performSyncPass(uid: String): InboxSyncOutcome {
+    private suspend fun performSyncPass(uid: String): InboxSyncResult {
+        ensureActiveAccount(uid)
         val decryptionKeys = pkiRepository.localDecryptionKeyPairs()
         val agreementPair = decryptionKeys.firstOrNull()
             ?: throw CloudSyncError.MissingEncryptionKey()
         val fallbackPrivateKeys = decryptionKeys.drop(1).map { it.privateKey }
         val backend = activeBackend()
         val groups = groupsProvider()
-        val processed = processedStore.recordNames().toMutableSet()
+        val processed = processedStore.recordNames(uid).toMutableSet()
         val scan = backend.scanInbox(groups = groups, recipientUid = uid)
+        ensureActiveAccount(uid)
+        val failures = scan.failures.toMutableList()
 
         val newlyProcessedIds = mutableListOf<String>()
         val decryptedNotifications = mutableListOf<String>()
@@ -1356,17 +1602,19 @@ class CloudMessageRepository(
                 if (msg.senderUid.isNotBlank()) add(msg.senderUid)
             }
         }.toList()
-        val authoritativeSenders: Map<String, com.joeblau.flashpaper.core.crypto.RecipientPublicKey> = if (candidateSenderUids.isEmpty()) {
-            emptyMap()
+        val senderResult = if (candidateSenderUids.isEmpty()) {
+            Result.success(emptyList<com.joeblau.flashpaper.core.crypto.RecipientPublicKey>())
         } else {
             runCatching { pkiRepository.fetchRecipientPublicKeys(candidateSenderUids) }
-                .getOrDefault(emptyList())
-                .filter { it.validSigningKeys.isNotEmpty() }
-                .associateBy { it.uid }
         }
+        senderResult.exceptionOrNull()?.let(failures::add)
+        val authoritativeSenders: Map<String, List<com.joeblau.flashpaper.core.crypto.RecipientPublicKey>> =
+            senderResult.getOrDefault(emptyList())
+                .filter { it.validSigningKeys.isNotEmpty() }
+                .groupBy { it.uid }
 
         // 1. Plan VideoEnvelope downloads, receipt retries, and completed envelope cleanups.
-        val envelopeById = scan.videoEnvelopeHeaders.associateBy { it.envelopeId }
+        val envelopeById = scan.videoEnvelopeHeaders.associateBy { it.groupId to it.envelopeId }
         val videoPlan = videoEnvelopeCodec.planInbox(
             headers = scan.videoEnvelopeHeaders.map { it.toHeader() },
             receipts = scan.videoReceipts.map { it.toHeader() },
@@ -1374,24 +1622,25 @@ class CloudMessageRepository(
             processedIds = processed,
         )
 
-        for (completedId in videoPlan.completed) {
-            val env = envelopeById[completedId] ?: continue
+        val completedIds = videoPlan.completed.toSet()
+        for (env in envelopeById.values.filter { it.envelopeId in completedIds }) {
             completedEnvelopesToCleanup.add(env.scope to (env.groupId to env.envelopeId))
         }
 
         // Receipt retries unwrap ONLY the capability receipt ID from the header — zero blob re-download,
         // and strictly NEVER trigger haptics or notifications!
         for (retryHeader in videoPlan.receiptRetries) {
-            val env = envelopeById[retryHeader.envelopeId] ?: continue
+            val env = envelopeById[retryHeader.groupId to retryHeader.envelopeId] ?: continue
             val allowedSenders = authorizedMembersByGroup[env.groupId] ?: continue
             if (env.senderUid !in allowedSenders) continue
             val senderKey = authoritativeSenders[env.senderUid] ?: continue
             runCatching {
+                ensureActiveAccount(uid)
                 val receiptId = videoEnvelopeCodec.unwrapReceiptId(
                     header = retryHeader,
                     recipientUid = uid,
                     recipientAgreementPrivateKey = agreementPair.privateKey,
-                    senderSigningPublicKeys = senderKey.validSigningKeys,
+                    senderSigningPublicKeys = senderKey.flatMap { it.validSigningKeys },
                     fallbackAgreementPrivateKeys = fallbackPrivateKeys,
                 )
                 receiptsToSave.add(
@@ -1403,21 +1652,25 @@ class CloudMessageRepository(
                         createdAtEpochMs = clockMs(),
                     ),
                 )
-            }
+            }.onFailure(failures::add)
         }
 
         // Unread VideoEnvelopes: download once, verify manifest + ciphertext hash, open atomically to inbox.
-        for (envelopeId in videoPlan.downloads) {
-            val env = envelopeById[envelopeId] ?: continue
+        val downloadIds = videoPlan.downloads.toSet()
+        for (env in envelopeById.values.filter { it.envelopeId in downloadIds }) {
             val allowedSenders = authorizedMembersByGroup[env.groupId] ?: continue
             if (env.senderUid !in allowedSenders) continue
             val senderKey = authoritativeSenders[env.senderUid] ?: continue
             runCatching {
-                val ciphertext = backend.downloadVideoEnvelopeCiphertext(env.groupId, env.envelopeId)
-                    ?: return@runCatching
+                ensureActiveAccount(uid)
+                val ciphertext = backend.downloadVideoEnvelopeCiphertext(
+                    groupId = env.groupId,
+                    envelopeId = env.envelopeId,
+                    downloadBudget = scan.downloadBudget,
+                ) ?: return@runCatching
                 val manifest = videoEnvelopeCodec.verifyHeader(
                     header = env.toHeader(),
-                    expectedSenderSigningPublicKeys = senderKey.validSigningKeys,
+                    expectedSenderSigningPublicKeys = senderKey.flatMap { it.validSigningKeys },
                 )
                 val sealed = SealedVideoEnvelope(
                     envelopeId = env.envelopeId,
@@ -1438,7 +1691,7 @@ class CloudMessageRepository(
                     recipientUid = uid,
                     recipientAgreementPrivateKey = agreementPair.privateKey,
                     destinationFile = destFile,
-                    senderSigningPublicKeys = senderKey.validSigningKeys,
+                    senderSigningPublicKeys = senderKey.flatMap { it.validSigningKeys },
                     fallbackAgreementPrivateKeys = fallbackPrivateKeys,
                 )
 
@@ -1447,7 +1700,7 @@ class CloudMessageRepository(
                 groupNameById[env.groupId]?.takeIf { it.isNotBlank() }?.let {
                     tapGroupNameById[destFile.nameWithoutExtension] = it
                 }
-                val procId = VideoEnvelopeCodec.processedId(uid, env.envelopeId)
+                val procId = VideoEnvelopeCodec.processedId(uid, env.envelopeId, env.groupId)
                 processed.add(procId)
                 newlyProcessedIds.add(procId)
                 val bannerTitle = decryptedNotificationTitle(
@@ -1465,7 +1718,7 @@ class CloudMessageRepository(
                         createdAtEpochMs = clockMs(),
                     ),
                 )
-            }
+            }.onFailure(failures::add)
         }
 
         // 2. Process individual encrypted Message records (photos & legacy videos).
@@ -1477,7 +1730,7 @@ class CloudMessageRepository(
             }
             if (msg.senderUid.isBlank()) continue
             val senderKey = authoritativeSenders[msg.senderUid] ?: continue
-            val matchedSigner = senderKey.validSigningKeys.firstOrNull {
+            val matchedSigner = senderKey.flatMap { it.validSigningKeys }.firstOrNull {
                 java.security.MessageDigest.isEqual(msg.senderSigningPublicKey, it)
             } ?: continue
             if (!MessageRoutingHelper.isAuthorizedSender(
@@ -1489,6 +1742,7 @@ class CloudMessageRepository(
             ) continue
 
             runCatching {
+                ensureActiveAccount(uid)
                 val sealed = SealedPayload(
                     ephemeralPublicKey = msg.ephemeralPublicKey,
                     ciphertext = msg.ciphertext,
@@ -1501,10 +1755,12 @@ class CloudMessageRepository(
                     capturedAtEpochMs = msg.createdAtEpochMs,
                 )
                 val aad = messageContextAad(groupId = msg.groupId, recipientUid = uid)
-                val isPreviousKey = senderKey.previousSigningPublicKey?.let {
-                    java.security.MessageDigest.isEqual(matchedSigner, it)
-                } == true
-                val allowLegacyUnbound = (senderKey.cryptoVersion ?: 1) < CloudPkiRepository.CURRENT_CRYPTO_VERSION ||
+                val isPreviousKey = senderKey.any { key ->
+                    key.previousSigningPublicKey?.let {
+                        java.security.MessageDigest.isEqual(matchedSigner, it)
+                    } == true
+                }
+                val allowLegacyUnbound = senderKey.any { (it.cryptoVersion ?: 1) < CloudPkiRepository.CURRENT_CRYPTO_VERSION } ||
                     isPreviousKey ||
                     pkiRepository.isWithinRollingUpgradeGrace()
                 val aadCandidates = if (allowLegacyUnbound) listOf<ByteArray?>(aad, null) else listOf<ByteArray?>(aad)
@@ -1548,10 +1804,11 @@ class CloudMessageRepository(
                     ),
                 )
                 messagesToDelete.getOrPut(deleteBucket) { mutableListOf() }.add(msg.recordId)
-            }
+            }.onFailure(failures::add)
         }
 
-        processedStore.markProcessed(newlyProcessedIds)
+        processedStore.markProcessed(newlyProcessedIds, accountUid = uid)
+        ensureActiveAccount(uid)
 
         // Make newly decrypted taps available to the UI immediately BEFORE server ack/delete round trips.
         if (decryptedNotifications.isNotEmpty()) {
@@ -1562,19 +1819,19 @@ class CloudMessageRepository(
             } else {
                 reconcileInboxNotifications(alertNewArrival = true, uid = uid)
             }
-        } else {
+        } else if (failures.isEmpty()) {
             notificationHelper?.clearPendingSyncPlaceholder()
         }
 
         // 3. Persist VideoReceipts directly to Firestore and run collective VideoEnvelope cleanup
         //    only once every expected receipt hash in the signed manifest is persisted (1:1 Apple parity).
         //    Never delete an envelope if receipt persistence failed.
-        var receiptsPersistedOnServer = false
-        if (receiptsToSave.isNotEmpty()) {
-            receiptsPersistedOnServer = runCatching {
-                backend.saveVideoReceipts(receiptsToSave)
-            }.isSuccess
+        val receiptResult = if (receiptsToSave.isEmpty()) null else runCatching {
+            ensureActiveAccount(uid)
+            backend.saveVideoReceipts(receiptsToSave)
         }
+        receiptResult?.onFailure(failures::add)
+        val receiptsPersistedOnServer = receiptResult?.isSuccess == true
 
         // Only evaluate newly written receipts for cleanup after confirming server persistence succeeded.
         if (receiptsPersistedOnServer) {
@@ -1585,8 +1842,8 @@ class CloudMessageRepository(
                 recipientUid = uid,
                 processedIds = processed,
             )
-            for (completedId in postReceiptPlan.completed) {
-                val env = envelopeById[completedId] ?: continue
+            val postCompletedIds = postReceiptPlan.completed.toSet()
+            for (env in envelopeById.values.filter { it.envelopeId in postCompletedIds }) {
                 val pair = env.scope to (env.groupId to env.envelopeId)
                 if (pair !in completedEnvelopesToCleanup) {
                     completedEnvelopesToCleanup.add(pair)
@@ -1596,8 +1853,13 @@ class CloudMessageRepository(
 
         for ((scope, groupAndEnv) in completedEnvelopesToCleanup) {
             val (groupId, envelopeId) = groupAndEnv
-            runCatching {
+            val deleted = runCatching {
+                ensureActiveAccount(uid)
                 backend.deleteVideoEnvelope(scope = scope, groupId = groupId, envelopeId = envelopeId)
+            }
+            deleted.onFailure(failures::add)
+            if (deleted.getOrNull() == false) {
+                failures += IOException("Video envelope cleanup failed.")
             }
         }
 
@@ -1605,13 +1867,24 @@ class CloudMessageRepository(
         for ((bucket, ids) in messagesToDelete) {
             val (scope, groupId) = bucket
             for (chunk in ids.chunked(BATCH_CHUNK_SIZE)) {
-                runCatching {
+                val deleted = runCatching {
+                    ensureActiveAccount(uid)
                     backend.deleteMessages(scope = scope, groupId = groupId, recordIds = chunk)
+                }
+                deleted.onFailure(failures::add)
+                val deletedCount = deleted.getOrDefault(0)
+                if (deletedCount < chunk.size) {
+                    failures += CloudSyncError.PartialCleanup(deletedCount, chunk.size - deletedCount)
                 }
             }
         }
 
-        return if (decryptedNotifications.isEmpty()) InboxSyncOutcome.NO_DATA else InboxSyncOutcome.NEW_DATA
+        val outcome = when {
+            decryptedNotifications.isNotEmpty() -> InboxSyncOutcome.NEW_DATA
+            failures.isNotEmpty() -> InboxSyncOutcome.FAILED
+            else -> InboxSyncOutcome.NO_DATA
+        }
+        return InboxSyncResult(outcome, failures.firstOrNull())
     }
 
     private fun embedMetadataOrFallback(
@@ -1722,10 +1995,11 @@ class CloudMessageRepository(
         internal fun messageContextAad(groupId: String?, recipientUid: String): ByteArray =
             "Flashpaper/message/v2\u0000${groupId.orEmpty()}\u0000$recipientUid".toByteArray(Charsets.UTF_8)
 
-        val KEY_AUTO_FLUSH_POLICY: Preferences.Key<String> =
-            stringPreferencesKey("auto_flush_server_messages_policy")
-        val KEY_LAST_AUTO_FLUSH_EPOCH_MS: Preferences.Key<Long> =
-            longPreferencesKey("last_auto_flush_server_messages_date")
+        internal fun autoFlushPolicyKey(uid: String): Preferences.Key<String> =
+            stringPreferencesKey("auto_flush_server_messages_policy.$uid")
+
+        internal fun lastAutoFlushKey(uid: String): Preferences.Key<Long> =
+            longPreferencesKey("last_auto_flush_server_messages_date.$uid")
     }
 }
 
