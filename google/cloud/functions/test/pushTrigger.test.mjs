@@ -70,6 +70,7 @@ const {
   onVideoReceiptCreated,
   ownedLegacyVideoPath,
   parentFirstCleanupBatches,
+  parseBinaryPropertyList,
   resolveGroupParticipantIds,
   validatedNotificationRecipients,
 } = await import("../dist/index.js");
@@ -498,8 +499,8 @@ describe("Delivery-gated media cleanup", () => {
     receiptIds = ["receipt-alice"],
     deliveredReceiptIds = receiptIds,
     otherReceipts = () => [],
+    manifest = manifestFor(receiptIds),
   } = {}) {
-    const manifest = manifestFor(receiptIds);
     const envelopeId = "video-" + createHash("sha256").update(manifest).digest("hex");
     const envelopeRef = {
       id: envelopeId,
@@ -588,6 +589,73 @@ describe("Delivery-gated media cleanup", () => {
       videoManifest: manifest,
       expectedReceiptHashes: ["0".repeat(64)],
     }), null);
+  });
+
+  // androidManifest — sealed by Android VideoEnvelopeCodec (binary plist, 8-byte refs) for one synthetic recipient
+  const androidManifest = Buffer.from([
+    "YnBsaXN0MDDXAAAAAAAAAAEAAAAAAAAAAwAAAAAAAAAEAAAAAAAAAAYAAAAAAAAACAAAAAAAAAAKAAAAAAAAABgAAAAAAAAAAgAA",
+    "AAAAAAADAAAAAAAAAAUAAAAAAAAABwAAAAAAAAAJAAAAAAAAAAsAAAAAAAAAGVd2ZXJzaW9uEwAAAAAAAAABVWdyb3VwXxAQc2Vu",
+    "ZGVyU2lnbmluZ0tleU8QIDSr5q0ydWizIFxsvgPXKdZ4d3BkyHs2EVol5GnNhupiXG5vdGlmaWNhdGlvbl1BbmRyb2lkIHZpZGVv",
+    "XmNpcGhlcnRleHRIYXNoTxAgUMUqCG6go5tQkV6fNEd+Gjhh59CfdDYRaP72kK7zqPlXcGFja2V0c9EAAAAAAAAADAAAAAAAAAAN",
+    "VWFsaWNl0gAAAAAAAAAOAAAAAAAAABYAAAAAAAAADwAAAAAAAAAXV3dyYXBwZWTTAAAAAAAAABAAAAAAAAAAEgAAAAAAAAAUAAAA",
+    "AAAAABEAAAAAAAAAEwAAAAAAAAAVXxAWZXBoZW1lcmFsUHVibGljS2V5RGF0YU8QIK2hsviP/KFq8a7gCh6kpZ+Jq3I4oGMtzSWM",
+    "/keGzttfXmNpcGhlcnRleHREYXRhTxDl9iYUHsE3kTa2G64cxcXi+QCvCVB6+KooeoRmATQIsKXtZErs31RdoGB3nJGxKZD3Wol/",
+    "hOIrJ7TeEzDtn6uKMJR7blQoUMA42Dkw8if/M2PVD+2yyssaxDfBb8Rgg6mI9B3yFc+Ty2Q8Gver0LssSJ0QodY9vX0XJ9/xMEFM",
+    "2qICizh82zMpD+8RiC/QZdpUR2c6DTHFYj0MUMk/EJO3lrxid9WIhfelLFlRC02LYWvG4dn31kQEk+U+ViILodohDRUDOiA7iXVf",
+    "w5PXpzv69K7HcNeXmt/lYLcY1bgJZGRx5KEBIF1zaWduYXR1cmVEYXRhTxBAy3ryG8I7NY1xaeg1M9rNF3EeNUxpiLHNFDcuZaoW",
+    "ulSmcAyq4xOiotrW4mAOA/cZWyl30i8XszzWhYyTugf3BVtyZWNlaXB0SGFzaE8QICNYorPpvF+chWyiFQJ8U7DNbxbD0BB7zLp4",
+    "L6tGPAWUWGFhZEJvdW5kCQAAAAAAAAAIAAAAAAAAAHkAAAAAAAAAgQAAAAAAAACKAAAAAAAAAJAAAAAAAAAAowAAAAAAAADGAAAA",
+    "AAAAANMAAAAAAAAA4QAAAAAAAADwAAAAAAAAARMAAAAAAAABGwAAAAAAAAEsAAAAAAAAATIAAAAAAAABUwAAAAAAAAFbAAAAAAAA",
+    "AYwAAAAAAAABpQAAAAAAAAHIAAAAAAAAAdcAAAAAAAACvwAAAAAAAALNAAAAAAAAAxAAAAAAAAADHAAAAAAAAAM/AAAAAAAAA0gA",
+    "AAAAAAAICAAAAAAAAAAaAAAAAAAAAAAAAAAAAAADSQ==",
+  ].join(""), "base64");
+  // appleManifest — CoreFoundation binary plist (1-byte refs, UTF-16 group) with two synthetic packets
+  const appleManifest = Buffer.from([
+    "YnBsaXN0MDDXAQIDBAUGBwgJCgsMDQ5eY2lwaGVydGV4dEhhc2hYYWFkQm91bmRcbm90aWZpY2F0aW9uV3ZlcnNpb25VZ3JvdXBf",
+    "EBBzZW5kZXJTaWduaW5nS2V5V3BhY2tldHNPECBmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZglsAFMAeQBuAHQAaABl",
+    "AHQAaQBjACDYPN8NEAFoAGcAcgBvAHUAcAAtZ3FOrE8QIFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV0g8QERxVYWxp",
+    "Y2VTYm9i0hITFBtXd3JhcHBlZFtyZWNlaXB0SGFzaNMVFhcYGRpfEBZlcGhlbWVyYWxQdWJsaWNLZXlEYXRhXXNpZ25hdHVyZURh",
+    "dGFeY2lwaGVydGV4dERhdGFPEB4RERERERERERERERERERERERERERERERERERERERFEMzMzM0QiIiIiTxAg3Vk17Lq12rdVN8YU",
+    "SbTLN8OIi3KZhRiNGLREXEaBEYXSEhMdIdMVFhceHyBPEB4RERERERERERERERERERERERERERERERERERERERFEMzMzM0QiIiIi",
+    "TxAg+Djra5ruEymev6EFJ28kNbnBqvTh42MJwOeHD5WaOU8ACAAXACYALwA8AEQASgBdAGUAiACJAKIApAC1ANgA3QDjAOcA7AD0",
+    "AQABBwEgAS4BPQFeAWMBaAGLAZABlwG4Ab0BwgAAAAAAAAIBAAAAAAAAACIAAAAAAAAAAAAAAAAAAAHl",
+  ].join(""), "base64");
+  const androidReceiptId = "receipt-D17696F0-2AA7-4A47-8D45-230A4414ABC4";
+  const appleReceiptIds = ["receipt-11111111-2222-4333-8444-555555555555", "receipt-AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"];
+  const hashOf = (id) => createHash("sha256").update(id).digest("hex");
+
+  it("derives expected hashes from Apple and Android binary-plist manifests", () => {
+    for (const [manifest, receiptIds] of [[androidManifest, [androidReceiptId]], [appleManifest, appleReceiptIds]]) {
+      const envelopeId = "video-" + createHash("sha256").update(manifest).digest("hex");
+      const asBlob = { toBuffer: () => Buffer.from(manifest) };
+      for (const videoManifest of [manifest, manifest.toString("base64"), asBlob]) {
+        assert.deepEqual([...expectedReceiptHashes(envelopeId, { videoManifest })].sort(), receiptIds.map(hashOf).sort());
+      }
+      assert.deepEqual([...expectedReceiptHashes(envelopeId, {
+        videoManifest: manifest, expectedReceiptHashes: receiptIds.map(hashOf),
+      })].sort(), receiptIds.map(hashOf).sort());
+      assert.equal(expectedReceiptHashes(envelopeId, {
+        videoManifest: manifest, expectedReceiptHashes: [hashOf("receipt-other")],
+      }), null);
+    }
+    const apple = parseBinaryPropertyList(appleManifest);
+    assert.equal(apple.group, "group-東京");
+    assert.equal(apple.notification, "Synthetic 🌍");
+    assert.equal(apple.version, 1);
+    assert.equal(apple.aadBound, true);
+    assert.equal(parseBinaryPropertyList(androidManifest).notification, "Android video");
+    const truncated = androidManifest.subarray(0, androidManifest.length - 40);
+    assert.equal(expectedReceiptHashes("video-" + createHash("sha256").update(truncated).digest("hex"), { videoManifest: truncated }), null);
+  });
+
+  it("purges an Android binary-plist envelope once its recipient's receipt arrives", async () => {
+    const pending = fixture({ manifest: androidManifest, receiptIds: [androidReceiptId], deliveredReceiptIds: [] });
+    assert.deepEqual(await cleanupCompletedVideoEnvelope({ db: pending.db, bucket: pending.bucket, groupId: "g-1", envelopeId: pending.envelopeId }),
+      { status: "pending", deletedReceipts: 0 });
+    const f = fixture({ manifest: androidManifest, receiptIds: [androidReceiptId] });
+    assert.deepEqual(await cleanupCompletedVideoEnvelope({ db: f.db, bucket: f.bucket, groupId: "g-1", envelopeId: f.envelopeId }),
+      { status: "deleted", deletedReceipts: 1 });
+    assert.deepEqual(f.deletedFiles, [`groups/g-1/video-envelopes/${f.envelopeId}/custom-location.bin`]);
   });
 
   it("confines legacy deletion to the envelope's own group and record", () => {

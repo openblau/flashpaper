@@ -455,6 +455,39 @@ class GroupPersistenceAndDeliveryTest {
     }
 
     @Test
+    fun memberProfileRefreshSendsOnlyValidDistinctUidsSoOneBadMemberCannotFailTheBatch() = runBlocking {
+        val group = FlashGroup(
+            id = "group-1",
+            name = "Group",
+            ownerUid = "owner",
+            isOwned = true,
+            members = listOf(
+                GroupMember("owner", "Owner", null, isOwner = true),
+                GroupMember("bob", "Old Bob", null),
+                GroupMember("", "Blank", null),
+                GroupMember("bad/id", "Slash", null),
+                GroupMember("bob", "Duplicate Bob", null),
+            ),
+        )
+        val requested = mutableListOf<List<String>>()
+        val refreshed = refreshDenormalizedGroupMembers(listOf(group)) { chunk ->
+            requested += chunk
+            // Firestore rejects a whole whereIn query when any document id is blank or contains '/'.
+            require(chunk.all { it.isNotBlank() && '/' !in it }) { "Invalid document id in $chunk" }
+            chunk.associateWith { GroupMemberProfile("New $it", "avatar-$it") }
+        }
+        assertEquals(listOf(listOf("owner", "bob")), requested)
+        val byName = refreshed.single().members.associateBy { it.uid to it.displayName }
+        assertTrue(("owner" to "New owner") in byName)
+        assertTrue(("bob" to "New bob") in byName)
+
+        val many = group.copy(members = (1..61).map { GroupMember("member-$it", "Member", null) })
+        requested.clear()
+        refreshDenormalizedGroupMembers(listOf(many)) { chunk -> requested += chunk; emptyMap() }
+        assertEquals(listOf(30, 30, 1), requested.map { it.size })
+    }
+
+    @Test
     fun groupIdsHaveConsistentStorageAndDeliveryLimits() {
         val longest = "g".repeat(CloudSchema.MAX_GROUP_ID_LENGTH)
         assertTrue(CloudSchema.isValidGroupId(longest))

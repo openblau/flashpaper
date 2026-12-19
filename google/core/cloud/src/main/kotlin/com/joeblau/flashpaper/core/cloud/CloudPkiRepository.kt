@@ -423,11 +423,22 @@ class CloudPkiRepository(
                             }
                             throw error
                         }
-                        secretKeyStore.storeKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, localAgreement.privateKey)
-                        secretKeyStore.storeKey("legacyPairing.$uid", localAgreement.publicKey)
-                        secretKeyStore.storeAgreementKeyPair(newAgreement)
-                        secretKeyStore.storeSigningKeyPair(newSigning)
-                        writeKeyMetadata(CURRENT_KEY_GENERATION, now)
+                        // A partial local switch (new agreement key, old signing key, v1 metadata) would make
+                        // the next launch rotate again and overwrite the grace slot with the intermediate key,
+                        // losing the original private key. Roll every slot back together on failure.
+                        withLocalKeyRollback(
+                            ACTIVE_KEY_ALIASES + listOf(
+                                KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY,
+                                "legacyPairing.$uid",
+                                KeyStoreAliases.PKI_KEY_METADATA,
+                            ),
+                        ) {
+                            secretKeyStore.storeKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, localAgreement.privateKey)
+                            secretKeyStore.storeKey("legacyPairing.$uid", localAgreement.publicKey)
+                            secretKeyStore.storeAgreementKeyPair(newAgreement)
+                            secretKeyStore.storeSigningKeyPair(newSigning)
+                            writeKeyMetadata(CURRENT_KEY_GENERATION, now)
+                        }
                         rememberIdentity(uid, newAgreement, newSigning)
                         if (backend is FirestoreRemotePkiStoreBackend) {
                             backend.purgeLegacyPrivateKeys(uid)
@@ -497,10 +508,12 @@ class CloudPkiRepository(
                 val uid = currentUidProvider()?.takeIf { it.isNotBlank() }
                     ?: throw CloudSyncError.AccountUnavailable()
                 runCatching { onBeforeKeysReset?.invoke() }
+                val backend = activeBackend()
+                // The grace key and its pairing marker are retired only after the new keys are published,
+                // so a recoverable publish failure leaves the previous identity fully intact.
+                generateAndPublishNewKeys(uid = uid, backend = backend)
                 runCatching { secretKeyStore.deleteKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY) }
                 runCatching { secretKeyStore.deleteKey("legacyPairing.$uid") }
-                val backend = activeBackend()
-                generateAndPublishNewKeys(uid = uid, backend = backend)
                 writeKeyMetadata(CURRENT_KEY_GENERATION, 0L)
                 rememberIdentity(uid)
                 if (backend is FirestoreRemotePkiStoreBackend) {
@@ -539,6 +552,21 @@ class CloudPkiRepository(
             val owned = secretKeyStore.readKey("legacyPairing.$uid")?.contentEquals(legacyPub) == true
             if (!owned || legacyPub.contentEquals(current.publicKey)) return@withLock listOf(current)
             listOf(current, AgreementKeyPair(legacyPriv, legacyPub))
+        }
+    }
+
+    /** Runs [block]; if it throws, restores every alias in [aliases] to its value before the call. */
+    private inline fun <T> withLocalKeyRollback(aliases: List<String>, block: () -> T): T {
+        val previous = aliases.associateWith { secretKeyStore.readKey(it) }
+        try {
+            return block()
+        } catch (error: Throwable) {
+            for ((alias, bytes) in previous) {
+                runCatching {
+                    if (bytes == null) secretKeyStore.deleteKey(alias) else secretKeyStore.storeKey(alias, bytes)
+                }.onFailure { error.addSuppressed(it) }
+            }
+            throw error
         }
     }
 
@@ -881,6 +909,12 @@ class CloudPkiRepository(
 
     companion object {
         private const val ACTIVE_IDENTITY_ALIAS: String = "identity.active"
+        private val ACTIVE_KEY_ALIASES: List<String> = listOf(
+            KeyStoreAliases.PRIVATE_ENCRYPTION_KEY,
+            KeyStoreAliases.PUBLIC_ENCRYPTION_KEY,
+            KeyStoreAliases.PRIVATE_SIGNING_KEY,
+            KeyStoreAliases.PUBLIC_SIGNING_KEY,
+        )
         const val CURRENT_KEY_GENERATION: Int = 2
         const val CURRENT_CRYPTO_VERSION: Int = 2
         const val LEGACY_KEY_MIN_GRACE_MS: Long = 14L * 86_400_000L

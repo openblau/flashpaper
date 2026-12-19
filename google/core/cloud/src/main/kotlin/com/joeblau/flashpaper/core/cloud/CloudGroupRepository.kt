@@ -978,24 +978,15 @@ class CloudGroupRepository(
     }
 
     private suspend fun refreshDenormalizedGroupMembers(groups: List<FlashGroup>): List<FlashGroup> {
-        val uids = groups.flatMapTo(mutableSetOf()) { group -> group.members.map { it.uid } }
-        if (uids.isEmpty()) return groups
-        val profiles = mutableMapOf<String, GroupMemberProfile>()
         val users = FirebaseFirestore.getInstance().collection(CloudSchema.COLLECTION_USERS)
-        for (chunk in uids.chunked(30)) {
-            runCatching {
-                val snapshot = users.whereIn(FieldPath.documentId(), chunk).get(Source.SERVER).await()
-                for (doc in snapshot.documents) {
-                    profiles[doc.id] = GroupMemberProfile(
-                        displayName = doc.getString(CloudSchema.UserAliasKey.NAME.rawValue),
-                        avatarUrl = doc.getString(CloudSchema.UserAliasKey.AVATAR.rawValue)
-                            ?: doc.getString("avatarUrl"),
-                    )
-                }
+        return refreshDenormalizedGroupMembers(groups) { chunk ->
+            users.whereIn(FieldPath.documentId(), chunk).get(Source.SERVER).await().documents.associate { doc ->
+                doc.id to GroupMemberProfile(
+                    displayName = doc.getString(CloudSchema.UserAliasKey.NAME.rawValue),
+                    avatarUrl = doc.getString(CloudSchema.UserAliasKey.AVATAR.rawValue)
+                        ?: doc.getString("avatarUrl"),
+                )
             }
-        }
-        return groups.map { group ->
-            group.copy(members = mergeDenormalizedGroupMembers(group.members, profiles))
         }
     }
 
@@ -1153,6 +1144,27 @@ internal data class GroupMemberProfile(
     val displayName: String?,
     val avatarUrl: String?,
 )
+
+/**
+ * Refreshes denormalized member profiles in batches of at most 30 valid, distinct account identifiers.
+ * Invalid identifiers are never sent, so one malformed member uid cannot fail the batch for valid members.
+ */
+internal suspend fun refreshDenormalizedGroupMembers(
+    groups: List<FlashGroup>,
+    fetchProfiles: suspend (chunk: List<String>) -> Map<String, GroupMemberProfile>,
+): List<FlashGroup> {
+    val uids = AccountIdentifier.validDistinct(groups.flatMap { group -> group.members.map { it.uid } })
+    if (uids.isEmpty()) return groups
+    val profiles = mutableMapOf<String, GroupMemberProfile>()
+    for (chunk in uids.chunked(30)) {
+        runCatching { fetchProfiles(chunk) }.onSuccess { fetched ->
+            fetched.forEach { (uid, profile) -> if (uid in chunk) profiles[uid] = profile }
+        }
+    }
+    return groups.map { group ->
+        group.copy(members = mergeDenormalizedGroupMembers(group.members, profiles))
+    }
+}
 
 internal fun mergeDenormalizedGroupMembers(
     members: List<GroupMember>,

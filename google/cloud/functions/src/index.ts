@@ -244,18 +244,115 @@ function manifestBuffer(value: unknown): Buffer | null {
   return null;
 }
 
+const MAX_PLIST_DEPTH = 16;
+
+/**
+ * Minimal reader for the `bplist00` subset Flashpaper manifests use: dictionaries, arrays, ASCII/UTF-16
+ * strings, data, integers and booleans. Returns data objects as Buffers. Throws on anything malformed.
+ */
+export function parseBinaryPropertyList(bytes: Buffer): unknown {
+  if (bytes.length < 40 || bytes.subarray(0, 8).toString("latin1") !== "bplist00") throw new Error("Not a binary plist");
+  const trailer = bytes.length - 32;
+  const offsetSize = bytes.readUInt8(trailer + 6);
+  const refSize = bytes.readUInt8(trailer + 7);
+  const objectCount = Number(bytes.readBigUInt64BE(trailer + 8));
+  const topObject = Number(bytes.readBigUInt64BE(trailer + 16));
+  const tableOffset = Number(bytes.readBigUInt64BE(trailer + 24));
+  if (offsetSize < 1 || offsetSize > 8 || refSize < 1 || refSize > 8 || objectCount < 1 || topObject >= objectCount
+    || tableOffset < 8 || tableOffset + objectCount * offsetSize > trailer) {
+    throw new Error("Invalid binary plist trailer");
+  }
+  const readUInt = (at: number, size: number): number => {
+    if (at < 0 || at + size > trailer) throw new Error("Binary plist read out of bounds");
+    let value = 0;
+    for (let index = 0; index < size; index += 1) value = value * 256 + bytes.readUInt8(at + index);
+    if (!Number.isSafeInteger(value)) throw new Error("Binary plist integer too large");
+    return value;
+  };
+  const objectOffset = (ref: number): number => {
+    if (ref >= objectCount) throw new Error("Binary plist reference out of range");
+    const offset = readUInt(tableOffset + ref * offsetSize, offsetSize);
+    if (offset < 8 || offset >= tableOffset) throw new Error("Binary plist offset out of range");
+    return offset;
+  };
+  const lengthAt = (at: number, info: number): { length: number; start: number } => {
+    if (info !== 0xf) return { length: info, start: at + 1 };
+    const marker = bytes.readUInt8(at + 1);
+    if (marker >> 4 !== 0x1) throw new Error("Invalid binary plist length");
+    const size = 1 << (marker & 0xf);
+    return { length: readUInt(at + 2, size), start: at + 2 + size };
+  };
+  const read = (ref: number, depth: number, path: readonly number[]): unknown => {
+    if (depth > MAX_PLIST_DEPTH || path.includes(ref)) throw new Error("Binary plist nesting too deep");
+    const at = objectOffset(ref);
+    const marker = bytes.readUInt8(at);
+    const type = marker >> 4;
+    const info = marker & 0xf;
+    switch (type) {
+      case 0x0:
+        if (info === 0x8) return false;
+        if (info === 0x9) return true;
+        if (info === 0x0) return null;
+        throw new Error("Unsupported binary plist singleton");
+      case 0x1: {
+        const size = 1 << info;
+        if (size === 8) return Number(bytes.readBigInt64BE(at + 1));
+        return readUInt(at + 1, size);
+      }
+      case 0x4: {
+        const { length, start } = lengthAt(at, info);
+        if (start + length > tableOffset) throw new Error("Binary plist data out of bounds");
+        return Buffer.from(bytes.subarray(start, start + length));
+      }
+      case 0x5:
+      case 0x6: {
+        const { length, start } = lengthAt(at, info);
+        const byteLength = type === 0x5 ? length : length * 2;
+        if (start + byteLength > tableOffset) throw new Error("Binary plist string out of bounds");
+        const raw = bytes.subarray(start, start + byteLength);
+        return type === 0x5 ? raw.toString("latin1") : Buffer.from(raw).swap16().toString("utf16le");
+      }
+      case 0xa: {
+        const { length, start } = lengthAt(at, info);
+        const next = [...path, ref];
+        return Array.from({ length }, (_, index) => read(readUInt(start + index * refSize, refSize), depth + 1, next));
+      }
+      case 0xd: {
+        const { length, start } = lengthAt(at, info);
+        const next = [...path, ref];
+        const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+        for (let index = 0; index < length; index += 1) {
+          const key = read(readUInt(start + index * refSize, refSize), depth + 1, next);
+          if (typeof key !== "string") throw new Error("Binary plist dictionary key is not a string");
+          result[key] = read(readUInt(start + (length + index) * refSize, refSize), depth + 1, next);
+        }
+        return result;
+      }
+      default:
+        throw new Error("Unsupported binary plist object");
+    }
+  };
+  return read(topObject, 0, []);
+}
+
 export function expectedReceiptHashes(envelopeId: string, data: Record<string, unknown>): Set<string> | null {
   const manifest = manifestBuffer(data.videoManifest ?? data.videoManifestBase64);
   if (!manifest || envelopeId !== "video-" + sha256(manifest)) return null;
 
   let manifestHashes: Set<string>;
   try {
-    const parsed = JSON.parse(manifest.toString("utf8")) as { packets?: Record<string, { receiptHash?: unknown }> };
-    const packets = parsed.packets;
-    if (!packets || typeof packets !== "object") return null;
+    // Apple and current Android write binary property lists; older Android builds wrote JSON.
+    const isBinary = manifest.subarray(0, 8).toString("latin1") === "bplist00";
+    const parsed = (isBinary ? parseBinaryPropertyList(manifest) : JSON.parse(manifest.toString("utf8"))) as {
+      packets?: Record<string, { receiptHash?: unknown } | null>;
+    } | null;
+    const packets = parsed?.packets;
+    if (!packets || typeof packets !== "object" || Array.isArray(packets) || Buffer.isBuffer(packets)) return null;
     const hashes = Object.values(packets).map((packet) => {
-      if (typeof packet.receiptHash !== "string") throw new Error("Missing receipt hash");
-      return Buffer.from(packet.receiptHash, "base64").toString("hex");
+      const receiptHash = packet?.receiptHash;
+      if (isBinary && Buffer.isBuffer(receiptHash)) return receiptHash.toString("hex");
+      if (!isBinary && typeof receiptHash === "string") return Buffer.from(receiptHash, "base64").toString("hex");
+      throw new Error("Missing receipt hash");
     });
     if (hashes.length === 0 || !unique(hashes) || hashes.some((hash) => !/^[0-9a-f]{64}$/.test(hash))) return null;
     manifestHashes = new Set(hashes);

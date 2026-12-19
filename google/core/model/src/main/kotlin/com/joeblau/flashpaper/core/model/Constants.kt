@@ -3,6 +3,12 @@ package com.joeblau.flashpaper.core.model
 object Constants {
     const val APP_PACKAGE = "com.joeblau.flashpaper"
     const val INVITE_HOST = "flashpaper.app"
+
+    /**
+     * Every host whose `https://<host>/invite/<token>` links open a group invitation. Both invite parsers
+     * and the app manifest's verified App Link filters must accept exactly this set.
+     */
+    val ACCEPTED_INVITE_HOSTS: Set<String> = setOf(INVITE_HOST, "flashpaper.joeblau.com")
     const val INVITE_PATH_PREFIX = "/invite/"
     const val FLASH_LINK_PATH_PREFIX = "/flash/"
     const val MAX_CLOUD_NAME_LENGTH = 120
