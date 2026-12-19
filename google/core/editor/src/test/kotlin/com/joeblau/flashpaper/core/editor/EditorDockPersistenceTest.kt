@@ -49,7 +49,7 @@ class EditorDockPersistenceTest {
                 editState = editState,
                 onSelectTool = {},
                 onDone = {},
-                onDrawingStateChange = {},
+                onDrawingAction = {},
                 musicPanelContent = { musicPanelHeights += it },
                 modifier = Modifier.fillMaxSize(),
             )

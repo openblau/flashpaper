@@ -909,7 +909,7 @@ fun MessagesCompanionScreen(
                         MessagesEditorDock(
                             editState = uiState.editor.editState,
                             onSelectTool = coordinator::showEditorTool,
-                            onDrawingStateChange = coordinator::updateDrawingState,
+                            onDrawingAction = coordinator::updateDrawing,
                             haptics = haptics,
                             musicPanelContent = { panelHeightDp ->
                                 FlashMusicPanel(
@@ -1322,7 +1322,7 @@ private fun CameraEditorTool.messagesOverlayIcon(): ImageVector = when (this) {
 internal fun MessagesEditorDock(
     editState: CameraEditState,
     onSelectTool: (CameraEditorTool) -> Unit,
-    onDrawingStateChange: (DrawingState) -> Unit,
+    onDrawingAction: (transform: (DrawingState) -> DrawingState) -> Unit,
     musicPanelContent: @Composable (panelHeightDp: Float) -> Unit,
     modifier: Modifier = Modifier,
     haptics: HapticsEngine? = null,
@@ -1331,7 +1331,7 @@ internal fun MessagesEditorDock(
         editState = editState,
         onSelectTool = onSelectTool,
         onDone = { onSelectTool(CameraEditorTool.NONE) },
-        onDrawingStateChange = onDrawingStateChange,
+        onDrawingAction = onDrawingAction,
         musicLabel = CameraEditorToolOrdering.MESSAGES_MUSIC_LABEL,
         haptics = haptics,
         musicPanelContent = musicPanelContent,

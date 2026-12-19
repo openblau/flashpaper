@@ -90,21 +90,21 @@ class EditorComposeInteractionTest {
         assertTrue("A reset mid-gesture must not commit the stale transform: $transforms", transforms.isEmpty())
     }
 
+    private val stroke = InkStroke(
+        points = listOf(NormalizedPoint(0.2f, 0.2f), NormalizedPoint(0.4f, 0.4f)),
+        colorArgb = EditorSwatchColors.RED,
+        widthDp = 12f,
+    )
+
     @Test
     fun drawingToolbarActsOnLatestEditorStateAfterExternalUpdate() {
-        val stroke = InkStroke(
-            points = listOf(NormalizedPoint(0.2f, 0.2f), NormalizedPoint(0.4f, 0.4f)),
-            colorArgb = EditorSwatchColors.RED,
-            widthDp = 12f,
-        )
         var editState by mutableStateOf(CameraEditState().openTool(CameraEditorTool.DRAW))
-        val emitted = mutableListOf<DrawingState>()
         compose.setContent {
             CameraEditorDock(
                 editState = editState,
                 onSelectTool = {},
                 onDone = {},
-                onDrawingStateChange = { emitted += it },
+                onDrawingAction = { transform -> editState = editState.updateDrawing(transform) },
                 musicPanelContent = {},
             )
         }
@@ -118,10 +118,55 @@ class EditorComposeInteractionTest {
 
         compose.onNodeWithContentDescription("Undo stroke").performSemanticsAction(SemanticsActions.OnClick)
         compose.waitForIdle()
-        assertEquals(updatedDrawing.undo(), emitted.last())
+        assertEquals(updatedDrawing.undo(), editState.drawing)
 
         compose.onNodeWithContentDescription("Clear drawing").performSemanticsAction(SemanticsActions.OnClick)
         compose.waitForIdle()
-        assertEquals(updatedDrawing.clear(), emitted.last())
+        assertEquals(updatedDrawing.undo().clear(), editState.drawing)
+    }
+
+    @Test
+    fun drawingToolbarActionsBeforeTheNextRecompositionComposeInsteadOfOverwriting() {
+        val three = DrawingState()
+            .addStroke(stroke)
+            .addStroke(stroke.copy(colorArgb = EditorSwatchColors.BLUE))
+            .addStroke(stroke.copy(colorArgb = EditorSwatchColors.YELLOW))
+        var editState by mutableStateOf(CameraEditState(drawing = three).openTool(CameraEditorTool.DRAW))
+        compose.setContent {
+            CameraEditorDock(
+                editState = editState,
+                onSelectTool = {},
+                onDone = {},
+                onDrawingAction = { transform -> editState = editState.updateDrawing(transform) },
+                musicPanelContent = {},
+            )
+        }
+        compose.onNodeWithContentDescription("Draw").performClick()
+        compose.waitForIdle()
+
+        val undo = compose.onNodeWithContentDescription("Undo stroke").fetchSemanticsNode()
+            .config[SemanticsActions.OnClick].action!!
+
+        // Double Undo inside one frame: the dock does not recompose between the two taps.
+        compose.runOnUiThread {
+            undo()
+            undo()
+        }
+        compose.waitForIdle()
+        assertEquals(three.undo().undo(), editState.drawing)
+
+        // A stroke committed by another finger lands before Undo is handled in the same frame.
+        val redo = compose.onNodeWithContentDescription("Redo stroke").fetchSemanticsNode()
+            .config[SemanticsActions.OnClick].action!!
+        val committed = stroke.copy(colorArgb = EditorSwatchColors.GREEN)
+        val beforeRace = editState.drawing
+        compose.runOnUiThread {
+            editState = editState.updateDrawing { it.addStroke(committed) }
+            undo()
+            redo()
+        }
+        compose.waitForIdle()
+        assertEquals(beforeRace.addStroke(committed).undo().redo(), editState.drawing)
+        assertEquals(committed, editState.drawing.strokes.last())
     }
 }

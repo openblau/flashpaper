@@ -207,6 +207,8 @@ fun CameraEditorBar(
  * - Measures a docked IME's usable bounds when Text editing is open and reuses that height for
  *   Draw and Music panels while the viewport is unchanged (falling back to Apple's `347dp`/`328dp`
  *   50%-capped formula if Draw or Music is opened directly before the IME appears).
+ * - Sends drawing toolbar actions through [onDrawingAction] as `(DrawingState) -> DrawingState`
+ *   transforms. Hosts must apply them to their CURRENT drawing inside one state update.
  * - Invokes [onLeaveMusicPanel] before leaving [CameraEditorTool.MUSIC] so any active song preview
  *   pauses cleanly.
  * - Keeps [CameraEditorBar] anchored `10dp` above the active IME or docked input panel with zero
@@ -217,7 +219,7 @@ fun CameraEditorDock(
     editState: CameraEditState,
     onSelectTool: (CameraEditorTool) -> Unit,
     onDone: () -> Unit,
-    onDrawingStateChange: (DrawingState) -> Unit,
+    onDrawingAction: (transform: (DrawingState) -> DrawingState) -> Unit,
     musicPanelContent: @Composable (panelHeightDp: Float) -> Unit,
     modifier: Modifier = Modifier,
     musicLabel: String = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
@@ -251,25 +253,28 @@ fun CameraEditorDock(
     val imeInsets = WindowInsets.ime
     val navBarInsets = WindowInsets.navigationBars
 
-    val latestDrawing by rememberUpdatedState(editState.drawing)
-    val latestOnDrawingStateChange by rememberUpdatedState(onDrawingStateChange)
+    // Toolbar actions are dispatched as transforms the host applies inside its own state update,
+    // never as a whole DrawingState computed from the last composed snapshot. Two actions before
+    // the next recomposition (a double Undo, or Undo racing a stroke commit) then compose instead
+    // of the second overwriting the first.
+    val latestOnDrawingAction by rememberUpdatedState(onDrawingAction)
     val onSelectBrushTool = remember {
-        { tool: InkBrushTool -> latestOnDrawingStateChange(latestDrawing.selectTool(tool)) }
+        { tool: InkBrushTool -> latestOnDrawingAction { it.selectTool(tool) } }
     }
     val onSelectBrushColor = remember {
-        { argb: Long -> latestOnDrawingStateChange(latestDrawing.selectColor(argb)) }
+        { argb: Long -> latestOnDrawingAction { it.selectColor(argb) } }
     }
     val onSelectBrushWidth = remember {
-        { width: Float -> latestOnDrawingStateChange(latestDrawing.selectWidth(width)) }
+        { width: Float -> latestOnDrawingAction { it.selectWidth(width) } }
     }
     val onUndoDrawing = remember {
-        { latestOnDrawingStateChange(latestDrawing.undo()) }
+        { latestOnDrawingAction { it.undo() } }
     }
     val onRedoDrawing = remember {
-        { latestOnDrawingStateChange(latestDrawing.redo()) }
+        { latestOnDrawingAction { it.redo() } }
     }
     val onClearDrawing = remember {
-        { latestOnDrawingStateChange(latestDrawing.clear()) }
+        { latestOnDrawingAction { it.clear() } }
     }
 
     BoxWithConstraints(

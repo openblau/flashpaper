@@ -175,8 +175,8 @@ data class FlashEditorDraftState(
         editState = editState.updateDrawing { it.addStroke(stroke) },
     )
 
-    fun updateDrawing(drawing: DrawingState): FlashEditorDraftState = copy(
-        editState = editState.copy(drawing = drawing),
+    fun updateDrawing(transform: (DrawingState) -> DrawingState): FlashEditorDraftState = copy(
+        editState = editState.updateDrawing(transform),
     )
 
     fun selectSong(song: String?): FlashEditorDraftState {
@@ -723,8 +723,12 @@ class MessagesCompanionCoordinator(
         _uiState.update { it.copy(editor = it.editor.addStroke(stroke)) }
     }
 
-    fun updateDrawingState(drawing: DrawingState) {
-        _uiState.update { it.copy(editor = it.editor.updateDrawing(drawing)) }
+    /**
+     * Applies a drawing toolbar action to the CURRENT drawing inside the state update, so two
+     * actions before the next recomposition (or an action racing a stroke commit) both land.
+     */
+    fun updateDrawing(transform: (DrawingState) -> DrawingState) {
+        _uiState.update { it.copy(editor = it.editor.updateDrawing(transform)) }
     }
 
     fun selectSong(song: String?) {

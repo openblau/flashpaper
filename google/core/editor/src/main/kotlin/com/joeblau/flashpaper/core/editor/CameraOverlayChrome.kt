@@ -194,6 +194,7 @@ fun CameraOverlayScaffold(
     onFlipCamera: () -> Unit,
     onCycleZoomPreset: () -> Unit,
     onStrokeCompleted: (InkStroke) -> Unit,
+    referenceWidthDp: Float,
     onTextChanged: (String, Int) -> Unit,
     onTextTransformChanged: (
         deltaNormalizedX: Float,
@@ -270,6 +271,7 @@ fun CameraOverlayScaffold(
                 onStrokeCompleted = onStrokeCompleted,
                 onStrokeStarted = onStrokeStarted,
                 onStrokeCancelled = onStrokeCancelled,
+                referenceWidthDp = referenceWidthDp,
             )
 
             TextOverlayCanvas(
