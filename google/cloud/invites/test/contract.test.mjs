@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { access, readFile } from "node:fs/promises";
-import { FACES, WEB, assetVersion, extractArtwork } from "../../hosting/invite-assets.mjs";
+import { FACES, WEB, assetVersion, extractArtwork, pageAssets } from "../../hosting/invite-assets.mjs";
+import { STEPS, deploy } from "../../hosting/deploy-invites.mjs";
 import { handleInvitePreview } from "../index.js";
 
 const read = path => readFile(new URL(path, import.meta.url), "utf8");
@@ -9,12 +10,20 @@ const template = await read("../index.html");
 const openScript = await read("../../hosting/public/join/open.js");
 const unique = values => [...new Set(values)].sort();
 
-async function servedPage() {
-  let body;
-  const res = { set: () => res, type: () => res, send: value => { body = value; return res; } };
-  await handleInvitePreview({ method: "GET", originalUrl: "/join/invite?group=Crew" }, res);
-  return body;
+async function serve(originalUrl, method = "GET") {
+  const reply = { status: 200, headers: {} };
+  const res = {
+    set: (key, value) => { reply.headers[key.toLowerCase()] = value; return res; },
+    type: value => res.set("Content-Type", value),
+    status: code => { reply.status = code; return res; },
+    sendStatus: code => { reply.status = code; return res; },
+    send: value => { reply.body = value; return res; },
+    end: () => res,
+  };
+  await handleInvitePreview({ method, originalUrl }, res);
+  return reply;
 }
+const servedPage = async () => (await serve("/join/invite?group=Crew")).body;
 
 test("both generated card bundles export draw with an injectable art parameter", async () => {
   for (const path of ["../../hosting/public/join/art/card.js", "../art/card.js"]) {
@@ -39,28 +48,54 @@ test("every element open.js and the web card read exists in the invitation templ
   assert.deepEqual([...template.matchAll(/<img id="(\w+)" hidden data-src=/g)].map(match => match[1]), ["bg", "paper", "icon"]);
 });
 
-test("every /join/ asset in the template is a Hosting file stamped with the asset fingerprint", async () => {
+test("the renderer serves every page asset from its own release under the template's fingerprint", async () => {
   const urls = [...template.matchAll(/(?:src|href|data-src)="(\/join\/[^"{]+[^"]*)"|url\((\/join\/[^)]+)\)/g)]
     .map(match => match[1] ?? match[2]);
   assert.equal(urls.length, 10);
+  const names = await pageAssets();
   for (const url of urls) {
-    const [path, query] = url.split("?");
-    assert.equal(query, "assets={{assets}}", url);
-    await access(new URL(path.slice("/join/".length), WEB));
+    const name = url.match(/^\/join\/assets\/\{\{assets}}\/(.+)$/)?.[1];
+    assert.ok(names.includes(name), url);
   }
 
   const version = await assetVersion();
   const html = await servedPage();
   assert.equal(JSON.parse(await read("../art/assets.json")).version, version);
-  assert.ok(html.includes(`<script type="module" src="/join/open.js?assets=${version}"></script>`));
-  assert.equal(html.split("?assets=" + version).length - 1, urls.length);
-  assert.doesNotMatch(html, /\{\{assets}}/);
-  assert.ok(openScript.includes("import('./art/card.js' + new URL(import.meta.url).search)"));
+  assert.ok(html.includes(`<script type="module" src="/join/assets/${version}/open.js"></script>`));
+  assert.equal(html.split(`/join/assets/${version}/`).length - 1, urls.length);
+  assert.doesNotMatch(html, /\{\{assets}}|\?assets=/);
+  // Relative, so the card comes from the same fingerprinted release as the script.
+  assert.ok(openScript.includes("import('./art/card.js')"));
+
+  // Every fingerprinted URL the page names is answered with exactly that release's bytes.
+  for (const name of names) {
+    const reply = await serve(`/join/assets/${version}/${name}`);
+    assert.equal(reply.status, 200, name);
+    assert.deepEqual(reply.body, await readFile(new URL(name, WEB)), name);
+    assert.equal(reply.headers["cache-control"], "public, max-age=31536000, immutable", name);
+    assert.ok(reply.headers["content-type"], name);
+  }
+  assert.equal((await serve(`/join/assets/${version}/open.js`, "HEAD")).body, undefined);
+
+  // A page from another release fails visibly and leaves nothing cached under its fingerprint,
+  // instead of loading this release's script and artwork.
+  for (const url of [`/join/assets/${"0".repeat(16)}/open.js`, `/join/assets/${version}/assets.json`,
+    `/join/assets/${version}/index.js`]) {
+    const reply = await serve(url);
+    assert.equal(reply.status, 404, url);
+    assert.equal(reply.headers["cache-control"], "no-store", url);
+  }
+
+  // Hosting holds no files at that path and sends it to the renderer.
+  const firebase = JSON.parse(await read("../../firebase.json"));
+  assert.deepEqual(firebase.hosting.rewrites.find(rule => rule.source === "/join/assets/**")?.function,
+    { functionId: "invitePreview", region: "us-central1" });
+  await assert.rejects(access(new URL("assets", WEB)));
 });
 
 test("font faces agree across the extractor, template, web loader, renderer and card", async () => {
   const sorted = unique(FACES);
-  assert.deepEqual(unique([...template.matchAll(/@font-face \{ font-family: (\w+); src: url\(\/join\/art\/(\w+)\.woff2/g)]
+  assert.deepEqual(unique([...template.matchAll(/@font-face \{ font-family: (\w+); src: url\(\/join\/assets\/\{\{assets}}\/art\/(\w+)\.woff2\)/g)]
     .map(([, family, file]) => { assert.equal(family, file); return family; })), sorted);
   const webFaces = openScript.match(/\[('[^\]]+')\]\.map\(face => document\.fonts\.load/);
   assert.deepEqual(unique(JSON.parse("[" + webFaces[1].replaceAll("'", '"') + "]")), sorted);
@@ -98,7 +133,15 @@ test("each deploy path builds both bundles and the documented release ships both
   assert.deepEqual(invites.predeploy, ['npm --prefix "$RESOURCE_DIR" run build']);
   const pkg = JSON.parse(await read("../package.json"));
   assert.equal(pkg.scripts.build, "node ../hosting/prepare-invite.mjs");
-  assert.equal(pkg.scripts.deploy, "firebase deploy --only functions:invites,hosting");
+  assert.equal(pkg.scripts.deploy, "node ../hosting/deploy-invites.mjs");
+  // Hosting adds the asset route first; the renderer then ships the template and its assets together.
+  assert.deepEqual(STEPS, [["deploy", "--only", "hosting"], ["deploy", "--only", "functions:invites"]]);
+  const calls = [];
+  assert.equal(deploy(["--project", "flashpaper-staging"], (command, argv) => { calls.push([command, ...argv]); return 0; }), 0);
+  assert.deepEqual(calls, STEPS.map(step => ["firebase", ...step, "--project", "flashpaper-staging"]));
+  calls.length = 0;
+  assert.equal(deploy([], (command, argv) => { calls.push(argv); return 2; }), 2);
+  assert.equal(calls.length, 1, "a failed Hosting release must not ship the renderer");
   const prepare = await read("../../hosting/prepare-invite.mjs");
   assert.doesNotMatch(prepare, /--server|process\.argv/);
   assert.match(await read("../../../../docs/invite-preview/README.md"), /npm --prefix invites run deploy -- --project/);

@@ -29,12 +29,17 @@ export function extractArtwork(editor) {
   return files;
 }
 
-// Fingerprint of everything the invitation page loads from Hosting. The renderer
-// stamps it on each /join/ asset URL so a page never mixes cached assets from two releases.
+// Everything the invitation page loads under /join/assets/<version>/, in fingerprint order.
+export async function pageAssets(web = WEB) {
+  const art = (await readdir(new URL("art/", web))).sort().map(name => "art/" + name);
+  return ["flashpaper.png", "open.js", ...art];
+}
+
+// Fingerprint of the page assets. The renderer serves them itself under a path that
+// contains this fingerprint, so the template and its assets always ship in one release.
 export async function assetVersion(web = WEB) {
   const hash = createHash("sha256");
-  const art = (await readdir(new URL("art/", web))).sort().map(name => "art/" + name);
-  for (const name of ["flashpaper.png", "open.js", ...art]) {
+  for (const name of await pageAssets(web)) {
     hash.update(name + "\0").update(await readFile(new URL(name, web))).update("\0");
   }
   return hash.digest("hex").slice(0, 16);
@@ -48,6 +53,7 @@ export async function prepare() {
     await mkdir(out, { recursive: true });
     for (const [name, data] of Object.entries(files)) await writeFile(new URL(name, out), data);
   }
-  await copyFile(new URL("flashpaper.png", WEB), new URL("flashpaper.png", SERVER));
-  await writeFile(new URL("assets.json", SERVER), JSON.stringify({ version: await assetVersion() }) + "\n");
+  for (const name of ["flashpaper.png", "open.js"]) await copyFile(new URL(name, WEB), new URL(name, SERVER));
+  const manifest = { version: await assetVersion(), files: await pageAssets() };
+  await writeFile(new URL("assets.json", SERVER), JSON.stringify(manifest) + "\n");
 }

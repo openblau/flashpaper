@@ -1,11 +1,29 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { onRequest } from "firebase-functions/v2/https";
 import { defineString, expr, projectID } from "firebase-functions/params";
 
 const template = readFileSync(new URL("index.html", import.meta.url), "utf8");
-// Written by hosting/prepare-invite.mjs from the Hosting bundle built alongside this renderer.
-const { version: assets } = JSON.parse(readFileSync(new URL("art/assets.json", import.meta.url), "utf8"));
-if (!/^[0-9a-f]{16}$/.test(assets)) throw new Error("Invalid invitation asset fingerprint");
+// The page's script, icon, fonts and artwork ship inside this function, next to the template,
+// and are served under /join/assets/<fingerprint>/. Hosting keeps only one release, so serving
+// them from there could pair a page with another release's files. Here every fingerprint that
+// resolves names exactly the bytes deployed with this template.
+const art = new URL("art/", import.meta.url);
+const manifest = JSON.parse(readFileSync(new URL("assets.json", art), "utf8"));
+const types = { js: "text/javascript; charset=utf-8", png: "image/png", jpg: "image/jpeg",
+  woff2: "font/woff2", txt: "text/plain; charset=utf-8" };
+const pageAssets = new Map(manifest.files.map(name =>
+  [name, { body: readFileSync(new URL(name.replace(/^art\//, ""), art)), type: types[name.split(".").pop()] }]));
+const digest = createHash("sha256");
+for (const [name, { body, type }] of pageAssets) {
+  if (!type) throw new Error("Unexpected invitation asset " + name);
+  digest.update(name + "\0").update(body).update("\0");
+}
+const assets = digest.digest("hex").slice(0, 16);
+if (assets !== manifest.version || !pageAssets.has("open.js")) {
+  throw new Error("Invitation assets do not match their fingerprint");
+}
+const ASSET_PATH = /^\/join\/assets\/([^/]+)\/(.+)$/;
 const environment = defineString("FLASHPAPER_ENVIRONMENT", { default: "prod" });
 const configuredBase = defineString("INVITE_BASE_URL", { default: "" });
 
@@ -72,7 +90,18 @@ export async function handleInvitePreview(req, res, render = renderCard) {
   const group = label(searchParams, "group");
   const admin = label(searchParams, "admin");
   res.set("X-Content-Type-Options", "nosniff");
-  if (pathname === "/join/card.jpg") {
+  const assetPath = pathname.match(ASSET_PATH);
+  if (assetPath) {
+    const asset = assetPath[1] === assets ? pageAssets.get(assetPath[2]) : undefined;
+    if (!asset) {
+      // A page from another release. Fail without caching rather than pair it with these files.
+      res.set("Cache-Control", "no-store").sendStatus(404);
+      return;
+    }
+    res.set("Cache-Control", "public, max-age=31536000, immutable").set("Content-Type", asset.type);
+    if (req.method === "HEAD") res.status(200).end();
+    else res.send(asset.body);
+  } else if (pathname === "/join/card.jpg") {
     const query = previewQuery(group, admin);
     if (search !== query) {
       res.redirect(301, "/join/card.jpg" + query);

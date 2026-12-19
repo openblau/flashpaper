@@ -20,6 +20,10 @@
     ],
     "rewrites": [
       {
+        "source": "/join/assets/**",
+        "function": { "functionId": "invitePreview", "region": "us-central1" }
+      },
+      {
         "source": "/join{,/,/invite,/card.jpg}",
         "function": { "functionId": "invitePreview", "region": "us-central1" }
       }
