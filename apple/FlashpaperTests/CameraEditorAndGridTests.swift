@@ -2930,6 +2930,39 @@ struct PairedReliabilityTests {
         })
     }
 
+    @Test("Class A chunks inside a directory that already has the background class are upgraded one by one")
+    func legacyChunkProtectionUpgrade() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let remote = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let channel = try PeerChannel(local: local, peer: remote)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let events = Mutex([PeerDataProtection.Event]())
+        // A device reports what pre-#84 builds left behind: directories created with the app
+        // default class C, which already matches, and chunks written with class A.
+        let files = MediaFiles(root: root, audit: { event in events.withLock { $0.append(event) } }, protectionClass: { url in
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
+            return isDirectory.boolValue ? .completeUntilFirstUserAuthentication : .complete
+        })
+        let row = member(local, peer: remote)
+        let bytes = Data(repeating: 0x33, count: MediaFrame.chunk * 2 + 9)
+        let id = UUID()
+        try await files.stage(PhonePayload(bytes: bytes, type: 1, targets: [row], sender: nil),
+                              channels: [channel], id: id, sent: MediaFrame.now)
+        let item = root.appendingPathComponent(channel.incoming).appendingPathComponent(id.uuidString)
+        let chunks = try FileManager.default.contentsOfDirectory(at: item, includingPropertiesForKeys: nil)
+        #expect(chunks.count == 3)
+
+        events.withLock { $0.removeAll() }
+        await files.prune()
+        let upgraded = events.withLock { $0 }.compactMap { event -> URL? in
+            if case let .protect(url, type) = event, type == .completeUntilFirstUserAuthentication { url.standardizedFileURL } else { nil }
+        }
+        #expect(Set(upgraded) == Set(chunks.map(\.standardizedFileURL)))
+        #expect(!upgraded.contains(item.standardizedFileURL))
+    }
+
     @Test("A joined row that exists only under the legacy identity keeps its roster when the peer is also paired under the current one")
     func legacyRowRoster() throws {
         let (defaults, suite) = try isolatedDefaults()
