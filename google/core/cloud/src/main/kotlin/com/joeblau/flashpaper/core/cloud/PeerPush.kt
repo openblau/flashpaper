@@ -791,7 +791,8 @@ class PeerPush internal constructor(
     private fun deferRevoke(user: String, route: String, owner: String) {
         val first = prefs.getString(PENDING_REVOKE + route, null)?.split(' ')
             ?.takeIf { it.size == 3 && it[0] == user && it[1] == owner }?.get(2)?.toLongOrNull()
-        prefs.edit().putString(PENDING_REVOKE + route, "$user $owner ${first ?: clockMs()}").apply()
+        // commit(): a background push can be killed right after deferring, and the retry must survive.
+        check(prefs.edit().putString(PENDING_REVOKE + route, "$user $owner ${first ?: clockMs()}").commit())
     }
 
     internal suspend fun retryPendingRevocations() {
@@ -979,7 +980,7 @@ class PeerPush internal constructor(
                     val id = UUID.fromString(parts[1])
                     val oldChannel = PeerChannel(key, oldPeer)
                     val firstAttempt = parts.getOrNull(2)?.toLongOrNull() ?: clockMs().also {
-                        prefs.edit().putString(slot, "$value $it").apply()
+                        check(prefs.edit().putString(slot, "$value $it").commit())
                     }
                     if (clockMs() - firstAttempt > ACK_RETRY_WINDOW_MS) {
                         // An unreachable new route must not be registered and posted to forever.

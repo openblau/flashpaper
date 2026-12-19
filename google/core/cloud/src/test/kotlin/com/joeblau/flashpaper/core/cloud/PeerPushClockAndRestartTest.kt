@@ -253,6 +253,80 @@ class PeerPushClockAndRestartTest {
         assertEquals(listOf(joining.publicKey.web64()), after.memberships().map { it.peer })
     }
 
+    @Test
+    fun futureTransferStampIsClampedSoTheDayRestartsAfterClockRollback() {
+        val app = RuntimeEnvironment.getApplication()
+        val (keys, _) = identity()
+        val stopped = CoroutineScope(SupervisorJob()).apply { cancel() }
+        val push = push(app, keys, stopped)
+        val now = 1_800_000_000_000L
+        // Queued while the clock ran two days ahead; the clock has since rolled back.
+        val item = File(app.noBackupFilesDir, "peer-media/route-rollback/item").apply {
+            mkdirs()
+            File(this, "0").writeBytes(byteArrayOf(1))
+            setLastModified(now + 2 * MediaFrame.DAY)
+        }
+        push.media.pruneExpiredTransfers(now)
+        assertTrue("a future stamp is not yet expired", item.exists())
+        assertEquals(now, item.lastModified())
+
+        push.media.pruneExpiredTransfers(now + MediaFrame.DAY + 1_000L)
+        assertFalse("the day runs from the clamped stamp, not the future one", item.exists())
+    }
+
+    @Test
+    fun deferredRouteRevocationSurvivesAProcessRestart() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val (keys, local) = identity()
+        val peer = PublicKeyCryptography.generateAgreementKeyPair().publicKey
+        val enc = Base64.getEncoder()
+        app.getSharedPreferences("paired_phones", 0).edit()
+            .putBoolean(enc.encodeToString(local.publicKey) + "." + enc.encodeToString(peer), true).commit()
+        val channel = PeerChannel(local, peer)
+        val disk = mutableMapOf<String, Any?>()
+        val stopped = CoroutineScope(SupervisorJob()).apply { cancel() }
+        val before = push(DiskOnlyContext(app, disk), keys, stopped, handler = { _, _ -> 503 to "" })
+        before.unpair(peer.web64())
+
+        // The process dies right after the revoke was deferred.
+        val calls = Collections.synchronizedList(mutableListOf<Map<String, String>>())
+        val after = push(DiskOnlyContext(app, disk), keys, stopped, handler = { _, fields -> calls += fields; 204 to "" })
+        after.retryPendingRevocations()
+        assertEquals(
+            listOf(mapOf("action" to "revoke", "route" to channel.incoming, "owner" to channel.owner)),
+            calls.toList(),
+        )
+    }
+
+    @Test
+    fun acknowledgementFirstAttemptSurvivesAProcessRestart() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val (keys, local) = identity()
+        val oldPeer = PublicKeyCryptography.generateAgreementKeyPair().publicKey
+        val newPeer = PublicKeyCryptography.generateAgreementKeyPair().publicKey
+        val enc = Base64.getEncoder()
+        app.getSharedPreferences("paired_phones", 0).edit()
+            .putBoolean(enc.encodeToString(local.publicKey) + "." + enc.encodeToString(newPeer), true).commit()
+        val slot = "rotate.ack." + local.publicKey.web64() + "." + oldPeer.web64()
+        // A slot written before the retry bound existed: the first pass stamps its first attempt.
+        val disk = mutableMapOf<String, Any?>(slot to newPeer.web64() + " " + UUID.randomUUID())
+        val stopped = CoroutineScope(SupervisorJob()).apply { cancel() }
+        val start = 1_800_000_000_000L
+        val before = push(DiskOnlyContext(app, disk), keys, stopped, handler = { _, _ -> 503 to "" }, clockMs = { start })
+        before.completePendingHandoffs(USER, "token")
+
+        // After a restart past the window the retry stops instead of restarting the window.
+        val calls = Collections.synchronizedList(mutableListOf<Map<String, String>>())
+        val after = push(
+            DiskOnlyContext(app, disk), keys, stopped,
+            handler = { _, fields -> calls += fields; 204 to "" },
+            clockMs = { start + PeerPush.ACK_RETRY_WINDOW_MS + 1 },
+        )
+        after.completePendingHandoffs(USER, "token")
+        assertTrue(calls.none { it["action"] == "register" || it["action"] == "silent" })
+        assertTrue(calls.any { it["action"] == "revoke" && it["route"] == PeerChannel(local, oldPeer).incoming })
+    }
+
     /** Serves `peer_push_v1` from [disk]; writes reach [disk] only through `commit()`. */
     private class DiskOnlyContext(base: Context, private val disk: MutableMap<String, Any?>) : ContextWrapper(base) {
         override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences =
