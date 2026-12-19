@@ -503,26 +503,34 @@ class FlashpaperGlRenderer internal constructor(
  * `Flashpaper.metal` shaders with hardware-instanced 156-spark ember billboards cleanly over
  * live Compose content.
  */
-class FlashpaperGlSurfaceView(
+class FlashpaperGlSurfaceView internal constructor(
     context: Context,
-    paperBitmap: Bitmap?,
-    fireBitmap: Bitmap,
-    cardSeed: Float? = null,
-    private val maxDrawableEdgePx: Int = if (paperBitmap != null) {
-        BurnChoreography.LAUNCH_MAX_DRAWABLE_EDGE_PX
-    } else {
-        BurnChoreography.CARD_MAX_DRAWABLE_EDGE_PX
-    },
-    onFirstFrameRendered: (() -> Unit)? = null,
-    onGlFailure: (() -> Unit)? = null,
+    val burnRenderer: FlashpaperGlRenderer,
+    private val maxDrawableEdgePx: Int,
 ) : GLSurfaceView(context) {
 
-    val burnRenderer: FlashpaperGlRenderer = FlashpaperGlRenderer(
-        paperBitmap = paperBitmap,
-        fireBitmap = fireBitmap,
-        cardSeed = cardSeed,
-        onFirstFrameRendered = onFirstFrameRendered,
-        onGlFailure = onGlFailure,
+    constructor(
+        context: Context,
+        paperBitmap: Bitmap?,
+        fireBitmap: Bitmap,
+        cardSeed: Float? = null,
+        maxDrawableEdgePx: Int = if (paperBitmap != null) {
+            BurnChoreography.LAUNCH_MAX_DRAWABLE_EDGE_PX
+        } else {
+            BurnChoreography.CARD_MAX_DRAWABLE_EDGE_PX
+        },
+        onFirstFrameRendered: (() -> Unit)? = null,
+        onGlFailure: (() -> Unit)? = null,
+    ) : this(
+        context = context,
+        burnRenderer = FlashpaperGlRenderer(
+            paperBitmap = paperBitmap,
+            fireBitmap = fireBitmap,
+            cardSeed = cardSeed,
+            onFirstFrameRendered = onFirstFrameRendered,
+            onGlFailure = onGlFailure,
+        ),
+        maxDrawableEdgePx = maxDrawableEdgePx,
     )
 
     init {
