@@ -74,9 +74,20 @@ nonisolated struct FlashPreview: Codable, Equatable, Sendable {
     let sender: String
     let video: Bool
 
+    /// Default profile and device labels never name a sender, in any letter case.
+    static let defaultNames: Set<String> = ["-", "flashpaper", "flashpaper user", "flashpaper member", "iphone", "ipad", "android"]
+
     init(sender: String?, type: UInt8) {
-        self.sender = Self.truncated(ProfileName.sender(Self.filtered(sender)) ?? "")
+        self.sender = Self.normalizedSender(sender)
         video = type == 3 || type == 4
+    }
+
+    /// Matches FlashPreview.from in PhoneGroups.kt; both run fixtures/sender-names.json.
+    /// Drop every Cc and Cf scalar, trim, keep at most 109 UTF-8 bytes, trim again, then
+    /// reject default names. Long names are shortened, never discarded.
+    static func normalizedSender(_ name: String?) -> String {
+        let short = truncated(filtered(name))
+        return defaultNames.contains(short.lowercased()) ? "" : short
     }
 
     static func groupTitle(_ title: String?) -> String {
@@ -396,6 +407,13 @@ extension PeerPush {
             put(invite, key: key)
         }
         return invite
+    }
+
+    /// Removes an invitation row that only a cancelled pairing created.
+    func discardProvisional(_ row: PhoneMembership) {
+        for key in activeIdentities() where rows(key).contains(row) {
+            replaceRows(rows(key).filter { $0 != row }, key: key)
+        }
     }
 
     func receiveOffer(_ data: Data, peer: Data) throws -> PhoneMembership {

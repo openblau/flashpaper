@@ -246,8 +246,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         Task {
             _ = try? await CKContainer.flashpaper.ensureCurrentUser(refresh: true)
             guard Current.cloudKitUserSubject.value != nil else { return }
-            await CKContainer.flashpaper.bootstrapKeys()
-            PeerPush.shared.refresh()
+            await PeerPush.shared.refreshAfterKeyBootstrap { await CKContainer.flashpaper.bootstrapKeys() }
             await CKContainer.flashpaper.fetchAllGroups()
             await CKContainer.flashpaper.subscribeToInbox()
             await CKContainer.flashpaper.fetchUnreadMessages(silent: true)

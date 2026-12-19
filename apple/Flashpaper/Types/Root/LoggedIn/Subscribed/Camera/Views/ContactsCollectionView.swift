@@ -56,11 +56,17 @@ final class ContactsCollectionView: UICollectionView {
         let revealing = backgroundView != nil
         setLoading(false)
         let current = groupsDataSource.snapshot()
-        // Equal identifiers can still carry a replacement record object; tiles must pick it up.
-        let sameRecords = current.itemIdentifiers.count == snapshot.itemIdentifiers.count
-            && zip(current.itemIdentifiers, snapshot.itemIdentifiers).allSatisfy { $0.record === $1.record }
-        if current.sectionIdentifiers != snapshot.sectionIdentifiers || current.itemIdentifiers != snapshot.itemIdentifiers || !sameRecords {
+        groupsDataSource.remember(groups)
+        if current.sectionIdentifiers != snapshot.sectionIdentifiers || current.itemIdentifiers != snapshot.itemIdentifiers {
             snapshotApplier(snapshot, !revealing && window != nil)
+        } else {
+            // Equal values can still arrive as new record objects (phone groups are rebuilt on every
+            // membership change). Hand them to the visible tiles instead of reapplying the snapshot.
+            for case let cell as ContactCollectionViewCell in visibleCells {
+                guard let record = cell.record, let newest = groupsDataSource.latestRecord(for: record.recordID),
+                      newest !== record else { continue }
+                cell.configure(record: newest)
+            }
         }
         layoutEmptySlots(groupCount: groups.count)
         if revealing { layoutIfNeeded() }

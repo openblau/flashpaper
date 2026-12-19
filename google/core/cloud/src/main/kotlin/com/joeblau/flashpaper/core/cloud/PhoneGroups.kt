@@ -15,13 +15,29 @@ internal data class FlashPreview(val sender: String, val video: Boolean) {
     fun encode(): String = (if (video) "V" else "P") + sender
 
     companion object {
+        /** Default profile and device labels never name a sender, in any letter case. */
+        private val DEFAULT_NAMES = setOf("-", "flashpaper", "flashpaper user", "flashpaper member", "iphone", "ipad", "android")
+
+        /**
+         * Matches FlashPreview.init in PhoneGroups.swift; both run fixtures/sender-names.json.
+         * Drop every Cc and Cf code point, trim, keep at most 109 UTF-8 bytes, trim again, then
+         * reject default names. Long names are shortened, never discarded.
+         */
         fun from(name: String?, type: Int): FlashPreview {
-            val clean = name.orEmpty().filterNot { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }
-                .trim().takeIf { it != "-" && it != "Flashpaper" }.orEmpty()
-            val bytes = clean.encodeToByteArray()
+            val source = name.orEmpty()
+            val clean = StringBuilder(source.length)
+            var index = 0
+            while (index < source.length) {
+                val point = source.codePointAt(index)
+                val category = Character.getType(point)
+                if (category != Character.CONTROL.toInt() && category != Character.FORMAT.toInt()) clean.appendCodePoint(point)
+                index += Character.charCount(point)
+            }
+            val bytes = clean.toString().trim().encodeToByteArray()
             var end = minOf(109, bytes.size)
             while (end < bytes.size && end > 0 && bytes[end].toInt() and 0xc0 == 0x80) end--
-            return FlashPreview(bytes.decodeToString(endIndex = end).trim(), type == 3 || type == 4)
+            val short = bytes.decodeToString(endIndex = end).trim()
+            return FlashPreview(if (short.lowercase(Locale.ROOT) in DEFAULT_NAMES) "" else short, type == 3 || type == 4)
         }
     }
 }

@@ -139,10 +139,10 @@ extension PeerPush {
     }
 
     func phonePortraits(for group: CKRecord, excluding recipient: Data? = nil) -> [GroupMemberGrid.Portrait] {
-        guard group.isOwnedByCurrentUser, let local = identity()?.publicKey.rawRepresentation else { return [] }
+        guard group.isOwnedByCurrentUser, identity() != nil else { return [] }
         let rows = GroupMemberGrid.phoneMembers(in: memberships(), group: group.recordID.recordName, excluding: recipient)
         return rows.map { row in
-            let profile = profiles.read(row, local: local)
+            let profile = profile(for: row)
             // Local nicknames belong to this viewer only.
             let name = recipient == nil ? customLabel(row.peer) ?? profile?.name : profile?.name
             return .init(name: name, photo: profile?.portrait.photo)
@@ -278,13 +278,14 @@ struct PhoneRosterCache {
 extension PeerPush {
     private var rosterCache: PhoneRosterCache { PhoneRosterCache() }
 
+    // Resolve by row, not peer: a peer paired under both identities can hold a row only under legacy.
     func roster(for row: PhoneMembership) -> PhoneRoster.Snapshot? {
-        guard let key = localKey(for: row.peer) else { return nil }
+        guard let key = localKey(for: row) else { return nil }
         return rosterCache.read(row, local: key.publicKey.rawRepresentation).flatMap { PhoneRoster.decode($0.payload) }
     }
 
     func storeRoster(_ payload: Data, sent: Int64, for row: PhoneMembership, local: Data) {
-        guard local == localKey(for: row.peer)?.publicKey.rawRepresentation, memberships().contains(row),
+        guard local == localKey(for: row)?.publicKey.rawRepresentation, memberships().contains(row),
               rosterCache.update(StoredPhoneRoster(sent: sent, payload: payload), row: row, local: local) else { return }
         groupChanges.send()
     }

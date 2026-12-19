@@ -123,10 +123,9 @@ extension AppDelegate: ViewBootstrappable {
         Current.cloudKitUserSubject
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
-            .sink { _ in
-                GroupInvitationInbox.shared.resumeAfterSignIn()
-                PeerPush.shared.refresh()
-            }
+            .sink { _ in GroupInvitationInbox.shared.resumeAfterSignIn() }
+            .store(in: &cancellables)
+        PeerPush.shared.refreshOnSignIn(Current.cloudKitUserSubject)
             .store(in: &cancellables)
 
         NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
