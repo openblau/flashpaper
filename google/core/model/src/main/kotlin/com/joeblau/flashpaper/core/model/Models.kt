@@ -20,10 +20,47 @@ data class PhoneMembership(
     val generation: Long,
     val state: State,
     val viaLink: Boolean = false,
+    /**
+     * Local bookkeeping, never sent (#83 C0088): the local time this phone first stored this
+     * generation, capped by the generation itself so an honest invite keeps the sender's window.
+     * [generation] stays the row's identity and ordering stamp; expiry runs from here, so a
+     * future-stamped generation still lapses one window after this phone first saw it. Rows saved
+     * before this field existed decode as null and read as `min(generation, now)`.
+     */
+    val firstSeen: Long? = null,
+    /** Latched once a pending row is seen expired, so a later backwards clock jump cannot revive it. */
+    val lapsed: Boolean = false,
 ) {
     enum class State { INVITED, JOINING, MEMBER, CLOSED }
 
-    fun expired(now: Long) = state != State.MEMBER && generation + 86_400_000L < now
+    /**
+     * The persisted first-seen time pulled back to [now], the clamp-to-now rule the other #83
+     * timers use: a stamp written while the clock ran ahead counts from the correction instead.
+     */
+    fun seen(now: Long): Long = minOf(firstSeen ?: generation, now)
+
+    /** Local elapsed time since [seen], never negative. Once latched, a pending row stays expired. */
+    fun expired(now: Long): Boolean =
+        state != State.MEMBER && (lapsed || maxOf(0L, now - seen(now)) > PENDING_WINDOW_MS)
+
+    /** The row as storage persists it at [now]: first-seen filled in and clamped, expiry latched. */
+    fun settled(now: Long): PhoneMembership = copy(firstSeen = seen(now), lapsed = expired(now))
+
+    fun sameClock(other: PhoneMembership) = firstSeen == other.firstSeen && lapsed == other.lapsed
+
+    /**
+     * Rows compare by what the two phones share. The local expiry bookkeeping is left out, so a
+     * row captured before storage clamped or latched it still matches the stored copy.
+     */
+    override fun equals(other: Any?): Boolean = other is PhoneMembership &&
+        group == other.group && title == other.title && peer == other.peer && owned == other.owned &&
+        generation == other.generation && state == other.state && viaLink == other.viaLink
+
+    override fun hashCode(): Int = listOf(group, title, peer, owned, generation, state, viaLink).hashCode()
+
+    companion object {
+        const val PENDING_WINDOW_MS = 86_400_000L
+    }
 }
 
 /** Never show a default profile or device label as a sender's name. */

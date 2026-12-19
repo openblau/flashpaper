@@ -63,7 +63,24 @@ nonisolated struct PhoneMembership: Codable, Equatable, Identifiable {
     var state: State
     // Link access authorizes just this row. It never adds a trusted nearby contact.
     var viaLink: Bool? = nil
+    /// Local bookkeeping, never sent (#83 C0088). The local time this phone first stored this
+    /// generation, capped by the generation itself so an honest invite keeps the sender's window.
+    /// `generation` stays the row's identity and ordering stamp; expiry runs from here, so a
+    /// future-stamped generation still lapses one window after this phone first saw it.
+    /// Rows saved before this field existed decode as nil and read as `min(generation, now)`.
+    var firstSeen: Int64? = nil
+    /// Latched once a pending row is seen expired, so a later backwards clock jump cannot revive it.
+    var lapsed: Bool? = nil
     var id: ID { .init(group: group, peer: peer, owned: owned) }
+
+    static let pendingWindowMS: Int64 = 86_400_000
+
+    /// Rows compare by what the two phones share. The local expiry bookkeeping is left out, so a
+    /// row captured before `rows(_:)` clamped or latched it still matches the stored copy.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.group == rhs.group && lhs.title == rhs.title && lhs.peer == rhs.peer && lhs.owned == rhs.owned
+            && lhs.generation == rhs.generation && lhs.state == rhs.state && lhs.viaLink == rhs.viaLink
+    }
 
     var cameraID: String { "phone.\(peer.pushBase64).\(group.uuidString)" }
 
@@ -74,7 +91,25 @@ nonisolated struct PhoneMembership: Codable, Equatable, Identifiable {
         return record
     }
 
-    func expired(_ now: Int64) -> Bool { state != .member && generation < now - 86_400_000 }
+    /// The persisted first-seen time pulled back to `now`, the clamp-to-now rule the other #83
+    /// timers use: a stamp written while the clock ran ahead counts from the correction instead.
+    func seen(_ now: Int64) -> Int64 { min(firstSeen ?? generation, now) }
+
+    /// Local elapsed time since `seen`, never negative. Once latched, a pending row stays expired.
+    func expired(_ now: Int64) -> Bool {
+        guard state != .member else { return false }
+        return lapsed == true || max(0, now - seen(now)) > Self.pendingWindowMS
+    }
+
+    /// The row as `rows(_:)` persists it at `now`: first-seen filled in and clamped, expiry latched.
+    func settled(_ now: Int64) -> Self {
+        var row = self
+        row.firstSeen = seen(now)
+        if expired(now) { row.lapsed = true }
+        return row
+    }
+
+    func sameClock(_ other: Self) -> Bool { firstSeen == other.firstSeen && lapsed == other.lapsed }
 
     func signal(_ action: GroupSignal.Action) -> GroupSignal {
         GroupSignal(action: action, group: group, generation: generation,
@@ -269,7 +304,7 @@ nonisolated struct GroupEffect {
 }
 
 extension PeerPush {
-    private var nowMS: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+    private var nowMS: Int64 { Int64(membershipClock().timeIntervalSince1970 * 1000) }
 
     private func storageKey(_ key: Curve25519.KeyAgreement.PrivateKey) -> String {
         "peer.groups." + key.publicKey.rawRepresentation.pushBase64
@@ -330,8 +365,16 @@ extension PeerPush {
     }
 
     func rows(_ key: Curve25519.KeyAgreement.PrivateKey) -> [PhoneMembership] {
-        guard let data = defaults.data(forKey: storageKey(key)) else { return [] }
-        return (try? JSONDecoder().decode([PhoneMembership].self, from: data)) ?? []
+        guard let data = defaults.data(forKey: storageKey(key)),
+              let stored = try? JSONDecoder().decode([PhoneMembership].self, from: data) else { return [] }
+        // Persist the clamp and the expiry latch as soon as they are observed (#83 C0088). This is
+        // bookkeeping only, so it is written without announcing a group change.
+        let now = nowMS
+        let settled = stored.map { $0.settled(now) }
+        if !settled.elementsEqual(stored, by: { $0.sameClock($1) }), let next = try? JSONEncoder().encode(settled) {
+            defaults.set(next, forKey: storageKey(key))
+        }
+        return settled
     }
 
     @discardableResult
@@ -349,8 +392,18 @@ extension PeerPush {
 
     @discardableResult
     func put(_ entry: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey, consumedInvite: String? = nil) -> Bool {
-        let active = rows(key).filter { $0.id != entry.id && $0.state != .closed }
-        var closed = rows(key).filter { $0.id != entry.id && $0.state == .closed && !$0.expired(nowMS) }
+        let stored = rows(key)
+        var entry = entry
+        // The same generation keeps the clock this phone already holds for it; a new generation
+        // (or a first store) starts its own (#83 C0088).
+        if let old = stored.first(where: { $0.id == entry.id && $0.generation == entry.generation }) {
+            entry.firstSeen = old.firstSeen
+            entry.lapsed = old.lapsed
+        } else {
+            entry = entry.settled(nowMS)
+        }
+        let active = stored.filter { $0.id != entry.id && $0.state != .closed }
+        var closed = stored.filter { $0.id != entry.id && $0.state == .closed && !$0.expired(nowMS) }
         if entry.state == .closed { closed.append(entry) }
         // Cap closed tombstones per peer to prevent unbounded UserDefaults bloat.
         var closedByPeer = [Data: [PhoneMembership]]()
@@ -462,9 +515,10 @@ extension PeerPush {
     }
 
     func joinGroup(_ row: PhoneMembership) async throws {
-        guard let key = localKey(for: row), !row.owned, rows(key).contains(row),
-              row.state == .joining || (row.state == .invited && !row.expired(nowMS)) else { throw PushError.invalid }
-        var waiting = row
+        // Judge expiry by the stored copy, which carries this phone's first-seen clock.
+        guard let key = localKey(for: row), !row.owned, let stored = rows(key).first(where: { $0 == row }),
+              row.state == .joining || (row.state == .invited && !stored.expired(nowMS)) else { throw PushError.invalid }
+        var waiting = stored
         waiting.state = .joining
         put(waiting, key: key)
         try await transmit(waiting, .join, key: key)
