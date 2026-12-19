@@ -261,6 +261,73 @@ struct MovieRecordingTests {
         }
         if case .success = result { Issue.record("An empty recording should fail") }
     }
+
+    @Test("Recording startup bounds preroll and pre-video audio even with repeated timestamps")
+    func boundedStartupBuffers() async throws {
+        let preroll = CapturePreroll(pressedAt: .zero)
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 180, 320, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                         cameraPixelAttributes, &storage) == kCVReturnSuccess)
+        let pixels = try #require(storage)
+        CVPixelBufferLockBaseAddress(pixels, [])
+        for plane in 0..<2 {
+            let count = CVPixelBufferGetBytesPerRowOfPlane(pixels, plane) * CVPixelBufferGetHeightOfPlane(pixels, plane)
+            memset(CVPixelBufferGetBaseAddressOfPlane(pixels, plane), plane == 0 ? 48 : 128, count)
+        }
+        CVPixelBufferUnlockBaseAddress(pixels, [])
+        let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                        presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        let frame = try CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                       formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                       sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+        #expect(frame.dataReadiness == .ready)
+        let normalizer = VideoFrameNormalizer(targetWidth: 180, targetHeight: 320)
+        #expect(normalizer.normalize(frame, copyPixels: true) != nil)
+        let pcm = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
+                                             channels: 1, interleaved: true))
+        let sound = try makeAudioSampleBuffer(samples: [Int16](repeating: 1, count: 1), format: pcm, timestamp: .zero)
+        for _ in 0..<80 { preroll.capture(frame, isVideo: true, rotation: 0) }
+        for _ in 0..<300 { preroll.capture(sound, isVideo: false, rotation: 0) }
+        #expect(preroll.bufferedCounts.video == 60)
+        #expect(preroll.bufferedCounts.total == 240)
+
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let recorder = try MovieRecording(url: url,
+                                          videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264,
+                                                          AVVideoWidthKey: 180, AVVideoHeightKey: 320],
+                                          audioSettings: deviceAudioSettings, metadata: [])
+        for _ in 0..<300 { try recorder.append(sound, isVideo: false) }
+        #expect(recorder.pendingAudioCount == 256)
+        await recorder.cancel().value
+    }
+
+    @Test("Writer cancellation drains active consumers before temporary capture cleanup")
+    func coordinatedWriterCancellation() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let recorder = try MovieRecording(url: url,
+                                          videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264,
+                                                          AVVideoWidthKey: 180, AVVideoHeightKey: 320],
+                                          audioSettings: nil, metadata: [])
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 180, 320, kCVPixelFormatType_32BGRA,
+                                         cameraPixelAttributes, &storage) == kCVReturnSuccess)
+        let pixels = try #require(storage)
+        for index in 0..<12 {
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: CMTime(value: Int64(index), timescale: 30),
+                                            decodeTimeStamp: .invalid)
+            let frame = try CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                           formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                           sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+            try recorder.append(frame, isVideo: true)
+        }
+        await recorder.cancel().value
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
 }
 
 
@@ -361,6 +428,12 @@ struct CameraOrientationAndZoomTests {
         }
     }
     #endif
+
+    @MainActor @Test("Photo capture requires an enabled, active camera connection")
+    func photoConnectionReadiness() {
+        let controller = CameraSessionController()
+        #expect(!controller.hasActivePhotoConnection)
+    }
 
     @Test("CameraOrientationPolicy normalizes angles, portrait settings, and dynamic aspect ratios")
     func orientationPolicyCalculations() {
@@ -748,6 +821,42 @@ struct CameraOrientationAndZoomTests {
         #expect(CameraAudio.hasIsolatedMonitoringOutput(for: [.usbAudio]))
     }
 
+    @Test("Volume analysis reads fragmented PCM and only the declared sample byte range")
+    func fragmentedAudioMeasurement() throws {
+        var storage: CMBlockBuffer?
+        try #require(CMBlockBufferCreateEmpty(allocator: kCFAllocatorDefault, capacity: 0,
+                                              flags: 0, blockBufferOut: &storage) == kCMBlockBufferNoErr)
+        let block = try #require(storage)
+        for _ in 0..<3 {
+            try #require(CMBlockBufferAppendMemoryBlock(
+                block, memoryBlock: nil, length: 8, blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil, offsetToData: 0, dataLength: 8, flags: 0
+            ) == kCMBlockBufferNoErr)
+        }
+        let values: [Float] = [1, -1, 0.5, -0.5, 100, 100]
+        try values.withUnsafeBytes { bytes in
+            let base = try #require(bytes.baseAddress)
+            try #require(CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block,
+                                                       offsetIntoDestination: 0,
+                                                       dataLength: bytes.count) == kCMBlockBufferNoErr)
+        }
+        #expect(!CMBlockBufferIsRangeContiguous(block, atOffset: 0, length: 24))
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
+                                                channels: 1, interleaved: false))
+        let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 16_000),
+                                        presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        let sample = try CMSampleBuffer(dataBuffer: block, dataReady: true,
+                                        formatDescription: format.formatDescription,
+                                        numSamples: 4, sampleTimings: [timing], sampleSizes: [4],
+                                        makeDataReadyHandler: { _ in noErr })
+        var measurement = MusicMixDucking.RMSMeasurement(sampleRate: 40)
+        measurement.consume(sample)
+        let completed = measurement.finish()
+        let rms = try #require(completed)
+        #expect(rms.count == 2)
+        #expect(abs(rms[0] - 1) < 0.001 && abs(rms[1] - 0.5) < 0.001)
+    }
+
     @Test("MusicMixDucking keeps background music clear when quiet and smoothly ducks it under speech")
     func musicMixDuckingEnvelope() {
         // 10 quiet windows (0.5s), 10 speech windows (0.5s), 16 quiet windows (0.8s).
@@ -867,6 +976,13 @@ struct CameraOrientationAndZoomTests {
         #expect(singleWide.defaultZoomFactor == 1.0)
         #expect(singleWide.maxZoomFactor == 10.0)
         #expect(singleWide.opticalPresetFactors == [1.0, 2.0])
+
+        let changedFormat = CameraZoomProfile.make(
+            minAvailableZoomFactor: 1.0, maxAvailableZoomFactor: 120.0, formatMaxZoomFactor: 6.0,
+            displayMultiplier: 0.5, switchOverFactors: [2.0, 10.0], hasUltraWideConstituent: true
+        )
+        #expect(changedFormat.maxZoomFactor == 6.0)
+        #expect(changedFormat.clamp(10.0) == 6.0)
     }
 
     @Test("Logarithmic zoom tracks finger 1:1 continuously across all lens switchovers with zero jumps or dead zones")
@@ -968,6 +1084,22 @@ struct CameraOrientationAndZoomTests {
         // Short clips repeat enough times inside a single in-memory composition to avoid per-loop teardown pauses.
         #expect(MovieTimelineAlignment.seamlessRepeatCount(for: CMTime(seconds: 3.0, preferredTimescale: 600)) == 20)
         #expect(MovieTimelineAlignment.seamlessRepeatCount(for: CMTime(seconds: 10.0, preferredTimescale: 600)) == 6)
+    }
+
+    @Test("Movie export rejects invalid or nonoverlapping audio and video ranges")
+    func timelineAlignmentRequiresOverlap() {
+        let video = CMTimeRange(start: .zero, duration: CMTime(seconds: 1, preferredTimescale: 600))
+        let laterAudio = CMTimeRange(start: CMTime(seconds: 2, preferredTimescale: 600),
+                                     duration: CMTime(seconds: 1, preferredTimescale: 600))
+        #expect(!MovieTimelineAlignment.alignedTimeRange(videoRange: video, audioRange: laterAudio,
+                                                         containerDuration: laterAudio.end).isValid)
+        let touchingAudio = CMTimeRange(start: video.end, duration: video.duration)
+        #expect(!MovieTimelineAlignment.alignedTimeRange(videoRange: video, audioRange: touchingAudio,
+                                                         containerDuration: touchingAudio.end).isValid)
+        #expect(!MovieTimelineAlignment.alignedTimeRange(videoRange: video, audioRange: .invalid,
+                                                         containerDuration: video.end).isValid)
+        #expect(MovieTimelineAlignment.alignedTimeRange(videoRange: video, audioRange: nil,
+                                                        containerDuration: video.end).isValid)
     }
 
     @Test("Music Sync recording discards pre-music hold preroll and tracks camera-flip segments for song alignment")

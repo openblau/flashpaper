@@ -66,7 +66,7 @@ extension Data {
             address: sensors.address,
             location: sensors.location,
             date: Date(),
-            avatarData: UserDefaults.standard.data(forKey: Constant.currentUserAvatar),
+            avatarData: ProfileName.cachedAvatar(),
             activity: sensors.activity,
             weatherArea: sensors.weatherArea
         )
@@ -278,7 +278,7 @@ nonisolated struct MovieMetadataSnapshot: Sendable {
         let location = sensors.location
         let author = ProfileName.sender(Current.cloudKitUserSubject.value?[UserAliasKey.name] as? String)
             ?? ProfileName.cachedSender()
-        let avatarData = UserDefaults.standard.data(forKey: Constant.currentUserAvatar)
+        let avatarData = ProfileName.cachedAvatar()
 
         var music: MusicMetadataSnapshot?
         if let soundtrack {

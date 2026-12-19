@@ -43,7 +43,8 @@ final class ContactsCollectionView: UICollectionView {
         }
     }
 
-    func showGroups(_ groups: [CKRecord]) -> Int {
+    func showGroups(_ input: [CKRecord]) -> Int {
+        let groups = GroupPages.uniqueRecords(input)
         var snapshot = NSDiffableDataSourceSnapshot<Int, GroupValue>()
         snapshot.appendSections([0])
         snapshot.appendItems(groups.map { GroupValue(record: $0) })

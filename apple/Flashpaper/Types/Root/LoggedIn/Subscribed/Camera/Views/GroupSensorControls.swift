@@ -82,6 +82,7 @@ final class GroupSensorControls {
 
     func configure(groups: [CKRecord], account: String?) {
         preferences.account = account
+        preferences.migrateLegacySharing()
         targets = groups.compactMap { group in
             guard let account else { return nil }
             return Target(id: group.recordID,
@@ -120,9 +121,10 @@ final class GroupSensorControls {
             return CaptureSensors()
         }
         if preferences[.weather, target.key] { refreshWeatherLocation() }
+        let current = Current.currentLocationSnapshotSubject.value
         return preferences.snapshot(for: target.key,
-                                    location: hasLocationAccess ? Current.currentLocationSubject.value : nil,
-                                    address: Current.currentAddressSubject.value,
+                                    location: hasLocationAccess ? current?.location : nil,
+                                    address: current?.address,
                                     activity: motion.current)
     }
 

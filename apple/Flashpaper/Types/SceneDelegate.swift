@@ -81,6 +81,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         (window?.rootViewController as? RootViewController)?.restoreSessionIfNeeded()
     }
 
+    func sceneWillResignActive(_: UIScene) {
+        launchView?.finish()
+    }
+
     func sceneDidEnterBackground(_ scene: UIScene) {
         PhoneMedia.shared.stop()
         launchView?.finish()

@@ -208,7 +208,7 @@ struct CaptureSensorTests {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = GroupCapturePreferences(defaults: defaults)
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "test")
         let a = CKRecord(recordType: "Group"), b = CKRecord(recordType: "Group")
         a[GroupKey.name] = "Runners"
         b[GroupKey.name] = "Book Club"
@@ -296,7 +296,7 @@ struct CaptureSensorTests {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = GroupCapturePreferences(defaults: defaults)
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "test")
         let group = CKRecord(recordType: "Group")
         let key = GroupCapturePreferences.key(account: "test", group: group.recordID)
         for setting in GroupCapturePreferences.Setting.allCases { prefs[setting, key] = true }
@@ -304,7 +304,7 @@ struct CaptureSensorTests {
         controls.configure(groups: [group], account: "test")
         let target = try #require(controls.targets.first)
         #expect(controls.isOn(.location, for: target))
-        let restored = GroupCapturePreferences(defaults: defaults)
+        let restored = GroupCapturePreferences(defaults: defaults, account: "test")
         #expect(restored.hasWeatherDecision && restored[sharing: .weather])
         let point = CLLocation(latitude: 37.8, longitude: -122.45)
         func snapshot() -> CaptureSensors {
@@ -323,6 +323,61 @@ struct CaptureSensorTests {
         prefs[sharing: .motion] = true
         #expect(snapshot().location == point && snapshot().activity == .running)
         #expect(snapshot().weatherArea == nil)
+    }
+
+    @Test func locationSnapshotsRejectLateAddressesAndStaleCaptures() throws {
+        let now = Date()
+        let first = CLLocation(coordinate: .init(latitude: 37.7, longitude: -122.4), altitude: 0,
+                               horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: now.addingTimeInterval(-2))
+        let second = CLLocation(coordinate: .init(latitude: 40.7, longitude: -74), altitude: 0,
+                                horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: now.addingTimeInterval(-1))
+        var tracker = LocationSnapshotTracker()
+        let firstUpdate = tracker.update(first)
+        #expect(firstUpdate.address == nil)
+        let secondUpdate = tracker.update(second)
+        #expect(secondUpdate.address == nil)
+        let obsolete = tracker.complete(first, address: "Old City")
+        #expect(obsolete == nil)
+        let completed = tracker.complete(second, address: "New City")
+        let current = try #require(completed)
+        #expect(current.matches(second) && current.address == "New City")
+
+        let suite = "Flashpaper.LocationTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = GroupCapturePreferences(defaults: defaults)
+        prefs[sharing: .location] = true
+        prefs[sharing: .weather] = true
+        prefs[.location, "friends"] = true
+        prefs[.weather, "friends"] = true
+        let fresh = prefs.snapshot(for: "friends", location: current.location, address: current.address,
+                                   activity: nil, now: now)
+        #expect(fresh.location == second && fresh.address == "New City" && fresh.weatherArea != nil)
+        let stale = prefs.snapshot(for: "friends", location: first,
+                                   address: "Old City", activity: nil,
+                                   now: now.addingTimeInterval(LocationSnapshot.maximumAge + 10))
+        #expect(stale.location == nil && stale.address == nil && stale.weatherArea == nil)
+    }
+
+    @Test func globalSensorConsentIsScopedAndMigratesOnlyToTheFirstActiveProfile() throws {
+        let suite = "Flashpaper.ProfileSensorTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "camera.sharing.8")
+        defaults.set(false, forKey: "camera.sharing.1")
+        let first = GroupCapturePreferences(defaults: defaults, account: "A")
+        #expect(first[sharing: .weather] && !first[sharing: .location])
+        first[sharing: .weather] = false
+        first[sharing: .motion] = false
+        let second = GroupCapturePreferences(defaults: defaults, account: "B")
+        #expect(!second.hasWeatherDecision && !second[sharing: .weather])
+        #expect(second[sharing: .location] && second[sharing: .motion])
+        second[sharing: .weather] = true
+        #expect(!first[sharing: .weather] && !first[sharing: .motion])
+        #expect(second[sharing: .weather] && second[sharing: .location])
+        let restored = GroupCapturePreferences(defaults: defaults, account: "A")
+        #expect(restored.hasWeatherDecision && !restored[sharing: .weather])
+        #expect(!restored[sharing: .location] && !restored[sharing: .motion])
     }
 
     @Test func weatherOnlyAtCapture() async throws {

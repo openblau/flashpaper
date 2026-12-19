@@ -3,6 +3,7 @@
 
 import AVFoundation
 import CloudKit
+import Combine
 import Contacts
 import ContactsUI
 import CoreHaptics
@@ -597,6 +598,32 @@ struct TimestampAndMetadataTests {
         #expect(ProfileName.cachedSender(defaults: defaults) == nil)
     }
 
+    @Test func cachedAvatarBelongsToTheCurrentProfile() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func profile(_ owner: String) -> CKRecord {
+            let record = CKRecord(recordType: .userAlias)
+            record[UserAliasKey.creator] = CKRecord.Reference(recordID: .init(recordName: owner), action: .none)
+            record[UserAliasKey.avatar] = CKAsset(fileURL: URL.randomURL)
+            return record
+        }
+        let first = profile("one"), second = profile("two")
+        let firstBytes = Data("first avatar".utf8), secondBytes = Data("second avatar".utf8)
+        defaults.set("one", forKey: Constant.currentUserRecordName)
+        defaults.set(try CKRecord.archive(record: first), forKey: Constant.userAccount)
+        ProfileName.cacheAvatar(firstBytes, for: first, defaults: defaults)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == firstBytes)
+        ProfileName.cacheAvatar(secondBytes, for: second, defaults: defaults)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == firstBytes)
+        defaults.set("two", forKey: Constant.currentUserRecordName)
+        defaults.set(try CKRecord.archive(record: second), forKey: Constant.userAccount)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == secondBytes)
+        ProfileName.cacheAvatar(nil, for: second, defaults: defaults)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == nil)
+        #expect(defaults.data(forKey: Constant.currentUserAvatar) == nil)
+    }
+
     @MainActor @Test func firstMovieUsesMatchingPortraitAndIgnoresPlaceholder() async throws {
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -693,14 +720,87 @@ struct TimestampAndMetadataTests {
         let data = try #require(original.jpegData(compressionQuality: 0.95))
         let ink = makeSolidImage(size: CGSize(width: 300, height: 100), color: .yellow)
         async let preview = CaptureStill.photo(data).thumbnail()
-        let photo = try await PhotoCompositor.prepare(data, watermark: ink, group: "Friends",
-                                                      sensors: CaptureSensors(activity: .cycling), at: url)
+        let prepared = try await PhotoCompositor.prepare(data, watermark: ink, group: "Friends",
+                                                         sensors: CaptureSensors(activity: .cycling))
+        let photo = prepared.data
+        try photo.write(to: url)
         let thumbnail = await preview
         #expect(thumbnail?.size == CGSize(width: 672, height: 896))
+        #expect(prepared.fileExtension == .heic)
         #expect(try Data(contentsOf: url) == photo)
         #expect(UIImage(data: photo)?.size == CGSize(width: 900, height: 1200))
         #expect(photo.playbackMetadata?.group == "Friends")
         #expect(photo.playbackMetadata?.activity == .cycling)
+    }
+
+    @Test func photoPreparationRejectsFailuresAndUsesTheEncodedType() async throws {
+        await #expect(throws: PhotoProcessingError.metadataPreparationFailed) {
+            _ = try await PhotoCompositor.prepare(Data("not an image".utf8), watermark: nil,
+                                                  group: "Friends", sensors: CaptureSensors())
+        }
+        let image = makeSolidImage(size: CGSize(width: 64, height: 96), color: .blue)
+        let jpeg = try #require(image.jpegData(compressionQuality: 0.9))
+        let prepared = try await PhotoCompositor.prepare(jpeg, watermark: nil, group: "Friends",
+                                                         sensors: CaptureSensors())
+        #expect(prepared.uniformTypeIdentifier == "public.jpeg")
+        #expect(prepared.fileExtension == .jpg)
+        let invalidWatermark = UIImage()
+        await #expect(throws: PhotoProcessingError.invalidWatermark) {
+            _ = try await PhotoCompositor.prepare(jpeg, watermark: invalidWatermark,
+                                                  group: "Friends", sensors: CaptureSensors())
+        }
+    }
+
+    @Test func requestedWatermarkSurvivesPhotoEncodingAndMetadataWriting() async throws {
+        let original = makeSolidImage(size: CGSize(width: 64, height: 64), color: .blue)
+        let jpeg = try #require(original.jpegData(compressionQuality: 1))
+        let watermark = makeSolidImage(size: CGSize(width: 64, height: 16), color: .red)
+        let prepared = try await PhotoCompositor.prepare(jpeg, watermark: watermark, group: "Friends",
+                                                         sensors: CaptureSensors())
+        #expect(prepared.uniformTypeIdentifier == "public.heic" && prepared.fileExtension == .heic)
+        let decoded = try #require(UIImage(data: prepared.data)?.cgImage)
+        let context = try #require(CGContext(data: nil, width: decoded.width, height: decoded.height,
+                                             bitsPerComponent: 8, bytesPerRow: decoded.width * 4,
+                                             space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(decoded, in: CGRect(x: 0, y: 0, width: decoded.width, height: decoded.height))
+        let pixels = try #require(context.data?.assumingMemoryBound(to: UInt8.self))
+        func rgba(_ x: Int, _ y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+            let offset = (y * decoded.width + x) * 4
+            return (pixels[offset], pixels[offset + 1], pixels[offset + 2])
+        }
+        let corner = rgba(2, 2), center = rgba(decoded.width / 2, decoded.height / 2)
+        #expect(corner.b > 180 && corner.r < 80)
+        #expect(center.r > 180 && center.b < 80)
+    }
+
+    @Test func photoProcessingRemovesSyntheticDeviceAndLocationMetadataWhenSharingIsOff() async throws {
+        let image = makeSolidImage(size: CGSize(width: 32, height: 48), color: .green)
+        let bytes = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil))
+        let metadata: [String: Any] = [
+            kCGImagePropertyTIFFDictionary as String: [
+                kCGImagePropertyTIFFMake as String: "Synthetic Make",
+                kCGImagePropertyTIFFModel as String: "Synthetic Model",
+            ],
+            kCGImagePropertyGPSDictionary as String: [
+                kCGImagePropertyGPSLatitudeRef as String: "N",
+                kCGImagePropertyGPSLatitude as String: 37.0,
+                kCGImagePropertyGPSLongitudeRef as String: "W",
+                kCGImagePropertyGPSLongitude as String: 122.0,
+            ],
+        ]
+        CGImageDestinationAddImage(destination, try #require(image.cgImage), metadata as CFDictionary)
+        #expect(CGImageDestinationFinalize(destination))
+        let prepared = try await PhotoCompositor.prepare(bytes as Data, watermark: nil,
+                                                         group: "Friends", sensors: CaptureSensors())
+        let source = try #require(CGImageSourceCreateWithData(prepared.data as CFData, nil))
+        let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any])
+        let tiff = properties[kCGImagePropertyTIFFDictionary as String]
+        let gps = properties[kCGImagePropertyGPSDictionary as String]
+        #expect(tiff == nil || tiff is NSNull)
+        #expect(gps == nil || gps is NSNull)
+        #expect(prepared.data.playbackMetadata?.sharedLocation == nil)
     }
 
     @Test func `photo watermark then metadata round-trip preserves EXIF, GPS, timestamp and avatar without music`() throws {
@@ -1069,6 +1169,22 @@ struct PendingSendStateMachineTests {
         #expect(window.fractionRemaining(at: window.deadline) == 0)
     }
 
+    @MainActor @Test func `countdown redisplays its current progress after an interrupted animation`() throws {
+        let meter = CancelSendProgressView(frame: .zero)
+        let window = CancelSendWindow(sendID: UUID(), now: .now - .seconds(1))
+        meter.display(window)
+        let layer = try #require(meter.layer.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+        let first = try #require(layer.animation(forKey: "countdown") as? CABasicAnimation)
+        meter.display(window)
+        let restored = try #require(layer.animation(forKey: "countdown") as? CABasicAnimation)
+        #expect(restored !== first)
+        let fraction = try #require(restored.fromValue as? Double)
+        #expect(abs(fraction - window.fractionRemaining(at: .now)) < 0.01)
+        #expect(restored.duration > 1.8 && restored.duration <= 2)
+        meter.display(nil)
+        #expect(meter.isHidden && layer.animation(forKey: "countdown") == nil)
+    }
+
     @Test func `fast encryption waits for countdown then sends once`() {
         var sm = PendingSendStateMachine<String>()
         let id = UUID()
@@ -1146,6 +1262,35 @@ struct PendingSendStateMachineTests {
         indicator.isAnimating = false
         #expect(!indicator.isAnimating)
         #expect(indicator.subviews.first?.layer.opacity == 0)
+    }
+}
+
+@Suite("Capture state ordering", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+@MainActor
+struct CaptureStateOrderingTests {
+    @Test func reachabilityAndAudioChangesArriveInOrderOnTheMainActor() async throws {
+        let reachability = Reachability(startMonitoring: false)
+        let expectedPaths: [ReachabilityStatus] = [
+            .offline, .online(.wifi), .online(.wwan), .unknown, .offline, .online(.wifi),
+        ]
+        var paths: [ReachabilityStatus] = []
+        let subscription = reachability.reachabilitySubject.dropFirst().sink { paths.append($0) }
+        defer { subscription.cancel() }
+
+        let camera = CameraSessionController()
+        let expectedAudio = [true, false, true, true, false, true]
+        var audio: [Bool] = []
+        camera.onVideoOnlyChange = { audio.append($0) }
+        let queue = DispatchQueue(label: "CaptureStateOrderingTests")
+        for status in expectedPaths { queue.async { reachability.publish(status) } }
+        for silent in expectedAudio { queue.async { camera.publishVideoOnlyChange(silent) } }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (paths.count < expectedPaths.count || audio.count < expectedAudio.count),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(paths == expectedPaths)
+        #expect(audio == expectedAudio)
     }
 }
 
