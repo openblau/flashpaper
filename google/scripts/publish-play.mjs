@@ -43,12 +43,19 @@ export async function publish({ mode, build, bundle, token, request = fetch }) {
     const current = await api('GET', beta);
     if (current.track !== track) throw new Error('Unexpected Play track');
     for (const release of current.releases ?? []) {
-      if (release.status !== 'completed') {
-        throw new Error('Resolve the existing Open testing draft or rollout in Play Console first');
+      if (release.status === 'completed') {
+        if (release.versionCodes.some(code => Number(code) >= Number(build))) {
+          throw new Error('Open testing already has this build or a newer one');
+        }
+        continue;
       }
-      if (release.versionCodes.some(code => Number(code) >= Number(build))) {
-        throw new Error('Open testing already has this build or a newer one');
+      if (['draft', 'inProgress', 'halted'].includes(release.status)) {
+        throw new Error(`Resolve the existing Open testing ${release.status} release in Play Console first`);
       }
+      if (release.status === 'statusUnspecified') {
+        throw new Error('Play returned an unspecified Open testing release status; inspect Play Console before retrying');
+      }
+      throw new Error(`Play returned an unsupported Open testing release status: ${release.status}`);
     }
 
     const uploaded = await api('POST', path + '/bundles?uploadType=media', bundle);

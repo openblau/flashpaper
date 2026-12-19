@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { once } from "node:events";
+import { readFile, readdir } from "node:fs/promises";
 import express from "express";
 import { loadImage } from "@napi-rs/canvas";
-import { invitePreview } from "../index.js";
+import { handleInvitePreview, invitePreview } from "../index.js";
 
 let server, base;
 before(async () => {
@@ -90,4 +91,78 @@ test("each name independently changes the cached 1200 × 630 JPEG", async () => 
 test("different emoji in otherwise identical titles render distinct glyphs", async () => {
   const image = async emoji => Buffer.from(await (await fetch(base + "/join/card.jpg?group=Weekend%20" + emoji)).arrayBuffer());
   assert.notDeepEqual(await image("🚀"), await image("🎉"));
+});
+
+test("card URLs redirect every non-canonical query to the two ordered labels", async () => {
+  const expected = "/join/card.jpg?group=Weekend%20%2B%20Crew&admin=Jo%20%26%20Zo%C3%AB";
+  for (const query of [
+    "?admin=Jo%20%26%20Zo%C3%AB&group=Weekend%20%2B%20Crew",
+    "?group=Weekend+%2B+Crew&admin=Jo+%26+Zo%C3%AB&token=secret",
+    "?group=Weekend%20%2B%20Crew&group=Other&admin=Jo%20%26%20Zo%C3%AB&admin=Other",
+  ]) {
+    const response = await fetch(base + "/join/card.jpg" + query, { redirect: "manual" });
+    assert.equal(response.status, 301);
+    assert.equal(response.headers.get("location"), expected);
+  }
+  const blank = await fetch(base + "/join/card.jpg?group=%20&admin=&token=secret", { redirect: "manual" });
+  assert.equal(blank.headers.get("location"), "/join/card.jpg");
+});
+
+test("HEAD card probes return image headers without invoking the renderer", async t => {
+  let renders = 0;
+  const probe = express().use((req, res) => handleInvitePreview(req, res, async () => {
+    renders++;
+    return Buffer.from("synthetic jpeg");
+  })).listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  t.after(() => probe.close());
+  const url = "http://127.0.0.1:" + probe.address().port + "/join/card.jpg?group=Team";
+  const head = await fetch(url, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("content-type"), "image/jpeg");
+  assert.match(head.headers.get("cache-control"), /public/);
+  assert.equal(await head.text(), "");
+  assert.equal(renders, 0);
+  const get = await fetch(url);
+  assert.equal(await get.text(), "synthetic jpeg");
+  assert.equal(renders, 1);
+});
+
+test("web and server bundles contain identical extracted artwork", async () => {
+  const names = ["background.png", "paper.jpg", "Pen.woff2", "Body.woff2", "Bold.woff2",
+    "Barlow.woff2", "Newsreader.woff2", "LICENSES.txt", "card.js"].sort();
+  const web = new URL("../../hosting/public/join/art/", import.meta.url);
+  const server = new URL("../art/", import.meta.url);
+  assert.deepEqual((await readdir(web)).sort(), names);
+  assert.deepEqual((await readdir(server)).sort(), [...names, "flashpaper.png"].sort());
+  for (const name of names) {
+    assert.deepEqual(await readFile(new URL(name, web)), await readFile(new URL(name, server)), name);
+  }
+  assert.deepEqual(
+    await readFile(new URL("flashpaper.png", server)),
+    await readFile(new URL("../../hosting/public/join/flashpaper.png", import.meta.url)),
+  );
+});
+
+test("deployment identity and metadata URLs follow project-specific settings", async t => {
+  const account = invitePreview.__endpoint.serviceAccountEmail.toCEL();
+  assert.match(account, /FLASHPAPER_ENVIRONMENT/);
+  assert.match(account, /PROJECT_ID/);
+  assert.doesNotMatch(account, /flashpaper-prod-invites@flashpaper-app/);
+
+  const firebaseConfig = process.env.FIREBASE_CONFIG;
+  const configuredBase = process.env.INVITE_BASE_URL;
+  t.after(() => {
+    if (firebaseConfig === undefined) delete process.env.FIREBASE_CONFIG;
+    else process.env.FIREBASE_CONFIG = firebaseConfig;
+    if (configuredBase === undefined) delete process.env.INVITE_BASE_URL;
+    else process.env.INVITE_BASE_URL = configuredBase;
+  });
+  delete process.env.INVITE_BASE_URL;
+  process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: "flashpaper-staging" });
+  const staging = await (await fetch(base + "/join/?group=Team")).text();
+  assert.ok(staging.includes('content="https://flashpaper-staging.web.app/join/card.jpg?group=Team"'));
+  process.env.INVITE_BASE_URL = "https://invite.staging.test/join";
+  const custom = await (await fetch(base + "/join/?group=Team")).text();
+  assert.ok(custom.includes('content="https://invite.staging.test/join/card.jpg?group=Team"'));
 });

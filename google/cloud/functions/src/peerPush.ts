@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { onRequest } from "firebase-functions/v2/https";
+import { defineString, expr, projectID } from "firebase-functions/params";
 import { getApps, initializeApp } from "firebase-admin/app";
 import { getAppCheck } from "firebase-admin/app-check";
 import { getAuth } from "firebase-admin/auth";
@@ -11,16 +12,28 @@ import {
 } from "./peer.js";
 import type { Route, StreamTicket } from "./peer.js";
 
-const allowedAppCheckIds = new Set([
+const environment = defineString("FLASHPAPER_ENVIRONMENT", { default: "prod" });
+const configuredAppCheckIds = defineString("ALLOWED_APP_CHECK_IDS", { default: "" });
+const defaultAppCheckIds = [
   "1:31889313846:ios:fe0d6ded759890f4270897",
   "1:31889313846:android:bff46ab61c652cf5270897",
-]);
+];
+
+export function isAllowedAppCheckId(appId: string): boolean {
+  try {
+    const configured = configuredAppCheckIds.value();
+    const allowed: unknown = configured ? JSON.parse(configured) : defaultAppCheckIds;
+    return Array.isArray(allowed) && allowed.every(id => typeof id === "string") && allowed.includes(appId);
+  } catch {
+    return false;
+  }
+}
 
 async function authenticate(appCheck: string | undefined, authorization: string | undefined) {
   try {
     if (appCheck && !authorization) {
       const verified = await getAppCheck().verifyToken(appCheck);
-      if (allowedAppCheckIds.has(verified.appId)) return "app:" + digest(appCheck);
+      if (isAllowedAppCheckId(verified.appId)) return "app:" + digest(appCheck);
     } else if (authorization?.startsWith("Bearer ") && !appCheck) {
       const decoded = await getAuth().verifyIdToken(authorization.slice(7));
       if (decoded.firebase.sign_in_provider === "google.com") return "android:" + decoded.uid;
@@ -33,7 +46,7 @@ async function authenticate(appCheck: string | undefined, authorization: string 
 
 export const peerPush = onRequest({
   region: "us-central1", invoker: "public", maxInstances: 4, timeoutSeconds: 20, memory: "256MiB",
-  serviceAccount: "flashpaper-prod-push@flashpaper-app.iam.gserviceaccount.com", cpu: 1, concurrency: 12,
+  serviceAccount: expr`flashpaper-${environment}-push@${projectID}.iam.gserviceaccount.com`, cpu: 1, concurrency: 12,
 }, async (req, res) => {
   res.set("Cache-Control", "no-store");
   try {

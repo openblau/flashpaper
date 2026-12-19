@@ -166,8 +166,10 @@ jobs:
       - name: Test notification delivery code
         working-directory: google/cloud/functions
         run: npm ci && npm test
-      - name: Test Google Play publishing without credentials
-        run: node --test scripts/publish-play.test.mjs
+      - name: Test Android signing and publishing without credentials
+        run: |
+          ./scripts/play-release.test.sh
+          node --test scripts/*.test.mjs
       - name: Run Android unit tests and verify release bundle
         env:
           MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
@@ -277,6 +279,7 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.PLAY_UPLOAD_KEYSTORE_BASE64 }}
           PLAY_UPLOAD_ALIAS: ${{ secrets.PLAY_UPLOAD_ALIAS }}
+          PLAY_UPLOAD_CERT_SHA256: ${{ vars.PLAY_UPLOAD_CERT_SHA256 }}
           PLAY_STORE_PASSWORD: ${{ secrets.PLAY_STORE_PASSWORD }}
           PLAY_KEY_PASSWORD: ${{ secrets.PLAY_KEY_PASSWORD }}
         run: |

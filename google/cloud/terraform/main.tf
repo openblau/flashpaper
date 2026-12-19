@@ -193,7 +193,8 @@ resource "google_storage_bucket" "envelopes" {
   lifecycle_rule {
     condition {
       age            = var.orphaned_envelope_retention_days
-      matches_prefix = ["messages/"]
+      matches_prefix = ["groups/"]
+      matches_suffix = [".dat"]
     }
     action {
       type = "Delete"

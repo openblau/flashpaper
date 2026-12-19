@@ -6,6 +6,7 @@ const card = document.getElementById('card');
 const actions = document.getElementById('actions');
 const message = document.getElementById('message');
 const openLink = document.getElementById('open');
+let expirationTimer;
 
 async function showCard(token, name, admin) {
   const [{ draw }] = await Promise.all([
@@ -16,13 +17,15 @@ async function showCard(token, name, admin) {
       return img.decode();
     }),
   ]);
-  if (location.hash !== '#' + token) return;
+  if (location.hash !== '#' + token || !openLink.href) return;
   draw(card, name, admin);
   generic.hidden = true;
   card.hidden = false;
 }
 
 function showInvitation() {
+  window.clearTimeout(expirationTimer);
+  expirationTimer = undefined;
   const token = location.hash.slice(1);
   actions.hidden = true;
   generic.hidden = false;
@@ -38,8 +41,9 @@ function showInvitation() {
     if (raw.slice(32, 37) !== 'FPG1\x01') return;
     // PhoneGroupLink is the owner's 32 bytes followed by the FPG1 header and UTF-8 title.
     const bytes = Uint8Array.from(raw, c => c.charCodeAt(0));
-    const generation = new DataView(bytes.buffer).getBigInt64(77);
-    if (generation <= BigInt(Date.now() - 86400000)) {
+    const deadline = new DataView(bytes.buffer).getBigInt64(77) + 86400000n;
+    const remaining = deadline - BigInt(Date.now());
+    if (remaining <= 0n) {
       message.textContent = 'This link has expired. Ask the group owner for a new one.';
       return;
     }
@@ -48,6 +52,7 @@ function showInvitation() {
     message.textContent = 'Review the group in Flashpaper before you join. This link works once and expires after 24 hours.';
     openLink.href = 'com.joeblau.flashpaper.join://group/#' + token;
     actions.hidden = false;
+    expirationTimer = window.setTimeout(showInvitation, Number(remaining > 2147483647n ? 2147483647n : remaining));
     // Artwork is optional. Even on a slow connection the link should work immediately.
     // The token decides the title. Ignore any byline from a mismatched preview.
     const matches = generic.dataset.group === name;
@@ -62,3 +67,5 @@ function showInvitation() {
 }
 showInvitation();
 window.addEventListener('hashchange', showInvitation);
+window.addEventListener('pageshow', event => { if (event.persisted) showInvitation(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) showInvitation(); });
