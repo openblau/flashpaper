@@ -324,6 +324,45 @@ struct GroupInvitationTests {
         #expect(CKContainer.mergedGroups([], previous: refreshed, failedZones: []).isEmpty)
     }
 
+    @Test("Only owned groups removed from a successful snapshot reconcile paired memberships")
+    func removedOwnedGroups() {
+        let ownedZone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+        let otherZone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: "other")
+        let deleted = CKRecord(recordType: .group, recordID: .init(recordName: "deleted", zoneID: ownedZone))
+        let retained = CKRecord(recordType: .group, recordID: .init(recordName: "retained", zoneID: ownedZone))
+        let joined = CKRecord(recordType: .group, recordID: .init(recordName: "joined", zoneID: otherZone))
+        let removed = CKContainer.removedOwnedGroups(previous: [deleted, retained, joined], current: [retained])
+        #expect(removed.map(\.recordID) == [deleted.recordID])
+        let accountA = CKRecord.ID(recordName: "account-a")
+        let accountB = CKRecord.ID(recordName: "account-b")
+        #expect(CKContainer.previousGroups([deleted], for: accountA, loadedAccount: accountA) == [deleted])
+        #expect(CKContainer.previousGroups([deleted], for: accountB, loadedAccount: accountA).isEmpty)
+    }
+
+    @Test("Partial group deletion leaves the parent for a complete retry")
+    func groupDeletionRetry() async {
+        let ids = (0..<120).map { CKRecord.ID(recordName: "child-\($0)") }
+        var events = [Int]()
+        do {
+            try await CKContainer.deleteGroupAfterChildren(fetchChildIDs: { ids }, deleteChildren: {
+                events.append($0.count)
+                throw NSError(domain: "test", code: 1)
+            }, deleteGroup: { events.append(-1) })
+            Issue.record("The child failure should stop group deletion")
+        } catch { }
+        #expect(events == [50])
+
+        events.removeAll()
+        do {
+            try await CKContainer.deleteGroupAfterChildren(fetchChildIDs: { ids }, deleteChildren: {
+                events.append($0.count)
+            }, deleteGroup: { events.append(-1) })
+        } catch {
+            Issue.record("The complete retry should succeed: \(error)")
+        }
+        #expect(events == [50, 50, 20, -1])
+    }
+
     @Test("Menu offers Invite and only the sender’s own groups can be included")
     func menu() {
         let menu = MenuViewController()
@@ -418,6 +457,16 @@ struct GroupInvitationTests {
         #expect(GroupInvitationInbox.shouldRetry(CKError(.networkUnavailable)))
         #expect(!GroupInvitationInbox.shouldRetry(CKError(.unknownItem)))
         #expect(!GroupInvitationInbox.shouldRetry(CKError(.permissionFailure)))
+        let nested = CKError(.partialFailure, userInfo: [
+            CKPartialErrorsByItemIDKey: ["share": CKError(.networkUnavailable)],
+        ])
+        #expect(GroupInvitationInbox.shouldRetry(nested))
+        let mixed = CKError(.partialFailure, userInfo: [
+            CKPartialErrorsByItemIDKey: ["share": CKError(.networkUnavailable), "other": CKError(.permissionFailure)],
+        ])
+        #expect(!GroupInvitationInbox.shouldRetry(mixed))
+        let underlying = NSError(domain: "test", code: 1, userInfo: [NSUnderlyingErrorKey: CKError(.networkFailure)])
+        #expect(GroupInvitationInbox.shouldRetry(underlying))
     }
 
     @Test("Group names share cloud limits and deletion keeps only dependent media")

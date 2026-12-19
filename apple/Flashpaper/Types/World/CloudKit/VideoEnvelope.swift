@@ -53,6 +53,7 @@ nonisolated struct VideoEnvelope: Sendable {
                      bindContext: Bool = true) throws -> CKRecord {
         guard !recipients.isEmpty else { throw CloudKitSyncError.noRecipientsInGroup }
         guard !movie.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        guard movie.count <= CKContainer.maximumMediaBytes else { throw CocoaError(.fileReadTooLarge) }
         let key = SymmetricKey(size: .bits256)
         let aad = bindContext ? (Self.domain + Data(group.recordID.recordName.utf8)) : Data()
         let ciphertext = try (aad.isEmpty
@@ -150,7 +151,7 @@ nonisolated struct VideoEnvelope: Sendable {
             guard let url = (record[MessageKey.ciphertext] as? CKAsset)?.fileURL else {
                 throw PublicKeyCryptography.DecryptionErrors.invalidCiphertext
             }
-            let ciphertext = try Data(contentsOf: url, options: .mappedIfSafe)
+            let ciphertext = try CKContainer.readAssetData(at: url, maximumBytes: CKContainer.maximumMediaBytes + 28)
             guard Self.digest(ciphertext) == manifest.ciphertextHash else {
                 throw PublicKeyCryptography.DecryptionErrors.authenticationError
             }
@@ -159,7 +160,9 @@ nonisolated struct VideoEnvelope: Sendable {
             let movie = try (aad.isEmpty
                 ? ChaChaPoly.open(box, using: symKey)
                 : ChaChaPoly.open(box, using: symKey, authenticating: aad))
-            let output = destination ?? URL.randomInboxSaveURL(fileExtension: .mov, date: record.creationDate ?? Date())
+            let output = destination ?? URL.inboxSaveURL(
+                deduplicationID: processedID(for: recipient), fileExtension: .mov, date: record.creationDate ?? Date()
+            )
             try movie.write(to: output, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             MovieSender.attach(record.creatorUserRecordID?.recordName, to: output)
             writtenURL = output

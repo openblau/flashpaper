@@ -15,8 +15,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         // Local media directories
+        URL.ensureDirectoryExists(URL.inboxURL)
         do {
-            try FileManager.default.createDirectory(at: URL.inboxURL, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: URL.outboxURL, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: URL.encryptedOutboxURL, withIntermediateDirectories: true)
         } catch {
@@ -82,22 +82,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             return await PeerPush.shared.receive(userInfo, systemAlert: hasAlert)
         }
         let container = CKContainer.flashpaper
-        // On cold start, hydrate groups before scanning so authorized sender verification never
-        // rejects incoming CloudKit records against an empty group list.
-        if Current.cloudKitGroupsSubject.value == nil {
-            await container.fetchAllGroups(afterChange: true)
-            return await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
-        }
-        let beforeIDs = Set((Current.cloudKitGroupsSubject.value ?? []).map(\.recordID))
-        async let groups: Void = container.fetchAllGroups(afterChange: true)
-        let firstResult = await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
-        await groups
-        let afterIDs = Set((Current.cloudKitGroupsSubject.value ?? []).map(\.recordID))
-        if afterIDs != beforeIDs {
-            let followUp = await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
-            return followUp == .newData ? .newData : firstResult
-        }
-        return firstResult
+        // Membership and write access can change without changing the group IDs.
+        await container.fetchAllGroups(afterChange: true)
+        return await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
     }
 
     func application(_: UIApplication,
@@ -127,6 +114,10 @@ extension AppDelegate: ViewBootstrappable {
                 GroupInvitationInbox.shared.resumeAfterSignIn()
                 PeerPush.shared.refresh()
             }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+            .sink { _ in GroupInvitationInbox.shared.resumeAfterSignIn() }
             .store(in: &cancellables)
 
         Current.inboxURLsSubject

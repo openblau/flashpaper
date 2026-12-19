@@ -990,6 +990,132 @@ struct CloudKitRoutingTests {
         let emptyMessage = CKRecord(recordType: .message)
         #expect(MessageRoutingHelper.targetRecipientRecordName(for: emptyMessage) == nil)
     }
+
+    @Test("Processed IDs remain through cleanup retries and are removed only after acknowledgement")
+    func processedIDsFollowRemoteCleanup() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ProcessedMessageStore(key: "test_processed_messages")
+        let ids = (0..<600).map { "message-\($0)" } + ["me/video-1"]
+        store.markProcessed(ids, defaults: defaults)
+        #expect(store.recordNames(defaults: defaults).count == 601)
+        #expect(store.contains("message-0", defaults: defaults))
+        store.markCleanedUp(["message-0", "me/video-1"], defaults: defaults)
+        #expect(!store.contains("message-0", defaults: defaults))
+        #expect(!store.contains("me/video-1", defaults: defaults))
+        #expect(store.contains("message-599", defaults: defaults))
+    }
+
+    @Test("Zone snapshots and opaque change cursors survive reloads and are account scoped")
+    func zoneCheckpointPersistence() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ZoneChangeStore(root: root, key: "checkpoint")
+        let record = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "pending"))
+        record[MessageKey.recipientRecordName] = "me"
+        let token = Data([0x01, 0x02, 0x03, 0x04])
+        try store.save(records: [record], tokenData: token)
+        let restored = try #require(ZoneChangeStore(root: root, key: "checkpoint").load())
+        #expect(restored.records.map(\.recordID) == [record.recordID])
+        #expect(restored.records.first?[MessageKey.recipientRecordName] as? String == "me")
+        #expect(restored.tokenData == token)
+        store.clear()
+        #expect(ZoneChangeStore(root: root, key: "checkpoint").load() == nil)
+
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+        func key(for account: String) -> String {
+            defaults.set(account, forKey: Constant.currentUserRecordName)
+            return ZoneChangeStore.make(
+                zoneID: zone, in: CKContainer.flashpaper.privateCloudDatabase,
+                recordType: .message, including: [.videoEnvelope], desiredKeys: ["recipientRecordName"], defaults: defaults
+            ).key
+        }
+        #expect(key(for: "account-a") != key(for: "account-b"))
+    }
+
+    @Test("Asset reads reject oversized files and inbox names are idempotent and excluded from backup")
+    func boundedAssetsAndInboxCommitNames() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let asset = root.appendingPathComponent("asset")
+        try Data([1, 2, 3, 4]).write(to: asset)
+        #expect(try CKContainer.readAssetData(at: asset, maximumBytes: 4) == Data([1, 2, 3, 4]))
+        #expect(throws: (any Error).self) { try CKContainer.readAssetData(at: asset, maximumBytes: 3) }
+
+        let inbox = root.appendingPathComponent("inbox", isDirectory: true)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = URL.inboxSaveURL(in: inbox, deduplicationID: "record-1", pathExtension: "mov", date: date)
+        let repeated = URL.inboxSaveURL(in: inbox, deduplicationID: "record-1", pathExtension: "mov", date: date)
+        let other = URL.inboxSaveURL(in: inbox, deduplicationID: "record-2", pathExtension: "mov", date: date)
+        #expect(first == repeated)
+        #expect(first != other)
+        #expect(try inbox.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+    }
+
+    @Test("Mixed delivery reports partial success and large uploads use bounded chunks")
+    func mixedDeliveryOutcome() {
+        let error = NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "offline"])
+        #expect(SendUploadResult.outcome(deliveredCount: 3, expectedCount: 3, groupName: "Group", error: nil)
+            == .sent(count: 3, groupName: "Group"))
+        #expect(SendUploadResult.outcome(deliveredCount: 2, expectedCount: 3, groupName: "Group", error: error)
+            == .partial(deliveredCount: 2, expectedCount: 3, groupName: "Group", message: "offline"))
+        #expect(SendUploadResult.outcome(deliveredCount: 0, expectedCount: 3, groupName: "Group", error: error)
+            == .failed("offline"))
+        #expect(Array(0..<123).chunked(into: 50).map(\.count) == [50, 50, 23])
+    }
+
+    @Test("Local rescans cannot end the last remote inbox refresh")
+    @MainActor
+    func inboxLoadState() {
+        let state = InboxLoadState()
+        #expect(state.canPublishLocalSnapshot)
+        state.beginRemoteRefresh()
+        state.beginRemoteRefresh()
+        #expect(!state.canPublishLocalSnapshot)
+        state.endRemoteRefresh()
+        #expect(!state.canPublishLocalSnapshot)
+        state.endRemoteRefresh()
+        #expect(state.canPublishLocalSnapshot)
+    }
+
+    @Test("Manual and automatic cloud flushes are serialized")
+    @MainActor
+    func cloudFlushSerialization() async throws {
+        let coordinator = CloudFlushCoordinator()
+        var active = 0
+        var maximum = 0
+        var events = [String]()
+        let first = Task { @MainActor in
+            try await coordinator.run {
+                active += 1
+                maximum = max(maximum, active)
+                events.append("first-start")
+                try await Task.sleep(for: .milliseconds(30))
+                events.append("first-end")
+                active -= 1
+                return 1
+            }
+        }
+        await Task.yield()
+        let second = Task { @MainActor in
+            await coordinator.run {
+                active += 1
+                maximum = max(maximum, active)
+                events.append("second")
+                active -= 1
+                return 2
+            }
+        }
+        #expect(try await first.value == 1)
+        #expect(await second.value == 2)
+        #expect(maximum == 1)
+        #expect(events == ["first-start", "first-end", "second"])
+    }
 }
 
 // MARK: - Pending Send & Cancel Countdown State Machine
@@ -1259,6 +1385,39 @@ struct ProfileSetupTests {
         #expect(ProfileName.usable(longest + "x") == nil)
         #expect(ProfileName.usable(String(repeating: "🌍", count: 60)) != nil)
         #expect(ProfileName.usable(String(repeating: "🌍", count: 61)) == nil)
+    }
+
+    @Test("A reused profile cell ignores the previous account's avatar")
+    func reusedAvatarCell() async throws {
+        let previous = Current.cloudKitUserSubject.value
+        defer { Current.cloudKitUserSubject.send(previous) }
+        let first = CKRecord(recordType: .userAlias)
+        let second = CKRecord(recordType: .userAlias)
+        let oldAvatar = makeSolidImage(size: CGSize(width: 24, height: 24), color: .red)
+        let newAvatar = makeSolidImage(size: CGSize(width: 24, height: 24), color: .blue)
+        var continuation: CheckedContinuation<(username: String, avatar: UIImage?)?, Never>?
+        let cell = AvatarNameTableViewCell(style: .default, reuseIdentifier: "profile")
+        cell.fetchProfile = { id in
+            if id == first.recordID {
+                return await withCheckedContinuation { continuation = $0 }
+            }
+            return ("Second", newAvatar)
+        }
+        Current.cloudKitUserSubject.send(first)
+        cell.configure()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while continuation == nil && ContinuousClock.now < deadline { await Task.yield() }
+        let pending = try #require(continuation)
+        cell.prepareForReuse()
+        Current.cloudKitUserSubject.send(second)
+        cell.configure()
+        pending.resume(returning: ("First", oldAvatar))
+        while cell.avatarView.image(for: .normal) !== newAvatar && ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        #expect(cell.avatarView.image(for: .normal) === newAvatar)
+        await Task.yield()
+        #expect(cell.avatarView.image(for: .normal) === newAvatar)
     }
 
     @Test("Profile photos use a centered, square thumbnail that fits in photo metadata")
@@ -2007,6 +2166,42 @@ struct InboxNotificationReconcilerTests {
         )
         #expect(center.badgeHistory == [0, 1, 0])
         #expect(center.delivered.isEmpty)
+    }
+
+    @Test func `a tap notification finishing after a newer snapshot cannot remain delivered`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var bridge = center.makeBridge()
+        let add = bridge.add
+        var onAdd: (@MainActor () async -> Void)?
+        bridge.add = { request in
+            await onAdd?()
+            try await add(request)
+            center.badgeHistory.append(request.content.badge?.intValue ?? 0)
+        }
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: bridge)
+        onAdd = { [weak inbox] in await inbox?.reconcile(unreadURLs: []) }
+        await inbox.postDeliveredTaps(
+            [.init(tapID: "late.mov", title: "New Video", groupID: "group", groupName: "Group")],
+            totalUnreadInboxCount: 1
+        )
+        #expect(center.badgeHistory == [0, 1, 0])
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test func `pending timers survive a backward wall-clock change without living forever`() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var time: TimeInterval = 10_000
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: MockNotificationCenter().makeBridge(), now: { time })
+        inbox.recordPendingPeerMedia("media")
+        time = 100
+        #expect(inbox.pendingPeerMediaIDs() == ["media"])
+        time += InboxNotificationReconciler.pendingTTL - 1
+        #expect(inbox.pendingPeerMediaIDs() == ["media"])
+        time += 1
+        #expect(inbox.pendingPeerMediaIDs().isEmpty)
     }
 
     @Test @MainActor func `settings clears seven pending alerts and offers a badge reset when empty`() async {

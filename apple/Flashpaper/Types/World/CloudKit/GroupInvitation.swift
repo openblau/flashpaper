@@ -60,12 +60,21 @@ actor GroupInvitationInbox {
         return base.appendingPathComponent("PendingGroupInvites.\(scope.identifier)")
     }
 
-    private func restoreIfNeeded() {
-        guard !restored else { return }
-        restored = true
-        if let data = try? Data(contentsOf: file),
-           let shares = try? NSKeyedUnarchiver.unarchivedArrayOfObjects(ofClass: CKShare.Metadata.self, from: data) {
-            pending = shares.filter { $0.containerIdentifier == CKContainer.flashpaperContainerIdentifier }
+    private func restoreIfNeeded() -> Bool {
+        guard !restored else { return true }
+        do {
+            if FileManager.default.fileExists(atPath: file.path) {
+                let data = try Data(contentsOf: file)
+                guard let shares = try NSKeyedUnarchiver.unarchivedArrayOfObjects(ofClass: CKShare.Metadata.self, from: data) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                pending = shares.filter { $0.containerIdentifier == CKContainer.flashpaperContainerIdentifier }
+            }
+            restored = true
+            return true
+        } catch {
+            AppLogger.cloudKit.notice("Pending group invitations are still protected")
+            return false
         }
     }
 
@@ -89,18 +98,24 @@ actor GroupInvitationInbox {
     }
 
     private func process(receiving metadata: CKShare.Metadata? = nil) async {
-        restoreIfNeeded()
+        guard restoreIfNeeded() else { return }
         let activeAccount = await MainActor.run { AccountScope.current()?.recordName }
         if account == nil, let activeAccount {
             let unassigned = pending
             account = activeAccount
             pending = []
             restored = false
-            restoreIfNeeded()
+            guard restoreIfNeeded() else {
+                account = nil
+                pending = unassigned
+                restored = true
+                return
+            }
             for invite in unassigned where !pending.contains(where: { $0.share.recordID == invite.share.recordID }) {
                 pending.append(invite)
             }
-            if !unassigned.isEmpty, persist() {
+            if !unassigned.isEmpty {
+                guard persist() else { return }
                 try? FileManager.default.removeItem(at: Self.storageURL(account: nil))
             }
         } else if account != activeAccount {
@@ -109,16 +124,16 @@ actor GroupInvitationInbox {
 
         if let metadata, !pending.contains(where: { $0.share.recordID == metadata.share.recordID }) {
             pending.append(metadata)
-            persist()
         }
+        _ = persist()
         guard !pending.isEmpty, !processing else { return }
         let run = generation
         processing = true
         defer { if generation == run { processing = false } }
         var attempted = Set<CKRecord.ID>()
         while let metadata = pending.first(where: { !attempted.contains($0.share.recordID) }) {
-            guard run == generation,
-                  await MainActor.run(body: { Current.cloudKitUserSubject.value != nil }) else { return }
+            guard run == generation, persist() else { return }
+            guard await MainActor.run(body: { Current.cloudKitUserSubject.value != nil }) else { return }
             let id = metadata.share.recordID
             attempted.insert(id)
             do {
@@ -133,19 +148,27 @@ actor GroupInvitationInbox {
             }
             guard run == generation else { return }
             pending.removeAll { $0.share.recordID == id }
-            persist()
+            _ = persist()
         }
     }
 
     static func shouldRetry(_ error: Error) -> Bool {
-        guard let error = error as? CKError else { return false }
-        switch error.code {
-        case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited,
-             .zoneBusy, .notAuthenticated, .accountTemporarilyUnavailable, .operationCancelled:
-            return true
-        default:
-            return false
+        if let error = error as? CKError {
+            switch error.code {
+            case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited,
+                 .zoneBusy, .notAuthenticated, .accountTemporarilyUnavailable, .operationCancelled:
+                return true
+            case .partialFailure:
+                guard let partials = error.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: Error], !partials.isEmpty else { return false }
+                return partials.values.allSatisfy { shouldRetry($0) }
+            default:
+                break
+            }
         }
+        if let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? Error {
+            return shouldRetry(underlying)
+        }
+        return false
     }
 
     @discardableResult

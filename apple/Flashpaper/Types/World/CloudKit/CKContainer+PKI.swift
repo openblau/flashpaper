@@ -121,12 +121,12 @@ nonisolated enum LegacyKeyGrace {
     static func shouldRetire(rotatedAt: TimeInterval, hasLegacyPeers: Bool, now: TimeInterval,
                              minimum: TimeInterval, maximum: TimeInterval) -> Bool {
         guard rotatedAt > 0 else { return false }
-        let age = now - rotatedAt
+        let age = WallClock.elapsed(since: rotatedAt, now: now)
         return age >= maximum || (age >= minimum && !hasLegacyPeers)
     }
 
     static func includesLegacyKey(rotatedAt: TimeInterval, now: TimeInterval, maximum: TimeInterval) -> Bool {
-        rotatedAt == 0 || now - rotatedAt < maximum
+        rotatedAt == 0 || WallClock.elapsed(since: rotatedAt, now: now) < maximum
     }
 }
 
@@ -369,7 +369,7 @@ nonisolated extension CKContainer {
 
     var isWithinRollingUpgradeGrace: Bool {
         guard let store = IdentityKeyStore.current(), store.rotatedAt > 0 else { return false }
-        return Date().timeIntervalSince1970 - store.rotatedAt < Self.legacyKeyMaxGraceSeconds
+        return WallClock.elapsed(since: store.rotatedAt, now: Date().timeIntervalSince1970) < Self.legacyKeyMaxGraceSeconds
     }
 
     func localDecryptionKeys() async -> [Curve25519.KeyAgreement.PrivateKey] {
@@ -393,7 +393,8 @@ nonisolated extension CKContainer {
                  publicKey signing: Curve25519.Signing.PublicKey,
                  creationDate: Date = Date(),
                  authenticating additionalData: Data = Data(),
-                 allowLegacyUnboundFallback: Bool = false) async -> URL? {
+                 allowLegacyUnboundFallback: Bool = false,
+                 deduplicationID: String? = nil) async -> URL? {
         guard let account = AccountScope.current()?.recordName else { return nil }
         let keys = await localDecryptionKeys()
         guard !keys.isEmpty else {
@@ -412,7 +413,14 @@ nonisolated extension CKContainer {
                     do {
                         guard account == AccountScope.current()?.recordName else { return nil }
                         let fileExtension: FileExtension = Self.isImageData(decryptedData) ? .heic : .mov
-                        let saveURL = URL.randomInboxSaveURL(fileExtension: fileExtension, date: creationDate, account: account)
+                        let saveURL = if let deduplicationID {
+                            URL.inboxSaveURL(
+                                in: URL.inboxURL(account: account), deduplicationID: deduplicationID,
+                                pathExtension: fileExtension.rawValue, date: creationDate
+                            )
+                        } else {
+                            URL.randomInboxSaveURL(fileExtension: fileExtension, date: creationDate, account: account)
+                        }
                         try decryptedData.write(to: saveURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                         return saveURL
                     } catch {

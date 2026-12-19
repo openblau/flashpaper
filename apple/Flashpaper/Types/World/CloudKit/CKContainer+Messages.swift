@@ -50,6 +50,7 @@ nonisolated struct MessageRecipients: Sendable {
     let scope: CKDatabase.Scope
     let expectedCount: Int
     let publicKeys: [CKRecord]
+    var zoneReceiptsWritable = true
 
     /// Never publish a partial recipient snapshot when a key is missing, malformed or duplicated.
     var encryptionKeys: [String: Curve25519.KeyAgreement.PublicKey]? {
@@ -66,7 +67,7 @@ nonisolated struct MessageRecipients: Sendable {
     }
 
     func usesVideoEnvelope(for capture: MediaCapture) -> Bool {
-        guard case .movie = capture, scope == .private || scope == .shared else { return false }
+        guard case .movie = capture, zoneReceiptsWritable, scope == .private || scope == .shared else { return false }
         return publicKeys.allSatisfy {
             ($0[CryptoKey.videoEnvelopeVersion] as? NSNumber)?.intValue == VideoEnvelope.version
         }
@@ -104,7 +105,17 @@ nonisolated enum SendPreparationResult: Sendable {
 
 nonisolated enum SendUploadResult: Equatable, Sendable {
     case sent(count: Int, groupName: String)
+    case partial(deliveredCount: Int, expectedCount: Int, groupName: String, message: String)
     case failed(String)
+
+    static func outcome(deliveredCount: Int, expectedCount: Int, groupName: String, error: Error?) -> Self {
+        let message = error?.localizedDescription ?? "Could not upload message to iCloud."
+        if deliveredCount == expectedCount { return .sent(count: deliveredCount, groupName: groupName) }
+        if deliveredCount > 0 {
+            return .partial(deliveredCount: deliveredCount, expectedCount: expectedCount, groupName: groupName, message: message)
+        }
+        return .failed(message)
+    }
 }
 
 nonisolated enum MessageFlushWindow: String, CaseIterable, Sendable {
@@ -202,7 +213,6 @@ nonisolated struct MessageFlushReport: Equatable, Sendable {
 /// Tracks already-downloaded CloudKit message record names locally so messages are never duplicated
 /// even if deleting a received record from the public database fails due to permissions or network loss.
 nonisolated struct ProcessedMessageStore: Sendable {
-    private static let maxStoredIDs = 500
     private let key: String
 
     init(key: String) {
@@ -229,10 +239,14 @@ nonisolated struct ProcessedMessageStore: Sendable {
         for name in recordNames where seen.insert(name).inserted {
             existing.append(name)
         }
-        if existing.count > Self.maxStoredIDs {
-            existing = Array(existing.suffix(Self.maxStoredIDs))
-        }
         defaults.set(existing, forKey: key)
+    }
+
+    func markCleanedUp(_ recordNames: [String], defaults: UserDefaults = .standard) {
+        let removed = Set(recordNames)
+        guard !removed.isEmpty else { return }
+        let existing = defaults.stringArray(forKey: key) ?? []
+        defaults.set(existing.filter { !removed.contains($0) }, forKey: key)
     }
 
     func clear(defaults: UserDefaults = .standard) {
@@ -393,10 +407,54 @@ final class InboxRefreshCoordinator {
     }
 }
 
+@MainActor
+final class InboxLoadState {
+    private var remoteRefreshes = 0
+    var canPublishLocalSnapshot: Bool { remoteRefreshes == 0 }
+
+    func beginRemoteRefresh() { remoteRefreshes += 1 }
+    func endRemoteRefresh() { remoteRefreshes = max(0, remoteRefreshes - 1) }
+}
+
+@MainActor
+final class CloudFlushCoordinator {
+    private var running = false
+    private var current: UUID?
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
+
+    func run<T>(_ work: @MainActor () async throws -> T) async rethrows -> T {
+        let id = UUID()
+        if running {
+            await withCheckedContinuation { continuation in
+                waiters.append((id, continuation))
+            }
+        } else {
+            running = true
+            current = id
+        }
+        defer { release(id) }
+        return try await work()
+    }
+
+    private func release(_ id: UUID) {
+        guard current == id else { return }
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            current = next.id
+            next.continuation.resume()
+        } else {
+            running = false
+            current = nil
+        }
+    }
+}
+
 extension CKContainer {
     private static let inboxRefresh = InboxRefreshCoordinator()
     static let privateDBSubscriptionID = "flashpaper-private-db-changes"
     static let sharedDBSubscriptionID = "flashpaper-shared-db-changes"
+    private static let inboxLoadState = InboxLoadState()
+    private static let cloudFlush = CloudFlushCoordinator()
 
     nonisolated static func subscriptionIsRequired(_ id: String, existing: Set<String>) -> Bool {
         !existing.contains(id)
@@ -425,7 +483,7 @@ extension CKContainer {
             }
 
             if group.isOwnedByCurrentUser {
-                share = (try? await upgradeShareToReadWriteIfNeeded(share, group: group)) ?? share
+                share = (try? await updateShareMetadataIfNeeded(share, group: group)) ?? share
             }
 
             let participantRecordIDs = try MessageRoutingHelper.recipientRecordIDs(
@@ -446,15 +504,24 @@ extension CKContainer {
                 targetScope = .public
             }
 
+            let recipientNames = Set(participantRecordIDs.map(\.recordName))
+            let zoneReceiptsWritable = share.participants
+                .filter { $0.userIdentity.userRecordID.map({ recipientNames.contains($0.recordName) }) == true }
+                .allSatisfy {
+                    $0.role == .owner || $0.permission == .readWrite
+                        || ($0.permission == .none && share.publicPermission == .readWrite)
+                }
             let keys = try await fetchRecipientKeys(for: participantRecordIDs, currentUserID: currentUserID)
             return .success(MessageRecipients(group: group, groupName: groupName, scope: targetScope,
-                                              expectedCount: participantRecordIDs.count, publicKeys: keys))
+                                              expectedCount: participantRecordIDs.count, publicKeys: keys,
+                                              zoneReceiptsWritable: zoneReceiptsWritable))
         } catch {
             return .failure(error)
         }
     }
 
     func prepareMessages(for lookup: Result<MessageRecipients, Error>, with media: MediaCapture) async -> SendPreparationResult {
+        var records = [CKRecord]()
         do {
             let recipients = try lookup.get()
             let group = recipients.group
@@ -466,13 +533,14 @@ extension CKContainer {
             guard recipients.expectedCount > 0 || !targets.isEmpty else {
                 return .noOtherParticipants(groupName: recipients.groupName)
             }
-            let records = try await buildEncryptedMessages(for: recipients, with: media)
+            records = try await buildEncryptedMessages(for: recipients, with: media)
             guard recipients.expectedCount == 0 || !records.isEmpty else {
                 return .missingRecipientKeys(groupName: recipients.groupName, expectedCount: recipients.expectedCount)
             }
             let payload = targets.isEmpty ? nil : try await PhonePayload.read(media, targets: targets, sender: currentSenderDisplayName())
             return .ready(OutgoingMessageBatch(records: records, databaseScope: recipients.scope, groupName: recipients.groupName, phonePayload: payload))
         } catch {
+            cleanUpAssetFiles(for: records)
             AppLogger.cloudKit.error("Failed preparing messages for group: \(error.localizedDescription, privacy: .public)")
             return .failed(error.localizedDescription)
         }
@@ -480,33 +548,35 @@ extension CKContainer {
 
     @discardableResult
     func sendMessages(_ batch: OutgoingMessageBatch) async -> SendUploadResult {
-        if let payload = batch.phonePayload {
-            do { try await PhoneMedia.shared.enqueue(payload) }
-            catch {
-                Current.outboxRecordsSubject.send(nil)
-                cleanUpAssetFiles(for: batch.records)
-                return .failed("Couldn’t queue media for this group. Check membership and device storage.")
-            }
-        }
         let phoneCount = batch.phonePayload?.targets.count ?? 0
-        guard !batch.records.isEmpty else {
-            Current.outboxRecordsSubject.send(nil)
-            return .sent(count: phoneCount, groupName: batch.groupName)
-        }
-
+        let expectedCount = batch.records.count + phoneCount
+        var deliveredCount = 0
+        var savedCloudCount = 0
+        var firstError: Error?
         defer {
             Current.outboxRecordsSubject.send(nil)
             cleanUpAssetFiles(for: batch.records)
         }
 
+        if let payload = batch.phonePayload {
+            do {
+                try await PhoneMedia.shared.enqueue(payload)
+                deliveredCount += phoneCount
+            } catch {
+                firstError = error
+                AppLogger.cloudKit.error("Failed queueing paired media: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        guard !batch.records.isEmpty else {
+            return .outcome(deliveredCount: deliveredCount, expectedCount: expectedCount,
+                            groupName: batch.groupName, error: firstError)
+        }
+
         let start = ContinuousClock.now
         defer { AppLogger.cloudKit.info("Upload of \(batch.records.count) encrypted messages took \(String(describing: start.duration(to: .now)), privacy: .public)") }
         let targetDatabase = database(with: batch.databaseScope)
-        var savedCount = 0
-        var firstError: Error?
-
-        do {
-            for chunk in batch.records.chunked(into: 50) {
+        for chunk in batch.records.chunked(into: 50) {
+            do {
                 let result = try await targetDatabase.modifyRecords(
                     saving: chunk,
                     deleting: [],
@@ -516,42 +586,44 @@ extension CKContainer {
                 for (recordID, saveResult) in result.saveResults {
                     switch saveResult {
                     case .success:
-                        savedCount += 1
+                        savedCloudCount += 1
+                        deliveredCount += 1
                     case let .failure(error):
                         AppLogger.cloudKit.error("Failed saving message \(recordID.recordName, privacy: .public) to scope \(batch.databaseScope.rawValue): \(error.localizedDescription, privacy: .public)")
-                        if firstError == nil {
-                            firstError = error
-                        }
+                        if firstError == nil { firstError = error }
                     }
                 }
+            } catch {
+                AppLogger.cloudKit.error("Failed uploading outbox chunk: \(error.localizedDescription, privacy: .public)")
+                if firstError == nil { firstError = error }
             }
-
-            if savedCount == batch.records.count {
-                let subscriptionFlag = AccountScope.key(
-                    Constant.databaseSubscriptionsCached,
-                    account: AccountScope.current()?.recordName
-                )
-                if !UserDefaults.standard.bool(forKey: subscriptionFlag) {
-                    Task(priority: .utility) { await self.subscribeToInbox() }
-                }
-                return .sent(count: savedCount + phoneCount, groupName: batch.groupName)
-            }
-
-            return .failed(firstError?.localizedDescription ?? "Could not upload message to iCloud.")
-        } catch {
-            AppLogger.cloudKit.error("Failed uploading outbox messages: \(error.localizedDescription, privacy: .public)")
-            return .failed(error.localizedDescription)
         }
+
+        if savedCloudCount == batch.records.count {
+            let subscriptionFlag = AccountScope.key(
+                Constant.databaseSubscriptionsCached,
+                account: AccountScope.current()?.recordName
+            )
+            if !UserDefaults.standard.bool(forKey: subscriptionFlag) {
+                Task(priority: .utility) { await self.subscribeToInbox() }
+            }
+        }
+        return .outcome(deliveredCount: deliveredCount, expectedCount: expectedCount,
+                        groupName: batch.groupName, error: firstError)
     }
 
     @discardableResult
     func fetchUnreadMessages(silent: Bool = false, triggeredByPush: Bool = false) async -> UIBackgroundFetchResult {
-        await Self.inboxRefresh.request(triggeredByPush: triggeredByPush) {
-            if !silent { Current.inboxURLsSubject.send(.fetching) }
-            let result = await self.syncInbox()
-            await self.loadInbox().value
-            return result
+        if !silent {
+            Self.inboxLoadState.beginRemoteRefresh()
+            Current.inboxURLsSubject.send(.fetching)
+        }
+        let result = await Self.inboxRefresh.request(triggeredByPush: triggeredByPush) {
+            await self.syncInbox()
         }.value
+        if !silent { Self.inboxLoadState.endRemoteRefresh() }
+        await loadInbox().value
+        return result
     }
 
     nonisolated private struct InboxScan: Sendable {
@@ -693,15 +765,15 @@ extension CKContainer {
                                 sender: AuthoritativeSender) async -> (title: String, outputURL: URL)? {
         guard let ciphertextAsset = message[MessageKey.ciphertext] as? CKAsset,
               let ciphertextURL = ciphertextAsset.fileURL,
-              let ciphertextData = try? Data(contentsOf: ciphertextURL),
+              let ciphertextData = try? Self.readAssetData(at: ciphertextURL, maximumBytes: Self.maximumMediaBytes + 4096),
 
               let signatureAsset = message[MessageKey.signature] as? CKAsset,
               let signatureURL = signatureAsset.fileURL,
-              let signatureData = try? Data(contentsOf: signatureURL),
+              let signatureData = try? Self.readAssetData(at: signatureURL, maximumBytes: 1024),
 
               let ephemeralPublicKeyAsset = message[MessageKey.media] as? CKAsset,
               let ephemeralPublicKeyURL = ephemeralPublicKeyAsset.fileURL,
-              let ephemeralPublicKeyData = try? Data(contentsOf: ephemeralPublicKeyURL),
+              let ephemeralPublicKeyData = try? Self.readAssetData(at: ephemeralPublicKeyURL, maximumBytes: 1024),
 
               let senderSigningKeyData = message[MessageKey.senderSigningKey] as? Data,
               let matchedSigner = sender.validSigners.first(where: { $0.rawRepresentation == senderSigningKeyData }) else {
@@ -730,7 +802,8 @@ extension CKContainer {
             publicKey: matchedSigner,
             creationDate: message.creationDate ?? Date(),
             authenticating: aad,
-            allowLegacyUnboundFallback: allowLegacyUnbound
+            allowLegacyUnboundFallback: allowLegacyUnbound,
+            deduplicationID: "\(message.recordID.zoneID.ownerName)/\(message.recordID.zoneID.zoneName)/\(message.recordID.recordName)"
         ) else { return nil }
         if output.pathExtension == "mov" {
             MovieSender.attach(message.creatorUserRecordID?.recordName, to: output)
@@ -867,7 +940,7 @@ extension CKContainer {
                 let unreadURLs: [URL] = if case let .completedFetching(urls) = Current.inboxURLsSubject.value {
                     urls ?? []
                 } else {
-                    []
+                    await Self.readInbox()
                 }
                 if UIApplication.shared.applicationState == .background {
                     await InboxNotificationReconciler.shared.postDeliveredTaps(
@@ -901,8 +974,15 @@ extension CKContainer {
                 for chunk in recordIDs.chunked(into: 50) {
                     do {
                         let result = try await database(with: scope).modifyRecords(saving: [], deleting: chunk, atomically: false)
-                        for case let .failure(error) in result.deleteResults.values {
-                            AppLogger.cloudKit.notice("Delivered message cleanup pending: \(error.localizedDescription, privacy: .public)")
+                        for (recordID, deleteResult) in result.deleteResults {
+                            switch deleteResult {
+                            case .success:
+                                processedStore.markCleanedUp([recordID.recordName, "\(myRecordName)/\(recordID.recordName)"])
+                            case let .failure(error) where (error as? CKError)?.code == .unknownItem:
+                                processedStore.markCleanedUp([recordID.recordName, "\(myRecordName)/\(recordID.recordName)"])
+                            case let .failure(error):
+                                AppLogger.cloudKit.notice("Delivered message cleanup pending: \(error.localizedDescription, privacy: .public)")
+                            }
                         }
                     } catch {
                         AppLogger.cloudKit.notice("Unable to delete delivered messages: \(error.localizedDescription, privacy: .public)")
@@ -973,6 +1053,14 @@ extension CKContainer {
     /// Deletes undownloaded encrypted `Message` records older than `window` from the user's CloudKit server storage.
     func flushUndownloadedMessages(olderThan window: MessageFlushWindow,
                                    now: Date = Date()) async throws -> MessageFlushReport {
+        try await Self.cloudFlush.run {
+            try Task.checkCancellation()
+            return try await self.performFlushUndownloadedMessages(olderThan: window, now: now)
+        }
+    }
+
+    private func performFlushUndownloadedMessages(olderThan window: MessageFlushWindow,
+                                                  now: Date) async throws -> MessageFlushReport {
         let status = try await accountStatus()
         guard status == .available else {
             throw CloudKitSyncError.accountUnavailable(status)
@@ -1089,10 +1177,8 @@ extension CKContainer {
     /// Runs the user's configured automatic server-message expiration policy at most once every 6 hours.
     func autoFlushExpiredMessagesIfEnabled(now: Date = Date(), defaults: UserDefaults = .standard) async {
         guard let window = AutoFlushPolicy.current(defaults: defaults).flushWindow else { return }
-        if let lastRun = defaults.object(forKey: Constant.lastAutoFlushDate) as? Date,
-           now.timeIntervalSince(lastRun) < 6 * 3600 {
-            return
-        }
+        let lastRun = (defaults.object(forKey: Constant.lastAutoFlushDate) as? Date)?.timeIntervalSince1970
+        guard WallClock.isDue(lastRun, now: now.timeIntervalSince1970, interval: 6 * 3600) else { return }
         do {
             _ = try await flushUndownloadedMessages(olderThan: window, now: now)
             defaults.set(now, forKey: Constant.lastAutoFlushDate)
@@ -1108,7 +1194,7 @@ extension CKContainer {
         // A tap may have been viewed and removed while the directory was being read.
         Self.localInboxRefresh.request(afterChange: true) {
             let urls = await Self.readInbox()
-            guard !Self.localInboxRefresh.hasPendingRefresh else { return }
+            guard !Self.localInboxRefresh.hasPendingRefresh, Self.inboxLoadState.canPublishLocalSnapshot else { return }
             Current.inboxURLsSubject.send(.completedFetching(urls))
         }
     }
@@ -1116,9 +1202,7 @@ extension CKContainer {
     @concurrent
     private static func readInbox() async -> [URL] {
         do {
-            if !FileManager.default.fileExists(atPath: URL.inboxURL.path) {
-                try FileManager.default.createDirectory(at: URL.inboxURL, withIntermediateDirectories: true)
-            }
+            URL.ensureDirectoryExists(URL.inboxURL)
             let messageURLs = try FileManager.default
                 .contentsOfDirectory(at: URL.inboxURL,
                                      includingPropertiesForKeys: [.isRegularFileKey],
@@ -1236,10 +1320,18 @@ extension CKContainer {
         let deterministicIDMap = Dictionary(uniqueKeysWithValues: participantRecordIDs.map {
             (Self.publicKeyRecordID(for: $0), $0)
         })
-        let directRecords = try await fetchRecordsIfPresent(
-            for: Array(deterministicIDMap.keys),
-            in: publicCloudDatabase
-        )
+        let directRecords: [CKRecord.ID: CKRecord]
+        do {
+            directRecords = try await fetchRecordsIfPresent(
+                for: Array(deterministicIDMap.keys),
+                in: publicCloudDatabase
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            directRecords = [:]
+            AppLogger.cloudKit.notice("Direct PublicKey lookup failed; trying legacy records: \(error.localizedDescription, privacy: .public)")
+        }
 
         var fetchedPublicKeys = [CKRecord]()
         var resolvedParticipantIDs = Set<CKRecord.ID>()
@@ -1256,20 +1348,26 @@ extension CKContainer {
             .filter { !resolvedParticipantIDs.contains($0) }
             .map { CKRecord.Reference(recordID: $0, action: .none) }
         if !missingRefs.isEmpty {
-            do {
-                for chunk in missingRefs.chunked(into: 100) {
+            for chunk in missingRefs.chunked(into: 100) {
+                do {
                     let predicate = NSPredicate(format: "creator IN %@", chunk)
                     let query = CKQuery(recordType: .publicKey, predicate: predicate)
-                    let records = try await fetchAllRecords(matching: query, in: publicCloudDatabase)
+                    let records = try await fetchAllRecords(
+                        matching: query, in: publicCloudDatabase, allowsPartialPageFailure: true
+                    )
                     let expected = Set(chunk.map(\.recordID.recordName))
                     fetchedPublicKeys.append(contentsOf: records.filter { record in
                         guard let creator = record[CryptoKey.creator] as? CKRecord.Reference else { return false }
                         return expected.contains(creator.recordID.recordName)
                             && record.isCreatedBy(creator.recordID, currentUserID: currentUserID)
                     })
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch where Self.isMissingSchemaOrIndexError(error) {
+                    AppLogger.cloudKit.notice("Skipping legacy PublicKey query on unindexed schema: \(error.localizedDescription, privacy: .public)")
+                } catch {
+                    AppLogger.cloudKit.notice("Skipping failed legacy PublicKey lookup: \(error.localizedDescription, privacy: .public)")
                 }
-            } catch where Self.isMissingSchemaOrIndexError(error) {
-                AppLogger.cloudKit.notice("Skipping legacy PublicKey query on unindexed schema: \(error.localizedDescription, privacy: .public)")
             }
         }
 
@@ -1302,7 +1400,7 @@ extension CKContainer {
         case let .movie(url), let .photo(url):
             mediaURL = url
         }
-        let mediaData = try Data(contentsOf: mediaURL, options: .mappedIfSafe)
+        let mediaData = try Self.readAssetData(at: mediaURL)
 
         defer { AppLogger.cryptoKit.info("Sealing \(mediaData.count) bytes for \(keys.count) recipients took \(String(describing: start.duration(to: .now)), privacy: .public)") }
 

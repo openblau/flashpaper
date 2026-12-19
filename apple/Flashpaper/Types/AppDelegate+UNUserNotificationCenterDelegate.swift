@@ -23,7 +23,7 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
             if let peer {
                 _ = await PeerPush.shared.receiveAlert(route: peer.route, box: peer.box)
             } else if isPush {
-                Task { await CKContainer.flashpaper.fetchUnreadMessages(silent: true) }
+                _ = await CKContainer.flashpaper.fetchUnreadMessages(silent: true, triggeredByPush: true)
             } else if isOfflineWarning {
                 options = [.banner, .list, .sound]
             }

@@ -2,6 +2,7 @@
 // Copyright (c) 2020 Flashpaper, LLC
 
 import CloudKit
+import CryptoKit
 import os
 
 /// Foregrounding, a push and accepting a share can coincide. Join the current
@@ -28,6 +29,76 @@ final class RefreshCoordinator {
         }
         active = task
         return task
+    }
+}
+
+nonisolated struct ZoneChangeSnapshot: Sendable {
+    let records: [CKRecord]
+    let tokenData: Data?
+}
+
+nonisolated struct ZoneChangeStore: Sendable {
+    let root: URL
+    let key: String
+
+    init(root: URL, key: String) {
+        self.root = root
+        self.key = key
+    }
+
+    static func make(zoneID: CKRecordZone.ID, in database: CKDatabase,
+                     recordType: CKRecord.RecordType, including additionalTypes: Set<CKRecord.RecordType>,
+                     desiredKeys: [CKRecord.FieldKey], defaults: UserDefaults = .standard) -> Self {
+        let account = defaults.string(forKey: Constant.currentUserRecordName) ?? "unknown"
+        let configuration = [
+            account, String(database.databaseScope.rawValue), zoneID.ownerName, zoneID.zoneName,
+            recordType, additionalTypes.sorted().joined(separator: ","), desiredKeys.sorted().joined(separator: ","),
+        ].joined(separator: "|")
+        let key = SHA256.hash(data: Data(configuration.utf8)).map { String(format: "%02x", $0) }.joined()
+        let root = URL.applicationSupportDirectory.appendingPathComponent("CloudKitZoneChanges", isDirectory: true)
+        return Self(root: root, key: key)
+    }
+
+    private var directory: URL { root.appendingPathComponent(key, isDirectory: true) }
+    private var recordsURL: URL { directory.appendingPathComponent("records") }
+    private var tokenURL: URL { directory.appendingPathComponent("token") }
+
+    func load() -> ZoneChangeSnapshot? {
+        guard let data = try? Data(contentsOf: recordsURL),
+              let records = try? NSKeyedUnarchiver.unarchivedObject(
+                ofClasses: [NSArray.self, CKRecord.self], from: data
+              ) as? [CKRecord] else { return nil }
+        return ZoneChangeSnapshot(records: records, tokenData: try? Data(contentsOf: tokenURL))
+    }
+
+    func save(records: [CKRecord], tokenData: Data?) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var localDirectory = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? localDirectory.setResourceValues(values)
+        let archived = try NSKeyedArchiver.archivedData(withRootObject: records, requiringSecureCoding: true)
+        try archived.write(to: recordsURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        if let tokenData {
+            try tokenData.write(to: tokenURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } else {
+            try? FileManager.default.removeItem(at: tokenURL)
+        }
+    }
+
+    func clear() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+nonisolated enum WallClock {
+    static func isDue(_ timestamp: TimeInterval?, now: TimeInterval, interval: TimeInterval) -> Bool {
+        guard let timestamp, timestamp > 0, timestamp <= now else { return true }
+        return now - timestamp >= interval
+    }
+
+    static func elapsed(since timestamp: TimeInterval, now: TimeInterval) -> TimeInterval {
+        max(0, now - timestamp)
     }
 }
 
@@ -215,21 +286,38 @@ nonisolated extension CKContainer {
         }
     }
 
+    static let maximumMediaBytes = 64 * 1024 * 1024
+
+    static func readAssetData(at url: URL, maximumBytes: Int = maximumMediaBytes) throws -> Data {
+        if let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maximumBytes {
+            throw CocoaError(.fileReadTooLarge)
+        }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard data.count <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+        return data
+    }
+
     /// Batch-fetches records by deterministic IDs without requiring any CloudKit queryable indexes.
     func fetchRecordsIfPresent(for recordIDs: [CKRecord.ID], in database: CKDatabase) async throws -> [CKRecord.ID: CKRecord] {
         guard !recordIDs.isEmpty else { return [:] }
         var found = [CKRecord.ID: CKRecord]()
         for chunk in recordIDs.chunked(into: 100) {
-            let results = try await database.records(for: chunk)
-            for (recordID, result) in results {
-                switch result {
-                case let .success(record):
-                    found[recordID] = record
-                case let .failure(error):
-                    if !Self.isMissingSchemaOrIndexError(error) {
-                        AppLogger.cloudKit.error("Failed fetching record \(recordID.recordName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            do {
+                let results = try await database.records(for: chunk)
+                for (recordID, result) in results {
+                    switch result {
+                    case let .success(record):
+                        found[recordID] = record
+                    case let .failure(error):
+                        if !Self.isMissingSchemaOrIndexError(error) {
+                            AppLogger.cloudKit.error("Failed fetching record \(recordID.recordName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        }
                     }
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                AppLogger.cloudKit.error("Failed fetching record batch: \(error.localizedDescription, privacy: .public)")
             }
         }
         return found
@@ -241,41 +329,77 @@ nonisolated extension CKContainer {
                                in database: CKDatabase,
                                recordType: CKRecord.RecordType,
                                including additionalTypes: Set<CKRecord.RecordType> = [],
-                               desiredKeys: [CKRecord.FieldKey]) async throws -> [CKRecord] {
-        var recordsByID = [CKRecord.ID: CKRecord]()
+                               desiredKeys: [CKRecord.FieldKey],
+                               allowsPartialRecordFailures: Bool = true) async throws -> [CKRecord] {
+        let store = ZoneChangeStore.make(
+            zoneID: zoneID, in: database, recordType: recordType,
+            including: additionalTypes, desiredKeys: desiredKeys
+        )
+        var snapshot = store.load()
         var token: CKServerChangeToken?
-
-        while true {
-            try Task.checkCancellation()
-            let page = try await database.recordZoneChanges(inZoneWith: zoneID, since: token, desiredKeys: desiredKeys)
-            for (_, modification) in page.modificationResultsByID {
-                switch modification {
-                case let .success(change):
-                    if change.record.recordType == recordType || additionalTypes.contains(change.record.recordType) {
-                        recordsByID[change.record.recordID] = change.record
-                    }
-                case let .failure(error):
-                    // A partial group list must not evict working camera tiles.
-                    if recordType == .group { throw error }
-                    AppLogger.cloudKit.error("Zone change fetch failed: \(error.localizedDescription, privacy: .public)")
-                }
-            }
-            for deletion in page.deletions {
-                recordsByID.removeValue(forKey: deletion.recordID)
-            }
-            token = page.changeToken
-            if !page.moreComing {
-                break
+        if let tokenData = snapshot?.tokenData {
+            do {
+                token = try NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: tokenData)
+                if token == nil { snapshot = nil }
+            } catch {
+                snapshot = nil
             }
         }
+        if snapshot == nil { store.clear() }
+        var retriedExpiredToken = false
 
-        return Array(recordsByID.values)
+        while true {
+            var recordsByID = Dictionary(uniqueKeysWithValues: (snapshot?.records ?? []).map { ($0.recordID, $0) })
+            var activeToken = snapshot == nil ? nil : token
+            var hasPartialFailure = false
+            do {
+                while true {
+                    try Task.checkCancellation()
+                    let page = try await database.recordZoneChanges(inZoneWith: zoneID, since: activeToken, desiredKeys: desiredKeys)
+                    for (_, modification) in page.modificationResultsByID {
+                        switch modification {
+                        case let .success(change):
+                            if change.record.recordType == recordType || additionalTypes.contains(change.record.recordType) {
+                                recordsByID[change.record.recordID] = change.record
+                            }
+                        case let .failure(error):
+                            if recordType == .group || !allowsPartialRecordFailures { throw error }
+                            hasPartialFailure = true
+                            AppLogger.cloudKit.error("Zone change fetch failed: \(error.localizedDescription, privacy: .public)")
+                        }
+                    }
+                    for deletion in page.deletions {
+                        recordsByID.removeValue(forKey: deletion.recordID)
+                    }
+                    activeToken = page.changeToken
+                    if !page.moreComing { break }
+                }
+
+                if !hasPartialFailure {
+                    do {
+                        let tokenData = try activeToken.map {
+                            try NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true)
+                        }
+                        try store.save(records: Array(recordsByID.values), tokenData: tokenData)
+                    } catch {
+                        AppLogger.cloudKit.notice("Zone change checkpoint could not be saved; the next scan will replay")
+                    }
+                }
+                return Array(recordsByID.values)
+            } catch let error as CKError where error.code == .changeTokenExpired && !retriedExpiredToken {
+                retriedExpiredToken = true
+                snapshot = nil
+                token = nil
+                store.clear()
+            }
+        }
     }
 
     func fetchAllRecords(matching query: CKQuery,
                          in database: CKDatabase,
                          zoneID: CKRecordZone.ID? = nil,
-                         desiredKeys: [CKRecord.FieldKey]? = nil) async throws -> [CKRecord] {
+                         desiredKeys: [CKRecord.FieldKey]? = nil,
+                         allowsPartialPageFailure: Bool = false) async throws -> [CKRecord] {
         var collected = [CKRecord]()
         let firstPage = try await database.records(
             matching: query,
@@ -295,20 +419,28 @@ nonisolated extension CKContainer {
 
         var cursor = firstPage.queryCursor
         while let activeCursor = cursor {
-            let page = try await database.records(
-                continuingMatchFrom: activeCursor,
-                desiredKeys: desiredKeys,
-                resultsLimit: CKQueryOperation.maximumResults
-            )
-            for (_, result) in page.matchResults {
-                switch result {
-                case let .success(record):
-                    collected.append(record)
-                case let .failure(error):
-                    AppLogger.cloudKit.error("Record continuation match failed: \(error.localizedDescription, privacy: .public)")
+            do {
+                let page = try await database.records(
+                    continuingMatchFrom: activeCursor,
+                    desiredKeys: desiredKeys,
+                    resultsLimit: CKQueryOperation.maximumResults
+                )
+                for (_, result) in page.matchResults {
+                    switch result {
+                    case let .success(record):
+                        collected.append(record)
+                    case let .failure(error):
+                        AppLogger.cloudKit.error("Record continuation match failed: \(error.localizedDescription, privacy: .public)")
+                    }
                 }
+                cursor = page.queryCursor
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if !allowsPartialPageFailure { throw error }
+                AppLogger.cloudKit.error("Record continuation failed; keeping earlier matches: \(error.localizedDescription, privacy: .public)")
+                break
             }
-            cursor = page.queryCursor
         }
 
         return collected
