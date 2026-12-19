@@ -16,7 +16,6 @@ class EditorStateAndMetricsTest {
     private fun sampleStroke(
         colorArgb: Long = EditorSwatchColors.RED,
         widthDp: Float = 12f,
-        tool: InkBrushTool = InkBrushTool.PEN,
     ): InkStroke = InkStroke(
         points = listOf(
             NormalizedPoint(0.1f, 0.2f, pressure = 1f, timestampMs = 0L),
@@ -24,7 +23,6 @@ class EditorStateAndMetricsTest {
         ),
         colorArgb = colorArgb,
         widthDp = widthDp,
-        tool = tool,
     )
 
     private fun sampleGroup(id: String, name: String): FlashGroup = FlashGroup(
@@ -34,20 +32,17 @@ class EditorStateAndMetricsTest {
         isOwned = true,
     )
 
-    // --- DrawingState undo / redo / clear invariants ---
+    // --- DrawingState add / clear invariants ---
 
     @Test
     fun drawingStateDefaultsMatchAppleDrawingToolsView() {
         val state = DrawingState()
         assertTrue(state.isEmpty)
-        assertFalse(state.canUndo)
-        assertFalse(state.canRedo)
-        assertEquals(InkBrushTool.PEN, state.selectedTool)
         assertEquals(EditorSwatchColors.WHITE, state.selectedColorArgb)
         assertEquals(12f, state.strokeWidthDp, 0.001f)
         assertEquals(listOf(1f, 6f, 12f, 18f, 25f), DrawingState.STROKE_WIDTHS_DP)
         assertEquals(12f, DrawingState.STROKE_WIDTHS_DP[DrawingState.DEFAULT_STROKE_WIDTH_INDEX], 0.001f)
-        assertEquals(0.80f, InkBrushTool.PEN.defaultAlpha, 0.001f)
+        assertEquals(0.80f, DrawingState.PEN_ALPHA, 0.001f)
         assertEquals(
             listOf(4f, 6f, 12f, 18f, 25f),
             DrawingState.STROKE_WIDTHS_DP.map { DrawingState.dotDiameterDp(it) },
@@ -55,44 +50,22 @@ class EditorStateAndMetricsTest {
     }
 
     @Test
-    fun drawingStateUndoRedoAndNewStrokeClearsRedoStack() {
+    fun drawingStateAppendsStrokesInOrder() {
         val s1 = sampleStroke(colorArgb = EditorSwatchColors.RED)
         val s2 = sampleStroke(colorArgb = EditorSwatchColors.BLUE)
-        val s3 = sampleStroke(colorArgb = EditorSwatchColors.GREEN)
 
-        var state = DrawingState()
-        assertEquals(state, state.undo())
-        assertEquals(state, state.redo())
-
-        state = state.addStroke(s1).addStroke(s2)
+        val state = DrawingState().addStroke(s1).addStroke(s2)
         assertEquals(listOf(s1, s2), state.strokes)
-        assertTrue(state.canUndo)
-        assertFalse(state.canRedo)
-
-        state = state.undo()
-        assertEquals(listOf(s1), state.strokes)
-        assertEquals(listOf(s2), state.redoStack)
-        assertTrue(state.canRedo)
-
-        state = state.redo()
-        assertEquals(listOf(s1, s2), state.strokes)
-        assertFalse(state.canRedo)
-
-        // Undo then draw a new stroke -> redo stack must be cleared
-        state = state.undo().addStroke(s3)
-        assertEquals(listOf(s1, s3), state.strokes)
-        assertTrue(state.redoStack.isEmpty())
-        assertFalse(state.canRedo)
+        assertFalse(state.isEmpty)
     }
 
     @Test
-    fun drawingStateIgnoresInvalidStrokesAndPreservesToolSettingsOnClear() {
+    fun drawingStateIgnoresInvalidStrokesAndPreservesPenSettingsOnClear() {
         val emptyPointsStroke = InkStroke(emptyList(), EditorSwatchColors.WHITE, 12f)
         val zeroWidthStroke = InkStroke(listOf(NormalizedPoint(0.5f, 0.5f)), EditorSwatchColors.WHITE, 0f)
         val nanWidthStroke = InkStroke(listOf(NormalizedPoint(0.5f, 0.5f)), EditorSwatchColors.WHITE, Float.NaN)
 
         var state = DrawingState()
-            .selectTool(InkBrushTool.HIGHLIGHTER)
             .selectColor(EditorSwatchColors.PURPLE)
             .selectWidth(25f)
             .addStroke(emptyPointsStroke)
@@ -101,32 +74,30 @@ class EditorStateAndMetricsTest {
 
         assertTrue(state.isEmpty)
 
-        state = state.addStroke(sampleStroke()).undo()
-        assertTrue(state.canRedo)
+        state = state.addStroke(sampleStroke())
+        assertFalse(state.isEmpty)
 
         val cleared = state.clear()
         assertTrue(cleared.isEmpty)
-        assertTrue(cleared.redoStack.isEmpty())
-        assertEquals(InkBrushTool.HIGHLIGHTER, cleared.selectedTool)
+        assertTrue(cleared.strokes.isEmpty())
         assertEquals(EditorSwatchColors.PURPLE, cleared.selectedColorArgb)
         assertEquals(25f, cleared.strokeWidthDp, 0.001f)
     }
 
     @Test
-    fun selectingColorWhileErasingSwitchesBackToPenAndWidthClamps() {
+    fun selectWidthAcceptsOnlyTheFiveApplePenWidths() {
         val state = DrawingState()
-            .selectTool(InkBrushTool.ERASER)
             .selectColor(EditorSwatchColors.ORANGE)
-            .selectWidth(500f)
-        assertEquals(InkBrushTool.PEN, state.selectedTool)
+            .selectWidth(18f)
         assertEquals(EditorSwatchColors.ORANGE, state.selectedColorArgb)
-        assertEquals(DrawingState.MAX_STROKE_WIDTH_DP, state.strokeWidthDp, 0.001f)
+        assertEquals(18f, state.strokeWidthDp, 0.001f)
 
-        val minClamped = state.selectWidth(-10f)
-        assertEquals(DrawingState.MIN_STROKE_WIDTH_DP, minClamped.strokeWidthDp, 0.001f)
-
-        val nanIgnored = minClamped.selectWidth(Float.NaN)
-        assertEquals(DrawingState.MIN_STROKE_WIDTH_DP, nanIgnored.strokeWidthDp, 0.001f)
+        for (rejected in listOf(500f, 36f, 24f, -10f, 0f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertEquals(18f, state.selectWidth(rejected).strokeWidthDp, 0.001f)
+        }
+        for (width in DrawingState.STROKE_WIDTHS_DP) {
+            assertEquals(width, state.selectWidth(width).strokeWidthDp, 0.001f)
+        }
     }
 
     // --- TextOverlayState transform clamping & auto-sizing ---
@@ -517,7 +488,6 @@ class EditorStateAndMetricsTest {
             points = listOf(NormalizedPoint(0.5f, 0.5f, pressure = 1f, timestampMs = 0L)),
             colorArgb = EditorSwatchColors.WHITE,
             widthDp = 12f,
-            tool = InkBrushTool.PEN,
         )
         // 780px / 390dp = 2px/dp -> 12dp * 2 = 24px exact
         assertEquals(24f, computeEffectiveStrokeWidthPx(basePen, canvasWidthPx = 780f, referenceWidthDp = 390f), 0.01f)
@@ -529,14 +499,6 @@ class EditorStateAndMetricsTest {
         val lightWidth = computeEffectiveStrokeWidthPx(lightTouchPen, canvasWidthPx = 780f, referenceWidthDp = 390f)
         assertTrue("Expected lighter pressure ($lightWidth) < full pressure (24f)", lightWidth < 24f)
         assertTrue("Expected lighter pressure ($lightWidth) >= 15.6f", lightWidth >= 15.5f)
-
-        // Highlighter applies its wider brush multiplier
-        val highlighter = basePen.copy(tool = InkBrushTool.HIGHLIGHTER)
-        assertEquals(
-            24f * InkBrushTool.HIGHLIGHTER.widthMultiplier,
-            computeEffectiveStrokeWidthPx(highlighter, canvasWidthPx = 780f, referenceWidthDp = 390f),
-            0.01f,
-        )
     }
 
     @Test
@@ -672,11 +634,6 @@ class EditorStateAndMetricsTest {
         )
         assertTrue(edgeStroke.isValid)
         assertFalse(DrawingState().addStroke(edgeStroke).isEmpty)
-
-        val eraserOnly = DrawingState().addStroke(sampleStroke(tool = InkBrushTool.ERASER))
-        assertTrue(eraserOnly.isEmpty)
-        assertTrue(eraserOnly.canUndo)
-        assertFalse(CameraEditState(drawing = eraserOnly).hasWatermark)
     }
 
     @Test
@@ -825,7 +782,6 @@ class EditorStateAndMetricsTest {
     fun editorTransitionsRetainDockAndDrawingConfigurationUntilExplicitReset() {
         val initial = CameraEditState(
             drawing = DrawingState()
-                .selectTool(InkBrushTool.MARKER)
                 .selectColor(EditorSwatchColors.BLUE)
                 .selectWidth(18f),
             captionResetRevision = 4,
@@ -836,7 +792,6 @@ class EditorStateAndMetricsTest {
             .openTool(CameraEditorTool.DRAW)
 
         assertEquals(4, transitioned.captionResetRevision)
-        assertEquals(InkBrushTool.MARKER, transitioned.drawing.selectedTool)
         assertEquals(EditorSwatchColors.BLUE, transitioned.drawing.selectedColorArgb)
         assertEquals(18f, transitioned.drawing.strokeWidthDp, 0.001f)
         assertEquals(5, transitioned.clearEdits().captionResetRevision)

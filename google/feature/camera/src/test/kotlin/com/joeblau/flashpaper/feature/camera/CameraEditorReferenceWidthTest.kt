@@ -1,7 +1,6 @@
 package com.joeblau.flashpaper.feature.camera
 
 import com.joeblau.flashpaper.core.editor.DEFAULT_DRAWING_REFERENCE_WIDTH_DP
-import com.joeblau.flashpaper.core.editor.InkBrushTool
 import com.joeblau.flashpaper.core.editor.InkStroke
 import com.joeblau.flashpaper.core.editor.NormalizedPoint
 import com.joeblau.flashpaper.core.editor.computeEffectiveStrokeWidthPx
@@ -14,7 +13,6 @@ class CameraEditorReferenceWidthTest {
         points = listOf(NormalizedPoint(0.2f, 0.3f), NormalizedPoint(0.6f, 0.7f)),
         colorArgb = 0xFFFFFFFFL,
         widthDp = 12f,
-        tool = InkBrushTool.MARKER,
     )
 
     @Test
@@ -27,7 +25,7 @@ class CameraEditorReferenceWidthTest {
             // The live preview draws strokes at their real dp size on screen...
             val previewPx = computeEffectiveStrokeWidthPx(stroke, previewWidthPx, referenceWidthDp)
             assertEquals(
-                stroke.widthDp * stroke.tool.widthMultiplier * density,
+                stroke.widthDp * density,
                 previewPx,
                 0.01f,
             )

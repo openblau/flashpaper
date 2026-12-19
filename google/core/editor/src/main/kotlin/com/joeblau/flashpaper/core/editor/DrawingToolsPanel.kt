@@ -22,15 +22,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Redo
-import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.rounded.BorderColor
-import androidx.compose.material.icons.rounded.Brush
-import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Draw
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -42,7 +33,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -58,8 +48,6 @@ private val InputPanelShape = RoundedCornerShape(
     bottomStart = 0.dp,
     bottomEnd = 0.dp,
 )
-private val BrushStripShape = RoundedCornerShape(20.dp)
-private val BrushSegmentShape = RoundedCornerShape(17.dp)
 
 /**
  * Shared docked input panel container mirroring Apple's `CameraInputPanel` (`DrawingToolsView.swift`).
@@ -91,40 +79,27 @@ fun CameraInputPanelContainer(
 }
 
 /**
- * Five widths and eight colors. Tap the active Draw tab for brush and history controls.
+ * Five pen widths and eight colors, exactly like Apple's `DrawingToolsView`. There is no eraser,
+ * brush picker or undo: ink is removed only by the Clear text and drawing action.
  */
 @Composable
 fun DrawingToolsPanel(
     state: DrawingState,
-    showBrushOptions: Boolean,
     panelHeightDp: Float,
-    onSelectTool: (InkBrushTool) -> Unit,
     onSelectColor: (Long) -> Unit,
     onSelectWidth: (Float) -> Unit,
-    onUndo: () -> Unit,
-    onRedo: () -> Unit,
-    onClear: () -> Unit,
     modifier: Modifier = Modifier,
     haptics: HapticsEngine? = null,
     swatches: List<SwatchColor> = EditorSwatchColors.ALL,
 ) {
     // Unpack only scalar fields so completing a stroke (`state.strokes` changing) never
-    // recomposes the swatch canvases, width selector dots, or brush picker.
+    // recomposes the swatch canvases or width selector dots.
     DrawingToolsPanelContent(
-        selectedTool = state.selectedTool,
         selectedColorArgb = state.selectedColorArgb,
         strokeWidthDp = state.strokeWidthDp,
-        canUndo = state.canUndo,
-        canRedo = state.canRedo,
-        isEmpty = state.isEmpty,
-        showBrushOptions = showBrushOptions,
         panelHeightDp = panelHeightDp,
-        onSelectTool = onSelectTool,
         onSelectColor = onSelectColor,
         onSelectWidth = onSelectWidth,
-        onUndo = onUndo,
-        onRedo = onRedo,
-        onClear = onClear,
         modifier = modifier,
         haptics = haptics,
         swatches = swatches,
@@ -133,43 +108,21 @@ fun DrawingToolsPanel(
 
 @Composable
 private fun DrawingToolsPanelContent(
-    selectedTool: InkBrushTool,
     selectedColorArgb: Long,
     strokeWidthDp: Float,
-    canUndo: Boolean,
-    canRedo: Boolean,
-    isEmpty: Boolean,
-    showBrushOptions: Boolean,
     panelHeightDp: Float,
-    onSelectTool: (InkBrushTool) -> Unit,
     onSelectColor: (Long) -> Unit,
     onSelectWidth: (Float) -> Unit,
-    onUndo: () -> Unit,
-    onRedo: () -> Unit,
-    onClear: () -> Unit,
     modifier: Modifier = Modifier,
     haptics: HapticsEngine? = null,
     swatches: List<SwatchColor> = EditorSwatchColors.ALL,
 ) {
-    val latestSelectedTool by rememberUpdatedState(selectedTool)
     val latestSelectedColor by rememberUpdatedState(selectedColorArgb)
     val latestStrokeWidth by rememberUpdatedState(strokeWidthDp)
     val latestHaptics by rememberUpdatedState(haptics)
-    val latestOnSelectTool by rememberUpdatedState(onSelectTool)
     val latestOnSelectColor by rememberUpdatedState(onSelectColor)
     val latestOnSelectWidth by rememberUpdatedState(onSelectWidth)
-    val latestOnUndo by rememberUpdatedState(onUndo)
-    val latestOnRedo by rememberUpdatedState(onRedo)
-    val latestOnClear by rememberUpdatedState(onClear)
 
-    val handleSelectTool = remember {
-        { tool: InkBrushTool ->
-            if (tool != latestSelectedTool) {
-                latestHaptics?.play(HapticCue.SELECTION)
-                latestOnSelectTool(tool)
-            }
-        }
-    }
     val handleSelectWidth = remember {
         { width: Float ->
             if (width != latestStrokeWidth) {
@@ -180,28 +133,10 @@ private fun DrawingToolsPanelContent(
     }
     val handleSelectSwatch = remember {
         { swatch: SwatchColor ->
-            if (latestSelectedTool == InkBrushTool.ERASER || swatch.argb != latestSelectedColor) {
+            if (swatch.argb != latestSelectedColor) {
                 latestHaptics?.play(HapticCue.SELECTION)
                 latestOnSelectColor(swatch.argb)
             }
-        }
-    }
-    val handleUndo = remember {
-        {
-            latestHaptics?.play(HapticCue.SELECTION)
-            latestOnUndo()
-        }
-    }
-    val handleRedo = remember {
-        {
-            latestHaptics?.play(HapticCue.SELECTION)
-            latestOnRedo()
-        }
-    }
-    val handleClear = remember {
-        {
-            latestHaptics?.play(HapticCue.TAP)
-            latestOnClear()
         }
     }
 
@@ -209,11 +144,6 @@ private fun DrawingToolsPanelContent(
         val splitIndex = (swatches.size + 1) / 2
         swatches.take(splitIndex) to swatches.drop(splitIndex)
     }
-
-    val compact = panelHeightDp < 250f || showBrushOptions
-    val rowSpacing = if (compact) 8.dp else 24.dp
-    val widthBarHeight = if (compact) 44.dp else 52.dp
-    val isEraserActive = selectedTool == InkBrushTool.ERASER
 
     CameraInputPanelContainer(
         panelHeightDp = panelHeightDp,
@@ -228,60 +158,24 @@ private fun DrawingToolsPanelContent(
                 ),
             contentAlignment = Alignment.Center,
         ) {
+            // Apple layout: 52pt size picker, 24pt gap, then two equal color rows 12pt apart,
+            // 232pt tall at most and up to 420pt wide.
             Column(
                 modifier = Modifier
                     .widthIn(max = CameraEditorPanelMetrics.PANEL_CONTENT_MAX_WIDTH_DP.dp)
                     .fillMaxWidth()
-                    .heightIn(max = if (showBrushOptions) 280.dp else 232.dp)
+                    .heightIn(max = DRAWING_PANEL_CONTENT_HEIGHT_DP.dp)
                     .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(rowSpacing, Alignment.CenterVertically),
+                verticalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterVertically),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                if (showBrushOptions) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        BrushPickerStrip(
-                            selectedTool = selectedTool,
-                            onSelectTool = handleSelectTool,
-                            modifier = Modifier.weight(1f),
-                        )
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            PanelActionIconButton(
-                                icon = Icons.AutoMirrored.Rounded.Undo,
-                                contentDescription = "Undo stroke",
-                                enabled = canUndo,
-                                onClick = handleUndo,
-                            )
-                            PanelActionIconButton(
-                                icon = Icons.AutoMirrored.Rounded.Redo,
-                                contentDescription = "Redo stroke",
-                                enabled = canRedo,
-                                onClick = handleRedo,
-                            )
-                            PanelActionIconButton(
-                                icon = Icons.Rounded.DeleteOutline,
-                                contentDescription = "Clear drawing",
-                                enabled = !isEmpty,
-                                onClick = handleClear,
-                            )
-                        }
-                    }
-                }
-
                 // Pen widths ([1, 6, 12, 18, 25] dp)
                 StrokeWidthSegmentedBar(
                     selectedWidthDp = strokeWidthDp,
                     onSelectWidth = handleSelectWidth,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(widthBarHeight),
+                        .height(52.dp),
                 )
 
                 // Two equal-height color rows
@@ -289,12 +183,11 @@ private fun DrawingToolsPanelContent(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f, fill = true),
-                    verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     SwatchRow(
                         swatches = topRow,
                         selectedColorArgb = selectedColorArgb,
-                        isEraserActive = isEraserActive,
                         onSelectSwatch = handleSelectSwatch,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -304,7 +197,6 @@ private fun DrawingToolsPanelContent(
                         SwatchRow(
                             swatches = bottomRow,
                             selectedColorArgb = selectedColorArgb,
-                            isEraserActive = isEraserActive,
                             onSelectSwatch = handleSelectSwatch,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -317,79 +209,7 @@ private fun DrawingToolsPanelContent(
     }
 }
 
-@Composable
-private fun BrushPickerStrip(
-    selectedTool: InkBrushTool,
-    onSelectTool: (InkBrushTool) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Row(
-        modifier = modifier
-            .height(40.dp)
-            .clip(BrushStripShape)
-            .background(Color(EditorColors.PANEL_SURFACE_ELEVATED))
-            .padding(3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        InkBrushTool.entries.forEach { tool ->
-            val isSelected = tool == selectedTool
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .clip(BrushSegmentShape)
-                    .background(
-                        if (isSelected) Color(EditorColors.PANEL_SEGMENT_SELECTED) else Color.Transparent,
-                    )
-                    .semantics {
-                        contentDescription = tool.label
-                        selected = isSelected
-                    }
-                    .clickable(role = Role.RadioButton) { onSelectTool(tool) },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = tool.iconVector(),
-                    contentDescription = null,
-                    tint = if (isSelected) Color.White else Color.White.copy(alpha = 0.65f),
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun PanelActionIconButton(
-    icon: ImageVector,
-    contentDescription: String,
-    enabled: Boolean,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .size(38.dp)
-            .clip(CircleShape)
-            .background(Color(EditorColors.PANEL_SURFACE_ELEVATED))
-            .alpha(if (enabled) 1f else 0.35f)
-            .semantics {
-                this.contentDescription = contentDescription
-            }
-            .clickable(
-                enabled = enabled,
-                role = Role.Button,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = Color.White,
-            modifier = Modifier.size(18.dp),
-        )
-    }
-}
+private const val DRAWING_PANEL_CONTENT_HEIGHT_DP: Float = 232f
 
 @Composable
 private fun StrokeWidthSegmentedBar(
@@ -437,7 +257,6 @@ private fun StrokeWidthSegmentedBar(
 private fun SwatchRow(
     swatches: List<SwatchColor>,
     selectedColorArgb: Long,
-    isEraserActive: Boolean,
     onSelectSwatch: (SwatchColor) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -446,11 +265,10 @@ private fun SwatchRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         swatches.forEach { swatch ->
-            val isSelected = !isEraserActive && swatch.argb == selectedColorArgb
+            val isSelected = swatch.argb == selectedColorArgb
             ColorSwatchButton(
                 swatch = swatch,
                 isSelected = isSelected,
-                dimmed = isEraserActive,
                 onClick = { onSelectSwatch(swatch) },
                 modifier = Modifier
                     .weight(1f)
@@ -464,17 +282,12 @@ private fun SwatchRow(
 private fun ColorSwatchButton(
     swatch: SwatchColor,
     isSelected: Boolean,
-    dimmed: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    val buttonAlpha = when {
-        isPressed -> 0.6f
-        dimmed -> 0.55f
-        else -> 1.0f
-    }
+    val buttonAlpha = if (isPressed) 0.6f else 1.0f
 
     Box(
         modifier = modifier
@@ -521,11 +334,4 @@ private fun ColorSwatchButton(
             }
         }
     }
-}
-
-private fun InkBrushTool.iconVector(): ImageVector = when (this) {
-    InkBrushTool.PEN -> Icons.Rounded.Draw
-    InkBrushTool.MARKER -> Icons.Rounded.Brush
-    InkBrushTool.HIGHLIGHTER -> Icons.Rounded.BorderColor
-    InkBrushTool.ERASER -> Icons.Rounded.CleaningServices
 }

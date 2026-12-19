@@ -2,8 +2,6 @@ package com.joeblau.flashpaper.core.editor
 
 import android.graphics.Bitmap
 import android.graphics.Paint
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -19,14 +17,11 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import java.util.IdentityHashMap
@@ -48,7 +43,6 @@ private class CachedStrokeRender(
     val strokeWidthPx: Float,
     val strokeStyle: Stroke?,
     val color: Color,
-    val blendMode: BlendMode,
 )
 
 private class CompletedStrokeCache {
@@ -76,13 +70,7 @@ private class CompletedStrokeCache {
         entries[stroke]?.let { return it }
 
         val strokeWidthPx = computeEffectiveStrokeWidthPx(stroke, width, refWidthDp)
-        val isEraser = stroke.tool == InkBrushTool.ERASER
-        val blendMode = if (isEraser) BlendMode.Clear else BlendMode.SrcOver
-        val strokeColor = if (isEraser) {
-            Color.Transparent
-        } else {
-            Color(stroke.colorArgb).copy(alpha = stroke.alpha.coerceIn(0f, 1f))
-        }
+        val strokeColor = Color(stroke.colorArgb).copy(alpha = stroke.alpha.coerceIn(0f, 1f))
 
         val pts = stroke.points
         val built = if (pts.size == 1) {
@@ -92,21 +80,18 @@ private class CompletedStrokeCache {
                 strokeWidthPx = strokeWidthPx,
                 strokeStyle = null,
                 color = strokeColor,
-                blendMode = blendMode,
             )
         } else {
-            val cap = if (stroke.tool == InkBrushTool.HIGHLIGHTER) StrokeCap.Square else StrokeCap.Round
             CachedStrokeRender(
                 path = buildComposeSmoothPath(pts, width, height),
                 dotCenter = null,
                 strokeWidthPx = strokeWidthPx,
                 strokeStyle = Stroke(
                     width = strokeWidthPx,
-                    cap = cap,
+                    cap = StrokeCap.Round,
                     join = StrokeJoin.Round,
                 ),
                 color = strokeColor,
-                blendMode = blendMode,
             )
         }
         entries[stroke] = built
@@ -133,8 +118,7 @@ internal class LiveStrokeBuffer {
     val points: ArrayList<NormalizedPoint> = ArrayList(64)
     var colorArgb: Long = EditorSwatchColors.WHITE
     var widthDp: Float = DrawingState.DEFAULT_STROKE_WIDTH_DP
-    var tool: InkBrushTool = InkBrushTool.PEN
-    var alpha: Float = InkBrushTool.PEN.defaultAlpha
+    var alpha: Float = DrawingState.PEN_ALPHA
     var isActive: Boolean = false
 
     // Incremental stroke geometry & pressure/velocity accumulators (O(1) per sample)
@@ -155,7 +139,6 @@ internal class LiveStrokeBuffer {
     // Cached Stroke object to avoid per-frame allocations
     var cachedStyle: Stroke? = null
     var cachedStyleWidthPx: Float = -1f
-    var cachedStyleCap: StrokeCap = StrokeCap.Round
 
     fun begin(
         snapshotState: DrawingState,
@@ -170,8 +153,7 @@ internal class LiveStrokeBuffer {
         path.reset()
         colorArgb = snapshotState.selectedColorArgb
         widthDp = snapshotState.strokeWidthDp
-        tool = snapshotState.selectedTool
-        alpha = snapshotState.selectedTool.defaultAlpha
+        alpha = DrawingState.PEN_ALPHA
         isActive = true
 
         val normX = (xPx / widthPx).coerceIn(
@@ -249,8 +231,8 @@ internal class LiveStrokeBuffer {
         } else {
             DEFAULT_DRAWING_REFERENCE_WIDTH_DP
         }
-        val basePx = widthDp * tool.widthMultiplier * (canvasWidthPx / safeRefWidth)
-        val responseFactor = if (tool == InkBrushTool.PEN && validPressureCount > 0) {
+        val basePx = widthDp * (canvasWidthPx / safeRefWidth)
+        val responseFactor = if (validPressureCount > 0) {
             val avgPressure = pressureSum / validPressureCount
             val pressureAdjustment = (avgPressure - 1.0f) * 0.35f
             val dtMs = lastTimestampMs - firstTimestampMs
@@ -267,15 +249,14 @@ internal class LiveStrokeBuffer {
         return maxOf(1f, basePx * responseFactor)
     }
 
-    fun strokeStyleFor(widthPx: Float, cap: StrokeCap): Stroke {
+    fun strokeStyleFor(widthPx: Float): Stroke {
         val existing = cachedStyle
-        if (existing != null && cachedStyleCap == cap && abs(cachedStyleWidthPx - widthPx) <= 0.25f) {
+        if (existing != null && abs(cachedStyleWidthPx - widthPx) <= 0.25f) {
             return existing
         }
-        val created = Stroke(width = widthPx, cap = cap, join = StrokeJoin.Round)
+        val created = Stroke(width = widthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
         cachedStyle = created
         cachedStyleWidthPx = widthPx
-        cachedStyleCap = cap
         return created
     }
 
@@ -285,7 +266,6 @@ internal class LiveStrokeBuffer {
                 points = points.toList(),
                 colorArgb = colorArgb,
                 widthDp = widthDp,
-                tool = tool,
                 alpha = alpha,
             )
         } else {
@@ -312,9 +292,8 @@ internal class LiveStrokeBuffer {
  * - Never steals keyboard or accessibility focus (`focusable(false)`).
  * - Preserves light-mode ink color values verbatim even in dark mode (matching Apple's
  *   `overrideUserInterfaceStyle = .light`).
- * - Early-returns with zero offscreen FBO overhead whenever drawing is disabled and empty,
- *   and enables `CompositingStrategy.Offscreen` strictly when an [InkBrushTool.ERASER] stroke
- *   is present or active so erasing cuts cleanly back to transparent.
+ * - Early-returns without allocating a canvas whenever drawing is disabled and empty.
+ * - Draws only pen strokes, like iOS: ink is removed solely by clearing the whole drawing.
  * - Touches pass completely through whenever [isDrawingEnabled] is `false`.
  */
 @Composable
@@ -335,19 +314,19 @@ fun DrawingCanvasView(
     val liveBuffer = remember { LiveStrokeBuffer() }
     val strokeCache = remember { CompletedStrokeCache() }
     val drawTick = remember { mutableIntStateOf(0) }
-    var activeStrokeTool by remember { mutableStateOf<InkBrushTool?>(null) }
+    var isStrokeActive by remember { mutableStateOf(false) }
 
     DisposableEffect(isDrawingEnabled) {
         if (!isDrawingEnabled && liveBuffer.isActive) {
             liveBuffer.reset()
-            activeStrokeTool = null
+            isStrokeActive = false
             currentOnStrokeCancelled?.invoke()
             drawTick.intValue++
         }
         onDispose {
             if (liveBuffer.isActive) {
                 liveBuffer.reset()
-                activeStrokeTool = null
+                isStrokeActive = false
                 currentOnStrokeCancelled?.invoke()
             }
         }
@@ -355,13 +334,8 @@ fun DrawingCanvasView(
 
     // Never allocate a full-screen Canvas or offscreen FBO over the live camera preview when
     // drawing is disabled and no ink strokes exist.
-    if (!isDrawingEnabled && state.strokes.isEmpty() && activeStrokeTool == null) {
+    if (!isDrawingEnabled && state.strokes.isEmpty() && !isStrokeActive) {
         return
-    }
-
-    val needsOffscreenLayer = remember(state.strokes, activeStrokeTool) {
-        activeStrokeTool == InkBrushTool.ERASER ||
-            state.strokes.any { it.tool == InkBrushTool.ERASER }
     }
 
     val gestureModifier = if (isDrawingEnabled) {
@@ -385,7 +359,7 @@ fun DrawingCanvasView(
                     pressure = down.pressure,
                     timeMs = down.uptimeMillis,
                 )
-                activeStrokeTool = snapshotState.selectedTool
+                isStrokeActive = true
                 drawTick.intValue++
 
                 var completedGesture = false
@@ -433,7 +407,7 @@ fun DrawingCanvasView(
                     }
                 } finally {
                     val finished = liveBuffer.finishAndReset(completedGesture)
-                    activeStrokeTool = null
+                    isStrokeActive = false
                     drawTick.intValue++
                     if (finished != null && finished.isValid) {
                         currentOnStrokeCompleted(finished)
@@ -451,13 +425,6 @@ fun DrawingCanvasView(
         modifier = modifier
             .fillMaxSize()
             .focusable(false)
-            .graphicsLayer {
-                compositingStrategy = if (needsOffscreenLayer) {
-                    CompositingStrategy.Offscreen
-                } else {
-                    CompositingStrategy.Auto
-                }
-            }
             .then(gestureModifier),
     ) {
         // Subscribe draw phase to incremental live stroke updates with zero recomposition.
@@ -485,7 +452,6 @@ fun DrawingCanvasView(
                     path = path,
                     color = cached.color,
                     style = style,
-                    blendMode = cached.blendMode,
                 )
             } else {
                 val center = cached.dotCenter ?: continue
@@ -493,43 +459,32 @@ fun DrawingCanvasView(
                     color = cached.color,
                     radius = cached.strokeWidthPx * 0.5f,
                     center = center,
-                    blendMode = cached.blendMode,
                 )
             }
         }
 
         if (liveBuffer.isActive && liveBuffer.points.isNotEmpty()) {
-            val isEraser = liveBuffer.tool == InkBrushTool.ERASER
-            val blendMode = if (isEraser) BlendMode.Clear else BlendMode.SrcOver
-            val strokeColor = if (isEraser) {
-                Color.Transparent
-            } else {
-                Color(liveBuffer.colorArgb).copy(alpha = liveBuffer.alpha.coerceIn(0f, 1f))
-            }
+            val strokeColor = Color(liveBuffer.colorArgb).copy(alpha = liveBuffer.alpha.coerceIn(0f, 1f))
             val liveWidthPx = liveBuffer.computeLiveWidthPx(widthPx, referenceWidthDp)
             if (liveBuffer.points.size == 1) {
                 drawCircle(
                     color = strokeColor,
                     radius = liveWidthPx * 0.5f,
                     center = Offset(liveBuffer.firstX, liveBuffer.firstY),
-                    blendMode = blendMode,
                 )
             } else {
-                val cap = if (liveBuffer.tool == InkBrushTool.HIGHLIGHTER) StrokeCap.Square else StrokeCap.Round
-                val style = liveBuffer.strokeStyleFor(liveWidthPx, cap)
+                val style = liveBuffer.strokeStyleFor(liveWidthPx)
                 drawPath(
                     path = liveBuffer.path,
                     color = strokeColor,
                     style = style,
-                    blendMode = blendMode,
                 )
                 drawLine(
                     color = strokeColor,
                     start = Offset(liveBuffer.lastMidX, liveBuffer.lastMidY),
                     end = Offset(liveBuffer.prevX, liveBuffer.prevY),
                     strokeWidth = liveWidthPx,
-                    cap = cap,
-                    blendMode = blendMode,
+                    cap = StrokeCap.Round,
                 )
             }
         }
@@ -537,8 +492,8 @@ fun DrawingCanvasView(
 }
 
 /**
- * Computes resolution-independent pixel width for an [InkStroke] with organic pressure/velocity
- * response on [InkBrushTool.PEN] and uniform precision on Marker, Highlighter, and Eraser.
+ * Computes resolution-independent pixel width for an [InkStroke] with the pen's organic
+ * pressure/velocity response.
  */
 fun computeEffectiveStrokeWidthPx(
     stroke: InkStroke,
@@ -552,9 +507,9 @@ fun computeEffectiveStrokeWidthPx(
         DEFAULT_DRAWING_REFERENCE_WIDTH_DP
     }
     val pxPerDp = canvasWidthPx / safeRefWidth
-    val basePx = stroke.widthDp * stroke.tool.widthMultiplier * pxPerDp
+    val basePx = stroke.widthDp * pxPerDp
 
-    val responseFactor = if (stroke.tool == InkBrushTool.PEN && stroke.points.isNotEmpty()) {
+    val responseFactor = if (stroke.points.isNotEmpty()) {
         var pressureSum = 0f
         var validPressureCount = 0
         for (p in stroke.points) {
@@ -657,8 +612,7 @@ fun renderDrawingToBitmap(
 }
 
 /**
- * Renders [DrawingState] strokes onto an existing Android [android.graphics.Canvas] inside an
- * isolated layer so [InkBrushTool.ERASER] only erases drawing ink and never background content.
+ * Renders [DrawingState] pen strokes onto an existing Android [android.graphics.Canvas].
  */
 fun renderDrawingOntoCanvas(
     canvas: android.graphics.Canvas,
@@ -669,74 +623,51 @@ fun renderDrawingOntoCanvas(
 ) {
     if (state.isEmpty || widthPx <= 0 || heightPx <= 0) return
 
-    val layerCount = canvas.saveLayer(0f, 0f, widthPx.toFloat(), heightPx.toFloat(), null)
     val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
     }
     val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
         style = Paint.Style.FILL
     }
-    val clearXfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
     val path = android.graphics.Path()
 
     val widthF = widthPx.toFloat()
     val heightF = heightPx.toFloat()
 
-    try {
-        for (stroke in state.strokes) {
-            if (!stroke.isValid) continue
-            val strokeWidthPx = computeEffectiveStrokeWidthPx(stroke, widthF, referenceWidthDp)
-            val isEraser = stroke.tool == InkBrushTool.ERASER
-            val opaqueRgb = (stroke.colorArgb.toInt() or 0xFF000000.toInt())
-            val alphaInt = (stroke.alpha.coerceIn(0f, 1f) * 255f).roundToInt()
+    for (stroke in state.strokes) {
+        if (!stroke.isValid) continue
+        val strokeWidthPx = computeEffectiveStrokeWidthPx(stroke, widthF, referenceWidthDp)
+        val opaqueRgb = (stroke.colorArgb.toInt() or 0xFF000000.toInt())
+        val alphaInt = (stroke.alpha.coerceIn(0f, 1f) * 255f).roundToInt()
 
-            val pts = stroke.points
-            if (pts.size == 1) {
-                if (isEraser) {
-                    dotPaint.xfermode = clearXfermode
-                    dotPaint.color = android.graphics.Color.TRANSPARENT
-                } else {
-                    dotPaint.xfermode = null
-                    dotPaint.color = opaqueRgb
-                    dotPaint.alpha = alphaInt
-                }
-                canvas.drawCircle(
-                    pts[0].x * widthF,
-                    pts[0].y * heightF,
-                    strokeWidthPx * 0.5f,
-                    dotPaint,
-                )
-                continue
-            }
-
-            if (isEraser) {
-                strokePaint.xfermode = clearXfermode
-                strokePaint.color = android.graphics.Color.TRANSPARENT
-            } else {
-                strokePaint.xfermode = null
-                strokePaint.color = opaqueRgb
-                strokePaint.alpha = alphaInt
-            }
-            strokePaint.strokeWidth = strokeWidthPx
-            strokePaint.strokeCap = if (stroke.tool == InkBrushTool.HIGHLIGHTER) {
-                Paint.Cap.SQUARE
-            } else {
-                Paint.Cap.ROUND
-            }
-
-            path.reset()
-            traceSmoothStroke(
-                points = pts,
-                widthPx = widthF,
-                heightPx = heightF,
-                moveTo = path::moveTo,
-                quadraticTo = path::quadTo,
-                lineTo = path::lineTo,
+        val pts = stroke.points
+        if (pts.size == 1) {
+            dotPaint.color = opaqueRgb
+            dotPaint.alpha = alphaInt
+            canvas.drawCircle(
+                pts[0].x * widthF,
+                pts[0].y * heightF,
+                strokeWidthPx * 0.5f,
+                dotPaint,
             )
-            canvas.drawPath(path, strokePaint)
+            continue
         }
-    } finally {
-        canvas.restoreToCount(layerCount)
+
+        strokePaint.color = opaqueRgb
+        strokePaint.alpha = alphaInt
+        strokePaint.strokeWidth = strokeWidthPx
+
+        path.reset()
+        traceSmoothStroke(
+            points = pts,
+            widthPx = widthF,
+            heightPx = heightF,
+            moveTo = path::moveTo,
+            quadraticTo = path::quadTo,
+            lineTo = path::lineTo,
+        )
+        canvas.drawPath(path, strokePaint)
     }
 }

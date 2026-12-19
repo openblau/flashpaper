@@ -10,7 +10,7 @@ class EditorFidelityGapTest {
 
     @Test
     fun liveAndCompletedStrokeWidthsMatchForPreviewAndExportReferenceWidths() {
-        val drawing = DrawingState().selectTool(InkBrushTool.MARKER).selectWidth(18f)
+        val drawing = DrawingState().selectWidth(18f)
         val previewWidthPx = 1081.5f
         val previewWidthDp = 412f
         val buffer = LiveStrokeBuffer()
@@ -63,23 +63,5 @@ class EditorFidelityGapTest {
             isCaptionEditAllowed("short", 1, "shorter text", { measured = true; 1 }, maxLines = 4),
         )
         assertFalse(measured)
-    }
-
-    @Test
-    fun penStrokeFullyCoveredByEraserConservativelyCountsAsInk() {
-        val points = listOf(NormalizedPoint(0.2f, 0.5f), NormalizedPoint(0.8f, 0.5f))
-        val pen = InkStroke(points = points, colorArgb = EditorSwatchColors.RED, widthDp = 6f)
-        val eraser = InkStroke(
-            points = points,
-            colorArgb = EditorSwatchColors.WHITE,
-            widthDp = 25f,
-            tool = InkBrushTool.ERASER,
-        )
-        assertTrue(DrawingState().addStroke(eraser).isEmpty)
-        // Documented approximation (DrawingState.isEmpty): coverage depends on the render-time
-        // canvas aspect, so erased-over ink is kept rather than risk dropping visible ink.
-        val erasedOver = DrawingState().addStroke(pen).addStroke(eraser)
-        assertFalse(erasedOver.isEmpty)
-        assertTrue(CameraEditState(drawing = erasedOver).hasWatermark)
     }
 }

@@ -1,7 +1,6 @@
 package com.joeblau.flashpaper.feature.messages
 
 import android.content.Intent
-import com.joeblau.flashpaper.core.editor.InkBrushTool
 import com.joeblau.flashpaper.core.editor.InkStroke
 import com.joeblau.flashpaper.core.editor.NormalizedPoint
 import com.joeblau.flashpaper.core.editor.TextOverlayState
@@ -554,7 +553,6 @@ class MessagesCompanionTest {
                 points = listOf(NormalizedPoint(0.2f, 0.2f), NormalizedPoint(0.8f, 0.8f)),
                 colorArgb = 0xFFFFFFFFL,
                 widthDp = 12f,
-                tool = InkBrushTool.PEN,
             ),
         )
         coordinator.showEditorTool(CameraEditorTool.MUSIC)
