@@ -60,6 +60,7 @@ class FlashpaperCloudContainer(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     sharedHttpClient: OkHttpClient? = null,
     sharedHttpClientProvider: (() -> OkHttpClient)? = null,
+    firebaseIdentityBackend: FirebaseIdentityBackend? = null,
 ) {
     private val appContext: Context = context.applicationContext
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -81,6 +82,7 @@ class FlashpaperCloudContainer(
         context = appContext,
         scope = scope,
         httpClientProvider = { cloudHttpClient },
+        firebaseIdentityBackend = firebaseIdentityBackend,
     )
 
     val preferencesRepository: DataStoreAppPreferencesRepository = DataStoreAppPreferencesRepository(

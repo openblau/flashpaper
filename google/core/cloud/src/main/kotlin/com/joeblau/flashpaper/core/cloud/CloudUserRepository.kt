@@ -3,7 +3,6 @@ package com.joeblau.flashpaper.core.cloud
 import android.content.Context
 import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.FlashGroup
@@ -64,6 +63,11 @@ class CloudUserRepository(
     override val friends: StateFlow<List<FlashUser>> = _friends.asStateFlow()
 
     private val localAliasCache = ConcurrentHashMap<String, FlashUser>()
+
+    /** Writes the private local avatar copy; replaceable so tests can interleave account changes. */
+    internal var avatarFileWriter: suspend (File, ByteArray) -> Unit = { file, bytes ->
+        MediaStoragePaths.writeAtomically(file, bytes)
+    }
 
     init {
         scope.launch {
@@ -127,7 +131,7 @@ class CloudUserRepository(
             }
 
             val now = clockMs()
-            val useFirebase = FirebaseRuntime.isConfigured(context) && !authRepository.isDemoSession()
+            val useFirebase = authRepository.isFirebaseAvailable && !authRepository.isDemoSession()
             val targetAvatarFile = processedAvatarBytes?.let {
                 File(MediaStoragePaths.avatarsDirectory(rootDir), "${activeUser.uid}.jpg")
             }
@@ -135,6 +139,8 @@ class CloudUserRepository(
             var previousDriveAvatar: ByteArray? = null
             var driveAvatarChanged = false
             var firestoreProfileChanged = false
+            var previousLocalAvatar: ByteArray? = null
+            var localAvatarChanged = false
 
             try {
                 if (useFirebase) {
@@ -161,11 +167,7 @@ class CloudUserRepository(
                     if (authRepository.currentUidOrNull() != activeUser.uid) {
                         throw CloudSyncError.AccountUnavailable("Signed-in account changed during profile save.")
                     }
-                    FirebaseFirestore.getInstance()
-                        .collection(CloudSchema.COLLECTION_USERS)
-                        .document(activeUser.uid)
-                        .set(updates, SetOptions.merge())
-                        .await()
+                    authRepository.mergeUserProfile(activeUser.uid, updates)
                     firestoreProfileChanged = true
                 } else if (targetAvatarFile != null && remoteAvatarUrl == null) {
                     remoteAvatarUrl = targetAvatarFile.toURI().toString()
@@ -175,7 +177,9 @@ class CloudUserRepository(
                     throw CloudSyncError.AccountUnavailable("Signed-in account changed during profile save.")
                 }
                 if (processedAvatarBytes != null && targetAvatarFile != null) {
-                    MediaStoragePaths.writeAtomically(targetAvatarFile, processedAvatarBytes)
+                    previousLocalAvatar = targetAvatarFile.takeIf(File::isFile)?.readBytes()
+                    localAvatarChanged = true
+                    avatarFileWriter(targetAvatarFile, processedAvatarBytes)
                 }
 
                 val updatedUser = activeUser.copy(
@@ -202,11 +206,7 @@ class CloudUserRepository(
                                 ),
                             "updatedAtEpochMs" to activeUser.updatedAtEpochMs,
                         )
-                        FirebaseFirestore.getInstance()
-                            .collection(CloudSchema.COLLECTION_USERS)
-                            .document(activeUser.uid)
-                            .set(restored, SetOptions.merge())
-                            .await()
+                        authRepository.mergeUserProfile(activeUser.uid, restored)
                     }
                     rollback.exceptionOrNull()?.let(error::addSuppressed)
                 }
@@ -216,6 +216,18 @@ class CloudUserRepository(
                             authRepository.drive.remove(activeUser.uid, "avatar")
                         } else {
                             authRepository.drive.put(activeUser.uid, "avatar", requireNotNull(previousDriveAvatar))
+                        }
+                    }
+                    rollback.exceptionOrNull()?.let(error::addSuppressed)
+                }
+                if (localAvatarChanged && targetAvatarFile != null) {
+                    // Keep the private local copy in step with the restored cloud avatar.
+                    val rollback = runCatching {
+                        val previous = previousLocalAvatar
+                        if (previous != null) {
+                            MediaStoragePaths.writeAtomically(targetAvatarFile, previous)
+                        } else if (targetAvatarFile.exists() && !targetAvatarFile.delete()) {
+                            throw java.io.IOException("Unable to remove the unsaved profile photo.")
                         }
                     }
                     rollback.exceptionOrNull()?.let(error::addSuppressed)

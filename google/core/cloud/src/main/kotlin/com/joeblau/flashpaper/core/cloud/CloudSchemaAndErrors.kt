@@ -376,22 +376,14 @@ object AvatarImageProcessor {
 
     /**
      * Center-crops and compresses [rawImageBytes] into a 256×256 JPEG `<= 32_000` bytes.
-     * In pure JVM unit tests where Android [BitmapFactory] returns `null`, returns [rawImageBytes]
-     * untouched if it is non-empty and within [Constants.AVATAR_MAX_BYTES].
+     * Returns `null` when the input cannot be decoded as an image or no non-empty JPEG fits the
+     * budget, so unreadable bytes are never published as a profile photo.
      */
     fun compressProfileAvatar(rawImageBytes: ByteArray): ByteArray? {
         if (rawImageBytes.isEmpty()) return null
-        val decoded: Bitmap? = runCatching {
+        val decoded: Bitmap = runCatching {
             BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size)
-        }.getOrNull()
-
-        if (decoded == null) {
-            return if (rawImageBytes.size <= Constants.AVATAR_MAX_BYTES) {
-                rawImageBytes.copyOf()
-            } else {
-                null
-            }
-        }
+        }.getOrNull() ?: return null
 
         val width = decoded.width
         val height = decoded.height
@@ -412,22 +404,23 @@ object AvatarImageProcessor {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             canvas.drawBitmap(decoded, src, dst, paint)
 
-            var compressed: ByteArray? = null
-            for (quality in AVATAR_JPEG_QUALITIES) {
+            firstAvatarJpegWithinBudget { quality ->
                 val out = ByteArrayOutputStream()
-                if (square.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
-                    val candidate = out.toByteArray()
-                    if (candidate.size <= APPLE_EXIF_SAFE_AVATAR_MAX_BYTES) {
-                        compressed = candidate
-                        break
-                    }
-                }
+                if (square.compress(Bitmap.CompressFormat.JPEG, quality, out)) out.toByteArray() else null
             }
-            compressed
         } finally {
             decoded.recycle()
             square.recycle()
         }
+    }
+
+    /** Returns the first non-empty encoded avatar within the EXIF-safe budget, trying qualities high to low. */
+    internal fun firstAvatarJpegWithinBudget(encode: (quality: Int) -> ByteArray?): ByteArray? {
+        for (quality in AVATAR_JPEG_QUALITIES) {
+            val candidate = encode(quality) ?: continue
+            if (candidate.isNotEmpty() && candidate.size <= APPLE_EXIF_SAFE_AVATAR_MAX_BYTES) return candidate
+        }
+        return null
     }
 
     /**
