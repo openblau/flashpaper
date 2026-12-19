@@ -928,9 +928,12 @@ class SpotifyAuthAndApiClient(
 
     fun detachAppRemote(remote: SpotifyAppRemoteBridge) {
         val id = _previewTrackId
-        if (id == null || remote.currentTrackId != id) {
+        val observed = remote.currentTrackId
+        if (id == null || observed != id) {
             remote.stop()
-            if (id != null) releasePreview()
+            // A null track is a transient metadata gap. Keep ownership so
+            // finishPreview can still verify the track over the Web API.
+            if (id != null && observed != null) releasePreview()
             return
         }
         previewRemote = remote

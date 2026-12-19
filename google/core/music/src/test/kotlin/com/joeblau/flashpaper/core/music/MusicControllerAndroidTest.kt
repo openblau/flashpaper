@@ -91,6 +91,79 @@ class MusicControllerAndroidTest {
     }
 
     @Test
+    fun youtubeMusicIgnoresCommandsTheSessionDoesNotAdvertise() {
+        // Real TransportControls never throw, so unsupported commands must be gated.
+        val (paused, _) = youtubeMusicSession(
+            state = PlaybackState.STATE_PAUSED,
+            actions = PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_STOP,
+        )
+        paused.play()
+        assertFalse(paused.nowPlaying.value.isPlaying)
+        assertFalse(paused.previewStartedByFlashpaper)
+        assertFalse(paused.togglePlayback())
+        assertFalse(paused.nowPlaying.value.canSeek)
+        assertEquals(10_000L, paused.seekTo(30_000L))
+        assertEquals(10_000L, paused.nowPlaying.value.positionMs)
+        assertEquals(10_000L, paused.nowPlaying.value.track?.positionMs)
+        paused.stopObserving()
+
+        val (playing, _) = youtubeMusicSession(
+            state = PlaybackState.STATE_PLAYING,
+            actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_SEEK_TO,
+        )
+        playing.seekTo(40_000L)
+        assertTrue(playing.previewStartedByFlashpaper)
+        playing.pause()
+        assertTrue(playing.nowPlaying.value.isPlaying)
+        assertTrue(playing.previewStartedByFlashpaper)
+        assertTrue(playing.togglePlayback())
+        playing.finishPreview()
+        assertTrue(playing.nowPlaying.value.isPlaying)
+        assertFalse(playing.previewStartedByFlashpaper)
+        assertEquals(listOf("seek:40000"), ShadowMusicTransportControls.commands)
+    }
+
+    @Test
+    fun youtubeMusicPreviewSurvivesTransientMetadataGapAndMissingSession() {
+        val (controller, mediaController) = youtubeMusicSession()
+        val manager = RuntimeEnvironment.getApplication().getSystemService(MediaSessionManager::class.java)
+        controller.play()
+        assertTrue(controller.previewStartedByFlashpaper)
+
+        shadowOf(mediaController).setMetadata(MediaMetadata.Builder().build())
+        controller.refreshNowPlaying()
+        assertNull(controller.nowPlaying.value.track)
+        assertTrue(controller.previewStartedByFlashpaper)
+
+        shadowOf(manager).clearControllers()
+        controller.refreshNowPlaying()
+        assertFalse(controller.nowPlaying.value.hasActiveSession)
+        assertTrue(controller.previewStartedByFlashpaper)
+
+        shadowOf(mediaController).setMetadata(youtubeMusicMetadata("Synthetic Song"))
+        shadowOf(manager).addController(mediaController)
+        controller.stopObserving()
+        controller.finishPreview()
+        assertFalse(controller.previewStartedByFlashpaper)
+        assertEquals(listOf("play", "pause"), ShadowMusicTransportControls.commands)
+    }
+
+    @Test
+    fun youtubeMusicPreviewEndsWhenAnotherTrackFollowsATransientGap() {
+        val (controller, mediaController) = youtubeMusicSession()
+        controller.play()
+        shadowOf(mediaController).setMetadata(MediaMetadata.Builder().build())
+        controller.refreshNowPlaying()
+        assertTrue(controller.previewStartedByFlashpaper)
+
+        shadowOf(mediaController).setMetadata(youtubeMusicMetadata("Different Song"))
+        controller.refreshNowPlaying()
+        assertFalse(controller.previewStartedByFlashpaper)
+        controller.finishPreview()
+        assertEquals(listOf("play"), ShadowMusicTransportControls.commands)
+    }
+
+    @Test
     fun youtubeMusicLauncherRejectsDestinationBeforeStartingIntent() {
         val context = RuntimeEnvironment.getApplication()
         val shadowApplication = shadowOf(context)
@@ -124,6 +197,22 @@ class MusicControllerAndroidTest {
         spotify.finishPreview()
         assertEquals(listOf("pause"), ShadowMusicTransportControls.commands)
         assertNull(spotify.previewTrackId)
+    }
+
+    @Test
+    fun spotifyDetachDuringTransientMetadataGapKeepsPreviewOwnership() = runTest {
+        val (bridge, mediaController) = localSpotifyBridge()
+        bridge.start { }
+        val trackId = SpotifyTrackId.fromRaw("11dFghVXANMlKmJXsNCbNl")!!
+        val spotify = SpotifyAuthAndApiClient(clientId = "", tokenStore = InMemorySpotifyTokenStore())
+        spotify.beginPreview(trackId, deviceId = null)
+
+        shadowOf(mediaController).setMetadata(MediaMetadata.Builder().build())
+        bridge.refreshState()
+        assertNull(bridge.currentTrackId)
+        spotify.detachAppRemote(bridge)
+        assertEquals(trackId, spotify.previewTrackId)
+        assertFalse(bridge.isConnected)
     }
 
     @Test
@@ -213,32 +302,37 @@ class MusicControllerAndroidTest {
         .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_SEEK_TO)
         .build()
 
-    private fun youtubeMusicController(): YouTubeMusicController {
+    private fun youtubeMusicController(): YouTubeMusicController = youtubeMusicSession().first
+
+    private fun youtubeMusicMetadata(title: String): MediaMetadata = MediaMetadata.Builder()
+        .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+        .putString(MediaMetadata.METADATA_KEY_ARTIST, "Synthetic Artist")
+        .putLong(MediaMetadata.METADATA_KEY_DURATION, 100_000L)
+        .build()
+
+    private fun youtubeMusicSession(
+        state: Int = PlaybackState.STATE_PAUSED,
+        actions: Long = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SEEK_TO,
+    ): Pair<YouTubeMusicController, MediaController> {
         val context = RuntimeEnvironment.getApplication()
         val session = MediaSession(context, "synthetic-${UUID.randomUUID()}")
         val mediaController = MediaController(context, session.sessionToken)
-        val metadata = MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, "Synthetic Song")
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, "Synthetic Artist")
-            .putLong(MediaMetadata.METADATA_KEY_DURATION, 100_000L)
-            .build()
         val playbackState = PlaybackState.Builder()
-            .setState(PlaybackState.STATE_PAUSED, 10_000L, 1f)
-            .setActions(
-                PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
-                    PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SEEK_TO,
-            )
+            .setState(state, 10_000L, 1f)
+            .setActions(actions)
             .build()
         shadowOf(mediaController).apply {
             setPackageName(MusicProviderMeta.YOUTUBE_MUSIC_PACKAGE)
-            setMetadata(metadata)
+            setMetadata(youtubeMusicMetadata("Synthetic Song"))
             setPlaybackState(playbackState)
         }
         val manager = context.getSystemService(MediaSessionManager::class.java)
         shadowOf(manager).addController(mediaController)
-        return YouTubeMusicController(context, elapsedRealtimeProvider = { 20_000L }).apply {
+        val controller = YouTubeMusicController(context, elapsedRealtimeProvider = { 20_000L }).apply {
             startObserving()
         }
+        return controller to mediaController
     }
 }
 

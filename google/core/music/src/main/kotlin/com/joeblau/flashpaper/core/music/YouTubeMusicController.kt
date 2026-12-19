@@ -162,6 +162,10 @@ class YouTubeMusicController(
     private var observing = false
     private var lastTrackKey: String? = null
 
+    // Session in which Flashpaper started or scrubbed the preview. A transient
+    // missing session keeps ownership; a different session ends it.
+    private var previewSessionToken: Any? = null
+
     @Volatile
     private var _previewStartedByFlashpaper: Boolean = false
     override val previewStartedByFlashpaper: Boolean
@@ -212,7 +216,7 @@ class YouTubeMusicController(
         }
 
         override fun onSessionDestroyed() {
-            _previewStartedByFlashpaper = false
+            releasePreviewOwnership()
             unbindController()
             refreshNowPlaying()
         }
@@ -271,11 +275,25 @@ class YouTubeMusicController(
         bindController(selectYouTubeMusicController(controllers))
     }
 
+    // TransportControls swallow RemoteException, so a returned call does not
+    // prove the session acted. Only send commands the session advertises.
+    // An empty action mask is treated as unknown, as in publishFromController.
+    private fun MediaController.supports(mask: Long): Boolean {
+        val actions = playbackState?.actions ?: 0L
+        return actions == 0L || (actions and mask) != 0L
+    }
+
+    private fun claimPreview(controller: MediaController) {
+        _previewStartedByFlashpaper = true
+        previewSessionToken = controller.sessionToken
+    }
+
     override fun play() {
         val controller = activeController ?: return
+        if (!controller.supports(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE)) return
         try {
             controller.transportControls.play()
-            _previewStartedByFlashpaper = true
+            claimPreview(controller)
             val current = _nowPlaying.value
             _nowPlaying.value = current.copy(
                 isPlaying = true,
@@ -288,9 +306,10 @@ class YouTubeMusicController(
 
     override fun pause() {
         val controller = activeController ?: return
+        if (!controller.supports(PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)) return
         try {
             controller.transportControls.pause()
-            _previewStartedByFlashpaper = false
+            releasePreviewOwnership()
             val current = _nowPlaying.value
             val nowMs = elapsedRealtimeProvider()
             _nowPlaying.value = current.copy(
@@ -312,6 +331,7 @@ class YouTubeMusicController(
     override fun seekTo(positionMs: Long): Long {
         val controller = activeController ?: return _nowPlaying.value.positionMs
         val current = _nowPlaying.value
+        if (!current.canSeek || !controller.supports(PlaybackState.ACTION_SEEK_TO)) return current.positionMs
         val duration = current.durationMs
         val clamped = if (duration > 0L) {
             positionMs.coerceIn(0L, duration)
@@ -321,7 +341,7 @@ class YouTubeMusicController(
         return try {
             controller.transportControls.seekTo(clamped)
             if (current.isPlaying) {
-                _previewStartedByFlashpaper = true
+                claimPreview(controller)
             }
             _nowPlaying.value = current.copy(
                 positionMs = clamped,
@@ -346,8 +366,13 @@ class YouTubeMusicController(
      */
     override fun finishPreview() {
         if (!_previewStartedByFlashpaper) return
-        _previewStartedByFlashpaper = false
+        // Rebind if a transient state dropped the controller; a different
+        // session found here releases ownership in bindController.
+        if (activeController == null) refreshNowPlaying()
+        if (!_previewStartedByFlashpaper) return
+        releasePreviewOwnership()
         val controller = activeController ?: return
+        if (!controller.supports(PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)) return
         try {
             controller.transportControls.pause()
             val current = _nowPlaying.value
@@ -364,6 +389,7 @@ class YouTubeMusicController(
 
     override fun releasePreviewOwnership() {
         _previewStartedByFlashpaper = false
+        previewSessionToken = null
     }
 
     override fun openTrack(trackId: YouTubeMusicTrackId?, searchQuery: String?): Boolean {
@@ -383,23 +409,21 @@ class YouTubeMusicController(
     }
 
     private fun bindController(controller: MediaController?) {
+        if (controller != null &&
+            shouldRelinquishYouTubePreview(previewSessionToken, controller.sessionToken)
+        ) {
+            releasePreviewOwnership()
+        }
         if (activeController?.sessionToken == controller?.sessionToken) {
             publishFromController(controller)
             return
-        }
-        if (shouldRelinquishYouTubePreview(activeController?.sessionToken, controller?.sessionToken)) {
-            _previewStartedByFlashpaper = false
         }
         activeController?.unregisterCallback(controllerCallback)
         activeController = controller
         if (controller != null) {
             controller.registerCallback(controllerCallback, mainHandler)
-            publishFromController(controller)
-        } else {
-            lastTrackKey = null
-            _previewStartedByFlashpaper = false
-            _nowPlaying.value = YouTubeMusicNowPlaying()
         }
+        publishFromController(controller)
     }
 
     private fun unbindController() {
@@ -409,8 +433,9 @@ class YouTubeMusicController(
 
     private fun publishFromController(controller: MediaController?) {
         if (controller == null) {
-            lastTrackKey = null
-            _previewStartedByFlashpaper = false
+            // A missing session can be transient (an empty getActiveSessions
+            // result). Keep ownership and the last known track; the session
+            // token and track key checks release it if something else returns.
             _nowPlaying.value = YouTubeMusicNowPlaying()
             return
         }
@@ -453,12 +478,15 @@ class YouTubeMusicController(
         val actions = playbackState?.actions ?: 0L
         val canSeek = durationMs > 0L && (actions == 0L || (actions and PlaybackState.ACTION_SEEK_TO) != 0L)
 
-        val trackKey = canonicalId?.value ?: "$title|$artist|$durationMs"
-        if (lastTrackKey != null && lastTrackKey != trackKey) {
-            // External track change ends Flashpaper preview ownership.
-            _previewStartedByFlashpaper = false
+        // A snapshot without metadata is transient, not a track change.
+        val trackKey = canonicalId?.value ?: title?.let { "$it|$artist|$durationMs" }
+        if (trackKey != null) {
+            if (lastTrackKey != null && lastTrackKey != trackKey) {
+                // External track change ends Flashpaper preview ownership.
+                releasePreviewOwnership()
+            }
+            lastTrackKey = trackKey
         }
-        lastTrackKey = if (title != null) trackKey else null
 
         val track = if (title != null) {
             val externalUrl = canonicalId?.url
