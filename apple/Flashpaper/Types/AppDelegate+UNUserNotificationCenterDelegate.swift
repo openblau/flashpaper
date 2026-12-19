@@ -5,6 +5,20 @@ import CloudKit
 import UIKit
 import UserNotifications
 
+nonisolated enum NotificationCallbackBudget {
+    @MainActor
+    static func run(seconds: TimeInterval = 10, work: @escaping @MainActor () async -> Void) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await work() }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(seconds))
+            }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+}
+
 extension AppDelegate: UNUserNotificationCenterDelegate {
     // UIKit may update the scene snapshot inside the completion handler. Swift's
     // nonisolated async delegate bridge can invoke it on a worker thread.
@@ -21,9 +35,13 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         Task { @MainActor in
             var options: UNNotificationPresentationOptions = []
             if let peer {
-                _ = await PeerPush.shared.receiveAlert(route: peer.route, box: peer.box)
+                await NotificationCallbackBudget.run {
+                    _ = await PeerPush.shared.receiveAlert(route: peer.route, box: peer.box)
+                }
             } else if isPush {
-                Task { await CKContainer.flashpaper.fetchUnreadMessages(silent: true) }
+                await NotificationCallbackBudget.run {
+                    await CKContainer.flashpaper.fetchUnreadMessages(silent: true)
+                }
             } else if isOfflineWarning {
                 options = [.banner, .list, .sound]
             }

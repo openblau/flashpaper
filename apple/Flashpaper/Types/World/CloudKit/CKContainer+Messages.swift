@@ -202,6 +202,11 @@ nonisolated struct ProcessedMessageStore: Sendable {
 
 /// Pure, testable helper for recipient filtering and public key deduplication.
 nonisolated enum MessageRoutingHelper {
+    static func unreadTaps(_ taps: [DeliveredTapNotification], unreadURLs: [URL]) -> [DeliveredTapNotification] {
+        let unreadIDs = Set(unreadURLs.map(\.lastPathComponent))
+        return taps.filter { unreadIDs.contains($0.tapID) }
+    }
+
     /// Extracts unique recipient `CKRecord.ID`s from a share, excluding the current user.
     static func recipientRecordIDs(from participants: [CKShare.Participant],
                                    currentUserParticipant: CKShare.Participant?,
@@ -795,14 +800,17 @@ extension CKContainer {
                 } else {
                     []
                 }
+                let unreadTaps = MessageRoutingHelper.unreadTaps(deliveredTaps, unreadURLs: unreadURLs)
                 if UIApplication.shared.applicationState == .background {
                     await InboxNotificationReconciler.shared.postDeliveredTaps(
-                        deliveredTaps,
+                        unreadTaps,
                         totalUnreadInboxCount: unreadURLs.count
                     )
+                    if unreadTaps.isEmpty {
+                        await InboxNotificationReconciler.shared.reconcile(unreadURLs: unreadURLs)
+                    }
                 } else {
-                    // One light foreground cue per delivery, independent of inbox refreshes.
-                    Haptics.play(.tap)
+                    if !unreadTaps.isEmpty { Haptics.play(.tap) }
                     await InboxNotificationReconciler.shared.reconcile(unreadURLs: unreadURLs)
                 }
             }

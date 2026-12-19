@@ -115,10 +115,15 @@ nonisolated struct PhonePayload: Sendable {
 
 // Only complete, sealed directories are visible to a sender. A disconnect restarts
 // at zero, and the final authenticated ACK is what retires the sender's copy.
-private actor MediaFiles {
+actor MediaFiles {
     static let shared = MediaFiles()
-    private let root = URL.inboxURL.deletingLastPathComponent().appendingPathComponent("peer-media")
+    let root: URL
     private let fm = FileManager.default
+
+    init(root: URL? = nil) {
+        self.root = root ?? URL.inboxURL.deletingLastPathComponent().appendingPathComponent("peer-media")
+    }
+
     private func folder(_ channel: PeerChannel) -> URL { root.appendingPathComponent(channel.incoming) }
 
     func prune() {
@@ -130,24 +135,53 @@ private actor MediaFiles {
         }
     }
 
+    private func read(_ channel: PeerChannel, item: URL, offset: Int) throws -> (MediaFrame, Data) {
+        let data = try Data(contentsOf: item.appendingPathComponent(String(offset)))
+        let plain = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: data), using: channel.mediaSend)
+        let frame = try MediaFrame.decode(plain)
+        guard frame.offset == offset, frame.id.uuidString == item.lastPathComponent else { throw PushError.invalid }
+        return (frame, data)
+    }
+
+    private func isComplete(_ item: URL, frame: MediaFrame) -> Bool {
+        stride(from: 0, to: frame.size, by: MediaFrame.chunk).allSatisfy {
+            fm.fileExists(atPath: item.appendingPathComponent(String($0)).path)
+        }
+    }
+
+    private func removeIfIncomplete(_ channel: PeerChannel, item: URL) {
+        do {
+            let (frame, _) = try read(channel, item: item, offset: 0)
+            guard isComplete(item, frame: frame) else { throw PushError.invalid }
+        } catch {
+            try? fm.removeItem(at: item)
+        }
+    }
+
     func stage(_ payload: PhonePayload, channels: [PeerChannel], id: UUID, sent: Int64) throws {
         var staged = [(URL, URL)]()
         defer { for (tmp, _) in staged { try? fm.removeItem(at: tmp) } }
         for (row, channel) in zip(payload.targets, channels) {
             var dir = folder(channel)
-            let tmp = dir.appendingPathComponent("." + UUID().uuidString)
+            var tmp = dir.appendingPathComponent("." + UUID().uuidString)
             let final = dir.appendingPathComponent(id.uuidString)
-            if fm.fileExists(atPath: final.path) { continue }
+            if fm.fileExists(atPath: final.path) {
+                removeIfIncomplete(channel, item: final)
+                if fm.fileExists(atPath: final.path) { continue }
+            }
             try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
             staged.append((tmp, final))
             var flags = URLResourceValues()
             flags.isExcludedFromBackup = true
             try dir.setResourceValues(flags)
+            try tmp.setResourceValues(flags)
+            try fm.setAttributes([.protectionKey: PeerDataProtection.fileProtection], ofItemAtPath: dir.path)
+            try fm.setAttributes([.protectionKey: PeerDataProtection.fileProtection], ofItemAtPath: tmp.path)
             for offset in stride(from: 0, to: payload.bytes.count, by: MediaFrame.chunk) {
                 let f = MediaFrame(type: payload.type, group: row.group, generation: row.generation,
                                    toOwner: !row.owned, id: id, sent: sent, size: payload.bytes.count, offset: offset)
                 let sealed = try ChaChaPoly.seal(f.encode(payload.bytes[offset..<f.end]), using: channel.mediaSend)
-                try sealed.combined.write(to: tmp.appendingPathComponent(String(offset)), options: .completeFileProtection)
+                try sealed.combined.write(to: tmp.appendingPathComponent(String(offset)), options: PeerDataProtection.writingOption)
             }
         }
         for (tmp, final) in staged { try fm.moveItem(at: tmp, to: final) }
@@ -166,21 +200,20 @@ private actor MediaFiles {
                 ((try? b.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast)
         }) {
             guard cursor == nil || item.lastPathComponent == cursor?.id.uuidString else { continue }
-            let data = try Data(contentsOf: item.appendingPathComponent(String(cursor?.offset ?? 0)))
-            let plain = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: data), using: channel.mediaSend)
-            guard let frame = try? MediaFrame.decode(plain), frame.id.uuidString == item.lastPathComponent,
-                  cursor == nil || cursor == frame else {
-                try fm.removeItem(at: item)
-                continue
+            do {
+                let (frame, data) = try read(channel, item: item, offset: cursor?.offset ?? 0)
+                guard cursor == nil || cursor == frame, isComplete(item, frame: frame) else { throw PushError.invalid }
+                return (frame, data)
+            } catch {
+                try? fm.removeItem(at: item)
             }
-            return (frame, data)
         }
         return nil
     }
 
     func append(_ frame: MediaFrame, payload: Data, at file: URL) throws {
         if frame.offset == 0 {
-            try payload.write(to: file, options: [.atomic, .completeFileProtection])
+            try payload.write(to: file, options: [.atomic, PeerDataProtection.writingOption])
         } else {
             let handle = try FileHandle(forWritingTo: file)
             defer { try? handle.close() }
@@ -204,8 +237,13 @@ private actor MediaFiles {
 
 @MainActor
 final class PhoneMedia {
+    struct SessionID: Hashable {
+        let local: Data
+        let peer: Data
+    }
+
     static let shared = PhoneMedia()
-    private var sessions = [Data: MediaConnection]()
+    private var sessions = [SessionID: MediaConnection]()
     private var push: PeerPush { .shared }
 
     func stop() {
@@ -215,20 +253,18 @@ final class PhoneMedia {
 
     func refresh() {
         guard UIApplication.shared.applicationState != .background, push.identity() != nil else { return stop() }
-        let peers = Set(push.memberships().filter { $0.state == .member }.map(\.peer))
-        for (peer, session) in sessions {
-            guard peers.contains(peer),
-                  let key = push.localKey(for: peer),
-                  session.local == key.publicKey.rawRepresentation else {
-                sessions.removeValue(forKey: peer)?.stop()
-                continue
-            }
+        let peers = Set(push.memberships().filter { $0.state == .member }.compactMap { row -> SessionID? in
+            guard let key = push.localKey(for: row) else { return nil }
+            return SessionID(local: key.publicKey.rawRepresentation, peer: row.peer)
+        })
+        for (id, _) in sessions where !peers.contains(id) {
+            sessions.removeValue(forKey: id)?.stop()
         }
-        for peer in peers where sessions[peer] == nil {
-            guard let key = push.localKey(for: peer),
-                  let channel = try? PeerChannel(local: key, peer: peer) else { continue }
-            let link = MediaConnection(local: key.publicKey.rawRepresentation, peer: peer, channel: channel)
-            sessions[peer] = link
+        for id in peers where sessions[id] == nil {
+            guard let key = push.activeIdentities().first(where: { $0.publicKey.rawRepresentation == id.local }),
+                  let channel = try? PeerChannel(local: key, peer: id.peer) else { continue }
+            let link = MediaConnection(local: id.local, peer: id.peer, channel: channel)
+            sessions[id] = link
             link.start()
         }
         Task { await MediaFiles.shared.prune() }
@@ -236,18 +272,19 @@ final class PhoneMedia {
 
     /// Opens a bounded one-shot background transfer session for `peer` when woken by a
     /// `peer_sync_v1` media push so photos/videos land in `inbox/` while the sender is still online.
-    func backgroundSync(peer: Data, expectedMediaID: UUID?, timeout: TimeInterval = 15) async {
+    func backgroundSync(peer: Data, local: Data? = nil, expectedMediaID: UUID?, timeout: TimeInterval = 15) async {
         guard UIApplication.shared.applicationState == .background else {
             refresh()
             return
         }
-        guard let key = push.localKey(for: peer),
+        guard let key = push.activeIdentities().first(where: { $0.publicKey.rawRepresentation == local })
+              ?? push.localKey(for: peer),
               let channel = try? PeerChannel(local: key, peer: peer) else { return }
-        if let expectedMediaID {
-            let history = "media.seen." + channel.incoming
-            if push.defaults.stringArray(forKey: history)?.contains(expectedMediaID.uuidString) == true {
-                return
-            }
+        if let expectedMediaID, push.hasSeenMedia(expectedMediaID.uuidString, route: channel.incoming) {
+            InboxNotificationReconciler.shared.markPendingPeerMediaResolved(expectedMediaID.uuidString)
+            await CKContainer.flashpaper.loadInbox().value
+            await InboxNotificationReconciler.shared.reconcile(unreadURLs: push.currentUnreadInboxURLs())
+            return
         }
 
         let app = UIApplication.shared
@@ -285,14 +322,16 @@ final class PhoneMedia {
         let members = push.memberships()
         let channels = try payload.targets.map { row in
             guard row.state == .member, members.contains(row),
-                  let key = push.localKey(for: row.peer) else { throw PushError.invalid }
+                  let key = push.localKey(for: row) else { throw PushError.invalid }
             return try PeerChannel(local: key, peer: row.peer)
         }
         try await MediaFiles.shared.stage(payload, channels: channels, id: id, sent: sent)
         refresh()
         let preview = FlashPreview(sender: payload.sender, type: payload.type)
         for row in payload.targets {
-            sessions[row.peer]?.wake()
+            if let key = push.localKey(for: row) {
+                sessions[SessionID(local: key.publicKey.rawRepresentation, peer: row.peer)]?.wake()
+            }
             Task { await push.mediaPending(row, id: id, preview: preview) }
         }
     }
@@ -364,7 +403,7 @@ private final class MediaConnection {
 
     func start() {
         listener = Task {
-            while !Task.isCancelled && local == push.localKey(for: peer)?.publicKey.rawRepresentation {
+            while !Task.isCancelled && push.supportsMediaSession(peer: peer, local: local) {
                 do { try await connect() }
                 catch is CancellationError { return }
                 catch { AppLogger.cloudKit.error("Paired media transfer deferred") }
@@ -417,10 +456,12 @@ private final class MediaConnection {
         publishing = Task {
             do {
                 try await Task.sleep(for: .milliseconds(150))
-                let members = push.memberships().filter { $0.peer == peer && $0.state == .member }
+                let members = push.memberships().filter {
+                    $0.peer == peer && $0.state == .member && push.localKey(for: $0)?.publicKey.rawRepresentation == local
+                }
                 for row in members {
                     try Task.checkCancellation()
-                    guard local == push.localKey(for: peer)?.publicKey.rawRepresentation, push.memberships().contains(row) else { return }
+                    guard local == push.localKey(for: row)?.publicKey.rawRepresentation, push.memberships().contains(row) else { return }
                     if requested[row.id] != row.generation {
                         let request = MediaFrame.profileRequest(for: row)
                         let box = try ChaChaPoly.seal(request.encode(), using: channel.mediaSend)
@@ -430,7 +471,7 @@ private final class MediaConnection {
                     guard row.owned, subscribers[row.id] == row.generation,
                           let roster = await PhoneRoster.snapshot(for: row) else { continue }
                     try Task.checkCancellation()
-                    guard local == push.localKey(for: peer)?.publicKey.rawRepresentation, push.memberships().contains(row) else { return }
+                    guard local == push.localKey(for: row)?.publicKey.rawRepresentation, push.memberships().contains(row) else { return }
                     let header = MediaFrame(type: MediaFrame.roster, group: row.group, generation: row.generation,
                                             toOwner: false, id: MediaFrame.profileID, sent: MediaFrame.now, size: roster.count)
                     let box = try ChaChaPoly.seal(header.encode(roster), using: channel.mediaSend)
@@ -455,7 +496,7 @@ private final class MediaConnection {
         task.resume()
         while !Task.isCancelled {
             let message = try await task.receive()
-            guard !Task.isCancelled, local == push.localKey(for: peer)?.publicKey.rawRepresentation else { return }
+            guard !Task.isCancelled, push.supportsMediaSession(peer: peer, local: local) else { return }
             switch message {
             case let .string(value):
                 reset()
@@ -529,7 +570,9 @@ private final class MediaConnection {
             do {
                 while let (frame, data) = try await files.next(channel, cursor: cursor) {
                     try Task.checkCancellation()
-                    guard push.memberships().contains(where: { $0.peer == peer && frame.matches($0, inbound: false) }) else {
+                    guard push.memberships().contains(where: {
+                        $0.peer == peer && frame.matches($0, inbound: false) && push.localKey(for: $0)?.publicKey.rawRepresentation == local
+                    }) else {
                         try await files.remove(channel, id: frame.id)
                         cursor = nil
                         continue
@@ -541,6 +584,10 @@ private final class MediaConnection {
                     }
                     try await socket.send(.data(data))
                     return
+                }
+                if cursor != nil {
+                    cursor = nil
+                    wakeAgain = true
                 }
             } catch { if !Task.isCancelled { socket.cancel() } }
         }
@@ -558,58 +605,60 @@ private final class MediaConnection {
 
     private func receive(_ frame: MediaFrame, payload: Data) async throws {
         let members = push.memberships()
-        guard let sender = members.first(where: { $0.peer == peer && frame.matches($0, inbound: true) }) else {
+        guard members.contains(where: {
+            $0.peer == peer && frame.matches($0, inbound: true) && push.localKey(for: $0)?.publicKey.rawRepresentation == local
+        }) else {
             throw PushError.invalid
         }
-        let history = "media.seen." + channel.incoming
-        let seen = push.defaults.stringArray(forKey: history) ?? []
-        if seen.contains(frame.id.uuidString) { return }
+        if push.hasSeenMedia(frame.id.uuidString, route: channel.incoming) { return }
         if frame.offset == 0 { receiving = frame }
         guard receiving == frame else { throw PushError.invalid }
         try await files.append(frame, payload: payload, at: partial)
         receiving = frame.next
         guard receiving == nil else { return }
-        let others = frame.forwardingTargets(from: sender, members: members)
+        let currentMembers = push.memberships()
+        guard let currentSender = currentMembers.first(where: {
+            $0.peer == peer && frame.matches($0, inbound: true) && push.localKey(for: $0)?.publicKey.rawRepresentation == local
+        }) else { throw PushError.invalid }
+        let others = frame.forwardingTargets(from: currentSender, members: currentMembers)
         // Owners receive directly. Never trust unauthenticated EXIF author strings when
         // forwarding notifications to other members; use the authenticated peer profile instead.
-        if sender.owned && !others.isEmpty {
+        if currentSender.owned && !others.isEmpty {
             let bytes = try Data(contentsOf: partial, options: .mappedIfSafe)
-            let verifiedSenderName = push.profile(for: sender)?.name
+            let verifiedSenderName = push.profile(for: currentSender)?.name
             try await PhoneMedia.shared.enqueue(
                 PhonePayload(bytes: bytes, type: frame.type, targets: others, sender: verifiedSenderName),
                 id: frame.id, sent: frame.sent
             )
         }
-        guard !Task.isCancelled, push.memberships().contains(sender) else { throw PushError.invalid }
+        guard !Task.isCancelled, push.memberships().contains(currentSender),
+              push.localKey(for: currentSender)?.publicKey.rawRepresentation == local else { throw PushError.invalid }
         let committedURL = try await files.commit(frame, file: partial)
-        push.defaults.set(Array((seen + [frame.id.uuidString]).suffix(2048)), forKey: history)
-        let wasPending = InboxNotificationReconciler.shared.markPendingPeerMediaResolved(frame.id.uuidString)
+        push.markMediaSeen(frame.id.uuidString, route: channel.incoming)
         await CKContainer.flashpaper.loadInbox().value
         let unreadURLs: [URL] = if case let .completedFetching(urls) = Current.inboxURLsSubject.value {
             urls ?? []
         } else {
             []
         }
-        if !wasPending && UIApplication.shared.applicationState == .background {
-            let senderName = push.profile(for: sender)?.name
-            let isVideo = frame.type == 3 || frame.type == 4
-            let title: String = if let senderName, !senderName.isEmpty {
-                isVideo ? L10n.videoFrom(senderName) : L10n.photoFrom(senderName)
-            } else {
-                isVideo ? "New Video" : "New Photo"
-            }
-            await InboxNotificationReconciler.shared.postDeliveredTaps(
-                [DeliveredTapNotification(
-                    tapID: committedURL.lastPathComponent,
-                    title: title,
-                    groupID: frame.group.uuidString,
-                    groupName: sender.title
-                )],
-                totalUnreadInboxCount: unreadURLs.count
-            )
+        let senderName = push.profile(for: currentSender)?.name
+        let isVideo = frame.type == 3 || frame.type == 4
+        let title: String = if let senderName, !senderName.isEmpty {
+            isVideo ? L10n.videoFrom(senderName) : L10n.photoFrom(senderName)
         } else {
-            await InboxNotificationReconciler.shared.reconcile(unreadURLs: unreadURLs)
+            isVideo ? "New Video" : "New Photo"
         }
+        await InboxNotificationReconciler.shared.resolvePendingPeerMedia(
+            frame.id.uuidString,
+            deliveredTap: DeliveredTapNotification(
+                tapID: committedURL.lastPathComponent,
+                title: title,
+                groupID: frame.group.uuidString,
+                groupName: currentSender.title
+            ),
+            unreadURLs: unreadURLs,
+            postDeliveryAlert: UIApplication.shared.applicationState == .background
+        )
     }
 }
 

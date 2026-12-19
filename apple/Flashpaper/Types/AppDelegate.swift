@@ -138,6 +138,7 @@ extension AppDelegate: ViewBootstrappable {
             .sink { status in
                 guard case .offline = status else {
                     GroupInvitationInbox.shared.resumeAfterSignIn()
+                    PeerPush.shared.refresh()
                     return
                 }
                 UNUserNotificationCenter.current().add(UNNotificationRequest.noConnectivity)
