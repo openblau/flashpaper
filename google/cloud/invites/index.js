@@ -23,7 +23,7 @@ function page(group, admin) {
   const query = params.toString().replaceAll("+", "%20");
   const title = "Join " + (group || "a group") + " on Flashpaper";
   const byline = admin ? "Invited by " + admin + ". " : "";
-  const version = "5";
+  const version = "6";
   const file = (query ? "card.jpg?" + query + "&" : "invite-31.jpg?") + "v=" + version;
   const fields = {
     group, admin, title, version,
