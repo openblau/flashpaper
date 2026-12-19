@@ -26,6 +26,9 @@ import com.joeblau.flashpaper.core.pairing.PairingState
 import com.joeblau.flashpaper.core.pairing.PairingUiSnapshot
 import com.joeblau.flashpaper.core.pairing.PhonePairingState
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -865,6 +868,29 @@ class GroupsAndPairingUiTest {
     }
 
     @Test
+    fun sheetLeaveAndDeleteCompleteAfterSheetScopeCancellation() = runTest(testDispatcher) {
+        val memberGroup = sampleGroup(id = "g1", name = "Member", isOwned = false)
+        val ownedGroup = sampleGroup(id = "g2", name = "Owned", isOwned = true)
+        val gate = CompletableDeferred<Unit>()
+        val repo = FakeGroupRepository(initialGroups = listOf(memberGroup, ownedGroup), terminationGate = gate)
+
+        // The sheet's rememberCoroutineScope is cancelled when the sheet leaves composition mid-operation.
+        val sheetScope = CoroutineScope(coroutineContext + Job())
+        sheetScope.launch { leaveGroupFromSheet(repo, "g1") }
+        sheetScope.launch { deleteGroupFromSheet(repo, "g2") }
+        runCurrent()
+        assertEquals(1, repo.leaveAttempts)
+        assertEquals(1, repo.deleteAttempts)
+
+        sheetScope.cancel()
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf("g1"), repo.leftGroupIds)
+        assertEquals(listOf("g2"), repo.deletedGroupIds)
+    }
+
+    @Test
     fun leaveAndDeleteIgnoreRepeatSubmissionsWhileInFlight() = runTest(testDispatcher) {
         val group = sampleGroup(id = "g1", name = "Crew", isOwned = true)
         val deleteGate = CompletableDeferred<Unit>()
@@ -904,8 +930,10 @@ class GroupsAndPairingUiTest {
         val vm = MyGroupsViewModel(repo)
         advanceUntilIdle()
 
+        // Row 0 still shows g1 while the first save is in flight, so both taps target g1.
         vm.moveGroupDown(0)
         runCurrent()
+        assertEquals("g1", vm.uiState.value.orderedGroups[0].id)
         vm.moveGroupDown(0)
         runCurrent()
         assertEquals(1, repo.saveOrderAttempts)
@@ -915,7 +943,8 @@ class GroupsAndPairingUiTest {
 
         assertEquals(2, repo.saveOrderAttempts)
         assertEquals(listOf("g2", "g1", "g3"), repo.savedOrdersHistory[0])
-        assertEquals(listOf("g1", "g2", "g3"), repo.savedOrdersHistory[1])
+        assertEquals(listOf("g2", "g3", "g1"), repo.savedOrdersHistory[1])
+        assertEquals(listOf("g2", "g3", "g1"), vm.uiState.value.orderedGroups.map { it.id })
     }
 
     @Test

@@ -8,6 +8,7 @@ import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.model.WeatherArea
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -476,8 +477,33 @@ object FlashpaperMetadataCodec {
     fun encodeEmbeddedJson(payload: EmbeddedFlashMetadata): String =
         json.encodeToString(EmbeddedFlashMetadata.serializer(), payload)
 
-    fun decodeEmbeddedJson(rawJson: String): EmbeddedFlashMetadata? =
-        runCatching { json.decodeFromString(EmbeddedFlashMetadata.serializer(), rawJson) }.getOrNull()
+    /**
+     * Decodes the app envelope only when every value uses the JSON representation Apple's
+     * `Codable` decoder requires. kotlinx accepts quoted numerics such as `"37.7"` for `Double`
+     * fields, so numeric representations are validated on the tree before decoding; Apple
+     * rejects the whole envelope on a type mismatch, and so does this decoder.
+     */
+    fun decodeEmbeddedJson(rawJson: String): EmbeddedFlashMetadata? = runCatching {
+        val element = json.parseToJsonElement(rawJson) as? JsonObject ?: return null
+        if (!element.hasNumericRepresentation(EMBEDDED_NUMERIC_KEYS)) return null
+        when (val area = element["weatherArea"]) {
+            null, JsonNull -> Unit
+            is JsonObject -> if (!area.hasNumericRepresentation(WEATHER_AREA_NUMERIC_KEYS)) return null
+            else -> return null
+        }
+        json.decodeFromJsonElement(EmbeddedFlashMetadata.serializer(), element)
+    }.getOrNull()
+
+    private val EMBEDDED_NUMERIC_KEYS = listOf("capturedAtEpochMs", "latitude", "longitude")
+    private val WEATHER_AREA_NUMERIC_KEYS = listOf("latitudeCell", "longitudeCell")
+
+    private fun JsonObject.hasNumericRepresentation(keys: List<String>): Boolean = keys.all { key ->
+        when (val value = this[key]) {
+            null, JsonNull -> true
+            is JsonPrimitive -> !value.isString
+            else -> false
+        }
+    }
 
     fun encodeMetadataJson(metadata: PlaybackMetadata, includeMusic: Boolean = true): String =
         encodeEmbeddedJson(EmbeddedFlashMetadata.fromPlaybackMetadata(metadata, includeMusic = includeMusic))
@@ -833,10 +859,14 @@ object FlashpaperMetadataCodec {
             bytes.startsWith(EXIF_UNICODE_PREFIX) -> {
                 val content = bytes.copyOfRange(8, bytes.size)
                 when {
-                    content.size >= 2 && content[0] == 0xFE.toByte() && content[1] == 0xFF.toByte() ->
+                    content.size >= 2 && content[0] == 0xFE.toByte() && content[1] == 0xFF.toByte() -> {
+                        if (content.size % 2 != 0) return null
                         String(content, 2, content.size - 2, StandardCharsets.UTF_16BE)
-                    content.size >= 2 && content[0] == 0xFF.toByte() && content[1] == 0xFE.toByte() ->
+                    }
+                    content.size >= 2 && content[0] == 0xFF.toByte() && content[1] == 0xFE.toByte() -> {
+                        if (content.size % 2 != 0) return null
                         String(content, 2, content.size - 2, StandardCharsets.UTF_16LE)
+                    }
                     content.size >= 2 && content.size % 2 == 0 && content[0] == 0.toByte() && content[1] != 0.toByte() ->
                         String(content, StandardCharsets.UTF_16BE)
                     content.size >= 2 && content.size % 2 == 0 && content[0] != 0.toByte() && content[1] == 0.toByte() ->

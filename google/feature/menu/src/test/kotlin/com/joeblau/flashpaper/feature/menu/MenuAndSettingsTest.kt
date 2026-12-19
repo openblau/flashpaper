@@ -739,6 +739,64 @@ class MenuAndSettingsTest {
     }
 
     @Test
+    fun menuController_autoFlushRunsOnlyAfterSelectedPolicyIsPersisted() = runTest {
+        val persistedPolicy = MutableStateFlow(AutoFlushPolicy.ONE_WEEK)
+        val persistGate = CompletableDeferred<Unit>()
+        val messages = FakeMessageRepository(flushResult = Result.success(0))
+        val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
+            appPreferences = FakeAppPreferencesRepository(),
+            userRepository = FakeUserRepository(),
+            groupRepository = FakeGroupRepository(),
+            messageRepository = messages,
+            authRepository = FakeAuthRepository(),
+            initialAutoFlushPolicy = persistedPolicy.value,
+            autoFlushPolicyFlow = persistedPolicy,
+            onAutoFlushPolicyChanged = { policy ->
+                persistGate.await()
+                persistedPolicy.value = policy
+            },
+        )
+
+        val selection = launch { controller.selectAutoFlushPolicy(AutoFlushPolicy.ONE_YEAR) }
+        runCurrent()
+        // The flush reads the persisted window; running it now would use the replaced 1-week window.
+        assertEquals(AutoFlushPolicy.ONE_YEAR, controller.uiState.value.autoFlushPolicy)
+        assertTrue(messages.flushManualFlags.isEmpty())
+
+        persistGate.complete(Unit)
+        selection.join()
+        assertEquals(AutoFlushPolicy.ONE_YEAR, persistedPolicy.value)
+        assertEquals(listOf(false), messages.flushManualFlags)
+    }
+
+    @Test
+    fun menuController_autoFlushPolicyRollsBackWhenPersistFails() = runTest {
+        val persistedPolicy = MutableStateFlow(AutoFlushPolicy.ONE_WEEK)
+        val messages = FakeMessageRepository(flushResult = Result.success(0))
+        val haptics = RecordingHapticsEngine()
+        val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
+            appPreferences = FakeAppPreferencesRepository(),
+            userRepository = FakeUserRepository(),
+            groupRepository = FakeGroupRepository(),
+            messageRepository = messages,
+            authRepository = FakeAuthRepository(),
+            haptics = haptics,
+            initialAutoFlushPolicy = persistedPolicy.value,
+            autoFlushPolicyFlow = persistedPolicy,
+            onAutoFlushPolicyChanged = { throw IllegalStateException("Signed out") },
+        )
+
+        controller.selectAutoFlushPolicy(AutoFlushPolicy.ONE_YEAR)
+
+        assertEquals(AutoFlushPolicy.ONE_WEEK, controller.uiState.value.autoFlushPolicy)
+        assertTrue(messages.flushManualFlags.isEmpty())
+        assertEquals("Signed out", controller.uiState.value.alertMessage)
+        assertEquals(listOf(HapticCue.SELECTION, HapticCue.ERROR), haptics.playedCues)
+    }
+
+    @Test
     fun deleteAccountFlow_confirmedOperationCompletesAfterCallerCancellation() = runTest {
         val deletionGate = CompletableDeferred<Unit>()
         var completedDeletions = 0
