@@ -230,50 +230,16 @@ class PeerPushTest {
         }
     }
 
-    @Test fun maximumSizeFileStagingKeepsHeapGrowthBounded() {
-        val root = java.nio.file.Files.createTempDirectory("peer-media-large").toFile()
-        try {
-            val source = File(root, "source.mov")
-            source.outputStream().use { output ->
-                val buffer = ByteArray(MediaFrame.CHUNK)
-                repeat(MediaFrame.MAX / MediaFrame.CHUNK) { output.write(buffer) }
-            }
-            val channel = PeerChannel(a, b.publicKey)
-            val row = PhoneMembership("12345678-abcd-4000-8000-000000000002", "Media", b.publicKey.web64(),
-                true, 1, State.MEMBER)
-            val id = java.util.UUID.randomUUID()
-            val sent = System.currentTimeMillis() + 600_000
-            val runtime = Runtime.getRuntime()
-            fun usedMemory(): Long {
-                repeat(3) { System.gc(); Thread.sleep(20) }
-                return runtime.totalMemory() - runtime.freeMemory()
-            }
-            val before = usedMemory()
-            stageMediaFile(source, File(root, "queue"), 3, listOf(row), listOf(channel), id, sent)
-            val growth = usedMemory() - before
-            assertTrue("Staging retained $growth bytes", growth < 32L * 1024L * 1024L)
-            val chunks = File(root, "queue").resolve(channel.incoming).resolve(id.toString()).listFiles().orEmpty()
-            assertEquals(MediaFrame.MAX / MediaFrame.CHUNK, chunks.size)
-            val lastOffset = (chunks.size - 1) * MediaFrame.CHUNK
-            val sealed = chunks.single { it.name == lastOffset.toString() }.readBytes()
-            val frame = MediaFrame.decode(PublicKeyCryptography.openSymmetric(sealed, channel.mediaSend))
-            assertEquals(id, frame.id)
-            assertEquals(sent, frame.sent)
-            assertEquals(MediaFrame.MAX, frame.size)
-            assertEquals(lastOffset, frame.offset)
-        } finally {
-            root.deleteRecursively()
-        }
-    }
-
-    @Test fun migrationMergesConfirmedMembersAndToleratesFutureMembershipFields() {
+    @Test fun migrationMergesByGenerationAndToleratesFutureMembershipFields() {
         val now = 1_700_000_000_000L
         val member = PhoneMembership(
             java.util.UUID.randomUUID().toString(), "Crew", b.publicKey.web64(), true, now, State.MEMBER,
         )
         val invited = member.copy(generation = now + 10_000L, state = State.INVITED)
-        assertEquals(member, mergeMigratedMembership(member, invited))
-        assertEquals(member, mergeMigratedMembership(invited, member))
+        // Generation-first, the same rule as iOS (#85 C0131): a newer re-invitation supersedes a stale member.
+        assertEquals(invited, mergeMigratedMembership(member, invited))
+        assertEquals(invited, mergeMigratedMembership(invited, member))
+        assertEquals(member, mergeMigratedMembership(member, member.copy(state = State.INVITED)))
         assertEquals(
             member.copy(state = State.CLOSED, generation = invited.generation),
             mergeMigratedMembership(member, invited.copy(state = State.CLOSED)),

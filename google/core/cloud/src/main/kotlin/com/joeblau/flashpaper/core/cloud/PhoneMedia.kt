@@ -105,6 +105,28 @@ internal data class MediaFrame(
     }
 }
 
+/**
+ * Owner-side admission for member roster requests, matching PhoneMedia.swift: each group's request
+ * time must advance, and one session answers at most one snapshot (up to 128 KiB) per 5 s (#85 C0124).
+ */
+internal class RosterRequestGate(private val elapsedMs: () -> Long = { System.nanoTime() / 1_000_000 }) {
+    private val lastRequestSent = mutableMapOf<String, Long>()
+    private var lastAnswered: Long? = null
+
+    fun admit(frame: MediaFrame): Boolean {
+        if (!frame.isRosterRequest || frame.sent <= (lastRequestSent[frame.group] ?: 0L)) return false
+        val now = elapsedMs()
+        lastAnswered?.let { if (now - it < INTERVAL_MS) return false }
+        lastRequestSent[frame.group] = frame.sent
+        lastAnswered = now
+        return true
+    }
+
+    companion object {
+        const val INTERVAL_MS = 5_000L
+    }
+}
+
 internal typealias PeerMediaConnector = suspend (user: String, peer: String, channel: PeerChannel, idleShutdownMs: Long?) -> Unit
 
 internal class PhoneMedia(
@@ -223,10 +245,20 @@ internal class PhoneMedia(
         synchronized(this) {
             sessions.remove(route)?.cancel()
         }
-        scope.launch(Dispatchers.IO) {
-            connectionLocks.computeIfAbsent(route) { Mutex() }.withLock {
-                File(root, route).deleteRecursively()
-            }
+        withRouteLock(route) { File(root, route).deleteRecursively() }
+    }
+
+    /**
+     * Runs [block] while holding the route's connection lock so a live session never streams
+     * from a queue that is being rewritten or deleted (#85 C0121/C0129). Runs inline when the
+     * route is idle, otherwise after the cancelled session releases the lock.
+     */
+    private fun withRouteLock(route: String, block: () -> Unit) {
+        val lock = connectionLocks.computeIfAbsent(route) { Mutex() }
+        if (lock.tryLock()) {
+            try { block() } finally { lock.unlock() }
+        } else {
+            scope.launch(Dispatchers.IO) { lock.withLock { block() } }
         }
     }
 
@@ -257,15 +289,24 @@ internal class PhoneMedia(
 
     fun alreadyReceived(route: String, id: String): Boolean = id in readOrderedReceipts(route)
 
+    /** Unpair and legacy retirement share retireRoute's session cancellation and lock (#85 C0129). */
     internal fun retireChannel(channel: PeerChannel) {
-        File(root, channel.incoming).deleteRecursively()
-        history.edit().remove("ids.${channel.incoming}").remove(channel.incoming)
-            .remove("updated.${channel.incoming}").apply()
+        synchronized(history) {
+            history.edit().remove("ids.${channel.incoming}").remove(channel.incoming)
+                .remove("updated.${channel.incoming}").commit()
+        }
+        retireRoute(channel.incoming)
         refresh()
     }
 
     internal fun migrateChannel(old: PeerChannel, new: PeerChannel) {
         if (old.incoming == new.incoming) return
+        synchronized(this) { sessions.remove(old.incoming)?.cancel() }
+        withRouteLock(old.incoming) { migrateChannelLocked(old, new) }
+        refresh()
+    }
+
+    private fun migrateChannelLocked(old: PeerChannel, new: PeerChannel) {
         runCatching { migrateQueuedMedia(File(root, old.incoming), File(root, new.incoming), old, new) }
         synchronized(history) {
             val migrated = LinkedHashSet<String>()
@@ -280,16 +321,20 @@ internal class PhoneMedia(
             }
             change.remove("updated.${old.incoming}").commit()
         }
-        refresh()
     }
 
     internal fun pruneRouteMetadata(now: Long) {
         synchronized(history) {
             val changes = history.edit()
-            for (key in history.all.keys) {
-                if (key.startsWith("updated.") && history.getLong(key, 0L) < now - 2 * MediaFrame.DAY) {
+            val all = history.all
+            for ((key, value) in all) {
+                if (key.startsWith("updated.") && value is Long && value < now - 2 * MediaFrame.DAY) {
                     val route = key.removePrefix("updated.")
                     changes.remove(key).remove("ids.$route").remove(route)
+                } else if (key.startsWith("ids.") || value is Set<*>) {
+                    // Histories written before route stamps existed start their retention now (#85 C0141).
+                    val route = if (key.startsWith("ids.")) key.removePrefix("ids.") else key
+                    if ("updated.$route" !in all) changes.putLong("updated.$route", now)
                 }
             }
             changes.apply()
@@ -572,6 +617,7 @@ internal class PhoneMedia(
         }
         val profiles = mutableMapOf<Pair<String, Boolean>, Job>()
         val requestedProfiles = mutableMapOf<Pair<String, Boolean>, Long>()
+        val rosterGate = RosterRequestGate()
         fun stopProfiles() {
             profiles.values.forEach { it.cancel() }
             profiles.clear()
@@ -704,6 +750,7 @@ internal class PhoneMedia(
                         } else if (frame.isRosterRequest) {
                             if (!ready) continue
                             val owner = members().singleOrNull { it.peer == peer && frame.matches(it, true) } ?: continue
+                            if (!rosterGate.admit(frame)) continue
                             val payload = push.rosterSnapshot(user, owner) ?: continue
                             val response = MediaFrame(MediaFrame.ROSTER, frame.group, frame.generation, false,
                                 frame.id, System.currentTimeMillis(), payload.size)

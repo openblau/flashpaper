@@ -196,6 +196,9 @@ final class PeerPush: NSObject, MessagingDelegate {
     private let identityProvider: IdentityProvider?
     private let legacyIdentityProvider: IdentityProvider?
     let credentials: PeerCredentialStore
+    let mediaFiles: MediaFiles
+    /// The latest ordered queue/replay-history maintenance for migrated or retired routes.
+    private(set) var mediaMaintenance: Task<Void, Never>?
     private(set) var token: String?
     var hasAPNSToken = false
     private(set) var registration: Task<Void, Never>?
@@ -208,10 +211,12 @@ final class PeerPush: NSObject, MessagingDelegate {
         transport: Transport? = nil,
         identity: IdentityProvider? = nil,
         legacyIdentity: IdentityProvider? = nil,
-        token: String? = nil
+        token: String? = nil,
+        mediaFiles: MediaFiles = .shared
     ) {
         self.defaults = defaults
         self.credentials = credentials
+        self.mediaFiles = mediaFiles
         self.transport = transport
         identityProvider = identity
         legacyIdentityProvider = legacyIdentity
@@ -379,7 +384,75 @@ final class PeerPush: NSObject, MessagingDelegate {
             for name in lists.keys { lists[name] = lists[name]?.filter { $0 != peer } }
             defaults.set(lists, forKey: scope(key) + "lists")
         }
-        if let channel = try? PeerChannel(local: key, peer: peer) { PhoneMedia.shared.retireChannel(channel) }
+        if let channel = try? PeerChannel(local: key, peer: peer) { retireMediaRoute(channel) }
+    }
+
+    /// Re-encrypts a route's queued media for its successor and moves its replay history (#85 C0121/C0129).
+    @discardableResult
+    func migrateMediaRoute(from old: PeerChannel, to new: PeerChannel) -> Task<Void, Never> {
+        enqueueMediaMaintenance { push in
+            try? await push.mediaFiles.migrate(from: old, to: new)
+            push.migrateMediaSeen(from: old.incoming, to: new.incoming)
+        }
+    }
+
+    /// Deletes a retired route's queued media and replay history (#85 C0129).
+    @discardableResult
+    func retireMediaRoute(_ channel: PeerChannel) -> Task<Void, Never> {
+        enqueueMediaMaintenance { push in
+            await push.mediaFiles.retire(channel)
+            push.defaults.removeObject(forKey: "media.seen." + channel.incoming)
+            push.defaults.removeObject(forKey: "media.seen.updated." + channel.incoming)
+        }
+    }
+
+    private func enqueueMediaMaintenance(_ work: @escaping @MainActor (PeerPush) async -> Void) -> Task<Void, Never> {
+        let previous = mediaMaintenance
+        let task = Task { @MainActor in
+            await previous?.value
+            await work(self)
+            PhoneMedia.shared.refresh()
+        }
+        mediaMaintenance = task
+        return task
+    }
+
+    static let pendingRevokePrefix = "peer.revoke.pending."
+
+    /// Revokes a server registration after its local state is gone. A failure keeps the route and owner
+    /// credential in the protected credential store and `refresh()` retries it until the server TTL (#85 C0133).
+    func revokeRoute(_ route: String, owner: String) async {
+        let slot = Self.pendingRevokePrefix + route
+        do {
+            try await post(["action": "revoke", "route": route, "owner": owner])
+            removeCredential(for: slot)
+        } catch {
+            let previous = storedCredential(for: slot)
+            let first = previous?.count == 2 && previous?[0] == owner ? previous?[1] : nil
+            try? saveCredential([owner, first ?? String(Int64(Date().timeIntervalSince1970))], for: slot)
+        }
+    }
+
+    func retryPendingRevocations() async {
+        let live = Set(activeIdentities().flatMap { key in
+            deliveryPeers(key).compactMap { try? PeerChannel(local: key, peer: $0).incoming }
+        })
+        for slot in defaults.dictionaryRepresentation().keys where slot.hasPrefix(Self.pendingRevokePrefix) {
+            let route = String(slot.dropFirst(Self.pendingRevokePrefix.count))
+            // A route that is wanted again (re-paired) must never be revoked by a stale retry.
+            guard let stored = storedCredential(for: slot), stored.count == 2, !live.contains(route) else {
+                removeCredential(for: slot)
+                continue
+            }
+            do {
+                try await post(["action": "revoke", "route": route, "owner": stored[0]])
+                removeCredential(for: slot)
+            } catch is CancellationError {
+                return
+            } catch {
+                continue
+            }
+        }
     }
 
     /// Revokes any remaining legacy-key routes once the grace window ends.
@@ -390,7 +463,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         for peer in deliveryPeers(legacy) {
             if let channel = try? PeerChannel(local: legacy, peer: peer) {
                 if let token { defaults.removeObject(forKey: stamp(token, channel)) }
-                try? await post(["action": "revoke", "route": channel.incoming, "owner": channel.owner])
+                await revokeRoute(channel.incoming, owner: channel.owner)
             }
             removeRetiredContact(peer, key: legacy)
         }
@@ -398,37 +471,45 @@ final class PeerPush: NSObject, MessagingDelegate {
         for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
             if let stored = storedCredential(for: slot), stored.count >= 2 {
                 let route = String(slot.dropFirst(prefix.count))
-                try? await post(["action": "revoke", "route": route, "owner": stored[1]])
+                await revokeRoute(route, owner: stored[1])
             }
             removeCredential(for: slot)
         }
     }
 
     /// Stops live media sessions, revokes old routes and removes all pairings tied to the retired keys.
+    /// Cleanup is scoped to those identities: another account's identity keeps its contacts, queued
+    /// media and replay history (#85 C0122).
     func revokeAllForKeyReset(using identities: [Curve25519.KeyAgreement.PrivateKey]? = nil) async {
         PhoneMedia.shared.stop()
         registration?.cancel()
         registration = nil
         departureRetry?.cancel()
-        for slot in defaults.dictionaryRepresentation().keys where slot.hasPrefix("peer.rotate.ack.") {
-            defaults.removeObject(forKey: slot)
-        }
         for key in identities ?? activeIdentities() {
             saveDepartures([], key: key)
             let ownerPub = key.publicKey.rawRepresentation
             // Capture rows before contact retirement discards them, so every cached profile is removed.
             let retiredRows = rows(key)
+            var retiredPeers = Set(retiredRows.map(\.peer)).union(peers(key))
             for peer in deliveryPeers(key) {
+                retiredPeers.insert(peer)
                 guard let channel = try? PeerChannel(local: key, peer: peer) else { continue }
                 if let token { defaults.removeObject(forKey: stamp(token, channel)) }
-                try? await post(["action": "revoke", "route": channel.incoming, "owner": channel.owner])
+                await revokeRoute(channel.incoming, owner: channel.owner)
                 removeRetiredContact(peer, key: key)
+            }
+            for peer in retiredPeers {
+                defaults.removeObject(forKey: "peer.rotate.sent." + peer.pushBase64)
+                guard let channel = try? PeerChannel(local: key, peer: peer) else { continue }
+                retireMediaRoute(channel)
+                if let token { defaults.removeObject(forKey: stamp(token, channel)) }
+                defaults.removeObject(forKey: "peer.received." + Data(SHA256.hash(data: Data(channel.incoming.utf8))).pushBase64)
             }
             let invitePrefix = "peer.invite." + ownerPub.pushBase64 + "."
             for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(invitePrefix) {
                 if let stored = storedCredential(for: slot), stored.count >= 2 {
                     let route = String(slot.dropFirst(invitePrefix.count))
-                    try? await post(["action": "revoke", "route": route, "owner": stored[1]])
+                    await revokeRoute(route, owner: stored[1])
                 }
                 removeCredential(for: slot)
             }
@@ -439,17 +520,14 @@ final class PeerPush: NSObject, MessagingDelegate {
                 scope(key),
                 "pairedPhones." + ownerPub.base64EncodedString() + ".",
                 invitePrefix,
+                "peer.rotate.ack." + ownerPub.pushBase64 + ".",
             ]
             for slot in defaults.dictionaryRepresentation().keys where prefixes.contains(where: { slot.hasPrefix($0) }) {
                 defaults.removeObject(forKey: slot)
             }
             defaults.removeObject(forKey: "peer.groups." + ownerPub.pushBase64)
         }
-        PhoneMedia.shared.reset()
-        for slot in defaults.dictionaryRepresentation().keys where
-            slot.hasPrefix("peer.received.") || slot.hasPrefix("peer.registration.") || slot.hasPrefix("peer.rotate.sent.") {
-            defaults.removeObject(forKey: slot)
-        }
+        await mediaMaintenance?.value
         groupChanges.send()
     }
 
@@ -510,7 +588,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         saveDepartures(departures, key: localKey)
         if let oldChannel = try? PeerChannel(local: localKey, peer: oldPeer),
            let newChannel = try? PeerChannel(local: localKey, peer: newPeer) {
-            PhoneMedia.shared.migrateChannel(from: oldChannel, to: newChannel)
+            migrateMediaRoute(from: oldChannel, to: newChannel)
         }
     }
 
@@ -575,7 +653,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
         if let oldChannel = try? PeerChannel(local: legacyKey, peer: peer),
            let newChannel = try? PeerChannel(local: currentKey, peer: peer) {
-            PhoneMedia.shared.migrateChannel(from: oldChannel, to: newChannel)
+            migrateMediaRoute(from: oldChannel, to: newChannel)
         }
         defaults.removeObject(forKey: "peer.rotate.sent." + peer.pushBase64)
     }
@@ -645,8 +723,9 @@ final class PeerPush: NSObject, MessagingDelegate {
         groupChanges.send()
     }
 
-    func unpair(_ peer: Data) {
-        guard let key = localKey(for: peer), peers(key).contains(peer) else { return }
+    @discardableResult
+    func unpair(_ peer: Data) -> Task<Void, Never>? {
+        guard let key = localKey(for: peer), peers(key).contains(peer) else { return nil }
         registration?.cancel()
         departureRetry?.cancel()
         discardGroups(with: peer, key: key)
@@ -661,12 +740,12 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
         defaults.set(lists, forKey: scope(key) + "lists")
         groupChanges.send()
-        guard let channel = try? PeerChannel(local: key, peer: peer) else { return }
-        PhoneMedia.shared.retireChannel(channel)
+        guard let channel = try? PeerChannel(local: key, peer: peer) else { return nil }
+        let retired = retireMediaRoute(channel)
         if let token { defaults.removeObject(forKey: stamp(token, channel)) }
-        Task {
-            do { try await post(["action": "revoke", "route": channel.incoming, "owner": channel.owner]) }
-            catch { log.error("Unpaired locally. The remote registration will expire.") }
+        return Task {
+            await retired.value
+            await self.revokeRoute(channel.incoming, owner: channel.owner)
         }
     }
 
@@ -678,24 +757,39 @@ final class PeerPush: NSObject, MessagingDelegate {
         let keyStamp = stamp(token, channel)
         guard WallClock.isDue(defaults.double(forKey: keyStamp), now: Date().timeIntervalSince1970, interval: 86400) else { return }
         try await post(["action": "register", "token": token, "route": channel.incoming, "owner": channel.owner])
+        if defaults.object(forKey: Self.pendingRevokePrefix + channel.incoming) != nil {
+            removeCredential(for: Self.pendingRevokePrefix + channel.incoming)
+        }
         defaults.set(Date().timeIntervalSince1970, forKey: keyStamp)
         log.info("Peer push route registered")
     }
 
     private func savePendingHandoff(_ key: Curve25519.KeyAgreement.PrivateKey, oldPeer: Data, newPeer: Data, id: UUID) {
         let slot = "peer.rotate.ack." + key.publicKey.rawRepresentation.pushBase64 + "." + oldPeer.pushBase64
-        defaults.set([newPeer.pushBase64, id.uuidString], forKey: slot)
+        // The first-attempt time bounds retries to the replay window (#85 C0137).
+        defaults.set([newPeer.pushBase64, id.uuidString, String(Int64(Date().timeIntervalSince1970))], forKey: slot)
     }
 
-    private func completePendingHandoffs(token: String) async {
+    /// Matches Android's ACK_RETRY_WINDOW_MS.
+    static let ackRetryWindowSeconds: Int64 = 172_800
+
+    func completePendingHandoffs(token: String, now: Int64 = Int64(Date().timeIntervalSince1970)) async {
         for key in activeIdentities() {
             let prefix = "peer.rotate.ack." + key.publicKey.rawRepresentation.pushBase64 + "."
             for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
-                guard let parts = value as? [String], parts.count == 2,
+                guard let parts = value as? [String], parts.count == 2 || parts.count == 3,
                       let oldPeer = Data(pushBase64: String(slot.dropFirst(prefix.count))),
                       let newPeer = Data(pushBase64: parts[0]), let id = UUID(uuidString: parts[1]) else { continue }
+                let firstAttempt = parts.count == 3 ? Int64(parts[2]) ?? now : now
+                if parts.count == 2 { defaults.set(parts + [String(now)], forKey: slot) }
                 do {
                     let oldChannel = try PeerChannel(local: key, peer: oldPeer)
+                    if now - firstAttempt > Self.ackRetryWindowSeconds {
+                        // An unreachable new route must not be registered and posted to forever.
+                        defaults.removeObject(forKey: slot)
+                        await revokeRoute(oldChannel.incoming, owner: oldChannel.owner)
+                        continue
+                    }
                     if !deliveryPeers(key).contains(newPeer) {
                         try await post(["action": "revoke", "route": oldChannel.incoming, "owner": oldChannel.owner])
                         defaults.removeObject(forKey: slot)
@@ -750,10 +844,22 @@ final class PeerPush: NSObject, MessagingDelegate {
             } else if slot.hasPrefix("peer.rotate.sent."), let stamp = value as? NSNumber,
                       stamp.doubleValue < Double(now) - CKContainer.legacyKeyMaxGraceSeconds {
                 defaults.removeObject(forKey: slot)
+            } else if slot.hasPrefix("peer.rotate.ack."), let parts = value as? [String] {
+                // completePendingHandoffs revokes at the window; this backstops inactive identities.
+                if parts.count == 2 {
+                    defaults.set(parts + [String(now)], forKey: slot)
+                } else if parts.count != 3 || (Int64(parts[2]) ?? 0) < now - 2 * Self.ackRetryWindowSeconds {
+                    defaults.removeObject(forKey: slot)
+                }
+            } else if slot.hasPrefix(Self.pendingRevokePrefix) {
+                let stored = storedCredential(for: slot)
+                if stored?.count != 2 || (Int64(stored?[1] ?? "") ?? 0) < now - 31 * 86_400 {
+                    removeCredential(for: slot)
+                }
             } else if slot.hasPrefix("peer.invite."), !slot.hasPrefix("peer.invite.generation."),
                       let stored = storedCredential(for: slot), stored.count >= 2 {
                 let nowMS = now * 1000
-                if (try? PhoneGroupLink(stored[0], now: nowMS)) == nil {
+                if (try? PhoneGroupLink(stored[0], now: nowMS, ownerMinted: true)) == nil {
                     let route = String(slot.split(separator: ".").last ?? "")
                     removeCredential(for: slot)
                     Task { try? await self.post(["action": "revoke", "route": route, "owner": stored[1]]) }
@@ -771,6 +877,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         guard let token, let current = identity() else { return }
         let legacy = legacyIdentity()
         registration = Task {
+            await retryPendingRevocations()
             // 1. Register routes for all peers under the active key.
             for peer in deliveryPeers(current) {
                 guard !Task.isCancelled, self.token == token, identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }

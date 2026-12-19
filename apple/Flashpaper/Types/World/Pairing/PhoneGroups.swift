@@ -6,19 +6,33 @@ import Foundation
 
 nonisolated let phoneClockSkewSeconds: Int64 = 86_400
 
+/// Drops only Cc controls and bidi overrides/isolates. Cf joiners such as ZWJ stay, exactly like Kotlin's
+/// `isISOControl` filter, so titles round-trip byte-for-byte between platforms (#85 G1_089).
+nonisolated func isFilteredTitleScalar(_ scalar: Unicode.Scalar) -> Bool {
+    scalar.properties.generalCategory == .control || (0x202a...0x202e).contains(scalar.value)
+        || (0x2066...0x2069).contains(scalar.value)
+}
+
 nonisolated func normalizeGroupTitle(_ value: String?) -> String {
-    let filtered = (value ?? "").unicodeScalars.filter {
-        !CharacterSet.controlCharacters.contains($0) && !(0x202a...0x202e).contains($0.value)
-            && !(0x2066...0x2069).contains($0.value)
-    }
-    let name = String(filtered).trimmingCharacters(in: .whitespacesAndNewlines)
+    let filtered = (value ?? "").unicodeScalars.filter { !isFilteredTitleScalar($0) }
+    let name = String(String.UnicodeScalarView(filtered)).trimmingCharacters(in: .whitespacesAndNewlines)
     var prefix = name.utf8.prefix(110)
     while String(bytes: prefix, encoding: .utf8) == nil { prefix = prefix.dropLast() }
     let short = String(decoding: prefix, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     return short.isEmpty ? "Group" : short
 }
 
+/// Shared with Android mergeMembershipHistory (#85 C0131): the newer generation wins; at equal
+/// generations closed > member > joining > invited, and the later row wins a full tie.
 nonisolated func mergeMembershipHistory(_ rows: [PhoneMembership]) -> [PhoneMembership] {
+    func rank(_ state: PhoneMembership.State) -> Int {
+        switch state {
+        case .invited: 0
+        case .joining: 1
+        case .member: 2
+        case .closed: 3
+        }
+    }
     var merged = [PhoneMembership.ID: PhoneMembership]()
     var order = [PhoneMembership.ID]()
     for row in rows {
@@ -27,8 +41,7 @@ nonisolated func mergeMembershipHistory(_ rows: [PhoneMembership]) -> [PhoneMemb
             merged[row.id] = row
             continue
         }
-        if row.generation > old.generation || row.generation == old.generation &&
-            (row.state == .closed || old.state != .closed && row.state == .member) {
+        if row.generation > old.generation || row.generation == old.generation && rank(row.state) >= rank(old.state) {
             merged[row.id] = row
         }
     }
@@ -74,8 +87,14 @@ nonisolated struct FlashPreview: Codable, Equatable, Sendable {
     let sender: String
     let video: Bool
 
+    // Same reserved names as Android senderDisplayName, without ProfileName's 120-unit profile limit:
+    // a long sender is truncated to 109 bytes on both platforms (#85 G1_089).
+    private static let reserved: Set<String> = ["-", "flashpaper", "flashpaper user", "flashpaper member",
+                                                "ipad", "iphone", "android"]
+
     init(sender: String?, type: UInt8) {
-        self.sender = Self.truncated(ProfileName.sender(Self.filtered(sender)) ?? "")
+        let name = Self.filtered(sender)
+        self.sender = Self.truncated(Self.reserved.contains(name.lowercased()) ? "" : name)
         video = type == 3 || type == 4
     }
 
@@ -85,11 +104,8 @@ nonisolated struct FlashPreview: Codable, Equatable, Sendable {
     }
 
     private static func filtered(_ name: String?) -> String {
-        let filtered = (name ?? "").unicodeScalars.filter {
-            !CharacterSet.controlCharacters.contains($0) && !(0x202a...0x202e).contains($0.value)
-                && !(0x2066...0x2069).contains($0.value)
-        }
-        return String(filtered).trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = (name ?? "").unicodeScalars.filter { !isFilteredTitleScalar($0) }
+        return String(String.UnicodeScalarView(filtered)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func truncated(_ name: String) -> String {
@@ -143,16 +159,19 @@ nonisolated struct GroupSignal: Codable, Equatable {
             guard name.first == "P" || name.first == "V" else { throw PushError.invalid }
             preview = FlashPreview(sender: String(name.dropFirst()), type: name.first == "V" ? 3 : 1)
         } else if action == .invite || action == .update ?
-            name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name != normalizeGroupTitle(name) : !name.isEmpty {
+            name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : !name.isEmpty {
             throw PushError.invalid
         }
+        // Pre-#85 clients sent titles without control/bidi filtering or a re-trim after the 110-byte cut.
+        // Accept them and normalize on receive (#85 C0140); raw text is never stored.
+        let title = action == .invite || action == .update ? normalizeGroupTitle(name) : ""
         return try data.withUnsafeBytes { bytes in
             let sent = Int64(bigEndian: bytes.loadUnaligned(fromByteOffset: 5, as: Int64.self))
             let generation = Int64(bigEndian: bytes.loadUnaligned(fromByteOffset: 45, as: Int64.self))
             guard (now - 86400...now + phoneClockSkewSeconds).contains(sent), generation > 0
             else { throw PushError.invalid }
             return Self(action: action, group: UUID(uuid: bytes.loadUnaligned(fromByteOffset: 29, as: uuid_t.self)),
-                        generation: generation, title: action == .invite || action == .update ? name : "", sentAt: sent,
+                        generation: generation, title: title, sentAt: sent,
                         id: UUID(uuid: bytes.loadUnaligned(fromByteOffset: 13, as: uuid_t.self)), preview: preview)
         }
     }
@@ -209,7 +228,8 @@ nonisolated struct GroupEffect {
             row.state = .closed
             return Self(entry: row)
         case .update:
-            guard row.state == .member else { return nil }
+            // Pending invitations follow renames too, so a later confirm never restores a stale title (#85 C0125).
+            guard row.state == .member || row.state == .invited || row.state == .joining else { return nil }
             row.title = signal.title
             return Self(entry: row)
         case .sendMedia, .groupMedia:
@@ -359,13 +379,14 @@ extension PeerPush {
     }
 
     func syncGroupTitles(_ groups: [CKRecord]) {
-        let owned = Dictionary(uniqueKeysWithValues: groups.filter(\.isOwnedByCurrentUser).compactMap { record in
+        // Duplicate record names must never trap; the first owned record wins (#85 C0125).
+        let owned = Dictionary(groups.filter(\.isOwnedByCurrentUser).compactMap { record in
             UUID(uuidString: record.recordID.recordName).map { ($0, record) }
-        })
+        }, uniquingKeysWith: { first, _ in first })
         for key in activeIdentities() {
             var changed = [PhoneMembership]()
             let updated = rows(key).map { row -> PhoneMembership in
-                guard row.owned, row.state == .member, let group = owned[row.group] else { return row }
+                guard row.owned, row.state == .member || row.state == .invited, let group = owned[row.group] else { return row }
                 var next = row
                 next.title = normalizeGroupTitle(group[GroupKey.name] as? String)
                 if next != row { changed.append(next) }
@@ -388,7 +409,11 @@ extension PeerPush {
         if let old, old.state == .member { return old }
         let invite: PhoneMembership
         if let old, old.state == .invited, !old.expired(nowMS) {
-            invite = old
+            // A re-sent invitation always carries the current normalized title (#85 G1_088).
+            var refreshed = old
+            refreshed.title = normalizeGroupTitle(record[GroupKey.name] as? String)
+            if refreshed != old { put(refreshed, key: key) }
+            invite = refreshed
         } else {
             let title = normalizeGroupTitle(record[GroupKey.name] as? String)
             invite = PhoneMembership(group: group, title: title, peer: peer, owned: true,

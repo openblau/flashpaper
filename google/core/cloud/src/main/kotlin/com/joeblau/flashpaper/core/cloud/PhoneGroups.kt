@@ -2,6 +2,7 @@ package com.joeblau.flashpaper.core.cloud
 
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
+import com.joeblau.flashpaper.core.model.senderDisplayName
 import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.UUID
@@ -16,8 +17,9 @@ internal data class FlashPreview(val sender: String, val video: Boolean) {
 
     companion object {
         fun from(name: String?, type: Int): FlashPreview {
+            // Same filter and reserved names as FlashPreview in PhoneGroups.swift (#85 G1_089).
             val clean = name.orEmpty().filterNot { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }
-                .trim().takeIf { it != "-" && it != "Flashpaper" }.orEmpty()
+                .senderDisplayName().orEmpty()
             val bytes = clean.encodeToByteArray()
             var end = minOf(109, bytes.size)
             while (end < bytes.size && end > 0 && bytes[end].toInt() and 0xc0 == 0x80) end--
@@ -28,6 +30,7 @@ internal data class FlashPreview(val sender: String, val video: Boolean) {
 
 internal const val CLOCK_SKEW_SECONDS = 86_400L
 
+/** Filters only Cc controls and bidi overrides/isolates, keeping Cf joiners such as ZWJ; identical to iOS (#85 G1_089). */
 internal fun normalizeGroupTitle(value: String?): String {
     val clean = value.orEmpty().filterNot { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }.trim()
     val bytes = clean.encodeToByteArray()
@@ -37,9 +40,8 @@ internal fun normalizeGroupTitle(value: String?): String {
 }
 
 internal fun mergeMembershipHistory(rows: List<PhoneMembership>): List<PhoneMembership> {
-    // One merge rule for migrations, rejoins and multi-identity snapshots (#85 C0131, #94):
-    // a confirmed membership is not demoted by a stale invitation; otherwise the newer generation
-    // wins, and at equal generations CLOSED beats MEMBER.
+    // One merge rule for migrations, rejoins and multi-identity snapshots (#85 C0131, #94), shared
+    // with iOS: the newer generation wins; at equal generations CLOSED > MEMBER > JOINING > INVITED.
     val merged = LinkedHashMap<Triple<String, String, Boolean>, PhoneMembership>()
     for (row in rows) {
         merged.merge(Triple(row.group, row.peer, row.owned), row, ::mergeMigratedMembership)
@@ -103,8 +105,10 @@ internal data class GroupSignal(
                 return GroupSignal(action, group, generation, sentAt = sent, id = id, preview = FlashPreview.from(name.drop(1), type))
             }
             require(if (action == Action.INVITE || action == Action.UPDATE) name.isNotBlank() else name.isEmpty())
-            if (action == Action.INVITE || action == Action.UPDATE) require(name == normalizeGroupTitle(name))
-            return GroupSignal(action, group, generation, name, sent, id)
+            // Pre-#85 clients sent titles without control/bidi filtering or a re-trim after the
+            // 110-byte cut. Accept them and normalize on receive (#85 C0140); never store raw text.
+            val title = if (action == Action.INVITE || action == Action.UPDATE) normalizeGroupTitle(name) else name
+            return GroupSignal(action, group, generation, title, sent, id)
         }
     }
 }
@@ -162,7 +166,10 @@ internal fun applyGroupSignal(
             GroupEffect(row.copy(state = State.MEMBER), message = "confirmed your membership.")
         } else null
         GroupSignal.Action.LEAVE, GroupSignal.Action.REMOVE -> GroupEffect(row.copy(state = State.CLOSED))
-        GroupSignal.Action.UPDATE -> if (row.state == State.MEMBER) GroupEffect(row.copy(title = signal.title)) else null
+        // A pending invitation also follows renames so a later CONFIRM never restores a stale title (#85 C0125).
+        GroupSignal.Action.UPDATE -> if (row.state in setOf(State.MEMBER, State.INVITED, State.JOINING)) {
+            GroupEffect(row.copy(title = signal.title))
+        } else null
         GroupSignal.Action.SEND_MEDIA, GroupSignal.Action.GROUP_MEDIA ->
             if (row.state == State.MEMBER) {
                 val message = when (signal.preview?.video) {

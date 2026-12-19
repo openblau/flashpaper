@@ -773,22 +773,36 @@ class CryptoAndVideoEnvelopeTest {
     fun videoEnvelopeMaximumSizeDurableOpenKeepsHeapGrowthBounded() {
         val sender = pki.generateSigningKeyPair()
         val alice = pki.generateAgreementKeyPair()
-        val movie = ByteArray(VideoEnvelopeCodec.MAX_VIDEO_BYTES) { (it * 31).toByte() }
-        val expectedDigest = java.security.MessageDigest.getInstance("SHA-256").digest(movie)
-        val envelope = VideoEnvelopeCodec.seal(movie, mapOf("alice" to alice.publicKey), sender.privateKey, "group-large")
+        var movie: ByteArray? = ByteArray(VideoEnvelopeCodec.MAX_VIDEO_BYTES) { (it * 31).toByte() }
+        val expectedDigest = java.security.MessageDigest.getInstance("SHA-256").digest(movie!!)
+        val envelope = VideoEnvelopeCodec.seal(movie!!, mapOf("alice" to alice.publicKey), sender.privateKey, "group-large")
+        movie = null
         val destination = tempFolder.newFolder("large-inbox").resolve("movie.mp4")
-        val runtime = Runtime.getRuntime()
-        fun usedMemory(): Long {
-            repeat(3) { System.gc(); Thread.sleep(20) }
-            return runtime.totalMemory() - runtime.freeMemory()
-        }
 
-        val before = usedMemory()
-        val opened = VideoEnvelopeCodec.openToFile(envelope, "alice", alice.privateKey, destination, sender.publicKey)
-        val growth = usedMemory() - before
-        assertTrue("Durable open retained $growth bytes", growth < 32L * 1024L * 1024L)
+        // Sample the live heap after stop-the-world GCs throughout the call (#85 G1_099/C0139): this is
+        // the peak working set, so a transient full-plaintext buffer fails even if freed before return.
+        val runtime = Runtime.getRuntime()
+        fun live(): Long { System.gc(); return runtime.totalMemory() - runtime.freeMemory() }
+        repeat(3) { live() }
+        val baseline = live()
+        val peak = java.util.concurrent.atomic.AtomicLong(baseline)
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val sampler = Thread {
+            while (running.get()) {
+                peak.accumulateAndGet(live(), ::maxOf)
+                Thread.sleep(5)
+            }
+        }.apply { isDaemon = true; start() }
+        val opened = try {
+            VideoEnvelopeCodec.openToFile(envelope, "alice", alice.privateKey, destination, sender.publicKey)
+        } finally {
+            running.set(false)
+            sampler.join()
+        }
+        val growth = peak.get() - baseline
+        assertTrue("Durable open peaked $growth bytes above baseline", growth < 16L * 1024L * 1024L)
         assertTrue(VideoEnvelopeCodec.isValidReceiptId(opened.receiptId))
-        assertEquals(movie.size, destination.length().toInt())
+        assertEquals(VideoEnvelopeCodec.MAX_VIDEO_BYTES, destination.length().toInt())
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         destination.inputStream().use { input ->
             val buffer = ByteArray(128 * 1024)
@@ -799,6 +813,29 @@ class CryptoAndVideoEnvelopeTest {
             }
         }
         assertArrayEquals(expectedDigest, digest.digest())
+    }
+
+    @Test
+    fun videoCiphertextAboveTheSixtyFourMebibyteLimitIsRejectedBeforeDecryption() {
+        val sender = pki.generateSigningKeyPair()
+        val alice = pki.generateAgreementKeyPair()
+        val sealed = VideoEnvelopeCodec.seal(byteArrayOf(1, 2, 3), mapOf("alice" to alice.publicKey), sender.privateKey)
+        val limit = VideoEnvelopeCodec.MAX_VIDEO_BYTES + PublicKeyCryptography.SEALED_BOX_OVERHEAD_BYTES
+        val oversized = sealed.copy(ciphertext = ByteArray(limit + 1))
+        val destination = tempFolder.newFolder("oversized").resolve("movie.mp4")
+        for (attempt in listOf<() -> Unit>(
+            { VideoEnvelopeCodec.open(oversized, "alice", alice.privateKey, sender.publicKey) },
+            { VideoEnvelopeCodec.openToFile(oversized, "alice", alice.privateKey, destination, sender.publicKey) },
+        )) {
+            try {
+                attempt()
+                fail("Oversized ciphertext must be rejected")
+            } catch (error: DecryptionException.InvalidCiphertext) {
+                assertTrue(error.message.orEmpty().contains("64 MiB"))
+            }
+        }
+        assertFalse(destination.exists())
+        assertEquals(VideoEnvelopeCodec.MAX_VIDEO_BYTES + 28, limit)
     }
 
     @Test

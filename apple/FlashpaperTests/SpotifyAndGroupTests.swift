@@ -1088,17 +1088,6 @@ struct ProximityPairingTests {
         }
     }
 
-    private func memoryHighWater() -> UInt64 {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
-        let status = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
-            }
-        }
-        return status == KERN_SUCCESS ? info.resident_size_max : 0
-    }
-
     @Test("Maximum-size file staging stays within a bounded memory budget")
     func maximumMediaStagingMemory() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1119,10 +1108,12 @@ struct ProximityPairingTests {
                                   owned: true, generation: 1, state: .member)
         let files = MediaFiles(root: root.appendingPathComponent("queue"))
         let id = UUID(), sent = MediaFrame.now + 600_000
-        let before = memoryHighWater()
-        try await files.stage(file: source, type: 3, targets: [row], channels: [channel], id: id, sent: sent)
-        let peakGrowth = memoryHighWater() - before
-        #expect(peakGrowth < 320 * 1024 * 1024, "Peak growth was \(peakGrowth) bytes")
+        // Peak phys_footprint sampled only around the production staging call (#85 C0138), far below
+        // the 64 MiB payload, so a whole-file read or unbounded autoreleased chunks fail.
+        let peakGrowth = try await PeakFootprintSampler.measure {
+            try await files.stage(file: source, type: 3, targets: [row], channels: [channel], id: id, sent: sent)
+        }
+        #expect(peakGrowth < 32 * 1024 * 1024, "Peak footprint growth was \(peakGrowth) bytes")
         let directory = root.appendingPathComponent("queue").appendingPathComponent(channel.incoming)
             .appendingPathComponent(id.uuidString)
         let chunks = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -1448,5 +1439,89 @@ struct ServerMessageFlushTests {
             AutoFlushPolicy.setCurrent(policy, defaults: defaults)
             #expect(AutoFlushPolicy.current(defaults: defaults) == policy)
         }
+    }
+}
+
+/// Samples the process phys_footprint on a background thread and reports the peak above the value at
+/// creation. Unlike resident_size_max, it measures only the window around the call under test.
+nonisolated final class PeakFootprintSampler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = true
+    private var peak: UInt64
+    private let baseline: UInt64
+    private let finished = DispatchSemaphore(value: 0)
+
+    static func footprint() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return status == KERN_SUCCESS ? info.phys_footprint : 0
+    }
+
+    /// Memory-budget tests take turns so one test's large buffers never count against another's window.
+    static func measure(_ body: () async throws -> Void) async rethrows -> UInt64 {
+        await MemoryBudgetGate.shared.acquire()
+        let sampler = PeakFootprintSampler()
+        do {
+            try await body()
+        } catch {
+            _ = sampler.stop()
+            await MemoryBudgetGate.shared.release()
+            throw error
+        }
+        let peak = sampler.stop()
+        await MemoryBudgetGate.shared.release()
+        return peak
+    }
+
+    init() {
+        baseline = Self.footprint()
+        peak = baseline
+        let thread = Thread { [self] in
+            while self.sample() { usleep(500) }
+            self.finished.signal()
+        }
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    private func sample() -> Bool {
+        let value = Self.footprint()
+        lock.lock()
+        defer { lock.unlock() }
+        peak = max(peak, value)
+        return running
+    }
+
+    func stop() -> UInt64 {
+        _ = sample()
+        lock.lock()
+        running = false
+        lock.unlock()
+        finished.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        return peak > baseline ? peak - baseline : 0
+    }
+}
+
+actor MemoryBudgetGate {
+    static let shared = MemoryBudgetGate()
+    private var busy = false
+    private var waiters = [CheckedContinuation<Void, Never>]()
+
+    func acquire() async {
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        busy = true
+    }
+
+    func release() {
+        if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
     }
 }

@@ -34,19 +34,8 @@ struct VideoEnvelopeTests {
         return copy
     }
 
-    private func memoryHighWater() -> UInt64 {
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
-        let status = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
-            }
-        }
-        return status == KERN_SUCCESS ? info.resident_size_max : 0
-    }
-
     @Test("A maximum-size movie has bounded peak memory and exact receipt identifiers")
-    func maximumMovieMemoryAndReceiptFormat() throws {
+    func maximumMovieMemoryAndReceiptFormat() async throws {
         let maximum = Data(count: VideoEnvelope.maximumMovieBytes)
         let record = try VideoEnvelope.seal(maximum, in: group, recipients: ["alice": alice.publicKey],
                                             signedBy: sender, notification: "Large")
@@ -57,16 +46,42 @@ struct VideoEnvelopeTests {
             try? FileManager.default.removeItem(at: output)
         }
         let envelope = try VideoEnvelope(record, expectedSigner: sender.publicKey)
-        let before = memoryHighWater()
-        let (receipt, written) = try envelope.receive(for: "alice", using: alice, processed: [], destination: output)
-        let peakGrowth = memoryHighWater() - before
-        #expect(peakGrowth < 320 * 1024 * 1024)
+        // Peak phys_footprint around receive only (#85 G1_099). The ciphertext is file-mapped, but CryptoKit's
+        // one-shot ChaChaPoly (the wire format is a single sealed box; there is no streaming API) copies the box
+        // and returns the whole plaintext, so iOS holds two 64 MiB buffers while decrypting. This is the accepted
+        // asymmetry with Android's streaming open; the bound fails on any further full-size copy.
+        var opened: (CKRecord, URL?)?
+        let peakGrowth = try await PeakFootprintSampler.measure {
+            opened = try envelope.receive(for: "alice", using: alice, processed: [], destination: output)
+        }
+        let (receipt, written) = try #require(opened)
+        #expect(peakGrowth < 2 * UInt64(VideoEnvelope.maximumMovieBytes) + 24 * 1024 * 1024,
+                "Peak footprint growth was \(peakGrowth) bytes")
         #expect(written == output)
         #expect(try output.resourceValues(forKeys: [.fileSizeKey]).fileSize == maximum.count)
         #expect(VideoEnvelope.isValidReceiptName(receipt.recordID.recordName))
         #expect(VideoEnvelope.isValidReceiptName(receipt.recordID.recordName.lowercased()))
         #expect(!VideoEnvelope.isValidReceiptName("receipt-not-a-uuid"))
         #expect(!VideoEnvelope.isValidReceiptName(receipt.recordID.recordName + "0"))
+    }
+
+    @Test("Ciphertext above 64 MiB plus the AEAD overhead is rejected before it is read")
+    func oversizedCiphertextIsRejected() throws {
+        let record = try seal()
+        let ciphertext = try asset(record)
+        let output = URL.randomURL
+        defer {
+            try? FileManager.default.removeItem(at: ciphertext)
+            try? FileManager.default.removeItem(at: output)
+        }
+        let envelope = try VideoEnvelope(record, expectedSigner: sender.publicKey)
+        let handle = try FileHandle(forWritingTo: ciphertext)
+        try handle.truncate(atOffset: UInt64(VideoEnvelope.maximumMovieBytes + 29))
+        try handle.close()
+        #expect(throws: PublicKeyCryptography.DecryptionErrors.invalidCiphertext) {
+            _ = try envelope.receive(for: "alice", using: alice, processed: [], destination: output)
+        }
+        #expect(!FileManager.default.fileExists(atPath: output.path))
     }
 
     @Test("One video asset opens for each intended recipient, with no access for an unrelated key")
