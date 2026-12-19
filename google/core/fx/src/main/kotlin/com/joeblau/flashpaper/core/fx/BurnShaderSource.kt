@@ -874,7 +874,7 @@ object BurnChoreography {
     const val LAUNCH_INTERACTION_HANDOFF_SEC: Float = 0.86f
     const val LAUNCH_INTERACTION_HANDOFF_MS: Long = 860L
 
-    /** Hard wall-clock deadline (`1.65s`) bounding cold GPU startup + full burn reveal. */
+    /** Active-time deadline (`1.65s`) bounding foreground cold GPU startup + full burn reveal. */
     const val LAUNCH_SAFETY_DEADLINE_MS: Long = 1_650L
 
     /** Launch audio fades linearly over the final `60ms` before camera microphone restoration. */

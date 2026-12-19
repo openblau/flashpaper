@@ -1,15 +1,18 @@
 package com.joeblau.flashpaper.core.fx
 
+import android.opengl.GLES30
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -112,6 +115,15 @@ class BurnFxAndAudioTest {
         assertTrue(BurnShaderSource.EMBER_FRAGMENT_GLSL.contains("exp(-r2 * 10.0) * 0.48"))
     }
 
+    @Test
+    fun runtimeShaderCreationFailureSelectsFallbackResource() {
+        val fallback = renderResourceOrNull<String> {
+            throw IllegalArgumentException("synthetic shader compilation failure")
+        }
+        assertNull(fallback)
+        assertEquals("shader", renderResourceOrNull { "shader" })
+    }
+
     // -------------------------------------------------------------------------
     // 2. Choreography Timing, Reduce Motion, and Drawable Resolution Caps
     // -------------------------------------------------------------------------
@@ -183,6 +195,91 @@ class BurnFxAndAudioTest {
         val (sw, sh) = BurnChoreography.scaledDrawableSize(720, 1280, BurnChoreography.LAUNCH_MAX_DRAWABLE_EDGE_PX)
         assertEquals(720, sw)
         assertEquals(1280, sh)
+    }
+
+    @Test
+    fun glCapabilityUploadSizingAndTeardownRecoverCleanly() {
+        assertFalse(isGlEs3VersionSupported(0))
+        assertFalse(isGlEs3VersionSupported(0x0002_0000))
+        assertTrue(isGlEs3VersionSupported(0x0003_0000))
+        assertTrue(isGlEs3VersionSupported(0x0003_0001))
+
+        assertTrue(isTextureUploadSuccessful(7, GLES30.GL_NO_ERROR))
+        assertFalse(isTextureUploadSuccessful(0, GLES30.GL_NO_ERROR))
+        assertFalse(isTextureUploadSuccessful(7, GLES30.GL_INVALID_OPERATION))
+
+        val sizingActions = mutableListOf<String>()
+        val setFixed: (Int, Int) -> Unit = { width, height ->
+            sizingActions += "fixed:$width:$height"
+        }
+        val setFromLayout = { sizingActions += "layout" }
+        applyGlDrawableSize(1440, 3120, 1800, setFixed, setFromLayout)
+        applyGlDrawableSize(720, 1280, 1800, setFixed, setFromLayout)
+        applyGlDrawableSize(0, 1280, 1800, setFixed, setFromLayout)
+        assertEquals(listOf("fixed:831:1800", "layout", "layout"), sizingActions)
+
+        val teardownActions = mutableListOf<String>()
+        var queuedRelease: (() -> Unit)? = null
+        teardownGlRenderer(
+            resume = { teardownActions += "resume" },
+            queueEvent = { event ->
+                teardownActions += "queue"
+                queuedRelease = event
+            },
+            release = { teardownActions += "release" },
+            post = { action ->
+                teardownActions += "post"
+                action()
+            },
+            pause = { teardownActions += "pause" },
+        )
+        assertEquals(listOf("resume", "queue"), teardownActions)
+        queuedRelease?.invoke()
+        assertEquals(listOf("resume", "queue", "release", "post", "pause"), teardownActions)
+    }
+
+    @Test
+    fun launchEffectClockExcludesBackgroundTimeAcrossRepeatedPauses() {
+        val second = 1_000_000_000L
+        val clock = LaunchEffectClock()
+        clock.start(second)
+        clock.start(second + second / 10)
+        assertEquals(0.25f, clock.elapsedSeconds(second + second / 4), 1e-5f)
+        clock.pause()
+        clock.pause()
+        assertEquals(0.25f, clock.elapsedSeconds(second * 8), 1e-5f)
+
+        clock.resume()
+        clock.resume()
+        assertEquals(0.25f, clock.elapsedSeconds(second * 2), 1e-5f)
+        assertEquals(0.50f, clock.elapsedSeconds(second * 2 + second / 4), 1e-5f)
+        clock.pause()
+        clock.resume()
+        assertEquals(0.50f, clock.elapsedSeconds(second * 4), 1e-5f)
+    }
+
+    @Test
+    fun launchAndCardEmbersShareTheirShaderTimeDomains() {
+        for (progress in listOf(0f, 0.2f, 0.5f, 0.9f, 1f)) {
+            val burnTime = progress * BurnChoreography.LAUNCH_DURATION_SEC
+            assertEquals(progress, BurnChoreography.progressForElapsed(burnTime), 1e-5f)
+            assertEquals(
+                burnTime,
+                BurnChoreography.progressForElapsed(burnTime) * BurnChoreography.LAUNCH_DURATION_SEC,
+                1e-5f,
+            )
+        }
+        for (elapsed in listOf(0f, 0.1f, 0.26f, 0.52f)) {
+            val progress = BurnChoreography.progressForElapsed(
+                elapsed,
+                BurnChoreography.CARD_DISSOLVE_DURATION_SEC,
+            )
+            assertEquals(
+                progress * BurnChoreography.LAUNCH_DURATION_SEC,
+                BurnChoreography.cardShaderTime(elapsed),
+                1e-5f,
+            )
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -360,6 +457,23 @@ class BurnFxAndAudioTest {
         }
     }
 
+    @Test
+    fun radialLutInterpolatesOutermostCrossingWithNonMonotonicIgnition() {
+        val fraction = survivingRadialFraction(
+            centerIgnition = 0.9f,
+            ignitionSamples = floatArrayOf(-10f, 0.4f, 0.2f, 0.8f, 0.1f),
+            burnTimeSec = 0.5f,
+            offset = 1,
+            sampleCount = 4,
+        )
+        val expected = (3f + (0.8f - 0.5f) / (0.8f - 0.1f)) / 4f
+        assertEquals(expected, fraction, 1e-5f)
+        assertTrue(fraction > 0.75f)
+
+        assertEquals(1f, survivingRadialFraction(0.9f, floatArrayOf(0.6f), 0.5f), 1e-5f)
+        assertEquals(0f, survivingRadialFraction(0.4f, floatArrayOf(0.8f), 0.5f), 1e-5f)
+    }
+
     // -------------------------------------------------------------------------
     // 5. Hardware-Timed Burn Haptics (FlashpaperFeedback parity)
     // -------------------------------------------------------------------------
@@ -521,6 +635,95 @@ class BurnFxAndAudioTest {
             threw = true
         }
         assertTrue("Expected IllegalArgumentException for malformed WAV", threw)
+    }
+
+    @Test
+    fun wavParserRejectsTruncatedChunksAndPartialFrames() {
+        val mono = WavPcmMixer.encodeWavPcm16(ShortArray(16) { it.toShort() }, channels = 1)
+        assertThrows(IllegalArgumentException::class.java) {
+            WavPcmMixer.parseWav(mono.copyOf(mono.size - 2))
+        }
+
+        val oversizedChunk = insertExtraChunkBeforeData(mono, "JUNK", byteArrayOf(1))
+        ByteBuffer.wrap(oversizedChunk).order(ByteOrder.LITTLE_ENDIAN).putInt(40, Int.MAX_VALUE)
+        assertThrows(IllegalArgumentException::class.java) {
+            WavPcmMixer.parseWav(oversizedChunk)
+        }
+
+        val stereo = WavPcmMixer.encodeWavPcm16(ShortArray(4), channels = 2)
+        val partialStereoFrame = stereo.copyOf(50)
+        ByteBuffer.wrap(partialStereoFrame).order(ByteOrder.LITTLE_ENDIAN).putInt(40, 6)
+        assertThrows(IllegalArgumentException::class.java) {
+            WavPcmMixer.parseWav(partialStereoFrame)
+        }
+    }
+
+    @Test
+    fun mixingValidatesRatesChannelLayoutsAndStereoDrainMarker() {
+        assertThrows(IllegalArgumentException::class.java) {
+            WavPcmMixer.mixStemsToStereoPcm16(emptyList(), outputFrames = 1, sampleRate = 0)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            WavPcmMixer.mixSpatialBurnStems(emptyMap(), sampleRate = -1)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            WavPcmMixer.encodeWavPcm16(ShortArray(3), channels = 2)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            WavPcmMixer.stereoWavToPcm16(
+                WavData(
+                    sampleRate = 44_100,
+                    channels = 2,
+                    bitsPerSample = 16,
+                    samples = FloatArray(3),
+                ),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            WavPcmMixer.stereoWavToPcm16(
+                WavData(
+                    sampleRate = 44_100,
+                    channels = 3,
+                    bitsPerSample = 16,
+                    samples = FloatArray(3),
+                ),
+            )
+        }
+
+        assertEquals(2, WavPcmMixer.playbackMarkerFrame(4))
+        assertEquals(0, WavPcmMixer.playbackMarkerFrame(3))
+        assertEquals(0, WavPcmMixer.playbackMarkerFrame(0))
+    }
+
+    @Test
+    fun launchAudioCacheInvalidatesSourceRevisionsAndRejectsInvalidStereoLayouts() {
+        val revision = LaunchAudioSourceRevision(versionCode = 20L, updatedAtMs = 123_456L)
+        val pcm = shortArrayOf(1, -1, 2, -2)
+        val encoded = LaunchAudioCache.encode(
+            CachedLaunchMix(
+                pcm = pcm,
+                sampleRate = 44_100,
+                isSpatialMix = true,
+                sourceRevision = revision,
+            ),
+        )
+        val decoded = requireNotNull(LaunchAudioCache.decode(encoded, revision))
+        assertArrayEquals(pcm, decoded.pcm)
+        assertEquals(44_100, decoded.sampleRate)
+        assertTrue(decoded.isSpatialMix)
+        assertEquals(revision, decoded.sourceRevision)
+
+        assertNull(LaunchAudioCache.decode(encoded, revision.copy(versionCode = 21L)))
+        assertNull(LaunchAudioCache.decode(encoded, revision.copy(updatedAtMs = 123_457L)))
+        assertNull(LaunchAudioCache.decode(encoded + byteArrayOf(0), revision))
+
+        val oddSampleCount = encoded.copyOf(encoded.size - 2)
+        ByteBuffer.wrap(oddSampleCount).order(ByteOrder.LITTLE_ENDIAN).putInt(16, 3)
+        assertNull(LaunchAudioCache.decode(oddSampleCount, revision))
+
+        val invalidRate = encoded.copyOf()
+        ByteBuffer.wrap(invalidRate).order(ByteOrder.LITTLE_ENDIAN).putInt(8, 0)
+        assertNull(LaunchAudioCache.decode(invalidRate, revision))
     }
 
     @Test
@@ -689,6 +892,47 @@ class BurnFxAndAudioTest {
             sound.finish()
             assertEquals(1, handoffs)
         }
+    }
+
+    @Test
+    fun launchAudioEnginesTransferOwnershipAndFinishThePreviousEngine() {
+        val first = FlashpaperLaunchAudioEngine(context = null)
+        var firstCompletions = 0
+        first.onFinish = { firstCompletions += 1 }
+
+        val second = FlashpaperLaunchAudioEngine(context = null)
+        assertSame(second, FlashpaperLaunchAudioEngine.current)
+        assertEquals(1, firstCompletions)
+
+        first.finish()
+        assertSame(second, FlashpaperLaunchAudioEngine.current)
+        assertEquals(1, firstCompletions)
+
+        var secondCompletions = 0
+        second.onFinish = { secondCompletions += 1 }
+        second.finish()
+        assertEquals(1, secondCompletions)
+        assertNull(FlashpaperLaunchAudioEngine.current)
+    }
+
+    @Test
+    fun launchAudioPauseResumeIsIdempotentAndPreservesCompletion() {
+        val sound = FlashpaperLaunchAudioEngine(context = null)
+        var completions = 0
+        sound.onFinish = { completions += 1 }
+
+        sound.pause()
+        sound.pause()
+        assertTrue(sound.isPaused)
+        sound.update(timeUntilInteractionSec = 0f)
+        assertEquals(0, completions)
+
+        sound.resume()
+        sound.resume()
+        assertFalse(sound.isPaused)
+        sound.update(timeUntilInteractionSec = 0f)
+        assertEquals(1, completions)
+        assertNull(FlashpaperLaunchAudioEngine.current)
     }
 
     // -------------------------------------------------------------------------

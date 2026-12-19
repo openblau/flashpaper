@@ -53,7 +53,6 @@ import com.joeblau.flashpaper.core.model.HapticsEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.atan2
@@ -94,6 +93,52 @@ internal suspend fun loadAssetBitmap(context: Context, assetPath: String): Bitma
         }.getOrNull()
     }
 
+internal fun <T> renderResourceOrNull(factory: () -> T): T? = runCatching(factory).getOrNull()
+
+internal class LaunchEffectClock {
+    private var accumulatedNanos = 0L
+    private var runningSinceNanos: Long? = null
+    private var lastFrameNanos: Long? = null
+    private var started = false
+    private var paused = false
+
+    fun start(nowNanos: Long) {
+        if (started) return
+        started = true
+        lastFrameNanos = nowNanos
+        if (!paused) runningSinceNanos = nowNanos
+    }
+
+    fun pause() {
+        if (paused) return
+        val runningSince = runningSinceNanos
+        if (runningSince != null) {
+            val lastFrame = lastFrameNanos ?: runningSince
+            accumulatedNanos += (lastFrame - runningSince).coerceAtLeast(0L)
+            runningSinceNanos = null
+        }
+        paused = true
+    }
+
+    fun resume() {
+        paused = false
+    }
+
+    fun elapsedSeconds(nowNanos: Long): Float {
+        if (!paused) {
+            lastFrameNanos = nowNanos
+            if (started && runningSinceNanos == null) runningSinceNanos = nowNanos
+        }
+        val runningSince = runningSinceNanos
+        val activeNanos = if (runningSince != null) {
+            accumulatedNanos + (nowNanos - runningSince).coerceAtLeast(0L)
+        } else {
+            accumulatedNanos
+        }
+        return activeNanos / 1_000_000_000f
+    }
+}
+
 private val IvoryFallbackBg = Color(0xFFF7F4EE)
 private val CharcoalFallbackBg = Color(0xFF121212)
 private val LaunchOuterFlameColor = Color(0xFFFF4D08)
@@ -111,7 +156,7 @@ private val LaunchInnerFlameColor = Color(0xFFFFE57F)
  *   `burnTimeSec` exclusively in the Draw phase (zero per-frame recompositions).
  * - Triggers hardware-timed `780ms` burn haptics at `0.07s`, hands off touch interaction at `0.86s`
  *   (with `60ms` audio fade-out if the camera mic is waiting), supports tap-to-skip, enforces a
- *   `1.65s` wall-clock safety deadline, and degrades to a `180ms` ease-out alpha fade under Reduce Motion.
+ *   `1.65s` active-time safety deadline, and degrades to a `180ms` ease-out alpha fade under Reduce Motion.
  */
 @Composable
 fun FlashpaperLaunchBurnOverlay(
@@ -121,6 +166,7 @@ fun FlashpaperLaunchBurnOverlay(
     followSystemAppearance: Boolean = true,
     darkSheetOverride: Boolean? = null,
     reduceMotionOverride: Boolean? = null,
+    bitmapLoader: suspend (Context, String) -> Bitmap? = ::loadAssetBitmap,
     onInteractionReady: () -> Unit = {},
     onFinished: () -> Unit,
     modifier: Modifier = Modifier,
@@ -135,25 +181,33 @@ fun FlashpaperLaunchBurnOverlay(
 
     val latestOnFinished by rememberUpdatedState(onFinished)
     val latestOnInteractionReady by rememberUpdatedState(onInteractionReady)
+    val latestBitmapLoader by rememberUpdatedState(bitmapLoader)
 
-    val ownedAudioEngine = remember(audioEngine, context, reduceMotion) {
+    val ownedAudioEngine = remember(audioEngine, context, reduceMotion, systemDark) {
         if (reduceMotion) null else audioEngine ?: FlashpaperLaunchAudioEngine(context.applicationContext)
     }
-    val hapticController = remember(hapticsEngine) {
+    val hapticController = remember(hapticsEngine, systemDark) {
         BurnHapticController(hapticsEngine)
     }
 
     var paperBitmap by remember(systemDark) { mutableStateOf<Bitmap?>(null) }
-    var fireBitmap by remember {
+    var fireBitmap by remember(systemDark) {
         mutableStateOf(FlashpaperAssetCache.cachedFireBitmap?.takeIf { !it.isRecycled })
     }
-    var assetsPrepared by remember { mutableStateOf(false) }
-    var firstBurnFrameRendered by remember { mutableStateOf(false) }
-    val burnTimeState = remember { mutableFloatStateOf(0f) }
-    val fallbackAlphaState = remember { mutableFloatStateOf(1f) }
-    var runningFadeFallback by remember { mutableStateOf(reduceMotion) }
-    var interactionHandedOff by remember { mutableStateOf(reduceMotion) }
+    var assetsPrepared by remember(systemDark, reduceMotion) { mutableStateOf(false) }
+    var firstBurnFrameRendered by remember(systemDark, reduceMotion) { mutableStateOf(false) }
+    val burnTimeState = remember(systemDark) { mutableFloatStateOf(0f) }
+    val fallbackAlphaState = remember(systemDark) { mutableFloatStateOf(1f) }
+    var runningFadeFallback by remember(systemDark, reduceMotion) { mutableStateOf(reduceMotion) }
+    var interactionHandedOff by remember(systemDark, reduceMotion) { mutableStateOf(reduceMotion) }
     var finished by remember { mutableStateOf(false) }
+    val burnClock = remember(systemDark) { LaunchEffectClock() }
+    val fallbackClock = remember(systemDark) { LaunchEffectClock() }
+    val safetyClock = remember(systemDark) { LaunchEffectClock() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var effectsPaused by remember(lifecycleOwner) {
+        mutableStateOf(!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
 
     val finishOnce: () -> Unit = remember(hapticController, ownedAudioEngine) {
         {
@@ -170,40 +224,81 @@ fun FlashpaperLaunchBurnOverlay(
         {
             if (!firstBurnFrameRendered && !finished) {
                 firstBurnFrameRendered = true
-                ownedAudioEngine?.start()
+                if (!effectsPaused) ownedAudioEngine?.start()
             }
         }
     }
 
-    DisposableEffect(hapticController, ownedAudioEngine) {
+    DisposableEffect(lifecycleOwner, hapticController, ownedAudioEngine, burnClock, fallbackClock, safetyClock) {
+        fun pauseEffects() {
+            burnClock.pause()
+            fallbackClock.pause()
+            safetyClock.pause()
+            ownedAudioEngine?.pause()
+            hapticController.stop()
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    effectsPaused = true
+                    pauseEffects()
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    burnClock.resume()
+                    fallbackClock.resume()
+                    safetyClock.resume()
+                    effectsPaused = false
+                    ownedAudioEngine?.resume()
+                    if (firstBurnFrameRendered) ownedAudioEngine?.start()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (effectsPaused) pauseEffects()
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             hapticController.stop()
             ownedAudioEngine?.finish()
         }
     }
 
-    // Hard wall-clock safety deadline (1650ms) so cold GPU driver init can never trap the user.
-    LaunchedEffect(Unit) {
-        delay(BurnChoreography.LAUNCH_SAFETY_DEADLINE_MS)
-        finishOnce()
+    // Active wall-clock safety deadline (1650ms) so cold GPU driver init can never trap the user.
+    LaunchedEffect(finishOnce, effectsPaused) {
+        if (effectsPaused) return@LaunchedEffect
+        while (!finished) {
+            val frameNanos = withFrameNanos { it }
+            safetyClock.start(frameNanos)
+            if (safetyClock.elapsedSeconds(frameNanos) * 1000f >=
+                BurnChoreography.LAUNCH_SAFETY_DEADLINE_MS.toFloat()
+            ) {
+                finishOnce()
+            }
+        }
     }
 
     // Parallel off-main-thread texture decode, AGSL shader warmup, and 9-stem spatial audio prep.
     LaunchedEffect(systemDark, reduceMotion) {
+        assetsPrepared = false
+        firstBurnFrameRendered = false
+        burnTimeState.floatValue = 0f
+        fallbackAlphaState.floatValue = 1f
+        runningFadeFallback = reduceMotion
+        interactionHandedOff = reduceMotion
         val sheetPath = if (systemDark) {
             FlashpaperAssetPaths.CHARCOAL_SHEET
         } else {
             FlashpaperAssetPaths.IVORY_SHEET
         }
         if (reduceMotion) {
-            paperBitmap = loadAssetBitmap(context, sheetPath)
+            paperBitmap = latestBitmapLoader(context, sheetPath)
             assetsPrepared = true
             runningFadeFallback = true
             return@LaunchedEffect
         }
 
         coroutineScope {
-            val paperDeferred = async { loadAssetBitmap(context, sheetPath) }
+            val paperDeferred = async { latestBitmapLoader(context, sheetPath) }
             val fireDeferred = async { FlashpaperAssetCache.getOrLoadFireBitmap(context) }
             val audioDeferred = async { ownedAudioEngine?.prepare() }
 
@@ -231,8 +326,8 @@ fun FlashpaperLaunchBurnOverlay(
     }
 
     // Frame-accurate animation clock (`withFrameNanos`): 1.26s fire reveal or 0.18s Reduce Motion fade.
-    LaunchedEffect(assetsPrepared, runningFadeFallback) {
-        if (!assetsPrepared || finished) return@LaunchedEffect
+    LaunchedEffect(assetsPrepared, runningFadeFallback, effectsPaused) {
+        if (!assetsPrepared || finished || effectsPaused) return@LaunchedEffect
 
         if (runningFadeFallback) {
             ownedAudioEngine?.finish()
@@ -241,11 +336,10 @@ fun FlashpaperLaunchBurnOverlay(
                 interactionHandedOff = true
                 latestOnInteractionReady()
             }
-            var startNanos = -1L
             while (!finished) {
                 val frameNanos = withFrameNanos { it }
-                if (startNanos < 0L) startNanos = frameNanos
-                val elapsedSec = (frameNanos - startNanos) / 1_000_000_000f
+                fallbackClock.start(frameNanos)
+                val elapsedSec = fallbackClock.elapsedSeconds(frameNanos)
                 fallbackAlphaState.floatValue = BurnChoreography.reduceMotionAlpha(elapsedSec)
                 if (elapsedSec >= BurnChoreography.REDUCE_MOTION_FADE_DURATION_SEC) {
                     finishOnce()
@@ -255,17 +349,16 @@ fun FlashpaperLaunchBurnOverlay(
             return@LaunchedEffect
         }
 
-        var startNanos = -1L
         while (!finished) {
             val frameNanos = withFrameNanos { it }
             if (!firstBurnFrameRendered) {
-                // Hold burnTimeSec at 0f during cold GPU/shader compile; the 1.65s wall-clock
+                // Hold burnTimeSec at 0f during cold GPU/shader compile; the active-time
                 // safety deadline remains active independently.
                 burnTimeState.floatValue = 0f
                 continue
             }
-            if (startNanos < 0L) startNanos = frameNanos
-            val elapsedSec = (frameNanos - startNanos) / 1_000_000_000f
+            burnClock.start(frameNanos)
+            val elapsedSec = burnClock.elapsedSeconds(frameNanos)
             if (elapsedSec >= BurnChoreography.LAUNCH_DURATION_SEC) {
                 finishOnce()
                 break
@@ -354,45 +447,55 @@ private fun LaunchBurnAgslSurface(
     onFirstFrameRendered: () -> Unit,
 ) {
     val shader = remember(paperBitmap, fireBitmap) {
-        FlashpaperAssetCache.getOrCreateLaunchBurnShader(paperBitmap, fireBitmap)
-    }
-    val nativePaint = remember(shader) {
-        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-            this.shader = shader
+        renderResourceOrNull {
+            FlashpaperAssetCache.getOrCreateLaunchBurnShader(paperBitmap, fireBitmap)
         }
     }
-    val sheetAspect = remember(paperBitmap) {
-        paperBitmap.width.toFloat() / paperBitmap.height.coerceAtLeast(1).toFloat()
-    }
-    val emberFieldHolder = remember {
-        EmberFieldHolder(
-            seed = 0f,
-            count = BurnChoreography.EMBER_INSTANCE_COUNT,
-            cardMode = false,
+    if (shader == null) {
+        LaunchBurnCanvasFallback(
+            paperBitmap = paperBitmap,
+            burnTimeProvider = burnTimeProvider,
+            onFirstFrameRendered = onFirstFrameRendered,
         )
-    }
-    val emberDrawer = remember { EmberSpriteDrawer() }
-    val view = LocalView.current
-    val latestOnFirstFrame by rememberUpdatedState(onFirstFrameRendered)
-    val dispatchedFirstFrame = remember { AtomicBoolean(false) }
+    } else {
+        val nativePaint = remember(shader) {
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                this.shader = shader
+            }
+        }
+        val sheetAspect = remember(paperBitmap) {
+            paperBitmap.width.toFloat() / paperBitmap.height.coerceAtLeast(1).toFloat()
+        }
+        val emberFieldHolder = remember {
+            EmberFieldHolder(
+                seed = 0f,
+                count = BurnChoreography.EMBER_INSTANCE_COUNT,
+                cardMode = false,
+            )
+        }
+        val emberDrawer = remember { EmberSpriteDrawer() }
+        val view = LocalView.current
+        val latestOnFirstFrame by rememberUpdatedState(onFirstFrameRendered)
+        val dispatchedFirstFrame = remember { AtomicBoolean(false) }
 
-    Canvas(modifier = Modifier.fillMaxSize()) {
-        if (size.width <= 0f || size.height <= 0f) return@Canvas
-        val burnTimeSec = burnTimeProvider()
-        shader.setFloatUniform("uFrame", size.width, size.height, burnTimeSec, sheetAspect)
-        drawContext.canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, nativePaint)
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            if (size.width <= 0f || size.height <= 0f) return@Canvas
+            val burnTimeSec = burnTimeProvider()
+            shader.setFloatUniform("uFrame", size.width, size.height, burnTimeSec, sheetAspect)
+            drawContext.canvas.nativeCanvas.drawRect(0f, 0f, size.width, size.height, nativePaint)
 
-        val progress = BurnChoreography.progressForElapsed(burnTimeSec)
-        val aspect = size.width / size.height.coerceAtLeast(1f)
-        val field = emberFieldHolder.getOrBuild(aspect)
-        emberDrawer.draw(
-            drawScope = this,
-            field = field,
-            progress = progress,
-        )
+            val progress = BurnChoreography.progressForElapsed(burnTimeSec)
+            val aspect = size.width / size.height.coerceAtLeast(1f)
+            val field = emberFieldHolder.getOrBuild(aspect)
+            emberDrawer.draw(
+                drawScope = this,
+                field = field,
+                progress = progress,
+            )
 
-        if (dispatchedFirstFrame.compareAndSet(false, true)) {
-            view.post { latestOnFirstFrame() }
+            if (dispatchedFirstFrame.compareAndSet(false, true)) {
+                view.post { latestOnFirstFrame() }
+            }
         }
     }
 }
@@ -405,10 +508,12 @@ private fun LaunchBurnLegacySurface(
     onFirstFrameRendered: () -> Unit,
 ) {
     var glFailed by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     val hostView = LocalView.current
     val latestOnFirstFrame by rememberUpdatedState(onFirstFrameRendered)
+    val glSupported = remember(context) { deviceSupportsGlEs3(context) }
 
-    if (!glFailed) {
+    if (glSupported && !glFailed) {
         val surfaceHolder = remember { GlSurfaceViewHolder() }
         val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -423,7 +528,6 @@ private fun LaunchBurnLegacySurface(
             lifecycleOwner.lifecycle.addObserver(observer)
             onDispose {
                 lifecycleOwner.lifecycle.removeObserver(observer)
-                surfaceHolder.view?.onPause()
                 surfaceHolder.view?.releaseRenderer()
                 surfaceHolder.view = null
             }
