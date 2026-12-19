@@ -10,7 +10,8 @@ let expirationTimer;
 
 async function showCard(token, name, admin) {
   const [{ draw }] = await Promise.all([
-    import('./art/card.js'),
+    // Keep the page's asset fingerprint so caches never pair this page with older artwork.
+    import('./art/card.js' + new URL(import.meta.url).search),
     ...['Pen', 'Barlow', 'Body', 'Bold', 'Newsreader'].map(face => document.fonts.load('32px ' + face)),
     ...Array.from(document.querySelectorAll('img[data-src]'), img => {
       if (!img.src) img.src = img.dataset.src;

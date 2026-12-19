@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { readFile } from 'node:fs/promises';
 import { isAllowedAppCheckId, peerPush } from '../dist/peerPush.js';
 
 test('peerPush derives its runtime identity from the deployment environment and project', () => {
@@ -27,7 +28,6 @@ test('App Check IDs use production defaults and accept explicit project override
 });
 
 test('every short-lived peer routing collection is cleaned up by a Firestore TTL policy on both deploy paths', async () => {
-  const { readFile } = await import('node:fs/promises');
   const read = path => readFile(new URL(path, import.meta.url), 'utf8');
   const [source, terraform, indexes] = await Promise.all([
     read('../src/peerPush.ts'),
@@ -50,4 +50,24 @@ test('every short-lived peer routing collection is cleaned up by a Firestore TTL
     assert.equal(override.ttl, true);
     assert.deepEqual(override.indexes, []);
   }
+});
+
+test('Firestore triggers run as the project-specific push identity that Terraform provisions', async () => {
+  const triggers = await import('../dist/index.js');
+  const names = ['onMessageCreated', 'onPublicMessageCreated', 'onVideoEnvelopeCreated',
+    'onVideoReceiptCreated', 'onNestedVideoReceiptCreated', 'onGroupDeleted'];
+  const expected = peerPush.__endpoint.serviceAccountEmail.toCEL();
+  for (const name of names) {
+    const endpoint = triggers[name].__endpoint;
+    assert.ok(endpoint.eventTrigger, name);
+    assert.deepEqual(endpoint.region, ['us-central1'], name);
+    assert.equal(endpoint.serviceAccountEmail?.toCEL?.(), expected, name);
+  }
+  const deployed = Object.entries(triggers).filter(([, value]) => value?.__endpoint?.eventTrigger).map(([name]) => name);
+  assert.deepEqual(deployed.sort(), [...names].sort());
+
+  const terraform = await readFile(new URL('../../terraform/main.tf', import.meta.url), 'utf8');
+  assert.match(terraform, /account_id\s+= "flashpaper-\$\{var\.environment\}-push"/);
+  // Cleanup triggers delete legacy ciphertext from the default Firebase bucket.
+  assert.match(terraform, /resource "google_storage_bucket_iam_member" "push_trigger_legacy_cleanup" \{[\s\S]*?firebasestorage\.app[\s\S]*?roles\/storage\.objectUser[\s\S]*?google_service_account\.push_trigger\.email/);
 });

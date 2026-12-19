@@ -1,0 +1,38 @@
+name: Verify iOS binary dependencies
+
+# Catch a replaced or deleted release asset, or an edited checksum or URL in
+# FlashpaperDeps, before a build-* tag reaches the iOS release workflow.
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "apple/Packages/**"
+      - "apple/scripts/verify-ios-deps*"
+      - ".github/workflows/ios-deps-verify.yml"
+  pull_request:
+    paths:
+      - "apple/Packages/**"
+      - "apple/scripts/verify-ios-deps*"
+      - ".github/workflows/ios-deps-verify.yml"
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Test the verifier offline
+        run: node --test apple/scripts/verify-ios-deps.test.mjs
+      - name: Download every archive and compare it with Package.swift
+        run: node apple/scripts/verify-ios-deps.mjs

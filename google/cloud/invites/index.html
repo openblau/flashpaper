@@ -23,13 +23,13 @@
   <meta name="twitter:description" content="{{description}}">
   <meta name="twitter:image" content="{{image}}">
   <meta name="twitter:image:alt" content="{{alt}}">
-  <link rel="icon" href="/join/flashpaper.png">
+  <link rel="icon" href="/join/flashpaper.png?assets={{assets}}">
   <style>
-    @font-face { font-family: Pen; src: url(/join/art/Pen.woff2) }
-    @font-face { font-family: Barlow; src: url(/join/art/Barlow.woff2) }
-    @font-face { font-family: Body; src: url(/join/art/Body.woff2) }
-    @font-face { font-family: Bold; src: url(/join/art/Bold.woff2) }
-    @font-face { font-family: Newsreader; src: url(/join/art/Newsreader.woff2) }
+    @font-face { font-family: Pen; src: url(/join/art/Pen.woff2?assets={{assets}}) }
+    @font-face { font-family: Barlow; src: url(/join/art/Barlow.woff2?assets={{assets}}) }
+    @font-face { font-family: Body; src: url(/join/art/Body.woff2?assets={{assets}}) }
+    @font-face { font-family: Bold; src: url(/join/art/Bold.woff2?assets={{assets}}) }
+    @font-face { font-family: Newsreader; src: url(/join/art/Newsreader.woff2?assets={{assets}}) }
     * { box-sizing: border-box }
     [hidden] { display: none }
     body { color-scheme: dark; color: #fff4e3; background: #0c0b0a; margin: 0;
@@ -44,7 +44,7 @@
     a:focus-visible { outline: 3px solid #ffad5f; outline-offset: 4px }
     small { color: #b6ada4; font-size: 14px }
   </style>
-  <script type="module" src="/join/open.js"></script>
+  <script type="module" src="/join/open.js?assets={{assets}}"></script>
 </head>
 <body>
   <main>
@@ -58,8 +58,8 @@
       <small>Need the app? Install the latest Flashpaper beta on your phone, then tap the original link again.</small>
     </div>
   </main>
-  <img id="bg" hidden data-src="/join/art/background.png" alt="">
-  <img id="paper" hidden data-src="/join/art/paper.jpg" alt="">
-  <img id="icon" hidden data-src="/join/flashpaper.png" alt="">
+  <img id="bg" hidden data-src="/join/art/background.png?assets={{assets}}" alt="">
+  <img id="paper" hidden data-src="/join/art/paper.jpg?assets={{assets}}" alt="">
+  <img id="icon" hidden data-src="/join/flashpaper.png?assets={{assets}}" alt="">
 </body>
 </html>

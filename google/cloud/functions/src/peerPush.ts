@@ -13,6 +13,8 @@ import {
 import type { Route, StreamTicket } from "./peer.js";
 
 const environment = defineString("FLASHPAPER_ENVIRONMENT", { default: "prod" });
+// Terraform's least-privilege runtime identity, shared by peerPush and the Firestore triggers.
+export const pushServiceAccount = expr`flashpaper-${environment}-push@${projectID}.iam.gserviceaccount.com`;
 const configuredAppCheckIds = defineString("ALLOWED_APP_CHECK_IDS", { default: "" });
 const defaultAppCheckIds = [
   "1:31889313846:ios:fe0d6ded759890f4270897",
@@ -46,7 +48,7 @@ async function authenticate(appCheck: string | undefined, authorization: string 
 
 export const peerPush = onRequest({
   region: "us-central1", invoker: "public", maxInstances: 4, timeoutSeconds: 20, memory: "256MiB",
-  serviceAccount: expr`flashpaper-${environment}-push@${projectID}.iam.gserviceaccount.com`, cpu: 1, concurrency: 12,
+  serviceAccount: pushServiceAccount, cpu: 1, concurrency: 12,
 }, async (req, res) => {
   res.set("Cache-Control", "no-store");
   try {

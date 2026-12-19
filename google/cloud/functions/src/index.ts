@@ -6,6 +6,10 @@ import { getMessaging } from "firebase-admin/messaging";
 import { getStorage } from "firebase-admin/storage";
 import { onDocumentCreated, onDocumentDeleted } from "firebase-functions/v2/firestore";
 import { isInvalidTokenCode } from "./peer.js";
+import { pushServiceAccount } from "./peerPush.js";
+
+// Run every trigger in the project's own region and least-privilege push identity.
+const trigger = { region: "us-central1", serviceAccount: pushServiceAccount } as const;
 
 export type PushRecordType = "Message" | "VideoEnvelope";
 export interface DeviceTokenRef { uid: string; tokenId: string; token: string }
@@ -370,7 +374,7 @@ export async function cleanupDeletedGroup(params: { db: Firestore; groupRef: Doc
   await params.db.recursiveDelete(params.groupRef);
 }
 
-export const onMessageCreated = onDocumentCreated("groups/{groupId}/messages/{messageId}", async (event) => {
+export const onMessageCreated = onDocumentCreated({ ...trigger, document: "groups/{groupId}/messages/{messageId}" }, async (event) => {
   const data = event.data?.data();
   if (!data || (typeof data.groupId === "string" && data.groupId !== event.params.groupId)) return;
   const recipient = data.recipientUid ?? data.recipientRecordName;
@@ -383,7 +387,7 @@ export const onMessageCreated = onDocumentCreated("groups/{groupId}/messages/{me
   });
 });
 
-export const onPublicMessageCreated = onDocumentCreated("publicMessages/{messageId}", async (event) => {
+export const onPublicMessageCreated = onDocumentCreated({ ...trigger, document: "publicMessages/{messageId}" }, async (event) => {
   const data = event.data?.data();
   if (!data || typeof data.groupId !== "string" || !data.groupId) return;
   const recipient = data.recipientUid ?? data.recipientRecordName;
@@ -396,7 +400,7 @@ export const onPublicMessageCreated = onDocumentCreated("publicMessages/{message
   });
 });
 
-export const onVideoEnvelopeCreated = onDocumentCreated("groups/{groupId}/videoEnvelopes/{envelopeId}", async (event) => {
+export const onVideoEnvelopeCreated = onDocumentCreated({ ...trigger, document: "groups/{groupId}/videoEnvelopes/{envelopeId}" }, async (event) => {
   const data = event.data?.data();
   if (!data || data.groupId !== event.params.groupId) return;
   const requested = data.recipientUids === undefined ? [] : stringArray(data.recipientUids);
@@ -411,7 +415,7 @@ export const onVideoEnvelopeCreated = onDocumentCreated("groups/{groupId}/videoE
   });
 });
 
-export const onVideoReceiptCreated = onDocumentCreated({ document: "groups/{groupId}/videoReceipts/{receiptId}", retry: true }, async (event) => {
+export const onVideoReceiptCreated = onDocumentCreated({ ...trigger, document: "groups/{groupId}/videoReceipts/{receiptId}", retry: true }, async (event) => {
   const data = event.data?.data();
   if (!data) return;
   const envelopeId = receiptEnvelopeId(data);
@@ -425,7 +429,7 @@ export const onVideoReceiptCreated = onDocumentCreated({ document: "groups/{grou
   });
 });
 
-export const onNestedVideoReceiptCreated = onDocumentCreated({ document: "groups/{groupId}/videoEnvelopes/{envelopeId}/receipts/{receiptId}", retry: true }, async (event) => {
+export const onNestedVideoReceiptCreated = onDocumentCreated({ ...trigger, document: "groups/{groupId}/videoEnvelopes/{envelopeId}/receipts/{receiptId}", retry: true }, async (event) => {
   const data = event.data?.data();
   if (!data) return;
   const envelopeId = receiptEnvelopeId(data);
@@ -439,7 +443,7 @@ export const onNestedVideoReceiptCreated = onDocumentCreated({ document: "groups
   });
 });
 
-export const onGroupDeleted = onDocumentDeleted({ document: "groups/{groupId}", retry: true }, async (event) => {
+export const onGroupDeleted = onDocumentDeleted({ ...trigger, document: "groups/{groupId}", retry: true }, async (event) => {
   const groupRef = event.data?.ref;
   if (!groupRef) return;
   const { db } = adminServices();

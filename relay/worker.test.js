@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { readFile } from "node:fs/promises";
 
 const hooks = registerHooks({
   resolve(id, context, next) {
@@ -220,4 +221,26 @@ test("same-side replacement preserves readiness and later closure notifies the p
   assert.deepEqual(sent.b, ["ready"], "an old connection's close event must not disconnect its replacement");
   live.webSocketClose(replacement);
   assert.deepEqual(sent.b, ["ready", "wait"]);
+});
+
+test("each deployment redeems tickets only at its own project's fixed peerPush verifier", async t => {
+  const ticket = "a".repeat(43);
+  const request = () => new Request("https://test.invalid/v1", {headers: { Upgrade: "websocket", "X-Stream-Ticket": ticket }});
+  const endpoints = [];
+  t.mock.method(globalThis, "fetch", async endpoint => {
+    endpoints.push(endpoint);
+    return new Response(null, {status:403});
+  });
+  assert.equal((await worker.fetch(request(), {})).status, 403);
+  assert.equal((await worker.fetch(request(), {PEER_PUSH_PROJECT: "flashpaper-staging"})).status, 403);
+  assert.deepEqual(endpoints, [
+    "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush",
+    "https://us-central1-flashpaper-staging.cloudfunctions.net/peerPush",
+  ]);
+  for (const project of ["", "attacker.example/x", "https://attacker.example", "Flashpaper-App", "a", 7, "x".repeat(31)]) {
+    assert.equal((await worker.fetch(request(), {PEER_PUSH_PROJECT: project})).status, 503, String(project));
+  }
+  assert.equal(endpoints.length, 2);
+  const config = await readFile(new URL("./cloudflare.config.ts", import.meta.url), "utf8");
+  assert.match(config, /PEER_PUSH_PROJECT: bindings\.text\(process\.env\.FLASHPAPER_PROJECT_ID \|\| "flashpaper-app"\)/);
 });
