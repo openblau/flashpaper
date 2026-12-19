@@ -20,10 +20,29 @@ data class PhoneMembership(
     val generation: Long,
     val state: State,
     val viaLink: Boolean = false,
+    /**
+     * Local milliseconds, set only when a pending row's generation was ahead of this phone's clock
+     * (the clock ran ahead and was corrected, or the peer's clock is fast). Generation stays the
+     * row's identity and ordering stamp; expiry counts from this instead (#83 C0088).
+     */
+    val clockedAt: Long? = null,
 ) {
     enum class State { INVITED, JOINING, MEMBER, CLOSED }
 
-    fun expired(now: Long) = state != State.MEMBER && generation + 86_400_000L < now
+    /** Closed tombstones keep expiring by generation so they still block stale signals for as long as before. */
+    fun expired(now: Long): Boolean {
+        val stamp = if (state == State.CLOSED) generation else minOf(generation, clockedAt ?: generation)
+        return state != State.MEMBER && stamp + 86_400_000L < now
+    }
+
+    /**
+     * A pending row whose expiry stamp is in the future restarts its day from [now], so an invitation
+     * stamped while the clock ran ahead still expires one day after the clock is corrected.
+     */
+    fun clamped(now: Long): PhoneMembership =
+        if ((state == State.INVITED || state == State.JOINING) && minOf(generation, clockedAt ?: generation) > now) {
+            copy(clockedAt = now)
+        } else this
 }
 
 /** Never show a default profile or device label as a sender's name. */

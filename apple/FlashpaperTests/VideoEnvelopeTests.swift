@@ -567,18 +567,86 @@ struct CloudKitPartialFailureTests {
         #expect(fallback.count == 3)
     }
 
+    /// Adds a participant to a share through archiving. `addParticipant` needs a CloudKit entitlement for
+    /// a participant made outside CloudKit, but a decoded share carries any participant it was encoded with.
+    private final class ParticipantInjector: NSObject, NSKeyedArchiverDelegate {
+        let extra: CKShare.Participant
+        init(_ extra: CKShare.Participant) { self.extra = extra }
+        func archiver(_ archiver: NSKeyedArchiver, willEncode object: Any) -> Any? {
+            guard let list = object as? [Any], list.contains(where: { ($0 as? CKShare.Participant)?.role == .owner })
+            else { return object }
+            return list + [extra]
+        }
+    }
+
+    private func injecting(_ participant: CKShare.Participant, into share: CKShare) throws -> CKShare {
+        let injector = ParticipantInjector(participant)
+        let archiver = NSKeyedArchiver(requiringSecureCoding: true)
+        archiver.delegate = injector
+        share.encode(with: archiver)
+        archiver.finishEncoding()
+        let unarchiver = try NSKeyedUnarchiver(forReadingFrom: archiver.encodedData)
+        unarchiver.requiresSecureCoding = true
+        return CKShare(coder: unarchiver)
+    }
+
     @Test("Share metadata updates change only the title, never permissions")
     func shareMetadataKeepsPermissions() throws {
         let group = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: UUID().uuidString, zoneID: zone))
         group[GroupKey.name] = "Hikers"
-        let share = CKShare(rootRecord: group)
-        share.publicPermission = .readOnly
-        let before = share.participants.map(\.permission)
+        let original = CKShare(rootRecord: group)
+        original.publicPermission = .readOnly
+        // A member the owner deliberately made read-only (#83 G1_030).
+        let viewer = CKShare.Participant.oneTimeURLParticipant()
+        viewer.role = .privateUser
+        viewer.permission = .readOnly
+        let share = try injecting(viewer, into: original)
+        let readOnly = share.participants.filter { $0.role != .owner }
+        #expect(readOnly.count == 1)
+        #expect(readOnly.allSatisfy { $0.permission == .readOnly })
+        let before = share.participants.map { "\($0.role.rawValue):\($0.permission.rawValue)" }
+
         #expect(CKContainer.applyMetadata(to: share, group: group))
         #expect(share[CKShare.SystemFieldKey.title] as? String == "Hikers")
         #expect(share.publicPermission == .readOnly)
-        #expect(share.participants.map(\.permission) == before)
+        #expect(share.participants.map { "\($0.role.rawValue):\($0.permission.rawValue)" } == before)
+        #expect(share.participants.filter { $0.role != .owner }.allSatisfy { $0.permission == .readOnly })
         #expect(!CKContainer.applyMetadata(to: share, group: group))
+    }
+
+    @Test("An invitation stamped while the clock ran ahead expires one day after the clock is corrected")
+    func membershipAfterClockCorrection() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { local })
+        let now: Int64 = 1_800_000_000_000
+        let ahead = now + 30 * 86_400_000
+        let day: Int64 = 86_400_000
+        let owned = PhoneMembership(group: UUID(), title: "Owned", peer: peer, owned: true, generation: ahead, state: .invited)
+        let received = PhoneMembership(group: UUID(), title: "Received", peer: peer, owned: false, generation: ahead, state: .invited)
+        let member = PhoneMembership(group: UUID(), title: "Member", peer: peer, owned: false, generation: ahead, state: .member)
+        let current = PhoneMembership(group: UUID(), title: "Current", peer: peer, owned: true, generation: now - 1000, state: .invited)
+        for row in [owned, received, member, current] { _ = push.put(row, key: local) }
+
+        push.clampMembershipClock(now: now)
+        let rows = Dictionary(uniqueKeysWithValues: push.rows(local).map { ($0.title, $0) })
+        // Generation is still the identity and ordering stamp; only the local expiry stamp moved.
+        #expect(rows.values.allSatisfy { $0.generation == ahead || $0.title == "Current" })
+        #expect(rows["Owned"]?.clockedAt == now)
+        #expect(rows["Received"]?.clockedAt == now)
+        #expect(rows["Member"] == member)
+        #expect(rows["Current"] == current)
+        for title in ["Owned", "Received"] {
+            #expect(rows[title]?.expired(now + day) == false)
+            #expect(rows[title]?.expired(now + day + 1) == true)
+        }
+        #expect(rows["Member"]?.expired(now + 365 * day) == false)
+
+        // A later sweep with a sane clock leaves the stamp alone, so the day is not restarted.
+        push.clampMembershipClock(now: now + day / 2)
+        #expect(push.rows(local).first { $0.title == "Owned" }?.clockedAt == now)
     }
 
     @Test("Processed IDs follow remote deletions and survive failed cleanup")

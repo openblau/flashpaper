@@ -91,6 +91,55 @@ class PeerPushClockAndRestartTest {
     }
 
     @Test
+    fun invitationStampedAheadExpiresOneDayAfterClockCorrection() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val (keys, current) = identity()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val day = 86_400_000L
+        val now = 1_800_000_000_000L
+        val ahead = now + 30 * day
+        val peer = PublicKeyCryptography.generateAgreementKeyPair().publicKey.web64()
+        fun row(title: String, owned: Boolean, generation: Long, state: PhoneMembership.State) =
+            PhoneMembership(UUID.randomUUID().toString(), title, peer, owned, generation, state, viaLink = true)
+        val seeded = listOf(
+            row("Owned", true, ahead, PhoneMembership.State.INVITED),
+            row("Received", false, ahead, PhoneMembership.State.INVITED),
+            row("Member", false, ahead, PhoneMembership.State.MEMBER),
+            row("Current", true, now - 1_000L, PhoneMembership.State.INVITED),
+        )
+        val prefs = app.getSharedPreferences("peer_push_v1", 0)
+        val slot = "groups." + current.publicKey.web64()
+        prefs.edit().putString(slot, phoneMembershipJson.encodeToString(seeded)).commit()
+        fun stored() = phoneMembershipJson.decodeFromString<List<PhoneMembership>>(prefs.getString(slot, null)!!)
+            .associateBy { it.title }
+        val push = push(app, keys, scope, clockMs = { now })
+        try {
+            // Without a correction the future generation would keep the invitation alive for a month.
+            assertFalse(seeded[0].expired(now + 2 * day))
+
+            push.clampMembershipClock(now)
+            val rows = stored()
+            // Generation is still the identity and ordering stamp; only the local expiry stamp moved.
+            assertEquals(ahead, rows.getValue("Owned").generation)
+            assertEquals(now, rows.getValue("Owned").clockedAt)
+            assertEquals(now, rows.getValue("Received").clockedAt)
+            assertEquals(seeded[2], rows.getValue("Member"))
+            assertEquals(seeded[3], rows.getValue("Current"))
+            for (title in listOf("Owned", "Received")) {
+                assertFalse(rows.getValue(title).expired(now + day))
+                assertTrue(rows.getValue(title).expired(now + day + 1))
+            }
+            assertFalse(rows.getValue("Member").expired(now + 365 * day))
+
+            // A later sweep with a sane clock leaves the stamp alone, so the day is not restarted.
+            push.clampMembershipClock(now + day / 2)
+            assertEquals(now, stored().getValue("Owned").clockedAt)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun routeRegistrationThrottleDoesNotHoldAfterClockRollback() = runBlocking {
         val app = RuntimeEnvironment.getApplication()
         val (keys, current) = identity()

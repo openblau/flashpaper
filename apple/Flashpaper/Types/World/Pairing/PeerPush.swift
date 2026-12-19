@@ -1014,6 +1014,7 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     func refresh() {
         pruneRouteMetadata()
+        clampMembershipClock()
         PhoneMedia.shared.refresh()
         departureRetry?.cancel()
         departureRetry = Task { await retryDepartures() }

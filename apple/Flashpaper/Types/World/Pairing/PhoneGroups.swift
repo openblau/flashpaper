@@ -63,6 +63,10 @@ nonisolated struct PhoneMembership: Codable, Equatable, Identifiable {
     var state: State
     // Link access authorizes just this row. It never adds a trusted nearby contact.
     var viaLink: Bool? = nil
+    /// Local milliseconds, set only when a pending row's generation was ahead of this phone's clock
+    /// (the clock ran ahead and was corrected, or the peer's clock is fast). Generation stays the
+    /// row's identity and ordering stamp; expiry counts from this instead (#83 C0088).
+    var clockedAt: Int64? = nil
     var id: ID { .init(group: group, peer: peer, owned: owned) }
 
     var cameraID: String { "phone.\(peer.pushBase64).\(group.uuidString)" }
@@ -74,7 +78,20 @@ nonisolated struct PhoneMembership: Codable, Equatable, Identifiable {
         return record
     }
 
-    func expired(_ now: Int64) -> Bool { state != .member && generation < now - 86_400_000 }
+    /// Closed tombstones keep expiring by generation so they still block stale signals for as long as before.
+    func expired(_ now: Int64) -> Bool {
+        let stamp = state == .closed ? generation : min(generation, clockedAt ?? generation)
+        return state != .member && stamp < now - 86_400_000
+    }
+
+    /// A pending row whose expiry stamp is in the future restarts its day from `now`, so an invitation
+    /// stamped while the clock ran ahead still expires one day after the clock is corrected.
+    func clamped(to now: Int64) -> PhoneMembership {
+        guard state == .invited || state == .joining, min(generation, clockedAt ?? generation) > now else { return self }
+        var row = self
+        row.clockedAt = now
+        return row
+    }
 
     func signal(_ action: GroupSignal.Action) -> GroupSignal {
         GroupSignal(action: action, group: group, generation: generation,
@@ -383,6 +400,16 @@ extension PeerPush {
             }
         }
         return mergeMembershipHistory(all)
+    }
+
+    /// Persists `clamped(to:)` for every stored row. Runs on refresh, after a launch or a clock change.
+    func clampMembershipClock(now: Int64? = nil) {
+        let now = now ?? nowMS
+        for key in activeIdentities() {
+            let stored = rows(key)
+            let clamped = stored.map { $0.clamped(to: now) }
+            if clamped != stored { replaceRows(clamped, key: key) }
+        }
     }
 
     func invitePhone(to group: UUID, peer: Data) async throws {
