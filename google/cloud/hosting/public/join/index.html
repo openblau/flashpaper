@@ -5,33 +5,58 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex,nofollow">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
   <title>Group invitation · Flashpaper</title>
+  <meta name="description" content="You’re invited to a group on Flashpaper. Open the invitation on your phone to review it.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Flashpaper">
+  <meta property="og:title" content="Join a group on Flashpaper">
+  <meta property="og:description" content="Open the invitation on your phone to review the group before joining.">
+  <meta property="og:url" content="https://flashpaper-app.web.app/join/">
+  <meta property="og:image" content="https://flashpaper-app.web.app/join/invite-31.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Join a group on Flashpaper">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Join a group on Flashpaper">
+  <meta name="twitter:description" content="Open the invitation on your phone to review the group before joining.">
+  <meta name="twitter:image" content="https://flashpaper-app.web.app/join/invite-31.jpg">
+  <meta name="twitter:image:alt" content="Join a group on Flashpaper">
   <link rel="icon" href="flashpaper.png">
   <style>
+    @font-face { font-family: Pen; src: url(art/Pen.woff2) }
+    @font-face { font-family: Barlow; src: url(art/Barlow.woff2) }
+    @font-face { font-family: Bold; src: url(art/Bold.woff2) }
     * { box-sizing: border-box }
-    body { color-scheme: dark; color: #fff; background: #101012; margin: 0;
-           font: 17px/1.48 system-ui, sans-serif; display: grid; min-height: 100svh; place-items: center }
-    main { text-align: center; margin: 32px 24px; max-width: 384px }
-    img { border-radius: 23%; vertical-align: middle }
-    h1 { margin: 22px 0 10px; font-size: 32px; letter-spacing: -1px; line-height: 1.13 }
-    p { color: #c4c4ca; margin: 0 }
-    a { display: block; padding: 15px; margin: 30px 0 18px; background: #f5f5f7; border-radius: 32px;
-        color: #101012; text-decoration: none; font-weight: 650 }
-    a:active { opacity: .8 }
-    small { color: #aaaab2; font-size: 14px }
+    [hidden] { display: none }
+    body { color-scheme: dark; color: #fff4e3; background: #0c0b0a; margin: 0;
+           font: 17px/1.5 system-ui, sans-serif; display: grid; min-height: 100svh; place-items: center }
+    main { width: min(100%, 720px); text-align: center; padding: 32px 16px }
+    img, canvas { display: block; width: 100%; height: auto; border-radius: 18px }
+    h1 { margin: 32px 0 10px; font-size: clamp(26px, 5vw, 34px); line-height: 1.15; letter-spacing: -.04em }
+    p, small { display: block; max-width: 360px; margin: 0 auto; color: #c7bfb6; text-wrap: balance }
+    a { display: block; max-width: 320px; margin: 26px auto 18px; padding: 15px; border-radius: 32px;
+        background: #ffe6c5; color: #211205; text-decoration: none; font-weight: 650 }
+    a:hover { background: #ffd19e }
+    a:focus-visible { outline: 3px solid #ffad5f; outline-offset: 4px }
+    small { color: #b6ada4; font-size: 14px }
   </style>
   <script defer src="open.js"></script>
 </head>
 <body>
   <main>
-    <img width="80" height="80" src="flashpaper.png" alt="Flashpaper">
+    <img id="generic" width="1200" height="630" src="invite-31.jpg" alt="Join a group on Flashpaper">
+    <canvas id="card" hidden width="1200" height="630" role="img" dir="ltr"></canvas>
     <h1>Group invitation</h1>
-    <p id="message">Open the complete invitation link you received from the group owner.</p>
+    <p id="message" role="status">Open the complete invitation link you received from the group owner.</p>
     <div id="actions" hidden>
       <a id="open">Open in Flashpaper</a>
       <small>Need the app? Install the latest Flashpaper beta on your phone, then tap the original link again.</small>
     </div>
   </main>
+  <img id="bg" hidden data-src="art/background.png" alt="">
+  <img id="paper" hidden data-src="art/paper.jpg" alt="">
+  <img id="icon" hidden data-src="flashpaper.png" alt="">
 </body>
 </html>

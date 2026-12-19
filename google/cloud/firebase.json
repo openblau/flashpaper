@@ -8,6 +8,9 @@
   },
   "hosting": {
     "public": "hosting/public",
+    "predeploy": [
+      "node hosting/prepare-invite.mjs"
+    ],
     "ignore": [
       "firebase.json",
       "**/node_modules/**"

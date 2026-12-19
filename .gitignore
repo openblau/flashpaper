@@ -121,6 +121,9 @@ google/captures/
 google/.cxx/
 google/cloud/functions/node_modules/
 google/cloud/functions/dist/
+google/cloud/.firebase/
+google/cloud/firebase-debug.log
+google/cloud/hosting/public/join/art/
 google/cloud/terraform/.terraform/
 google/cloud/terraform/*.tfstate*
 google/app/google-services.json

@@ -4,6 +4,14 @@ Open [editor.html](editor.html) in a browser to change either name and export a 
 
 ![Join CONTENT, invited by Joe Blau on Flashpaper](preview.png)
 
+## Firebase Hosting
+
+The [live invitation page](https://flashpaper-app.web.app/join/) uses the same artwork. Firebase runs `node hosting/prepare-invite.mjs` from `google/cloud` before deployment. It extracts the drawing function, fonts, licenses and background assets from the offline editor. Keep the editor and its example names outside the Hosting directory.
+
+The page draws the group name from the URL fragment on the recipient’s device. Invitations do not carry an inviter name. Crawlers see the generic [Open Graph card](https://flashpaper-app.web.app/join/invite-31.jpg). To refresh it, render the editor with group name `A GROUP` and a blank inviter, export the 1200 × 630 canvas as a JPEG, and update the image URLs in `google/cloud/hosting/public/join/index.html`.
+
+From `google/cloud`, run `firebase deploy --project flashpaper-app --only hosting`. This deploys the Android association file with the invitation page. Check a synthetic invitation in Safari, then remove the fragment and confirm the group name and app link disappear.
+
 ## Artwork
 
 Both passes used the built-in ImageGen tool. The Flashpaper ivory texture and app icon come from the app. The editor includes the font licenses.
