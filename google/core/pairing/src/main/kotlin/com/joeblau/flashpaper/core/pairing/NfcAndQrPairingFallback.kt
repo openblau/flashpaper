@@ -423,10 +423,7 @@ object PairingQrCodec {
     const val MAX_QR_SIZE_PX: Int = 2048
 
     private val TOKEN_REGEX = Regex("^[A-Za-z0-9_-]{6,128}$")
-    private val ACCEPTED_INVITE_HOSTS = setOf(
-        Constants.INVITE_HOST.lowercase(Locale.US),
-        "flashpaper.joeblau.com",
-    )
+    private val ACCEPTED_INVITE_HOSTS = Constants.ACCEPTED_INVITE_HOSTS.mapTo(HashSet()) { it.lowercase(Locale.US) }
 
     /**
      * Strictly validates that [rawUrl] is an HTTPS Flashpaper invite link

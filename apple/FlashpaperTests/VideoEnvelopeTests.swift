@@ -256,6 +256,68 @@ struct VideoEnvelopeTests {
         }
     }
 
+    // Generated once by Android's VideoEnvelopeCodec.seal (google/core/crypto) for synthetic keys and a
+    // synthetic movie, so Apple's PropertyListDecoder must accept Android's binary-plist manifest and key packet.
+    private static let androidSealedManifest = [
+        "YnBsaXN0MDDXAAAAAAAAAAEAAAAAAAAAAwAAAAAAAAAEAAAAAAAAAAYAAAAAAAAACAAAAAAAAAAKAAAAAAAAABgAAAAAAAAA",
+        "AgAAAAAAAAADAAAAAAAAAAUAAAAAAAAABwAAAAAAAAAJAAAAAAAAAAsAAAAAAAAAGVd2ZXJzaW9uEwAAAAAAAAABVWdyb3Vw",
+        "XxAQc2VuZGVyU2lnbmluZ0tleU8QIDSr5q0ydWizIFxsvgPXKdZ4d3BkyHs2EVol5GnNhupiXG5vdGlmaWNhdGlvbl1BbmRy",
+        "b2lkIHZpZGVvXmNpcGhlcnRleHRIYXNoTxAgUMUqCG6go5tQkV6fNEd+Gjhh59CfdDYRaP72kK7zqPlXcGFja2V0c9EAAAAA",
+        "AAAADAAAAAAAAAANVWFsaWNl0gAAAAAAAAAOAAAAAAAAABYAAAAAAAAADwAAAAAAAAAXV3dyYXBwZWTTAAAAAAAAABAAAAAA",
+        "AAAAEgAAAAAAAAAUAAAAAAAAABEAAAAAAAAAEwAAAAAAAAAVXxAWZXBoZW1lcmFsUHVibGljS2V5RGF0YU8QIK2hsviP/KFq",
+        "8a7gCh6kpZ+Jq3I4oGMtzSWM/keGzttfXmNpcGhlcnRleHREYXRhTxDl9iYUHsE3kTa2G64cxcXi+QCvCVB6+KooeoRmATQI",
+        "sKXtZErs31RdoGB3nJGxKZD3Wol/hOIrJ7TeEzDtn6uKMJR7blQoUMA42Dkw8if/M2PVD+2yyssaxDfBb8Rgg6mI9B3yFc+T",
+        "y2Q8Gver0LssSJ0QodY9vX0XJ9/xMEFM2qICizh82zMpD+8RiC/QZdpUR2c6DTHFYj0MUMk/EJO3lrxid9WIhfelLFlRC02L",
+        "YWvG4dn31kQEk+U+ViILodohDRUDOiA7iXVfw5PXpzv69K7HcNeXmt/lYLcY1bgJZGRx5KEBIF1zaWduYXR1cmVEYXRhTxBA",
+        "y3ryG8I7NY1xaeg1M9rNF3EeNUxpiLHNFDcuZaoWulSmcAyq4xOiotrW4mAOA/cZWyl30i8XszzWhYyTugf3BVtyZWNlaXB0",
+        "SGFzaE8QICNYorPpvF+chWyiFQJ8U7DNbxbD0BB7zLp4L6tGPAWUWGFhZEJvdW5kCQAAAAAAAAAIAAAAAAAAAHkAAAAAAAAA",
+        "gQAAAAAAAACKAAAAAAAAAJAAAAAAAAAAowAAAAAAAADGAAAAAAAAANMAAAAAAAAA4QAAAAAAAADwAAAAAAAAARMAAAAAAAAB",
+        "GwAAAAAAAAEsAAAAAAAAATIAAAAAAAABUwAAAAAAAAFbAAAAAAAAAYwAAAAAAAABpQAAAAAAAAHIAAAAAAAAAdcAAAAAAAAC",
+        "vwAAAAAAAALNAAAAAAAAAxAAAAAAAAADHAAAAAAAAAM/AAAAAAAAA0gAAAAAAAAICAAAAAAAAAAaAAAAAAAAAAAAAAAAAAAD",
+        "SQ==",
+    ].joined()
+
+    @Test("Apple opens a video envelope sealed by Android")
+    func androidSealedEnvelopeOpensOnApple() throws {
+        let manifest = try #require(Data(base64Encoded: Self.androidSealedManifest))
+        let signer = try Curve25519.Signing.PublicKey(rawRepresentation: #require(Data(
+            base64Encoded: "NKvmrTJ1aLMgXGy+A9cp1nh3cGTIezYRWiXkac2G6mI="
+        )))
+        let recipient = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: #require(Data(
+            base64Encoded: "uJXsKOrus9y5bMzUkINrf5ZTpasI62gkAEsJyQOH+2k="
+        )))
+        let ciphertext = try #require(Data(base64Encoded: "Mu7blJ6KB103i3qo9ShLB98ZMT9ix73TTgv/ziYSD2Kt9CzL228HLbIyI3F83Wdnt00RTF9QXKvVGA=="))
+        let record = CKRecord(recordType: .videoEnvelope, recordID: CKRecord.ID(
+            recordName: "video-d27bd277e9e65d7473da2f07af7fe02e1ecfc0f25dea185103f7f2265a898ea3",
+            zoneID: group.recordID.zoneID
+        ))
+        record.setParent(group)
+        record[MessageKey.videoManifest] = manifest
+        let signature: Data = try #require(Data(base64Encoded:
+            "kueZ2wcU9sU9jyQoOLR6Dpy9vTjiSiuX1AIe4hC2IJICv/qqnnDnEqGH4z1WsadjUjVrsJqgK6JJNxDxfte/Cg=="
+        ))
+        record[MessageKey.manifestSignature] = signature
+        let encrypted = URL.randomURL
+        let output = URL.randomURL
+        defer {
+            try? FileManager.default.removeItem(at: encrypted)
+            try? FileManager.default.removeItem(at: output)
+        }
+        try ciphertext.write(to: encrypted)
+        record[MessageKey.ciphertext] = CKAsset(fileURL: encrypted)
+
+        let envelope = try VideoEnvelope(record, expectedSigner: signer)
+        #expect(envelope.notification == "Android video")
+        let (receipt, written) = try envelope.receive(for: "alice", using: recipient, processed: [], destination: output)
+        #expect(written == output)
+        #expect(try Data(contentsOf: output) == Data("Android-sealed movie for Apple".utf8))
+        #expect(receipt.recordID.recordName == "receipt-D17696F0-2AA7-4A47-8D45-230A4414ABC4")
+        #expect(throws: (any Error).self) {
+            try envelope.receive(for: "alice", using: Curve25519.KeyAgreement.PrivateKey(), processed: [],
+                                 destination: output)
+        }
+    }
+
     @Test("Manual and scheduled flushes cannot remove protected movies or receipts")
     func flushProtection() {
         let fallback = CKRecord(recordType: .message, recordID: CKRecord.ID(

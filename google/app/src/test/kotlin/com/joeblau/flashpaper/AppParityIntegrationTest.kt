@@ -149,17 +149,12 @@ class AppParityIntegrationTest {
         assertTrue(association.contains("delegate_permission/common.handle_all_urls"))
         assertTrue(association.contains(Constants.APP_PACKAGE))
 
-        fun hasVerifiedFilter(manifest: String, host: String, pathPrefix: String): Boolean {
-            val pattern = Regex(
-                "<intent-filter\\s+android:autoVerify=\"true\">[\\s\\S]*?" +
-                    "android:host=\"$host\"[\\s\\S]*?android:pathPrefix=\"$pathPrefix\"" +
-                    "[\\s\\S]*?</intent-filter>",
-            )
-            return pattern.containsMatchIn(manifest)
-        }
-        val appManifest = File(root, "app/src/main/AndroidManifest.xml").readText()
+        // DOM-parsed per filter (#89 C0230): a regex could span from one verified filter into the next.
+        fun hasVerifiedFilter(manifest: String, host: String, pathPrefix: String): Boolean =
+            SourceManifests.hasVerifiedFilter(File(root, manifest), host, pathPrefix)
+        val appManifest = "app/src/main/AndroidManifest.xml"
         assertTrue(hasVerifiedFilter(appManifest, "flashpaper.app", "/invite/"))
-        val messagesManifest = File(root, "feature/messages/src/main/AndroidManifest.xml").readText()
+        val messagesManifest = "feature/messages/src/main/AndroidManifest.xml"
         // #104 C0502 narrows the verified Flash filter to the canonical v1 route
         // (`https://flashpaper.app/flash/v1/<uuid>`); it must stay auto-verified (#89 C0230).
         assertTrue(hasVerifiedFilter(messagesManifest, "flashpaper.app", "/flash/v1/"))

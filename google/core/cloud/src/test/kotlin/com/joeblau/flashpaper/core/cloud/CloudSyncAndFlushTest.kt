@@ -6,8 +6,11 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import com.joeblau.flashpaper.core.crypto.InMemorySecretKeyStore
 import com.joeblau.flashpaper.core.crypto.KeyStoreAliases
+import com.joeblau.flashpaper.core.crypto.KeyStoreException
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.crypto.RecipientPublicKey
+import com.joeblau.flashpaper.core.crypto.SecretKeyStore
+import com.joeblau.flashpaper.core.crypto.SigningKeyPair
 import com.joeblau.flashpaper.core.crypto.VideoEnvelopeCodec
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.CaptureActivity
@@ -1926,6 +1929,68 @@ class CloudSyncAndFlushTest {
         assertTrue(pki.resetKeys().isFailure)
         assertEquals(originalAgreement, store.readAgreementKeyPair())
         assertEquals(originalSigning, store.readSigningKeyPair())
+    }
+
+    @Test
+    fun failedRemoteResetKeepsGraceKeyAndPairingMarker() = runBlocking {
+        val store = InMemorySecretKeyStore()
+        store.storeAgreementKeyPair(PublicKeyCryptography.generateAgreementKeyPair())
+        store.storeSigningKeyPair(PublicKeyCryptography.generateSigningKeyPair())
+        val grace = PublicKeyCryptography.generateAgreementKeyPair()
+        store.storeKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, grace.privateKey)
+        store.storeKey("legacyPairing.alice", grace.publicKey)
+        var failPublish = true
+        val delegate = InMemoryRemotePkiStoreBackend()
+        val backend = object : RemotePkiStoreBackend by delegate {
+            override suspend fun savePublicKey(record: RemotePublicKeyRecord) {
+                if (failPublish) throw IOException("Synthetic recoverable backend failure")
+                delegate.savePublicKey(record)
+            }
+        }
+        val pki = CloudPkiRepository(store, { "alice" }, remoteBackendOverride = backend)
+
+        assertTrue(pki.resetKeys().isFailure)
+        assertArrayEquals(grace.privateKey, store.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
+        assertArrayEquals(grace.publicKey, store.readKey("legacyPairing.alice"))
+
+        failPublish = false
+        assertTrue(pki.resetKeys().isSuccess)
+        assertNull(store.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
+        assertNull(store.readKey("legacyPairing.alice"))
+    }
+
+    @Test
+    fun failedLocalSwitchDuringGraceRotationKeepsTheOriginalPrivateKey() = runBlocking {
+        val delegateStore = InMemorySecretKeyStore()
+        var failSigningWrites = 0
+        val store = object : SecretKeyStore by delegateStore {
+            override fun storeSigningKeyPair(keyPair: SigningKeyPair) {
+                if (failSigningWrites-- > 0) throw KeyStoreException("Synthetic signing key write failure")
+                delegateStore.storeSigningKeyPair(keyPair)
+            }
+        }
+        // A pre-hardening (generation 1) identity with no metadata triggers the one-time rotation.
+        val original = PublicKeyCryptography.generateAgreementKeyPair()
+        val originalSigning = PublicKeyCryptography.generateSigningKeyPair()
+        delegateStore.storeAgreementKeyPair(original)
+        delegateStore.storeSigningKeyPair(originalSigning)
+        val pki = CloudPkiRepository(store, { "alice" }, remoteBackendOverride = InMemoryRemotePkiStoreBackend())
+
+        failSigningWrites = 1
+        assertTrue(pki.ensureKeysBootstrapped().isFailure)
+        assertEquals(original, delegateStore.readAgreementKeyPair())
+        assertEquals(originalSigning, delegateStore.readSigningKeyPair())
+        assertNull(delegateStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
+        assertNull(delegateStore.readKey("legacyPairing.alice"))
+        assertNull(delegateStore.readString(KeyStoreAliases.PKI_KEY_METADATA))
+
+        // The retried rotation must still keep the ORIGINAL key as the grace key, never an intermediate one.
+        assertTrue(pki.ensureKeysBootstrapped().isSuccess)
+        assertArrayEquals(original.privateKey, delegateStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
+        assertArrayEquals(original.publicKey, delegateStore.readKey("legacyPairing.alice"))
+        assertNotEquals(original, delegateStore.readAgreementKeyPair())
+        assertNotEquals(originalSigning, delegateStore.readSigningKeyPair())
+        assertTrue(delegateStore.readString(KeyStoreAliases.PKI_KEY_METADATA)!!.startsWith("v2:"))
     }
 
     @Test

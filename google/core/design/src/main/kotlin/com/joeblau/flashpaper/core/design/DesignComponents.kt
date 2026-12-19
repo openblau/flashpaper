@@ -63,9 +63,9 @@ private val DefaultGlassBorderDark = BorderStroke(0.75.dp, FlashpaperColors.Glas
 private val DefaultGlassBorderLight = BorderStroke(0.75.dp, FlashpaperColors.GlassStrokeLight)
 private val DefaultGlassPillShape = RoundedCornerShape(22.dp)
 
-private val TouchOuterFillColor = Color.White.copy(alpha = 0.25f)
-private val TouchOuterStrokeColor = Color.White.copy(alpha = 0.9f)
-private val TouchInnerFillColor = FlashpaperColors.EmberOrange.copy(alpha = 0.85f)
+internal val TouchOuterFillColor = Color.White.copy(alpha = 0.25f)
+internal val TouchOuterStrokeColor = Color.White.copy(alpha = 0.9f)
+internal val TouchInnerFillColor = FlashpaperColors.EmberOrange.copy(alpha = 0.85f)
 
 private fun isSystemReduceMotionEnabled(context: Context): Boolean = runCatching {
     Settings.Global.getFloat(
@@ -226,7 +226,7 @@ fun GlassPillSurface(
  * Fixed-capacity primitive ring/array buffer for up to 10 simultaneous multi-touch pointers.
  * Avoids `SnapshotStateMap` boxing and per-event allocations during 120Hz touch moves.
  */
-private class TouchPointerBuffer {
+internal class TouchPointerBuffer {
     val ids = LongArray(MAX_POINTERS)
     val xs = FloatArray(MAX_POINTERS)
     val ys = FloatArray(MAX_POINTERS)
@@ -290,6 +290,8 @@ fun TouchVisualizerOverlay(
 ) {
     val pointerBuffer = remember { TouchPointerBuffer() }
     val pointerVersion = remember { mutableIntStateOf(0) }
+    // Dialogs and bottom sheets are separate windows the pointer modifier below cannot see.
+    VisualizeDialogWindowTouches(enabled)
 
     Box(
         modifier = modifier

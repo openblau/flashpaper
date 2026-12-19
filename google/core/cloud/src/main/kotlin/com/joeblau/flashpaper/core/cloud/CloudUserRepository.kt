@@ -38,6 +38,8 @@ class CloudUserRepository(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
+    /** Test seam for the fresh server alias read; `null` uses Firestore with [Source.SERVER]. */
+    private val serverAliasFetcher: (suspend (uids: List<String>) -> List<FlashUser>)? = null,
 ) : UserRepository {
 
     constructor(
@@ -286,32 +288,20 @@ class CloudUserRepository(
             localAliasCache[uid]?.let { result[uid] = it }
         }
 
-        val useFirebase = FirebaseRuntime.isConfigured(context) && !authRepository.isDemoSession()
-        if (!useFirebase) {
-            return@withContext result
-        }
-
-        val db = FirebaseFirestore.getInstance()
+        // Identity is always read fresh from the server. A failed read keeps the explicit local cache
+        // instead of letting the Firestore SDK silently answer from its own stale offline cache.
+        val fetchFromServer: suspend (List<String>) -> List<FlashUser> = serverAliasFetcher
+            ?: if (FirebaseRuntime.isConfigured(context) && !authRepository.isDemoSession()) {
+                { chunk -> fetchServerAliases(chunk) }
+            } else {
+                return@withContext result
+            }
         for (chunk in validUids.chunked(FIRESTORE_WHERE_IN_LIMIT)) {
-            runCatching {
-                val querySnapshot = db.collection(CloudSchema.COLLECTION_USERS)
-                    .whereIn(FieldPath.documentId(), chunk)
-                    .get(Source.SERVER)
-                    .await()
-                for (doc in querySnapshot.documents) {
-                    val uid = doc.id
-                    val name = ProfileName.usable(doc.getString(CloudSchema.UserAliasKey.NAME.rawValue))
-                        ?: ProfileName.PLACEHOLDER
-                    val user = FlashUser(
-                        uid = uid,
-                        displayName = name,
-                        email = doc.getString("email"),
-                        avatarUrl = doc.getString(CloudSchema.UserAliasKey.AVATAR.rawValue)
-                            ?: doc.getString("avatarUrl"),
-                        updatedAtEpochMs = doc.getLong("updatedAtEpochMs") ?: 0L,
-                    )
-                    localAliasCache[uid] = user
-                    result[uid] = user
+            runCatching { fetchFromServer(chunk) }.onSuccess { users ->
+                for (user in users) {
+                    if (user.uid !in chunk) continue
+                    localAliasCache[user.uid] = user
+                    result[user.uid] = user
                 }
             }.onFailure { error ->
                 FirebaseRuntime.safeLogWarn(TAG, "Batch user alias lookup chunk failed: ${error.message}")
@@ -319,6 +309,24 @@ class CloudUserRepository(
         }
         result
     }
+
+    private suspend fun fetchServerAliases(chunk: List<String>): List<FlashUser> =
+        FirebaseFirestore.getInstance().collection(CloudSchema.COLLECTION_USERS)
+            .whereIn(FieldPath.documentId(), chunk)
+            .get(Source.SERVER)
+            .await()
+            .documents
+            .map { doc ->
+                FlashUser(
+                    uid = doc.id,
+                    displayName = ProfileName.usable(doc.getString(CloudSchema.UserAliasKey.NAME.rawValue))
+                        ?: ProfileName.PLACEHOLDER,
+                    email = doc.getString("email"),
+                    avatarUrl = doc.getString(CloudSchema.UserAliasKey.AVATAR.rawValue)
+                        ?: doc.getString("avatarUrl"),
+                    updatedAtEpochMs = doc.getLong("updatedAtEpochMs") ?: 0L,
+                )
+            }
 
     /**
      * Seeds an alias in the local cache (useful for offline/demo mode and JVM tests).

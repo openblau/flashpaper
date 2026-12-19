@@ -5,7 +5,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 
 /**
  * Exact 1:1 color palette mirroring Apple Flashpaper system colors & sensor tints.
@@ -84,8 +87,32 @@ fun FlashpaperTheme(
     content: @Composable () -> Unit,
 ) {
     val useDark = if (followSystemTheme) isSystemInDarkTheme() else true
+    SystemBarIconsMatchTheme(darkTheme = useDark)
     MaterialTheme(
         colorScheme = if (useDark) FlashpaperDarkScheme else FlashpaperLightScheme,
         content = content,
     )
+}
+
+/**
+ * Keeps status and navigation bar icons legible against the active theme, like Apple's forced-dark
+ * windows showing light status bar content: light icons while dark, dark icons only on a light
+ * follow-system screen. A nested theme restores the enclosing theme's icons when it leaves.
+ */
+@Composable
+private fun SystemBarIconsMatchTheme(darkTheme: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(view, darkTheme) {
+        val window = view.context.findActivity()?.window
+        if (view.isInEditMode || window == null) return@DisposableEffect onDispose {}
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        val previousStatus = controller.isAppearanceLightStatusBars
+        val previousNavigation = controller.isAppearanceLightNavigationBars
+        controller.isAppearanceLightStatusBars = !darkTheme
+        controller.isAppearanceLightNavigationBars = !darkTheme
+        onDispose {
+            controller.isAppearanceLightStatusBars = previousStatus
+            controller.isAppearanceLightNavigationBars = previousNavigation
+        }
+    }
 }
