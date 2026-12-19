@@ -268,10 +268,15 @@ fun FlashpaperAppRoot(
                 modifier = modifier,
                 suggestedProfileName = container.cloud.authRepository::suggestedProfileName,
                 onProfileSetupSkipped = { user ->
-                    container.cloud.authRepository.updateCachedUser(
-                        user = user,
-                        markProfileSetupComplete = true,
-                    )
+                    persistOnboardingProfileSkip(container.cloud.authRepository, user)
+                },
+                onSensorPermissionLaunched = { setting, permissions ->
+                    SensorPermissionRequestTracker(
+                        context.applicationContext.getSharedPreferences(
+                            SensorPermissionRequestTracker.PREFERENCES_NAME,
+                            Context.MODE_PRIVATE,
+                        ),
+                    ).recordLaunch(setting, permissions)
                 },
                 groupCapturePreferencesStore = container.sensorPreferencesStore,
                 requestGoogleSignIn = requestGoogleSignIn,
@@ -409,8 +414,7 @@ private fun FlashpaperMainNavHost(
         } else {
             pendingPermissionCallback = onResult
             try {
-                sensorPermissionLauncher.launch(permissions)
-                sensorPermissionRequests.recordLaunch(setting, permissions)
+                sensorPermissionRequests.launchAndRecord(setting, permissions, sensorPermissionLauncher::launch)
                 requestedSensorPermissions = (requestedSensorPermissions + setting.name).distinct()
             } catch (error: Exception) {
                 pendingPermissionCallback = null
@@ -1025,7 +1029,7 @@ private fun resolveGoogleWebClientId(context: Context): String? {
     return resolved
 }
 
-private fun permissionsForSensor(setting: SensorSetting): Array<String> = when (setting) {
+internal fun permissionsForSensor(setting: SensorSetting): Array<String> = when (setting) {
     SensorSetting.MOTION -> arrayOf(Manifest.permission.ACTIVITY_RECOGNITION)
     SensorSetting.LOCATION,
     SensorSetting.WEATHER,

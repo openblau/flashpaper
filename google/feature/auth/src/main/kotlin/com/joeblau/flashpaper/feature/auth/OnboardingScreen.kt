@@ -93,6 +93,7 @@ import com.joeblau.flashpaper.core.model.AuthRepository
 import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
+import com.joeblau.flashpaper.core.model.SensorSetting
 import com.joeblau.flashpaper.core.model.UserRepository
 import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
 import com.joeblau.flashpaper.core.sensors.SensorAccess
@@ -462,6 +463,12 @@ fun OnboardingScreen(
     groupCapturePreferencesStore: GroupCapturePreferencesStore? = null,
     requestGoogleSignIn: (suspend () -> Result<FlashUser>)? = null,
     enableDemoSignInFallback: Boolean = true,
+    /**
+     * Called right after Android accepted a sensor permission launch, so the app can remember
+     * that the system dialog was really shown (a later denial then reads as DENIED, not
+     * NOT_DETERMINED).
+     */
+    onSensorPermissionLaunched: (SensorSetting, Array<String>) -> Unit = { _, _ -> },
     initialStep: OnboardingStep = OnboardingStep.GOOGLE_ACCOUNT,
     environmentOverride: OnboardingEnvironment? = null,
     reduceMotionOverride: Boolean? = null,
@@ -829,12 +836,12 @@ fun OnboardingScreen(
                 OnboardingStep.LOCATION -> {
                     if (env.locationPermission == OnboardingPermissionState.NOT_DETERMINED) {
                         isLoading = true
-                        locationPermissionLauncher.launch(
-                            arrayOf(
-                                Manifest.permission.ACCESS_FINE_LOCATION,
-                                Manifest.permission.ACCESS_COARSE_LOCATION,
-                            ),
+                        val permissions = arrayOf(
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION,
                         )
+                        locationPermissionLauncher.launch(permissions)
+                        onSensorPermissionLaunched(SensorSetting.LOCATION, permissions)
                     } else {
                         finishSharingStep(OnboardingStep.LOCATION, env.locationPermission == OnboardingPermissionState.GRANTED)
                     }
@@ -844,6 +851,10 @@ fun OnboardingScreen(
                     if (env.isMotionAvailable && env.motionPermission == OnboardingPermissionState.NOT_DETERMINED) {
                         isLoading = true
                         motionPermissionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
+                        onSensorPermissionLaunched(
+                            SensorSetting.MOTION,
+                            arrayOf(Manifest.permission.ACTIVITY_RECOGNITION),
+                        )
                     } else {
                         finishSharingStep(OnboardingStep.MOTION, env.motionPermission == OnboardingPermissionState.GRANTED)
                     }
@@ -894,6 +905,10 @@ fun OnboardingScreen(
                                 OnboardingPermissionState.NOT_DETERMINED -> {
                                     isLoading = true
                                     weatherLocationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                    onSensorPermissionLaunched(
+                                        SensorSetting.WEATHER,
+                                        arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION),
+                                    )
                                 }
 
                                 OnboardingPermissionState.DENIED -> {
