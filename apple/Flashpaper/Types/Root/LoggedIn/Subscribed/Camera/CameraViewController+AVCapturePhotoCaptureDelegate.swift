@@ -103,6 +103,40 @@ nonisolated enum PhotoCompositor {
     }
 }
 
+/// The asynchronous work between the shutter and the upload. A send can be
+/// cancelled while any step is in flight, so the caller rechecks after each one.
+struct CaptureSendSteps {
+    var preparePhoto: @MainActor (Data, UIImage?, String?, CaptureSensors) async throws -> PreparedPhoto
+    var prepareMovie: @MainActor (RecordedMovie, MovieMetadataSnapshot, UIImage?,
+                                  @escaping @MainActor @Sendable () -> Void) async throws -> URL
+    var resolveRecipients: @MainActor (CKRecord) async -> Result<MessageRecipients, Error>
+    var prepareMessages: @MainActor (Result<MessageRecipients, Error>, MediaCapture) async -> SendPreparationResult
+    var outputURL: @MainActor (FileExtension) -> URL
+
+    static var live: CaptureSendSteps {
+        CaptureSendSteps(
+            preparePhoto: { data, watermark, group, sensors in
+                try await PhotoCompositor.prepare(data, watermark: watermark, group: group, sensors: sensors)
+            },
+            prepareMovie: { recorded, metadata, watermark, onMusicUnavailable in
+                let movie = AVURLAsset(url: recorded.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                return try await VideoWatermarkCompositor.prepare(
+                    movie,
+                    watermark: watermark,
+                    metadata: metadata.items,
+                    music: metadata.music?.clip,
+                    segments: recorded.segments,
+                    audioMode: recorded.audioMode,
+                    onMusicUnavailable: onMusicUnavailable
+                )
+            },
+            resolveRecipients: { await CKContainer.flashpaper.resolveRecipients(for: $0) },
+            prepareMessages: { await CKContainer.flashpaper.prepareMessages(for: $0, with: $1) },
+            outputURL: { URL.randomOutboxSaveURL(with: $0) }
+        )
+    }
+}
+
 extension CameraViewController: AVCapturePhotoCaptureDelegate {
     // Delegate callbacks can arrive after another shutter tap. Keep the recipient,
     // watermark and send ID tied to the original photo settings.
@@ -131,54 +165,56 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
         }
 
         Task { @MainActor [weak self] in
-            guard let self, let capture = self.photoCaptures.removeValue(forKey: id) else { return }
-            let sendID = capture.sendID
-            guard self.isSendPending(sendID) else { return }
-            guard let targetGroup = capture.group else {
-                self.handlePreparedMessages(.failed("No group selected."), for: sendID)
-                return
-            }
-            let groupName = targetGroup[GroupKey.name] as? String
-            let watermark = capture.watermark
-            self.animateCapture(.photo(rawImageData), watermark: watermark, recipient: targetGroup.recordID, sendID: sendID)
+            await self?.sendCapturedPhoto(rawImageData, id: id)
+        }
+    }
 
-            let prepared: PreparedPhoto
+    func sendCapturedPhoto(_ rawImageData: Data, id: Int64) async {
+        guard let capture = photoCaptures.removeValue(forKey: id) else { return }
+        let steps = captureSendSteps
+        let sendID = capture.sendID
+        guard isSendPending(sendID) else { return }
+        guard let targetGroup = capture.group else {
+            handlePreparedMessages(.failed("No group selected."), for: sendID)
+            return
+        }
+        let groupName = targetGroup[GroupKey.name] as? String
+        let watermark = capture.watermark
+        animateCapture(.photo(rawImageData), watermark: watermark, recipient: targetGroup.recordID, sendID: sendID)
+
+        let prepared: PreparedPhoto
+        do {
+            prepared = try await steps.preparePhoto(rawImageData, watermark, groupName, capture.sensors)
+        } catch {
+            handlePreparedMessages(.failed(error.localizedDescription), for: sendID)
+            AppLogger.fileManager.error("Failed preparing captured photo: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+        guard isSendPending(sendID) else { return }
+
+        let outputFileURL = steps.outputURL(prepared.fileExtension)
+        defer { cleanUp(url: outputFileURL) }
+        do {
+            try prepared.data.write(to: outputFileURL, options: .atomic)
+        } catch {
+            handlePreparedMessages(.failed("Couldn’t save photo."), for: sendID)
+            AppLogger.fileManager.error("Failed writing captured photo: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+
+        guard isSendPending(sendID) else { return }
+        let recipients = await steps.resolveRecipients(targetGroup)
+        guard isSendPending(sendID) else { return }
+        let preparationResult = await steps.prepareMessages(recipients, .photo(outputFileURL))
+        handlePreparedMessages(preparationResult, for: sendID)
+
+        if case .ready = preparationResult, UserDefaults.standard.bool(forKey: Constant.settingAutoSave) {
             do {
-                prepared = try await PhotoCompositor.prepare(
-                    rawImageData, watermark: watermark, group: groupName, sensors: capture.sensors
-                )
+                try await PhotoLibraryAsset.photo(
+                    prepared.data, uniformTypeIdentifier: prepared.uniformTypeIdentifier
+                ).save()
             } catch {
-                self.handlePreparedMessages(.failed(error.localizedDescription), for: sendID)
-                AppLogger.fileManager.error("Failed preparing captured photo: \(error.localizedDescription, privacy: .public)")
-                return
-            }
-            guard self.isSendPending(sendID) else { return }
-
-            let outputFileURL = URL.randomOutboxSaveURL(with: prepared.fileExtension)
-            defer { self.cleanUp(url: outputFileURL) }
-            do {
-                try prepared.data.write(to: outputFileURL, options: .atomic)
-            } catch {
-                self.handlePreparedMessages(.failed("Couldn’t save photo."), for: sendID)
-                AppLogger.fileManager.error("Failed writing captured photo: \(error.localizedDescription, privacy: .public)")
-                return
-            }
-
-            guard self.isSendPending(sendID) else { return }
-            let container = CKContainer.flashpaper
-            let recipients = await container.resolveRecipients(for: targetGroup)
-            guard self.isSendPending(sendID) else { return }
-            let preparationResult = await container.prepareMessages(for: recipients, with: .photo(outputFileURL))
-            self.handlePreparedMessages(preparationResult, for: sendID)
-
-            if case .ready = preparationResult, UserDefaults.standard.bool(forKey: Constant.settingAutoSave) {
-                do {
-                    try await PhotoLibraryAsset.photo(
-                        prepared.data, uniformTypeIdentifier: prepared.uniformTypeIdentifier
-                    ).save()
-                } catch {
-                    AppLogger.photoLibrary.error("Failed auto-saving photo to Photos: \(error.localizedDescription, privacy: .public)")
-                }
+                AppLogger.photoLibrary.error("Failed auto-saving photo to Photos: \(error.localizedDescription, privacy: .public)")
             }
         }
     }

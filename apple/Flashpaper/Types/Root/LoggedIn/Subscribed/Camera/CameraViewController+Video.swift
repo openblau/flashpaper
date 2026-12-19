@@ -409,20 +409,13 @@ extension CameraViewController {
             return
         }
         guard isSendPending(sendID) else { return }
-        let container = CKContainer.flashpaper
-        async let lookup = container.resolveRecipients(for: group)
+        let steps = captureSendSteps
+        let resolveRecipients = steps.resolveRecipients
+        async let lookup = resolveRecipients(group)
         let start = ContinuousClock.now
         let movieURL: URL
         do {
-            let movie = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            movieURL = try await VideoWatermarkCompositor.prepare(
-                movie,
-                watermark: watermark,
-                metadata: metadata.items,
-                music: metadata.music?.clip,
-                segments: recorded.segments,
-                audioMode: recorded.audioMode
-            ) { [weak self] in
+            movieURL = try await steps.prepareMovie(recorded, metadata, watermark) { [weak self] in
                 guard let self, isSendPending(sendID) else { return }
                 showSendError("Song unavailable. Sending without music.", feedback: .warning)
             }
@@ -440,7 +433,7 @@ extension CameraViewController {
         AppLogger.avFoundation.info("Movie preparation took \(String(describing: start.duration(to: .now)), privacy: .public)")
         let recipients = await lookup
         guard isSendPending(sendID) else { return }
-        let preparationResult = await container.prepareMessages(for: recipients, with: .movie(movieURL))
+        let preparationResult = await steps.prepareMessages(recipients, .movie(movieURL))
         handlePreparedMessages(preparationResult, for: sendID)
 
         if case .ready = preparationResult, UserDefaults.standard.bool(forKey: Constant.settingAutoSave) {

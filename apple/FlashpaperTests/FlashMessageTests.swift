@@ -26,6 +26,30 @@ struct FlashMessageTests {
         #expect(entry["NSExtensionPrincipalClass"] == "FlashpaperMessages.MessagesViewController")
     }
 
+    // The simulator has no camera, so the photo output never has a ready
+    // connection. Starting a capture anyway raises inside AVFoundation.
+    @Test func shutterReportsAnUnreadyCameraWithoutCapturing() throws {
+        let camera = FlashCamera()
+        camera.frame = CGRect(x: 0, y: 0, width: 402, height: 810)
+        camera.observePreview(Just(true))
+        camera.layoutIfNeeded()
+        var errors = [String]()
+        var captures = 0
+        camera.onError = { errors.append($0) }
+        camera.onCapture = { _ in captures += 1 }
+        let shutter = try #require(camera.descendant(UIButton.self, label: "Take a photo"))
+        #expect(!shutter.isHidden)
+        shutter.sendActions(for: .touchDown)
+        shutter.sendActions(for: .touchUpInside)
+        #expect(errors == ["The camera is temporarily unavailable."])
+        #expect(captures == 0)
+        // No photo is in flight, so the editor stays usable and a retry reports again.
+        #expect(camera.editor.isUserInteractionEnabled)
+        shutter.sendActions(for: .touchDown)
+        shutter.sendActions(for: .touchUpInside)
+        #expect(errors.count == 2)
+    }
+
     @Test func interruptedPreviewRecoversWithoutReopeningMessages() throws {
         let camera = FlashCamera()
         camera.frame = CGRect(x: 0, y: 0, width: 404, height: 330)

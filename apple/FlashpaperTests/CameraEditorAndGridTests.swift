@@ -1085,6 +1085,68 @@ struct CameraFlipAnimationTests {
         }
     }
 
+    @Test("A repeated request for the controller on screen is dropped instead of replayed")
+    func repeatedPresentationIsDropped() {
+        var queue = CameraPresentationQueue()
+        queue.request(.menu)
+        #expect(queue.consume(ready: false, onScreen: .menu) == nil)
+        #expect(queue.pending == nil)
+        queue.request(.search)
+        #expect(queue.consume(ready: false, onScreen: .menu) == nil)
+        #expect(queue.pending == .search)
+        #expect(queue.consume(ready: true, onScreen: nil) == .search)
+        queue.request(.playback)
+        #expect(queue.consume(ready: true, onScreen: .playback) == nil && queue.pending == nil)
+    }
+
+    @MainActor @Test("A request made during a programmatic dismissal is presented once it finishes, and a repeat is not replayed")
+    func presentationAfterProgrammaticDismissal() async throws {
+        let previous = Current.presentViewContollersSubject.value
+        Current.presentViewContollersSubject.send(.none)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = CameraViewController()
+        window.rootViewController = UINavigationController(rootViewController: camera)
+        window.isHidden = false
+        defer {
+            camera.dismiss(animated: false)
+            window.isHidden = true
+            Current.presentViewContollersSubject.send(previous)
+        }
+        window.layoutIfNeeded()
+        func wait(until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        func topOfSheet() -> UIViewController? {
+            (camera.presentedViewController as? UINavigationController)?.topViewController
+        }
+
+        let item = try #require(camera.navigationItem.leftBarButtonItem)
+        let action = try #require(item.action)
+        UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+        try await wait { topOfSheet() is MenuViewController && camera.transitionCoordinator == nil }
+        let menu = try #require(topOfSheet() as? MenuViewController)
+
+        // The menu's Close button dismisses programmatically. Ask for search while it leaves.
+        menu.closeMenuAction()
+        #expect(camera.presentedViewController?.isBeingDismissed == true)
+        Current.presentViewContollersSubject.send(.search)
+        try await wait { topOfSheet() is SearchContactsViewController && camera.transitionCoordinator == nil }
+        #expect(topOfSheet() is SearchContactsViewController)
+
+        // Asking again while search is up must not reopen it after it closes.
+        Current.presentViewContollersSubject.send(.none)
+        Current.presentViewContollersSubject.send(.search)
+        try await Task.sleep(for: .milliseconds(50))
+        camera.dismiss(animated: true)
+        try await wait { camera.presentedViewController == nil }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(camera.presentedViewController == nil)
+    }
+
     @Test("A stalled preview gets one automatic repair and a retry only if it is still blank")
     @MainActor
     func previewRecovery() async {
@@ -1551,6 +1613,116 @@ struct CameraFlipAnimationTests {
         #expect(controller.photoCaptures[42] != nil)
         controller.failPhoto(41)
         #expect(controller.photoCaptures.count == 1)
+    }
+
+    @Test("Cancelling a photo send while it is being prepared stops before the file write and upload preparation")
+    @MainActor
+    func photoSendCancelledDuringPreparation() async throws {
+        let harness = try SendCancellationHarness()
+        let gate = AsyncGate()
+        harness.steps.preparePhoto = { _, _, _, _ in
+            await gate.wait()
+            return PreparedPhoto(data: Data([1, 2, 3]), uniformTypeIdentifier: "public.jpeg")
+        }
+        harness.install()
+        let sendID = harness.beginSend(photoID: 51)
+        let send = Task { await harness.camera.sendCapturedPhoto(harness.photo, id: 51) }
+        try await gate.waitUntilEntered()
+        harness.cancelSend()
+        #expect(!harness.camera.isSendPending(sendID))
+        gate.open()
+        await send.value
+        #expect(harness.events == [])
+        #expect(!FileManager.default.fileExists(atPath: harness.output.path))
+    }
+
+    @Test("Cancelling a photo send while recipients resolve skips upload preparation and removes the outbox file")
+    @MainActor
+    func photoSendCancelledDuringRecipientLookup() async throws {
+        let harness = try SendCancellationHarness()
+        let gate = AsyncGate()
+        harness.steps.resolveRecipients = { [harness] _ in
+            harness.record(FileManager.default.fileExists(atPath: harness.output.path) ? "resolve:written" : "resolve")
+            await gate.wait()
+            return .failure(CancellationError())
+        }
+        harness.install()
+        harness.beginSend(photoID: 52)
+        let send = Task { await harness.camera.sendCapturedPhoto(harness.photo, id: 52) }
+        try await gate.waitUntilEntered()
+        harness.cancelSend()
+        gate.open()
+        await send.value
+        #expect(harness.events == ["output", "resolve:written"])
+        #expect(!FileManager.default.fileExists(atPath: harness.output.path))
+    }
+
+    @Test("Cancelling a video send during watermark export skips upload preparation and deletes both movies")
+    @MainActor
+    func videoSendCancelledDuringExport() async throws {
+        let harness = try SendCancellationHarness()
+        let gate = AsyncGate()
+        let recorded = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).mov")
+        let exported = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).mov")
+        defer {
+            try? FileManager.default.removeItem(at: recorded)
+            try? FileManager.default.removeItem(at: exported)
+        }
+        try Data([0]).write(to: recorded)
+        harness.steps.prepareMovie = { _, _, _, _ in
+            await gate.wait()
+            try Data([1]).write(to: exported)
+            return exported
+        }
+        harness.install()
+        let sendID = harness.beginSend()
+        let movie = RecordedMovie(url: recorded, segments: [], audioMode: .videoOnly)
+        let send = Task {
+            await harness.camera.finishRecording(movie, metadata: .capture(group: "Friends"), watermark: nil,
+                                                 group: harness.group, sendID: sendID)
+        }
+        try await gate.waitUntilEntered()
+        harness.cancelSend()
+        gate.open()
+        await send.value
+        #expect(!harness.events.contains("prepareMessages"))
+        #expect(!FileManager.default.fileExists(atPath: recorded.path))
+        #expect(!FileManager.default.fileExists(atPath: exported.path))
+    }
+
+    @Test("A failed video preparation deletes the recorded movie")
+    @MainActor
+    func failedVideoPreparationDeletesRecording() async throws {
+        let harness = try SendCancellationHarness()
+        let recorded = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).mov")
+        defer { try? FileManager.default.removeItem(at: recorded) }
+        try Data([0]).write(to: recorded)
+        harness.steps.prepareMovie = { _, _, _, _ in throw CocoaError(.fileReadCorruptFile) }
+        harness.install()
+        let sendID = harness.beginSend()
+        await harness.camera.finishRecording(RecordedMovie(url: recorded, segments: [], audioMode: .videoOnly),
+                                             metadata: .capture(group: "Friends"), watermark: nil,
+                                             group: harness.group, sendID: sendID)
+        #expect(!harness.events.contains("prepareMessages"))
+        #expect(!FileManager.default.fileExists(atPath: recorded.path))
+        #expect(!harness.camera.isSendPending(sendID))
+    }
+
+    @Test("Launch removes capture files left by a previous process and keeps this launch's files")
+    func launchSweepsCaptureLeftovers() throws {
+        let directory = URL.temporaryDirectory.appending(path: "outbox-sweep-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stale = directory.appending(path: "stale.mov")
+        let current = directory.appending(path: "current.jpg")
+        try Data([0]).write(to: stale)
+        try Data([1]).write(to: current)
+        let launch = Date()
+        try FileManager.default.setAttributes([.creationDate: launch.addingTimeInterval(-60)], ofItemAtPath: stale.path)
+        try FileManager.default.setAttributes([.creationDate: launch.addingTimeInterval(1)], ofItemAtPath: current.path)
+        URL.removeCaptureLeftovers(createdBefore: launch, in: [directory])
+        #expect(!FileManager.default.fileExists(atPath: stale.path))
+        #expect(FileManager.default.fileExists(atPath: current.path))
     }
 
     @Test("Both the artwork and native switch toggle music sync exactly once")
@@ -3444,5 +3616,83 @@ struct PeerMigrationGapTests {
         #expect(!cache.update(StoredPhoneRoster(sent: 12, payload: first), row: row(member.peer, state: .invited),
                               local: local))
         #expect(!cache.update(StoredPhoneRoster(sent: 12, payload: Data([9])), row: member, local: local))
+    }
+}
+
+/// Suspends one asynchronous send step until the test has cancelled the send.
+@MainActor
+private final class AsyncGate {
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var isOpen = false
+    private(set) var entered = false
+
+    func wait() async {
+        entered = true
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiter = $0 }
+    }
+
+    func waitUntilEntered() async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !entered, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(entered)
+    }
+
+    func open() {
+        isOpen = true
+        waiter?.resume()
+        waiter = nil
+    }
+}
+
+/// A camera whose asynchronous send steps record what ran after a cancellation.
+@MainActor
+private final class SendCancellationHarness {
+    let camera = CameraViewController()
+    let group: CKRecord
+    let output = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).jpg")
+    let photo: Data
+    var steps = CaptureSendSteps.live
+    private(set) var events = [String]()
+
+    init() throws {
+        camera.loadViewIfNeeded()
+        group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Friends"
+        photo = try #require(makeSolidImage(size: CGSize(width: 64, height: 64), color: .red).jpegData(compressionQuality: 0.8))
+        steps.preparePhoto = { _, _, _, _ in PreparedPhoto(data: Data([1, 2, 3]), uniformTypeIdentifier: "public.jpeg") }
+        steps.prepareMovie = { _, _, _, _ in throw CocoaError(.fileReadCorruptFile) }
+        steps.outputURL = { [unowned self] _ in
+            record("output")
+            return output
+        }
+        steps.resolveRecipients = { [unowned self] _ in
+            record("resolve")
+            return .failure(CancellationError())
+        }
+        steps.prepareMessages = { [unowned self] _, _ in
+            record("prepareMessages")
+            return .failed("Test")
+        }
+    }
+
+    func record(_ event: String) { events.append(event) }
+
+    func install() { camera.captureSendSteps = steps }
+
+    @discardableResult
+    func beginSend(photoID: Int64? = nil) -> UUID {
+        let sendID = UUID()
+        camera.startCancelCountdown(for: sendID)
+        if let photoID {
+            camera.photoCaptures[photoID] = .init(sendID: sendID, group: group, watermark: nil, sensors: CaptureSensors())
+        }
+        return sendID
+    }
+
+    func cancelSend() {
+        camera.perform(NSSelectorFromString("cancelSendAction"))
     }
 }

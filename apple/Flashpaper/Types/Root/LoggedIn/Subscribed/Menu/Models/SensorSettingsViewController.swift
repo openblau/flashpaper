@@ -39,9 +39,7 @@ final class SensorSettingsViewController: UITableViewController {
     private var pendingAccess: Setting?
     private var cancellables = Set<AnyCancellable>()
 
-    init(preferences: GroupCapturePreferences = GroupCapturePreferences(
-        account: Current.cloudKitUserSubject.value?.recordID.recordName
-    ),
+    init(preferences: GroupCapturePreferences = .forProfile(Current.cloudKitUserSubject.value),
          locationStatus: @escaping () -> CLAuthorizationStatus = { Current.locationManager.authorizationStatus },
          requestLocation: @escaping () -> Void = { Current.locationManager.requestWhenInUseAuthorization() })
     {

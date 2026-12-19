@@ -740,23 +740,37 @@ nonisolated enum RecordingError: Error {
     case unavailable, noFrames, noAudio, writeFailed
 }
 
+nonisolated protocol MovieSampleReceiver: AnyObject {
+    nonisolated(nonsending) func append(_ sampleBuffer: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>) async throws
+    func finish()
+}
+
+nonisolated extension AVAssetWriterInput.SampleBufferReceiver: MovieSampleReceiver {}
+
 /// Serialize each encoder input independently. The initial burst of buffered frames
 /// can exceed the encoder's immediate capacity. Never block the capture delegate
 /// or silently drop a frame when the encoder needs time to catch up.
-private nonisolated final class MovieTrack: Sendable {
+nonisolated final class MovieTrack: Sendable {
     private typealias Sample = CMReadySampleBuffer<CMSampleBuffer.DynamicContent>
     private let samples: AsyncStream<Sample>.Continuation
     private let consumer: Task<Void, Error>
 
-    init(_ receiver: sending AVAssetWriterInput.SampleBufferReceiver, capacity: Int) {
+    init(_ receiver: sending some MovieSampleReceiver, capacity: Int) {
         let (stream, continuation) = AsyncStream<Sample>.makeStream(bufferingPolicy: .bufferingOldest(capacity))
         samples = continuation
         consumer = Task(priority: .userInitiated) {
-            for await sample in stream {
+            do {
+                for await sample in stream {
+                    try Task.checkCancellation()
+                    try await receiver.append(sample)
+                }
                 try Task.checkCancellation()
-                try await receiver.append(sample)
+            } catch is CancellationError {
+                // The writer cancels only after every consumer returns. Mark this input
+                // finished so another input never waits to interleave with it meanwhile.
+                receiver.finish()
+                throw CancellationError()
             }
-            try Task.checkCancellation()
             receiver.finish()
         }
     }
@@ -964,10 +978,21 @@ nonisolated final class MovieRecording {
         let picture = video.cancel()
         let sound = audio?.cancel()
         nonisolated(unsafe) let writer = self.writer
-        if writer.status == .writing { writer.cancelWriting() }
-        return Task {
-            _ = await picture.result
-            if let sound { _ = await sound.result }
+        return Self.cancelWriting(after: [picture] + (sound.map { [$0] } ?? [])) {
+            if writer.status == .writing { writer.cancelWriting() }
+        }
+    }
+
+    /// AVAssetWriter must not cancel while an input is still appending. Cancelled
+    /// consumers stop before their next sample, so wait for any append in flight.
+    static func cancelWriting(after consumers: [Task<Void, Error>],
+                              _ cancelWriting: @escaping @Sendable () -> Void) -> Task<Void, Never> {
+        Task {
+            for consumer in consumers {
+                consumer.cancel()
+                _ = await consumer.result
+            }
+            cancelWriting()
         }
     }
 
@@ -1049,11 +1074,9 @@ nonisolated final class MovieRecording {
                 guard writer.status == .completed else { throw writer.error ?? RecordingError.writeFailed }
                 completion(.success(RecordedMovie(url: writer.outputURL, segments: finalSegments, audioMode: audioMode)))
             } catch {
-                picture.cancel()
-                sound?.cancel()
-                if writer.status == .writing { writer.cancelWriting() }
-                _ = await picture.result
-                if let sound { _ = await sound.result }
+                await Self.cancelWriting(after: [picture] + (sound.map { [$0] } ?? [])) {
+                    if writer.status == .writing { writer.cancelWriting() }
+                }.value
                 completion(.failure(error))
             }
         }

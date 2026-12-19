@@ -114,10 +114,30 @@ struct CameraPresentationQueue {
         }
     }
 
-    mutating func consume(ready: Bool) -> ShowViewController? {
-        guard ready, let pending else { return nil }
+    /// A repeated request for the controller already on screen is dropped, so
+    /// it cannot replay after the user dismisses that controller.
+    mutating func consume(ready: Bool, onScreen: ShowViewController? = nil) -> ShowViewController? {
+        guard let pending else { return nil }
+        guard pending != onScreen else {
+            self.pending = nil
+            return nil
+        }
+        guard ready else { return nil }
         self.pending = nil
         return pending
+    }
+}
+
+/// Programmatic dismissals never reach `presentationControllerDidDismiss`.
+/// Report every dismissal so a request queued meanwhile can be presented.
+final class CameraSheetNavigationController: UINavigationController {
+    var presentation: ShowViewController = .none
+    var onDismiss: (() -> Void)?
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        guard isBeingDismissed || presentingViewController == nil else { return }
+        onDismiss?()
     }
 }
 
@@ -234,6 +254,7 @@ final class CameraViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
 
     var photoCaptures = [Int64: PhotoCapture]()
+    var captureSendSteps = CaptureSendSteps.live
     private var recording: (sendID: UUID, syncMusic: Bool, monitorPlayer: AVAudioPlayer?)?
     private let cancelProgressView = CancelSendProgressView(frame: .zero)
     private let sendProgressView = IndeterminateProgressView()
@@ -369,13 +390,18 @@ final class CameraViewController: UIViewController {
         return cv
     }()
 
-    private lazy var menuViewController: UINavigationController = {
-        UINavigationController(rootViewController: MenuViewController())
-    }()
+    private lazy var menuViewController: UINavigationController = cameraSheet(MenuViewController(), as: .menu)
 
-    private lazy var searchViewController: UINavigationController = {
-        UINavigationController(rootViewController: SearchContactsViewController())
-    }()
+    private lazy var searchViewController: UINavigationController = cameraSheet(SearchContactsViewController(), as: .search)
+
+    private func cameraSheet(_ root: UIViewController, as presentation: ShowViewController) -> UINavigationController {
+        let sheet = CameraSheetNavigationController(rootViewController: root)
+        sheet.presentation = presentation
+        sheet.onDismiss = { [weak self] in
+            DispatchQueue.main.async { self?.drainPendingPresentation() }
+        }
+        return sheet
+    }
 
     private weak var playbackViewController: PlaybackNavigationController?
 
@@ -474,8 +500,17 @@ final class CameraViewController: UIViewController {
             !navigationController.isBeingDismissed && navigationController.transitionCoordinator == nil
     }
 
+    private var cameraPresentationOnScreen: ShowViewController? {
+        if playbackViewController != nil { return .playback }
+        guard let sheet = presentedViewController as? CameraSheetNavigationController, !sheet.isBeingDismissed else {
+            return nil
+        }
+        return sheet.presentation
+    }
+
     private func drainPendingPresentation() {
-        guard let request = presentationQueue.consume(ready: canDisplayCameraPresentation) else { return }
+        guard let request = presentationQueue.consume(ready: canDisplayCameraPresentation,
+                                                      onScreen: cameraPresentationOnScreen) else { return }
         switch request {
         case .menu:
             present(menuViewController, animated: true)
@@ -730,7 +765,9 @@ final class CameraViewController: UIViewController {
         if Current.editingSubject.value != .none {
             Current.editingSubject.send(.none)
         }
+        presentationQueue.request(.playback)
         Current.presentViewContollersSubject.value = .playback
+        drainPendingPresentation()
     }
 
     @objc private func showMenuAction() {
@@ -969,6 +1006,8 @@ extension CameraViewController: ViewBootstrappable {
                         CKContainer.flashpaper.loadInbox()
                         self.cameraSession.restoreMicrophone()
                         self.resumeCamera()
+                        // A request made while the deck was leaving waits for this point.
+                        self.drainPendingPresentation()
                     }
                 case .none:
                     break

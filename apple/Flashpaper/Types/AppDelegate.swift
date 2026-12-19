@@ -25,6 +25,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
         // No upload survives a relaunch. Sealed assets left by a crash or kill mid-upload are orphans.
         CKContainer.flashpaper.cleanUpEncryptedOutbox()
+        // Files from this launch are newer than the cutoff, so the sweep can run concurrently.
+        let launch = Date()
+        DispatchQueue.global(qos: .utility).async { URL.removeCaptureLeftovers(createdBefore: launch) }
 
         // Global appearance
         UIView.appearance().overrideUserInterfaceStyle = .dark

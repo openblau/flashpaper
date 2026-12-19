@@ -427,6 +427,50 @@ struct CaptureSensorTests {
         #expect(!restored[sharing: .location] && !restored[sharing: .motion])
     }
 
+    @Test func menuSensorSettingsShareTheCameraAccountScope() throws {
+        let suite = "Flashpaper.ProfileSensorScopeTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = CKRecord(recordType: .userAlias, recordID: .init(recordName: "flashpaper-user-X"))
+        profile[UserAliasKey.creator] = CKRecord.Reference(recordID: .init(recordName: "X"), action: .none)
+        #expect(profile.stableAccountIdentifier != profile.recordID.recordName)
+        // A consent stored under the alias record name before the stable account migrates.
+        defaults.set(false, forKey: "camera.sharing.flashpaper-user-X.\(GroupCapturePreferences.Setting.motion.rawValue)")
+
+        let menu = GroupCapturePreferences.forProfile(profile, defaults: defaults)
+        #expect(menu.account == "X")
+        #expect(!menu[sharing: .motion])
+        #expect(defaults.object(forKey: "camera.sharing.flashpaper-user-X.2") == nil)
+
+        // Menu -> Sensors turns map sharing off; the camera builds its
+        // preferences from the same profile's stable account and must see it.
+        let controller = SensorSettingsViewController(preferences: menu, locationStatus: { .authorizedWhenInUse },
+                                                      requestLocation: {})
+        controller.loadViewIfNeeded()
+        let row = try #require(SensorSettingsViewController.rows.firstIndex { $0.setting == .location })
+        let cell = controller.tableView(controller.tableView, cellForRowAt: IndexPath(row: row, section: 0))
+        let toggle = try #require(cell.accessoryView as? UISwitch)
+        #expect(toggle.isOn)
+        toggle.isOn = false
+        toggle.sendActions(for: .valueChanged)
+
+        let camera = GroupCapturePreferences(defaults: defaults, account: profile.stableAccountIdentifier)
+        #expect(!camera[sharing: .location] && !camera[sharing: .motion])
+        let point = CLLocation(latitude: 37.7749, longitude: -122.4194)
+        camera[.location, "friends"] = true
+        camera[.motion, "friends"] = true
+        let shot = camera.snapshot(for: "friends", location: point, address: "San Francisco", activity: .running)
+        #expect(shot.location == nil && shot.activity == nil)
+
+        // The camera's own migration also moves alias-scoped consent.
+        defaults.set(false, forKey: "camera.sharing.flashpaper-user-Y.8")
+        defaults.set(true, forKey: "camera.onboarding.flashpaper-user-Y.8")
+        let migrated = GroupCapturePreferences(defaults: defaults, account: "Y")
+        migrated.migrateAccount("Y", from: "flashpaper-user-Y", groups: [])
+        #expect(migrated.hasWeatherDecision && !migrated[sharing: .weather])
+        #expect(defaults.object(forKey: "camera.sharing.flashpaper-user-Y.8") == nil)
+    }
+
     @Test func weatherOnlyAtCapture() async throws {
         let suite = "Flashpaper.WeatherTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))

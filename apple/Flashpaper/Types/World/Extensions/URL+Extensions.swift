@@ -101,6 +101,23 @@ nonisolated extension URL {
             .appendingPathComponent("outbox", isDirectory: true)
     }
 
+    // MARK: - Leftovers
+
+    /// A process killed mid-capture or mid-send leaves its temporary media behind.
+    /// Nothing in these folders outlives the process that wrote it.
+    static func removeCaptureLeftovers(createdBefore cutoff: Date,
+                                       in directories: [URL] = [outboxURL, encryptedOutboxURL]) {
+        let fileManager = FileManager.default
+        for directory in directories {
+            let files = (try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey])) ?? []
+            for file in files {
+                guard let created = try? file.resourceValues(forKeys: [.creationDateKey]).creationDate,
+                      created < cutoff else { continue }
+                try? fileManager.removeItem(at: file)
+            }
+        }
+    }
+
     // MARK: - Private
 
     static func sortableTimestampUUID(for date: Date) -> String {
