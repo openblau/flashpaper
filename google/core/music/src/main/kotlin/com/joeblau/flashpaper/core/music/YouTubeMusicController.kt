@@ -258,35 +258,44 @@ class YouTubeMusicController(
 
     override fun play() {
         val controller = activeController ?: return
-        controller.transportControls.play()
-        _previewStartedByFlashpaper = true
-        val current = _nowPlaying.value
-        _nowPlaying.value = current.copy(
-            isPlaying = true,
-            lastPositionUpdateElapsedMs = elapsedRealtimeProvider(),
-        )
+        try {
+            controller.transportControls.play()
+            _previewStartedByFlashpaper = true
+            val current = _nowPlaying.value
+            _nowPlaying.value = current.copy(
+                isPlaying = true,
+                lastPositionUpdateElapsedMs = elapsedRealtimeProvider(),
+            )
+        } catch (_: RuntimeException) {
+            // A failed command leaves the last confirmed state intact.
+        }
     }
 
     override fun pause() {
         val controller = activeController ?: return
-        _previewStartedByFlashpaper = false
-        controller.transportControls.pause()
-        val current = _nowPlaying.value
-        val nowMs = elapsedRealtimeProvider()
-        _nowPlaying.value = current.copy(
-            isPlaying = false,
-            positionMs = current.extrapolatedPositionMs(nowMs),
-            lastPositionUpdateElapsedMs = nowMs,
-        )
+        try {
+            controller.transportControls.pause()
+            _previewStartedByFlashpaper = false
+            val current = _nowPlaying.value
+            val nowMs = elapsedRealtimeProvider()
+            _nowPlaying.value = current.copy(
+                isPlaying = false,
+                positionMs = current.extrapolatedPositionMs(nowMs),
+                lastPositionUpdateElapsedMs = nowMs,
+            )
+        } catch (_: RuntimeException) {
+            // A failed command leaves the last confirmed state intact.
+        }
     }
 
     override fun togglePlayback(): Boolean {
         val shouldPlay = !_nowPlaying.value.isPlaying
         if (shouldPlay) play() else pause()
-        return shouldPlay
+        return _nowPlaying.value.isPlaying
     }
 
     override fun seekTo(positionMs: Long): Long {
+        val controller = activeController ?: return _nowPlaying.value.positionMs
         val current = _nowPlaying.value
         val duration = current.durationMs
         val clamped = if (duration > 0L) {
@@ -294,16 +303,20 @@ class YouTubeMusicController(
         } else {
             positionMs.coerceAtLeast(0L)
         }
-        if (current.isPlaying) {
-            _previewStartedByFlashpaper = true
+        return try {
+            controller.transportControls.seekTo(clamped)
+            if (current.isPlaying) {
+                _previewStartedByFlashpaper = true
+            }
+            _nowPlaying.value = current.copy(
+                positionMs = clamped,
+                lastPositionUpdateElapsedMs = elapsedRealtimeProvider(),
+                track = current.track?.copy(positionMs = clamped),
+            )
+            clamped
+        } catch (_: RuntimeException) {
+            current.positionMs
         }
-        activeController?.transportControls?.seekTo(clamped)
-        _nowPlaying.value = current.copy(
-            positionMs = clamped,
-            lastPositionUpdateElapsedMs = elapsedRealtimeProvider(),
-            track = current.track?.copy(positionMs = clamped),
-        )
-        return clamped
     }
 
     override fun rewindFiveSeconds(): Long {
@@ -319,14 +332,19 @@ class YouTubeMusicController(
     override fun finishPreview() {
         if (!_previewStartedByFlashpaper) return
         _previewStartedByFlashpaper = false
-        activeController?.transportControls?.pause()
-        val current = _nowPlaying.value
-        val nowMs = elapsedRealtimeProvider()
-        _nowPlaying.value = current.copy(
-            isPlaying = false,
-            positionMs = current.extrapolatedPositionMs(nowMs),
-            lastPositionUpdateElapsedMs = nowMs,
-        )
+        val controller = activeController ?: return
+        try {
+            controller.transportControls.pause()
+            val current = _nowPlaying.value
+            val nowMs = elapsedRealtimeProvider()
+            _nowPlaying.value = current.copy(
+                isPlaying = false,
+                positionMs = current.extrapolatedPositionMs(nowMs),
+                lastPositionUpdateElapsedMs = nowMs,
+            )
+        } catch (_: RuntimeException) {
+            // Best-effort pause during teardown.
+        }
     }
 
     override fun releasePreviewOwnership() {
@@ -481,6 +499,7 @@ class YouTubeMusicController(
             }.getOrDefault(false)
 
         fun openInYouTubeMusic(context: Context, canonicalUrl: String): Boolean {
+            if (!MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl(canonicalUrl)) return false
             val uri = runCatching { Uri.parse(canonicalUrl) }.getOrNull() ?: return false
             if (isYouTubeMusicInstalled(context)) {
                 val appIntent = Intent(Intent.ACTION_VIEW, uri).apply {

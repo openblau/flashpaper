@@ -2,6 +2,7 @@ package com.joeblau.flashpaper.core.music
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.SystemClock
 import androidx.compose.runtime.Stable
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -123,7 +124,7 @@ class MusicProviderCoordinator(
     private val haptics: HapticsEngine? = null,
     private val spotifyInstalledProvider: () -> Boolean = { false },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-    private val elapsedRealtimeMs: () -> Long = { System.currentTimeMillis() },
+    private val elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val _state = MutableStateFlow(MusicPlaybackState())
