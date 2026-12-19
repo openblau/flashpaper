@@ -1309,6 +1309,41 @@ struct CameraFlipAnimationTests {
     }
     #endif
 
+    @Test("Music progress and notification generation stop when the panel leaves its window")
+    @MainActor
+    func musicTimerStopsOnViewChanges() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        let player = PreviewPlayer()
+        let panel = MusicPlaybackView(keyboardHeight: 347, player: player)
+        window.addSubview(panel)
+        #expect(player.notificationStartCount == 1)
+        panel.removeFromSuperview()
+        #expect(player.notificationEndCount == 1)
+        let reads = player.playbackTimeReads
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(player.playbackTimeReads == reads)
+        window.addSubview(panel)
+        panel.removeFromSuperview()
+        #expect(player.notificationStartCount == 2)
+        #expect(player.notificationEndCount == 2)
+    }
+
+    @Test("Finishing a photo capture recovers a missing processing callback independently")
+    @MainActor
+    func photoCaptureFinishesWithoutProcessing() {
+        let controller = CameraViewController()
+        let sensors = CaptureSensors(location: nil, address: nil, activity: nil, weatherArea: nil)
+        controller.photoCaptures[41] = .init(sendID: UUID(), group: nil, fileType: nil, watermark: nil, sensors: sensors)
+        controller.photoCaptures[42] = .init(sendID: UUID(), group: nil, fileType: nil, watermark: nil, sensors: sensors)
+        controller.failPhoto(41)
+        #expect(controller.photoCaptures[41] == nil)
+        #expect(controller.photoCaptures[42] != nil)
+        controller.failPhoto(41)
+        #expect(controller.photoCaptures.count == 1)
+    }
+
     @Test("Both the artwork and native switch toggle music sync exactly once")
     @MainActor
     func musicSyncCard() throws {

@@ -199,7 +199,8 @@ final class SavedTapsViewController: UICollectionViewController {
         }
         collectionView.deselectItem(at: indexPath, animated: false)
         Haptics.play(.tap)
-        present(SavedTapPager(items: items, startingAt: indexPath.item, store: store), animated: true)
+        guard let pager = SavedTapPager(items: items, startingAt: indexPath.item, store: store) else { return }
+        present(pager, animated: true)
     }
 
     override func collectionView(_: UICollectionView, didDeselectItemAt _: IndexPath) {

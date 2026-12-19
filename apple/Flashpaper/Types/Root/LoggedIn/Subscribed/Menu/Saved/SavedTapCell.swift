@@ -119,9 +119,7 @@ final class SavedTapCell: UICollectionViewCell {
             }
             if !Task.isCancelled, let (time, metadata) = try? await asset.load(.duration, .metadata) {
                 author = await metadata.loadPlaybackMetadata(movieURL: url).author
-                if time.seconds.isFinite, time.seconds > 0 {
-                    duration = Duration.seconds(time.seconds.rounded(.up)).formatted(.time(pattern: .minuteSecond))
-                }
+                duration = MediaDuration.label(time.seconds, rounded: .up)
             }
         } else if let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
             author = data.playbackMetadata?.author

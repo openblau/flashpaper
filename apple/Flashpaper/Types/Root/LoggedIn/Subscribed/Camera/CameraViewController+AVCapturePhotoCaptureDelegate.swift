@@ -113,7 +113,7 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
         let sensors: CaptureSensors
     }
 
-    private func failPhoto(_ id: Int64) {
+    func failPhoto(_ id: Int64) {
         guard let capture = photoCaptures.removeValue(forKey: id) else { return }
         handlePreparedMessages(.failed("Couldn’t capture photo."), for: capture.sendID)
     }
@@ -186,9 +186,11 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
     nonisolated func photoOutput(_: AVCapturePhotoOutput,
                                  didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings,
                                  error: Error?) {
+        let id = settings.uniqueID
+        // A successful finish normally follows processing, which already removed the capture.
+        // If processing never arrived, finish the pending send instead of leaving it stuck.
+        Task { @MainActor [weak self] in self?.failPhoto(id) }
         if let error {
-            let id = settings.uniqueID
-            Task { @MainActor [weak self] in self?.failPhoto(id) }
             AppLogger.avFoundation.error("Photo capture finished with error: \(error.localizedDescription, privacy: .public)")
         }
     }
