@@ -281,13 +281,15 @@ fun CameraScreen(
                             isDrawingEnabled = uiState.editState.activeTool == CameraEditorTool.DRAW,
                             onStrokeCompleted = viewModel::addDrawingStroke,
                             onStrokeStarted = viewModel::onDrawingStrokeStarted,
+                            onStrokeCancelled = viewModel::onDrawingStrokeCancelled,
                         )
 
                         TextOverlayCanvas(
                             state = uiState.editState.text,
                             isEditingText = uiState.editState.activeTool == CameraEditorTool.TEXT,
-                            onTextChanged = viewModel::updateCaptionText,
+                            onTextChanged = { text, _ -> viewModel.updateCaptionText(text) },
                             onTransformChanged = viewModel::transformCaptionText,
+                            captionResetRevision = uiState.editState.captionResetRevision,
                             onBackgroundTap = if (uiState.editState.activeTool == CameraEditorTool.TEXT) {
                                 { viewModel.dismissEditor(playHaptic = true) }
                             } else {

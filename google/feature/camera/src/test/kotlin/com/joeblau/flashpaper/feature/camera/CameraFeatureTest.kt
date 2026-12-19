@@ -593,6 +593,11 @@ class CameraFeatureTest {
         assertEquals(TopLeftNavMode.NONE, env.viewModel.uiState.value.topLeftNavMode)
         env.viewModel.onDrawingStrokeStarted()
         assertEquals(TopLeftNavMode.CLEAR, env.viewModel.uiState.value.topLeftNavMode)
+        env.viewModel.onDrawingStrokeCancelled()
+        assertEquals(TopLeftNavMode.NONE, env.viewModel.uiState.value.topLeftNavMode)
+        assertTrue(env.viewModel.uiState.value.editState.drawing.isEmpty)
+        assertFalse(env.viewModel.uiState.value.editState.hasWatermark)
+        env.viewModel.onDrawingStrokeStarted()
         env.viewModel.addDrawingStroke(
             InkStroke(
                 points = listOf(NormalizedPoint(0.1f, 0.1f)),
