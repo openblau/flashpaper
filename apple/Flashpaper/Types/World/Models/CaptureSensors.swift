@@ -214,9 +214,25 @@ struct GroupCapturePreferences {
         }
     }
 
+    /// Every screen must scope app-wide sensor consent to the same account the
+    /// camera reads: the profile creator, not the alias record name.
+    static func forProfile(_ profile: CKRecord?, defaults: UserDefaults = .standard) -> GroupCapturePreferences {
+        guard let profile else { return GroupCapturePreferences(defaults: defaults) }
+        let account = profile.stableAccountIdentifier
+        let preferences = GroupCapturePreferences(defaults: defaults, account: account)
+        preferences.migrateAccount(account, from: profile.recordID.recordName, groups: [])
+        return preferences
+    }
+
     func migrateAccount(_ account: String, from legacyAccount: String?, groups: [CKRecord]) {
         guard let legacyAccount, legacyAccount != account else { return }
         for setting in Setting.allCases {
+            let currentSharing = "camera.sharing.\(account).\(setting.rawValue)"
+            let legacySharing = "camera.sharing.\(legacyAccount).\(setting.rawValue)"
+            if defaults.object(forKey: currentSharing) == nil, let value = defaults.object(forKey: legacySharing) {
+                defaults.set(value, forKey: currentSharing)
+            }
+            defaults.removeObject(forKey: legacySharing)
             let currentKey = "camera.onboarding.\(account).\(setting.rawValue)"
             let legacyKey = "camera.onboarding.\(legacyAccount).\(setting.rawValue)"
             if defaults.object(forKey: currentKey) == nil, let value = defaults.object(forKey: legacyKey) {

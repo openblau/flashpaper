@@ -328,6 +328,80 @@ struct MovieRecordingTests {
         try await Task.sleep(for: .milliseconds(50))
         #expect(!FileManager.default.fileExists(atPath: url.path))
     }
+
+    @Test("The writer cancels only after an in-flight append returns, and no append starts after cancel")
+    func writerCancelWaitsForInFlightAppend() async throws {
+        let receiver = GatedSampleReceiver()
+        let track = MovieTrack(receiver, capacity: 8)
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 32, 32, kCVPixelFormatType_32BGRA, nil, &storage) == kCVReturnSuccess)
+        let pixels = try #require(storage)
+        for index in 0..<3 {
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: CMTime(value: Int64(index), timescale: 30),
+                                            decodeTimeStamp: .invalid)
+            try track.append(CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                            formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                            sampleTiming: timing, makeDataReadyHandler: { _ in noErr }))
+        }
+        // The first append is suspended inside the receiver when cancellation starts.
+        var started = receiver.started.makeAsyncIterator()
+        _ = await started.next()
+        let cancelled = MovieRecording.cancelWriting(after: [track.cancel()]) {
+            receiver.record("cancelWriting")
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(receiver.events == ["append"])
+        receiver.release()
+        await cancelled.value
+        #expect(receiver.events == ["append", "appended", "finish", "cancelWriting"])
+    }
+}
+
+private nonisolated final class FakeZoomDevice: ZoomableCaptureDevice, @unchecked Sendable {
+    private let state: Mutex<(factor: CGFloat, profile: CameraZoomProfile)>
+
+    init(profile: CameraZoomProfile) {
+        state = Mutex((factor: profile.defaultZoomFactor, profile: profile))
+    }
+
+    var videoZoomFactor: CGFloat { state.withLock { $0.factor } }
+    var profile: CameraZoomProfile {
+        get { state.withLock { $0.profile } }
+        set { state.withLock { $0.profile = newValue } }
+    }
+    var zoomProfile: CameraZoomProfile { profile }
+
+    func setZoomFactor(_ factor: CGFloat, animated _: Bool) throws {
+        state.withLock { $0.factor = factor }
+    }
+}
+
+/// Records the order of appends relative to writer cancellation. The first
+/// append stays suspended until the test releases it.
+private nonisolated final class GatedSampleReceiver: MovieSampleReceiver, @unchecked Sendable {
+    private let log = Mutex<[String]>([])
+    private let gate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    private let startedPair = AsyncStream<Void>.makeStream()
+    var started: AsyncStream<Void> { startedPair.stream }
+    var events: [String] { log.withLock { $0 } }
+
+    func record(_ event: String) { log.withLock { $0.append(event) } }
+
+    nonisolated(nonsending) func append(_: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>) async throws {
+        record("append")
+        await withCheckedContinuation { continuation in
+            gate.withLock { $0 = continuation }
+            startedPair.continuation.yield()
+        }
+        record("appended")
+    }
+
+    func finish() { record("finish") }
+
+    func release() {
+        gate.withLock { $0?.resume(); $0 = nil }
+    }
 }
 
 
@@ -433,6 +507,26 @@ struct CameraOrientationAndZoomTests {
     func photoConnectionReadiness() {
         let controller = CameraSessionController()
         #expect(!controller.hasActivePhotoConnection)
+        #expect(CameraSessionController.isPhotoConnectionReady(interrupted: false, enabled: true, active: true))
+        // A configured connection that is disabled, inactive or interrupted, or none at all.
+        #expect(!CameraSessionController.isPhotoConnectionReady(interrupted: false, enabled: false, active: true))
+        #expect(!CameraSessionController.isPhotoConnectionReady(interrupted: false, enabled: true, active: false))
+        #expect(!CameraSessionController.isPhotoConnectionReady(interrupted: true, enabled: true, active: true))
+        #expect(!CameraSessionController.isPhotoConnectionReady(interrupted: false, enabled: nil, active: nil))
+    }
+
+    // The simulator has no camera, so the photo output never has a ready
+    // connection. Starting a capture anyway raises inside AVFoundation.
+    @MainActor @Test("The camera does not start a photo capture without a ready connection")
+    func capturePhotoSkipsUnreadyConnection() {
+        let previous = Current.mediaActionSubject.value
+        let camera = CameraViewController()
+        camera.loadViewIfNeeded()
+        defer { Current.mediaActionSubject.send(previous) }
+        #expect(!CameraSessionController().hasActivePhotoConnection)
+        Current.mediaActionSubject.send(.capturePhoto)
+        #expect(camera.photoCaptures.isEmpty)
+        Current.mediaActionSubject.send(.none)
     }
 
     @Test("CameraOrientationPolicy normalizes angles, portrait settings, and dynamic aspect ratios")
@@ -996,6 +1090,36 @@ struct CameraOrientationAndZoomTests {
         )
         #expect(changedFormat.maxZoomFactor == 6.0)
         #expect(changedFormat.clamp(10.0) == 6.0)
+    }
+
+    @MainActor @Test("Each zoom gesture uses limits from the device's current lens and format")
+    func zoomDrainUsesFreshDeviceLimits() async throws {
+        func profile(max: CGFloat) -> CameraZoomProfile {
+            CameraZoomProfile(minZoomFactor: 1, maxZoomFactor: max, defaultZoomFactor: 1,
+                              displayMultiplier: 1, opticalPresetFactors: [1], switchOverFactors: [])
+        }
+        let device = FakeZoomDevice(profile: profile(max: 6))
+        let controller = CameraSessionController()
+        controller.zoomDeviceOverride = device
+        func drag(_ deltaY: CGFloat, until settled: @escaping (CGFloat) -> Bool) async throws {
+            controller.handleZoomCommand(.verticalDrag(deltaY: deltaY))
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !settled(device.videoZoomFactor), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        try await drag(-10_000) { $0 >= 6 }
+        #expect(device.videoZoomFactor == 6)
+
+        // A new format raises the ceiling between gestures.
+        device.profile = profile(max: 10)
+        try await drag(-10_000) { $0 > 6 }
+        #expect(device.videoZoomFactor == 10)
+
+        // A lens with a lower ceiling clamps the very next gesture.
+        device.profile = profile(max: 3)
+        try await drag(-1) { $0 < 10 }
+        #expect(device.videoZoomFactor == 3)
     }
 
     @Test("Logarithmic zoom tracks finger 1:1 continuously across all lens switchovers with zero jumps or dead zones")

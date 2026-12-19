@@ -23,6 +23,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         } catch {
             AppLogger.fileManager.error("Failed creating media directories: \(error.localizedDescription, privacy: .public)")
         }
+        // Files from this launch are newer than the cutoff, so the sweep can run concurrently.
+        let launch = Date()
+        DispatchQueue.global(qos: .utility).async { URL.removeCaptureLeftovers(createdBefore: launch) }
 
         // Global appearance
         UIView.appearance().overrideUserInterfaceStyle = .dark
