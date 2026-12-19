@@ -17,8 +17,10 @@ From `google/cloud`, use Node 22 and run
 ```sh
 npm --prefix invites ci --engine-strict
 npm --prefix invites test
-firebase deploy --project flashpaper-app --only functions:invites,hosting
+npm --prefix invites run deploy -- --project flashpaper-app
 ```
+
+The deploy script always releases `functions:invites` and `hosting` together. Do not deploy either target alone. The build fingerprints the Hosting assets under `/join/`, and the renderer adds that fingerprint to every asset URL in the page, so browsers and the CDN never pair a page with cached assets from another release.
 
 The renderer uses a dedicated service account with no project roles. Functions derive `flashpaper-${FLASHPAPER_ENVIRONMENT}-invites@${PROJECT_ID}.iam.gserviceaccount.com`, matching Terraform; the default environment is `prod`. Set `FLASHPAPER_ENVIRONMENT` in the codebase's Firebase `.env.<project-id>` file for another environment. Metadata URLs default to that project's `https://<project-id>.web.app/join/`; set `INVITE_BASE_URL` to use a verified custom Hosting domain. The production account already exists. When adopting it into a new Terraform state, import it as `google_service_account.invite_preview`. Test a synthetic invitation in Safari, then remove the fragment and confirm the preview remains visible and the app link disappears.
 

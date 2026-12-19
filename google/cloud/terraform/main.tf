@@ -247,3 +247,10 @@ resource "google_project_iam_member" "push_trigger_eventarc_receiver" {
   role    = "roles/eventarc.eventReceiver"
   member  = "serviceAccount:${google_service_account.push_trigger.email}"
 }
+
+# The receipt and group-deletion triggers remove legacy ciphertext from the default Firebase bucket.
+resource "google_storage_bucket_iam_member" "push_trigger_legacy_cleanup" {
+  bucket = var.firebase_storage_bucket != "" ? var.firebase_storage_bucket : "${var.project_id}.firebasestorage.app"
+  role   = "roles/storage.objectUser"
+  member = "serviceAccount:${google_service_account.push_trigger.email}"
+}

@@ -54,3 +54,9 @@ variable "firestore_delete_protection" {
   type        = bool
   default     = true
 }
+
+variable "firebase_storage_bucket" {
+  description = "Default Firebase Storage bucket whose legacy objects the cleanup triggers delete. Defaults to <project_id>.firebasestorage.app."
+  type        = string
+  default     = ""
+}

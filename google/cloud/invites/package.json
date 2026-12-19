@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build": "node ../hosting/prepare-invite.mjs",
+    "deploy": "firebase deploy --only functions:invites,hosting",
     "test": "npm run build && node --test test/*.test.mjs"
   },
   "dependencies": {

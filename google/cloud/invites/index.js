@@ -3,6 +3,9 @@ import { onRequest } from "firebase-functions/v2/https";
 import { defineString, expr, projectID } from "firebase-functions/params";
 
 const template = readFileSync(new URL("index.html", import.meta.url), "utf8");
+// Written by hosting/prepare-invite.mjs from the Hosting bundle built alongside this renderer.
+const { version: assets } = JSON.parse(readFileSync(new URL("art/assets.json", import.meta.url), "utf8"));
+if (!/^[0-9a-f]{16}$/.test(assets)) throw new Error("Invalid invitation asset fingerprint");
 const environment = defineString("FLASHPAPER_ENVIRONMENT", { default: "prod" });
 const configuredBase = defineString("INVITE_BASE_URL", { default: "" });
 
@@ -40,7 +43,7 @@ function page(group, admin, base) {
   const byline = admin ? "Invited by " + admin + ". " : "";
   const file = "card.jpg" + query;
   const fields = {
-    group, admin, title,
+    group, admin, title, assets,
     description: byline + "Open the invitation on your phone to review the group before joining.",
     alt: (title + ". " + byline).trim(),
     url: query ? base + "invite" + query : base,

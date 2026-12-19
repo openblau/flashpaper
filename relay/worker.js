@@ -1,6 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
 
-const verifier = "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush";
+const productionProject = "flashpaper-app";
+const projectPattern = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+// The verifier host and path are fixed. Only the deploying Firebase project ID
+// varies, so a staging relay redeems tickets at its own project's peerPush.
+export function verifierFor(env) {
+  const project = env?.PEER_PUSH_PROJECT ?? productionProject;
+  if (typeof project !== "string" || !projectPattern.test(project)) return null;
+  return `https://us-central1-${project}.cloudfunctions.net/peerPush`;
+}
 const reject = status => new Response(null, {status});
 const forbiddenHeaders = ["authorization", "x-firebase-appcheck", "x-owner", "x-route", "x-peer"];
 const keyPattern = /^[\w-]{43}$/;
@@ -14,6 +22,8 @@ export default {
   async fetch(request, env, ctx) {
     if (new URL(request.url).pathname !== "/v1" || request.method !== "GET" ||
         request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return reject(404);
+    const verifier = verifierFor(env);
+    if (!verifier) return reject(503);
     const ticketHeader = request.headers.get("X-Stream-Ticket") ?? "";
     const legacyGrace = env?.LEGACY_RELAY_GRACE === "1" && !ticketHeader;
     if (!legacyGrace && forbiddenHeaders.some(name => request.headers.has(name))) return reject(400);
