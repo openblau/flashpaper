@@ -3385,6 +3385,111 @@ struct PairedRouteLifecycleTests {
         #expect(stamps(defaults).count == peers.count)
     }
 
+    @Test("A 403 stream ticket drops only our own stamp so refresh re-registers; a 404 (peer gone) keeps it")
+    func streamTicketReconcilesOwnRoute() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        let peer = Key().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        let channel = try PeerChannel(local: local, peer: peer)
+        var registers = 0
+        var streamStatus = 403
+        var streams = [[String: String]]()
+        let push = PeerPush(defaults: defaults, transport: { body in
+            if body["action"] == "register" { registers += 1 }
+        }, streamTransport: { body in
+            streams.append(body)
+            return (streamStatus, Data())
+        }, identity: { local }, token: "synthetic-fcm")
+        push.refresh()
+        await push.registration?.value
+        #expect(registers == 1 && stamps(defaults).count == 1)
+
+        streamStatus = 404
+        await #expect(throws: PushError.self) { _ = try await push.requestStreamTicket(for: channel) }
+        #expect(stamps(defaults).count == 1)
+        push.refresh()
+        await push.registration?.value
+        #expect(registers == 1)
+
+        streamStatus = 403
+        await #expect(throws: PushError.self) { _ = try await push.requestStreamTicket(for: channel) }
+        #expect(streams.last == ["action": "stream", "route": channel.incoming, "owner": channel.owner, "peer": channel.destination])
+        #expect(stamps(defaults).isEmpty)
+        push.refresh()
+        await push.registration?.value
+        #expect(registers == 2 && stamps(defaults).count == 1)
+
+        let ticket = String(repeating: "t", count: 43)
+        let ok = PeerPush(defaults: defaults, transport: { _ in }, streamTransport: { _ in
+            (200, try JSONEncoder().encode(["ticket": ticket]))
+        }, identity: { local }, token: "synthetic-fcm")
+        #expect(try await ok.requestStreamTicket(for: channel) == ticket)
+    }
+
+    @Test("An identity change during registration revokes the new route with its owner and leaves no stamp")
+    func identityChangeDuringRegistrationRevokes() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = Key()
+        let peer = Key().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        let channel = try PeerChannel(local: local, peer: peer)
+        var identity: Key? = local
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, credentials: PeerCredentialStore(directory: directory), transport: { body in
+            requests.append(body)
+            if body["action"] == "register" { identity = Key() }
+        }, identity: { identity }, token: "synthetic-fcm")
+        push.refresh()
+        await push.registration?.value
+        #expect(requests.map { $0["action"] } == ["register", "revoke"])
+        #expect(requests.last?["route"] == channel.incoming && requests.last?["owner"] == channel.owner)
+        #expect(stamps(defaults).isEmpty)
+    }
+
+    @Test("Group tap fan-out is paced under the budget and a paced send is retried instead of dropped")
+    func groupTapFanOutIsPaced() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        let peers = (0..<3).map { _ in Key().publicKey.rawRepresentation }
+        for peer in peers { pair(defaults, local: local, peer: peer) }
+        let group = UUID()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let rows = peers.map { PhoneMembership(group: group, title: "Crew", peer: $0, owned: true, generation: now, state: .member) }
+        defaults.set(try JSONEncoder().encode(rows), forKey: "peer.groups." + local.publicKey.rawRepresentation.pushBase64)
+        let limited = try PeerChannel(local: local, peer: peers[1]).destination
+        var throttled = false
+        var sends = [(at: ContinuousClock.Instant, body: [String: String], status: Int)]()
+        let push = PeerPush(defaults: defaults, transport: { body in
+            let status = body["route"] == limited && !throttled ? 429 : 204
+            if status == 429 { throttled = true }
+            sends.append((ContinuousClock.now, body, status))
+            if status != 204 { throw PushError.rejected(status) }
+        }, identity: { local })
+        push.rateLimitPause = .milliseconds(300)
+        push.requestBudget = 2
+        push.requestWindow = .milliseconds(600)
+
+        try await push.tapGroup(rows[0])
+
+        let notifies = sends.filter { $0.body["action"] == "notify" }
+        let expected = try Set(peers.map { try PeerChannel(local: local, peer: $0).destination })
+        #expect(Set(notifies.filter { $0.status == 204 }.compactMap { $0.body["route"] }) == expected)
+        #expect(notifies.filter { $0.status == 204 }.count == 3)
+        let toLimited = notifies.filter { $0.body["route"] == limited }
+        #expect(toLimited.map(\.status) == [429, 204])
+        #expect(toLimited.first?.body["box"] == toLimited.last?.body["box"])
+        let times = sends.map(\.at).sorted()
+        for index in times.indices.dropFirst(2) {
+            #expect(times[index] - times[index - 2] >= .milliseconds(590))
+        }
+    }
+
     @Test("A rotation probe rejected by an older backend never falls back to a visible notify")
     func silentRotationNeverNotifies() async throws {
         let (defaults, suite) = try isolatedDefaults()

@@ -78,8 +78,11 @@ export function parseStream(input: unknown): StreamRequest {
 
 export function streamSession(input: unknown, incoming: Route | undefined, outgoing: Route | undefined, now: number) {
   const { route, owner, peer } = parseStream(input);
-  if (!incoming || !outgoing || incoming.expiresAt.getTime() <= now || outgoing.expiresAt.getTime() <= now ||
-      incoming.ownerHash !== digest(owner)) throw new Rejected(403);
+  // 403 means the caller's *own* incoming route is not live (revoked, expired, pruned or not theirs), so the
+  // client drops its registration stamp and re-registers. A live own route with a missing or expired peer
+  // route is the peer's problem: 404, so the caller never re-registers a route the server still holds.
+  if (!incoming || incoming.expiresAt.getTime() <= now || incoming.ownerHash !== digest(owner)) throw new Rejected(403);
+  if (!outgoing || outgoing.expiresAt.getTime() <= now) throw new Rejected(404);
   return { room: digest("live/v1/" + [route, peer].sort().join("/")), side: (route < peer ? "a" : "b") as "a" | "b" };
 }
 

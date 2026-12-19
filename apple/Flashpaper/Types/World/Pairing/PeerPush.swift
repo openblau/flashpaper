@@ -189,12 +189,15 @@ final class PeerPush: NSObject, MessagingDelegate {
     let groupChanges = PassthroughSubject<Void, Never>()
     let defaults: UserDefaults
     typealias Transport = @MainActor ([String: String]) async throws -> Void
+    /// Answers a stream-ticket request with its HTTP status and body.
+    typealias StreamTransport = @MainActor ([String: String]) async throws -> (status: Int, body: Data)
     typealias IdentityProvider = @MainActor () -> Curve25519.KeyAgreement.PrivateKey?
     typealias ApplicationState = @MainActor () -> UIApplication.State
     typealias RemoveDelivered = @MainActor ([String]) -> Void
 
     private let endpoint = URL(string: "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush")!
     private let transport: Transport?
+    private let streamTransport: StreamTransport?
     private let identityProvider: IdentityProvider?
     private let legacyIdentityProvider: IdentityProvider?
     private let applicationState: ApplicationState
@@ -212,12 +215,18 @@ final class PeerPush: NSObject, MessagingDelegate {
     private var rateLimitRetry: Task<Void, Never>?
     /// How long registration pauses after peerPush answers HTTP 429 before resuming where it stopped.
     var rateLimitPause: Duration = .seconds(60)
+    /// Every peerPush request is spaced to at most `requestBudget` per rolling `requestWindow`, below the
+    /// server's 90 per caller per minute, so registration, tap, group and media bursts never hit 429.
+    var requestBudget = 80
+    var requestWindow: Duration = .seconds(60)
+    private var recentRequests = [ContinuousClock.Instant]()
     private let log = Logger(subsystem: "com.joeblau.flashpaper", category: "PeerPush")
 
     init(
         defaults: UserDefaults = .standard,
         credentials: PeerCredentialStore = .shared,
         transport: Transport? = nil,
+        streamTransport: StreamTransport? = nil,
         identity: IdentityProvider? = nil,
         legacyIdentity: IdentityProvider? = nil,
         token: String? = nil,
@@ -229,6 +238,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         self.credentials = credentials
         self.mediaFiles = mediaFiles
         self.transport = transport
+        self.streamTransport = streamTransport
         identityProvider = identity
         legacyIdentityProvider = legacyIdentity
         self.token = token
@@ -355,6 +365,32 @@ final class PeerPush: NSObject, MessagingDelegate {
     }
 
     func post(_ body: [String: String]) async throws {
+        do {
+            try await send(body)
+        } catch PushError.rejected(429) where body["action"] == "notify" || body["action"] == "group" {
+            // A tap, group change or media hint the server paced is sent again once its minute window has
+            // rolled over instead of being dropped. The box carries a replay ID, so a late duplicate is ignored.
+            try await Task.sleep(for: rateLimitPause)
+            try await send(body)
+        }
+    }
+
+    /// Waits until another request fits in the rolling budget. Requests are appended in time order.
+    private func paceRequest() async throws {
+        let clock = ContinuousClock()
+        while true {
+            let now = clock.now
+            recentRequests.removeAll { now - $0 >= requestWindow }
+            if recentRequests.count < requestBudget {
+                recentRequests.append(now)
+                return
+            }
+            try await clock.sleep(until: recentRequests[0] + requestWindow)
+        }
+    }
+
+    private func send(_ body: [String: String]) async throws {
+        try await paceRequest()
         if let transport { return try await transport(body) }
         let proof = try await AppCheck.appCheck().token(forcingRefresh: false)
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
@@ -375,22 +411,32 @@ final class PeerPush: NSObject, MessagingDelegate {
     /// Exchanges route ownership directly with Firebase peerPush for a single-use WebSocket ticket.
     /// The Cloudflare relay receives only the opaque ticket, never App Check tokens or route secrets.
     func requestStreamTicket(for channel: PeerChannel) async throws -> String {
-        let proof = try await AppCheck.appCheck().token(forcingRefresh: false)
-        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(proof.token, forHTTPHeaderField: "X-Firebase-AppCheck")
-        request.httpBody = try JSONEncoder().encode([
+        let body = [
             "action": "stream",
             "route": channel.incoming,
             "owner": channel.owner,
             "peer": channel.destination,
-        ])
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        ]
+        try await paceRequest()
+        let status: Int
+        let data: Data
+        if let streamTransport {
+            (status, data) = try await streamTransport(body)
+        } else {
+            let proof = try await AppCheck.appCheck().token(forcingRefresh: false)
+            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(proof.token, forHTTPHeaderField: "X-Firebase-AppCheck")
+            request.httpBody = try JSONEncoder().encode(body)
+            let (responseData, response) = try await URLSession.shared.data(for: request)
+            status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            data = responseData
+        }
         if status == 403, let token {
-            // The server no longer holds a live route for this channel (revoked, expired or pruned after
-            // a permanent token error). Drop the 24h registration stamp so the next refresh re-registers.
+            // Our own route is no longer live on the server (revoked, expired or pruned after a permanent
+            // token error). Drop the 24h registration stamp so the next refresh re-registers. A 404 means
+            // only the peer's route is gone, and our registration stays.
             defaults.removeObject(forKey: stamp(token, channel))
         }
         guard status == 200,
@@ -839,12 +885,20 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
     }
 
-    private func registerChannel(_ channel: PeerChannel, token: String) async throws {
+    /// `wanted` is checked again after the register round trip: a route whose identity or pairing went away
+    /// meanwhile is revoked with its own owner credential and never stamped, matching Android's registerRoute.
+    private func registerChannel(_ channel: PeerChannel, token: String,
+                                 wanted: () -> Bool = { true }) async throws {
         let keyStamp = stamp(token, channel)
         guard WallClock.isDue(defaults.double(forKey: keyStamp), now: Date().timeIntervalSince1970, interval: 86400) else { return }
         try await post(["action": "register", "token": token, "route": channel.incoming, "owner": channel.owner])
         if defaults.object(forKey: Self.pendingRevokePrefix + channel.incoming) != nil {
             removeCredential(for: Self.pendingRevokePrefix + channel.incoming)
+        }
+        guard wanted() else {
+            defaults.removeObject(forKey: keyStamp)
+            await revokeRoute(channel.incoming, owner: channel.owner)
+            return
         }
         defaults.set(Date().timeIntervalSince1970, forKey: keyStamp)
         log.info("Peer push route registered")
@@ -967,6 +1021,18 @@ final class PeerPush: NSObject, MessagingDelegate {
         guard let token, let current = identity() else { return }
         let legacy = legacyIdentity()
         let retirement = accountRetirement
+        // The identity that owns a route is still active and the peer is still paired under `pairedUnder`.
+        // A `nil` peer checks only the identities (phone links). A token change alone is not a reason to
+        // revoke: the next pass re-registers the same route with the new token, and a revoke could race it.
+        func stillWanted(_ key: Curve25519.KeyAgreement.PrivateKey, _ peer: Data?,
+                         pairedUnder owner: Curve25519.KeyAgreement.PrivateKey) -> Bool {
+            let active = activeIdentities().map(\.publicKey.rawRepresentation)
+            guard active.first == current.publicKey.rawRepresentation,
+                  active.contains(key.publicKey.rawRepresentation), active.contains(owner.publicKey.rawRepresentation) else {
+                return false
+            }
+            return peer.map { deliveryPeers(owner).contains($0) } ?? true
+        }
         registration = Task {
             await retirement?.value
             await retryPendingRevocations()
@@ -974,7 +1040,9 @@ final class PeerPush: NSObject, MessagingDelegate {
             for peer in deliveryPeers(current) {
                 guard !Task.isCancelled, self.token == token, identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
                 do {
-                    try await registerChannel(try PeerChannel(local: current, peer: peer), token: token)
+                    try await registerChannel(try PeerChannel(local: current, peer: peer), token: token) {
+                        stillWanted(current, peer, pairedUnder: current)
+                    }
                 } catch is CancellationError { return }
                 catch PushError.rejected(429) { return pauseForRateLimit() }
                 catch { log.error("Peer push registration deferred") }
@@ -987,9 +1055,13 @@ final class PeerPush: NSObject, MessagingDelegate {
                     do {
                         let oldChannel = try PeerChannel(local: legacy, peer: peer)
                         let nextChannel = try PeerChannel(local: current, peer: peer)
-                        try await registerChannel(oldChannel, token: token)
+                        try await registerChannel(oldChannel, token: token) {
+                            stillWanted(legacy, peer, pairedUnder: legacy)
+                        }
                         // Pre-register the incoming v2 route so the peer's FPK2 ack lands immediately.
-                        try await registerChannel(nextChannel, token: token)
+                        try await registerChannel(nextChannel, token: token) {
+                            stillWanted(current, peer, pairedUnder: legacy)
+                        }
                         let sentKey = "peer.rotate.sent." + peer.pushBase64
                         let now = Date().timeIntervalSince1970
                         if WallClock.isDue(defaults.double(forKey: sentKey), now: now, interval: 21_600) {
@@ -1022,6 +1094,10 @@ final class PeerPush: NSObject, MessagingDelegate {
                     }
                     do {
                         try await post(["action": "register", "token": token, "route": link.route, "owner": stored[1]])
+                        guard stillWanted(key, nil, pairedUnder: key), storedCredential(for: slot)?.first == stored[0] else {
+                            await revokeRoute(link.route, owner: stored[1])
+                            continue
+                        }
                         defaults.set(Date().timeIntervalSince1970, forKey: keyStamp)
                     } catch is CancellationError { return }
                     catch PushError.rejected(429) { return pauseForRateLimit() }

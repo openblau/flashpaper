@@ -5,6 +5,7 @@ import com.joeblau.flashpaper.core.crypto.InMemorySecretKeyStore
 import com.joeblau.flashpaper.core.crypto.KeyStoreAliases
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.model.AuthState
+import com.joeblau.flashpaper.core.model.PhoneMembership
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -76,6 +77,8 @@ class PeerPushRouteLifecycleTest {
         keys: InMemorySecretKeyStore,
         uid: () -> String? = { "owner" },
         rateLimitPauseMs: Long = PeerPush.RATE_LIMIT_PAUSE_MS,
+        requestBudget: Int = PeerPush.REQUEST_BUDGET,
+        requestWindowMs: Long = PeerPush.REQUEST_WINDOW_MS,
         handler: suspend (Call) -> Int,
     ): PeerPush {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scopes += it }
@@ -90,6 +93,8 @@ class PeerPushRouteLifecycleTest {
             postForResponseOverride = { _, fields -> handler(Call(fields.getValue("action"), fields)) to "" },
             uid = uid,
             rateLimitPauseMs = rateLimitPauseMs,
+            requestBudget = requestBudget,
+            requestWindowMs = requestWindowMs,
         )
     }
 
@@ -202,6 +207,49 @@ class PeerPushRouteLifecycleTest {
         refused.refresh()
         assertEquals(3, calls.count { it.action == "register" && it.fields["route"] == channel.incoming })
         assertEquals(1, stamps().size)
+
+        // 404 means only the peer's route is gone: our live registration and its stamp stay put.
+        val peerGone = makePush(keys) { call -> calls += call; if (call.action == "stream") 404 else 204 }
+        assertTrue(runCatching { peerGone.requestStreamTicket("owner", channel) }.isFailure)
+        assertEquals(1, stamps().size)
+        peerGone.refresh()
+        assertEquals(3, calls.count { it.action == "register" && it.fields["route"] == channel.incoming })
+    }
+
+    @Test
+    fun groupTapFanOutIsPacedAndAPacedSendIsRetriedInsteadOfDropped() = runBlocking {
+        val local = PublicKeyCryptography.generateAgreementKeyPair()
+        val keys = keys("owner", local)
+        val peers = List(3) { PublicKeyCryptography.generateAgreementKeyPair().publicKey }
+        peers.forEach { pair(local, it) }
+        val group = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val rows = peers.map {
+            PhoneMembership(group, "Crew", it.web64(), true, now, PhoneMembership.State.MEMBER)
+        }
+        prefs.edit().putString("groups." + local.publicKey.web64(), phoneMembershipJson.encodeToString(rows)).commit()
+        val limited = PeerChannel(local, peers[1]).destination
+        val sends = Collections.synchronizedList(mutableListOf<Triple<Long, Call, Int>>())
+        var throttled = false
+        val push = makePush(keys, rateLimitPauseMs = 300, requestBudget = 2, requestWindowMs = 600) { call ->
+            val status = if (call.fields["route"] == limited && !throttled) { throttled = true; 429 } else 204
+            sends += Triple(System.nanoTime() / 1_000_000, call, status)
+            status
+        }
+
+        push.tapGroup(rows[0])
+
+        val notifies = sends.filter { it.second.action == "notify" }
+        // Every member gets exactly one accepted tap; the paced one is re-sent, byte for byte, not dropped.
+        assertEquals(peers.map { PeerChannel(local, it).destination }.toSet(),
+            notifies.filter { it.third == 204 }.map { it.second.fields["route"] }.toSet())
+        assertEquals(3, notifies.count { it.third == 204 })
+        val toLimited = notifies.filter { it.second.fields["route"] == limited }
+        assertEquals(listOf(429, 204), toLimited.map { it.third })
+        assertEquals(toLimited[0].second.fields["box"], toLimited[1].second.fields["box"])
+        // Never more than the budget (2) inside one window (600ms): the burst is spaced, not fired at once.
+        val times = sends.map { it.first }.sorted()
+        for (i in 2 until times.size) assertTrue("requests ${i - 2} and $i too close", times[i] - times[i - 2] >= 590)
     }
 
     @Test

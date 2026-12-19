@@ -308,6 +308,8 @@ class PeerPush internal constructor(
     private val uid: () -> String?,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val rateLimitPauseMs: Long = RATE_LIMIT_PAUSE_MS,
+    private val requestBudget: Int = REQUEST_BUDGET,
+    private val requestWindowMs: Long = REQUEST_WINDOW_MS,
 ) : PeerNotifications {
     internal val media = PhoneMedia(
         context, scope, this, uid, onInbox, httpClientProvider, mediaBackgroundConnector,
@@ -864,7 +866,28 @@ class PeerPush internal constructor(
             })
         }
 
+    private val pacing = Mutex()
+    private val recentRequests = ArrayDeque<Long>()
+
+    /**
+     * Spaces every peerPush request (registration, revocation, stream tickets, taps, group and media
+     * fan-out) so this device stays under the server's per-caller budget instead of bursting into 429s.
+     * Requests beyond [requestBudget] in a rolling [requestWindowMs] wait, in order, for the oldest to age out.
+     */
+    private suspend fun paceRequest() = pacing.withLock {
+        while (true) {
+            val now = System.nanoTime() / 1_000_000
+            while (recentRequests.isNotEmpty() && now - recentRequests.first() >= requestWindowMs) recentRequests.removeFirst()
+            if (recentRequests.size < requestBudget) {
+                recentRequests.addLast(now)
+                return@withLock
+            }
+            kotlinx.coroutines.delay(recentRequests.first() + requestWindowMs - now)
+        }
+    }
+
     private suspend fun postForResponse(user: String, fields: Map<String, String>): Pair<Int, String> {
+        paceRequest()
         postForResponseOverride?.let { return it(user, fields) }
         val (request, usedAppCheck) = buildPeerPushRequest(user, fields, preferAppCheck = true)
         val result = executeRequest(request)
@@ -878,7 +901,14 @@ class PeerPush internal constructor(
     }
 
     private suspend fun post(user: String, fields: Map<String, String>) {
-        val (statusCode, _) = postForResponse(user, fields)
+        var statusCode = postForResponse(user, fields).first
+        if (statusCode == 429 && fields["action"] in PACED_SENDS) {
+            // A tap, group change or media hint the server paced is sent again once its minute window
+            // has rolled over instead of being dropped. The box carries a replay ID, so a late
+            // duplicate is ignored by the receiver.
+            kotlinx.coroutines.delay(rateLimitPauseMs)
+            statusCode = postForResponse(user, fields).first
+        }
         if (statusCode == 502) throw com.joeblau.flashpaper.core.model.ApplePushUnavailable()
         if (statusCode == 429) throw PeerPushRateLimited()
         check(statusCode == 204) { "Push unavailable (HTTP $statusCode)" }
@@ -2057,6 +2087,10 @@ class PeerPush internal constructor(
         private const val MAX_CLOSED_PER_PEER = 32
         private const val MAX_PENDING_PEER_MEDIA = 128
         internal const val RATE_LIMIT_PAUSE_MS = 60_000L
+        /** Below peerPush's 90 requests per caller per minute, leaving room for clock and retry slack. */
+        internal const val REQUEST_BUDGET = 80
+        internal const val REQUEST_WINDOW_MS = 60_000L
+        private val PACED_SENDS = setOf("notify", "group")
         internal const val ACK_RETRY_WINDOW_MS = REPLAY_WINDOW_MS
         internal const val PENDING_REVOKE = "revoke.pending."
     }
