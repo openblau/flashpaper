@@ -137,7 +137,15 @@ data class FlashEditorDraftState(
         proposed: String,
         renderedLineCount: Int = proposed.count { it == '\n' } + 1,
     ): FlashEditorDraftState {
-        if (proposed.count { it == '\n' } >= MAX_CAPTION_LINES || renderedLineCount !in 1..MAX_CAPTION_LINES) {
+        val withinLimit = proposed.count { it == '\n' } < MAX_CAPTION_LINES &&
+            renderedLineCount in 1..MAX_CAPTION_LINES
+        // A caption that already renders past the limit (viewport narrowed, font scale grew) can
+        // still be shortened; the caption canvas only reports such deletions when they add no lines.
+        val current = editState.text.text
+        val shortensOverflowingCaption = renderedLineCount >= 1 &&
+            proposed.length < current.length &&
+            proposed.count { it == '\n' } <= current.count { it == '\n' }
+        if (!withinLimit && !shortensOverflowingCaption) {
             return this
         }
         return copy(

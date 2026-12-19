@@ -97,11 +97,13 @@ import com.joeblau.flashpaper.core.camera.FlashCameraController
 import com.joeblau.flashpaper.core.camera.RecordingMeterBar
 import com.joeblau.flashpaper.core.camera.rememberCameraPreviewState
 import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.editor.CameraEditState
 import com.joeblau.flashpaper.core.editor.CameraEditorDock
 import com.joeblau.flashpaper.core.editor.CameraEditorPanelMetrics
 import com.joeblau.flashpaper.core.editor.CameraEditorToolOrdering
 import com.joeblau.flashpaper.core.editor.DEFAULT_DRAWING_REFERENCE_WIDTH_DP
 import com.joeblau.flashpaper.core.editor.DrawingCanvasView
+import com.joeblau.flashpaper.core.editor.DrawingState
 import com.joeblau.flashpaper.core.editor.FloatingGlassControlButton
 import com.joeblau.flashpaper.core.editor.TextOverlayCanvas
 import com.joeblau.flashpaper.core.editor.renderWatermarkToBitmap
@@ -853,12 +855,10 @@ fun MessagesCompanionScreen(
                         }
 
                         // Layer 3: Docked CameraEditorBar + Draw / Music / Text IME Panel
-                        CameraEditorDock(
+                        MessagesEditorDock(
                             editState = uiState.editor.editState,
                             onSelectTool = coordinator::showEditorTool,
-                            onDone = { coordinator.showEditorTool(CameraEditorTool.NONE) },
                             onDrawingStateChange = coordinator::updateDrawingState,
-                            musicLabel = CameraEditorToolOrdering.MESSAGES_MUSIC_LABEL,
                             haptics = haptics,
                             musicPanelContent = { panelHeightDp ->
                                 FlashMusicPanel(
@@ -1278,4 +1278,30 @@ private fun CameraEditorTool.messagesOverlayIcon(): ImageVector = when (this) {
     CameraEditorTool.MUSIC -> Icons.Rounded.MusicNote
     CameraEditorTool.DRAW -> Icons.Rounded.Draw
     CameraEditorTool.NONE -> Icons.Rounded.Draw
+}
+
+/**
+ * Messages host for the shared [CameraEditorDock]. The dock is composed even while the editor is
+ * closed (it renders nothing then), so its measured keyboard height and previous-tool tracking
+ * survive Done -> reopen instead of resetting to the fallback panel height.
+ */
+@Composable
+internal fun MessagesEditorDock(
+    editState: CameraEditState,
+    onSelectTool: (CameraEditorTool) -> Unit,
+    onDrawingStateChange: (DrawingState) -> Unit,
+    musicPanelContent: @Composable (panelHeightDp: Float) -> Unit,
+    modifier: Modifier = Modifier,
+    haptics: HapticsEngine? = null,
+) {
+    CameraEditorDock(
+        editState = editState,
+        onSelectTool = onSelectTool,
+        onDone = { onSelectTool(CameraEditorTool.NONE) },
+        onDrawingStateChange = onDrawingStateChange,
+        musicLabel = CameraEditorToolOrdering.MESSAGES_MUSIC_LABEL,
+        haptics = haptics,
+        musicPanelContent = musicPanelContent,
+        modifier = modifier,
+    )
 }
