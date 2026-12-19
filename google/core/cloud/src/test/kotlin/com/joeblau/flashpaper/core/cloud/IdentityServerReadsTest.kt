@@ -77,7 +77,9 @@ class IdentityServerReadsTest {
         val sources = File("src/main/kotlin/com/joeblau/flashpaper/core/cloud")
         // file -> (declaration that scopes the search, identity read functions inside it)
         val reads = mapOf(
-            "GoogleAuthRepository.kt" to ("class GoogleAuthRepository" to listOf("provisionOrLoadFirestoreUser")),
+            // GoogleAuthRepository reads users/{uid} through its FirebaseIdentityBackend seam; the SDK
+            // implementation of that seam is where the server-only read must happen.
+            "GoogleAuthRepository.kt" to ("object FirebaseSdkIdentityBackend" to listOf("fetchUserProfile")),
             "CloudUserRepository.kt" to ("class CloudUserRepository" to listOf("fetchServerAliases")),
             "CloudPkiRepository.kt" to ("class FirestoreRemotePkiStoreBackend" to listOf("fetchPublicKey", "fetchPublicKeys")),
         )
@@ -96,5 +98,21 @@ class IdentityServerReadsTest {
                 assertEquals("$file:$function must read only from the server", calls.map { "Source.SERVER" }, calls)
             }
         }
+
+        // Sign-in provisioning must load the profile only through that server-only seam, never by
+        // opening its own Firestore read.
+        val auth = File(sources, "GoogleAuthRepository.kt").readText()
+        val provisionStart = auth.indexOf("fun provisionOrLoadFirestoreUser(", auth.indexOf("class GoogleAuthRepository"))
+        assertTrue("GoogleAuthRepository.kt must declare provisionOrLoadFirestoreUser", provisionStart >= 0)
+        val provisionEnd = Regex("""\n\n {4}\S""").find(auth, provisionStart)?.range?.first ?: auth.length
+        val provision = auth.substring(provisionStart, provisionEnd)
+        assertTrue(
+            "provisionOrLoadFirestoreUser must read the profile through firebase.fetchUserProfile",
+            provision.contains("firebase.fetchUserProfile(uid)"),
+        )
+        assertTrue(
+            "provisionOrLoadFirestoreUser must not issue its own Firestore read",
+            !provision.contains("FirebaseFirestore") && getCall.findAll(provision).none(),
+        )
     }
 }
