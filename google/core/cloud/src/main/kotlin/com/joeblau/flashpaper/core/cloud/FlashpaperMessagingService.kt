@@ -45,6 +45,8 @@ interface CloudPushSyncDelegate {
  * [InboxSyncWorker] to the active [FlashpaperCloudContainer] repositories.
  */
 object CloudPushBridge {
+    internal const val TOKEN_RETRIEVAL_TIMEOUT_MS = 5_000L
+
     private val delegateRef = AtomicReference<CloudPushSyncDelegate?>(null)
 
     @Volatile
@@ -69,6 +71,9 @@ object CloudPushBridge {
         latestFcmToken = token
     }
 
+    internal suspend fun <T> withTokenRetrievalTimeout(block: suspend () -> T): T? =
+        withTimeoutOrNull(TOKEN_RETRIEVAL_TIMEOUT_MS) { block() }
+
     /**
      * Fetches the current FCM registration token when Firebase is configured, returning `null`
      * safely when `google-services.json` is absent.
@@ -76,7 +81,9 @@ object CloudPushBridge {
     suspend fun fetchCurrentTokenIfConfigured(context: android.content.Context): String? {
         if (!FirebaseRuntime.isConfigured(context)) return null
         return runCatching {
-            FirebaseMessaging.getInstance().token.await().also(::recordToken)
+            withTokenRetrievalTimeout {
+                FirebaseMessaging.getInstance().token.await()
+            }?.also(::recordToken)
         }.getOrNull()
     }
 }

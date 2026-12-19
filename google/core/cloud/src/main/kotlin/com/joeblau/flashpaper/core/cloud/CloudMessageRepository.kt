@@ -1086,15 +1086,15 @@ class CloudMessageRepository(
             )
         }
 
+        val user = authRepository.currentUserOrNull()
+            ?: return@withContext Result.failure(CloudSyncError.AccountUnavailable())
         _isUploading.value = true
         val workingFile = File(
-            MediaStoragePaths.outboxDirectory(rootDir).apply { mkdirs() },
+            MediaStoragePaths.outboxDirectory(rootDir, user.uid).apply { mkdirs() },
             "${MediaStoragePaths.sortableTimestampUuid(clockMs())}.${if (mediaType == CaptureMediaType.PHOTO) "jpg" else "mp4"}",
         )
         try {
             runCatching {
-                val user = authRepository.currentUserOrNull()
-                    ?: throw CloudSyncError.AccountUnavailable()
                 val backend = activeBackend()
                 val recipientUids = backend.refreshRecipientUids(group, user.uid)
                 val groupName = group.name.trim().ifEmpty { "Group" }
@@ -1151,12 +1151,14 @@ class CloudMessageRepository(
                     else -> CloudDatabaseScope.SHARED
                 }
 
+                if (authRepository.currentUidOrNull() != user.uid) {
+                    throw CloudSyncError.AccountUnavailable("Signed-in account changed during media upload.")
+                }
                 if (plan !is DeliveryPlan.MissingRecipientKeys && plan !is DeliveryPlan.NoRecipients) {
                     backend.validateRecipients(group.id, recipientUids.toList())
                     if (phones.isNotEmpty()) queuePhones()
                 }
                 val now = clockMs()
-                val recipientCryptoVersions = recipientKeys.associate { it.uid to (it.cryptoVersion ?: 1) }
                 val allSupportContextAad = recipientKeys.isNotEmpty() &&
                     recipientKeys.all { (it.cryptoVersion ?: 1) >= CloudPkiRepository.CURRENT_CRYPTO_VERSION }
 
@@ -1197,19 +1199,24 @@ class CloudMessageRepository(
                             },
                             createdAtEpochMs = now,
                         )
+                        if (authRepository.currentUidOrNull() != user.uid) {
+                            throw CloudSyncError.AccountUnavailable("Signed-in account changed during media upload.")
+                        }
                         backend.uploadVideoEnvelope(record, sealed.ciphertext)
                         // Silent FCM push to group recipients is dispatched automatically by the
                         // Firestore onDocumentCreated Cloud Function trigger.
                     }
 
                     is DeliveryPlan.LegacyPerRecipient -> {
-                        val encryptedRecords = ArrayList<RemoteEncryptedMessage>(plan.recipientAgreementKeys.size)
-                        for ((recipientUid, recipientAgreementPublicKey) in plan.recipientAgreementKeys) {
-                            val supportsAad = (recipientCryptoVersions[recipientUid] ?: 1) >= CloudPkiRepository.CURRENT_CRYPTO_VERSION
+                        val deliveryKeys = plan.recipientDeviceKeys.ifEmpty { recipientKeys }
+                        val encryptedRecords = ArrayList<RemoteEncryptedMessage>(deliveryKeys.size)
+                        for (recipientKey in deliveryKeys) {
+                            val recipientUid = recipientKey.uid
+                            val supportsAad = (recipientKey.cryptoVersion ?: 1) >= CloudPkiRepository.CURRENT_CRYPTO_VERSION
                             val aad = if (supportsAad) messageContextAad(groupId = group.id, recipientUid = recipientUid) else null
                             val sealed = pkiCrypto.encrypt(
                                 plaintext = payloadBytes,
-                                recipientAgreementPublicKey = recipientAgreementPublicKey,
+                                recipientAgreementPublicKey = recipientKey.agreementPublicKey,
                                 senderSigningPrivateKey = signingPair.privateKey,
                                 additionalData = aad,
                             )
@@ -1237,6 +1244,9 @@ class CloudMessageRepository(
                                 ),
                             )
                         }
+                        if (authRepository.currentUidOrNull() != user.uid) {
+                            throw CloudSyncError.AccountUnavailable("Signed-in account changed during media upload.")
+                        }
                         backend.uploadEncryptedMessages(encryptedRecords)
                         // Silent FCM push to group recipients is dispatched automatically by the
                         // Firestore onDocumentCreated Cloud Function trigger.
@@ -1245,7 +1255,7 @@ class CloudMessageRepository(
             }
         } finally {
             workingFile.delete()
-            MediaStoragePaths.cleanUpEncryptedOutbox(rootDir)
+            MediaStoragePaths.cleanUpEncryptedOutbox(rootDir, user.uid)
             _isUploading.value = false
         }
     }
@@ -1452,6 +1462,7 @@ class CloudMessageRepository(
     }
 
     fun loadLocalInbox(uid: String? = authRepository.currentUidOrNull()): List<InboxTap> {
+        if (uid != authRepository.currentUidOrNull()) return _inboxTaps.value
         val inboxDir = MediaStoragePaths.inboxDirectory(rootDir, uid)
         if (!inboxDir.exists()) {
             inboxDir.mkdirs()
@@ -1511,6 +1522,7 @@ class CloudMessageRepository(
         uid: String? = authRepository.currentUidOrNull(),
     ) {
         val helper = notificationHelper ?: return
+        if (uid != authRepository.currentUidOrNull()) return
         if (uid != null && loadedInboxUid != uid) {
             loadLocalInbox(uid)
         }
@@ -1596,9 +1608,10 @@ class CloudMessageRepository(
             runCatching { pkiRepository.fetchRecipientPublicKeys(candidateSenderUids) }
         }
         senderResult.exceptionOrNull()?.let(failures::add)
-        val authoritativeSenders = senderResult.getOrDefault(emptyList())
-            .filter { it.validSigningKeys.isNotEmpty() }
-            .associateBy { it.uid }
+        val authoritativeSenders: Map<String, List<com.joeblau.flashpaper.core.crypto.RecipientPublicKey>> =
+            senderResult.getOrDefault(emptyList())
+                .filter { it.validSigningKeys.isNotEmpty() }
+                .groupBy { it.uid }
 
         // 1. Plan VideoEnvelope downloads, receipt retries, and completed envelope cleanups.
         val envelopeById = scan.videoEnvelopeHeaders.associateBy { it.groupId to it.envelopeId }
@@ -1627,7 +1640,7 @@ class CloudMessageRepository(
                     header = retryHeader,
                     recipientUid = uid,
                     recipientAgreementPrivateKey = agreementPair.privateKey,
-                    senderSigningPublicKeys = senderKey.validSigningKeys,
+                    senderSigningPublicKeys = senderKey.flatMap { it.validSigningKeys },
                     fallbackAgreementPrivateKeys = fallbackPrivateKeys,
                 )
                 receiptsToSave.add(
@@ -1657,7 +1670,7 @@ class CloudMessageRepository(
                 ) ?: return@runCatching
                 val manifest = videoEnvelopeCodec.verifyHeader(
                     header = env.toHeader(),
-                    expectedSenderSigningPublicKeys = senderKey.validSigningKeys,
+                    expectedSenderSigningPublicKeys = senderKey.flatMap { it.validSigningKeys },
                 )
                 val sealed = SealedVideoEnvelope(
                     envelopeId = env.envelopeId,
@@ -1678,7 +1691,7 @@ class CloudMessageRepository(
                     recipientUid = uid,
                     recipientAgreementPrivateKey = agreementPair.privateKey,
                     destinationFile = destFile,
-                    senderSigningPublicKeys = senderKey.validSigningKeys,
+                    senderSigningPublicKeys = senderKey.flatMap { it.validSigningKeys },
                     fallbackAgreementPrivateKeys = fallbackPrivateKeys,
                 )
 
@@ -1717,7 +1730,7 @@ class CloudMessageRepository(
             }
             if (msg.senderUid.isBlank()) continue
             val senderKey = authoritativeSenders[msg.senderUid] ?: continue
-            val matchedSigner = senderKey.validSigningKeys.firstOrNull {
+            val matchedSigner = senderKey.flatMap { it.validSigningKeys }.firstOrNull {
                 java.security.MessageDigest.isEqual(msg.senderSigningPublicKey, it)
             } ?: continue
             if (!MessageRoutingHelper.isAuthorizedSender(
@@ -1742,10 +1755,12 @@ class CloudMessageRepository(
                     capturedAtEpochMs = msg.createdAtEpochMs,
                 )
                 val aad = messageContextAad(groupId = msg.groupId, recipientUid = uid)
-                val isPreviousKey = senderKey.previousSigningPublicKey?.let {
-                    java.security.MessageDigest.isEqual(matchedSigner, it)
-                } == true
-                val allowLegacyUnbound = (senderKey.cryptoVersion ?: 1) < CloudPkiRepository.CURRENT_CRYPTO_VERSION ||
+                val isPreviousKey = senderKey.any { key ->
+                    key.previousSigningPublicKey?.let {
+                        java.security.MessageDigest.isEqual(matchedSigner, it)
+                    } == true
+                }
+                val allowLegacyUnbound = senderKey.any { (it.cryptoVersion ?: 1) < CloudPkiRepository.CURRENT_CRYPTO_VERSION } ||
                     isPreviousKey ||
                     pkiRepository.isWithinRollingUpgradeGrace()
                 val aadCandidates = if (allowLegacyUnbound) listOf<ByteArray?>(aad, null) else listOf<ByteArray?>(aad)

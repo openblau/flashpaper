@@ -42,6 +42,28 @@ class DataStoreAppPreferencesRepository(
         scope = scope,
     )
 
+    private val _isHydrated = MutableStateFlow(false)
+    val isHydrated: StateFlow<Boolean> = _isHydrated.asStateFlow()
+
+    private var dataStoreLoaded = false
+    private var sensorStoreLoaded = sensorPreferencesStore == null
+
+    @Synchronized
+    private fun markDataStoreLoaded() {
+        dataStoreLoaded = true
+        publishHydrationLocked()
+    }
+
+    @Synchronized
+    private fun markSensorStoreLoaded() {
+        sensorStoreLoaded = true
+        publishHydrationLocked()
+    }
+
+    private fun publishHydrationLocked() {
+        if (dataStoreLoaded && sensorStoreLoaded) _isHydrated.value = true
+    }
+
     private val _autoSaveEnabled = MutableStateFlow(false)
     override val autoSaveEnabled: StateFlow<Boolean> = _autoSaveEnabled.asStateFlow()
 
@@ -71,6 +93,7 @@ class DataStoreAppPreferencesRepository(
                     if (sensorPreferencesStore == null) {
                         _globalSensorPauses.value = prefs.toGlobalSensorPauses()
                     }
+                    markDataStoreLoaded()
                 }
         }
 
@@ -78,6 +101,7 @@ class DataStoreAppPreferencesRepository(
             scope.launch {
                 sensorPreferencesStore.observeGlobalPauses().collect { pauses ->
                     _globalSensorPauses.value = pauses
+                    markSensorStoreLoaded()
                 }
             }
         }

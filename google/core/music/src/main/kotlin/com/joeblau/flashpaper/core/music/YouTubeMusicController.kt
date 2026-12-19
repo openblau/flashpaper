@@ -133,6 +133,10 @@ interface YouTubeMusicControlling {
     fun rewindFiveSeconds(): Long
     fun finishPreview()
     fun releasePreviewOwnership()
+    fun resetForAccountTransition() {
+        stopObserving()
+        releasePreviewOwnership()
+    }
     fun openTrack(trackId: YouTubeMusicTrackId? = null, searchQuery: String? = null): Boolean
 }
 
@@ -239,6 +243,13 @@ class YouTubeMusicController(
             observing = false
         }
         unbindController()
+    }
+
+    override fun resetForAccountTransition() {
+        stopObserving()
+        releasePreviewOwnership()
+        lastTrackKey = null
+        _nowPlaying.value = YouTubeMusicNowPlaying()
     }
 
     override fun refreshNowPlaying() {

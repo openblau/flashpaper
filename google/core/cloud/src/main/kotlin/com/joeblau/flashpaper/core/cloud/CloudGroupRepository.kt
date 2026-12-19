@@ -145,6 +145,7 @@ class CloudGroupRepository(
         storageFile = MediaStoragePaths.pendingInvitesFile(rootDir),
         secretKeyStore = secretKeyStore,
         isSignedIn = { authRepository.currentUidOrNull() != null && !authRepository.isDemoSession() },
+        currentAccountUid = { authRepository.currentUidOrNull() },
         acceptInvite = { canonicalUrl -> acceptInvitationWithOutcome(canonicalUrl) },
         hapticsEngine = hapticsEngine,
         clockMs = clockMs,
@@ -156,6 +157,7 @@ class CloudGroupRepository(
         scope.launch {
             authRepository.authState.collect { state ->
                 val user = (state as? AuthState.SignedIn)?.user
+                invitationInbox.refreshAccountScope()
                 if (user == null) {
                     groupsMutex.withLock {
                         loadedAccountUid = null
@@ -184,6 +186,8 @@ class CloudGroupRepository(
      * not yet loaded (for example during a cold-start FCM push wakeup).
      */
     suspend fun ensureCachedGroupsLoaded(uid: String): List<FlashGroup> = withContext(ioDispatcher) {
+        // Never hydrate or hand out another account's cache to a late caller.
+        if (authRepository.currentUidOrNull() != uid) return@withContext emptyList()
         groupsMutex.withLock {
             if (loadedAccountUid != uid) {
                 loadedAccountUid = uid
@@ -348,11 +352,19 @@ class CloudGroupRepository(
 
                 if (useFirebase() && (existing.shareUrl != null || existing.members.any { it.uid != existing.ownerUid })) {
                     val db = FirebaseFirestore.getInstance()
+                    val ref = db.collection(CloudSchema.COLLECTION_GROUPS).document(groupId)
+                    val serverSnapshot = ref.get(Source.SERVER).await()
+                    if (serverSnapshot.exists()) {
+                        val serverOwner = serverSnapshot.getString("ownerUid")
+                            ?: serverSnapshot.getString(CloudSchema.GroupKey.CREATOR.rawValue)
+                        if (serverOwner != uid) {
+                            throw CloudSyncError.PermissionDenied("Only the current cloud group owner can delete this group.")
+                        }
+                    }
                     InviteLinkParser.parseInviteToken(existing.shareUrl)?.let { token ->
                         db.collection(CloudSchema.COLLECTION_INVITES).document(token).delete().await()
                     }
-                    val ref = db.collection(CloudSchema.COLLECTION_GROUPS).document(groupId)
-                    for (sub in listOf(
+                    if (serverSnapshot.exists()) for (sub in listOf(
                         CloudSchema.SUBCOLLECTION_MESSAGES,
                         CloudSchema.SUBCOLLECTION_VIDEO_ENVELOPES,
                         CloudSchema.SUBCOLLECTION_VIDEO_RECEIPTS,
@@ -368,21 +380,27 @@ class CloudGroupRepository(
                             }
                         }
                     }
-                    val members = ref.collection("members").get(Source.SERVER).await().documents
-                        .filterNot { it.id == uid }
-                    for (chunk in GroupCleanup.deletionBatches(members)) {
-                        val batch = db.batch()
-                        chunk.forEach { member ->
-                            batch.delete(member.reference.collection("inviteProof").document("current"))
-                            batch.delete(member.reference)
+                    if (serverSnapshot.exists()) {
+                        val members = ref.collection("members").get(Source.SERVER).await().documents
+                            .filterNot { it.id == uid }
+                        for (chunk in GroupCleanup.deletionBatches(members)) {
+                            val batch = db.batch()
+                            chunk.forEach { member ->
+                                batch.delete(member.reference.collection("inviteProof").document("current"))
+                                batch.delete(member.reference)
+                            }
+                            batch.commit().await()
                         }
-                        batch.commit().await()
+                        ref.delete().await()
+                        check(!ref.get(Source.SERVER).await().exists()) { "Cloud group deletion could not be verified." }
                     }
-                    ref.delete().await()
                 }
 
                 if (useFirebase()) authRepository.drive.remove(uid, "group-$groupId")
-                File(MediaStoragePaths.groupIconsDirectory(rootDir), "$groupId.png").delete()
+                val iconFile = File(MediaStoragePaths.groupIconsDirectory(rootDir), "$groupId.png")
+                if (iconFile.exists() && !iconFile.delete()) {
+                    throw java.io.IOException("Unable to delete the local group icon.")
+                }
                 InviteLinkParser.parseInviteToken(existing.shareUrl)?.let { localInviteRegistry.remove(it) }
                 val remaining = currentList.filterNot { it.id == groupId }
                 persistLocalGroups(uid, remaining)
@@ -884,7 +902,25 @@ class CloudGroupRepository(
         authRepository.drive.put(group.ownerUid, "group-${group.id}", data)
     }
 
-    private suspend fun fetchPersonalGroups(uid: String): List<FlashGroup> = coroutineScope {
+    internal suspend fun loadGroupsForAccountDeletion(uid: String): List<FlashGroup> = withContext(ioDispatcher) {
+        if (authRepository.currentUidOrNull() != uid) throw CloudSyncError.AccountUnavailable()
+        val fetched = if (useFirebase()) {
+            fetchPersonalGroups(uid, requireAuthoritative = true)
+        } else {
+            readPersistedGroups(uid)
+        }
+        groupsMutex.withLock {
+            if (authRepository.currentUidOrNull() != uid) throw CloudSyncError.AccountUnavailable()
+            loadedAccountUid = uid
+            _groups.value = deduplicatedSortedGroups(fetched)
+        }
+        fetched
+    }
+
+    private suspend fun fetchPersonalGroups(
+        uid: String,
+        requireAuthoritative: Boolean = false,
+    ): List<FlashGroup> = coroutineScope {
         val drive = authRepository.drive
         val index = drive.groupIndex(uid)
         val personalEntries = index.filter { it.name.startsWith("$uid-group-") }
@@ -908,7 +944,7 @@ class CloudGroupRepository(
             try {
                 true to fetchGroupsFromFirestore(uid)
             } catch (error: FirebaseFirestoreException) {
-                if (error.code != FirebaseFirestoreException.Code.UNAVAILABLE) throw error
+                if (requireAuthoritative || error.code != FirebaseFirestoreException.Code.UNAVAILABLE) throw error
                 false to cached.filter {
                     !it.isOwned || !it.shareUrl.isNullOrBlank() || it.members.any { m -> m.uid != it.ownerUid }
                 }

@@ -163,6 +163,36 @@ class AppParityIntegrationTest {
         assertTrue(hasVerifiedFilter(messagesManifest, "flashpaper.app", "/flash/"))
     }
 
+    @Test
+    fun backupRulesExcludeAllAccountSpecificStorage() {
+        val exclusions = listOf(
+            "file:SavedTaps",
+            "file:inbox",
+            "file:outbox",
+            "file:encrypted-outbox",
+            "file:PendingGroupInvites.enc",
+            "file:avatars",
+            "file:group-icons",
+            "file:datastore/flashpaper_cloud_prefs.preferences_pb",
+            "file:datastore/flashpaper_group_sensors.preferences_pb",
+            "sharedpref:com.joeblau.flashpaper.secret_keystore.xml",
+            "sharedpref:flashpaper_spotify_secure_tokens.xml",
+            "sharedpref:peer_push_v1.xml",
+            "sharedpref:paired_phones.xml",
+            "sharedpref:peer_media_receipts.xml",
+        )
+        for (ruleFile in listOf("backup_rules.xml", "data_extraction_rules.xml")) {
+            val content = File("src/main/res/xml/$ruleFile").readText()
+            for (exclusion in exclusions) {
+                val (domain, path) = exclusion.split(':', limit = 2)
+                assertTrue(
+                    "$ruleFile must exclude $domain/$path",
+                    content.contains("<exclude domain=\"$domain\" path=\"$path\""),
+                )
+            }
+        }
+    }
+
     // =========================================================================
     // 2. Full End-to-End JVM Pipeline:
     //    Capture -> Metadata Embed -> E2EE Encrypt (PublicKeyCryptography &

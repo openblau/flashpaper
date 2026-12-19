@@ -576,20 +576,22 @@ class CloudSyncAndFlushTest {
     // =========================================================================
 
     @Test
-    fun loadingInboxDiscardsLegacyMetadataWithoutReadingItIntoTaps() {
+    fun loadingInboxDiscardsLegacyMetadataWithoutReadingItIntoTaps() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val store = createDataStore(scope)
             val root = tempFolder.newFolder("legacy-inbox")
+            val auth = GoogleAuthRepository(store, scope = scope)
+            val uid = auth.signInDemoOffline().getOrThrow().uid
             val messages = CloudMessageRepository(
                 dataStore = store,
                 rootDir = root,
-                authRepository = GoogleAuthRepository(store, scope = scope),
-                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { "bob" }),
+                authRepository = auth,
+                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { uid }),
                 groupsProvider = { emptyList() },
                 scope = scope,
             )
-            val photo = MediaStoragePaths.nextInboxFile(root, "bob", CaptureMediaType.PHOTO)
+            val photo = MediaStoragePaths.nextInboxFile(root, uid, CaptureMediaType.PHOTO)
             val original = createJpeg(photo)
             val directory = photo.parentFile!!
             val legacy = File(directory, ".${photo.name}.meta.json")
@@ -597,7 +599,7 @@ class CloudSyncAndFlushTest {
             val orphan = File(directory, ".gone.mp4.meta.json").apply { writeText("{}") }
             val unrelated = File(directory, ".other.meta.json").apply { writeText("{}") }
 
-            val tap = messages.loadLocalInbox("bob").single()
+            val tap = messages.loadLocalInbox(uid).single()
             assertNull(tap.senderUid)
             assertNull(tap.metadata.latitude)
             assertNull(tap.metadata.longitude)
@@ -1341,11 +1343,12 @@ class CloudSyncAndFlushTest {
             assertEquals(demo.uid, auth.currentUidOrNull())
 
             auth.signOut()
-            auth.updateCachedUser(demo.copy(displayName = "Late profile save"))
+            assertFalse(auth.updateCachedUser(demo.copy(displayName = "Late profile save")))
             assertEquals(AuthState.SignedOut, auth.authState.value)
             assertEquals(AuthState.SignedOut, auth.refreshSession())
             assertEquals(0, groups.processPendingInvites())
-            assertEquals(listOf(link), inbox.pendingUrls.value)
+            assertEquals(emptyList<String>(), inbox.pendingUrls.value)
+            assertEquals(1, inbox.pendingCountForAccount(demo.uid))
         } finally {
             scope.cancel()
         }
@@ -1728,6 +1731,14 @@ class CloudSyncAndFlushTest {
             val inboxFile = File(inboxDir, "tap-1.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
             val avatarFile = File(MediaStoragePaths.avatarsDirectory(context.filesDir).apply { mkdirs() }, "${user.uid}.jpg")
                 .apply { writeBytes(byteArrayOf(4, 5, 6)) }
+            val outboxDir = MediaStoragePaths.outboxDirectory(context.filesDir, user.uid).apply { mkdirs() }
+            val outboxFile = File(outboxDir, "pending.mp4").apply { writeBytes(byteArrayOf(7, 8)) }
+            val encryptedDir = MediaStoragePaths.encryptedOutboxDirectory(context.filesDir, user.uid).apply { mkdirs() }
+            File(encryptedDir, "pending.dat").writeBytes(byteArrayOf(9))
+            val otherOutbox = MediaStoragePaths.outboxDirectory(context.filesDir, "other-account").apply { mkdirs() }
+            val otherPending = File(otherOutbox, "pending.jpg").apply { writeBytes(byteArrayOf(10)) }
+            val iconFile = File(MediaStoragePaths.groupIconsDirectory(context.filesDir), "${createdGroup.id}.png")
+            assertTrue(iconFile.exists())
             var cleanedUid: String? = null
 
             val result = container.deleteAccount(
@@ -1740,6 +1751,12 @@ class CloudSyncAndFlushTest {
             assertEquals(0, container.pkiRepository.keyByteCount())
             assertFalse(inboxFile.exists())
             assertFalse(avatarFile.exists())
+            assertFalse(outboxFile.exists())
+            assertFalse(encryptedDir.exists())
+            assertFalse(iconFile.exists())
+            assertTrue(otherPending.exists())
+            otherOutbox.deleteRecursively()
+            Unit
         } finally {
             container.close()
         }

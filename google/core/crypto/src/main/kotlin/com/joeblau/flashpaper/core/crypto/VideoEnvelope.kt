@@ -335,14 +335,17 @@ sealed interface DeliveryPlan {
 
     data class LegacyPerRecipient(
         val recipientAgreementKeys: Map<String, ByteArray>,
+        val recipientDeviceKeys: List<RecipientPublicKey> = emptyList(),
     ) : DeliveryPlan {
         override fun equals(other: Any?): Boolean =
-            this === other || (other is LegacyPerRecipient && byteArrayMapsEqual(recipientAgreementKeys, other.recipientAgreementKeys))
+            this === other || (other is LegacyPerRecipient &&
+                byteArrayMapsEqual(recipientAgreementKeys, other.recipientAgreementKeys) &&
+                recipientDeviceKeys == other.recipientDeviceKeys)
 
-        override fun hashCode(): Int = byteArrayMapHashCode(recipientAgreementKeys)
+        override fun hashCode(): Int = 31 * byteArrayMapHashCode(recipientAgreementKeys) + recipientDeviceKeys.hashCode()
 
         override fun toString(): String =
-            "LegacyPerRecipient(recipients=${recipientAgreementKeys.keys})"
+            "LegacyPerRecipient(recipients=${recipientAgreementKeys.keys}, deviceRecords=${recipientDeviceKeys.size})"
     }
 
     data class MissingRecipientKeys(
@@ -902,34 +905,44 @@ class VideoEnvelopeCodec(
             }
 
             val validatedKeys = LinkedHashMap<String, ByteArray>(recipientKeys.size)
-            var duplicateOrMalformed = false
+            val deviceKeys = mutableListOf<RecipientPublicKey>()
+            val agreementsByUid = mutableMapOf<String, MutableList<ByteArray>>()
+            var malformed = false
             for (recipient in recipientKeys) {
                 if (recipient.uid.isBlank() ||
-                    validatedKeys.containsKey(recipient.uid) ||
                     !PublicKeyCryptography.isValidAgreementPublicKey(recipient.agreementPublicKey)
                 ) {
-                    duplicateOrMalformed = true
+                    malformed = true
                     continue
                 }
-                validatedKeys[recipient.uid] = recipient.agreementPublicKey.copyOf()
+                val agreements = agreementsByUid.getOrPut(recipient.uid) { mutableListOf() }
+                if (agreements.any { it.contentEquals(recipient.agreementPublicKey) }) continue
+                agreements += recipient.agreementPublicKey
+                validatedKeys.putIfAbsent(recipient.uid, recipient.agreementPublicKey.copyOf())
+                deviceKeys += recipient
             }
 
-            if (duplicateOrMalformed || recipientKeys.size != expectedCount || validatedKeys.size != expectedCount) {
+            if (malformed || validatedKeys.size != expectedCount) {
                 return DeliveryPlan.MissingRecipientKeys(
                     expectedCount = expectedCount,
                     resolvedCount = validatedKeys.size,
                 )
             }
 
-            val allSupportVideoEnvelope = recipientKeys.all { it.videoEnvelopeVersion == VERSION }
+            val hasMultipleDeviceKeys = deviceKeys.size != validatedKeys.size
+            val allSupportVideoEnvelope = deviceKeys.all { it.videoEnvelopeVersion == VERSION }
             val useSharedEnvelope = captureMediaType == CaptureMediaType.VIDEO &&
                 !isReadOnly &&
+                !hasMultipleDeviceKeys &&
                 allSupportVideoEnvelope
 
             return if (useSharedEnvelope) {
                 DeliveryPlan.SharedVideoEnvelope(validatedKeys)
             } else {
-                DeliveryPlan.LegacyPerRecipient(validatedKeys)
+                DeliveryPlan.LegacyPerRecipient(
+                    recipientAgreementKeys = validatedKeys,
+                    recipientDeviceKeys = deviceKeys.takeIf { hasMultipleDeviceKeys }.orEmpty(),
+                )
             }
         }
 

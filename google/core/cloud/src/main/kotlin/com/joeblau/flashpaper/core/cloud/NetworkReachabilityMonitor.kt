@@ -45,7 +45,7 @@ class NetworkReachabilityMonitor(
     private val _status = MutableStateFlow(initialStatus)
     val status: StateFlow<ReachabilityStatus> = _status.asStateFlow()
 
-    private val _isOnline = MutableStateFlow(initialStatus != ReachabilityStatus.OFFLINE)
+    private val _isOnline = MutableStateFlow(initialStatus.isOnline)
     override val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
 
     private val registered = AtomicBoolean(false)
@@ -129,7 +129,7 @@ class NetworkReachabilityMonitor(
         val previous = _status.value
         if (previous == next) return
         _status.value = next
-        _isOnline.value = next != ReachabilityStatus.OFFLINE
+        _isOnline.value = next.isOnline
         onStatusTransition?.invoke(previous, next)
     }
 
@@ -169,7 +169,7 @@ class NetworkReachabilityMonitor(
             return runCatching {
                 val active = cm.activeNetwork
                 if (active == null) {
-                    if (fallbackOnline) ReachabilityStatus.UNKNOWN else ReachabilityStatus.OFFLINE
+                    ReachabilityStatus.OFFLINE
                 } else {
                     classifyCapabilities(cm.getNetworkCapabilities(active))
                 }

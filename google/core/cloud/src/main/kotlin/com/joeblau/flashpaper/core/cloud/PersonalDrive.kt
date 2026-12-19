@@ -11,11 +11,13 @@ import com.google.android.gms.common.api.Scope
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import okhttp3.Call
 import okhttp3.Callback
@@ -32,6 +34,16 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+internal object DriveStartupPolicy {
+    const val CONSENT_TIMEOUT_MS = 10_000L
+
+    suspend fun <T> withConsentTimeout(block: suspend () -> T): T = try {
+        withTimeout(CONSENT_TIMEOUT_MS) { block() }
+    } catch (error: TimeoutCancellationException) {
+        throw CloudSyncError.NetworkError("Google Drive setup timed out. Try again.", error)
+    }
+}
 
 /** Credentials stay in Google Play services. Always bind the grant to the signed-in Google account. */
 class DriveAccess(
@@ -51,10 +63,15 @@ class DriveAccess(
 
     internal fun readerEmail(uid: String) = account(uid).name
 
+    companion object {
+        fun consentMatchesAccount(initiatingUid: String?, currentUid: String?): Boolean =
+            !initiatingUid.isNullOrBlank() && initiatingUid == currentUid
+    }
+
     private suspend fun request(uid: String): AuthorizationResult = lock.withLock {
         val account = account(uid)
         val request = AuthorizationRequest.builder().setAccount(account).setRequestedScopes(scopes).build()
-        val result = client.authorize(request).await()
+        val result = DriveStartupPolicy.withConsentTimeout { client.authorize(request).await() }
         check(account(uid) == account)
         result
     }

@@ -208,6 +208,23 @@ class AuthAndOnboardingTest {
     }
 
     @Test
+    fun `LoggedInBootstrapCoordinator force refresh rechecks services after READY`() = runTest {
+        val events = mutableListOf<String>()
+        val coordinator = LoggedInBootstrapCoordinator(
+            pkiRepository = FakePkiRepository(events),
+            groupRepository = FakeGroupRepository(events, pendingInvitesProcessed = 1),
+            messageRepository = FakeMessageRepository(events, flushedCount = 1),
+        )
+
+        coordinator.bootstrapForUser("uid-123").getOrThrow()
+        val initialEvents = events.toList()
+        coordinator.bootstrapForUser("uid-123", forceRefresh = true).getOrThrow()
+
+        assertEquals(initialEvents + initialEvents, events)
+        assertEquals(LoggedInBootstrapStage.READY, coordinator.state.value.stage)
+    }
+
+    @Test
     fun `LoggedInBootstrapCoordinator aborts pipeline when key bootstrap fails`() = runTest {
         val events = mutableListOf<String>()
         val coordinator = LoggedInBootstrapCoordinator(
@@ -448,6 +465,8 @@ class AuthAndOnboardingTest {
             ByteArray(AvatarCompressor.MAX_BYTES + 1)
         }
         assertNull(impossible)
+        assertNull(AvatarCompressor.selectEncodedBytesWithinBudget { null })
+        assertNull(AvatarCompressor.selectEncodedBytesWithinBudget { ByteArray(0) })
     }
 
     // -------------------------------------------------------------------------

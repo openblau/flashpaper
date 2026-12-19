@@ -609,6 +609,45 @@ class MusicProviderAndSpotifyTest {
     }
 
     @Test
+    fun accountTransitionDisconnectsSpotifyAndClearsAttachedPlayback() = runTest(UnconfinedTestDispatcher()) {
+        val tokenStore = InMemorySpotifyTokenStore().apply {
+            writeRefreshToken("com.joeblau.flashpaper.spotify.refresh.$validClientId", "saved-refresh")
+        }
+        val spotify = SpotifyAuthAndApiClient(clientId = validClientId, tokenStore = tokenStore)
+        val coordinator = MusicProviderCoordinator(
+            youtubeMusicController = FakeYouTubeMusicController(),
+            spotifyClient = spotify,
+            preferenceStore = InMemoryMusicPreferenceStore(MusicProviderType.SPOTIFY),
+            scope = backgroundScope,
+        )
+        coordinator.onSpotifyPlaybackUpdate(
+            SpotifyPlayback(
+                device = SpotifyDevice(id = "phone", isPrivateSession = false, isRestricted = false),
+                item = SpotifyTrackItem(
+                    id = sampleSpotifyId,
+                    name = "Live Song",
+                    type = "track",
+                    durationMs = 140_000L,
+                    artists = listOf(SpotifyArtist("Live Artist")),
+                ),
+                progressMs = 21_000L,
+                isPlaying = true,
+            ),
+        )
+        coordinator.setSyncEnabled(true)
+        assertTrue(coordinator.state.value.syncEnabled)
+
+        coordinator.resetForAccountTransition()
+
+        assertFalse(coordinator.state.value.syncEnabled)
+        assertNull(coordinator.state.value.track)
+        assertEquals(0L, coordinator.playbackPositionMs.value)
+        assertFalse(spotify.isConnected)
+        assertNull(tokenStore.readRefreshToken("com.joeblau.flashpaper.spotify.refresh.$validClientId"))
+        assertNull(coordinator.applyMusicToMetadata(PlaybackMetadata()).musicUrl)
+    }
+
+    @Test
     fun recordingResumesOnlyTheSelectedPausedTrackAfterClosingThePanel() = runTest(UnconfinedTestDispatcher()) {
         val player = FakeYouTubeMusicController()
         val song = MusicTrack(title = "Song", artist = "Singer", durationMs = 100_000L)

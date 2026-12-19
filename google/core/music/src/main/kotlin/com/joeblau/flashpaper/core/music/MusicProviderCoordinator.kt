@@ -335,6 +335,24 @@ class MusicProviderCoordinator(
         publishState()
     }
 
+    fun resetForAccountTransition() {
+        panelVisible = false
+        stopTicker()
+        webPollJob?.cancel()
+        webPollJob = null
+        stopSpotifyObservation(detachPreview = true)
+        youtubeMusicController.resetForAccountTransition()
+        spotifyClient.disconnect()
+        clearAttachmentInternal()
+        latestSpotifyPlayback = null
+        latestSpotifyCanSeek = true
+        latestSpotifyUpdateElapsedMs = 0L
+        isCheckingPlayback = false
+        _playbackPositionMs.value = 0L
+        activeProvider = computeCurrentProvider()
+        publishState()
+    }
+
     fun useNowPlaying() {
         haptics?.play(HapticCue.SELECTION)
         errorMessage = null

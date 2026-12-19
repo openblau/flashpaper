@@ -138,6 +138,32 @@ internal class PhoneMedia(
         sessions.clear()
     }
 
+    @Synchronized
+    fun onAccountTransition() {
+        sessions.values.forEach { it.cancel() }
+        sessions.clear()
+        outboundSignals.values.forEach { it.close() }
+        outboundSignals.clear()
+        eventsByPeer.values.forEach { it.close() }
+        eventsByPeer.clear()
+        backgroundWaiters.values.forEach { it.cancel() }
+        backgroundWaiters.clear()
+    }
+
+    @Synchronized
+    fun deleteAccountTransferData(routes: Set<String>) {
+        onAccountTransition()
+        val editor = history.edit()
+        for (route in routes) {
+            val directory = File(root, route)
+            if (directory.exists() && !directory.deleteRecursively()) {
+                throw java.io.IOException("Unable to delete account peer media.")
+            }
+            editor.remove("ids.$route").remove(route)
+        }
+        check(editor.commit()) { "Unable to delete account peer transfer receipts." }
+    }
+
     fun refresh() {
         scope.launch(Dispatchers.IO) {
             val user = uid()
