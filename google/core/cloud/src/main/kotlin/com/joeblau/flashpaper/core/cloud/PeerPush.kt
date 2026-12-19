@@ -988,6 +988,7 @@ class PeerPush internal constructor(
 
     override suspend fun refresh() = withContext(Dispatchers.IO) {
         pruneRouteMetadata(clockMs())
+        clampMembershipClock(clockMs())
         membershipsCache = null
         groupChanges.update { it + 1 }
         media.refresh()
@@ -1251,6 +1252,16 @@ class PeerPush internal constructor(
         membershipsCache = null
         groupChanges.update { it + 1 }
         media.refresh()
+    }
+
+    /** Persists [PhoneMembership.clamped] for every stored row. Runs on refresh, after a launch or a clock change. */
+    internal fun clampMembershipClock(now: Long) {
+        val user = uid() ?: return
+        for (key in activeIdentities(user)) {
+            val stored = rows(key)
+            val clamped = stored.map { it.clamped(now) }
+            if (clamped != stored) store(key, clamped)
+        }
     }
 
     private fun put(key: AgreementKeyPair, entry: PhoneMembership, consumedInvite: String? = null) {
