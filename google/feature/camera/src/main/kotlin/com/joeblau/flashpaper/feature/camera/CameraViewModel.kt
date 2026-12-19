@@ -491,11 +491,13 @@ class AndroidCaptureMediaProcessor(
 
             val drawingBitmap = if (hasWatermark && !editState.drawing.isEmpty) {
                 renderDrawingToBitmap(editState.drawing, safeWidth, safeHeight, refWidthDp)
+                    ?: error("Unable to allocate the drawing overlay.")
             } else {
                 null
             }
             val textBitmap = if (hasWatermark && editState.text.hasText) {
                 renderTextToBitmap(editState.text, safeWidth, safeHeight, refWidthDp)
+                    ?: error("Unable to allocate the caption overlay.")
             } else {
                 null
             }
@@ -545,11 +547,13 @@ class AndroidCaptureMediaProcessor(
 
             val drawingBitmap = if (hasWatermark && !editState.drawing.isEmpty) {
                 renderDrawingToBitmap(editState.drawing, safeWidth, safeHeight, refWidthDp)
+                    ?: error("Unable to allocate the drawing overlay.")
             } else {
                 null
             }
             val textBitmap = if (hasWatermark && editState.text.hasText) {
                 renderTextToBitmap(editState.text, safeWidth, safeHeight, refWidthDp)
+                    ?: error("Unable to allocate the caption overlay.")
             } else {
                 null
             }
@@ -944,6 +948,15 @@ class CameraViewModel(
         _uiState.update { state ->
             state.copy(
                 topLeftNavMode = computeTopLeftNavMode(state.editState, isActivelyDrawingStroke = true),
+            )
+        }
+    }
+
+    fun onDrawingStrokeCancelled() {
+        isActivelyDrawingStroke = false
+        _uiState.update { state ->
+            state.copy(
+                topLeftNavMode = computeTopLeftNavMode(state.editState, isActivelyDrawingStroke = false),
             )
         }
     }

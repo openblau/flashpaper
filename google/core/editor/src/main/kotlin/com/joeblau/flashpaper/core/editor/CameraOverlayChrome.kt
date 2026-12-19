@@ -194,7 +194,7 @@ fun CameraOverlayScaffold(
     onFlipCamera: () -> Unit,
     onCycleZoomPreset: () -> Unit,
     onStrokeCompleted: (InkStroke) -> Unit,
-    onTextChanged: (String) -> Unit,
+    onTextChanged: (String, Int) -> Unit,
     onTextTransformChanged: (
         deltaNormalizedX: Float,
         deltaNormalizedY: Float,
@@ -203,6 +203,7 @@ fun CameraOverlayScaffold(
     ) -> Unit,
     modifier: Modifier = Modifier,
     onStrokeStarted: (() -> Unit)? = null,
+    onStrokeCancelled: (() -> Unit)? = null,
     haptics: HapticsEngine? = null,
     musicLabel: String = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
     recordingProgressContent: (@Composable BoxScope.() -> Unit)? = null,
@@ -268,6 +269,7 @@ fun CameraOverlayScaffold(
                 isDrawingEnabled = editState.activeTool == CameraEditorTool.DRAW,
                 onStrokeCompleted = onStrokeCompleted,
                 onStrokeStarted = onStrokeStarted,
+                onStrokeCancelled = onStrokeCancelled,
             )
 
             TextOverlayCanvas(
@@ -275,6 +277,7 @@ fun CameraOverlayScaffold(
                 isEditingText = editState.activeTool == CameraEditorTool.TEXT,
                 onTextChanged = onTextChanged,
                 onTransformChanged = onTextTransformChanged,
+                captionResetRevision = editState.captionResetRevision,
                 onBackgroundTap = if (editState.activeTool == CameraEditorTool.TEXT) {
                     {
                         haptics?.play(HapticCue.TAP)

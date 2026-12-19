@@ -318,6 +318,24 @@ class MessagesCompanionTest {
         assertFalse(reset.hasAnyEdits)
     }
 
+    @Test
+    fun messagesEditorRejectsCaptionsUsingRenderedLineCount() {
+        val editor = FlashEditorDraftState().updateCaption("Keep this caption", renderedLineCount = 4)
+        assertEquals("Keep this caption", editor.editState.text.text)
+
+        val wrappedTooFar = editor.updateCaption(
+            proposed = "One logical line that wraps beyond the badge-safe area",
+            renderedLineCount = 5,
+        )
+        assertEquals(editor, wrappedTooFar)
+
+        val sameLengthButWider = editor.updateCaption(
+            proposed = "Keep this CAPTION",
+            renderedLineCount = 5,
+        )
+        assertEquals(editor, sameLengthButWider)
+    }
+
     // MARK: - 5. 10-Second Playback Cap & Received Flash Viewer Lifecycle
 
     @Test

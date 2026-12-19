@@ -132,8 +132,13 @@ data class FlashEditorDraftState(
         return copy(editState = editState.openTool(tool))
     }
 
-    fun updateCaption(proposed: String): FlashEditorDraftState {
-        if (proposed.count { it == '\n' } >= MAX_CAPTION_LINES) return this
+    fun updateCaption(
+        proposed: String,
+        renderedLineCount: Int = proposed.count { it == '\n' } + 1,
+    ): FlashEditorDraftState {
+        if (proposed.count { it == '\n' } >= MAX_CAPTION_LINES || renderedLineCount !in 1..MAX_CAPTION_LINES) {
+            return this
+        }
         return copy(
             editState = editState.updateText { current ->
                 current.withText(proposed).copy(fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP)
@@ -612,8 +617,11 @@ class MessagesCompanionCoordinator(
         }
     }
 
-    fun updateCaption(text: String) {
-        _uiState.update { it.copy(editor = it.editor.updateCaption(text)) }
+    fun updateCaption(
+        text: String,
+        renderedLineCount: Int = text.count { it == '\n' } + 1,
+    ) {
+        _uiState.update { it.copy(editor = it.editor.updateCaption(text, renderedLineCount)) }
     }
 
     fun updateCaptionTransform(

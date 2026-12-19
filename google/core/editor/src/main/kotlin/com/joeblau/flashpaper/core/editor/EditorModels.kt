@@ -60,7 +60,7 @@ object EditorSwatchColors {
 }
 
 /**
- * Resolution-independent canvas coordinate in [0f..1f] relative to the drawing viewport.
+ * Resolution-independent canvas coordinate relative to the drawing viewport, with 5% edge overscan.
  * Preserves stroke alignment across keyboard resizes, compact/expanded transitions,
  * and full-resolution photo/video watermark compositing.
  */
@@ -93,7 +93,20 @@ data class InkStroke(
     val alpha: Float = tool.defaultAlpha,
 ) {
     val isValid: Boolean
-        get() = points.isNotEmpty() && widthDp > 0f && widthDp.isFinite()
+        get() = points.isNotEmpty() &&
+            widthDp > 0f && widthDp.isFinite() &&
+            alpha > 0f && alpha <= 1f && alpha.isFinite() &&
+            points.all { point ->
+                point.x.isFinite() && point.y.isFinite() &&
+                    point.x in MIN_NORMALIZED_COORDINATE..MAX_NORMALIZED_COORDINATE &&
+                    point.y in MIN_NORMALIZED_COORDINATE..MAX_NORMALIZED_COORDINATE &&
+                    point.pressure.isFinite() && point.pressure > 0f
+            }
+
+    companion object {
+        const val MIN_NORMALIZED_COORDINATE: Float = -0.05f
+        const val MAX_NORMALIZED_COORDINATE: Float = 1.05f
+    }
 }
 
 /**
@@ -109,7 +122,7 @@ data class DrawingState(
     val strokeWidthDp: Float = DEFAULT_STROKE_WIDTH_DP,
 ) {
     val isEmpty: Boolean
-        get() = strokes.isEmpty()
+        get() = strokes.none { it.isValid && it.tool != InkBrushTool.ERASER }
 
     val canUndo: Boolean
         get() = strokes.isNotEmpty()
@@ -323,6 +336,7 @@ data class CameraEditState(
     val musicSyncEnabled: Boolean = false,
     val lockedByGroupId: Map<String, RetainedEditsSnapshot> = emptyMap(),
     val displayedLockedGroupId: String? = null,
+    val captionResetRevision: Int = 0,
 ) {
     val isEditing: Boolean
         get() = activeTool != CameraEditorTool.NONE
@@ -372,6 +386,7 @@ data class CameraEditState(
             text = text.cleared(),
             lockedByGroupId = nextLocked,
             displayedLockedGroupId = null,
+            captionResetRevision = captionResetRevision + 1,
         )
     }
 
@@ -383,6 +398,7 @@ data class CameraEditState(
         musicSyncEnabled = false,
         lockedByGroupId = emptyMap(),
         displayedLockedGroupId = null,
+        captionResetRevision = captionResetRevision + 1,
     )
 
     /**
@@ -441,6 +457,7 @@ data class CameraEditState(
             text = currentText,
             lockedByGroupId = updatedLocked,
             displayedLockedGroupId = nextDisplayed,
+            captionResetRevision = if (currentText != text) captionResetRevision + 1 else captionResetRevision,
         )
         return CapturePreparationResult(
             updatedState = updatedState,
@@ -458,6 +475,7 @@ data class CameraEditState(
             drawing = drawing.clear(),
             text = text.cleared(),
             displayedLockedGroupId = null,
+            captionResetRevision = captionResetRevision + 1,
         )
     }
 
@@ -470,6 +488,7 @@ data class CameraEditState(
                 text = text.cleared(),
                 lockedByGroupId = nextLocked,
                 displayedLockedGroupId = null,
+                captionResetRevision = captionResetRevision + 1,
             )
         } else {
             copy(lockedByGroupId = nextLocked)
@@ -486,6 +505,7 @@ data class CameraEditState(
                 text = text.cleared(),
                 lockedByGroupId = filtered,
                 displayedLockedGroupId = null,
+                captionResetRevision = captionResetRevision + 1,
             )
         } else {
             copy(lockedByGroupId = filtered)
@@ -520,8 +540,8 @@ object CameraEditorPanelMetrics {
     /**
      * Exact port of CameraEditorBar.panelHeight(in:measuredKeyboard:).
      *
-     * 1. If a valid [measuredImeHeightDp] (> 0) is provided AND either [measuredImeWidthDp] is null
-     *    or matches [viewportWidthDp] within 1dp, returns [measuredImeHeightDp].
+     * 1. If a valid [measuredImeHeightDp] (> 0) is provided and its viewport measurements match
+     *    the current viewport within 1dp, returns [measuredImeHeightDp].
      * 2. Otherwise seeds portrait height: 347dp for width >= 414dp, else 328dp.
      * 3. Caps fallback height at 50% of [viewportHeightDp] (rounded to nearest integer dp).
      */
@@ -530,11 +550,14 @@ object CameraEditorPanelMetrics {
         viewportHeightDp: Float,
         measuredImeHeightDp: Float? = null,
         measuredImeWidthDp: Float? = null,
+        measuredImeViewportHeightDp: Float? = null,
     ): Float {
         if (measuredImeHeightDp != null && measuredImeHeightDp.isFinite() && measuredImeHeightDp > 0f) {
             val widthMatches = measuredImeWidthDp == null ||
                 (measuredImeWidthDp.isFinite() && abs(measuredImeWidthDp - viewportWidthDp) < 1f)
-            if (widthMatches) {
+            val heightMatches = measuredImeViewportHeightDp == null ||
+                (measuredImeViewportHeightDp.isFinite() && abs(measuredImeViewportHeightDp - viewportHeightDp) < 1f)
+            if (widthMatches && heightMatches) {
                 return measuredImeHeightDp
             }
         }
@@ -546,6 +569,16 @@ object CameraEditorPanelMetrics {
         val safeHeight = if (viewportHeightDp.isFinite()) viewportHeightDp.coerceAtLeast(0f) else 0f
         val maxHalfViewport = (safeHeight * 0.5f).roundToInt().toFloat()
         return minOf(portraitHeight, maxHalfViewport)
+    }
+
+    fun usableKeyboardWidthDp(
+        viewportWidthDp: Float,
+        imeLeftDp: Float,
+        imeRightDp: Float,
+    ): Float? {
+        if (!viewportWidthDp.isFinite() || !imeLeftDp.isFinite() || !imeRightDp.isFinite()) return null
+        return (viewportWidthDp - imeLeftDp.coerceAtLeast(0f) - imeRightDp.coerceAtLeast(0f))
+            .coerceAtLeast(0f)
     }
 
     /**
@@ -609,6 +642,40 @@ object CameraEditorToolOrdering {
         SensorSetting.WEATHER -> EditorColors.SENSOR_WEATHER_GREEN
         SensorSetting.LOCATION -> EditorColors.SENSOR_LOCATION_MINT
         SensorSetting.LOCK -> EditorColors.SENSOR_LOCK_PURPLE
+    }
+}
+
+const val MAX_EDITOR_BITMAP_DIMENSION_PX: Int = 4096
+const val MAX_EDITOR_BITMAP_PIXEL_COUNT: Long = 16_777_216L
+
+fun areEditorBitmapDimensionsValid(widthPx: Int, heightPx: Int): Boolean =
+    widthPx > 0 && heightPx > 0 &&
+        widthPx <= MAX_EDITOR_BITMAP_DIMENSION_PX && heightPx <= MAX_EDITOR_BITMAP_DIMENSION_PX &&
+        widthPx.toLong() * heightPx.toLong() <= MAX_EDITOR_BITMAP_PIXEL_COUNT
+
+object SongBadgeMetrics {
+    const val EDGE_INSET_DP: Float = 18f
+    const val HORIZONTAL_MARGIN_TOTAL_DP: Float = 136f
+    const val FONT_SIZE_SP: Float = 16f
+    const val MAX_LINES: Int = 2
+    const val SHADOW_RADIUS_DP: Float = 3f
+
+    fun maxTextWidthDp(viewportWidthDp: Float): Float =
+        if (viewportWidthDp.isFinite()) {
+            (viewportWidthDp - HORIZONTAL_MARGIN_TOTAL_DP).coerceAtLeast(1f)
+        } else {
+            1f
+        }
+
+    fun topYPx(
+        canvasHeightPx: Float,
+        labelHeightPx: Float,
+        edgeInsetPx: Float,
+        atBottom: Boolean,
+    ): Float = if (atBottom) {
+        (canvasHeightPx - edgeInsetPx - labelHeightPx).coerceAtLeast(0f)
+    } else {
+        edgeInsetPx.coerceIn(0f, (canvasHeightPx - labelHeightPx).coerceAtLeast(0f))
     }
 }
 
