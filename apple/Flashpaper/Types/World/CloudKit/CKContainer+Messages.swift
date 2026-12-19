@@ -456,8 +456,8 @@ final class CloudFlushCoordinator {
 
 extension CKContainer {
     private static let inboxRefresh = InboxRefreshCoordinator()
-    static let privateDBSubscriptionID = "flashpaper-private-db-changes"
-    static let sharedDBSubscriptionID = "flashpaper-shared-db-changes"
+    nonisolated static let privateDBSubscriptionID = "flashpaper-private-db-changes"
+    nonisolated static let sharedDBSubscriptionID = "flashpaper-shared-db-changes"
     private static let inboxLoadState = InboxLoadState()
     private static let cloudFlush = CloudFlushCoordinator()
 
@@ -1230,67 +1230,74 @@ extension CKContainer {
     /// Reconciles both required subscriptions with CloudKit. Local flags are only diagnostics;
     /// a restored device, deleted subscription or stale flag cannot suppress the server check.
     func subscribeToInbox(forceRefresh: Bool = false) async {
-        let defaults = UserDefaults.standard
         var cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: AccountScope.current()?.recordName)
         do {
             let status = try await accountStatus()
             guard status == .available else { return }
             let account = try await resolveUserRecordID().recordName
             cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: account)
+        } catch {
+            UserDefaults.standard.removeObject(forKey: cacheKey)
+            AppLogger.cloudKit.error("Failed subscribing to database changes: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+        await Self.reconcileInboxSubscriptions(
+            client: .live(self),
+            forceRefresh: forceRefresh,
+            defaults: .standard,
+            cacheKey: cacheKey
+        )
+    }
 
-            let privateExisting = Set(try await privateCloudDatabase.allSubscriptions().map(\.subscriptionID))
-            let sharedExisting = Set(try await sharedCloudDatabase.allSubscriptions().map(\.subscriptionID))
-            let needsPrivate = forceRefresh || Self.subscriptionIsRequired(Self.privateDBSubscriptionID, existing: privateExisting)
-            let needsShared = forceRefresh || Self.subscriptionIsRequired(Self.sharedDBSubscriptionID, existing: sharedExisting)
-
-            if needsPrivate {
-                let subscription = CKDatabaseSubscription(subscriptionID: Self.privateDBSubscriptionID)
+    /// Reads both database subscriptions from the server, saves any that are missing (or all of them when
+    /// forced), and sets the account flag only after a second server read shows both registered.
+    @discardableResult
+    nonisolated static func reconcileInboxSubscriptions(client: SubscriptionClient, forceRefresh: Bool,
+                                                        defaults: UserDefaults, cacheKey: String) async -> Bool {
+        let required: [(CKDatabase.Scope, CKSubscription.ID)] = [
+            (.private, privateDBSubscriptionID),
+            (.shared, sharedDBSubscriptionID),
+        ]
+        do {
+            for (scope, id) in required {
+                let existing = try await client.existing(scope)
+                guard forceRefresh || subscriptionIsRequired(id, existing: existing) else { continue }
+                let subscription = CKDatabaseSubscription(subscriptionID: id)
                 let silentInfo = CKSubscription.NotificationInfo()
                 silentInfo.shouldSendContentAvailable = true
                 subscription.notificationInfo = silentInfo
-                let result = try await privateCloudDatabase.modifySubscriptions(saving: [subscription], deleting: [])
-                guard let saved = result.saveResults[subscription.subscriptionID] else { throw CKError(.unknownItem) }
-                _ = try saved.get()
+                try await client.save(subscription, scope)
             }
-            if needsShared {
-                let subscription = CKDatabaseSubscription(subscriptionID: Self.sharedDBSubscriptionID)
-                let silentInfo = CKSubscription.NotificationInfo()
-                silentInfo.shouldSendContentAvailable = true
-                subscription.notificationInfo = silentInfo
-                let result = try await sharedCloudDatabase.modifySubscriptions(saving: [subscription], deleting: [])
-                guard let saved = result.saveResults[subscription.subscriptionID] else { throw CKError(.unknownItem) }
-                _ = try saved.get()
-            }
-
-            let privateVerified = Set(try await privateCloudDatabase.allSubscriptions().map(\.subscriptionID))
-            let sharedVerified = Set(try await sharedCloudDatabase.allSubscriptions().map(\.subscriptionID))
-            guard !Self.subscriptionIsRequired(Self.privateDBSubscriptionID, existing: privateVerified),
-                  !Self.subscriptionIsRequired(Self.sharedDBSubscriptionID, existing: sharedVerified) else {
+            for (scope, id) in required where subscriptionIsRequired(id, existing: try await client.existing(scope)) {
                 throw CKError(.unknownItem)
             }
             defaults.set(true, forKey: cacheKey)
+            return true
         } catch {
             defaults.removeObject(forKey: cacheKey)
             AppLogger.cloudKit.error("Failed subscribing to database changes: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 
     func removeAllSubscriptions() async {
-        for db in [privateCloudDatabase, sharedCloudDatabase, publicCloudDatabase] {
+        await Self.removeAllSubscriptions(client: .live(self), defaults: .standard, account: AccountScope.current()?.recordName)
+    }
+
+    nonisolated static func removeAllSubscriptions(client: SubscriptionClient, defaults: UserDefaults, account: String?) async {
+        for scope in [CKDatabase.Scope.private, .shared, .public] {
             do {
-                let subscriptions = try await db.allSubscriptions()
-                for subscription in subscriptions {
-                    _ = try await db.deleteSubscription(withID: subscription.subscriptionID)
+                for id in try await client.existing(scope) {
+                    try await client.delete(id, scope)
                 }
             } catch {
                 AppLogger.cloudKit.error("Failed removing subscriptions: \(error.localizedDescription, privacy: .public)")
             }
         }
-        let cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: AccountScope.current()?.recordName)
-        UserDefaults.standard.removeObject(forKey: cacheKey)
-        UserDefaults.standard.removeObject(forKey: Constant.databaseSubscriptionsCached)
-        UserDefaults.standard.removeObject(forKey: AccountScope.key(Constant.messagePublicSubscriptionCached, account: AccountScope.current()?.recordName))
-        UserDefaults.standard.removeObject(forKey: Constant.messagePublicSubscriptionCached)
+        defaults.removeObject(forKey: AccountScope.key(Constant.databaseSubscriptionsCached, account: account))
+        defaults.removeObject(forKey: Constant.databaseSubscriptionsCached)
+        defaults.removeObject(forKey: AccountScope.key(Constant.messagePublicSubscriptionCached, account: account))
+        defaults.removeObject(forKey: Constant.messagePublicSubscriptionCached)
     }
 
     func cleanUpEncryptedOutbox() {
@@ -1391,13 +1398,12 @@ extension CKContainer {
         let group = recipients.group
         let targetScope = recipients.scope
         guard let store = IdentityKeyStore.current() else { throw CloudKitSyncError.missingSigningKeys }
-        if store.hasPendingIdentityUpdate { await bootstrapKeys(reset: false) }
-        guard !store.hasPendingIdentityUpdate else { throw CloudKitSyncError.incompleteLocalIdentity }
-        var pvSigning: Curve25519.Signing.PrivateKey? = try store.readKey(Constant.privateSigningKey)
+        if store.hasPendingIdentityUpdate || store.hasIdentityConflict { await bootstrapKeys(reset: false) }
+        var pvSigning = try store.activeSigningKeyForSending()
 
         if pvSigning == nil {
             await bootstrapKeys(reset: false)
-            pvSigning = try store.readKey(Constant.privateSigningKey)
+            pvSigning = try store.activeSigningKeyForSending()
         }
 
         guard let signingPrivateKey = pvSigning else {
@@ -1472,5 +1478,28 @@ extension CKContainer {
 
     nonisolated private func currentSenderDisplayName() -> String {
         ProfileName.cachedSender() ?? "Flashpaper"
+    }
+}
+
+/// Server-side subscription registry for one CloudKit database scope. A seam so reconciliation runs without CloudKit.
+nonisolated struct SubscriptionClient: Sendable {
+    var existing: @Sendable (CKDatabase.Scope) async throws -> Set<CKSubscription.ID>
+    var save: @Sendable (CKSubscription, CKDatabase.Scope) async throws -> Void
+    var delete: @Sendable (CKSubscription.ID, CKDatabase.Scope) async throws -> Void
+
+    static func live(_ container: CKContainer) -> SubscriptionClient {
+        SubscriptionClient(
+            existing: { scope in
+                Set(try await container.database(with: scope).allSubscriptions().map(\.subscriptionID))
+            },
+            save: { subscription, scope in
+                let result = try await container.database(with: scope).modifySubscriptions(saving: [subscription], deleting: [])
+                guard let saved = result.saveResults[subscription.subscriptionID] else { throw CKError(.unknownItem) }
+                _ = try saved.get()
+            },
+            delete: { id, scope in
+                _ = try await container.database(with: scope).deleteSubscription(withID: id)
+            }
+        )
     }
 }

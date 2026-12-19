@@ -102,7 +102,7 @@ nonisolated enum WallClock {
     }
 }
 
-nonisolated enum CloudKitSyncError: Error, LocalizedError, Sendable {
+nonisolated enum CloudKitSyncError: Error, Equatable, LocalizedError, Sendable {
     case accountUnavailable(CKAccountStatus)
     case missingUserRecordID
     case missingShareReference
@@ -114,6 +114,7 @@ nonisolated enum CloudKitSyncError: Error, LocalizedError, Sendable {
     case identityPublicationMismatch
     case invalidRecordOwnership
     case remoteIdentityChanged
+    case identityActiveOnAnotherDevice
 
     var errorDescription: String? {
         switch self {
@@ -150,6 +151,8 @@ nonisolated enum CloudKitSyncError: Error, LocalizedError, Sendable {
             return "The CloudKit identity record belongs to a different account."
         case .remoteIdentityChanged:
             return "This account’s identity changed on another device. Review the change before rotating keys again."
+        case .identityActiveOnAnotherDevice:
+            return "Flashpaper is now set up on another device with this iCloud account. Use this device to send from it again."
         }
     }
 }
@@ -260,11 +263,12 @@ nonisolated extension CKContainer {
         }
     }
 
+    static func cachedUserRecordID(defaults: UserDefaults = .standard) -> CKRecord.ID? {
+        AccountScope.current(defaults: defaults).map { CKRecord.ID(recordName: $0.recordName) }
+    }
+
     func resolveUserRecordID() async throws -> CKRecord.ID {
-        if let cachedName = UserDefaults.standard.string(forKey: Constant.currentUserRecordName),
-           !cachedName.isEmpty {
-            return CKRecord.ID(recordName: cachedName)
-        }
+        if let cached = Self.cachedUserRecordID() { return cached }
 
         let recordID = try await userRecordID()
         UserDefaults.standard.set(recordID.recordName, forKey: Constant.currentUserRecordName)

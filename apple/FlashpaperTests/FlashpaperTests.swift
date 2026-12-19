@@ -201,6 +201,199 @@ struct PublicKeyCryptographyTests {
     }
 }
 
+// MARK: - Identity and Subscription Fakes
+
+/// A device-local keychain. Writes to `failingAccounts` fail the way a locked or full keychain does.
+nonisolated private final class InMemoryKeychain: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items = [String: Data]()
+    private var failing = Set<String>()
+
+    func failWrites(to accounts: Set<String>) {
+        lock.withLock { failing = accounts }
+    }
+
+    private static func account(_ query: CFDictionary) -> String {
+        ((query as NSDictionary)[kSecAttrAccount as String] as? String) ?? ""
+    }
+
+    var client: KeychainClient {
+        KeychainClient(
+            add: { query in
+                self.lock.withLock {
+                    let account = Self.account(query)
+                    guard !self.failing.contains(account) else { return errSecAuthFailed }
+                    guard self.items[account] == nil else { return errSecDuplicateItem }
+                    self.items[account] = (query as NSDictionary)[kSecValueData as String] as? Data
+                    return errSecSuccess
+                }
+            },
+            copy: { query, result in
+                self.lock.withLock {
+                    guard let data = self.items[Self.account(query)] else { return errSecItemNotFound }
+                    result?.pointee = data as CFData
+                    return errSecSuccess
+                }
+            },
+            update: { query, attributes in
+                self.lock.withLock {
+                    let account = Self.account(query)
+                    guard !self.failing.contains(account) else { return errSecAuthFailed }
+                    guard self.items[account] != nil else { return errSecItemNotFound }
+                    self.items[account] = (attributes as NSDictionary)[kSecValueData as String] as? Data
+                    return errSecSuccess
+                }
+            },
+            delete: { query in
+                self.lock.withLock {
+                    self.items[Self.account(query)] = nil
+                    return errSecSuccess
+                }
+            }
+        )
+    }
+}
+
+/// One account's PublicKey record with CloudKit's `.ifServerRecordUnchanged` save semantics.
+nonisolated private final class FakePublicKeyDirectory: PublicKeyDirectory, @unchecked Sendable {
+    private static let versionKey = "fakeServerVersion"
+    private let lock = NSLock()
+    private var stored: CKRecord?
+    private var version = 0
+    private var failures = [Error]()
+    private var beforeNextSave: (@Sendable () async -> Void)?
+    private(set) var saveCount = 0
+
+    var published: CKRecord? { lock.withLock { stored?.copy() as? CKRecord } }
+
+    func failNextSave(with error: Error) {
+        lock.withLock { failures.append(error) }
+    }
+
+    /// Lets another device's write land between this device's read and its save.
+    func beforeNextSave(_ work: @escaping @Sendable () async -> Void) {
+        lock.withLock { beforeNextSave = work }
+    }
+
+    func ownedRecord(for _: CKRecord.ID) async throws -> CKRecord? {
+        lock.withLock {
+            guard let copy = stored?.copy() as? CKRecord else { return nil }
+            copy[Self.versionKey] = NSNumber(value: version)
+            return copy
+        }
+    }
+
+    func newRecord(for userID: CKRecord.ID) async throws -> CKRecord {
+        CKRecord(recordType: .publicKey, recordID: CKContainer.publicKeyRecordID(for: userID))
+    }
+
+    func saveIfUnchanged(_ record: CKRecord, owner _: CKRecord.ID) async throws -> CKRecord {
+        let hook = lock.withLock {
+            defer { beforeNextSave = nil }
+            return beforeNextSave
+        }
+        if let hook { await hook() }
+        return try lock.withLock {
+            if !failures.isEmpty { throw failures.removeFirst() }
+            let base = (record[Self.versionKey] as? NSNumber)?.intValue
+            if stored != nil, base != version { throw CKError(.serverRecordChanged) }
+            if stored == nil, base != nil { throw CKError(.unknownItem) }
+            version += 1
+            saveCount += 1
+            let saved = record.copy() as! CKRecord
+            saved[Self.versionKey] = nil
+            stored = saved
+            return saved.copy() as! CKRecord
+        }
+    }
+}
+
+/// One phone: its own keychain and defaults, signed in to the shared account.
+nonisolated private struct IdentityDevice: @unchecked Sendable {
+    let keychain = InMemoryKeychain()
+    let suite = UUID().uuidString
+    let defaults: UserDefaults
+    let store: IdentityKeyStore
+    let synchronizer: IdentitySynchronizer
+
+    init(account: String, directory: FakePublicKeyDirectory) throws {
+        defaults = try #require(UserDefaults(suiteName: suite))
+        store = try #require(IdentityKeyStore(
+            recordName: account,
+            defaults: defaults,
+            passwords: GenericPasswordStore(client: keychain.client)
+        ))
+        synchronizer = IdentitySynchronizer(
+            store: store,
+            directory: directory,
+            creatorReference: CKRecord.Reference(recordID: CKRecord.ID(recordName: account), action: .none)
+        )
+    }
+
+    var keys: IdentityKeySet? { try? IdentityKeySet.load(from: store) }
+
+    func sync(reset: Bool = false) async throws {
+        try await synchronizer.sync(reset: reset)
+    }
+
+    func syncIgnoringError(reset: Bool = false) async -> Error? {
+        do {
+            try await synchronizer.sync(reset: reset)
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    func publishedMatches(_ record: CKRecord?) -> Bool {
+        guard let keys else { return false }
+        return keys.matches(
+            encryption: record?[CryptoKey.encryption] as? Data ?? Data(),
+            signing: record?[CryptoKey.signing] as? Data ?? Data()
+        )
+    }
+
+    func remove() { defaults.removePersistentDomain(forName: suite) }
+}
+
+nonisolated private final class FakeSubscriptionServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var registered: [CKDatabase.Scope: Set<CKSubscription.ID>]
+    private(set) var log = [String]()
+    var dropsSaves = false
+
+    init(_ registered: [CKDatabase.Scope: Set<CKSubscription.ID>] = [:]) {
+        self.registered = registered
+    }
+
+    func ids(_ scope: CKDatabase.Scope) -> Set<CKSubscription.ID> {
+        lock.withLock { registered[scope] ?? [] }
+    }
+
+    var client: SubscriptionClient {
+        SubscriptionClient(
+            existing: { scope in
+                self.lock.withLock {
+                    self.log.append("read \(scope.rawValue)")
+                    return self.registered[scope] ?? []
+                }
+            },
+            save: { subscription, scope in
+                self.lock.withLock {
+                    self.log.append("save \(subscription.subscriptionID)")
+                    if !self.dropsSaves { self.registered[scope, default: []].insert(subscription.subscriptionID) }
+                }
+            },
+            delete: { id, scope in
+                self.lock.withLock {
+                    self.log.append("delete \(id)")
+                    self.registered[scope]?.remove(id)
+                }
+            }
+        )
+    }
+}
+
 // MARK: - CloudKit Identity and Account Transitions
 
 @Suite("CloudKit Identity and Account Transitions", .timeLimit(.minutes(3)))
@@ -501,12 +694,313 @@ struct CloudKitIdentityTransitionTests {
         ))
     }
 
-    @Test func `subscription reset restores both required server registrations`() {
-        for id in [CKContainer.privateDBSubscriptionID, CKContainer.sharedDBSubscriptionID] {
-            #expect(CKContainer.subscriptionIsRequired(id, existing: []))
-            #expect(!CKContainer.subscriptionIsRequired(id, existing: [id]))
-            #expect(CKContainer.subscriptionIsRequired(id, existing: []))
+    @Test func `reset removes every subscription then saves and verifies both required registrations`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let privateID = CKContainer.privateDBSubscriptionID
+        let sharedID = CKContainer.sharedDBSubscriptionID
+        let server = FakeSubscriptionServer([.private: [privateID], .shared: [sharedID], .public: ["legacy-public"]])
+        let cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: "_A")
+        defaults.set(true, forKey: cacheKey)
+
+        await CKContainer.removeAllSubscriptions(client: server.client, defaults: defaults, account: "_A")
+        #expect(server.ids(.private).isEmpty && server.ids(.shared).isEmpty && server.ids(.public).isEmpty)
+        #expect(defaults.object(forKey: cacheKey) == nil)
+
+        let log = server.log.count
+        let restored = await CKContainer.reconcileInboxSubscriptions(
+            client: server.client, forceRefresh: true, defaults: defaults, cacheKey: cacheKey
+        )
+        #expect(restored)
+        #expect(server.ids(.private) == [privateID])
+        #expect(server.ids(.shared) == [sharedID])
+        let steps = Array(server.log[log...])
+        let lastSave = try #require(steps.lastIndex { $0.hasPrefix("save") })
+        #expect(steps.filter { $0.hasPrefix("save") } == ["save \(privateID)", "save \(sharedID)"])
+        // Both scopes are read back from the server after the saves, before the flag is written.
+        #expect(steps[(lastSave + 1)...].sorted() == ["read \(CKDatabase.Scope.private.rawValue)", "read \(CKDatabase.Scope.shared.rawValue)"].sorted())
+        #expect(defaults.bool(forKey: cacheKey))
+    }
+
+    @Test func `a stale subscription flag never suppresses server reconciliation`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: "_A")
+        defaults.set(true, forKey: cacheKey)
+
+        // The flag says both exist, but the server lost them (restore, deletion, another device's reset).
+        let server = FakeSubscriptionServer()
+        #expect(await CKContainer.reconcileInboxSubscriptions(
+            client: server.client, forceRefresh: false, defaults: defaults, cacheKey: cacheKey
+        ))
+        #expect(server.ids(.private) == [CKContainer.privateDBSubscriptionID])
+        #expect(server.ids(.shared) == [CKContainer.sharedDBSubscriptionID])
+
+        // Registered subscriptions are not saved again.
+        let saves = server.log.filter { $0.hasPrefix("save") }.count
+        #expect(await CKContainer.reconcileInboxSubscriptions(
+            client: server.client, forceRefresh: false, defaults: defaults, cacheKey: cacheKey
+        ))
+        #expect(server.log.filter { $0.hasPrefix("save") }.count == saves)
+
+        // A save the server silently drops is caught by the read-back and clears the flag.
+        let dropping = FakeSubscriptionServer()
+        dropping.dropsSaves = true
+        #expect(!(await CKContainer.reconcileInboxSubscriptions(
+            client: dropping.client, forceRefresh: false, defaults: defaults, cacheKey: cacheKey
+        )))
+        #expect(defaults.object(forKey: cacheKey) == nil)
+    }
+
+    @Test @MainActor func `iCloud account change clears the cached identity and adopts the new account`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = CKRecord(recordType: .userAlias)
+        profile[UserAliasKey.creator] = CKRecord.Reference(recordID: .init(recordName: "_A"), action: .none)
+        profile[UserAliasKey.name] = "Jo Chen"
+        defaults.set("_A", forKey: Constant.currentUserRecordName)
+        defaults.set(try CKRecord.archive(record: profile), forKey: Constant.userAccount)
+        defaults.set("Jo Chen", forKey: Constant.currentUserName)
+        defaults.set(Data([1, 2, 3]), forKey: Constant.currentUserAvatar)
+        #expect(CKContainer.cachedUserRecordID(defaults: defaults)?.recordName == "_A")
+
+        var resets = [String?]()
+        await CKContainer.clearAccountSession(defaults: defaults, migrate: { _ in }, resetServices: { resets.append($0) })
+        #expect(CKContainer.cachedUserRecordID(defaults: defaults) == nil)
+        for key in [Constant.userAccount, Constant.currentUserName, Constant.currentUserAvatar] {
+            #expect(defaults.object(forKey: key) == nil)
         }
+        #expect(ProfileName.cachedSender(defaults: defaults) == nil)
+        #expect(resets == [nil])
+
+        // The refresh then reads the signed-in account from CloudKit, which is now B.
+        let established = CKContainer.establishedAccount(defaults: defaults)
+        #expect(established == "_A")
+        await CKContainer.prepareAccountScope(
+            for: CKRecord.ID(recordName: "_B"), establishedAccount: established,
+            defaults: defaults, migrate: { _ in }, resetServices: { resets.append($0) }
+        )
+        #expect(CKContainer.cachedUserRecordID(defaults: defaults)?.recordName == "_B")
+        #expect(defaults.string(forKey: Constant.previousUserRecordName) == "_A")
+        #expect(defaults.object(forKey: Constant.userAccount) == nil)
+        #expect(resets == [nil, nil, "_B"])
+
+        // Signing back in to the same account keeps its services.
+        await CKContainer.prepareAccountScope(
+            for: CKRecord.ID(recordName: "_B"), establishedAccount: CKContainer.establishedAccount(defaults: defaults),
+            defaults: defaults, migrate: { _ in }, resetServices: { resets.append($0) }
+        )
+        #expect(resets == [nil, nil, "_B"])
+    }
+
+    @Test @MainActor func `account change resets subjects sender names pairing and invitations`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let restoreAccount = AccountScope.current()?.recordName
+        let previous = (Current.cloudKitUserSubject.value, Current.cloudKitGroupsSubject.value,
+                        Current.cloudKitFriendsSubject.value, Current.cloudKitSelectedGroupSubject.value)
+
+        let user = CKRecord(recordType: .userAlias)
+        let group = CKRecord(recordType: "Group")
+        Current.cloudKitUserSubject.send(user)
+        Current.cloudKitGroupsSubject.send([group])
+        Current.cloudKitFriendsSubject.send([FriendContact(recordName: "_sender", displayName: "Jo Chen")])
+        Current.cloudKitSelectedGroupSubject.send(group)
+        Current.outboxRecordsSubject.send([CKRecord(recordType: .message)])
+        Current.inboxURLsSubject.send(.completedFetching([]))
+        Current.loadingInitialGroups.send(false)
+        Current.identityConflictSubject.send(true)
+        let clip = URL.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mov")
+        try Data([0]).write(to: clip)
+        defer { try? FileManager.default.removeItem(at: clip) }
+        MovieSender.attach("_sender", to: clip)
+        MovieSender.remember([FriendContact(recordName: "_sender", displayName: "Jo Chen")], viewer: "_A")
+        #expect(MovieSender.name(for: clip, account: "_A") == "Jo Chen")
+        await GroupInvitationInbox.shared.switchAccount(to: "_A")
+        GroupInvitationInbox.errorMessage.send("Account A invitation failed")
+        let bridge = NotificationCenterBridge(
+            add: { _ in }, setBadgeCount: { _ in }, deliveredRequests: { [] }, removeDelivered: { _ in }
+        )
+        let notifications = InboxNotificationReconciler(defaults: defaults, bridge: bridge, account: "_A")
+        notifications.recordPendingPeerMedia("account-a-media")
+
+        await CKContainer.prepareAccountScope(
+            for: CKRecord.ID(recordName: "_B"), establishedAccount: "_A", defaults: defaults, migrate: { _ in },
+            resetServices: { await CKContainer.resetAccountServices(account: $0, notifications: notifications) }
+        )
+
+        #expect(Current.cloudKitUserSubject.value == nil)
+        #expect(Current.cloudKitGroupsSubject.value == nil)
+        #expect(Current.cloudKitFriendsSubject.value == nil)
+        #expect(Current.cloudKitSelectedGroupSubject.value == nil)
+        #expect(Current.outboxRecordsSubject.value == nil)
+        if case .idle = Current.inboxURLsSubject.value {} else { Issue.record("Inbox kept account A's snapshot") }
+        #expect(Current.loadingInitialGroups.value)
+        #expect(!Current.identityConflictSubject.value)
+        #expect(MovieSender.name(for: clip, account: "_A") == nil)
+        #expect(MovieSender.name(for: clip, account: "_B") == nil)
+        #expect(PeerPush.shared.registration == nil)
+        #expect(GroupInvitationInbox.errorMessage.value == nil)
+        #expect(notifications.pendingPeerMediaIDs().isEmpty)
+
+        Current.cloudKitUserSubject.send(previous.0)
+        Current.cloudKitGroupsSubject.send(previous.1)
+        Current.cloudKitFriendsSubject.send(previous.2)
+        Current.cloudKitSelectedGroupSubject.send(previous.3)
+        await GroupInvitationInbox.shared.switchAccount(to: restoreAccount)
+    }
+
+    @Test func `an interrupted upgrade rotation resumes on the next sync instead of locking out`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let phone = try IdentityDevice(account: "_A", directory: directory)
+        defer { phone.remove() }
+        // An existing user: keys published before generation 2, so the next sync rotates.
+        let old = IdentityKeySet()
+        try phone.store.storeKey(old.encryption, base: Constant.privateEncryptionKey)
+        try phone.store.storeKey(old.signing, base: Constant.privateSigningKey)
+        phone.store.setKeyGeneration(1)
+        _ = try await directory.saveIfUnchanged({
+            let record = CKRecord(recordType: .publicKey, recordID: CKContainer.publicKeyRecordID(for: .init(recordName: "_A")))
+            record[CryptoKey.encryption] = old.publicEncryption.rawRepresentation
+            record[CryptoKey.signing] = old.publicSigning.rawRepresentation
+            return record
+        }(), owner: .init(recordName: "_A"))
+
+        directory.failNextSave(with: CKError(.networkUnavailable))
+        #expect(await phone.syncIgnoringError() != nil)
+        #expect(phone.store.hasPendingIdentityUpdate)
+        #expect(phone.store.keyGeneration == 1)
+        #expect(phone.keys == old)
+        #expect(old.matches(
+            encryption: directory.published?[CryptoKey.encryption] as? Data ?? Data(),
+            signing: directory.published?[CryptoKey.signing] as? Data ?? Data()
+        ))
+
+        // The published record still holds this device's own keys, so the update is finished, not refused.
+        try await phone.sync()
+        #expect(!phone.store.hasPendingIdentityUpdate)
+        #expect(!phone.store.hasIdentityConflict)
+        #expect(phone.store.keyGeneration == CKContainer.currentKeyGeneration)
+        let rotated = try #require(phone.keys)
+        #expect(rotated != old)
+        #expect(phone.publishedMatches(directory.published))
+        #expect(directory.published?[CryptoKey.previousSigning] as? Data == old.publicSigning.rawRepresentation)
+        let legacy: Curve25519.KeyAgreement.PrivateKey? = try phone.store.readKey(Constant.legacyPrivateEncryptionKey)
+        #expect(legacy?.rawRepresentation == old.encryption.rawRepresentation)
+        #expect(try phone.store.activeSigningKeyForSending()?.rawRepresentation == rotated.signing.rawRepresentation)
+
+        // A reset whose save fails offline also resumes once CloudKit is reachable.
+        directory.failNextSave(with: CKError(.networkFailure))
+        #expect(await phone.syncIgnoringError(reset: true) != nil)
+        #expect(phone.store.hasPendingIdentityUpdate)
+        try await phone.sync()
+        #expect(!phone.store.hasPendingIdentityUpdate)
+        #expect(phone.keys != rotated)
+        #expect(phone.publishedMatches(directory.published))
+    }
+
+    @Test func `the losing writer of a simultaneous rotation keeps its keys and enters a visible conflict`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let a = try IdentityDevice(account: "_A", directory: directory)
+        let b = try IdentityDevice(account: "_A", directory: directory)
+        defer { a.remove(); b.remove() }
+        let old = IdentityKeySet()
+        try a.store.storeKey(old.encryption, base: Constant.privateEncryptionKey)
+        try a.store.storeKey(old.signing, base: Constant.privateSigningKey)
+        a.store.setKeyGeneration(1)
+        try await a.sync(reset: false) // generation 1 -> rotation publishes A's generation 2 identity
+        let aKeys = try #require(a.keys)
+        a.store.setKeyGeneration(1) // force a second rotation that will race
+
+        // B's identity lands between A's read and A's conditional save.
+        directory.beforeNextSave { _ = await b.syncIgnoringError() }
+        let error = await a.syncIgnoringError()
+        #expect((error as? CKError)?.code == .serverRecordChanged)
+        #expect(b.publishedMatches(directory.published))
+        #expect(a.store.hasPendingIdentityUpdate)
+
+        // Next sync: the journal is dropped, the newer identity is left alone, and A says why it can't send.
+        let next = await a.syncIgnoringError()
+        #expect(next as? CloudKitSyncError == .identityActiveOnAnotherDevice)
+        #expect(!a.store.hasPendingIdentityUpdate)
+        #expect(a.store.hasIdentityConflict)
+        #expect(a.keys == aKeys) // still decrypts what it already received
+        #expect(b.publishedMatches(directory.published))
+        let legacy: Curve25519.KeyAgreement.PrivateKey? = try a.store.readKey(Constant.legacyPrivateEncryptionKey)
+        #expect(legacy?.rawRepresentation != aKeys.encryption.rawRepresentation)
+        #expect(throws: CloudKitSyncError.identityActiveOnAnotherDevice) {
+            _ = try a.store.activeSigningKeyForSending()
+        }
+    }
+
+    @Test func `a second device takes over explicitly and the first stops sending until it is chosen again`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let a = try IdentityDevice(account: "_A", directory: directory)
+        let b = try IdentityDevice(account: "_A", directory: directory)
+        defer { a.remove(); b.remove() }
+
+        try await a.sync()
+        let aKeys = try #require(a.keys)
+        #expect(a.publishedMatches(directory.published))
+
+        // A new phone has no device-only keys, so it publishes its own and keeps A's signer for the grace period.
+        try await b.sync()
+        let bKeys = try #require(b.keys)
+        #expect(b.publishedMatches(directory.published))
+        #expect(directory.published?[CryptoKey.previousSigning] as? Data == aKeys.publicSigning.rawRepresentation)
+
+        // A never overwrites B and never signs with its unpublished key.
+        let saves = directory.saveCount
+        for _ in 0 ..< 2 {
+            #expect(await a.syncIgnoringError() as? CloudKitSyncError == .identityActiveOnAnotherDevice)
+        }
+        #expect(directory.saveCount == saves)
+        #expect(a.store.hasIdentityConflict)
+        #expect(a.keys == aKeys)
+        #expect(throws: CloudKitSyncError.identityActiveOnAnotherDevice) {
+            _ = try a.store.activeSigningKeyForSending()
+        }
+        try await b.sync()
+        #expect(!b.store.hasIdentityConflict)
+
+        // Choosing A again (Use This Device) re-keys A, and B is now the one told to stop.
+        try await a.sync(reset: true)
+        #expect(!a.store.hasIdentityConflict)
+        #expect(a.publishedMatches(directory.published))
+        #expect(try a.store.activeSigningKeyForSending() != nil)
+        #expect(await b.syncIgnoringError() as? CloudKitSyncError == .identityActiveOnAnotherDevice)
+        #expect(b.store.hasIdentityConflict)
+        #expect(b.keys == bKeys)
+    }
+
+    @Test func `key generation is recorded only after every key is stored and read back`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let phone = try IdentityDevice(account: "_A", directory: directory)
+        defer { phone.remove() }
+        let old = IdentityKeySet()
+        try phone.store.storeKey(old.encryption, base: Constant.privateEncryptionKey)
+        try phone.store.storeKey(old.signing, base: Constant.privateSigningKey)
+        phone.store.setKeyGeneration(1)
+
+        // The active signing key can't be replaced, so the commit stops after the encryption key.
+        phone.keychain.failWrites(to: [phone.store.account(Constant.privateSigningKey)])
+        #expect(await phone.syncIgnoringError() is KeyStoreError)
+        #expect(phone.store.keyGeneration == 1)
+        #expect(phone.store.hasPendingIdentityUpdate)
+        #expect(throws: CloudKitSyncError.incompleteLocalIdentity) {
+            _ = try phone.store.activeSigningKeyForSending()
+        }
+
+        phone.keychain.failWrites(to: [])
+        try await phone.sync()
+        #expect(!phone.store.hasPendingIdentityUpdate)
+        #expect(phone.store.keyGeneration == CKContainer.currentKeyGeneration)
+        #expect(phone.publishedMatches(directory.published))
+        #expect(phone.keys != old)
     }
 
     @Test func `interrupted update resumes only for the same remote identity`() {
