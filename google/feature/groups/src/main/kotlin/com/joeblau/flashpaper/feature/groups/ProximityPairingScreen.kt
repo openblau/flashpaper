@@ -294,6 +294,38 @@ object ProximityPairingPresenter {
         )
     }
 
+    /**
+     * Chooses between the phone-pairing and cloud-pairing presentations. With Nearby denied the phone
+     * session never starts, so Exchanging and Paired can only come from a QR or pasted phone-link
+     * join; those must stay visible instead of the "Nearby pairing is off" prompt.
+     */
+    fun screen(
+        phone: PhonePairingState,
+        snapshot: PairingUiSnapshot,
+        selectedMode: PairingMode,
+        hasSelectedGroup: Boolean,
+        hasAvailableGroups: Boolean,
+        isNfcEnabled: Boolean = false,
+        nearbyDenied: Boolean = false,
+        hasPhoneShareQrFallback: Boolean = false,
+    ): ProximityPairingPresentation {
+        val phoneOutlivesDenial = phone is PhonePairingState.Failed ||
+            phone is PhonePairingState.Exchanging ||
+            phone is PhonePairingState.Paired
+        if ((!nearbyDenied || phoneOutlivesDenial) && snapshot.state == PairingState.IDLE &&
+            (selectedMode == PairingMode.JOIN || hasSelectedGroup)) {
+            return this.phone(phone, hasShareQrFallback = hasPhoneShareQrFallback)
+        }
+        return present(
+            snapshot = snapshot,
+            selectedMode = selectedMode,
+            hasAvailableGroups = hasAvailableGroups,
+            isNfcEnabled = isNfcEnabled,
+            nearbyDenied = nearbyDenied,
+            hasPhoneShareQrFallback = hasPhoneShareQrFallback,
+        )
+    }
+
     fun present(
         snapshot: PairingUiSnapshot,
         selectedMode: PairingMode,
@@ -570,7 +602,7 @@ internal suspend fun preparePhonePairing(
         null
     } else {
         try {
-            canonicalGroupInviteUrl(
+            validatedGroupInviteUrl(
                 peerNotifications.createPhoneLink(sharedGroup),
                 peerNotifications::canonicalPhoneLink,
             ) ?: throw PhonePairingPreparationException("The group invitation could not be validated.")
@@ -625,6 +657,9 @@ class ProximityPairingViewModel(
     private val _shareUrl = MutableStateFlow<String?>(null)
     val shareUrl = _shareUrl.asStateFlow()
     private var device: PhonePairingDevice? = null
+    // Stands in for [device] after a QR or pasted phone-link join, which never opens a Nearby session,
+    // so Retry on that membership can still resend the join request.
+    private var linkSession: Any? = null
     private var preparation: Job? = null
     private var joinJob: Job? = null
     private val joinGate = PairedSessionJoinGate()
@@ -634,8 +669,10 @@ class ProximityPairingViewModel(
 
     fun confirmPhone() = device?.confirm()
 
+    private fun currentJoinSession(): Any? = device ?: linkSession
+
     fun joinGroup() {
-        val session = device ?: return
+        val session = currentJoinSession() ?: return
         val previous = _phone.value as? PhonePairingState.Paired ?: return
         val row = previous.membership ?: return
         val push = peerNotifications
@@ -659,7 +696,7 @@ class ProximityPairingViewModel(
                 val latest = push.memberships().firstOrNull {
                     it.peer == row.peer && it.group == row.group && !it.owned && it.generation == row.generation
                 }
-                if (device === session) {
+                if (currentJoinSession() === session) {
                     _phone.value = when {
                         latest != null -> PhonePairingState.Paired(latest, failed)
                         failed -> PhonePairingState.Paired(row, failed = true)
@@ -671,7 +708,7 @@ class ProximityPairingViewModel(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (device === session) {
+                if (currentJoinSession() === session) {
                     _phone.value = PhonePairingState.Paired(row, failed = true)
                 }
             } finally {
@@ -688,6 +725,7 @@ class ProximityPairingViewModel(
         joinJob = null
         device?.stop()
         device = null
+        linkSession = null
         _shareUrl.value = null
     }
 
@@ -883,6 +921,7 @@ class ProximityPairingViewModel(
                 try {
                     val joined = push.joinPhoneLink(phoneLink)
                     if (generation != commandGeneration) return@launch
+                    linkSession = Any()
                     _phone.value = PhonePairingState.Paired(joined)
                     collectPhoneMembershipUpdates(push, generation)
                 } catch (cancelled: CancellationException) {
@@ -1157,16 +1196,11 @@ fun ProximityPairingScreen(
         isNfcEnabled,
         nearbyDenied,
     ) {
-        if ((!nearbyDenied || phone is PhonePairingState.Failed) && snapshot.state == PairingState.IDLE &&
-            (screenState.selectedMode == PairingMode.JOIN || screenState.selectedGroup != null)) {
-            return@remember ProximityPairingPresenter.phone(
-                phone,
-                hasShareQrFallback = phoneShareUrl != null,
-            )
-        }
-        ProximityPairingPresenter.present(
+        ProximityPairingPresenter.screen(
+            phone = phone,
             snapshot = snapshot,
             selectedMode = screenState.selectedMode,
+            hasSelectedGroup = screenState.selectedGroup != null,
             hasAvailableGroups = screenState.availableGroups.isNotEmpty(),
             isNfcEnabled = isNfcEnabled,
             nearbyDenied = nearbyDenied,
@@ -1571,7 +1605,7 @@ fun ProximityPairingScreen(
 
     // Host Share QR Code Modal Sheet
     if (showShareQrSheet) {
-        val shareUrl = (phoneShareUrl ?: snapshot.shareUrl)?.let(viewModel::canonicalInviteUrl)
+        val shareUrl = (phoneShareUrl ?: snapshot.shareUrl)?.takeIf { viewModel.canonicalInviteUrl(it) != null }
         if (shareUrl != null) {
             ShareQrFallbackSheet(
                 groupName = snapshot.groupName ?: screenState.selectedGroup?.name ?: "Flashpaper Group",

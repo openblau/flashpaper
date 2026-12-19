@@ -4,6 +4,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -29,6 +30,7 @@ import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
 import com.joeblau.flashpaper.core.model.PhoneRoster
 import com.joeblau.flashpaper.feature.groups.GroupEditorScreen
+import com.joeblau.flashpaper.feature.groups.GroupShareSheet
 import com.joeblau.flashpaper.feature.groups.MyGroupsScreen
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,7 +61,7 @@ class GroupMembershipTest {
         compose.onNodeWithText("Invite iPhone or Android").assertDoesNotExist()
         compose.onNodeWithText("Create Invite Link").assertDoesNotExist()
         compose.onNodeWithText("Invite Link").performScrollTo().performClick()
-        compose.onNodeWithText("https://flashpaper-app.web.app/join/#sample1").assertIsDisplayed()
+        compose.onNodeWithText("https://flashpaper-app.web.app/join/invite?group=Alpha&admin=Me#sample1").assertIsDisplayed()
         compose.onNodeWithText("Copy Link").assertIsDisplayed()
         compose.onNodeWithText("Share").assertIsDisplayed()
         pressBack()
@@ -89,7 +91,7 @@ class GroupMembershipTest {
         compose.onNodeWithText("Alpha").performClick()
         for (number in 1..2) {
             compose.onNodeWithText("Invite Link").performScrollTo().performClick()
-            val url = "https://flashpaper-app.web.app/join/#sample" + number
+            val url = "https://flashpaper-app.web.app/join/invite?group=Alpha&admin=Me#sample" + number
             compose.onNodeWithText(url).assertIsDisplayed()
             compose.onNodeWithText("Copy Link").assertIsDisplayed()
             compose.onNodeWithText("Share").assertIsDisplayed()
@@ -105,7 +107,7 @@ class GroupMembershipTest {
         openEditor(groups.groups.value.first().copy(shareUrl = url))
         compose.onNodeWithText(url).assertDoesNotExist()
         compose.onNodeWithText("Invite Link").performScrollTo().performClick()
-        compose.onNodeWithText("https://flashpaper-app.web.app/join/#sample1").assertIsDisplayed()
+        compose.onNodeWithText("https://flashpaper-app.web.app/join/invite?group=Alpha&admin=Me#sample1").assertIsDisplayed()
         compose.onNodeWithText("Create Invite Link").assertDoesNotExist()
         compose.runOnIdle { assertEquals(emptyList<String>(), groups.linkRequests) }
     }
@@ -135,9 +137,66 @@ class GroupMembershipTest {
 
         pressBack()
 
-        compose.onNodeWithText("Creating link…").assertExists()
+        // On API 33+ the sheet's own back callback must not slide it away and leave an invisible
+        // dialog window blocking touches, so the sheet has to stay on screen, not just composed.
+        compose.onNodeWithText("Creating link…").assertIsDisplayed()
         compose.runOnIdle { gate.complete(Unit) }
         compose.onNodeWithText("One-time invite").assertIsDisplayed()
+    }
+
+    @Test
+    fun leavingAGroupClosesTheShareSheetBeforeTheGroupDisappears() {
+        groups.leaveResult = Result.success(Unit)
+        val left = mutableListOf<String>()
+        val group = FlashGroup(
+            "joined", "Joined", "owner", isOwned = false,
+            members = listOf(GroupMember("owner", "Owner", isOwner = true), GroupMember("me", "Me", isAccepted = true)),
+        )
+        compose.setContent {
+            FlashpaperTheme {
+                GroupShareSheet(
+                    group = group,
+                    groupRepository = groups,
+                    currentUserUid = "me",
+                    onDismiss = {},
+                    onLeftGroup = { left.add(it.id) },
+                )
+            }
+        }
+        compose.onNodeWithText("Leave Group").performScrollTo().performClick()
+        compose.onNode(
+            hasText("Leave Group") and hasClickAction() and
+                hasAnyAncestor(hasAnyDescendant(hasText("Are you sure", substring = true))),
+        ).performClick()
+
+        compose.waitUntil(timeoutMillis = 10_000) { left.isNotEmpty() }
+        assertEquals(listOf("joined"), left)
+    }
+
+    @Test
+    fun deletingAGroupClosesTheShareSheetBeforeTheGroupDisappears() {
+        groups.deleteResult = Result.success(Unit)
+        val deleted = mutableListOf<String>()
+        compose.setContent {
+            FlashpaperTheme {
+                GroupShareSheet(
+                    group = groups.groups.value.first(),
+                    groupRepository = groups,
+                    currentUserUid = "me",
+                    onDismiss = {},
+                    onDeletedGroup = { deleted.add(it.id) },
+                )
+            }
+        }
+        compose.onNodeWithText("Delete Group").performScrollTo().performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("CONFIRM")
+        compose.onNode(
+            hasText("Delete") and hasClickAction() and
+                hasAnyAncestor(hasAnyDescendant(hasText("CONFIRM", substring = true))),
+        ).performClick()
+
+        compose.waitUntil(timeoutMillis = 10_000) { deleted.isNotEmpty() }
+        assertEquals(listOf("alpha"), deleted)
     }
 
     @Test
@@ -322,8 +381,10 @@ class GroupMembershipTest {
             return Result.success(created)
         }
         override suspend fun updateGroup(groupId: String, name: String, iconSpec: GroupIconSpec, iconPngBytes: ByteArray?) = error("update")
-        override suspend fun deleteGroup(groupId: String) = error("delete")
-        override suspend fun leaveGroup(groupId: String) = error("leave")
+        var deleteResult: Result<Unit>? = null
+        var leaveResult: Result<Unit>? = null
+        override suspend fun deleteGroup(groupId: String) = deleteResult ?: error("delete")
+        override suspend fun leaveGroup(groupId: String) = leaveResult ?: error("leave")
         override suspend fun saveGroupOrder(orderIds: List<String>) = error("order")
         val linkRequests = mutableListOf<String>()
         override suspend fun ensureShareUrl(groupId: String): Result<String> {
@@ -346,7 +407,8 @@ class GroupMembershipTest {
         var linkGate: CompletableDeferred<Unit>? = null
         override suspend fun createPhoneLink(group: FlashGroup): String {
             linkGate?.await()
-            return "https://flashpaper-app.web.app/join/invite?group=${group.name}#sample" + (++phoneLinks)
+            // The preview labels must survive sharing; canonicalPhoneLink is only a validity gate.
+            return "https://flashpaper-app.web.app/join/invite?group=${group.name}&admin=Me#sample" + (++phoneLinks)
         }
         override fun canonicalPhoneLink(text: String): String? {
             if (!text.startsWith("https://flashpaper-app.web.app/join/")) return null

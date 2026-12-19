@@ -405,9 +405,9 @@ class GroupsAndPairingUiTest {
     }
 
     @Test
-    fun contactSearchCanonicalizesPhoneInvitesBeforeSharing() = runTest(testDispatcher) {
+    fun contactSearchValidatesPhoneInvitesButSharesTheLabelledLink() = runTest(testDispatcher) {
         val group = sampleGroup(id = "g1", name = "Friends", isOwned = true)
-        val raw = "https://flashpaper-app.web.app/join/invite?group=Friends#synthetic-token"
+        val raw = "https://flashpaper-app.web.app/join/invite?group=Friends&admin=Sam#synthetic-token"
         val canonical = "https://flashpaper-app.web.app/join/#synthetic-token"
         val vm = ContactSearchViewModel(
             userRepository = FakeUserRepository(currentUser = FlashUser(uid = "me", displayName = "Me")),
@@ -423,7 +423,20 @@ class GroupsAndPairingUiTest {
         vm.prepareGroupInvite(group) { _, url -> invite = url }
         advanceUntilIdle()
 
-        assertEquals(canonical, invite)
+        assertEquals(raw, invite)
+
+        val rejecting = ContactSearchViewModel(
+            userRepository = FakeUserRepository(currentUser = FlashUser(uid = "me", displayName = "Me")),
+            groupRepository = FakeGroupRepository(initialGroups = listOf(group)),
+            createInviteLink = { "https://evil.example/join/invite?group=Friends#synthetic-token" },
+            canonicalPhoneLink = { null },
+        )
+        advanceUntilIdle()
+        var rejected: String? = null
+        rejecting.prepareGroupInvite(group) { _, url -> rejected = url }
+        advanceUntilIdle()
+        assertNull(rejected)
+        assertNotNull(rejecting.uiState.value.errorMessage)
     }
 
     @Test
@@ -637,7 +650,7 @@ class GroupsAndPairingUiTest {
     @Test
     fun phonePairingPreparationInitializesNotificationsBeforeKeysAndShareLink() = runTest(testDispatcher) {
         val events = mutableListOf<String>()
-        val rawUrl = "https://flashpaper-app.web.app/join/invite?group=Weekend#synthetic-token"
+        val rawUrl = "https://flashpaper-app.web.app/join/invite?group=Weekend&admin=Sam#synthetic-token"
         val canonicalUrl = "https://flashpaper-app.web.app/join/#synthetic-token"
         val phones = RecordingPeerNotifications(events, rawUrl, canonicalUrl)
         val pki = RecordingPkiRepository(events)
@@ -648,7 +661,7 @@ class GroupsAndPairingUiTest {
         )
 
         assertEquals(listOf("refresh", "key", "create"), events)
-        assertEquals(canonicalUrl, prepared.shareUrl)
+        assertEquals(rawUrl, prepared.shareUrl)
         assertEquals(32, prepared.publicKey.size)
 
         val share = ProximityPairingPresenter.phone(
@@ -927,6 +940,8 @@ class GroupsAndPairingUiTest {
         }
         assertTrue(GroupShareLinkFormatter.isValidShareUrl(raw, canonicalizer))
         assertEquals(canonical, canonicalGroupInviteUrl(raw, canonicalizer))
+        assertEquals(raw, validatedGroupInviteUrl(raw, canonicalizer))
+        assertNull(validatedGroupInviteUrl("https://evil.example/#synthetic-token", canonicalizer))
         assertFalse(GroupShareLinkFormatter.isValidShareUrl("https://evil.example/#synthetic-token", canonicalizer))
         assertTrue(GroupShareLinkFormatter.isValidShareUrl("https://flashpaper.app/invite/cloud-token", canonicalizer))
     }
