@@ -276,9 +276,16 @@ internal class PhoneMedia(
         } + connectionLocks.filterValues { it.isLocked }.keys
         root.listFiles().orEmpty().forEach { dir ->
             if (dir.name in activeRoutes) return@forEach
-            dir.listFiles().orEmpty()
-                .filter { it.lastModified() < now - MediaFrame.DAY }
-                .forEach { it.deleteRecursively() }
+            dir.listFiles().orEmpty().forEach { item ->
+                val stamp = item.lastModified()
+                if (stamp > now) {
+                    // Written while the clock ran ahead (matches Apple's MediaFiles.prune). Restart
+                    // the day from now instead of keeping the item until real time reaches the stamp.
+                    item.setLastModified(now)
+                } else if (stamp < now - MediaFrame.DAY) {
+                    item.deleteRecursively()
+                }
+            }
         }
     }
 
