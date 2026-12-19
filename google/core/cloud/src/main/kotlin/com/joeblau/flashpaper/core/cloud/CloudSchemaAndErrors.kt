@@ -27,6 +27,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -72,7 +73,19 @@ object CloudSchema {
 
     fun userAliasDocumentId(uid: String): String = "flashpaper-user-$uid"
 
-    fun publicKeyDocumentId(uid: String): String = "flashpaper-public-key-$uid"
+    fun publicKeyDocumentId(uid: String, agreementPublicKey: ByteArray? = null): String {
+        val base = "flashpaper-public-key-$uid"
+        if (agreementPublicKey == null) return base
+        val digest = MessageDigest.getInstance("SHA-256").digest(agreementPublicKey)
+        val suffix = buildString(digest.size * 2) {
+            for (byte in digest) {
+                val value = byte.toInt() and 0xff
+                append("0123456789abcdef"[value ushr 4])
+                append("0123456789abcdef"[value and 0x0f])
+            }
+        }
+        return "$base-$suffix"
+    }
 
     fun avatarStoragePath(uid: String): String = "avatars/$uid/profile.jpg"
 
@@ -425,15 +438,19 @@ object MediaStoragePaths {
     private const val GROUP_ICONS_DIR = "group-icons"
     private const val PENDING_INVITES_FILE = "PendingGroupInvites.enc"
 
-    fun inboxDirectory(rootDir: File, uid: String? = null): File {
-        val base = File(rootDir, INBOX_DIR)
+    private fun accountDirectory(base: File, uid: String?): File {
         val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() }?.replace(Regex("[^A-Za-z0-9._-]"), "_")
         return if (cleanUid != null) File(base, cleanUid) else base
     }
 
-    fun outboxDirectory(rootDir: File): File = File(rootDir, OUTBOX_DIR)
+    fun inboxDirectory(rootDir: File, uid: String? = null): File =
+        accountDirectory(File(rootDir, INBOX_DIR), uid)
 
-    fun encryptedOutboxDirectory(rootDir: File): File = File(rootDir, ENCRYPTED_OUTBOX_DIR)
+    fun outboxDirectory(rootDir: File, uid: String? = null): File =
+        accountDirectory(File(rootDir, OUTBOX_DIR), uid)
+
+    fun encryptedOutboxDirectory(rootDir: File, uid: String? = null): File =
+        accountDirectory(File(rootDir, ENCRYPTED_OUTBOX_DIR), uid)
 
     fun avatarsDirectory(rootDir: File): File = File(rootDir, AVATARS_DIR)
 
@@ -443,8 +460,8 @@ object MediaStoragePaths {
 
     fun ensureDirectories(rootDir: File, uid: String? = null) {
         inboxDirectory(rootDir, uid).mkdirs()
-        outboxDirectory(rootDir).mkdirs()
-        encryptedOutboxDirectory(rootDir).mkdirs()
+        outboxDirectory(rootDir, uid).mkdirs()
+        encryptedOutboxDirectory(rootDir, uid).mkdirs()
         avatarsDirectory(rootDir).mkdirs()
         groupIconsDirectory(rootDir).mkdirs()
     }
@@ -476,8 +493,8 @@ object MediaStoragePaths {
         return File(dir, "${sortableTimestampUuid(capturedAtEpochMs)}.$ext")
     }
 
-    fun cleanUpEncryptedOutbox(rootDir: File) {
-        val dir = encryptedOutboxDirectory(rootDir)
+    fun cleanUpEncryptedOutbox(rootDir: File, uid: String? = null) {
+        val dir = encryptedOutboxDirectory(rootDir, uid)
         if (!dir.exists() || !dir.isDirectory) return
         dir.listFiles()?.forEach { file ->
             runCatching { file.delete() }

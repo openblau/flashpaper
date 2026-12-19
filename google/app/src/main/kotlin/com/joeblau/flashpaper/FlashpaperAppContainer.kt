@@ -1,9 +1,11 @@
 package com.joeblau.flashpaper
 
 import android.content.Context
+import com.joeblau.flashpaper.core.cloud.CloudPushBridge
 import com.joeblau.flashpaper.core.cloud.FlashpaperCloudContainer
 import com.joeblau.flashpaper.core.crypto.AndroidKeyStoreSecretKeyStore
 import com.joeblau.flashpaper.core.haptics.AndroidHapticsEngine
+import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.music.AppPreferencesMusicPreferenceStore
 import com.joeblau.flashpaper.core.music.KeystoreSpotifyTokenStore
 import com.joeblau.flashpaper.core.music.LocalMediaControllerSpotifyBridge
@@ -100,7 +102,7 @@ class FlashpaperAppContainer(context: Context) {
     }
     val youtubeMusicController: YouTubeMusicController by youtubeMusicControllerLazy
 
-    val spotifyClient: SpotifyAuthAndApiClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    private val spotifyClientLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         SpotifyAuthAndApiClient(
             clientId = BuildConfig.SPOTIFY_CLIENT_ID,
             tokenStore = KeystoreSpotifyTokenStore(appContext),
@@ -114,6 +116,7 @@ class FlashpaperAppContainer(context: Context) {
             scope = containerScope,
         )
     }
+    val spotifyClient: SpotifyAuthAndApiClient by spotifyClientLazy
 
     private val musicCoordinatorLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         MusicProviderCoordinator(
@@ -139,6 +142,28 @@ class FlashpaperAppContainer(context: Context) {
         )
     }
 
+    init {
+        containerScope.launch {
+            var initialized = false
+            var previousUid: String? = null
+            cloud.authRepository.authState.collect { state ->
+                val accountUid = (state as? AuthState.SignedIn)?.user?.uid
+                if (initialized && accountUid != previousUid) {
+                    if (musicCoordinatorLazy.isInitialized()) {
+                        musicCoordinator.resetForAccountTransition()
+                    } else {
+                        if (spotifyClientLazy.isInitialized()) spotifyClient.disconnect()
+                        if (youtubeMusicControllerLazy.isInitialized()) {
+                            youtubeMusicController.resetForAccountTransition()
+                        }
+                    }
+                }
+                previousUid = accountUid
+                initialized = true
+            }
+        }
+    }
+
     fun savedTapStoreForCurrentUser(): SavedTapStore {
         val uid = cloud.authRepository.currentUidOrNull() ?: SavedTapStore.DEFAULT_ACCOUNT_KEY
         return savedTapStores.computeIfAbsent(uid) { accountUid ->
@@ -153,15 +178,12 @@ class FlashpaperAppContainer(context: Context) {
             reauthenticate = reauthenticate,
             onLocalCleanup = { uid ->
                 savedTapStores.remove(uid)
-                runCatching {
-                    SavedTapStore.directoryForAccount(appContext.noBackupFilesDir, uid).deleteRecursively()
+                val savedDirectory = SavedTapStore.directoryForAccount(appContext.noBackupFilesDir, uid)
+                if (savedDirectory.exists() && !savedDirectory.deleteRecursively()) {
+                    throw java.io.IOException("Unable to delete saved taps for this account.")
                 }
-                runCatching {
-                    spotifyClient.disconnect()
-                }
-                runCatching {
-                    sensorPreferencesStore.clearAccount(uid)
-                }
+                spotifyClient.disconnect()
+                sensorPreferencesStore.clearAccount(uid)
             },
         ).onSuccess {
             bootstrapCoordinator.reset()
@@ -186,10 +208,18 @@ class FlashpaperAppContainer(context: Context) {
             containerScope.launch {
                 // Android can retain cards across process death and app upgrades.
                 cloud.authRepository.awaitSessionRestored()
+                val refreshedState = runCatching { cloud.authRepository.refreshSession() }
+                val uid = (refreshedState.getOrNull() as? AuthState.SignedIn)?.user?.uid
                 if (isAppInForeground()) {
                     cloud.messageRepository.reconcileInboxNotifications(alertNewArrival = false)
                 }
                 runCatching { cloud.peerPush.refresh() }
+                if (uid != null && isAppInForeground()) {
+                    runCatching { bootstrapCoordinator.bootstrapForUser(uid, forceRefresh = true) }
+                    CloudPushBridge.fetchCurrentTokenIfConfigured(appContext)?.let { token ->
+                        runCatching { cloud.registerFcmDeviceToken(token) }
+                    }
+                }
             }
             containerScope.launch {
                 if (cloud.authRepository.currentUidOrNull() == null) return@launch

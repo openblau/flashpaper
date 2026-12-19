@@ -32,6 +32,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.joeblau.flashpaper.core.camera.FlashCameraController
 import com.joeblau.flashpaper.core.cloud.AutoFlushPolicy as CloudAutoFlushPolicy
+import com.joeblau.flashpaper.core.cloud.DriveAccess
 import com.joeblau.flashpaper.core.cloud.MediaStoragePaths
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.model.AuthState
@@ -133,6 +134,8 @@ fun FlashpaperAppRoot(
     val authState by container.cloud.authRepository.authState.collectAsStateWithLifecycle()
     val onboardingCompleted by container.cloud.preferencesRepository.onboardingCompleted
         .collectAsStateWithLifecycle()
+    val preferencesHydrated by container.cloud.preferencesRepository.isHydrated
+        .collectAsStateWithLifecycle()
 
     var hasSeenOnboarding by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(onboardingCompleted) {
@@ -160,13 +163,13 @@ fun FlashpaperAppRoot(
     var driveAttempt by remember(signedInUid) { mutableStateOf(0) }
     var checkingDrive by remember(signedInUid, driveAttempt) { mutableStateOf(signedInUid != null) }
     val bootstrap by container.bootstrapCoordinator.state.collectAsStateWithLifecycle()
-    var pendingDriveUid by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDriveUid by rememberSaveable(signedInUid) { mutableStateOf<String?>(null) }
     val driveConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val uid = pendingDriveUid
         pendingDriveUid = null
-        if (uid != null && uid == auth.currentUidOrNull()) {
+        if (DriveAccess.consentMatchesAccount(uid, auth.currentUidOrNull())) {
             driveReady = result.resultCode == android.app.Activity.RESULT_OK &&
-                runCatching { auth.driveAccess.finishConsent(uid, result.data) }.isSuccess
+                runCatching { auth.driveAccess.finishConsent(requireNotNull(uid), result.data) }.isSuccess
             driveError = !driveReady
         }
     }
@@ -234,11 +237,15 @@ fun FlashpaperAppRoot(
             }
         }
 
-    val destination = resolveRootDestination(
-        authState = authState,
-        onboardingCompleted = onboardingCompleted,
-        hasSeenOnboarding = hasSeenOnboarding,
-    )
+    val destination = if (!preferencesHydrated) {
+        RootDestination.LOADING
+    } else {
+        resolveRootDestination(
+            authState = authState,
+            onboardingCompleted = onboardingCompleted,
+            hasSeenOnboarding = hasSeenOnboarding,
+        )
+    }
 
     when (destination) {
         RootDestination.LOADING -> {
@@ -435,7 +442,7 @@ private fun FlashpaperMainNavHost(
                                 context = appContext,
                                 savedTapRepository = savedTapStore,
                             ),
-                            tempDirectory = MediaStoragePaths.outboxDirectory(appContext.filesDir),
+                            tempDirectory = MediaStoragePaths.outboxDirectory(appContext.filesDir, signedInUser.uid),
                         )
                     },
                 )

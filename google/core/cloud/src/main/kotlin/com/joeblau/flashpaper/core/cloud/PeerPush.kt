@@ -373,6 +373,20 @@ class PeerPush internal constructor(
 
     init {
         pairs.registerOnSharedPreferenceChangeListener(pairsChangeListener)
+        scope.launch {
+            var initialized = false
+            var previousUid: String? = null
+            authState.collect { state ->
+                val accountUid = (state as? AuthState.SignedIn)?.user?.uid
+                if (initialized && accountUid != previousUid) {
+                    ephemeralPeerTaps.clear()
+                    media.onAccountTransition()
+                    media.refresh()
+                }
+                previousUid = accountUid
+                initialized = true
+            }
+        }
     }
 
     // Never bootstrap from the network on a messaging callback. The account must already own this key.
@@ -652,7 +666,9 @@ class PeerPush internal constructor(
             .post(text.toRequestBody("application/json".toMediaType()))
         val appCheckToken = if (preferAppCheck) {
             runCatching {
-                FirebaseAppCheck.getInstance().getAppCheckToken(false).await().token
+                CloudPushBridge.withTokenRetrievalTimeout {
+                    FirebaseAppCheck.getInstance().getAppCheckToken(false).await().token
+                }
             }.getOrNull()?.takeIf { it.isNotBlank() && it.count { c -> c == '.' } == 2 }
         } else null
         if (appCheckToken != null) {
@@ -661,7 +677,9 @@ class PeerPush internal constructor(
         }
         val account = requireNotNull(FirebaseAuth.getInstance().currentUser)
         require(user == account.uid)
-        val auth = requireNotNull(account.getIdToken(false).await().token)
+        val auth = requireNotNull(
+            CloudPushBridge.withTokenRetrievalTimeout { account.getIdToken(false).await().token },
+        )
         builder.header("Authorization", "Bearer $auth")
         return builder.build() to false
     }
@@ -998,6 +1016,30 @@ class PeerPush internal constructor(
         }
         scope.launch(Dispatchers.IO) {
             runCatching { post(user, mapOf("action" to "revoke", "route" to channel.incoming, "owner" to channel.owner)) }
+        }
+    }
+
+    internal suspend fun deleteLocalTransferDataForAccount(user: String) = withContext(Dispatchers.IO) {
+        val routes = mutableSetOf<String>()
+        for (key in activeIdentities(user)) {
+            val peerBytes = buildList {
+                addAll(deliveryPeers(key))
+                rows(key).forEach { row ->
+                    runCatching { Base64.getUrlDecoder().decode(row.peer) }.getOrNull()?.let(::add)
+                }
+            }
+            for (peer in peerBytes) {
+                runCatching { PeerChannel(key, peer) }.getOrNull()?.let { routes += it.incoming }
+            }
+        }
+        media.deleteAccountTransferData(routes)
+        ephemeralPeerTaps.keys.removeIf { it.startsWith("$user:") }
+        synchronized(pendingMediaLock) {
+            if (prefs.contains("pending.media.$user")) {
+                check(prefs.edit().remove("pending.media.$user").commit()) {
+                    "Unable to delete account peer alerts."
+                }
+            }
         }
     }
 
