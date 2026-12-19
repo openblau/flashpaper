@@ -270,7 +270,8 @@ class MenuController(
     private val resolvedMusicProviderFlow: StateFlow<MusicProviderType>? = null,
     initialAutoFlushPolicy: AutoFlushPolicy = AutoFlushPolicy.OFF,
     private val autoFlushPolicyFlow: StateFlow<AutoFlushPolicy>? = null,
-    private val onAutoFlushPolicyChanged: ((AutoFlushPolicy) -> Unit)? = null,
+    /** Persists the selected policy. The controller awaits it before running any automatic flush. */
+    private val onAutoFlushPolicyChanged: (suspend (AutoFlushPolicy) -> Unit)? = null,
     private val onManualFlush: (suspend (MessageFlushWindow) -> Result<Int>)? = null,
     private val playStoreInviteUrl: String? = null,
     private val onDeleteAccount: (suspend () -> Result<Unit>)? = null,
@@ -533,13 +534,30 @@ class MenuController(
 
     suspend fun selectAutoFlushPolicy(policy: AutoFlushPolicy) {
         haptics?.play(HapticCue.SELECTION)
+        val previousPolicy = _uiState.value.autoFlushPolicy
         _uiState.update {
             it.copy(
                 autoFlushPolicy = policy,
                 showAutoFlushSheet = false,
             )
         }
-        onAutoFlushPolicyChanged?.invoke(policy)
+        // The automatic flush reads the persisted policy, so it must not run until the new
+        // policy is stored; otherwise it would delete with the window the user just replaced.
+        try {
+            onAutoFlushPolicyChanged?.invoke(policy)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            haptics?.play(HapticCue.ERROR)
+            _uiState.update {
+                it.copy(
+                    autoFlushPolicy = autoFlushPolicyFlow?.value ?: previousPolicy,
+                    alertTitle = "Auto-Flush Not Saved",
+                    alertMessage = error.localizedMessage ?: "Couldn't save the auto-flush setting.",
+                )
+            }
+            return
+        }
         if (policy != AutoFlushPolicy.OFF) {
             runCatching {
                 messageRepository.flushUndownloadedMessages(manual = false)

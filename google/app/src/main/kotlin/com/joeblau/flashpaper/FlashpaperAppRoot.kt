@@ -645,15 +645,11 @@ private fun FlashpaperMenu(
                         resolvedMusicProviderFlow = resolvedMusicProviderFlow,
                         initialAutoFlushPolicy = autoFlushPolicyFlow.value,
                         autoFlushPolicyFlow = autoFlushPolicyFlow,
+                        // MenuController awaits this write, then runs the automatic flush itself.
                         onAutoFlushPolicyChanged = { policy ->
-                            menuScope.launch {
-                                container.cloud.messageRepository.setAutoFlushPolicy(
-                                    policy.toCloudAutoFlushPolicy(),
-                                )
-                                if (policy != MenuAutoFlushPolicy.OFF) {
-                                    container.cloud.messageRepository.autoFlushExpiredMessagesIfEnabled()
-                                }
-                            }
+                            container.cloud.messageRepository.setAutoFlushPolicy(
+                                policy.toCloudAutoFlushPolicy(),
+                            )
                         },
                         onManualFlush = { window ->
                             container.cloud.messageRepository.flushUndownloadedMessages(

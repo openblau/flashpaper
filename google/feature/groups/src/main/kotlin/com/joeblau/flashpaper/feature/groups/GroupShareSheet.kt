@@ -85,9 +85,7 @@ import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.pairing.PairingQrCodec
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * Pure-JVM share message formatter and validator for verified App Links and direct phone invitations.
@@ -528,7 +526,7 @@ fun GroupShareSheetContent(
                         actionError = null
                         scope.launch {
                             try {
-                                val result = withContext(NonCancellable) { groupRepository.leaveGroup(group.id) }
+                                val result = leaveGroupFromSheet(groupRepository, group.id)
                                 haptics?.confirm(result.isSuccess)
                                 result.onSuccess {
                                     onLeftGroup(group)
@@ -574,7 +572,7 @@ fun GroupShareSheetContent(
                 actionError = null
                 scope.launch {
                     try {
-                        val result = withContext(NonCancellable) { groupRepository.deleteGroup(group.id) }
+                        val result = deleteGroupFromSheet(groupRepository, group.id)
                         haptics?.confirm(result.isSuccess)
                         result.onSuccess {
                             onDeletedGroup(group)

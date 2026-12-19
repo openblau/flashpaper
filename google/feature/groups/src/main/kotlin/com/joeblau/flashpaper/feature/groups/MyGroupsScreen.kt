@@ -257,20 +257,29 @@ class MyGroupsViewModel(
     }
 
     fun moveGroup(fromFlatIndex: Int, toFlatIndex: Int) {
-        val groups = groupRepository.groups.value
-        val currentOrdered = GroupOrderController.orderedGroups(groups, groupRepository.groupOrderIds.value)
-        if (fromFlatIndex !in currentOrdered.indices || toFlatIndex !in currentOrdered.indices || fromFlatIndex == toFlatIndex) {
+        // Capture what the user acted on from the rows they saw at tap time. Indices are only
+        // meaningful against that snapshot; an earlier save may still be in flight.
+        val visibleOrdered = _uiState.value.orderedGroups
+        if (fromFlatIndex !in visibleOrdered.indices || toFlatIndex !in visibleOrdered.indices || fromFlatIndex == toFlatIndex) {
             return
         }
+        val movedGroupId = visibleOrdered[fromFlatIndex].id
+        val offset = toFlatIndex - fromFlatIndex
         haptics?.play(HapticCue.SELECTION)
         viewModelScope.launch {
             groupOrderMutex.withLock {
                 val latestGroups = groupRepository.groups.value
+                val latestSavedOrder = groupRepository.groupOrderIds.value
+                val latestOrdered = GroupOrderController.orderedGroups(latestGroups, latestSavedOrder)
+                val latestFrom = latestOrdered.indexOfFirst { it.id == movedGroupId }
+                if (latestFrom < 0) return@withLock
+                val latestTo = (latestFrom + offset).coerceIn(latestOrdered.indices)
+                if (latestTo == latestFrom) return@withLock
                 val newOrderIds = GroupOrderController.reorderIds(
                     groups = latestGroups,
-                    savedOrderIds = groupRepository.groupOrderIds.value,
-                    fromFlatIndex = fromFlatIndex,
-                    toFlatIndex = toFlatIndex,
+                    savedOrderIds = latestSavedOrder,
+                    fromFlatIndex = latestFrom,
+                    toFlatIndex = latestTo,
                 )
                 groupRepository.saveGroupOrder(newOrderIds)
             }

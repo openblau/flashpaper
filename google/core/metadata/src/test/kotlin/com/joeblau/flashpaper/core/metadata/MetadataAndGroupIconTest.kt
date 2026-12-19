@@ -853,6 +853,50 @@ class MetadataAndGroupIconTest {
     }
 
     @Test
+    fun videoAppEnvelopeRejectsQuotedNumericRepresentations() {
+        val ftyp = buildIsoBox("ftyp", "isom\u0000\u0000\u0002\u0000isommp41".toByteArray(StandardCharsets.ISO_8859_1))
+        fun envelope(rawJson: String): ByteArray =
+            buildIsoBox("uuid", FlashpaperMetadataCodec.FLASHPAPER_META_UUID + rawJson.toByteArray(StandardCharsets.UTF_8))
+        val fallback = 123_456L
+        val quotedPayloads = listOf(
+            """{"senderName":"Quoted","capturedAtEpochMs":"1797085413250"}""",
+            """{"senderName":"Quoted","latitude":"37.7","longitude":"-122.4"}""",
+            """{"senderName":"Quoted","weatherArea":{"latitudeCell":"37.8","longitudeCell":"-122.4"}}""",
+        )
+        for (rawJson in quotedPayloads) {
+            assertNull(rawJson, FlashpaperMetadataCodec.decodeEmbeddedJson(rawJson))
+            val movie = ftyp + envelope(rawJson)
+            val parsed = FlashpaperMetadataCodec.readVideoMetadata(movie, fallbackCapturedAtEpochMs = fallback)
+            assertNull(rawJson, parsed.senderName)
+            assertEquals(rawJson, fallback, parsed.capturedAtEpochMs)
+            assertNull(rawJson, parsed.latitude)
+            assertNull(rawJson, parsed.longitude)
+            assertNull(rawJson, parsed.weatherArea)
+            val file = tempFolder.newFile("quoted_${quotedPayloads.indexOf(rawJson)}.mp4").apply { writeBytes(movie) }
+            assertNull(rawJson, FlashpaperMetadataCodec.readEmbeddedVideoMetadataOrNull(file))
+        }
+
+        val numeric = """{"senderName":"Numeric","capturedAtEpochMs":1797085413250,"latitude":37.7,"longitude":-122.4,"weatherArea":{"latitudeCell":37.8,"longitudeCell":-122.4}}"""
+        val parsed = FlashpaperMetadataCodec.readVideoMetadata(ftyp + envelope(numeric), fallbackCapturedAtEpochMs = fallback)
+        assertEquals("Numeric", parsed.senderName)
+        assertEquals(1_797_085_413_250L, parsed.capturedAtEpochMs)
+        assertEquals(37.7, parsed.latitude!!, 0.0001)
+        assertEquals(-122.4, parsed.longitude!!, 0.0001)
+    }
+
+    @Test
+    fun unicodePhotoCommentsWithByteOrderMarkRejectOddLengths() {
+        val prefix = "UNICODE\u0000".toByteArray(StandardCharsets.US_ASCII)
+        val body = """{"author":"A"}""".toByteArray(StandardCharsets.UTF_16BE)
+        val bomBigEndian = prefix + byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + body + byteArrayOf(0x41)
+        val bomLittleEndian = prefix + byteArrayOf(0xFF.toByte(), 0xFE.toByte()) +
+            """{"author":"A"}""".toByteArray(StandardCharsets.UTF_16LE) + byteArrayOf(0x41)
+
+        assertNull(FlashpaperMetadataCodec.decodeExifUserCommentBytes(bomBigEndian))
+        assertNull(FlashpaperMetadataCodec.decodeExifUserCommentBytes(bomLittleEndian))
+    }
+
+    @Test
     fun movieMetadataTraversalStopsAtSharedBoxBudget() {
         val bytes = ByteArrayOutputStream()
         repeat(FlashpaperMetadataCodec.MAX_SCANNED_BOXES_PER_READ) {

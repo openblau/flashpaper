@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper.core.haptics
 
+import android.content.ContextWrapper
 import com.joeblau.flashpaper.core.model.HapticCue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -293,6 +294,27 @@ class HapticsEngineTest {
         engine.setForegroundActive(true)
         engine.play(HapticCue.TAP)
         assertEquals(listOf(HapticCue.TAP), actuator.playedPatterns.map { it.cue })
+    }
+
+    @Test
+    fun publicContextConstructorStartsSuppressedUntilProcessIsForeground() = runTest {
+        // The production container builds the engine through the public Context constructor before
+        // ProcessLifecycleOwner reports onStart, so its default must not assume foreground.
+        val engine = AndroidHapticsEngine(
+            context = ContextWrapper(null),
+            scope = this,
+            dispatcher = StandardTestDispatcher(testScheduler),
+        )
+
+        assertFalse(engine.isForegroundActive.value)
+        assertFalse(engine.canPlayHaptics())
+        engine.play(HapticCue.TAP)
+
+        engine.setForegroundActive(true)
+        assertTrue(engine.canPlayHaptics())
+
+        engine.setForegroundActive(false)
+        assertFalse(engine.canPlayHaptics())
     }
 
     @Test
