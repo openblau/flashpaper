@@ -205,6 +205,19 @@ class CloudGroupRepository(
     }
 
     /**
+     * Commits one Firestore batch of group writes. Replaceable so tests can record the exact batch each
+     * repository call site sends.
+     */
+    @Volatile
+    internal var groupBatchCommitter: suspend (writes: List<GroupWrite>) -> Unit = { writes ->
+        GroupFirestoreWrites.apply(FirebaseFirestore.getInstance(), writes).commit().await()
+    }
+
+    /** Resolves the owner's Drive delivery address for the shared group document. Replaceable in tests. */
+    @Volatile
+    internal var ownerDriveEmailLookup: (ownerUid: String) -> String? = { authRepository.driveAccess.readerEmail(it) }
+
+    /**
      * Synchronously hydrates persisted groups for [uid] from DataStore if the in-memory cache has
      * not yet loaded (for example during a cold-start FCM push wakeup).
      */
@@ -373,8 +386,18 @@ class CloudGroupRepository(
                     throw CloudSyncError.PermissionDenied("Only the group owner can delete this group.")
                 }
 
-                if (useFirebase() && (existing.shareUrl != null || existing.members.any { it.uid != existing.ownerUid })) {
-                    val serverOwner = serverGroupOwnerLookup(groupId)
+                if (useFirebase()) {
+                    // Always ask the server: removing the last joined member clears the share link
+                    // but leaves groups/{id}, and only deleting it fires the onGroupDeleted cleanup.
+                    val locallyShared = existing.shareUrl != null ||
+                        existing.members.any { it.uid != existing.ownerUid }
+                    val serverOwner = try {
+                        serverGroupOwnerLookup(groupId)
+                    } catch (error: FirebaseFirestoreException) {
+                        // The rules deny reads of a missing group, so a never-published group reads as denied.
+                        if (!locallyShared && error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) null
+                        else throw error
+                    }
                     if (serverOwner != null && serverOwner.ownerUid != uid) {
                         throw CloudSyncError.PermissionDenied("Only the current cloud group owner can delete this group.")
                     }
@@ -390,7 +413,7 @@ class CloudGroupRepository(
                     // receipts are removed by the retried onGroupDeleted trigger, because the member
                     // delete rule only allows a member row to go with a same-write roster update.
                     val writes = GroupFirestoreWrites.ownedGroupDeletion(groupId, liveInvite, serverRecordExists)
-                    if (writes.isNotEmpty()) GroupFirestoreWrites.apply(db, writes).commit().await()
+                    if (writes.isNotEmpty()) groupBatchCommitter(writes)
                 }
 
                 if (useFirebase()) authRepository.drive.remove(uid, "group-$groupId")
@@ -1015,14 +1038,14 @@ class CloudGroupRepository(
 
     /** Owner metadata edits write only `groups/{id}`; they have no way to rewrite an invitation. */
     private suspend fun saveGroupMetadataToFirestore(group: FlashGroup) {
-        val writes = GroupFirestoreWrites.metadataEdit(group, groupPayload(group))
-        GroupFirestoreWrites.apply(FirebaseFirestore.getInstance(), writes).commit().await()
+        groupBatchCommitter(GroupFirestoreWrites.metadataEdit(group, groupPayload(group)))
     }
 
     /** Issues a fresh server-clock invitation and deletes superseded tokens in the same batch. */
     private suspend fun issueInviteInFirestore(group: FlashGroup, inviteToken: String, invalidateTokens: List<String>) {
-        val writes = GroupFirestoreWrites.issueInvite(group, groupPayload(group), inviteToken, invalidateTokens, clockMs())
-        GroupFirestoreWrites.apply(FirebaseFirestore.getInstance(), writes).commit().await()
+        groupBatchCommitter(
+            GroupFirestoreWrites.issueInvite(group, groupPayload(group), inviteToken, invalidateTokens, clockMs()),
+        )
     }
 
     private suspend fun groupPayload(group: FlashGroup): Map<String, Any?> {
@@ -1054,7 +1077,7 @@ class CloudGroupRepository(
             payload.keys.removeAll(setOf("memberUids", "members", CloudSchema.GroupKey.USER_COUNT.rawValue))
         }
         // Keep the owner's delivery address in this shared group, out of the profile directory.
-        payload["ownerDriveEmail"] = authRepository.driveAccess.readerEmail(group.ownerUid)
+        payload["ownerDriveEmail"] = ownerDriveEmailLookup(group.ownerUid)
         return payload
     }
 

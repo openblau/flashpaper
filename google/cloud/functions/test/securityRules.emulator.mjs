@@ -587,6 +587,36 @@ describe("Firestore group and invitation rules", () => {
     await get(users.owner.token, `invites/${inviteToken}`, 404);
   });
 
+  it("lets the owner find and delete a group after removing its last joined member", async () => {
+    const groupId = id("emptied-group");
+    const inviteToken = id("emptied-invite");
+    const owner = member(users.owner.uid, true, "Owner");
+    await createGroup(groupId, { hasActiveInvite: true });
+    await createInvite(inviteToken, groupId);
+    await join({ groupId, inviteToken, user: users.alice, memberUids: [users.owner.uid], members: [owner] });
+    // removeSharedMembership: the member, its proof, the invite and the roster in one write.
+    await commit(users.owner.token, [
+      remove(`groups/${groupId}/members/${users.alice.uid}/inviteProof/current`),
+      remove(`groups/${groupId}/members/${users.alice.uid}`),
+      remove(`invites/${inviteToken}`),
+      write(`groups/${groupId}`, {
+        memberUids: [users.owner.uid],
+        members: [owner],
+        userCount: 1,
+        rosterChangeUid: users.alice.uid,
+        hasActiveInvite: false,
+      }),
+    ]);
+    // The local copy now has no share link and no joined member, but groups/{id} is still on the server.
+    // deleteGroup must look it up and delete it so onGroupDeleted removes the member's earlier content.
+    await get(users.owner.token, `groups/${groupId}`);
+    await commit(users.owner.token, [remove(`groups/${groupId}`)]);
+    // A missing group reads as denied, not as not-found, so a never-published group's lookup fails
+    // with PERMISSION_DENIED and deleteGroup treats that as nothing on the server to clean up.
+    await get(users.owner.token, `groups/${groupId}`, 403);
+    await get(users.owner.token, `groups/${id("never-published")}`, 403);
+  });
+
   it("binds delivery addresses to each participant's own signed-in account", async () => {
     const groupId = id("address-group");
     const inviteToken = id("address-invite");
