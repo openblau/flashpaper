@@ -13,6 +13,18 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    // Delivery addresses are bound to the signed-in Google account: a write may keep the stored
+    // address, clear it, or set it to the caller's own verified token email, never anyone else's.
+    function boundDeliveryEmail(data, key, previous) {
+      return !(key in data)
+        || data[key] == null
+        || data[key] == previous
+        || (
+          request.auth.token.get('email', null) is string
+          && data[key] == request.auth.token.email
+        );
+    }
+
     function groupPath(groupId) {
       return /databases/$(database)/documents/groups/$(groupId);
     }
@@ -269,7 +281,8 @@ service cloud.firestore {
       allow create, update: if isOwner(uid)
         && request.resource.data.uid == uid
         && matchesCreator(request.resource.data, uid)
-        && validDisplayName(request.resource.data);
+        && validDisplayName(request.resource.data)
+        && boundDeliveryEmail(request.resource.data, 'email', resource == null ? null : resource.data.get('email', null));
       allow delete: if isOwner(uid);
 
       match /devices/{tokenId} {
@@ -331,6 +344,7 @@ service cloud.firestore {
         && request.resource.data.ownerUid == request.auth.uid
         && validGroupName(request.resource.data)
         && hasInitialRoster(request.resource.data)
+        && boundDeliveryEmail(request.resource.data, 'ownerDriveEmail', null)
         && (!('hasActiveInvite' in request.resource.data) || request.resource.data.hasActiveInvite is bool);
 
       allow update: if isSignedIn() && (
@@ -343,6 +357,7 @@ service cloud.firestore {
             'name', 'avatar', 'iconSpecJson', 'isReadOnly', 'publicPermission',
             'ownerDriveEmail', 'updatedAtEpochMs', 'hasActiveInvite'
           ])
+          && boundDeliveryEmail(request.resource.data, 'ownerDriveEmail', resource.data.get('ownerDriveEmail', null))
           && (!('hasActiveInvite' in request.resource.data) || request.resource.data.hasActiveInvite is bool)
         )
         // The owner removes exactly one non-owner, its private proof, and its roster entries atomically.
@@ -412,6 +427,7 @@ service cloud.firestore {
           && request.resource.data.isAccepted == true
           && request.resource.data.permission == 'readWrite'
           && !('inviteToken' in request.resource.data)
+          && boundDeliveryEmail(request.resource.data, 'driveEmail', null)
         ) || (
           hasActiveGroup(groupId)
           && isOwner(memberUid)
@@ -420,6 +436,7 @@ service cloud.firestore {
           && request.resource.data.isOwner == false
           && request.resource.data.isAccepted == true
           && !('inviteToken' in request.resource.data)
+          && boundDeliveryEmail(request.resource.data, 'driveEmail', null)
           && existsAfter(inviteProofPath(groupId, memberUid))
           && hasValidInviteForGroup(getAfter(inviteProofPath(groupId, memberUid)).data.inviteToken, groupId)
           && getAfter(groupPath(groupId)).data.rosterChangeUid == memberUid
@@ -435,7 +452,7 @@ service cloud.firestore {
           && request.resource.data.isOwner == resource.data.isOwner
           && request.resource.data.isAccepted == resource.data.isAccepted
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'permission', 'displayName', 'avatarUrl', 'driveEmail', 'updatedAtEpochMs'
+            'permission', 'displayName', 'avatarUrl', 'updatedAtEpochMs'
           ])
         ) || (
           isOwner(memberUid)
@@ -447,6 +464,7 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'displayName', 'avatarUrl', 'driveEmail', 'updatedAtEpochMs'
           ])
+          && boundDeliveryEmail(request.resource.data, 'driveEmail', resource.data.get('driveEmail', null))
         );
 
         allow delete: if resource.data.isOwner != true

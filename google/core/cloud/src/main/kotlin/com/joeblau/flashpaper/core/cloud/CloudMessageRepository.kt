@@ -413,29 +413,7 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         val group = db.collection(CloudSchema.COLLECTION_GROUPS).document(groupId)
             .get(com.google.firebase.firestore.Source.SERVER).await()
         if (!group.exists()) throw CloudSyncError.PermissionDenied("The group is no longer active.")
-        val ownerUid = group.getString("ownerUid")?.takeIf { it.isNotBlank() }
-            ?: throw CloudSyncError.PermissionDenied("The group owner is unavailable.")
-        val memberUids = (group.get("memberUids") as? List<*>)?.map {
-            it as? String ?: throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
-        } ?: throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
-        val rawMembers = group.get("members") as? List<*>
-            ?: throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
-        val rosterUids = rawMembers.map { entry ->
-            val member = entry as? Map<*, *> ?: throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
-            val uid = member["uid"] as? String ?: throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
-            val accepted = member["isAccepted"] == true || member["isOwner"] == true
-            if (!accepted || (uid == ownerUid) != (member["isOwner"] == true)) {
-                throw CloudSyncError.PermissionDenied("The group roster is unavailable.")
-            }
-            uid
-        }
-        if (ownerUid !in memberUids || memberUids.size != memberUids.toSet().size ||
-            rosterUids.size != rosterUids.toSet().size || memberUids.toSet() != rosterUids.toSet() ||
-            group.getLong("userCount")?.toInt()?.let { it != memberUids.size } == true
-        ) {
-            throw CloudSyncError.PermissionDenied("The group membership changed. Refresh the group and try again.")
-        }
-        return group to memberUids.toSet()
+        return group to DeliveryRoster.participants(group.data.orEmpty())
     }
 
     override suspend fun refreshRecipientUids(group: FlashGroup, senderUid: String): Set<String> {
@@ -449,22 +427,19 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         val groupRef = db.collection(CloudSchema.COLLECTION_GROUPS).document(id)
         val (roster, participants) = activeRoster(id)
         val resolved = LinkedHashMap<String, String>()
+        val groupData = roster.data.orEmpty()
         for (uid in uids.distinct()) {
-            if (uid !in participants) {
-                throw CloudSyncError.PermissionDenied("The group membership changed. Refresh the group and try again.")
-            }
-            val ownerEmail = roster.takeIf { it.getString("ownerUid") == uid }?.getString("ownerDriveEmail")
+            DeliveryRoster.requireParticipant(uid, participants)
+            val ownerEmail = DeliveryRoster.ownerAddress(uid, groupData)
             val member = if (ownerEmail == null) {
                 runCatching { groupRef.collection("members").document(uid).get(com.google.firebase.firestore.Source.SERVER).await() }
                     .getOrNull()
             } else null
             val address = ownerEmail
-                ?: member?.takeIf { it.exists() && it.getBoolean("isAccepted") == true && it.getString("uid") == uid }
-                    ?.getString("driveEmail")
+                ?: DeliveryRoster.memberAddress(uid, member?.takeIf { it.exists() }?.data)
                 ?: db.collection(CloudSchema.COLLECTION_USERS).document(uid)
                     .get(com.google.firebase.firestore.Source.SERVER).await().getString("email")
-            resolved[uid] = address?.trim()?.takeIf { it.isNotEmpty() }
-                ?: throw CloudSyncError.PermissionDenied("A recipient needs to reconnect their Google account.")
+            resolved[uid] = DeliveryRoster.usable(address)
         }
         return resolved
     }

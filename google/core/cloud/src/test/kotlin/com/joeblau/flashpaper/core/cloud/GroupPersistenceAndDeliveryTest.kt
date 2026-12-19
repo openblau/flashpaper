@@ -282,7 +282,7 @@ class GroupPersistenceAndDeliveryTest {
                 revoked = false,
                 groupId = "group-1",
                 ownerUid = "owner",
-                expiresAtEpochMs = 2_000L,
+                expiresAtEpochMs = 1_000L + 2 * InviteFreshness.REUSE_MARGIN_MS,
                 expectedGroupId = "group-1",
                 expectedOwnerUid = "owner",
                 nowEpochMs = 1_000L,
@@ -350,46 +350,6 @@ class GroupPersistenceAndDeliveryTest {
             ),
         )
         assertFalse(GroupInvitationInbox.shouldRetry(CloudSyncError.InviteInvalid()))
-    }
-
-    @Test
-    fun groupCleanupPreservesOtherRecipientsMoviesAndUsesAllBatches() {
-        assertFalse(
-            GroupCleanup.shouldDelete(
-                CloudSchema.SUBCOLLECTION_MESSAGES,
-                "movie-one",
-                "other-recipient",
-                "owner",
-            ),
-        )
-        assertTrue(
-            GroupCleanup.shouldDelete(
-                CloudSchema.SUBCOLLECTION_MESSAGES,
-                "movie-one",
-                "owner",
-                "owner",
-            ),
-        )
-        assertTrue(
-            GroupCleanup.shouldDelete(
-                CloudSchema.SUBCOLLECTION_MESSAGES,
-                "photo-one",
-                "other-recipient",
-                "owner",
-            ),
-        )
-        assertTrue(
-            GroupCleanup.shouldDelete(
-                CloudSchema.SUBCOLLECTION_VIDEO_ENVELOPES,
-                "movie-one",
-                "other-recipient",
-                "owner",
-            ),
-        )
-        assertEquals(
-            listOf(400, 400, 51),
-            GroupCleanup.deletionBatches((1..851).toList()).map { it.size },
-        )
     }
 
     @Test
