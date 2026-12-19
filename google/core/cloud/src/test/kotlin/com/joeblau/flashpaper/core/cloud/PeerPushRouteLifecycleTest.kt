@@ -295,8 +295,13 @@ class PeerPushRouteLifecycleTest {
         // The 429 stops this pass: no further requests pile onto an exhausted quota.
         assertEquals(listOf(204, 429), calls.filter { it.first.action == "register" }.map { it.second })
 
+        // The resumed pass runs on PeerPush's IO scope, and the handler records each call before
+        // PeerPush persists its stamp. Wait for both, or the stamp assertion races the last write.
         withTimeout(10_000) {
-            while (calls.count { it.first.action == "register" && it.second == 204 } < peers.size) delay(20)
+            while (
+                calls.count { it.first.action == "register" && it.second == 204 } < peers.size ||
+                stamps().size < peers.size
+            ) delay(20)
         }
         val succeeded = calls.filter { it.first.action == "register" && it.second == 204 }.map { it.first.fields["route"] }
         assertEquals(peers.map { PeerChannel(local, it).incoming }.toSet(), succeeded.toSet())
