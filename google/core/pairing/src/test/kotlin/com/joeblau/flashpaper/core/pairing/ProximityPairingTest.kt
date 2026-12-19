@@ -470,6 +470,31 @@ class ProximityPairingTest {
         assertEquals(inviteUrl, decoded)
     }
 
+    @Test
+    fun qrCodecRoundTripsCanonicalPhoneInviteWithProvidedNormalizer() {
+        val raw = "https://flashpaper-app.web.app/join/invite?group=Weekend#synthetic-token"
+        val canonical = "https://flashpaper-app.web.app/join/#synthetic-token"
+        val normalize: (String) -> String? = { candidate ->
+            canonical.takeIf { candidate == raw || candidate == canonical }
+        }
+        val matrix = PairingQrCodec.encodeMatrix(
+            inviteUrl = raw,
+            sizePx = 256,
+            normalizePayload = normalize,
+        )
+        val pixels = PairingQrCodec.matrixToArgbPixels(matrix)
+        assertEquals(
+            canonical,
+            PairingQrCodec.decodePixels(
+                pixels = pixels,
+                width = matrix.width,
+                height = matrix.height,
+                normalizePayload = normalize,
+            ),
+        )
+        assertNull(PairingQrCodec.decodePixels(pixels, matrix.width, matrix.height))
+    }
+
     // MARK: - ProximityPairingCoordinator End-to-End State Machine Tests
 
     @Test

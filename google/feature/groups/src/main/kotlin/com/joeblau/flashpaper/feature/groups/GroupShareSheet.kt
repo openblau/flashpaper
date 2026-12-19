@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -87,13 +88,19 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
- * Pure-JVM share message formatter & App Link validator for group invitations
- * (`https://flashpaper.app/invite/{token}`).
+ * Pure-JVM share message formatter and validator for verified App Links and direct phone invitations.
  */
+internal fun canonicalGroupInviteUrl(
+    rawUrl: String,
+    canonicalPhoneLink: ((String) -> String?)? = null,
+): String? = canonicalPhoneLink?.invoke(rawUrl) ?: PairingQrCodec.parseScannedPayload(rawUrl)
+
 object GroupShareLinkFormatter {
 
-    fun isValidShareUrl(url: String?): Boolean =
-        !url.isNullOrBlank() && PairingQrCodec.isValidInviteUrl(url)
+    fun isValidShareUrl(
+        url: String?,
+        canonicalPhoneLink: ((String) -> String?)? = null,
+    ): Boolean = url != null && canonicalGroupInviteUrl(url, canonicalPhoneLink) != null
 
     fun formatShareSubject(groupName: String): String {
         val cleanName = groupName.trim().ifEmpty { "Flashpaper Group" }
@@ -155,8 +162,10 @@ fun GroupShareSheet(
 
     ModalBottomSheet(
         onDismissRequest = {
-            haptics?.play(HapticCue.CANCEL)
-            onDismiss()
+            if (!busy.value) {
+                haptics?.play(HapticCue.CANCEL)
+                onDismiss()
+            }
         },
         sheetState = sheetState,
         containerColor = FlashpaperColors.SurfaceDark,
@@ -205,6 +214,9 @@ fun GroupShareSheetContent(
     var pickingPhone by remember(group.id) { mutableStateOf(false) }
     var removing by remember(group.id) { mutableStateOf<GroupParticipant?>(null) }
     var feedback by remember(group.id) { mutableStateOf<String?>(null) }
+
+    BackHandler(enabled = isMutating) { }
+
     if (phones != null) {
         val revision by phones.groupChanges.collectAsStateWithLifecycle()
         LaunchedEffect(phones, group.id, revision) {
@@ -417,6 +429,7 @@ fun GroupShareSheetContent(
                 enabled = !isMutating,
                 onLoading = { isMutating = it },
                 createInviteLink = phones::createPhoneLink,
+                canonicalPhoneLink = phones::canonicalPhoneLink,
             )
         }
 
@@ -699,6 +712,7 @@ internal fun GroupInviteLink(
     enabled: Boolean,
     onLoading: (Boolean) -> Unit,
     createInviteLink: suspend (FlashGroup) -> String,
+    canonicalPhoneLink: ((String) -> String?)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -747,7 +761,9 @@ internal fun GroupInviteLink(
                 error = null
                 scope.launch {
                     try {
-                        invitation = createInviteLink(group)
+                        val createdUrl = createInviteLink(group)
+                        invitation = canonicalGroupInviteUrl(createdUrl, canonicalPhoneLink)
+                            ?: error("The invitation could not be validated.")
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {

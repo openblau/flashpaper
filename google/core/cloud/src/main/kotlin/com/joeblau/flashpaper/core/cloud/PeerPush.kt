@@ -1132,10 +1132,10 @@ class PeerPush internal constructor(
         media.refresh()
     }
 
-    fun canonicalPhoneLink(text: String) = PhoneGroupLink.canonicalUrl(text)
+    override fun canonicalPhoneLink(text: String) = PhoneGroupLink.canonicalUrl(text)
     fun previewPhoneLink(text: String): String? = runCatching { PhoneGroupLink.parse(text).offer.title }.getOrNull()
 
-    suspend fun joinPhoneLink(text: String) = withContext(Dispatchers.IO) {
+    override suspend fun joinPhoneLink(text: String): PhoneMembership = withContext(Dispatchers.IO) {
         val link = PhoneGroupLink.parse(text)
         val user = requireNotNull(uid())
         val key = requireNotNull(local(user))
@@ -1147,16 +1147,20 @@ class PeerPush internal constructor(
         val previous = synchronized(this@PeerPush) {
             require(user == uid() && local(user)?.publicKey?.contentEquals(key.publicKey) == true)
             val old = rows(key).singleOrNull { !it.owned && it.group == waiting.group && it.peer == waiting.peer }
-            if (old?.state == State.MEMBER) return@withContext
+            if (old?.state == State.MEMBER) return@withContext old
             require(old == null || old == waiting || old.generation < waiting.generation)
             put(key, waiting)
             old
         }
         try {
             post(user, mapOf("action" to "group", "route" to link.route, "box" to box))
+            waiting
         } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
-            if (previous == waiting) return@withContext joinGroup(waiting)
+            if (previous == waiting) {
+                joinGroup(waiting)
+                return@withContext waiting
+            }
             synchronized(this@PeerPush) {
                 if (waiting in rows(key)) {
                     if (previous != null) put(key, previous) else store(key, rows(key) - waiting)

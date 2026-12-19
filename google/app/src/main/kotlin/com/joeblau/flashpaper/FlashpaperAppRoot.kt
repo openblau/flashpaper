@@ -789,6 +789,7 @@ private fun FlashpaperMenu(
                     userRepository = container.cloud.userRepository,
                     groupRepository = container.cloud.groupRepository,
                     haptics = container.haptics,
+                    canonicalPhoneLink = container.cloud.peerPush::canonicalPhoneLink,
                     onNavigateBack = { navController.popBackStack() },
                 )
             }

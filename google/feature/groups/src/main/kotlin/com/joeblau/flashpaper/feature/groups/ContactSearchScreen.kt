@@ -107,6 +107,7 @@ import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.UserRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -211,11 +212,14 @@ class ContactSearchViewModel(
     private val userRepository: UserRepository,
     private val groupRepository: GroupRepository,
     private val haptics: HapticsEngine? = null,
+    private val canonicalPhoneLink: ((String) -> String?)? = null,
+    private val filterDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ContactSearchUiState())
     val uiState: StateFlow<ContactSearchUiState> = _uiState.asStateFlow()
     private var filterJob: Job? = null
+    private var filterGeneration = 0L
 
     init {
         viewModelScope.launch {
@@ -225,7 +229,7 @@ class ContactSearchViewModel(
                 groupRepository.groups,
             ) { friends, currentUser, groups ->
                 val derived = if (friends.size + groups.size > INLINE_FILTER_THRESHOLD) {
-                    withContext(Dispatchers.Default) {
+                    withContext(filterDispatcher) {
                         ContactSearchFilter.deriveFriends(
                             groups = groups,
                             repositoryFriends = friends,
@@ -241,26 +245,13 @@ class ContactSearchViewModel(
                 }
                 derived to groups.filter { it.isOwned && it.ownerUid == currentUser?.uid }
             }.collect { (derivedFriends, groups) ->
-                val query = _uiState.value.query
-                val filtered = if (derivedFriends.size > INLINE_FILTER_THRESHOLD && query.isNotBlank()) {
-                    withContext(Dispatchers.Default) {
-                        ContactSearchFilter.filterFriends(derivedFriends, query)
-                    }
-                } else {
-                    ContactSearchFilter.filterFriends(derivedFriends, query)
-                }
                 _uiState.update { state ->
-                    val nextFiltered = if (state.query == query) {
-                        filtered
-                    } else {
-                        ContactSearchFilter.filterFriends(derivedFriends, state.query)
-                    }
                     state.copy(
                         allFriends = derivedFriends,
-                        filteredFriends = nextFiltered,
                         availableGroups = groups,
                     )
                 }
+                filterCurrentResults()
             }
         }
 
@@ -271,67 +262,46 @@ class ContactSearchViewModel(
     }
 
     fun updateQuery(query: String) {
-        filterJob?.cancel()
-        val current = _uiState.value
-        val totalSize = current.allFriends.size + current.allDeviceContacts.size
-        if (totalSize <= INLINE_FILTER_THRESHOLD || query.isBlank()) {
-            _uiState.update { state ->
-                state.copy(
-                    query = query,
-                    filteredFriends = ContactSearchFilter.filterFriends(state.allFriends, query),
-                    filteredDeviceContacts = ContactSearchFilter.filterDeviceContacts(state.allDeviceContacts, query),
-                )
-            }
-            return
-        }
         _uiState.update { it.copy(query = query) }
-        val friendsSnapshot = current.allFriends
-        val contactsSnapshot = current.allDeviceContacts
-        filterJob = viewModelScope.launch {
-            val (nextFriends, nextContacts) = withContext(Dispatchers.Default) {
-                ContactSearchFilter.filterFriends(friendsSnapshot, query) to
-                    ContactSearchFilter.filterDeviceContacts(contactsSnapshot, query)
-            }
-            _uiState.update { state ->
-                if (state.query != query) {
-                    state
-                } else {
-                    state.copy(
-                        filteredFriends = nextFriends,
-                        filteredDeviceContacts = nextContacts,
-                    )
-                }
-            }
-        }
+        filterCurrentResults()
     }
 
     fun updateDeviceContacts(contacts: List<DeviceContact>, hasPermission: Boolean) {
-        val query = _uiState.value.query
-        if (contacts.size <= INLINE_FILTER_THRESHOLD || query.isBlank()) {
-            _uiState.update { state ->
-                state.copy(
-                    hasContactsPermission = hasPermission,
-                    allDeviceContacts = contacts,
-                    filteredDeviceContacts = ContactSearchFilter.filterDeviceContacts(contacts, state.query),
-                )
-            }
-            return
-        }
         _uiState.update { state ->
             state.copy(
                 hasContactsPermission = hasPermission,
                 allDeviceContacts = contacts,
             )
         }
+        filterCurrentResults()
+    }
+
+    private fun filterCurrentResults() {
         filterJob?.cancel()
-        val friendsSnapshot = _uiState.value.allFriends
+        val generation = ++filterGeneration
+        val snapshot = _uiState.value
+        val query = snapshot.query
+        val totalSize = snapshot.allFriends.size + snapshot.allDeviceContacts.size
+        if (totalSize <= INLINE_FILTER_THRESHOLD || query.isBlank()) {
+            _uiState.update { state ->
+                if (filterGeneration != generation) {
+                    state
+                } else {
+                    state.copy(
+                        filteredFriends = ContactSearchFilter.filterFriends(snapshot.allFriends, query),
+                        filteredDeviceContacts = ContactSearchFilter.filterDeviceContacts(snapshot.allDeviceContacts, query),
+                    )
+                }
+            }
+            return
+        }
         filterJob = viewModelScope.launch {
-            val (nextFriends, nextContacts) = withContext(Dispatchers.Default) {
-                ContactSearchFilter.filterFriends(friendsSnapshot, query) to
-                    ContactSearchFilter.filterDeviceContacts(contacts, query)
+            val (nextFriends, nextContacts) = withContext(filterDispatcher) {
+                ContactSearchFilter.filterFriends(snapshot.allFriends, query) to
+                    ContactSearchFilter.filterDeviceContacts(snapshot.allDeviceContacts, query)
             }
             _uiState.update { state ->
-                if (state.query != query) {
+                if (filterGeneration != generation || state.query != query) {
                     state
                 } else {
                     state.copy(
@@ -364,7 +334,8 @@ class ContactSearchViewModel(
         _uiState.update { it.copy(isPreparingInvite = true, errorMessage = null) }
         viewModelScope.launch {
             try {
-                val url = createInviteLink(targetGroup)
+                val url = canonicalGroupInviteUrl(createInviteLink(targetGroup), canonicalPhoneLink)
+                    ?: error("The invitation could not be validated.")
                 onInviteReady(targetGroup.name.ifBlank { "Flashpaper Group" }, url)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -386,6 +357,7 @@ class ContactSearchViewModel(
         private val userRepository: UserRepository,
         private val groupRepository: GroupRepository,
         private val haptics: HapticsEngine? = null,
+        private val canonicalPhoneLink: ((String) -> String?)? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -394,6 +366,7 @@ class ContactSearchViewModel(
                 userRepository = userRepository,
                 groupRepository = groupRepository,
                 haptics = haptics,
+                canonicalPhoneLink = canonicalPhoneLink,
             ) as T
     }
 }
@@ -412,17 +385,19 @@ fun ContactSearchScreen(
     userRepository: UserRepository,
     groupRepository: GroupRepository,
     haptics: HapticsEngine? = null,
+    canonicalPhoneLink: ((String) -> String?)? = null,
     onNavigateBack: (() -> Unit)? = null,
     onSelectFriend: ((FlashUser) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val viewModel: ContactSearchViewModel = viewModel(
-        factory = remember(userRepository, groupRepository, haptics, createInviteLink) {
+        factory = remember(userRepository, groupRepository, haptics, createInviteLink, canonicalPhoneLink) {
             ContactSearchViewModel.Factory(
                 createInviteLink = createInviteLink,
                 userRepository = userRepository,
                 groupRepository = groupRepository,
                 haptics = haptics,
+                canonicalPhoneLink = canonicalPhoneLink,
             )
         },
     )
@@ -1083,7 +1058,7 @@ fun FloatingCryingEmptyView(
     }
 }
 
-private fun loadAndroidContacts(context: Context, maxResults: Int = 500): List<DeviceContact> = runCatching {
+private fun loadAndroidContacts(context: Context): List<DeviceContact> = runCatching {
     val result = LinkedHashMap<String, DeviceContact>()
     val projection = arrayOf(
         ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
@@ -1103,7 +1078,7 @@ private fun loadAndroidContacts(context: Context, maxResults: Int = 500): List<D
         val phoneIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
         val photoIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
 
-        while (cursor.moveToNext() && result.size < maxResults) {
+        while (cursor.moveToNext()) {
             val id = if (idIdx >= 0) cursor.getString(idIdx) else null
             val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.trim() else null
             if (id.isNullOrBlank() || name.isNullOrBlank()) continue
