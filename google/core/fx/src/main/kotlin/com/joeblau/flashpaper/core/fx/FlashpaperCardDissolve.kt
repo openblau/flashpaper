@@ -184,22 +184,22 @@ fun FlashpaperCardDissolveContainer(
     }
 
     // Support declarative boolean-driven activation in addition to imperative `state.trigger()`.
-    LaunchedEffect(isDissolving) {
+    LaunchedEffect(state, isDissolving) {
         if (isDissolving && !state.isDissolving && !state.isCompleted) {
             state.trigger()
         }
     }
 
     val boundsHolder = remember { NonSnapshotBoundsHolder() }
-    val fadeAlphaState = remember { mutableFloatStateOf(1f) }
-    var latchedMode by remember { mutableStateOf(LatchedDissolveMode.PENDING) }
-    var latchedFireBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    val fadeAlphaState = remember(state) { mutableFloatStateOf(1f) }
+    var latchedMode by remember(state) { mutableStateOf(LatchedDissolveMode.PENDING) }
+    var latchedFireBitmap by remember(state) { mutableStateOf<Bitmap?>(null) }
 
     val active = state.isDissolving
     val completed = state.isCompleted
     val cardSeed = state.cardSeed
 
-    LaunchedEffect(active, completed) {
+    LaunchedEffect(state, active, completed) {
         if (!active && !completed) {
             latchedMode = LatchedDissolveMode.PENDING
             latchedFireBitmap = null
@@ -273,7 +273,7 @@ fun FlashpaperCardDissolveContainer(
 
     val agslShader = remember(activeFire) {
         if (activeFire != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { FlashpaperAssetCache.getOrCreateCardDissolveShader(activeFire) }.getOrNull()
+            renderResourceOrNull { FlashpaperAssetCache.getOrCreateCardDissolveShader(activeFire) }
         } else {
             null
         }
@@ -424,9 +424,11 @@ private fun CardDissolveLegacyOverlay(
     burnTimeProvider: () -> Float,
 ) {
     var glFailed by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     val hostView = LocalView.current
+    val glSupported = remember(context) { deviceSupportsGlEs3(context) }
 
-    if (!glFailed) {
+    if (glSupported && !glFailed) {
         val surfaceHolder = remember { GlSurfaceViewHolder() }
         val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -441,7 +443,6 @@ private fun CardDissolveLegacyOverlay(
             lifecycleOwner.lifecycle.addObserver(observer)
             onDispose {
                 lifecycleOwner.lifecycle.removeObserver(observer)
-                surfaceHolder.view?.onPause()
                 surfaceHolder.view?.releaseRenderer()
                 surfaceHolder.view = null
             }
@@ -555,6 +556,32 @@ private val CardOuterFlameColor = Color(0xFFFF4D06)
 private val CardInnerFlameColor = Color(0xFFFFD866)
 private val CardFlashColor = Color(0xFFFFF4C2)
 
+internal fun survivingRadialFraction(
+    centerIgnition: Float,
+    ignitionSamples: FloatArray,
+    burnTimeSec: Float,
+    offset: Int = 0,
+    sampleCount: Int = ignitionSamples.size - offset,
+): Float {
+    if (sampleCount <= 0 || centerIgnition <= burnTimeSec) return 0f
+    val lastIndex = offset + sampleCount - 1
+    if (ignitionSamples[lastIndex] >= burnTimeSec) return 1f
+
+    for (index in lastIndex - 1 downTo offset) {
+        val innerIgnition = ignitionSamples[index]
+        if (innerIgnition < burnTimeSec) continue
+        val outerIgnition = ignitionSamples[index + 1]
+        val fraction = ((innerIgnition - burnTimeSec) / (innerIgnition - outerIgnition))
+            .coerceIn(0f, 1f)
+        return (index - offset + 1 + fraction) / sampleCount.toFloat()
+    }
+
+    val firstIgnition = ignitionSamples[offset]
+    val fraction = ((centerIgnition - burnTimeSec) / (centerIgnition - firstIgnition))
+        .coerceIn(0f, 1f)
+    return fraction / sampleCount.toFloat()
+}
+
 /**
  * Precomputed 64-ray × 32-step radial ignition LUT for legacy API 29-32 card dissolve masking.
  * Built once per `(aspect, seedBits)` so per-frame contour reconstruction performs zero
@@ -619,34 +646,19 @@ internal class CardRadialIgnitionLut(
     }
 
     /**
-     * Evaluates the surviving normalized radius along ray [rayIndex] at [burnTimeSec] using binary
-     * search + linear interpolation across the 32 precomputed radial knots.
+     * Evaluates the outermost surviving normalized radius along ray [rayIndex] at [burnTimeSec]
+     * using linear interpolation across the 32 precomputed radial knots.
      */
     fun radiusAt(rayIndex: Int, burnTimeSec: Float): Float {
         val baseIdx = rayIndex * stepCount
-        val rayMax = maxR[rayIndex]
-        val edgeIgn = ignitionSamples[baseIdx + stepCount - 1]
-        if (edgeIgn >= burnTimeSec) return rayMax
-
-        var lo = 0
-        var hi = stepCount
-        while (hi - lo > 1) {
-            val mid = (lo + hi) ushr 1
-            val midIgn = ignitionSamples[baseIdx + mid - 1]
-            if (midIgn >= burnTimeSec) {
-                lo = mid
-            } else {
-                hi = mid
-            }
-        }
-        val ignLo = if (lo == 0) centerIgnition else ignitionSamples[baseIdx + lo - 1]
-        val ignHi = ignitionSamples[baseIdx + hi - 1]
-        val frac = if (ignLo > ignHi) {
-            ((ignLo - burnTimeSec) / (ignLo - ignHi)).coerceIn(0f, 1f)
-        } else {
-            0f
-        }
-        return rayMax * ((lo + frac) / stepCount.toFloat())
+        val fraction = survivingRadialFraction(
+            centerIgnition = centerIgnition,
+            ignitionSamples = ignitionSamples,
+            burnTimeSec = burnTimeSec,
+            offset = baseIdx,
+            sampleCount = stepCount,
+        )
+        return maxR[rayIndex] * fraction
     }
 
     fun fillRemainingPath(

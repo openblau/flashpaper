@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper.core.fx
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
@@ -9,6 +10,54 @@ import android.opengl.GLUtils
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+
+internal fun isGlEs3VersionSupported(reqGlEsVersion: Int): Boolean = reqGlEsVersion >= 0x0003_0000
+
+internal fun deviceSupportsGlEs3(context: Context): Boolean = runCatching {
+    val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        ?: return@runCatching false
+    isGlEs3VersionSupported(activityManager.deviceConfigurationInfo.reqGlEsVersion)
+}.getOrDefault(false)
+
+internal fun isTextureUploadSuccessful(textureId: Int, glError: Int): Boolean =
+    textureId != 0 && glError == GLES30.GL_NO_ERROR
+
+internal fun applyGlDrawableSize(
+    width: Int,
+    height: Int,
+    maxDrawableEdgePx: Int,
+    setFixedSize: (Int, Int) -> Unit,
+    setSizeFromLayout: () -> Unit,
+) {
+    if (width <= 0 || height <= 0) {
+        setSizeFromLayout()
+        return
+    }
+    val (scaledWidth, scaledHeight) = BurnChoreography.scaledDrawableSize(
+        width,
+        height,
+        maxDrawableEdgePx,
+    )
+    if (scaledWidth != width || scaledHeight != height) {
+        setFixedSize(scaledWidth, scaledHeight)
+    } else {
+        setSizeFromLayout()
+    }
+}
+
+internal fun teardownGlRenderer(
+    resume: () -> Unit,
+    queueEvent: (() -> Unit) -> Unit,
+    release: () -> Unit,
+    post: (() -> Unit) -> Unit,
+    pause: () -> Unit,
+) {
+    resume()
+    queueEvent {
+        release()
+        post(pause)
+    }
+}
 
 /**
  * OpenGL ES 3.0 hardware renderer matching `FlashpaperRenderer` in `FlashpaperLaunchView.swift`.
@@ -76,6 +125,8 @@ class FlashpaperGlRenderer(
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        release()
+        firstFrameDispatched.set(false)
         GLES30.glClearColor(0f, 0f, 0f, 0f)
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
@@ -341,8 +392,15 @@ class FlashpaperGlRenderer(
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, wrapS)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, wrapT)
             // GL_RGBA linear upload (no sRGB decode) matches Metal's `.SRGB = false`.
-            GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+            val uploadError = runCatching {
+                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+                GLES30.glGetError()
+            }.getOrDefault(GLES30.GL_INVALID_OPERATION)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            if (!isTextureUploadSuccessful(id, uploadError)) {
+                GLES30.glDeleteTextures(1, intArrayOf(id), 0)
+                return 0
+            }
             return id
         }
     }
@@ -386,12 +444,13 @@ class FlashpaperGlSurfaceView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0) {
-            val (scaledW, scaledH) = BurnChoreography.scaledDrawableSize(w, h, maxDrawableEdgePx)
-            if (scaledW != w || scaledH != h) {
-                holder.setFixedSize(scaledW, scaledH)
-            }
-        }
+        applyGlDrawableSize(
+            width = w,
+            height = h,
+            maxDrawableEdgePx = maxDrawableEdgePx,
+            setFixedSize = holder::setFixedSize,
+            setSizeFromLayout = holder::setSizeFromLayout,
+        )
     }
 
     fun renderAt(burnTimeSec: Float) {
@@ -400,6 +459,12 @@ class FlashpaperGlSurfaceView(
     }
 
     fun releaseRenderer() {
-        queueEvent { burnRenderer.release() }
+        teardownGlRenderer(
+            resume = ::onResume,
+            queueEvent = { event -> queueEvent { event() } },
+            release = burnRenderer::release,
+            post = { action -> post { action() } },
+            pause = ::onPause,
+        )
     }
 }
