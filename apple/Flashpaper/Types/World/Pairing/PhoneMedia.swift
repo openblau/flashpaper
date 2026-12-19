@@ -264,11 +264,14 @@ actor MediaFiles {
             for offset in stride(from: 0, to: size, by: MediaFrame.chunk) {
                 let f = MediaFrame(type: type, group: row.group, generation: row.generation,
                                    toOwner: !row.owned, id: id, sent: sent, size: size, offset: offset)
-                try input.seek(toOffset: UInt64(offset))
-                let bytes = try input.read(upToCount: f.end - offset) ?? Data()
-                guard bytes.count == f.end - offset else { throw PushError.invalid }
-                let sealed = try ChaChaPoly.seal(f.encode(bytes), using: channel.mediaSend)
-                try write(sealed.combined, to: tmp.appendingPathComponent(String(offset)))
+                // Drain each chunk's autoreleased buffers so a 64 MiB file never accumulates (#85 C0138).
+                try autoreleasepool {
+                    try input.seek(toOffset: UInt64(offset))
+                    let bytes = try input.read(upToCount: f.end - offset) ?? Data()
+                    guard bytes.count == f.end - offset else { throw PushError.invalid }
+                    let sealed = try ChaChaPoly.seal(f.encode(bytes), using: channel.mediaSend)
+                    try write(sealed.combined, to: tmp.appendingPathComponent(String(offset)))
+                }
             }
         }
         for (tmp, final) in staged { try fm.moveItem(at: tmp, to: final) }
@@ -312,10 +315,6 @@ actor MediaFiles {
 
     func retire(_ channel: PeerChannel) {
         try? fm.removeItem(at: folder(channel))
-    }
-
-    func reset() {
-        try? fm.removeItem(at: root)
     }
 
     func remove(_ channel: PeerChannel, id: UUID) throws {
@@ -537,35 +536,6 @@ final class PhoneMedia {
         })
         guard let verified else { throw PushError.invalid }
         return (committed, verified)
-    }
-
-    func retireChannel(_ channel: PeerChannel) {
-        Task {
-            await files.retire(channel)
-            push.defaults.removeObject(forKey: "media.seen." + channel.incoming)
-            push.defaults.removeObject(forKey: "media.seen.updated." + channel.incoming)
-            refresh()
-        }
-    }
-
-    func reset() {
-        stop()
-        Task {
-            await files.reset()
-            for slot in push.defaults.dictionaryRepresentation().keys where
-                slot.hasPrefix("media.seen.") || slot.hasPrefix("media.seen.updated.") {
-                push.defaults.removeObject(forKey: slot)
-            }
-        }
-    }
-
-    func migrateChannel(from old: PeerChannel, to new: PeerChannel) {
-        Task {
-            do { try await files.migrate(from: old, to: new) }
-            catch { return }
-            push.migrateMediaSeen(from: old.incoming, to: new.incoming)
-            refresh()
-        }
     }
 
     func enqueue(_ payload: PhonePayload, id: UUID = UUID(), sent: Int64 = MediaFrame.now) async throws {

@@ -1,5 +1,5 @@
 {
-  "description": "Sender name normalization shared by FlashPreview (iOS PhoneGroups.swift) and FlashPreview.from (Android PhoneGroups.kt). Remove Unicode Cc and Cf scalars, trim whitespace, keep at most 109 UTF-8 bytes on a scalar boundary, trim again, then return an empty name for default labels in any letter case.",
+  "description": "Sender name normalization shared by FlashPreview (iOS PhoneGroups.swift) and FlashPreview.from (Android PhoneGroups.kt). Remove Unicode Cc and Cf scalars except ZWNJ (U+200C) and ZWJ (U+200D), trim whitespace, keep at most 109 UTF-8 bytes on a scalar boundary, trim again, then return an empty name for default labels in any letter case.",
   "cases": [
     {
       "input": "Joe Blau",
@@ -24,6 +24,14 @@
     {
       "input": "A\u2066B\u2069C",
       "expected": "ABC"
+    },
+    {
+      "input": "Ada\u200d\u202e",
+      "expected": "Ada\u200d"
+    },
+    {
+      "input": "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 Cr\u200cew",
+      "expected": "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 Cr\u200cew"
     },
     {
       "input": "A\u0007B\u0085C\u007fD",

@@ -20,7 +20,7 @@ internal data class FlashPreview(val sender: String, val video: Boolean) {
 
         /**
          * Matches FlashPreview.init in PhoneGroups.swift; both run fixtures/sender-names.json.
-         * Drop every Cc and Cf code point, trim, keep at most 109 UTF-8 bytes, trim again, then
+         * Drop every Cc and Cf code point except the ZWNJ/ZWJ joiners (#85 G1_089), trim, keep at most 109 UTF-8 bytes, trim again, then
          * reject default names. Long names are shortened, never discarded.
          */
         fun from(name: String?, type: Int): FlashPreview {
@@ -30,7 +30,10 @@ internal data class FlashPreview(val sender: String, val video: Boolean) {
             while (index < source.length) {
                 val point = source.codePointAt(index)
                 val category = Character.getType(point)
-                if (category != Character.CONTROL.toInt() && category != Character.FORMAT.toInt()) clean.appendCodePoint(point)
+                val joiner = point == 0x200C || point == 0x200D
+                if (category != Character.CONTROL.toInt() && (category != Character.FORMAT.toInt() || joiner)) {
+                    clean.appendCodePoint(point)
+                }
                 index += Character.charCount(point)
             }
             val bytes = clean.toString().trim().encodeToByteArray()
@@ -44,6 +47,7 @@ internal data class FlashPreview(val sender: String, val video: Boolean) {
 
 internal const val CLOCK_SKEW_SECONDS = 86_400L
 
+/** Filters only Cc controls and bidi overrides/isolates, keeping Cf joiners such as ZWJ; identical to iOS (#85 G1_089). */
 internal fun normalizeGroupTitle(value: String?): String {
     val clean = value.orEmpty().filterNot { it.isISOControl() || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069' }.trim()
     val bytes = clean.encodeToByteArray()
@@ -53,9 +57,8 @@ internal fun normalizeGroupTitle(value: String?): String {
 }
 
 internal fun mergeMembershipHistory(rows: List<PhoneMembership>): List<PhoneMembership> {
-    // One merge rule for migrations, rejoins and multi-identity snapshots (#85 C0131, #94):
-    // a confirmed membership is not demoted by a stale invitation; otherwise the newer generation
-    // wins, and at equal generations CLOSED beats MEMBER.
+    // One merge rule for migrations, rejoins and multi-identity snapshots (#85 C0131, #94), shared
+    // with iOS: the newer generation wins; at equal generations CLOSED > MEMBER > JOINING > INVITED.
     val merged = LinkedHashMap<Triple<String, String, Boolean>, PhoneMembership>()
     for (row in rows) {
         merged.merge(Triple(row.group, row.peer, row.owned), row, ::mergeMigratedMembership)
@@ -119,8 +122,10 @@ internal data class GroupSignal(
                 return GroupSignal(action, group, generation, sentAt = sent, id = id, preview = FlashPreview.from(name.drop(1), type))
             }
             require(if (action == Action.INVITE || action == Action.UPDATE) name.isNotBlank() else name.isEmpty())
-            if (action == Action.INVITE || action == Action.UPDATE) require(name == normalizeGroupTitle(name))
-            return GroupSignal(action, group, generation, name, sent, id)
+            // Pre-#85 clients sent titles without control/bidi filtering or a re-trim after the
+            // 110-byte cut. Accept them and normalize on receive (#85 C0140); never store raw text.
+            val title = if (action == Action.INVITE || action == Action.UPDATE) normalizeGroupTitle(name) else name
+            return GroupSignal(action, group, generation, title, sent, id)
         }
     }
 }
@@ -178,7 +183,10 @@ internal fun applyGroupSignal(
             GroupEffect(row.copy(state = State.MEMBER), message = "confirmed your membership.")
         } else null
         GroupSignal.Action.LEAVE, GroupSignal.Action.REMOVE -> GroupEffect(row.copy(state = State.CLOSED))
-        GroupSignal.Action.UPDATE -> if (row.state == State.MEMBER) GroupEffect(row.copy(title = signal.title)) else null
+        // A pending invitation also follows renames so a later CONFIRM never restores a stale title (#85 C0125).
+        GroupSignal.Action.UPDATE -> if (row.state in setOf(State.MEMBER, State.INVITED, State.JOINING)) {
+            GroupEffect(row.copy(title = signal.title))
+        } else null
         GroupSignal.Action.SEND_MEDIA, GroupSignal.Action.GROUP_MEDIA ->
             if (row.state == State.MEMBER) {
                 val message = when (signal.preview?.video) {

@@ -2991,3 +2991,458 @@ struct PairedRouteLifecycleTests {
         }
     }
 }
+
+@Suite("Peer migration, retirement and title compatibility (#85)", .serialized, .timeLimit(.minutes(3)))
+@MainActor
+struct PeerMigrationGapTests {
+    private struct Harness {
+        let push: PeerPush
+        let defaults: UserDefaults
+        let files: MediaFiles
+        let cleanup: () -> Void
+    }
+
+    private final class Recorder {
+        var requests = [[String: String]]()
+        var fails: ([String: String]) -> Bool = { _ in false }
+    }
+
+    private func harness(
+        identity: Curve25519.KeyAgreement.PrivateKey,
+        legacy: Curve25519.KeyAgreement.PrivateKey? = nil,
+        recorder: Recorder = Recorder(),
+        token: String? = nil
+    ) throws -> Harness {
+        let suite = "Flashpaper.issue85.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let files = MediaFiles(root: base.appendingPathComponent("queue"))
+        let push = PeerPush(
+            defaults: defaults,
+            credentials: PeerCredentialStore(directory: base.appendingPathComponent("credentials")),
+            transport: { body in
+                recorder.requests.append(body)
+                if recorder.fails(body) { throw PushError.unavailable }
+            },
+            identity: { identity },
+            legacyIdentity: { legacy },
+            token: token,
+            mediaFiles: files
+        )
+        return Harness(push: push, defaults: defaults, files: files) {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: base)
+        }
+    }
+
+    private func pair(_ defaults: UserDefaults, local: Curve25519.KeyAgreement.PrivateKey, peer: Data) {
+        defaults.set(true, forKey: "pairedPhones." + local.publicKey.rawRepresentation.base64EncodedString()
+            + "." + peer.base64EncodedString())
+    }
+
+    private func scope(_ key: Curve25519.KeyAgreement.PrivateKey) -> String {
+        "peerPush." + key.publicKey.rawRepresentation.pushBase64 + "."
+    }
+
+    private func row(_ peer: Data, owned: Bool = false, state: PhoneMembership.State = .member,
+                     generation: Int64 = MediaFrame.now) -> PhoneMembership {
+        PhoneMembership(group: UUID(), title: "Crew", peer: peer, owned: owned, generation: generation, state: state)
+    }
+
+    private func stage(_ files: MediaFiles, _ channel: PeerChannel, _ row: PhoneMembership) async throws -> UUID {
+        let id = UUID()
+        let payload = PhonePayload(bytes: Data([7, 8, 9]), type: 1, targets: [row], sender: nil)
+        try await files.stage(payload, channels: [channel], id: id, sent: MediaFrame.now)
+        return id
+    }
+
+    private func expectQueued(_ files: MediaFiles, _ channel: PeerChannel, id: UUID) async throws {
+        let next = try #require(try await files.next(channel, cursor: nil))
+        #expect(next.0.id == id)
+        let plain = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: next.1), using: channel.mediaSend)
+        #expect(plain.suffix(3) == Data([7, 8, 9]))
+    }
+
+    private func routeExists(_ files: MediaFiles, _ channel: PeerChannel) async -> Bool {
+        FileManager.default.fileExists(atPath: await files.root.appendingPathComponent(channel.incoming).path)
+    }
+
+    @Test("A remote FPK1 rotation moves queued media, replay history, labels and lists to the new route")
+    func remotePeerRotation() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let oldPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let newPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try harness(identity: local)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: oldPeer)
+        h.defaults.set("Kitchen", forKey: scope(local) + oldPeer.pushBase64)
+        h.defaults.set(["Family": [oldPeer]], forKey: scope(local) + "lists")
+        let membership = row(oldPeer)
+        h.push.replaceRows([membership], key: local)
+        let oldChannel = try PeerChannel(local: local, peer: oldPeer)
+        let newChannel = try PeerChannel(local: local, peer: newPeer)
+        let id = try await stage(h.files, oldChannel, membership)
+        h.push.markMediaSeen("seen", route: oldChannel.incoming)
+
+        h.push.migrateRemotePeer(from: oldPeer, to: newPeer, under: local)
+        await h.push.mediaMaintenance?.value
+
+        try await expectQueued(h.files, newChannel, id: id)
+        #expect(await !routeExists(h.files, oldChannel))
+        #expect(h.push.hasSeenMedia("seen", route: newChannel.incoming))
+        #expect(!h.push.hasSeenMedia("seen", route: oldChannel.incoming))
+        let contacts = h.push.contacts()
+        #expect(contacts.names[newPeer] == "Kitchen")
+        #expect(contacts.lists["Family"] == [newPeer])
+        #expect(h.push.rows(local).map(\.peer) == [newPeer])
+    }
+
+    @Test("A local FPK2 identity migration moves queued media, labels and lists to the current key")
+    func localIdentityMigration() async throws {
+        let current = Curve25519.KeyAgreement.PrivateKey()
+        let legacy = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let other = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try harness(identity: current, legacy: legacy)
+        defer { h.cleanup() }
+        pair(h.defaults, local: legacy, peer: peer)
+        pair(h.defaults, local: legacy, peer: other)
+        h.defaults.set("Den", forKey: scope(legacy) + peer.pushBase64)
+        h.defaults.set(["Family": [peer, other], "Solo": [peer]], forKey: scope(legacy) + "lists")
+        let membership = row(peer, owned: true)
+        h.push.replaceRows([membership], key: legacy)
+        let oldChannel = try PeerChannel(local: legacy, peer: peer)
+        let newChannel = try PeerChannel(local: current, peer: peer)
+        let id = try await stage(h.files, oldChannel, membership)
+
+        h.push.migrateLocalIdentity(for: peer, from: legacy, to: current)
+        await h.push.mediaMaintenance?.value
+
+        try await expectQueued(h.files, newChannel, id: id)
+        #expect(await !routeExists(h.files, oldChannel))
+        #expect(h.defaults.string(forKey: scope(current) + peer.pushBase64) == "Den")
+        #expect(h.defaults.string(forKey: scope(legacy) + peer.pushBase64) == nil)
+        let newLists = h.defaults.dictionary(forKey: scope(current) + "lists") as? [String: [Data]]
+        let oldLists = h.defaults.dictionary(forKey: scope(legacy) + "lists") as? [String: [Data]]
+        #expect(newLists?["Family"] == [peer] && newLists?["Solo"] == [peer])
+        #expect(oldLists?["Family"] == [other] && oldLists?["Solo"] == nil)
+        #expect(h.push.rows(current) == [membership])
+        #expect(h.push.rows(legacy).isEmpty)
+    }
+
+    @Test("Unpairing retires the queue and replay history and retries a failed revoke")
+    func unpairRetiresAndRetriesRevoke() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let recorder = Recorder()
+        recorder.fails = { _ in true }
+        let h = try harness(identity: local, recorder: recorder)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: peer)
+        let channel = try PeerChannel(local: local, peer: peer)
+        _ = try await stage(h.files, channel, row(peer))
+        h.push.markMediaSeen("seen", route: channel.incoming)
+
+        await h.push.unpair(peer)?.value
+
+        #expect(await !routeExists(h.files, channel))
+        #expect(!h.push.hasSeenMedia("seen", route: channel.incoming))
+        let slot = PeerPush.pendingRevokePrefix + channel.incoming
+        #expect(h.push.storedCredential(for: slot)?.first == channel.owner)
+        recorder.requests.removeAll()
+        recorder.fails = { _ in false }
+        await h.push.retryPendingRevocations()
+        #expect(recorder.requests == [["action": "revoke", "route": channel.incoming, "owner": channel.owner]])
+        #expect(h.push.storedCredential(for: slot) == nil)
+
+        // A route that is wanted again is never revoked by a stale retry.
+        try h.push.saveCredential([channel.owner, "1"], for: slot)
+        pair(h.defaults, local: local, peer: peer)
+        recorder.requests.removeAll()
+        await h.push.retryPendingRevocations()
+        #expect(recorder.requests.isEmpty)
+        #expect(h.push.storedCredential(for: slot) == nil)
+    }
+
+    @Test("Pending FPK2 acknowledgements stop retrying after the replay window")
+    func acknowledgementRetryBound() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let oldPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let newPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let recorder = Recorder()
+        recorder.fails = { $0["action"] != "revoke" }
+        let h = try harness(identity: local, recorder: recorder)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: newPeer)
+        let slot = "peer.rotate.ack." + local.publicKey.rawRepresentation.pushBase64 + "." + oldPeer.pushBase64
+        h.defaults.set([newPeer.pushBase64, UUID().uuidString], forKey: slot)
+        let start: Int64 = 1_800_000_000
+        await h.push.completePendingHandoffs(token: "token", now: start)
+        #expect((h.defaults.stringArray(forKey: slot) ?? []).count == 3)
+        #expect(recorder.requests.contains { $0["action"] == "register" })
+        await h.push.completePendingHandoffs(token: "token", now: start + PeerPush.ackRetryWindowSeconds)
+        #expect(h.defaults.object(forKey: slot) != nil)
+        recorder.requests.removeAll()
+        await h.push.completePendingHandoffs(token: "token", now: start + PeerPush.ackRetryWindowSeconds + 1)
+        #expect(h.defaults.object(forKey: slot) == nil)
+        #expect(!recorder.requests.contains { $0["action"] == "register" || $0["action"] == "silent" })
+        let oldChannel = try PeerChannel(local: local, peer: oldPeer)
+        #expect(recorder.requests.contains { $0["action"] == "revoke" && $0["route"] == oldChannel.incoming })
+
+        let orphan = "peer.rotate.ack.orphan.peer"
+        h.defaults.set(["x", "y"], forKey: orphan)
+        h.push.pruneRouteMetadata(now: start)
+        #expect(h.defaults.stringArray(forKey: orphan)?.last == String(start))
+        h.push.pruneRouteMetadata(now: start + 2 * PeerPush.ackRetryWindowSeconds + 1)
+        #expect(h.defaults.object(forKey: orphan) == nil)
+    }
+
+    @Test("A key reset leaves another identity's contacts, queue and replay history intact")
+    func scopedKeyReset() async throws {
+        let mine = Curve25519.KeyAgreement.PrivateKey()
+        let theirs = Curve25519.KeyAgreement.PrivateKey()
+        let myPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let theirPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try harness(identity: mine, token: "token")
+        defer { h.cleanup() }
+        pair(h.defaults, local: mine, peer: myPeer)
+        pair(h.defaults, local: theirs, peer: theirPeer)
+        h.defaults.set("Mine", forKey: scope(mine) + myPeer.pushBase64)
+        h.defaults.set("Theirs", forKey: scope(theirs) + theirPeer.pushBase64)
+        let theirRow = row(theirPeer)
+        h.push.replaceRows([theirRow], key: theirs)
+        let myChannel = try PeerChannel(local: mine, peer: myPeer)
+        let theirChannel = try PeerChannel(local: theirs, peer: theirPeer)
+        _ = try await stage(h.files, myChannel, row(myPeer))
+        let theirID = try await stage(h.files, theirChannel, theirRow)
+        h.push.markMediaSeen("a", route: myChannel.incoming)
+        h.push.markMediaSeen("b", route: theirChannel.incoming)
+        func received(_ channel: PeerChannel) -> String {
+            "peer.received." + Data(SHA256.hash(data: Data(channel.incoming.utf8))).pushBase64
+        }
+        h.defaults.set(["x": Int64(1)], forKey: received(myChannel))
+        h.defaults.set(["y": Int64(1)], forKey: received(theirChannel))
+        h.defaults.set(1.0, forKey: "peer.rotate.sent." + myPeer.pushBase64)
+        h.defaults.set(1.0, forKey: "peer.rotate.sent." + theirPeer.pushBase64)
+
+        await h.push.revokeAllForKeyReset(using: [mine])
+
+        #expect(h.defaults.string(forKey: scope(mine) + myPeer.pushBase64) == nil)
+        #expect(await !routeExists(h.files, myChannel))
+        #expect(!h.push.hasSeenMedia("a", route: myChannel.incoming))
+        #expect(h.defaults.object(forKey: received(myChannel)) == nil)
+        #expect(h.defaults.object(forKey: "peer.rotate.sent." + myPeer.pushBase64) == nil)
+        #expect(h.push.peers(mine).isEmpty)
+
+        #expect(h.defaults.string(forKey: scope(theirs) + theirPeer.pushBase64) == "Theirs")
+        try await expectQueued(h.files, theirChannel, id: theirID)
+        #expect(h.push.hasSeenMedia("b", route: theirChannel.incoming))
+        #expect(h.defaults.object(forKey: received(theirChannel)) != nil)
+        #expect(h.defaults.object(forKey: "peer.rotate.sent." + theirPeer.pushBase64) != nil)
+        #expect(h.push.peers(theirs) == [theirPeer])
+        #expect(h.push.rows(theirs) == [theirRow])
+    }
+
+    @Test("Route metadata expires on its own schedule and expired invitations are revoked")
+    func routeMetadataPruning() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let recorder = Recorder()
+        let h = try harness(identity: local, recorder: recorder)
+        defer { h.cleanup() }
+        let now = Int64(Date().timeIntervalSince1970)
+        h.defaults.set(["old": now - PeerPush.replayRetentionSeconds - 1], forKey: "peer.received.stale")
+        h.defaults.set(["new": now], forKey: "peer.received.fresh")
+        h.defaults.set(Double(now - 32 * 86_400), forKey: "peer.registration.stale")
+        h.defaults.set(Double(now - 3_600), forKey: "peer.registration.fresh")
+        h.defaults.set(Double(now) - CKContainer.legacyKeyMaxGraceSeconds - 1, forKey: "peer.rotate.sent.stale")
+        try h.push.saveCredential(["cred", String(now - 32 * 86_400)], for: PeerPush.pendingRevokePrefix + "stale")
+        let old = (now - 2 * 86_400) * 1000
+        let link = try PhoneGroupLink(owner: local.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: UUID(), generation: old, title: "Crew", sentAt: old / 1000))
+        let inviteSlot = "peer.invite." + local.publicKey.rawRepresentation.pushBase64 + "." + link.route
+        try h.push.saveCredential([link.url.absoluteString, "invite-cred"], for: inviteSlot)
+
+        h.push.pruneRouteMetadata(now: now)
+
+        #expect(h.defaults.object(forKey: "peer.received.stale") == nil)
+        #expect(h.defaults.object(forKey: "peer.received.fresh") != nil)
+        #expect(h.defaults.object(forKey: "peer.registration.stale") == nil)
+        #expect(h.defaults.object(forKey: "peer.registration.fresh") != nil)
+        #expect(h.defaults.object(forKey: "peer.rotate.sent.stale") == nil)
+        #expect(h.push.storedCredential(for: PeerPush.pendingRevokePrefix + "stale") == nil)
+        #expect(h.push.storedCredential(for: inviteSlot) == nil)
+        for _ in 0..<100 where recorder.requests.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(recorder.requests == [["action": "revoke", "route": link.route, "owner": "invite-cred"]])
+    }
+
+    @Test("Owner-minted links survive a wall-clock rollback past the allowed skew")
+    func linkClockRollback() async throws {
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let joiner = Curve25519.KeyAgreement.PrivateKey()
+        let h = try harness(identity: owner)
+        defer { h.cleanup() }
+        let real: Int64 = 1_800_000_000_000
+        let rolledBack = real - 3 * 86_400_000
+        let group = UUID()
+        h.defaults.set(real, forKey: "peer.invite.generation." + owner.publicKey.rawRepresentation.pushBase64 + "." + group.uuidString)
+        let generation = h.push.nextInvitationGeneration(for: group, key: owner, now: rolledBack)
+        #expect(generation > real)
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: group, generation: generation, title: "Crew", sentAt: generation / 1000))
+        try h.push.saveLink(link, credential: "cred", now: rolledBack)
+
+        #expect(try PhoneGroupLink(link.url.absoluteString, now: rolledBack, ownerMinted: true).route == link.route)
+        h.push.pruneRouteMetadata(now: rolledBack / 1000)
+        let slot = "peer.invite." + owner.publicKey.rawRepresentation.pushBase64 + "." + link.route
+        #expect(h.push.storedCredential(for: slot)?.first == link.url.absoluteString)
+        #expect(try link.claimant(link.request(using: joiner), key: owner, now: rolledBack)
+            == joiner.publicKey.rawRepresentation)
+        #expect(throws: (any Error).self) { try PhoneGroupLink(link.url.absoluteString, now: rolledBack) }
+        #expect(throws: (any Error).self) {
+            try PhoneGroupLink(link.url.absoluteString, now: generation + 86_400_001, ownerMinted: true)
+        }
+    }
+
+    @Test("Pre-upgrade invite titles are normalized on receive while legacy links are rejected")
+    func legacyInviteTitles() throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        func legacyInvite(_ title: String, action: UInt8 = 1) -> Data {
+            var data = Data("FPG1".utf8)
+            data.append(action)
+            withUnsafeBytes(of: (now / 1000).bigEndian) { data.append(contentsOf: $0) }
+            data.append(Data(repeating: 1, count: 16))
+            withUnsafeBytes(of: UUID().uuid) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: now.bigEndian) { data.append(contentsOf: $0) }
+            data.append(contentsOf: title.utf8)
+            return data
+        }
+        let cases = [
+            "Team\u{07} \u{202E}one": "Team one",
+            String(repeating: "a", count: 109) + " ": String(repeating: "a", count: 109),
+            " Crew\u{2066}": "Crew",
+        ]
+        for (raw, expected) in cases {
+            #expect(try GroupSignal.decode(legacyInvite(raw), now: now / 1000).title == expected)
+            #expect(try GroupSignal.decode(legacyInvite(raw, action: 10), now: now / 1000).title == expected)
+            let owner = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let url = PhoneGroupLink.web + (owner + legacyInvite(raw)).pushBase64
+            #expect(throws: (any Error).self) { try PhoneGroupLink(url, now: now) }
+        }
+    }
+
+    @Test("Title and sender normalization fixtures are byte-identical to Android")
+    func sharedNormalizationFixtures() {
+        // Same table as PeerMigrationGapTest.sharedTitleAndSenderNormalizationFixturesMatchIos.
+        let titles: [(String, String)] = [
+            ("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Crew", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Crew"),
+            ("\u{202E}evilTitle\u{2066}x\u{2069}", "evilTitlex"),
+            ("a\u{0}b\u{7}c\u{85}d", "abcd"),
+            ("Zero\u{200B}Width\u{AD}Soft\u{FEFF}End", "Zero\u{200B}Width\u{AD}Soft\u{FEFF}End"),
+            (String(repeating: "a", count: 109) + " b", String(repeating: "a", count: 109)),
+            (String(repeating: "a", count: 108) + "\u{1F30E}", String(repeating: "a", count: 108)),
+            (" \t ", "Group"),
+            ("  Team \u{9}", "Team"),
+        ]
+        for (input, expected) in titles {
+            #expect(Array(normalizeGroupTitle(input).utf8) == Array(expected.utf8), "\(input)")
+        }
+        let senders: [(String, String)] = [
+            ("iPhone", ""), ("FLASHPAPER user", ""), ("Android", ""), ("-", ""), ("flashpaper Member", ""),
+            ("Ada\u{200D}\u{202E}", "Ada\u{200D}"),
+            (String(repeating: "b", count: 130), String(repeating: "b", count: 109)),
+            (String(repeating: "\u{E9}", count: 60), String(repeating: "\u{E9}", count: 54)),
+        ]
+        for (input, expected) in senders {
+            #expect(Array(FlashPreview(sender: input, type: 1).sender.utf8) == Array(expected.utf8), "\(input)")
+        }
+    }
+
+    @Test("Membership history merges by generation exactly like Android")
+    func sharedMembershipMergeFixture() throws {
+        // Same sequences as PeerMigrationGapTest.membershipHistoryMergeMatchesIosFixture.
+        let group = try #require(UUID(uuidString: "12345678-ABCD-4000-8000-000000000001"))
+        let peer = Data(repeating: 7, count: 32)
+        func row(_ generation: Int64, _ state: PhoneMembership.State, _ title: String = "t") -> PhoneMembership {
+            PhoneMembership(group: group, title: title, peer: peer, owned: false, generation: generation, state: state)
+        }
+        let cases: [([PhoneMembership], PhoneMembership)] = [
+            ([row(10, .member), row(20, .invited)], row(20, .invited)),
+            ([row(20, .invited), row(10, .member)], row(20, .invited)),
+            ([row(10, .member), row(10, .closed)], row(10, .closed)),
+            ([row(10, .closed), row(10, .member)], row(10, .closed)),
+            ([row(10, .invited), row(10, .joining)], row(10, .joining)),
+            ([row(10, .joining), row(10, .invited)], row(10, .joining)),
+            ([row(10, .invited, "a"), row(10, .invited, "b")], row(10, .invited, "b")),
+            ([row(10, .member, "a"), row(10, .member, "b")], row(10, .member, "b")),
+        ]
+        for (input, expected) in cases { #expect(mergeMembershipHistory(input) == [expected]) }
+    }
+
+    @Test("Renames reach members and pending invitations, and duplicate records never trap")
+    func groupTitleSync() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let invitee = Curve25519.KeyAgreement.PrivateKey()
+        let linked = Curve25519.KeyAgreement.PrivateKey()
+        let recorder = Recorder()
+        let h = try harness(identity: local, recorder: recorder)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: invitee.publicKey.rawRepresentation)
+        let group = UUID()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        var member = PhoneMembership(group: group, title: "Old", peer: linked.publicKey.rawRepresentation, owned: true,
+                                     generation: now, state: .member)
+        member.viaLink = true
+        let pending = PhoneMembership(group: group, title: "Old", peer: invitee.publicKey.rawRepresentation, owned: true,
+                                      generation: now, state: .invited)
+        h.push.replaceRows([member, pending], key: local)
+        let zone = CKRecordZone.ID(zoneName: "Groups", ownerName: CKCurrentUserDefaultName)
+        let record = CKRecord(recordType: "Group", recordID: .init(recordName: group.uuidString, zoneID: zone))
+        record[GroupKey.name] = "  New\u{202E} name "
+        let duplicate = CKRecord(recordType: "Group", recordID: .init(recordName: group.uuidString, zoneID: zone))
+        duplicate[GroupKey.name] = "Other"
+
+        h.push.syncGroupTitles([record, duplicate])
+
+        #expect(h.push.rows(local).map(\.title) == ["New name", "New name"])
+        for _ in 0..<200 where recorder.requests.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let updates = try recorder.requests.filter { $0["action"] == "group" }.map { request in
+            let receiver = try [linked, invitee].compactMap { key -> PeerChannel? in
+                let channel = try PeerChannel(local: key, peer: local.publicKey.rawRepresentation)
+                return channel.incoming == request["route"] ? channel : nil
+            }.first
+            return try GroupSignal.decode(try #require(receiver).decrypt(request["box"] ?? ""), now: now / 1000)
+        }
+        #expect(updates.count == 2)
+        #expect(updates.allSatisfy { $0.action == .update && $0.title == "New name" })
+        let signal = try #require(updates.first)
+        let sender = Data(repeating: 3, count: 32)
+        for state in [PhoneMembership.State.invited, .joining, .member] {
+            let received = PhoneMembership(group: group, title: "Old", peer: sender, owned: false,
+                                           generation: now, state: state)
+            #expect(GroupEffect.apply(signal, from: sender, rows: [received], now: now)?.entry.title == "New name")
+        }
+    }
+
+    @Test("A member stores only member-row rosters and never an older snapshot")
+    func rosterCacheOrdering() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = PhoneRosterCache(directory: directory)
+        let local = Data(repeating: 1, count: 32)
+        let member = row(Data(repeating: 2, count: 32))
+        let first = try #require(PhoneRoster.encode([.init(name: "Ada"), .init(name: "Bo")], showMembers: true))
+        let second = try #require(PhoneRoster.encode([.init(name: "Ada")], showMembers: false))
+        #expect(cache.update(StoredPhoneRoster(sent: 10, payload: first), row: member, local: local))
+        #expect(!cache.update(StoredPhoneRoster(sent: 9, payload: second), row: member, local: local))
+        #expect(cache.read(member, local: local)?.payload == first)
+        #expect(cache.update(StoredPhoneRoster(sent: 11, payload: second), row: member, local: local))
+        #expect(PhoneRoster.decode(try #require(cache.read(member, local: local)).payload)?.people.count == 1)
+        let owned = PhoneMembership(group: member.group, title: member.title, peer: member.peer, owned: true,
+                                    generation: member.generation, state: .member)
+        #expect(!cache.update(StoredPhoneRoster(sent: 12, payload: first), row: owned, local: local))
+        #expect(!cache.update(StoredPhoneRoster(sent: 12, payload: first), row: row(member.peer, state: .invited),
+                              local: local))
+        #expect(!cache.update(StoredPhoneRoster(sent: 12, payload: Data([9])), row: member, local: local))
+    }
+}

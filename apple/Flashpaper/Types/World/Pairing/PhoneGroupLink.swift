@@ -36,16 +36,24 @@ nonisolated struct PhoneGroupLink {
         bytes = try owner + offer.encode()
     }
 
-    init(_ text: String, now: Int64) throws {
+    /// `ownerMinted` is only for links this phone created and stored. Their generation came from this phone's
+    /// monotonic counter, so a wall clock rolled back past the allowed skew must not make them look future-dated
+    /// and get pruned or revoked (#85 C0136). Expiry still uses `now`.
+    init(_ text: String, now: Int64, ownerMinted: Bool = false) throws {
         guard text.utf8.count <= 1024, let separator = text.firstIndex(of: "#") else { throw PushError.invalid }
         let path = text[..<separator].prefix { $0 != "?" }
         let token = text[text.index(after: separator)...]
         guard path == Self.landing || path == Self.landing + "invite" || text.hasPrefix(Self.app),
               (115...259).contains(token.utf8.count), let raw = Data(pushBase64: String(token)),
               raw.count > 85 else { throw PushError.invalid }
-        let signal = try GroupSignal.decode(Data(raw.dropFirst(32)), now: now / 1000)
+        let body = Data(raw.dropFirst(32))
+        let sent = body.withUnsafeBytes { Int64(bigEndian: $0.loadUnaligned(fromByteOffset: 5, as: Int64.self)) }
+        let signal = try GroupSignal.decode(body, now: ownerMinted ? max(now / 1000, sent) : now / 1000)
         guard signal.generation > now - 86_400_000 else { throw PushError.invalid }
         try self.init(owner: raw.prefix(32), offer: signal)
+        // The route digests the exact bytes. A pre-#85 title that only decodes after normalization would
+        // route elsewhere, so such a link is rejected explicitly (#85 C0140).
+        guard bytes == raw else { throw PushError.invalid }
     }
 
     private static let linkJoinInfo = Data("flashpaper/link-join/v1".utf8)
@@ -77,6 +85,8 @@ nonisolated struct PhoneGroupLink {
     func claimant(_ box: String, key: Curve25519.KeyAgreement.PrivateKey, now: Int64) throws -> Data {
         guard key.publicKey.rawRepresentation == owner,
               offer.generation > now - 86_400_000 else { throw PushError.invalid }
+        // The join echoes this owner-minted offer's sentAt; judge it by the owner's generation clock (#85 C0136).
+        let joinClock = max(now, offer.generation) / 1000
         // Rolling-upgrade compatibility: accept legacy 151-char v1 boxes from un-updated clients
         // while always emitting the 215-char ephemeral + HMAC possession-proof box on send.
         if box.utf8.count == 151 {
@@ -84,7 +94,7 @@ nonisolated struct PhoneGroupLink {
             let peer = Data(raw.prefix(32))
             guard peer != owner, peer.contains(where: { $0 != 0 }) else { throw PushError.invalid }
             let bytes = try PeerChannel(local: key, peer: peer).decrypt(Data(raw.dropFirst(32)).pushBase64)
-            let join = try GroupSignal.decode(bytes, now: now / 1000)
+            let join = try GroupSignal.decode(bytes, now: joinClock)
             guard join.action == .join, join.id == offer.id, join.sentAt == offer.sentAt,
                   join.generation == offer.generation, join.group == offer.group else { throw PushError.invalid }
             return peer
@@ -105,7 +115,7 @@ nonisolated struct PhoneGroupLink {
               plain.count == 101 else { throw PushError.invalid }
         let peer = Data(plain.prefix(32))
         guard peer != owner, peer.contains(where: { $0 != 0 }) else { throw PushError.invalid }
-        let join = try GroupSignal.decode(Data(plain.dropFirst(32).prefix(53)), now: now / 1000)
+        let join = try GroupSignal.decode(Data(plain.dropFirst(32).prefix(53)), now: joinClock)
         guard join.action == .join, join.id == offer.id, join.sentAt == offer.sentAt, join.generation == offer.generation,
               join.group == offer.group else { throw PushError.invalid }
         let channel = try PeerChannel(local: key, peer: peer)
@@ -231,7 +241,7 @@ extension PeerPush {
         let prefix = linkPrefix(link.owner)
         for (name, _) in defaults.dictionaryRepresentation() where name.hasPrefix(prefix) {
             guard let stored = storedCredential(for: name), let text = stored.first,
-                  (try? PhoneGroupLink(text, now: now)) != nil else {
+                  (try? PhoneGroupLink(text, now: now, ownerMinted: true)) != nil else {
                 if let stored = storedCredential(for: name), stored.count >= 2 {
                     let expiredRoute = String(name.dropFirst(prefix.count))
                     let expiredCred = stored[1]
@@ -252,7 +262,7 @@ extension PeerPush {
         let now = linkTime
         for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
             guard let stored = storedCredential(for: slot), stored.count >= 2 else { continue }
-            if let link = try? PhoneGroupLink(stored[0], now: now), link.offer.group != group { continue }
+            if let link = try? PhoneGroupLink(stored[0], now: now, ownerMinted: true), link.offer.group != group { continue }
             let route = String(slot.dropFirst(prefix.count))
             let credential = stored[1]
             removeCredential(for: slot)
@@ -293,7 +303,7 @@ extension PeerPush {
                     groups: [CKRecord]?, now: Int64) -> LinkResult {
         let slot = linkPrefix(key.publicKey.rawRepresentation) + route
         guard let stored = storedCredential(for: slot), stored.count >= 2 else { return .unknown }
-        guard let link = try? PhoneGroupLink(stored[0], now: now), link.route == route else {
+        guard let link = try? PhoneGroupLink(stored[0], now: now, ownerMinted: true), link.route == route else {
             removeCredential(for: slot)
             return .ignored
         }
