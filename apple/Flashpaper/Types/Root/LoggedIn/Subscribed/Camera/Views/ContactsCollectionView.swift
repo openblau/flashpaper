@@ -56,7 +56,10 @@ final class ContactsCollectionView: UICollectionView {
         let revealing = backgroundView != nil
         setLoading(false)
         let current = groupsDataSource.snapshot()
-        if current.sectionIdentifiers != snapshot.sectionIdentifiers || current.itemIdentifiers != snapshot.itemIdentifiers {
+        // Equal identifiers can still carry a replacement record object; tiles must pick it up.
+        let sameRecords = current.itemIdentifiers.count == snapshot.itemIdentifiers.count
+            && zip(current.itemIdentifiers, snapshot.itemIdentifiers).allSatisfy { $0.record === $1.record }
+        if current.sectionIdentifiers != snapshot.sectionIdentifiers || current.itemIdentifiers != snapshot.itemIdentifiers || !sameRecords {
             snapshotApplier(snapshot, !revealing && window != nil)
         }
         layoutEmptySlots(groupCount: groups.count)
