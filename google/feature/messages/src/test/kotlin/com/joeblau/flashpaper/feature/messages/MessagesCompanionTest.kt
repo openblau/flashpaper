@@ -208,7 +208,7 @@ class MessagesCompanionTest {
         // Remote video URL is strictly rejected by FlashVideoValidator.
         assertFalse(FlashVideoValidator.isAllowedLocalVideoUri("https://example.com/video.mp4"))
         assertFalse(FlashVideoValidator.isAllowedLocalVideoUri("http://example.com/video.mp4"))
-        assertTrue(FlashVideoValidator.isAllowedLocalVideoUri("file:///tmp/capture.mp4"))
+        assertFalse(FlashVideoValidator.isAllowedLocalVideoUri("file:///tmp/capture.mp4"))
         assertTrue(FlashVideoValidator.isAllowedLocalVideoUri("content://com.joeblau.flashpaper.messages.fileprovider/draft/1"))
     }
 
@@ -338,7 +338,7 @@ class MessagesCompanionTest {
             thread = thread,
             presentationStyle = FlashPresentationStyle.COMPACT,
             selectedMessageLink = link,
-            selectedMediaUri = "file:///tmp/received.mp4",
+            selectedMediaUri = "content://flashpaper.test/received.mp4",
             selectedMediaType = CaptureMediaType.VIDEO,
             isPendingMessage = false,
             isSelectedMediaReadable = true,
@@ -644,6 +644,7 @@ class MessagesCompanionTest {
             job.join()
 
             assertEquals(0, deliveryCount)
+            assertFalse(files.directory.exists())
         } finally {
             root.deleteRecursively()
         }
@@ -812,7 +813,7 @@ class MessagesCompanionTest {
             thread = FlashThread(local = UUID.randomUUID()),
             presentationStyle = FlashPresentationStyle.COMPACT,
             selectedMessageLink = FlashMessageLink.encodeAppLink(),
-            selectedMediaUri = "file:///tmp/pending.jpg",
+            selectedMediaUri = "content://flashpaper.test/pending.jpg",
             selectedMediaType = CaptureMediaType.PHOTO,
             isPendingMessage = true,
             isSelectedMediaReadable = true,

@@ -1,6 +1,7 @@
 package com.joeblau.flashpaper.feature.messages
 
 import android.content.Context
+import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.view.ViewGroup
@@ -74,14 +75,29 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.net.URI
+
+object FlashReceivedMediaAccess {
+    internal fun hasReadGrantFlag(intentFlags: Int): Boolean =
+        intentFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0
+
+    fun hasAuthorizedReadAccess(
+        context: Context,
+        intent: Intent?,
+        uriString: String?,
+    ): Boolean {
+        val allowedUri = FlashIncomingIntentRouter.allowedLocalMediaUri(uriString) ?: return false
+        if (intent == null || !hasReadGrantFlag(intent.flags)) return false
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(Uri.parse(allowedUri), "r")?.use { true } == true
+        }.getOrDefault(false)
+    }
+}
 
 /**
  * Validates received video URIs prior to opening [FlashViewerScreen], mirroring
  * `FlashViewer.video(at:)` in `apple/FlashpaperMessages/FlashViewer.swift`:
- * - Rejects remote network URLs (`http://`, `https://`), unreadable paths, non-playable
- *   assets, and files without a video track.
+ * - Rejects remote and path-based URLs, unreadable content, non-playable assets, and content
+ *   without a video track.
  */
 object FlashVideoValidator {
     fun isAllowedLocalVideoUri(uriString: String?): Boolean =
@@ -91,32 +107,13 @@ object FlashVideoValidator {
         context: Context,
         uriString: String?,
     ): Boolean = withContext(Dispatchers.IO) {
-        if (!isActive || !isAllowedLocalVideoUri(uriString)) return@withContext false
-        val trimmed = uriString!!.trim()
-        val parsedUri = try {
-            URI(trimmed)
-        } catch (_: Throwable) {
-            return@withContext false
-        }
-
-        if (parsedUri.scheme.equals("file", ignoreCase = true)) {
-            val file = try {
-                File(parsedUri)
-            } catch (_: Throwable) {
-                return@withContext false
-            }
-            if (!file.exists() || !file.canRead() || file.length() <= 0L) {
-                return@withContext false
-            }
-        }
+        if (!isActive) return@withContext false
+        val allowedUri = FlashIncomingIntentRouter.allowedLocalMediaUri(uriString)
+            ?: return@withContext false
 
         val retriever = MediaMetadataRetriever()
         try {
-            if (parsedUri.scheme.equals("file", ignoreCase = true)) {
-                retriever.setDataSource(File(parsedUri).absolutePath)
-            } else {
-                retriever.setDataSource(context.applicationContext, Uri.parse(trimmed))
-            }
+            retriever.setDataSource(context.applicationContext, Uri.parse(allowedUri))
             if (!isActive) return@withContext false
             val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
             val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
