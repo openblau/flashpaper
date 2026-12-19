@@ -159,7 +159,7 @@ class GroupInviteAndMembershipWritesTest {
                 expectedGroupId = "group-1",
                 expectedOwnerUid = "owner",
                 nowEpochMs = now,
-                serverCreatedAtEpochMs = createdAt,
+                createdAtEpochMs = createdAt,
                 lifetimeMs = lifetimeMs,
             )
 

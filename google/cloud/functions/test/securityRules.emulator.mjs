@@ -114,6 +114,28 @@ async function get(token, path, expected = 200) {
   return body;
 }
 
+async function runQuery(token, structuredQuery, expected = 200) {
+  const response = await fetch(`${documentRoot}:runQuery`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ structuredQuery }),
+  });
+  const body = await response.text();
+  assert.equal(response.status, expected, body);
+  return expected === 200 ? JSON.parse(body).filter((entry) => entry.document).map((entry) => entry.document.name) : [];
+}
+
+function equalityFilter(fieldPath, value) {
+  return { fieldFilter: { field: { fieldPath }, op: "EQUAL", value: field(value) } };
+}
+
+function acceptedMembershipQuery(uid) {
+  return {
+    from: [{ collectionId: "members", allDescendants: true }],
+    where: { compositeFilter: { op: "AND", filters: [equalityFilter("uid", uid), equalityFilter("isAccepted", true)] } },
+  };
+}
+
 function member(uid, owner = false, displayName = uid) {
   return { uid, displayName, isOwner: owner, isAccepted: true };
 }
@@ -397,6 +419,109 @@ describe("Firestore group and invitation rules", () => {
       videoReference: `video-${"b".repeat(64)}`,
       groupId,
     })], 403);
+  });
+
+  it("lets a member list only their own accepted memberships across groups", async () => {
+    const groupId = id("membership-query-group");
+    const inviteToken = id("membership-invite");
+    await createGroup(groupId, { hasActiveInvite: true });
+    await createInvite(inviteToken, groupId);
+    await join({
+      groupId,
+      inviteToken,
+      user: users.alice,
+      memberUids: [users.owner.uid],
+      members: [member(users.owner.uid, true, "Owner")],
+    });
+
+    const names = await runQuery(users.alice.token, acceptedMembershipQuery(users.alice.uid));
+    assert.ok(names.includes(documentName(`groups/${groupId}/members/${users.alice.uid}`)), JSON.stringify(names));
+    await runQuery(users.mallory.token, acceptedMembershipQuery(users.alice.uid), 403);
+    await runQuery(users.alice.token, { from: [{ collectionId: "members", allDescendants: true }] }, 403);
+    // The rest of the refresh: the owner's groups query and the member's per-group read.
+    const owned = await runQuery(users.owner.token, {
+      from: [{ collectionId: "groups" }],
+      where: equalityFilter("ownerUid", users.owner.uid),
+    });
+    assert.ok(owned.includes(documentName(`groups/${groupId}`)), JSON.stringify(owned));
+    await get(users.alice.token, `groups/${groupId}`);
+  });
+
+  it("rotates an invitation atomically with a server-timed payload and rejects mixed expiry formats", async () => {
+    const groupId = id("rotate-group");
+    const oldToken = id("old-invite");
+    const newToken = id("new-invite");
+    await createGroup(groupId, { hasActiveInvite: true });
+    await createInvite(oldToken, groupId);
+    const invite = (token) => ({
+      token,
+      groupId,
+      groupName: "Synthetic Group",
+      ownerUid: users.owner.uid,
+      shareUrl: `https://flashpaper.app/invite/${token}`,
+      revoked: false,
+      lifetimeMs: 86_400_000,
+      createdAtEpochMs: 1,
+      permission: "readWrite",
+      updatedAtEpochMs: 1,
+    });
+    const rotation = (token, extra = {}) => [
+      write(`groups/${groupId}`, { name: "Synthetic Group", hasActiveInvite: true, updatedAtEpochMs: 2 }),
+      write(`invites/${token}`, { ...invite(token), ...extra }),
+      serverTimestamp(`invites/${token}`, "createdAt"),
+      { delete: documentName(`invites/${oldToken}`) },
+    ];
+
+    // The pre-fix client added expiresAtEpochMs next to createdAt, so the whole rotation was denied.
+    await commit(users.owner.token, rotation(newToken, { expiresAtEpochMs: Date.now() + 86_400_000 }), 403);
+    await get(users.alice.token, `invites/${oldToken}`);
+
+    await commit(users.owner.token, rotation(newToken));
+    await get(users.alice.token, `invites/${oldToken}`, 404);
+    await join({
+      groupId,
+      inviteToken: oldToken,
+      user: users.bob,
+      memberUids: [users.owner.uid],
+      members: [member(users.owner.uid, true, "Owner")],
+      expected: 403,
+    });
+    await join({
+      groupId,
+      inviteToken: newToken,
+      user: users.alice,
+      memberUids: [users.owner.uid],
+      members: [member(users.owner.uid, true, "Owner")],
+    });
+
+    // A metadata edit must not rewrite the live invitation document.
+    await commit(users.owner.token, [
+      write(`invites/${newToken}`, { ...invite(newToken), groupName: "Renamed" }),
+      serverTimestamp(`invites/${newToken}`, "createdAt"),
+    ], 403);
+  });
+
+  it("lets the owner delete a shared group without client-side member cleanup", async () => {
+    const groupId = id("delete-group");
+    const inviteToken = id("delete-invite");
+    await createGroup(groupId, { hasActiveInvite: true });
+    await createInvite(inviteToken, groupId);
+    await join({
+      groupId,
+      inviteToken,
+      user: users.alice,
+      memberUids: [users.owner.uid],
+      members: [member(users.owner.uid, true, "Owner")],
+    });
+
+    // Bulk member deletion without a matching roster change is denied by the member delete rule.
+    await commit(users.owner.token, [
+      { delete: documentName(`groups/${groupId}/members/${users.alice.uid}/inviteProof/current`) },
+      { delete: documentName(`groups/${groupId}/members/${users.alice.uid}`) },
+    ], 403);
+
+    await commit(users.owner.token, [{ delete: documentName(`invites/${inviteToken}`) }]);
+    await commit(users.owner.token, [{ delete: documentName(`groups/${groupId}`) }]);
   });
 
   it("enforces the same 120-character profile and group name ceiling", async () => {

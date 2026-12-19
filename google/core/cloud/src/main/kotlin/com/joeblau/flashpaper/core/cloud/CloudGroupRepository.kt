@@ -607,14 +607,14 @@ class CloudGroupRepository(
                             .await()
                         InviteFreshness.isUsable(
                             exists = invite.exists(),
-                            revoked = invite.getBoolean("revoked"),
-                            groupId = invite.getString("groupId"),
-                            ownerUid = invite.getString("ownerUid"),
-                            expiresAtEpochMs = invite.getLong("expiresAtEpochMs"),
+                            revoked = invite.get("revoked") as? Boolean,
+                            groupId = invite.get("groupId") as? String,
+                            ownerUid = invite.get("ownerUid") as? String,
+                            expiresAtEpochMs = (invite.get("expiresAtEpochMs") as? Number)?.toLong(),
                             expectedGroupId = existing.id,
                             expectedOwnerUid = existing.ownerUid,
                             nowEpochMs = clockMs(),
-                            serverCreatedAtEpochMs = invite.getTimestamp("createdAt")?.toDate()?.time,
+                            createdAtEpochMs = invite.getTimestamp("createdAt")?.toDate()?.time,
                             lifetimeMs = invite.getLong("lifetimeMs"),
                             legacyExpiresAtTimestampMs = invite.getTimestamp("expiresAt")?.toDate()?.time,
                         )
@@ -877,18 +877,21 @@ class CloudGroupRepository(
     }
 
     internal suspend fun loadGroupsForAccountDeletion(uid: String): List<FlashGroup> = withContext(ioDispatcher) {
-        if (authRepository.currentUidOrNull() != uid) throw CloudSyncError.AccountUnavailable()
-        val fetched = if (useFirebase()) {
-            fetchPersonalGroups(uid, requireAuthoritative = true)
-        } else {
-            readPersistedGroups(uid)
+        // Same per-account lock as fetchAllGroups and every write, so a concurrent create or
+        // join is never overwritten by this snapshot.
+        serializeAccount(uid) {
+            val fetched = if (useFirebase()) {
+                fetchPersonalGroups(uid, requireAuthoritative = true)
+            } else {
+                readPersistedGroups(uid)
+            }
+            groupsMutex.withLock {
+                if (authRepository.currentUidOrNull() != uid) throw CloudSyncError.AccountUnavailable()
+                loadedAccountUid = uid
+                _groups.value = deduplicatedSortedGroups(fetched)
+            }
+            fetched
         }
-        groupsMutex.withLock {
-            if (authRepository.currentUidOrNull() != uid) throw CloudSyncError.AccountUnavailable()
-            loadedAccountUid = uid
-            _groups.value = deduplicatedSortedGroups(fetched)
-        }
-        fetched
     }
 
     private suspend fun fetchPersonalGroups(
@@ -1208,12 +1211,12 @@ internal object InviteFreshness {
         expectedGroupId: String,
         expectedOwnerUid: String,
         nowEpochMs: Long,
-        serverCreatedAtEpochMs: Long? = null,
+        createdAtEpochMs: Long? = null,
         lifetimeMs: Long? = null,
         legacyExpiresAtTimestampMs: Long? = null,
     ): Boolean {
         if (!exists || revoked == true || groupId != expectedGroupId || ownerUid != expectedOwnerUid) return false
-        val expiry = expiryEpochMs(serverCreatedAtEpochMs, lifetimeMs, expiresAtEpochMs, legacyExpiresAtTimestampMs)
+        val expiry = expiryEpochMs(createdAtEpochMs, lifetimeMs, expiresAtEpochMs, legacyExpiresAtTimestampMs)
             ?: return false
         return expiry - nowEpochMs > REUSE_MARGIN_MS
     }

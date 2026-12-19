@@ -573,6 +573,13 @@ service cloud.firestore {
       }
     }
 
+    // Authoritative group refresh lists the caller's own accepted memberships across groups.
+    // The query must filter on uid == caller; other members' rows stay behind the nested rules.
+    match /{path=**}/members/{memberUid} {
+      // Member rows are only created with uid equal to their document ID (see member create).
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+    }
+
     // Read-only group fallback still requires current sender and recipient membership.
     match /publicMessages/{messageId} {
       allow read: if isSignedIn()
