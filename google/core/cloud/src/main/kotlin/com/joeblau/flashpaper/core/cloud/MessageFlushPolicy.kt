@@ -338,8 +338,10 @@ class InboxRefreshCoordinator(
                     while (true) {
                         mutex.withLock { needsRefresh = false }
                         val next = scan()
-                        if (result != InboxSyncOutcome.NEW_DATA) {
-                            result = next
+                        result = when {
+                            next == InboxSyncOutcome.FAILED -> InboxSyncOutcome.FAILED
+                            result == InboxSyncOutcome.NEW_DATA -> InboxSyncOutcome.NEW_DATA
+                            else -> next
                         }
                         val repeatAgain = mutex.withLock {
                             if (needsRefresh) {

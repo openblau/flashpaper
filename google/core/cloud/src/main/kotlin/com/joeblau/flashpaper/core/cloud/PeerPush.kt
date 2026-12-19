@@ -49,6 +49,10 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal fun ByteArray.web64() = Base64.getUrlEncoder().withoutPadding().encodeToString(this)
+internal val phoneMembershipJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+}
 private fun String.fingerprint() = MessageDigest.getInstance("SHA-256").digest(encodeToByteArray()).web64()
 
 @Serializable
@@ -215,10 +219,13 @@ internal class PeerChannel(local: AgreementKeyPair, peer: ByteArray) {
 /**
  * Outcome of processing an incoming `peer_sync_v1` FCM payload on Android.
  */
+internal typealias PeerPushFollowUp = suspend () -> Unit
+
 data class PeerPushReceiveResult(
     val handled: Boolean = false,
     val mediaPeerId: String? = null,
     val mediaId: String? = null,
+    internal val followUps: List<PeerPushFollowUp> = emptyList(),
 )
 
 @Serializable
@@ -231,6 +238,26 @@ internal data class PendingPeerMediaRecord(
     val timestampMs: Long,
 )
 
+internal fun <T> deduplicatePeerDeliveryTargets(targets: List<Pair<T, PhoneMembership>>): List<Pair<T, PhoneMembership>> =
+    targets.distinctBy { (_, row) -> row.peer }
+
+internal fun mergeMigratedMembership(existing: PhoneMembership, incoming: PhoneMembership): PhoneMembership {
+    require(existing.group == incoming.group && existing.peer == incoming.peer && existing.owned == incoming.owned)
+    if (existing.state == State.MEMBER && incoming.state !in setOf(State.MEMBER, State.CLOSED)) return existing
+    if (incoming.state == State.MEMBER && existing.state !in setOf(State.MEMBER, State.CLOSED)) return incoming
+    if (existing.generation != incoming.generation) {
+        return if (incoming.generation > existing.generation) incoming else existing
+    }
+    return when {
+        existing.state == State.CLOSED || incoming.state == State.CLOSED ->
+            if (incoming.state == State.CLOSED) incoming else existing
+        existing.state == State.MEMBER || incoming.state == State.MEMBER ->
+            if (incoming.state == State.MEMBER) incoming else existing
+        incoming.state == State.JOINING -> incoming
+        else -> existing
+    }
+}
+
 class PeerPush internal constructor(
     internal val authState: StateFlow<AuthState>,
     context: Context,
@@ -241,6 +268,7 @@ class PeerPush internal constructor(
     onInbox: (String) -> Unit,
     private val httpClientProvider: (() -> OkHttpClient)? = null,
     private val onNotificationsChanged: ((uid: String, alertNewArrival: Boolean) -> Unit)? = null,
+    private val postForResponseOverride: (suspend (String, Map<String, String>) -> Pair<Int, String>)? = null,
     private val uid: () -> String?,
 ) : PeerNotifications {
     internal val media = PhoneMedia(context, scope, this, uid, onInbox, httpClientProvider)
@@ -291,28 +319,27 @@ class PeerPush internal constructor(
         synchronized(pendingMediaLock) {
             val cutoff = System.currentTimeMillis() - REPLAY_WINDOW_MS
             val existing = readPendingPeerMediaLocked(user)
-                .filter { it.timestampMs >= cutoff && it.id != record.id }
+                .filter { it.timestampMs >= cutoff && (it.id != record.id || it.route != record.route) }
             writePendingPeerMediaLocked(user, (existing + record).takeLast(MAX_PENDING_PEER_MEDIA))
         }
     }
 
-    internal fun markPendingPeerMediaResolved(user: String, mediaId: String): Boolean {
+    internal fun markPendingPeerMediaResolved(user: String, mediaId: String, route: String? = null): Boolean {
         synchronized(pendingMediaLock) {
             val existing = readPendingPeerMediaLocked(user)
-            val remaining = existing.filterNot { it.id.equals(mediaId, ignoreCase = true) }
+            val remaining = existing.filterNot {
+                it.id.equals(mediaId, ignoreCase = true) && (route == null || it.route == route)
+            }
             if (remaining.size == existing.size) return false
             writePendingPeerMediaLocked(user, remaining)
             return true
         }
     }
 
-    /** Acknowledge notification hints only. PhoneMedia owns transfers and delivery receipts. */
+    /** Opening the app acknowledges ephemeral taps without cancelling unresolved media downloads. */
     internal fun acknowledgePeerAlerts(user: String) {
         val prefix = "$user:"
         ephemeralPeerTaps.keys.removeIf { it.startsWith(prefix) }
-        synchronized(pendingMediaLock) {
-            if (prefs.contains("pending.media.$user")) writePendingPeerMediaLocked(user, emptyList())
-        }
     }
 
     private fun readPendingPeerMediaLocked(user: String): List<PendingPeerMediaRecord> {
@@ -382,13 +409,19 @@ class PeerPush internal constructor(
     }
 
     /** Archived pre-rotation X25519 key kept locally during the rolling migration grace window. */
-    private fun legacyLocal(user: String): AgreementKeyPair? {
+    private fun legacyLocal(user: String, allowExpired: Boolean = false): AgreementKeyPair? {
         val legacyPriv = runCatching {
             keyStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY)
         }.getOrNull()?.takeIf { it.size == PublicKeyCryptography.KEY_SIZE_BYTES } ?: return null
         val legacyPub = PublicKeyCryptography.deriveAgreementPublicKey(legacyPriv)
-        val expectedLegacyPub = keyStore.readKey("legacyPairing.$user")
-        if (expectedLegacyPub != null && !expectedLegacyPub.contentEquals(legacyPub)) return null
+        val expectedLegacyPub = keyStore.readKey("legacyPairing.$user") ?: return null
+        if (!expectedLegacyPub.contentEquals(legacyPub)) return null
+        if (!allowExpired) {
+            val metadata = runCatching { keyStore.readString(KeyStoreAliases.PKI_KEY_METADATA) }.getOrNull()
+            val rotatedAt = metadata?.split(':')?.getOrNull(1)?.toLongOrNull() ?: return null
+            val age = System.currentTimeMillis() - rotatedAt
+            if (rotatedAt <= 0L || age < 0L || age >= CloudPkiRepository.LEGACY_KEY_MAX_GRACE_MS) return null
+        }
         val current = local(user)
         if (current != null && current.publicKey.contentEquals(legacyPub)) return null
         return AgreementKeyPair(legacyPriv, legacyPub)
@@ -416,7 +449,7 @@ class PeerPush internal constructor(
 
     internal suspend fun revokeLegacyRoutes() = withContext(Dispatchers.IO) {
         val user = uid() ?: return@withContext
-        val legacy = legacyLocal(user) ?: return@withContext
+        val legacy = legacyLocal(user, allowExpired = true) ?: return@withContext
         val routesToRevoke = mutableListOf<Pair<String, String>>()
         for (peer in deliveryPeers(legacy)) {
             runCatching { PeerChannel(legacy, peer) }.getOrNull()?.let { ch ->
@@ -490,7 +523,8 @@ class PeerPush internal constructor(
                 }
                 migrated
             } else row
-            updated.putIfAbsent(Triple(next.group, next.peer, next.owned), next)
+            val key = Triple(next.group, next.peer, next.owned)
+            updated.merge(key, next, ::mergeMigratedMembership)
         }
         store(localKey, updated.values.toList())
     }
@@ -542,7 +576,8 @@ class PeerPush internal constructor(
                     oldRoster.delete()
                 }
             }
-            targetMap.putIfAbsent(Triple(row.group, row.peer, row.owned), row)
+            val key = Triple(row.group, row.peer, row.owned)
+            targetMap.merge(key, row, ::mergeMigratedMembership)
         }
         store(toCurrent, targetMap.values.toList())
         store(fromLegacy, staying)
@@ -602,12 +637,17 @@ class PeerPush internal constructor(
     override suspend fun saveList(name: String, selection: Set<String>) = withContext(Dispatchers.IO) {
         val user = uid() ?: return@withContext
         val key = local(user) ?: return@withContext
-        val field = "list." + key.publicKey.web64() + "." + name
-        if (selection.isEmpty()) prefs.edit().remove(field).apply()
-        else {
-            val allKnown = activeIdentities(user).flatMap { peers(it).map { p -> p.web64() } }.toSet()
-            require(allKnown.containsAll(selection))
-            prefs.edit().putStringSet(field, selection.toSet()).apply()
+        synchronized(this@PeerPush) {
+            if (user != uid()) return@withContext
+            val field = "list." + key.publicKey.web64() + "." + name
+            val editor = if (selection.isEmpty()) {
+                prefs.edit().remove(field)
+            } else {
+                val allKnown = activeIdentities(user).flatMap { peers(it).map { p -> p.web64() } }.toSet()
+                require(allKnown.containsAll(selection))
+                prefs.edit().putStringSet(field, selection.toSet())
+            }
+            check(editor.commit())
         }
     }
 
@@ -683,6 +723,7 @@ class PeerPush internal constructor(
         }
 
     private suspend fun postForResponse(user: String, fields: Map<String, String>): Pair<Int, String> {
+        postForResponseOverride?.let { return it(user, fields) }
         val (request, usedAppCheck) = buildPeerPushRequest(user, fields, preferAppCheck = true)
         val result = executeRequest(request)
         if (usedAppCheck && result.first == 401) {
@@ -746,20 +787,35 @@ class PeerPush internal constructor(
             val current = local(user) ?: return@withLock
             val legacy = legacyLocal(user)
 
-            suspend fun registerChannel(channel: PeerChannel) {
-                val stamp = "registered." + (token + channel.incoming).fingerprint()
+            fun identityIsCurrent() = user == uid() &&
+                token == CloudPushBridge.latestFcmToken &&
+                local(user)?.publicKey?.contentEquals(current.publicKey) == true
+
+            suspend fun registerRoute(route: String, owner: String, isValid: () -> Boolean): Boolean {
+                if (!identityIsCurrent() || !isValid()) return false
+                val stamp = "registered." + (token + route).fingerprint()
                 val now = System.currentTimeMillis()
-                if (prefs.getLong(stamp, 0) > now - 86400000) return
-                post(user, mapOf("action" to "register", "token" to token, "route" to channel.incoming, "owner" to channel.owner))
+                if (prefs.getLong(stamp, 0) > now - 86400000) return true
+                post(user, mapOf("action" to "register", "token" to token, "route" to route, "owner" to owner))
+                if (!identityIsCurrent() || !isValid()) {
+                    prefs.edit().remove(stamp).apply()
+                    runCatching { post(user, mapOf("action" to "revoke", "route" to route, "owner" to owner)) }
+                    return false
+                }
                 prefs.edit().putLong(stamp, now).apply()
                 FirebaseRuntime.safeLogInfo("PeerPush", "Peer push route registered")
+                return true
             }
 
-            // 1. Register routes for all peers under the active key.
+            suspend fun registerChannel(key: AgreementKeyPair, peer: ByteArray, channel: PeerChannel): Boolean =
+                registerRoute(channel.incoming, channel.owner) {
+                    deliveryPeers(key).any { it.contentEquals(peer) }
+                }
+
             for (peer in deliveryPeers(current)) {
-                if (user != uid() || token != CloudPushBridge.latestFcmToken) break
+                if (!identityIsCurrent()) break
                 try {
-                    registerChannel(PeerChannel(current, peer))
+                    registerChannel(current, peer, PeerChannel(current, peer))
                 } catch (cancel: kotlinx.coroutines.CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
@@ -767,19 +823,19 @@ class PeerPush internal constructor(
                 }
             }
 
-            // 2. Keep legacy-key peers reachable while sending in-band FPK1 rotation notices.
             if (legacy != null) {
                 for (peer in deliveryPeers(legacy)) {
-                    if (user != uid() || token != CloudPushBridge.latestFcmToken) break
+                    if (!identityIsCurrent()) break
                     try {
                         val oldChannel = PeerChannel(legacy, peer)
                         val nextChannel = PeerChannel(current, peer)
-                        registerChannel(oldChannel)
-                        // Pre-register incoming v2 route so the peer's FPK2 ack lands immediately.
-                        registerChannel(nextChannel)
+                        registerChannel(legacy, peer, oldChannel)
+                        registerChannel(legacy, peer, nextChannel)
                         val sentKey = "rotate.sent." + peer.web64()
                         val now = System.currentTimeMillis()
-                        if (prefs.getLong(sentKey, 0L) < now - 21_600_000L) {
+                        if (identityIsCurrent() && deliveryPeers(legacy).any { it.contentEquals(peer) } &&
+                            prefs.getLong(sentKey, 0L) < now - 21_600_000L
+                        ) {
                             val packet = PeerKeyRotate.create(legacy, current, peer)
                             val box = oldChannel.sealBytes(packet)
                             postSilent(user, oldChannel.destination, box)
@@ -789,6 +845,33 @@ class PeerPush internal constructor(
                         throw cancel
                     } catch (_: Exception) {
                         FirebaseRuntime.safeLogWarn("PeerPush", "Peer key rotation probe deferred")
+                    }
+                }
+            }
+
+            val identities = if (legacy != null) listOf(current, legacy) else listOf(current)
+            for (key in identities) {
+                val prefix = linkPrefix(key.publicKey)
+                val links = prefs.all.mapNotNull { (slot, value) ->
+                    if (!slot.startsWith(prefix) || value !is String) return@mapNotNull null
+                    val link = runCatching {
+                        PhoneGroupLink.parse(value.substringBefore(' '), System.currentTimeMillis())
+                    }.getOrNull() ?: return@mapNotNull null
+                    val credential = value.substringAfter(' ', "")
+                    if (credential.isEmpty()) null else Triple(slot, link, credential)
+                }
+                for ((slot, link, credential) in links) {
+                    try {
+                        registerRoute(link.route, credential) {
+                            val stored = prefs.getString(slot, null) ?: return@registerRoute false
+                            runCatching {
+                                PhoneGroupLink.parse(stored.substringBefore(' '), System.currentTimeMillis())
+                            }.getOrNull()?.route == link.route
+                        }
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        FirebaseRuntime.safeLogWarn("PeerPush", "Invite push registration deferred")
                     }
                 }
             }
@@ -807,7 +890,7 @@ class PeerPush internal constructor(
 
     private fun rows(key: AgreementKeyPair): List<PhoneMembership> {
         val text = prefs.getString("groups." + key.publicKey.web64(), null) ?: return emptyList()
-        return Json.decodeFromString<List<PhoneMembership>>(text)
+        return phoneMembershipJson.decodeFromString<List<PhoneMembership>>(text)
     }
 
     private fun rosterFile(key: AgreementKeyPair, row: PhoneMembership): File {
@@ -835,7 +918,6 @@ class PeerPush internal constructor(
             if (user != uid() || row !in rows(key)) return
             val file = rosterFile(key, row)
             val old = runCatching { file.readBytes() }.getOrNull()
-            if (old != null && old.size >= 8 && ByteBuffer.wrap(old).long > sent) return
             val data = ByteBuffer.allocate(8 + payload.size).putLong(sent).put(payload).array()
             if (runCatching { MediaStoragePaths.writeAtomically(file, data) }.isFailure) return
             if (old == null || old.size < 8 || !old.copyOfRange(8, old.size).contentEquals(payload)) {
@@ -846,7 +928,7 @@ class PeerPush internal constructor(
 
     private fun store(key: AgreementKeyPair, entries: List<PhoneMembership>, consumedInvite: String? = null) {
         val removed = rows(key).filter { !it.owned && it.state == State.MEMBER && it !in entries }
-        val changes = prefs.edit().putString("groups." + key.publicKey.web64(), Json.encodeToString(entries))
+        val changes = prefs.edit().putString("groups." + key.publicKey.web64(), phoneMembershipJson.encodeToString(entries))
         // Commit the member and burn only the matching invitation in the same write.
         if (consumedInvite != null) changes.remove(consumedInvite).remove("deferred." + consumedInvite)
         check(changes.commit())
@@ -885,7 +967,8 @@ class PeerPush internal constructor(
         for (key in identities) {
             peers(key).mapTo(pairedIds) { it.web64() }
             for (row in rows(key)) {
-                mergedRows.putIfAbsent(Triple(row.group, row.peer, row.owned), row)
+                val id = Triple(row.group, row.peer, row.owned)
+                mergedRows.merge(id, row, ::mergeMigratedMembership)
             }
         }
         return CachedMembershipsSnapshot(user, mergedRows.values.toList(), pairedIds)
@@ -924,20 +1007,22 @@ class PeerPush internal constructor(
     override suspend fun createPhoneLink(group: FlashGroup): String = withContext(Dispatchers.IO) {
         val user = requireNotNull(uid())
         val key = requireNotNull(local(user))
-        val token = requireNotNull(CloudPushBridge.latestFcmToken)
-        val current = requireNotNull(ownedGroup(group.id))
-        require(current.isOwned && current.ownerUid == user)
-        val now = System.currentTimeMillis()
-        val name = FlashPreview.from(current.name, 1).sender.ifBlank { "Group" }
-        val offer = GroupSignal(GroupSignal.Action.INVITE, current.id, now, name, now / 1000)
-        val link = PhoneGroupLink(key.publicKey, offer)
-        val credential = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }.web64()
-        post(user, mapOf("action" to "register", "token" to token, "route" to link.route, "owner" to credential))
-        require(user == uid() && local(user)?.publicKey?.contentEquals(key.publicKey) == true)
-        require(ownedGroup(group.id)?.ownerUid == user)
-        saveLink(link, credential, System.currentTimeMillis())
-        val profile = (authState.value as? AuthState.SignedIn)?.user
-        link.sharingUrl(profile?.takeIf { it.uid == user }?.displayName)
+        registration.withLock {
+            val token = requireNotNull(CloudPushBridge.latestFcmToken)
+            val current = requireNotNull(ownedGroup(group.id))
+            require(current.isOwned && current.ownerUid == user)
+            val now = System.currentTimeMillis()
+            val name = FlashPreview.from(current.name, 1).sender.ifBlank { "Group" }
+            val offer = GroupSignal(GroupSignal.Action.INVITE, current.id, now, name, now / 1000)
+            val link = PhoneGroupLink(key.publicKey, offer)
+            val credential = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }.web64()
+            post(user, mapOf("action" to "register", "token" to token, "route" to link.route, "owner" to credential))
+            require(user == uid() && local(user)?.publicKey?.contentEquals(key.publicKey) == true)
+            require(ownedGroup(group.id)?.ownerUid == user)
+            saveLink(link, credential, System.currentTimeMillis())
+            val profile = (authState.value as? AuthState.SignedIn)?.user
+            link.sharingUrl(profile?.takeIf { it.uid == user }?.displayName)
+        }
     }
 
     @Synchronized
@@ -988,7 +1073,12 @@ class PeerPush internal constructor(
         }
     }
 
-    private fun revokeRouteIfUnused(user: String, key: AgreementKeyPair, peerId: String) {
+    private fun revokeRouteIfUnused(
+        user: String,
+        key: AgreementKeyPair,
+        peerId: String,
+        followUps: MutableList<PeerPushFollowUp>? = null,
+    ) {
         if (peers(key).any { it.web64() == peerId }) return
         if (rows(key).any { it.peer == peerId && it.state != State.CLOSED }) return
         val peerBytes = runCatching { Base64.getUrlDecoder().decode(peerId) }.getOrNull()?.takeIf { it.size == 32 } ?: return
@@ -996,16 +1086,19 @@ class PeerPush internal constructor(
         CloudPushBridge.latestFcmToken?.let {
             prefs.edit().remove("registered." + (it + channel.incoming).fingerprint()).apply()
         }
-        scope.launch(Dispatchers.IO) {
+        media.retireRoute(channel.incoming)
+        val followUp: PeerPushFollowUp = {
             runCatching { post(user, mapOf("action" to "revoke", "route" to channel.incoming, "owner" to channel.owner)) }
         }
+        if (followUps != null) followUps.add(followUp) else scope.launch(Dispatchers.IO) { followUp() }
     }
 
     /** Revokes all registered peer push and link routes before resetting or deleting device keys. */
     suspend fun revokeAllForKeyReset() = withContext(Dispatchers.IO) {
         val user = uid() ?: return@withContext
-        val identities = activeIdentities(user)
-        if (identities.isEmpty()) return@withContext
+        val current = local(user) ?: return@withContext
+        val legacy = legacyLocal(user, allowExpired = true)
+        val identities = if (legacy != null) listOf(current, legacy) else listOf(current)
         val routesToRevoke = mutableListOf<Pair<String, String>>()
         synchronized(this@PeerPush) {
             val changes = prefs.edit()
@@ -1083,15 +1176,22 @@ class PeerPush internal constructor(
 
     internal fun retryLinkRequests() {
         val user = uid() ?: return
-        val key = local(user) ?: return
-        val prefix = "deferred." + linkPrefix(key.publicKey)
-        for ((slot, value) in prefs.all) {
-            if (slot.startsWith(prefix) && value is String) redeemLink(user, key, slot.removePrefix(prefix), value)
+        for (key in activeIdentities(user)) {
+            val prefix = "deferred." + linkPrefix(key.publicKey)
+            for ((slot, value) in prefs.all) {
+                if (slot.startsWith(prefix) && value is String) redeemLink(user, key, slot.removePrefix(prefix), value)
+            }
         }
     }
 
     @Synchronized
-    private fun redeemLink(user: String, key: AgreementKeyPair, route: String, box: String): Boolean {
+    private fun redeemLink(
+        user: String,
+        key: AgreementKeyPair,
+        route: String,
+        box: String,
+        followUps: MutableList<PeerPushFollowUp>? = null,
+    ): Boolean {
         val slot = linkPrefix(key.publicKey) + route
         val stored = prefs.getString(slot, null) ?: return false
         val now = System.currentTimeMillis()
@@ -1112,11 +1212,12 @@ class PeerPush internal constructor(
         }
         val effect = applyGroupSignal(listOf(entry), entry.peer, entry.signal(GroupSignal.Action.JOIN), now) ?: return true
         put(key, effect.entry, consumedInvite = slot)
-        scope.launch {
+        val followUp: PeerPushFollowUp = {
             runCatching { refresh() }
             runCatching { transmit(key, effect.entry, GroupSignal.Action.CONFIRM) }
             runCatching { post(user, mapOf("action" to "revoke", "route" to route, "owner" to stored.substringAfter(' '))) }
         }
+        if (followUps != null) followUps.add(followUp) else scope.launch { followUp() }
         notifications.showGroupEventNotification(
             title = entry.title,
             body = "A new member joined your group.",
@@ -1221,13 +1322,17 @@ class PeerPush internal constructor(
         require(membership in all && membership.state == State.MEMBER)
         if (membership.owned) {
             var failed = 0
-            for (idKey in activeIdentities(user)) {
-                val recipients = rows(idKey).filter { it.group == membership.group && it.owned && it.state == State.MEMBER }
-                for (row in recipients) {
-                    try { transmit(idKey, row, GroupSignal.Action.GROUP_TAP) }
-                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (_: Exception) { failed++ }
-                }
+            val recipients = deduplicatePeerDeliveryTargets(
+                activeIdentities(user).flatMap { idKey ->
+                    rows(idKey)
+                        .filter { it.group == membership.group && it.owned && it.state == State.MEMBER }
+                        .map { idKey to it }
+                },
+            )
+            for ((idKey, row) in recipients) {
+                try { transmit(idKey, row, GroupSignal.Action.GROUP_TAP) }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { failed++ }
             }
             check(failed == 0)
         } else transmit(key, membership, GroupSignal.Action.SEND_TAP)
@@ -1257,14 +1362,17 @@ class PeerPush internal constructor(
 
     @Synchronized
     internal fun receive(data: Map<String, String>): PeerPushReceiveResult {
-        val user = uid() ?: return PeerPushReceiveResult()
-        val current = local(user) ?: return PeerPushReceiveResult()
+        val followUps = mutableListOf<PeerPushFollowUp>()
+        fun result(handled: Boolean = false, mediaPeerId: String? = null, mediaId: String? = null) =
+            PeerPushReceiveResult(handled, mediaPeerId, mediaId, followUps)
+        val user = uid() ?: return result()
+        val current = local(user) ?: return result()
         val legacy = legacyLocal(user)
         val identities = activeIdentities(user)
-        val route = data["route"] ?: return PeerPushReceiveResult()
-        val box = data["box"] ?: return PeerPushReceiveResult()
+        val route = data["route"] ?: return result()
+        val box = data["box"] ?: return result()
         for (key in identities) {
-            if (redeemLink(user, key, route, box)) return PeerPushReceiveResult(handled = true)
+            if (redeemLink(user, key, route, box, followUps)) return result(handled = true)
         }
         val now = System.currentTimeMillis()
         val history = "received." + route.fingerprint()
@@ -1274,23 +1382,23 @@ class PeerPush internal constructor(
             for (peer in deliveryPeers(legacy)) {
                 val channel = runCatching { PeerChannel(current, peer) }.getOrNull() ?: continue
                 if (route != channel.incoming) continue
-                val bytes = runCatching { channel.decrypt(box) }.getOrNull() ?: return PeerPushReceiveResult()
-                if (!PeerKeyRotate.isAck(bytes)) return PeerPushReceiveResult()
+                val bytes = runCatching { channel.decrypt(box) }.getOrNull() ?: return result()
+                if (!PeerKeyRotate.isAck(bytes)) return result()
                 val ackId = runCatching { PeerKeyRotate.decodeAck(bytes, legacy.publicKey, now / 1000) }.getOrNull()
-                    ?: return PeerPushReceiveResult()
-                if (uid() != user) return PeerPushReceiveResult()
-                if (!recordReplayId(ackId.toString(), history, now)) return PeerPushReceiveResult()
+                    ?: return result()
+                if (uid() != user) return result()
+                if (!recordReplayId(ackId.toString(), history, now)) return result()
                 migrateLocalIdentity(peer, fromLegacy = legacy, toCurrent = current)
                 runCatching { PeerChannel(legacy, peer) }.getOrNull()?.let { oldChannel ->
                     CloudPushBridge.latestFcmToken?.let {
                         prefs.edit().remove("registered." + (it + oldChannel.incoming).fingerprint()).apply()
                     }
-                    scope.launch(Dispatchers.IO) {
+                    followUps.add {
                         runCatching { post(user, mapOf("action" to "revoke", "route" to oldChannel.incoming, "owner" to oldChannel.owner)) }
                     }
                 }
                 FirebaseRuntime.safeLogInfo("PeerPush", "Completed graceful peer key rotation")
-                return PeerPushReceiveResult(handled = true)
+                return result(handled = true)
             }
         }
 
@@ -1298,14 +1406,14 @@ class PeerPush internal constructor(
             for (peer in deliveryPeers(key)) {
                 val channel = runCatching { PeerChannel(key, peer) }.getOrNull() ?: continue
                 if (route != channel.incoming) continue
-                val bytes = runCatching { channel.decrypt(box) }.getOrNull() ?: return PeerPushReceiveResult()
+                val bytes = runCatching { channel.decrypt(box) }.getOrNull() ?: return result()
 
                 // Handle incoming FPK1 peer key rotation proposal seamlessly.
                 if (PeerKeyRotate.isRotate(bytes)) {
                     val rotate = runCatching { PeerKeyRotate.decodeAndVerify(bytes, key, peer, now / 1000) }.getOrNull()
-                        ?: return PeerPushReceiveResult()
-                    if (uid() != user) return PeerPushReceiveResult()
-                    if (!recordReplayId(rotate.id.toString(), history, now)) return PeerPushReceiveResult()
+                        ?: return result()
+                    if (uid() != user) return result()
+                    if (!recordReplayId(rotate.id.toString(), history, now)) return result()
                     migrateRemotePeer(oldPeer = peer, newPeer = rotate.newPublicKey, localKey = key)
                     val nextChannel = runCatching { PeerChannel(key, rotate.newPublicKey) }.getOrNull()
                     val ackBox = nextChannel?.let {
@@ -1313,7 +1421,7 @@ class PeerPush internal constructor(
                     }
                     val fcmToken = CloudPushBridge.latestFcmToken
                     if (nextChannel != null && ackBox != null) {
-                        scope.launch(Dispatchers.IO) {
+                        followUps.add {
                             if (fcmToken != null) {
                                 runCatching {
                                     post(user, mapOf("action" to "register", "token" to fcmToken, "route" to nextChannel.incoming, "owner" to nextChannel.owner))
@@ -1324,19 +1432,19 @@ class PeerPush internal constructor(
                         }
                     }
                     FirebaseRuntime.safeLogInfo("PeerPush", "Migrated paired peer to rotated key")
-                    return PeerPushReceiveResult(handled = true)
+                    return result(handled = true)
                 }
 
                 val signal = if (bytes.firstOrNull() == 'F'.code.toByte()) {
-                    runCatching { GroupSignal.decode(bytes, now / 1000) }.getOrNull() ?: return PeerPushReceiveResult()
+                    runCatching { GroupSignal.decode(bytes, now / 1000) }.getOrNull() ?: return result()
                 } else null
                 val id = signal?.id?.toString()
                     ?: runCatching { channel.parseTap(bytes, now / 1000).id }.getOrNull()
-                    ?: return PeerPushReceiveResult()
-                if (uid() != user) return PeerPushReceiveResult()
+                    ?: return result()
+                if (uid() != user) return result()
                 if ((signal == null || signal.action == GroupSignal.Action.INVITE) &&
-                    peers(key).none { it.contentEquals(peer) }) return PeerPushReceiveResult()
-                if (!recordReplayId(id, history, now)) return PeerPushReceiveResult()
+                    peers(key).none { it.contentEquals(peer) }) return result()
+                if (!recordReplayId(id, history, now)) return result()
                 val isPaired = peers(key).any { it.contentEquals(peer) }
                 val effect = if (signal != null) {
                     val effect = applyGroupSignal(
@@ -1345,12 +1453,12 @@ class PeerPush internal constructor(
                         signal = signal,
                         now = now,
                         allowPreemptiveRemove = isPaired,
-                    ) ?: return PeerPushReceiveResult()
+                    ) ?: return result()
                     if (effect.entry !in rows(key)) put(key, effect.entry)
                     if (effect.entry.state == State.CLOSED) {
-                        revokeRouteIfUnused(user, key, effect.entry.peer)
+                        revokeRouteIfUnused(user, key, effect.entry.peer, followUps)
                     }
-                    for ((target, action) in effect.replies) scope.launch {
+                    for ((target, action) in effect.replies) followUps.add {
                         runCatching { transmit(key, target, action) }
                             .onFailure { FirebaseRuntime.safeLogWarn("PeerPush", "Group reply unavailable") }
                     }
@@ -1361,13 +1469,13 @@ class PeerPush internal constructor(
                 val body = if (effect == null) {
                     "$peerLabel sent you a tap."
                 } else {
-                    effect.notificationBody(peerLabel) ?: return PeerPushReceiveResult(handled = true)
+                    effect.notificationBody(peerLabel) ?: return result(handled = true)
                 }
                 val title = effect?.entry?.title?.takeIf { it.isNotBlank() } ?: "Flashpaper"
 
                 if (signal != null && signal.action.isMedia) {
                     // The transfer can finish in the foreground before FCM delivers its hint.
-                    if (media.alreadyReceived(route, id)) return PeerPushReceiveResult(handled = true)
+                    if (media.alreadyReceived(route, id)) return result(handled = true)
                     recordPendingPeerMedia(
                         user = user,
                         record = PendingPeerMediaRecord(
@@ -1390,7 +1498,7 @@ class PeerPush internal constructor(
                         )
                     }
                     FirebaseRuntime.safeLogInfo("PeerPush", "Received authenticated peer media push")
-                    return PeerPushReceiveResult(
+                    return result(
                         handled = true,
                         mediaPeerId = peer.web64(),
                         mediaId = id,
@@ -1405,7 +1513,7 @@ class PeerPush internal constructor(
                         groupId = effect?.entry?.group,
                     )
                     FirebaseRuntime.safeLogInfo("PeerPush", "Received authenticated peer group event")
-                    return PeerPushReceiveResult(handled = true)
+                    return result(handled = true)
                 }
 
                 // Direct taps and group taps stack in GROUP_KEY_TAPS cleanly.
@@ -1428,10 +1536,10 @@ class PeerPush internal constructor(
                     )
                 }
                 FirebaseRuntime.safeLogInfo("PeerPush", "Received authenticated peer push")
-                return PeerPushReceiveResult(handled = true)
+                return result(handled = true)
             }
         }
-        return PeerPushReceiveResult()
+        return result()
     }
 
     companion object {

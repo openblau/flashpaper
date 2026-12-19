@@ -1021,8 +1021,8 @@ class CloudMessageRepository(
         }
 
         val err = failure
-        if (outcome == InboxSyncOutcome.FAILED && err != null) {
-            Result.failure(err)
+        if (outcome == InboxSyncOutcome.FAILED) {
+            Result.failure(err ?: CloudSyncError.NetworkError())
         } else {
             Result.success(_inboxTaps.value)
         }

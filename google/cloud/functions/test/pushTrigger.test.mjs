@@ -89,6 +89,7 @@ describe("Firestore-to-FCM silent push trigger", () => {
         groupId: "group-1",
         recordType: "Message",
         recordId: "MSG-UUID-123",
+        recipientUid: "alice",
       },
       android: { priority: "high", collapseKey: "inbox_sync", ttl: 86_400_000 },
     });
@@ -116,7 +117,7 @@ describe("Firestore-to-FCM silent push trigger", () => {
       },
       sendMulticast: async (message) => {
         sentMessages.push(message);
-        return { responses: [{ success: true }, { success: true }, { success: true }] };
+        return { responses: message.tokens.map(() => ({ success: true })) };
       },
       pruneTokens: async () => {
         assert.fail("pruneTokens should not be called when all pushes succeed");
@@ -124,14 +125,17 @@ describe("Firestore-to-FCM silent push trigger", () => {
     });
 
     assert.deepEqual(loadedUids, ["alice", "charlie"]);
-    assert.equal(sentMessages.length, 1);
-    assert.deepEqual(sentMessages[0].tokens, ["tok-a1", "tok-a2", "tok-c1"]);
+    assert.equal(sentMessages.length, 2);
+    assert.deepEqual(sentMessages[0].tokens, ["tok-a1", "tok-a2"]);
     assert.deepEqual(sentMessages[0].data, {
       type: "inbox_sync",
       groupId: "group-crew",
       recordType: "VideoEnvelope",
       recordId: "video-" + "a".repeat(64),
+      recipientUid: "alice",
     });
+    assert.deepEqual(sentMessages[1].tokens, ["tok-c1"]);
+    assert.equal(sentMessages[1].data.recipientUid, "charlie");
     assert.deepEqual(result, {
       targetedUsers: 2,
       attemptedTokens: 3,
@@ -155,13 +159,15 @@ describe("Firestore-to-FCM silent push trigger", () => {
         { uid: "dana", tokenId: "d-invalid", token: "tok-invalid" },
         { uid: "dana", tokenId: "d-transient", token: "tok-transient" },
       ],
-      sendMulticast: async () => ({
-        responses: [
-          { success: true },
-          { success: false, error: { code: "UNREGISTERED" } },
-          { success: false, error: { code: "messaging/registration-token-not-registered" } },
-          { success: false, error: { code: "messaging/internal-error" } },
-        ],
+      sendMulticast: async (message) => ({
+        responses: message.tokens.map((token) => {
+          if (token === "tok-valid") return { success: true };
+          if (token === "tok-unregistered") return { success: false, error: { code: "UNREGISTERED" } };
+          if (token === "tok-invalid") {
+            return { success: false, error: { code: "messaging/registration-token-not-registered" } };
+          }
+          return { success: false, error: { code: "messaging/internal-error" } };
+        }),
       }),
       pruneTokens: async (stale) => {
         pruned.push(...stale);
@@ -316,28 +322,35 @@ describe("Firestore-to-FCM silent push trigger", () => {
       data: { data: () => ({ creatorUid: "bob", recipientRecordName: "charlie", groupId: "g-ro" }) },
     });
 
-    assert.equal(sent.length, 3);
+    assert.equal(sent.length, 5);
     assert.deepEqual(sent[0].data, {
       type: "inbox_sync",
       groupId: "g-1",
       recordType: "Message",
       recordId: "m-1",
+      recipientUid: "alice",
     });
     assert.deepEqual(sent[0].android, { priority: "high", collapseKey: "inbox_sync", ttl: 86_400_000 });
-    // Group owner + accepted members (excluding sender bob) ALL receive the VideoEnvelope push!
-    assert.deepEqual(sent[1].tokens, ["tok-alice-good", "tok-alice-dead", "tok-charlie-id", "tok-owner-1"]);
+    // Each account receives a separately addressed VideoEnvelope push.
+    assert.deepEqual(sent[1].tokens, ["tok-alice-good", "tok-alice-dead"]);
     assert.deepEqual(sent[1].data, {
       type: "inbox_sync",
       groupId: "g-1",
       recordType: "VideoEnvelope",
       recordId: "video-" + "c".repeat(64),
+      recipientUid: "alice",
     });
     assert.deepEqual(sent[2].tokens, ["tok-charlie-id"]);
-    assert.deepEqual(sent[2].data, {
+    assert.equal(sent[2].data.recipientUid, "charlie");
+    assert.deepEqual(sent[3].tokens, ["tok-owner-1"]);
+    assert.equal(sent[3].data.recipientUid, "owner");
+    assert.deepEqual(sent[4].tokens, ["tok-charlie-id"]);
+    assert.deepEqual(sent[4].data, {
       type: "inbox_sync",
       groupId: "g-ro",
       recordType: "Message",
       recordId: "pub-1",
+      recipientUid: "charlie",
     });
     assert.deepEqual(deletedDevices, ["alice/dev-dead", "alice/dev-dead"]);
   });

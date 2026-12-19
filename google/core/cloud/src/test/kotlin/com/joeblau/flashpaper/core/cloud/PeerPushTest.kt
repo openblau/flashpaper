@@ -133,7 +133,7 @@ class PeerPushTest {
         val rows = listOf(member, other, other.copy(peer = "new", generation = now + 1),
             other.copy(group = java.util.UUID.randomUUID().toString()),
             other.copy(state = com.joeblau.flashpaper.core.model.PhoneMembership.State.INVITED))
-        assertEquals(listOf(other), f.forwardingTargets(member, rows))
+        assertEquals(listOf(other, other.copy(peer = "new", generation = now + 1)), f.forwardingTargets(member, rows))
         assertTrue(f.forwardingTargets(member.copy(owned = false), rows).isEmpty())
         assertTrue(f.matches(member, true))
         assertFalse(f.matches(member, false))
@@ -164,5 +164,26 @@ class PeerPushTest {
         assertTrue(runCatching { PeerChannel(makePair(64), a.publicKey).open(fixture, 1700000000) }.isFailure)
         assertTrue(runCatching { PeerChannel(a, a.publicKey) }.isFailure)
         assertTrue(runCatching { PeerChannel(a, ByteArray(32)) }.isFailure)
+    }
+
+    @Test fun migrationMergesConfirmedMembersAndToleratesFutureMembershipFields() {
+        val now = 1_700_000_000_000L
+        val member = PhoneMembership(
+            java.util.UUID.randomUUID().toString(), "Crew", b.publicKey.web64(), true, now, State.MEMBER,
+        )
+        val invited = member.copy(generation = now + 10_000L, state = State.INVITED)
+        assertEquals(member, mergeMigratedMembership(member, invited))
+        assertEquals(member, mergeMigratedMembership(invited, member))
+        assertEquals(
+            member.copy(state = State.CLOSED, generation = invited.generation),
+            mergeMigratedMembership(member, invited.copy(state = State.CLOSED)),
+        )
+        val deduplicated = deduplicatePeerDeliveryTargets(listOf(a to member, b to member, a to member.copy(peer = "other")))
+        assertEquals(2, deduplicated.size)
+        assertEquals(a, deduplicated.first().first)
+
+        val encoded = phoneMembershipJson.encodeToString(listOf(member))
+        val withFutureFields = encoded.substringBeforeLast("}") + ",\"futureField\":{\"enabled\":true}}]"
+        assertEquals(listOf(member), phoneMembershipJson.decodeFromString<List<PhoneMembership>>(withFutureFields))
     }
 }

@@ -27,7 +27,7 @@ interface CloudPushHost {
  */
 interface CloudPushSyncDelegate {
     fun isAppInForeground(): Boolean = false
-    fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult = PeerPushReceiveResult()
+    suspend fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult = PeerPushReceiveResult()
     suspend fun onPeerMediaBackgroundSyncRequested(
         peerId: String?,
         expectedMediaId: String?,
@@ -134,19 +134,24 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
         val data = message.data
         val delegate = CloudPushBridge.currentDelegate()
         if (data[KEY_TYPE] == "peer_sync_v1") {
-            // FCM already invokes onMessageReceived on a worker thread. Decrypt and post the
-            // stacked notification immediately before returning.
-            val outcome = runCatching { delegate?.onPeerPushReceived(data) }.getOrNull()
+            val startedAt = System.nanoTime()
+            val outcome = runBlocking(Dispatchers.IO) {
+                withTimeoutOrNull(IMMEDIATE_PEER_MEDIA_TIMEOUT_MS) {
+                    runCatching { delegate?.onPeerPushReceived(data) }.getOrNull()
+                }
+            }
             if (outcome != null && outcome.mediaPeerId != null && delegate != null && !delegate.isAppInForeground()) {
                 // Attempt a short immediate background download while the sender's phone is still awake;
                 // if transfer is still in flight or peer is waking, hand off to expedited WorkManager.
+                val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L
+                val remainingMs = (IMMEDIATE_PEER_MEDIA_TIMEOUT_MS - elapsedMs).coerceAtLeast(1L)
                 val downloaded = runBlocking(Dispatchers.IO) {
-                    withTimeoutOrNull(IMMEDIATE_PEER_MEDIA_TIMEOUT_MS) {
+                    withTimeoutOrNull(remainingMs) {
                         runCatching {
                             delegate.onPeerMediaBackgroundSyncRequested(
                                 peerId = outcome.mediaPeerId,
                                 expectedMediaId = outcome.mediaId,
-                                timeoutMs = IMMEDIATE_PEER_MEDIA_TIMEOUT_MS,
+                                timeoutMs = remainingMs,
                             )
                         }.getOrDefault(false)
                     } ?: false
@@ -230,6 +235,7 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
         const val KEY_RECORD_ID: String = "recordId"
         const val KEY_RECORD_TYPE: String = "recordType"
         const val KEY_SENDER_NAME: String = "senderName"
+        const val KEY_RECIPIENT_UID: String = "recipientUid"
         const val KEY_MEDIA_TYPE: String = "mediaType"
         const val KEY_INVITE_URL: String = "inviteUrl"
 
@@ -251,10 +257,14 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
             groupRepository: CloudGroupRepository,
             messageRepository: CloudMessageRepository,
             targetGroupId: String? = null,
+            targetAccountUid: String? = null,
         ): Result<List<com.joeblau.flashpaper.core.model.InboxTap>> = coroutineScope {
             val authState = authRepository.awaitSessionRestored()
             val uid = (authState as? AuthState.SignedIn)?.user?.uid
                 ?: return@coroutineScope Result.failure(CloudSyncError.AccountUnavailable())
+            if (!targetAccountUid.isNullOrBlank() && targetAccountUid != uid) {
+                return@coroutineScope Result.failure(CloudSyncError.AccountUnavailable())
+            }
 
             val cachedGroups = groupRepository.ensureCachedGroupsLoaded(uid)
             val missingTargetGroup = !targetGroupId.isNullOrBlank() &&
@@ -262,7 +272,10 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
                 cachedGroups.none { it.id == targetGroupId }
 
             if (cachedGroups.isEmpty() || missingTargetGroup) {
-                runCatching { groupRepository.fetchAllGroups() }
+                val refreshed = runCatching { groupRepository.fetchAllGroups().getOrThrow() }
+                if (refreshed.isFailure) {
+                    return@coroutineScope Result.failure(refreshed.exceptionOrNull() ?: CloudSyncError.NetworkError())
+                }
                 return@coroutineScope messageRepository.syncInbox(silent = true, triggeredByPush = true)
             }
 

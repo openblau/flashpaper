@@ -467,7 +467,9 @@ class CloudPkiRepository(
         }.getOrNull()?.takeIf { it.size == PublicKeyCryptography.KEY_SIZE_BYTES }
             ?: return listOf(current)
         val legacyPub = PublicKeyCryptography.deriveAgreementPublicKey(legacyPriv)
-        if (legacyPub.contentEquals(current.publicKey)) return listOf(current)
+        val uid = currentUidProvider() ?: return listOf(current)
+        val owned = secretKeyStore.readKey("legacyPairing.$uid")?.contentEquals(legacyPub) == true
+        if (!owned || legacyPub.contentEquals(current.publicKey)) return listOf(current)
         return listOf(current, AgreementKeyPair(legacyPriv, legacyPub))
     }
 
