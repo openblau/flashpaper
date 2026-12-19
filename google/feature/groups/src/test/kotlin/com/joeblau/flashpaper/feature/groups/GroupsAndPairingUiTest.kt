@@ -373,14 +373,14 @@ class GroupsAndPairingUiTest {
         )
         val vm = ContactSearchViewModel(
             userRepository = userRepo, groupRepository = groupRepo,
-            createInviteLink = { "https://flashpaper.app/invite/" + it.id },
+            createInviteLink = { "https://flashpaper.app/invite/group-" + it.id },
         )
         advanceUntilIdle()
 
         var invite: String? = null
         vm.prepareGroupInvite(group) { _, url -> invite = url }
         advanceUntilIdle()
-        assertEquals("https://flashpaper.app/invite/g1", invite)
+        assertEquals("https://flashpaper.app/invite/group-g1", invite)
 
         assertEquals(2, vm.uiState.value.filteredFriends.size)
         assertFalse(vm.uiState.value.isEmptyVisible)
