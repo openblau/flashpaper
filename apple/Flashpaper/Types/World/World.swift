@@ -66,8 +66,10 @@ nonisolated struct FriendContact: Hashable, Sendable {
 }
 
 nonisolated enum CameraGroupSnapshot {
-    static func combining(native: [CKRecord]?, joined: [CKRecord]) -> [CKRecord]? {
-        guard let native else { return nil }
+    // A nil iCloud snapshot during a load keeps the current list. Once a load
+    // finishes without one (offline, signed out), phone groups still appear.
+    static func combining(native: [CKRecord]?, joined: [CKRecord], loading: Bool = true) -> [CKRecord]? {
+        guard let native else { return loading || joined.isEmpty ? nil : joined }
         return native + joined
     }
 }
@@ -120,11 +122,19 @@ struct World {
     let groupPages = GroupPages()
 
     @MainActor var cameraGroupsByPage: AnyPublisher<(groups: [CKRecord]?, account: String?), Never> {
-        groupsByPage.combineLatest(PeerPush.shared.groupChanges.prepend(()))
+        cameraGroupsByPage(memberships: { PeerPush.shared.memberships() })
+    }
+
+    @MainActor func cameraGroupsByPage(memberships: @escaping () -> [PhoneMembership])
+        -> AnyPublisher<(groups: [CKRecord]?, account: String?), Never>
+    {
+        groupsByPage.combineLatest(PeerPush.shared.groupChanges.prepend(()), loadingInitialGroups.removeDuplicates())
             .receive(on: DispatchQueue.main)
-            .map { snapshot, _ in
-                let joined = PeerPush.shared.memberships().filter { !$0.owned && $0.state == .member }
-                let combined = CameraGroupSnapshot.combining(native: snapshot.groups, joined: joined.map { $0.displayRecord })
+            .map { snapshot, _, loading in
+                let joined = memberships().filter { !$0.owned && $0.state == .member }
+                let combined = CameraGroupSnapshot.combining(native: snapshot.groups,
+                                                             joined: joined.map { $0.displayRecord },
+                                                             loading: loading)
                 return (groups: combined, account: snapshot.account)
             }
             .eraseToAnyPublisher()

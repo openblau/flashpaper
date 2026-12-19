@@ -131,7 +131,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         do {
             try credentials.write([
                 String(url.absoluteString.prefix(321)),
-                Current.cloudKitUserSubject.value?.recordID.recordName ?? "",
+                Current.cloudKitUserSubject.value?.stableAccountIdentifier ?? "",
             ], for: Self.pendingLink)
             defaults.set(true, forKey: Self.pendingLink)
             return true
@@ -140,20 +140,25 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
     }
 
-    static func scopedPhoneLink(_ stored: [String]?, account: String) -> [String]? {
+    static func scopedPhoneLink(_ stored: [String]?, account: String, legacyAccount: String? = nil) -> [String]? {
         guard let text = stored?.first, !text.isEmpty else { return nil }
         let owner = stored?.count == 1 ? "" : stored?[1] ?? ""
-        guard owner.isEmpty || owner == account else { return nil }
+        guard owner.isEmpty || owner == account || owner == legacyAccount else { return nil }
         return [text, account]
+    }
+
+    // Links are scoped to the stable creator account so an alias update keeps them.
+    static func scopedPhoneLink(_ stored: [String]?, for profile: CKRecord) -> [String]? {
+        scopedPhoneLink(stored, account: profile.stableAccountIdentifier, legacyAccount: profile.recordID.recordName)
     }
 
     func showPhoneLink() {
         guard !presentingLink, window?.windowScene?.activationState == .foregroundActive,
-              let account = Current.cloudKitUserSubject.value?.recordID.recordName,
+              let profile = Current.cloudKitUserSubject.value,
               Current.cloudKitGroupsSubject.value != nil else { return }
         let stored = PeerCredentialStore.shared.read(Self.pendingLink)
             ?? UserDefaults.standard.string(forKey: Self.pendingLink).map { [$0] }
-        guard let scoped = Self.scopedPhoneLink(stored, account: account),
+        guard let scoped = Self.scopedPhoneLink(stored, for: profile),
               let text = scoped.first, var presenter = window?.rootViewController else { return }
         if scoped != stored, (try? PeerCredentialStore.shared.write(scoped, for: Self.pendingLink)) != nil,
            UserDefaults.standard.object(forKey: Self.pendingLink) is String {

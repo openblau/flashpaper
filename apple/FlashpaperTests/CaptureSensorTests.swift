@@ -151,6 +151,50 @@ struct CaptureSensorTests {
         #expect(defaults.object(forKey: "camera.onboarding.legacy-alias.\(GroupCapturePreferences.Setting.motion.rawValue)") == nil)
     }
 
+    @Test("Sensor settings and the camera read the stable account's choices across alias updates")
+    func sensorSettingsUseStableAccount() throws {
+        let suite = "Flashpaper.SensorTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let creator = CKRecord.ID(recordName: "_stable-\(UUID().uuidString)")
+        let profile = CKRecord(recordType: .userAlias, recordID: .init(recordName: "flashpaper-user-\(UUID().uuidString)"))
+        profile[UserAliasKey.creator] = CKRecord.Reference(recordID: creator, action: .none)
+        let aliasWeather = "camera.sharing.\(profile.recordID.recordName).\(GroupCapturePreferences.Setting.weather.rawValue)"
+        defaults.set(false, forKey: aliasWeather)
+        let camera = GroupCapturePreferences(defaults: defaults, account: profile.stableAccountIdentifier)
+        camera[sharing: .weather] = true
+
+        let prefs = SensorSettingsViewController.preferences(for: profile, defaults: defaults)
+        #expect(prefs.account == creator.recordName)
+        // A pause saved under the alias name keeps the sensor off for the camera.
+        #expect(!camera[sharing: .weather])
+        #expect(defaults.object(forKey: aliasWeather) == nil)
+
+        camera[sharing: .location] = true
+        let settings = SensorSettingsViewController(preferences: prefs, locationStatus: { .authorizedWhenInUse },
+                                                    requestLocation: { Issue.record("Unexpected system prompt") })
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = settings
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let cell = settings.tableView(settings.tableView, cellForRowAt: IndexPath(row: 2, section: 0))
+        let location = try #require(cell.accessoryView as? UISwitch)
+        #expect(location.accessibilityLabel == "Map Location" && location.isOn)
+        location.isOn = false
+        UIView.performWithoutAnimation { location.sendActions(for: .valueChanged) }
+        #expect(!camera[sharing: .location])
+
+        // Opting in again after a revoke reaches the camera.
+        settings.requestAccess(for: .location)
+        #expect(camera[sharing: .location])
+
+        let previousProfile = Current.cloudKitUserSubject.value
+        defer { Current.cloudKitUserSubject.send(previousProfile) }
+        Current.cloudKitUserSubject.send(profile)
+        #expect(SensorSettingsViewController().preferences.account == creator.recordName)
+    }
+
     @Test func onboardingDefaultsApplyToExistingAndNewGroupsAndRespectOptOuts() throws {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))

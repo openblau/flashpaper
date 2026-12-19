@@ -4,13 +4,15 @@
 import UIKit
 
 extension MenuViewController: UITableViewDelegate {
+    static let selectionActions: Set<MenuAction> = [.autoSave, .visualizer, .music, .sensors, .clearPendingMedia]
+
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
 
         guard menuSections.indices.contains(indexPath.section),
               menuSections[indexPath.section].menuItems.indices.contains(indexPath.row) else { return }
         let action = menuSections[indexPath.section].menuItems[indexPath.row].action
-        Haptics.play(indexPath.section == 2 ? .selection : .tap)
+        Haptics.play(Self.selectionActions.contains(action) ? .selection : .tap)
         switch action {
         case .profile:
             presentProfileEditor()

@@ -51,9 +51,14 @@ final class MenuViewController: UIViewController {
                     ]),
     ]
 
-    var menuSections: [SectionItem] { Self.sections }
+    var menuSections = MenuViewController.sections
+    // Tests replace the remote calls behind deferred presentations.
+    var weatherSourcesURL: () async -> URL? = { try? await WeatherService.shared.attribution.legalPageURL }
+    var flushServerMessages: (MessageFlushWindow) async throws -> MessageFlushReport = {
+        try await CKContainer.flashpaper.flushUndownloadedMessages(olderThan: $0)
+    }
 
-    static func indexPath(for action: MenuAction) -> IndexPath? {
+    static func indexPath(for action: MenuAction, in sections: [SectionItem] = sections) -> IndexPath? {
         for (section, item) in sections.enumerated() {
             if let row = item.menuItems.firstIndex(where: { $0.action == action }) {
                 return IndexPath(row: row, section: section)
@@ -66,6 +71,14 @@ final class MenuViewController: UIViewController {
         guard let path = indexPath(for: .clearPendingMedia) else { preconditionFailure("Missing clear-pending-media row") }
         return path
     }()
+
+    func menuIndexPath(for action: MenuAction) -> IndexPath? {
+        Self.indexPath(for: action, in: menuSections)
+    }
+
+    func reloadRows(for actions: [MenuAction], with animation: UITableView.RowAnimation = .none) {
+        tableView.reloadRows(at: actions.compactMap { menuIndexPath(for: $0) }, with: animation)
+    }
 
     lazy var tableView: UITableView = {
         let t = UITableView(frame: .zero, style: .insetGrouped)
@@ -102,24 +115,24 @@ final class MenuViewController: UIViewController {
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.tableView.reloadRows(at: [Self.clearPendingMediaPath], with: .none)
+                self?.reloadRows(for: [.clearPendingMedia])
             }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        let paths = [MenuAction.profile, .music, .autoFlushPolicy].compactMap { Self.indexPath(for: $0) }
-        tableView.reloadRows(at: paths, with: .none)
+        reloadRows(for: [.profile, .music, .autoFlushPolicy])
     }
 
     // MARK: - Actions
 
     func showWeatherSources() {
+        let sourceURL = weatherSourcesURL
         Task { [weak self] in
-            let source = try? await WeatherService.shared.attribution
+            let source = await sourceURL()
             guard let self, canPresentGroupShare else { return }
             if let source {
-                present(SFSafariViewController(url: source.legalPageURL), animated: true)
+                present(SFSafariViewController(url: source), animated: true)
             } else {
                 let alert = UIAlertController(title: "Apple Weather", message: "Data sources are unavailable. Try again later.",
                                               preferredStyle: .alert)
@@ -223,7 +236,7 @@ final class MenuViewController: UIViewController {
     func presentProfileEditor() {
         guard let profile = Current.cloudKitUserSubject.value else { return }
         let editor = ProfileSetupViewController(profile: profile, mode: .edit) { [weak self] in
-            self?.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)
+            self?.reloadRows(for: [.profile], with: .automatic)
         }
         present(editor, animated: true)
     }
@@ -295,9 +308,7 @@ final class MenuViewController: UIViewController {
                 Haptics.play(.selection)
                 AutoFlushPolicy.setCurrent(policy)
                 UserDefaults.standard.removeObject(forKey: Constant.lastAutoFlushDate)
-                if let path = Self.indexPath(for: .autoFlushPolicy) {
-                    self?.tableView.reloadRows(at: [path], with: .automatic)
-                }
+                self?.reloadRows(for: [.autoFlushPolicy], with: .automatic)
                 if policy != .off {
                     Task {
                         await CKContainer.flashpaper.autoFlushExpiredMessagesIfEnabled()
@@ -317,19 +328,20 @@ final class MenuViewController: UIViewController {
         present(sheet, animated: true)
     }
 
-    private func performServerMessageFlush(olderThan window: MessageFlushWindow) {
+    func performServerMessageFlush(olderThan window: MessageFlushWindow) {
         isFlushingMessages = true
-        tableView.reloadRows(at: [IndexPath(row: 0, section: 4)], with: .none)
+        reloadRows(for: [.flushMessages])
 
+        let flush = flushServerMessages
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 self.isFlushingMessages = false
-                self.tableView.reloadRows(at: [IndexPath(row: 0, section: 4)], with: .none)
+                self.reloadRows(for: [.flushMessages])
             }
 
             do {
-                let report = try await CKContainer.flashpaper.flushUndownloadedMessages(olderThan: window)
+                let report = try await flush(window)
                 Haptics.confirm(report.failedCount == 0)
 
                 let message: String
@@ -394,7 +406,7 @@ extension MenuViewController: PHPickerViewControllerDelegate {
                 let saved = await CKContainer.flashpaper.updateUser(avatarData: data)
                 Haptics.confirm(saved)
                 if saved {
-                    self?.tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .automatic)
+                    self?.reloadRows(for: [.profile], with: .automatic)
                 }
             }
         }

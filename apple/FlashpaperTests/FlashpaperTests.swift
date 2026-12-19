@@ -2361,6 +2361,73 @@ struct CloudKitBootstrapAndOnboardingTests {
         #expect(retriedDismissal)
     }
 
+    @Test("Root navigation settles on the latest account when requests interrupt presentations and dismissals")
+    @MainActor
+    func rootNavigationAcrossTransitions() async throws {
+        final class Screen: UIViewController {
+            let destination: RootDestination
+            init(_ destination: RootDestination) {
+                self.destination = destination
+                super.init(nibName: nil, bundle: nil)
+            }
+
+            @available(*, unavailable)
+            required init?(coder _: NSCoder) { nil }
+        }
+        let root = RootViewController()
+        root.makeRootController = { Screen($0) }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = root
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func shown() -> RootDestination? { (root.presentedViewController as? Screen)?.destination }
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        func settle() async throws {
+            try await waitUntil {
+                !root.isSettlingRoot && root.presentedViewController?.isBeingPresented != true &&
+                    root.presentedViewController?.isBeingDismissed != true
+            }
+        }
+
+        root.requestRoot(.loggedIn(account: "account-a"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-a"))
+
+        // The signed-out screen animates in. A sign-in during that animation must wait for it.
+        root.requestRoot(.loggedOut)
+        try await waitUntil { shown() == .loggedOut && root.presentedViewController?.isBeingPresented == true }
+        #expect(shown() == .loggedOut && root.presentedViewController?.isBeingPresented == true)
+        root.requestRoot(.loggedIn(account: "account-a"))
+        root.requestRoot(.loggedIn(account: "account-b"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-b"))
+
+        // The signed-in screen is presenting its own sheet.
+        let signedIn = try #require(root.presentedViewController)
+        signedIn.present(UIViewController(), animated: true)
+        root.requestRoot(.loggedIn(account: "account-c"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-c"))
+        #expect(root.presentedViewController?.presentedViewController == nil)
+
+        // Another dismissal of the signed-in screen is already running.
+        let leaving = try #require(root.presentedViewController)
+        leaving.dismiss(animated: true)
+        root.requestRoot(.loggedIn(account: "account-d"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-d"))
+
+        let current = root.presentedViewController
+        root.requestRoot(.loggedIn(account: "account-d"))
+        #expect(root.presentedViewController === current && !root.isSettlingRoot)
+    }
+
     @Test("Profile aliases resolve to a stable creator account")
     func stableAccountIdentity() throws {
         let creator = CKRecord.ID(recordName: "_stable-user")
