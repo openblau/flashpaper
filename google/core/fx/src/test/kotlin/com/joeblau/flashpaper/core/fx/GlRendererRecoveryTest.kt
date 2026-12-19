@@ -1,12 +1,16 @@
 package com.joeblau.flashpaper.core.fx
 
+import android.app.Activity
 import android.graphics.Bitmap
 import android.opengl.GLES30
+import android.widget.FrameLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
@@ -140,6 +144,44 @@ class GlRendererRecoveryTest {
         assertTrue(detached)
     }
 
+    @Test
+    fun surfaceViewDetachReleasesRendererOnItsGlThreadBeforeExitingIt() {
+        // Drives the real FlashpaperGlSurfaceView.onDetachedFromWindow override (not only the
+        // helper): removing the view must delete the renderer's GL objects on the view's own
+        // GL thread, and finish doing so before the super call exits that thread.
+        val api = FakeTextureApi()
+        val renderer = FlashpaperGlRenderer(
+            paperBitmap = null,
+            fireBitmap = bitmap(),
+            cardSeed = 42f,
+            onFirstFrameRendered = null,
+            onGlFailure = null,
+            textureApi = api,
+            programLinker = linkerReturningValidPrograms(),
+        )
+        renderer.onSurfaceCreated(null, null)
+        assertTrue(api.deleted.isEmpty())
+
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val container = FrameLayout(activity)
+        activity.setContentView(container)
+        val view = FlashpaperGlSurfaceView(
+            context = activity,
+            burnRenderer = renderer,
+            maxDrawableEdgePx = BurnChoreography.CARD_MAX_DRAWABLE_EDGE_PX,
+        )
+        container.addView(view)
+        assertTrue(view.isAttachedToWindow)
+
+        container.removeView(view)
+
+        assertEquals("fire texture released by the detach itself", listOf(1), api.deleted)
+        val releaseThread = api.deleteThreads.single()
+        assertNotSame("release must run on the GL thread", Thread.currentThread(), releaseThread)
+        assertTrue(releaseThread.name, releaseThread.name.startsWith("GLThread"))
+        assertFalse("super.onDetachedFromWindow exits the GL thread after release", releaseThread.isAlive)
+    }
+
     // -------------------------------------------------------------------------
     // Fakes
     // -------------------------------------------------------------------------
@@ -157,7 +199,8 @@ class GlRendererRecoveryTest {
     ) : GlTextureApi {
         private var nextId = 1
         val pendingErrors = ArrayDeque<Int>()
-        val deleted = mutableListOf<Int>()
+        val deleted = CopyOnWriteArrayList<Int>()
+        val deleteThreads = CopyOnWriteArrayList<Thread>()
 
         override fun genTexture(): Int = nextId++
         override fun bindTexture(textureId: Int) = Unit
@@ -169,6 +212,7 @@ class GlRendererRecoveryTest {
         }
         override fun getError(): Int = pendingErrors.removeFirstOrNull() ?: GLES30.GL_NO_ERROR
         override fun deleteTexture(textureId: Int) {
+            deleteThreads += Thread.currentThread()
             deleted += textureId
         }
     }
