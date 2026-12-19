@@ -66,11 +66,13 @@ import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.PkiRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Pure validation helper enforcing exact case-sensitive parity with
@@ -171,10 +173,17 @@ class ResetKeysController(
         }
 
         return try {
-            onBeforeReset?.invoke()
-            val result = pkiRepository.resetKeys()
+            val (result, updatedBytes) = withContext(NonCancellable) {
+                onBeforeReset?.invoke()
+                val resetResult = pkiRepository.resetKeys()
+                val byteCount = if (resetResult.isSuccess) {
+                    runCatching { pkiRepository.keyByteCount() }.getOrNull()
+                } else {
+                    null
+                }
+                resetResult to byteCount
+            }
             if (result.isSuccess) {
-                val updatedBytes = runCatching { pkiRepository.keyByteCount() }.getOrNull()
                 haptics?.play(HapticCue.SUCCESS)
                 _uiState.update { current ->
                     current.copy(

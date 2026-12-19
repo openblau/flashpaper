@@ -72,17 +72,18 @@ class FlashpaperCloudContainer(
         isAppInForeground = isAppInForeground,
     )
 
-    val preferencesRepository: DataStoreAppPreferencesRepository = DataStoreAppPreferencesRepository(
-        dataStore = dataStore,
-        sensorPreferencesStore = sensorPreferencesStore,
-        scope = scope,
-    )
-
     val authRepository: GoogleAuthRepository = GoogleAuthRepository(
         dataStore = dataStore,
         context = appContext,
         scope = scope,
         httpClientProvider = { cloudHttpClient },
+    )
+
+    val preferencesRepository: DataStoreAppPreferencesRepository = DataStoreAppPreferencesRepository(
+        dataStore = dataStore,
+        sensorPreferencesStore = sensorPreferencesStore,
+        scope = scope,
+        authState = authRepository.authState,
     )
 
     private var peerPushRef: PeerPush? = null

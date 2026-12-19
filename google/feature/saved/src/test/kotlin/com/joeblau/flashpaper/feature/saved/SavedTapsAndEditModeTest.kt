@@ -647,6 +647,28 @@ class SavedTapsAndEditModeTest {
         assertTrue(videoSrc.exists())
     }
 
+    @Test
+    fun exportSnapshotSurvivesSavedTapEvictionBeforeStreaming() {
+        val root = tempFolder.newFolder("export_snapshot")
+        val source = File(root, "0001-saved.mp4").apply {
+            writeBytes(ByteArray(8192) { (it % 253).toByte() })
+        }
+        val expected = source.readBytes()
+        val snapshot = SavedTapExportSnapshots.create(
+            source = source,
+            tempDirectory = File(tempFolder.root, "snapshot_cache"),
+        )
+
+        try {
+            assertNotEquals(source.absolutePath, snapshot.absolutePath)
+            assertTrue(source.delete())
+            assertFalse(source.exists())
+            assertArrayEquals(expected, snapshot.readBytes())
+        } finally {
+            snapshot.delete()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // 5. Media Classification, Accessibility & Formatting Helpers
     // -------------------------------------------------------------------------

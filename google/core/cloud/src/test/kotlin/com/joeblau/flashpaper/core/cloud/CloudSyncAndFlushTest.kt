@@ -13,6 +13,7 @@ import com.joeblau.flashpaper.core.model.CaptureActivity
 import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.GlobalSensorPauses
 import com.joeblau.flashpaper.core.model.GroupIconMark
 import com.joeblau.flashpaper.core.model.GroupIconSpec
@@ -33,6 +34,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1090,6 +1093,112 @@ class CloudSyncAndFlushTest {
             assertEquals(0, manualDeleted)
             assertEquals(setOf("movie-old-protected"), msgBackend.allMessageIds())
             assertEquals(setOf("video-old-protected"), msgBackend.allVideoEnvelopeIds())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun personalPreferencesRestoreOnlyTheActiveAccount() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val authState = MutableStateFlow<AuthState>(AuthState.SignedOut)
+            val prefs = DataStoreAppPreferencesRepository(
+                dataStore = createDataStore(scope),
+                scope = scope,
+                authState = authState,
+            )
+            val alice = FlashUser(uid = "alice", displayName = "Alice")
+            val bob = FlashUser(uid = "bob", displayName = "Bob")
+
+            authState.value = AuthState.SignedIn(alice, needsProfileSetup = false)
+            yield()
+            prefs.setAutoSave(true)
+            prefs.setMusicProvider(MusicProviderType.SPOTIFY)
+            prefs.updateGlobalSensorPauses {
+                GlobalSensorPauses(weatherPaused = true, hasWeatherConsent = true)
+            }
+
+            authState.value = AuthState.SignedOut
+            yield()
+            assertFalse(prefs.autoSaveEnabled.value)
+            assertEquals(MusicProviderType.AUTOMATIC, prefs.musicProvider.value)
+            assertFalse(prefs.globalSensorPauses.value.weatherPaused)
+
+            authState.value = AuthState.SignedIn(bob, needsProfileSetup = false)
+            yield()
+            assertFalse(prefs.autoSaveEnabled.value)
+            prefs.setVisualizerEnabled(true)
+            prefs.setMusicProvider(MusicProviderType.YOUTUBE_MUSIC)
+            prefs.updateGlobalSensorPauses { GlobalSensorPauses(motionPaused = true) }
+
+            authState.value = AuthState.SignedIn(alice, needsProfileSetup = false)
+            yield()
+            assertTrue(prefs.autoSaveEnabled.value)
+            assertFalse(prefs.visualizerEnabled.value)
+            assertEquals(MusicProviderType.SPOTIFY, prefs.musicProvider.value)
+            assertTrue(prefs.globalSensorPauses.value.weatherPaused)
+            assertFalse(prefs.globalSensorPauses.value.motionPaused)
+
+            authState.value = AuthState.SignedIn(bob, needsProfileSetup = false)
+            yield()
+            assertFalse(prefs.autoSaveEnabled.value)
+            assertTrue(prefs.visualizerEnabled.value)
+            assertEquals(MusicProviderType.YOUTUBE_MUSIC, prefs.musicProvider.value)
+            assertTrue(prefs.globalSensorPauses.value.motionPaused)
+            assertFalse(prefs.globalSensorPauses.value.weatherPaused)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun autoFlushPolicyIsScopedToEachAccount() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val auth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            val policyDataStore = createDataStore(scope)
+            val repo = CloudMessageRepository(
+                dataStore = policyDataStore,
+                rootDir = tempFolder.newFolder("account-flush-policy"),
+                authRepository = auth,
+                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { auth.currentUidOrNull().orEmpty() }),
+                groupsProvider = { emptyList() },
+                remoteBackendOverride = InMemoryMessageStoreBackend(),
+                scope = scope,
+            )
+
+            auth.signInWithGoogle("synthetic-a", "Alice", "alice@example.com", null).getOrThrow()
+            yield()
+            repo.setAutoFlushPolicy(AutoFlushPolicy.ONE_YEAR)
+            assertEquals(AutoFlushPolicy.ONE_YEAR, repo.autoFlushPolicy.value)
+
+            auth.signOut()
+            yield()
+            assertEquals(AutoFlushPolicy.OFF, repo.autoFlushPolicy.value)
+
+            auth.signInWithGoogle("synthetic-b", "Bob", "bob@example.com", null).getOrThrow()
+            yield()
+            assertEquals(AutoFlushPolicy.OFF, repo.autoFlushPolicy.value)
+            repo.setAutoFlushPolicy(AutoFlushPolicy.ONE_MONTH)
+
+            auth.signOut()
+            val restoredUser = auth.signInWithGoogle("synthetic-a", "Alice", "alice@example.com", null).getOrThrow()
+            assertEquals("local-alice_example.com", restoredUser.uid)
+            val storedPreferences = policyDataStore.data.first()
+            assertEquals(
+                storedPreferences.asMap().toString(),
+                "oneYear",
+                storedPreferences[
+                    androidx.datastore.preferences.core.stringPreferencesKey(
+                        "auto_flush_server_messages_policy.local-alice_example.com",
+                    ),
+                ],
+            )
+            val restoredPolicy = withTimeout(5_000L) {
+                repo.autoFlushPolicy.first { it == AutoFlushPolicy.ONE_YEAR }
+            }
+            assertEquals(AutoFlushPolicy.ONE_YEAR, restoredPolicy)
         } finally {
             scope.cancel()
         }

@@ -149,16 +149,16 @@ class PlaybackSessionQueue {
     }
 
     fun advance(fileExists: (String) -> Boolean = { true }): InboxTap? {
-        if (isReturningToCamera) return null
-        val next = previewTap ?: return null
-        activeTap = next
+        val next = promotePreviewToActive(fileExists) ?: return null
         previewTap = takeNext(fileExists)
         return next
     }
 
-    internal fun promotePreviewToActive(): InboxTap? {
+    internal fun promotePreviewToActive(
+        fileExists: (String) -> Boolean = { true },
+    ): InboxTap? {
         if (isReturningToCamera) return null
-        val next = previewTap ?: return null
+        val next = previewTap?.takeIf { fileExists(it.filePath) } ?: takeNext(fileExists)
         activeTap = next
         previewTap = null
         return next
@@ -425,7 +425,7 @@ class PlaybackViewModel(
         previewHydrationJob?.cancel()
         previewHydrationJob = null
 
-        val nextTap = sessionQueue.promotePreviewToActive()
+        val nextTap = sessionQueue.promotePreviewToActive(fileExistsChecker)
         if (nextTap == null) {
             weatherLookupJob?.cancel()
             weatherLookupJob = null

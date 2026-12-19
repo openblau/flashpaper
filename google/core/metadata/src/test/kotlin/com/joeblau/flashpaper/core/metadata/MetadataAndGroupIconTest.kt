@@ -291,6 +291,8 @@ class MetadataAndGroupIconTest {
         }
         assertNull(FlashpaperMetadataCodec.parseIso6709Location(""))
         assertNull(FlashpaperMetadataCodec.parseIso6709Location("invalid"))
+        assertNull(FlashpaperMetadataCodec.parseIso6709Location("+37.77490-122.41940+015.50"))
+        assertNull(FlashpaperMetadataCodec.parseIso6709Location("+37.77490-122.41940+015.50/trailing"))
     }
 
     // =========================================================================
@@ -649,6 +651,45 @@ class MetadataAndGroupIconTest {
         assertEquals(-106.8175, parsedAppleMov.longitude!!, 0.0001)
         assertEquals("spotify:track:7xGfFoTpQ2E7fRF5lN10tr", parsedAppleMov.musicUrl)
         assertEquals(MusicProviderType.SPOTIFY, parsedAppleMov.musicProvider)
+    }
+
+    @Test
+    fun photoMetadataRejectsQuotedNumericRepresentations() {
+        val jpegFile = tempFolder.newFile("quoted_numbers.jpg")
+        jpegFile.writeBytes(createMinimalJpeg())
+        val rawJson = """{"author":"Valid Name","timestamp":"1797085413.25","capturedAtEpochMs":"1797085413250","weatherLatitudeCell":"37.8","weatherLongitudeCell":"-122.4","weatherArea":42}"""
+        val encoded = Base64.getEncoder().encodeToString(rawJson.toByteArray(StandardCharsets.UTF_8))
+        ExifInterface(jpegFile).apply {
+            setAttribute(ExifInterface.TAG_USER_COMMENT, encoded)
+            saveAttributes()
+        }
+
+        val parsed = FlashpaperMetadataCodec.readPhotoMetadata(jpegFile)
+
+        assertEquals("Valid Name", parsed.senderName)
+        assertNull(parsed.weatherArea)
+        assertTrue(parsed.capturedAtEpochMs != 1_797_085_413_250L)
+    }
+
+    @Test
+    fun movieMetadataTraversalStopsAtSharedBoxBudget() {
+        val bytes = ByteArrayOutputStream()
+        repeat(FlashpaperMetadataCodec.MAX_SCANNED_BOXES_PER_READ) {
+            bytes.write(buildIsoBox("free", ByteArray(0)))
+        }
+        bytes.write(
+            FlashpaperMetadataCodec.buildFlashpaperUuidBox(
+                PlaybackMetadata(senderName = "Beyond budget", capturedAtEpochMs = 1_700_000_000_000L),
+            ),
+        )
+
+        val parsed = FlashpaperMetadataCodec.readVideoMetadata(
+            bytes.toByteArray(),
+            fallbackCapturedAtEpochMs = 123_456L,
+        )
+
+        assertNull(parsed.senderName)
+        assertEquals(123_456L, parsed.capturedAtEpochMs)
     }
 
     // =========================================================================

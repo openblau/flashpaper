@@ -443,12 +443,13 @@ class AndroidHapticsEngine internal constructor(
         scope: CoroutineScope? = null,
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
         initiallyEnabled: Boolean = true,
+        initiallyForegroundActive: Boolean = false,
     ) : this(
         actuator = AndroidVibratorActuator(context.applicationContext ?: context),
         externalScope = scope,
         dispatcher = dispatcher,
         initiallyEnabled = initiallyEnabled,
-        initiallyForegroundActive = true,
+        initiallyForegroundActive = initiallyForegroundActive,
     )
 
     private val _enabled = MutableStateFlow(initiallyEnabled)

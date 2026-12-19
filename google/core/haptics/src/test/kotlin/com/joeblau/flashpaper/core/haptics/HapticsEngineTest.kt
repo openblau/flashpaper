@@ -277,6 +277,25 @@ class HapticsEngineTest {
     }
 
     @Test
+    fun androidHapticsEngineCanStartSuppressedForBackgroundProcess() = runTest {
+        val actuator = FakeHapticActuator()
+        val engine = AndroidHapticsEngine(
+            actuator = actuator,
+            externalScope = this,
+            dispatcher = StandardTestDispatcher(testScheduler),
+            initiallyForegroundActive = false,
+        )
+
+        engine.play(HapticCue.TAP)
+        assertFalse(engine.isForegroundActive.value)
+        assertTrue(actuator.playedPatterns.isEmpty())
+
+        engine.setForegroundActive(true)
+        engine.play(HapticCue.TAP)
+        assertEquals(listOf(HapticCue.TAP), actuator.playedPatterns.map { it.cue })
+    }
+
+    @Test
     fun androidHapticsEnginePlaysFullBurnSequenceAtExactScheduledTimestamps() = runTest {
         val actuator = FakeHapticActuator(currentTimeProvider = { testScheduler.currentTime })
         val engine = AndroidHapticsEngine(

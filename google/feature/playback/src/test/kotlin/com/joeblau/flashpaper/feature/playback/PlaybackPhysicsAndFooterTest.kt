@@ -634,6 +634,23 @@ class PlaybackPhysicsAndFooterTest {
         assertNull(queue.advance())
     }
 
+    @Test
+    fun `session queue verifies preview media before promotion and skips evicted cards`() {
+        val queue = PlaybackSessionQueue()
+        queue.enqueue(listOf(sampleTap("t3"), sampleTap("t2"), sampleTap("t1")))
+        assertEquals("t1", queue.activeTap?.id)
+        assertEquals("t2", queue.previewTap?.id)
+
+        val promoted = queue.promotePreviewToActive { path -> !path.contains("t2") }
+
+        assertEquals("t3", promoted?.id)
+        assertEquals("t3", queue.activeTap?.id)
+        assertNull(queue.previewTap)
+
+        assertNull(queue.promotePreviewToActive { false })
+        assertNull(queue.activeTap)
+    }
+
     // -------------------------------------------------------------------------
     // 8. PlaybackViewModel End-to-End Ephemeral Consumption, Heart, Export & Weather
     // -------------------------------------------------------------------------

@@ -79,8 +79,20 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.roundToInt
+
+internal fun cameraOutboxFileName(
+    prefix: String,
+    extension: String,
+    epochMs: Long,
+    uniqueId: String = UUID.randomUUID().toString(),
+): String {
+    val seconds = epochMs.coerceAtLeast(0L).toDouble() / 1000.0
+    val timestamp = String.format(Locale.US, "%017.6f", seconds)
+    return "$timestamp-${prefix}_$uniqueId.$extension"
+}
 
 // -----------------------------------------------------------------------------
 // 3-Second Cancel Send State Machine (1:1 Apple CameraViewController.swift)
@@ -1889,7 +1901,7 @@ class CameraViewModel(
                 SensorSetting.LOCK -> current
             }
         }
-        sensorPreferencesStore?.setGlobalSharing(setting, enabled = true)
+        sensorPreferencesStore?.setGlobalSharing(setting, enabled = true, accountUid = accountUid)
         val updatedPauses = appPreferencesRepository.globalSensorPauses.value
         localSensorPrefs = localSensorPrefs
             .copy(
@@ -2091,7 +2103,7 @@ class CameraViewModel(
     }
 
     private fun buildOutboxFile(prefix: String, extension: String): File =
-        File(tempDirectory, "${prefix}_${UUID.randomUUID()}.$extension")
+        File(tempDirectory, cameraOutboxFileName(prefix, extension, epochClockMs()))
 
     private fun ensureOutboxDirectorySync() {
         if (outboxDirectoryReady) return
