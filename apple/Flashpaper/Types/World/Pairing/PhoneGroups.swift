@@ -43,16 +43,27 @@ nonisolated struct FlashPreview: Equatable, Sendable {
     let video: Bool
 
     init(sender: String?, type: UInt8) {
-        let filtered = (sender ?? "").unicodeScalars.filter {
+        self.sender = Self.truncated(ProfileName.sender(Self.filtered(sender)) ?? "")
+        video = type == 3 || type == 4
+    }
+
+    static func groupTitle(_ title: String?) -> String {
+        let filtered = filtered(title)
+        return truncated(filtered == "-" || filtered == "Flashpaper" ? "" : filtered)
+    }
+
+    private static func filtered(_ name: String?) -> String {
+        let filtered = (name ?? "").unicodeScalars.filter {
             !CharacterSet.controlCharacters.contains($0) && !(0x202a...0x202e).contains($0.value)
                 && !(0x2066...0x2069).contains($0.value)
         }
-        var name = String(filtered).trimmingCharacters(in: .whitespacesAndNewlines)
-        if name == "-" || name == "Flashpaper" { name = "" }
+        return String(filtered).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func truncated(_ name: String) -> String {
         var prefix = name.utf8.prefix(109)
         while String(bytes: prefix, encoding: .utf8) == nil { prefix = prefix.dropLast() }
-        self.sender = String(decoding: prefix, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        video = type == 3 || type == 4
+        return String(decoding: prefix, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var encoded: String { (video ? "V" : "P") + sender }

@@ -227,7 +227,8 @@ final class PeerPush: NSObject, MessagingDelegate {
     func legacyIdentity() -> Curve25519.KeyAgreement.PrivateKey? {
         guard Current.cloudKitUserSubject.value != nil else { return nil }
         let rotatedAt = defaults.double(forKey: Constant.legacyEncryptionKeyRotatedAt)
-        if rotatedAt > 0, Date().timeIntervalSince1970 - rotatedAt >= CKContainer.legacyKeyMaxGraceSeconds {
+        if rotatedAt > 0,
+           WallClock.elapsed(since: rotatedAt, now: Date().timeIntervalSince1970) >= CKContainer.legacyKeyMaxGraceSeconds {
             return nil
         }
         guard let legacy: Curve25519.KeyAgreement.PrivateKey = try? GenericPasswordStore().readKey(account: Constant.legacyPrivateEncryptionKey) else {
@@ -547,7 +548,7 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     private func registerChannel(_ channel: PeerChannel, token: String) async throws {
         let keyStamp = stamp(token, channel)
-        guard defaults.double(forKey: keyStamp) < Date().timeIntervalSince1970 - 86400 else { return }
+        guard WallClock.isDue(defaults.double(forKey: keyStamp), now: Date().timeIntervalSince1970, interval: 86400) else { return }
         try await post(["action": "register", "token": token, "route": channel.incoming, "owner": channel.owner])
         defaults.set(Date().timeIntervalSince1970, forKey: keyStamp)
         log.info("Peer push route registered")
@@ -580,7 +581,7 @@ final class PeerPush: NSObject, MessagingDelegate {
                         try await registerChannel(nextChannel, token: token)
                         let sentKey = "peer.rotate.sent." + peer.pushBase64
                         let now = Date().timeIntervalSince1970
-                        if defaults.double(forKey: sentKey) < now - 21_600 {
+                        if WallClock.isDue(defaults.double(forKey: sentKey), now: now, interval: 21_600) {
                             let packet = try PeerKeyRotate.create(oldKey: legacy, newKey: current, peer: peer)
                             let box = try oldChannel.sealBytes(packet)
                             try await postSilent(route: oldChannel.destination, box: box)

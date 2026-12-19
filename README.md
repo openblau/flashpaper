@@ -82,7 +82,7 @@ For device builds, enable WeatherKit in both [App Services and Capabilities](htt
 
 ## Group video delivery
 
-A writable group uses one encrypted video when every recipient advertises version 1 of the envelope format. The sender takes a snapshot of accepted members, excludes itself, and requires one usable public key per recipient. Photos, read-only groups, and groups with older clients use individually encrypted messages.
+A writable group uses one encrypted video when every recipient can post a receipt and advertises version 1 of the envelope format. The sender takes a snapshot of accepted members, excludes itself, and requires one usable public key per recipient. Photos, groups with restricted write access, and groups with older clients use individually encrypted messages.
 
 The video record includes a signed manifest with the ciphertext digest and a separately wrapped content key for each member. Each packet also contains a random receipt ID. Only its hash appears in the manifest. The video record name commits to the entire manifest, so a shorter recipient list cannot authorize cleanup of the original record.
 

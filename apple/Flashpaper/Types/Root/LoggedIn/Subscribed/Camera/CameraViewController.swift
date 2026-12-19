@@ -651,7 +651,10 @@ final class CameraViewController: UIViewController {
         switch await CKContainer.flashpaper.sendMessages(batch) {
         case let .sent(count, _):
             guard count > 0 else { return }
-            Haptics.play(count == batch.records.count + (batch.phonePayload?.targets.count ?? 0) ? .success : .warning)
+            Haptics.play(.success)
+        case let .partial(deliveredCount, expectedCount, _, message):
+            Haptics.play(.warning)
+            showSendError("Delivered to \(deliveredCount) of \(expectedCount) recipients. \(message)", feedback: .warning)
         case let .failed(message):
             showSendError("Upload failed: \(message)")
         }

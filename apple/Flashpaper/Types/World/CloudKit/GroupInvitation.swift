@@ -54,12 +54,21 @@ actor GroupInvitationInbox {
 
     private init() {}
 
-    private func restoreIfNeeded() {
-        guard !restored else { return }
-        restored = true
-        if let data = try? Data(contentsOf: file),
-           let shares = try? NSKeyedUnarchiver.unarchivedArrayOfObjects(ofClass: CKShare.Metadata.self, from: data) {
-            pending = shares.filter { $0.containerIdentifier == CKContainer.flashpaperContainerIdentifier }
+    private func restoreIfNeeded() -> Bool {
+        guard !restored else { return true }
+        do {
+            if FileManager.default.fileExists(atPath: file.path) {
+                let data = try Data(contentsOf: file)
+                guard let shares = try NSKeyedUnarchiver.unarchivedArrayOfObjects(ofClass: CKShare.Metadata.self, from: data) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                pending = shares.filter { $0.containerIdentifier == CKContainer.flashpaperContainerIdentifier }
+            }
+            restored = true
+            return true
+        } catch {
+            AppLogger.cloudKit.notice("Pending group invitations are still protected")
+            return false
         }
     }
 
@@ -73,16 +82,17 @@ actor GroupInvitationInbox {
     }
 
     private func process(receiving metadata: CKShare.Metadata? = nil) async {
-        restoreIfNeeded()
+        guard restoreIfNeeded() else { return }
         if let metadata, !pending.contains(where: { $0.share.recordID == metadata.share.recordID }) {
             pending.append(metadata)
-            persist()
         }
+        _ = persist()
         guard !pending.isEmpty, !processing else { return }
         processing = true
         defer { processing = false }
         var attempted = Set<CKRecord.ID>()
         while let metadata = pending.first(where: { !attempted.contains($0.share.recordID) }) {
+            guard persist() else { return }
             guard await MainActor.run(body: { Current.cloudKitUserSubject.value != nil }) else { return }
             let id = metadata.share.recordID
             attempted.insert(id)
@@ -97,26 +107,37 @@ actor GroupInvitationInbox {
                 await MainActor.run { Self.errorMessage.send("Couldn’t join the group. Ask for a new invite.") }
             }
             pending.removeAll { $0.share.recordID == id }
-            persist()
+            _ = persist()
         }
     }
 
     static func shouldRetry(_ error: Error) -> Bool {
-        guard let error = error as? CKError else { return false }
-        switch error.code {
-        case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited,
-             .zoneBusy, .notAuthenticated, .accountTemporarilyUnavailable, .operationCancelled:
-            return true
-        default:
-            return false
+        if let error = error as? CKError {
+            switch error.code {
+            case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited,
+                 .zoneBusy, .notAuthenticated, .accountTemporarilyUnavailable, .operationCancelled:
+                return true
+            case .partialFailure:
+                guard let partials = error.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: Error], !partials.isEmpty else { return false }
+                return partials.values.allSatisfy { shouldRetry($0) }
+            default:
+                break
+            }
         }
+        if let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? Error {
+            return shouldRetry(underlying)
+        }
+        return false
     }
 
-    private func persist() {
+    @discardableResult
+    private func persist() -> Bool {
         do {
             if pending.isEmpty {
-                try FileManager.default.removeItem(at: file)
-                return
+                if FileManager.default.fileExists(atPath: file.path) {
+                    try FileManager.default.removeItem(at: file)
+                }
+                return true
             }
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try NSKeyedArchiver.archivedData(withRootObject: pending, requiringSecureCoding: true)
@@ -125,8 +146,10 @@ actor GroupInvitationInbox {
             var flags = URLResourceValues()
             flags.isExcludedFromBackup = true
             try localFile.setResourceValues(flags)
+            return true
         } catch {
             AppLogger.cloudKit.error("Could not update pending group invitations")
+            return false
         }
     }
 }

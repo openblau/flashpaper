@@ -644,6 +644,11 @@ struct ProximityPairingTests {
         #expect(PhoneProfile(payload: Data([110]), sent: now) == nil)
         #expect(PhoneProfile(payload: Data([1, 0xff]), sent: now) == nil)
         #expect(PhoneProfile(name: "Flashpaper User", jpeg: Data([1, 2, 3])).jpeg == nil)
+        for placeholder in ["Flashpaper User", "flashpaper", "Flashpaper Member", "Android", "iPhone", "-"] {
+            #expect(FlashPreview(sender: placeholder, type: 1).sender.isEmpty)
+            #expect(PhoneProfile(name: placeholder).name == nil)
+        }
+        #expect(FlashPreview.groupTitle("Android") == "Android")
         let jon = CKRecord.ID(recordName: "jon")
         let alias = CKRecord(recordType: .userAlias)
         alias[UserAliasKey.name] = "Jon C."
@@ -732,6 +737,29 @@ struct ProximityPairingTests {
         #expect(throws: (any Error).self) { try MediaFrame.decode(bytes, now: now + MediaFrame.day + 1) }
         box[10] ^= 1
         #expect(throws: (any Error).self) { try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: box), using: channel.mediaReceive) }
+    }
+
+    @Test("Paired media commits are idempotent when a retry follows an interrupted receipt")
+    func interruptedMediaCommit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let inbox = root.appendingPathComponent("inbox", isDirectory: true)
+        let files = MediaFiles(inbox: inbox)
+        let frame = MediaFrame(type: 1, group: UUID(), generation: 123, toOwner: true,
+                               id: UUID(), sent: 1_700_000_000_123, size: 4)
+        let firstPartial = root.appendingPathComponent("first")
+        try Data([1, 2, 3, 4]).write(to: firstPartial)
+        let first = try await files.commit(frame, file: firstPartial)
+        #expect(try Data(contentsOf: first) == Data([1, 2, 3, 4]))
+
+        let retryPartial = root.appendingPathComponent("retry")
+        try Data([1, 2, 3, 4]).write(to: retryPartial)
+        let repeated = try await files.commit(frame, file: retryPartial)
+        #expect(repeated == first)
+        #expect(!FileManager.default.fileExists(atPath: retryPartial.path))
+        #expect(try FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil).count == 1)
+        #expect(try inbox.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
     }
 
     @Test("Incoming media notices use the confirmed group and original sender")
@@ -1032,6 +1060,32 @@ struct ServerMessageFlushTests {
             now: now,
             calendar: calendar
         ))
+    }
+
+    @Test("Legacy public cleanup is limited to the sender or addressed recipient")
+    func publicCleanupPermissions() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: now, recipientRecordName: "me", creatorRecordName: "other",
+            scope: .public, currentUserRecordName: "me", window: .all, now: now
+        ))
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: now, recipientRecordName: "other", creatorRecordName: "me",
+            scope: .public, currentUserRecordName: "me", window: .all, now: now
+        ))
+        #expect(!MessageRoutingHelper.shouldFlush(
+            creationDate: now, recipientRecordName: "other", creatorRecordName: "someone-else",
+            scope: .public, currentUserRecordName: "me", window: .all, now: now
+        ))
+    }
+
+    @Test("Persisted timers recover from backward wall-clock changes")
+    func wallClockRecovery() {
+        #expect(WallClock.isDue(nil, now: 1_000, interval: 10))
+        #expect(!WallClock.isDue(995, now: 1_000, interval: 10))
+        #expect(WallClock.isDue(990, now: 1_000, interval: 10))
+        #expect(WallClock.isDue(1_100, now: 1_000, interval: 10))
+        #expect(WallClock.elapsed(since: 1_100, now: 1_000) == 0)
     }
 
     @Test("AutoFlushPolicy persists selected retention window cleanly")

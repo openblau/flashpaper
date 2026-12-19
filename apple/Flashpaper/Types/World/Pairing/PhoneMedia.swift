@@ -115,10 +115,16 @@ nonisolated struct PhonePayload: Sendable {
 
 // Only complete, sealed directories are visible to a sender. A disconnect restarts
 // at zero, and the final authenticated ACK is what retires the sender's copy.
-private actor MediaFiles {
+actor MediaFiles {
     static let shared = MediaFiles()
-    private let root = URL.inboxURL.deletingLastPathComponent().appendingPathComponent("peer-media")
+    private let inbox: URL
+    private let root: URL
     private let fm = FileManager.default
+
+    init(inbox: URL = URL.inboxURL) {
+        self.inbox = inbox
+        root = inbox.deletingLastPathComponent().appendingPathComponent("peer-media")
+    }
     private func folder(_ channel: PeerChannel) -> URL { root.appendingPathComponent(channel.incoming) }
 
     func prune() {
@@ -190,13 +196,16 @@ private actor MediaFiles {
     }
 
     func commit(_ frame: MediaFrame, file: URL) throws -> URL {
-        var dir = URL.inboxURL
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        var flags = URLResourceValues()
-        flags.isExcludedFromBackup = true
-        try? dir.setResourceValues(flags)
-        let url = dir.appendingPathComponent(URL.sortableTimestampUUID(for: Date()))
-            .appendingPathExtension(MediaFrame.extensions[Int(frame.type)])
+        URL.ensureDirectoryExists(inbox)
+        let date = Date(timeIntervalSince1970: TimeInterval(frame.sent) / 1000)
+        let url = URL.inboxSaveURL(
+            in: inbox, deduplicationID: "peer/\(frame.id.uuidString)",
+            pathExtension: MediaFrame.extensions[Int(frame.type)], date: date
+        )
+        if fm.fileExists(atPath: url.path) {
+            try fm.removeItem(at: file)
+            return url
+        }
         try fm.moveItem(at: file, to: url)
         return url
     }
@@ -570,18 +579,17 @@ private final class MediaConnection {
         receiving = frame.next
         guard receiving == nil else { return }
         let others = frame.forwardingTargets(from: sender, members: members)
-        // Owners receive directly. Never trust unauthenticated EXIF author strings when
-        // forwarding notifications to other members; use the authenticated peer profile instead.
+        guard !Task.isCancelled, push.memberships().contains(sender) else { throw PushError.invalid }
+        let committedURL = try await files.commit(frame, file: partial)
+        // Forward only after the local commit. A retry reuses both filenames and media IDs.
         if sender.owned && !others.isEmpty {
-            let bytes = try Data(contentsOf: partial, options: .mappedIfSafe)
+            let bytes = try Data(contentsOf: committedURL, options: .mappedIfSafe)
             let verifiedSenderName = push.profile(for: sender)?.name
             try await PhoneMedia.shared.enqueue(
                 PhonePayload(bytes: bytes, type: frame.type, targets: others, sender: verifiedSenderName),
                 id: frame.id, sent: frame.sent
             )
         }
-        guard !Task.isCancelled, push.memberships().contains(sender) else { throw PushError.invalid }
-        let committedURL = try await files.commit(frame, file: partial)
         push.defaults.set(Array((seen + [frame.id.uuidString]).suffix(2048)), forKey: history)
         let wasPending = InboxNotificationReconciler.shared.markPendingPeerMediaResolved(frame.id.uuidString)
         await CKContainer.flashpaper.loadInbox().value

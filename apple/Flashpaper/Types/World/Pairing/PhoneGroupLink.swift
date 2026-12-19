@@ -30,7 +30,7 @@ nonisolated struct PhoneGroupLink {
 
     init(owner: Data, offer: GroupSignal) throws {
         guard owner.count == 32, offer.action == .invite, offer.generation / 1000 == offer.sentAt,
-              offer.title == FlashPreview(sender: offer.title, type: 1).sender else { throw PushError.invalid }
+              offer.title == FlashPreview.groupTitle(offer.title) else { throw PushError.invalid }
         self.owner = owner
         self.offer = offer
         bytes = try owner + offer.encode()
@@ -139,7 +139,7 @@ extension PeerPush {
               let saved = ownedRecord(group), saved.recordID == record.recordID else { throw PushError.unavailable }
         let owner = key.publicKey.rawRepresentation
         let now = linkTime
-        let name = FlashPreview(sender: saved[GroupKey.name] as? String, type: 1).sender
+        let name = FlashPreview.groupTitle(saved[GroupKey.name] as? String)
         let offer = GroupSignal(action: .invite, group: group, generation: now,
                                 title: name.isEmpty ? "Group" : name, sentAt: now / 1000)
         let link = try PhoneGroupLink(owner: owner, offer: offer)

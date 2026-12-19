@@ -86,7 +86,9 @@ nonisolated extension CKContainer {
                 var shouldClearPreviousSigning = false
                 if (try? store.readKey(account: Constant.legacyPrivateEncryptionKey) as Curve25519.KeyAgreement.PrivateKey?) != nil {
                     let rotatedAt = UserDefaults.standard.double(forKey: Constant.legacyEncryptionKeyRotatedAt)
-                    let age = rotatedAt > 0 ? Date().timeIntervalSince1970 - rotatedAt : Self.legacyKeyMaxGraceSeconds
+                    let age = rotatedAt > 0
+                        ? WallClock.elapsed(since: rotatedAt, now: Date().timeIntervalSince1970)
+                        : Self.legacyKeyMaxGraceSeconds
                     let hasLegacyPeers = await PeerPush.shared.hasLegacyPeers
                     if age >= Self.legacyKeyMaxGraceSeconds || (age >= Self.legacyKeyMinGraceSeconds && !hasLegacyPeers) {
                         await PeerPush.shared.revokeLegacyRoutes()
@@ -130,7 +132,7 @@ nonisolated extension CKContainer {
     var isWithinRollingUpgradeGrace: Bool {
         let rotatedAt = UserDefaults.standard.double(forKey: Constant.legacyEncryptionKeyRotatedAt)
         guard rotatedAt > 0 else { return false }
-        return Date().timeIntervalSince1970 - rotatedAt < Self.legacyKeyMaxGraceSeconds
+        return WallClock.elapsed(since: rotatedAt, now: Date().timeIntervalSince1970) < Self.legacyKeyMaxGraceSeconds
     }
 
     /// Returns active decryption keys `[current, legacy?]` so in-flight messages encrypted to a recently
@@ -140,7 +142,7 @@ nonisolated extension CKContainer {
         let store = GenericPasswordStore()
         if let legacy: Curve25519.KeyAgreement.PrivateKey = try? store.readKey(account: Constant.legacyPrivateEncryptionKey) {
             let rotatedAt = UserDefaults.standard.double(forKey: Constant.legacyEncryptionKeyRotatedAt)
-            if rotatedAt == 0 || Date().timeIntervalSince1970 - rotatedAt < Self.legacyKeyMaxGraceSeconds {
+            if rotatedAt == 0 || WallClock.elapsed(since: rotatedAt, now: Date().timeIntervalSince1970) < Self.legacyKeyMaxGraceSeconds {
                 return [current, legacy]
             }
         }
@@ -153,7 +155,8 @@ nonisolated extension CKContainer {
                  publicKey signing: Curve25519.Signing.PublicKey,
                  creationDate: Date = Date(),
                  authenticating additionalData: Data = Data(),
-                 allowLegacyUnboundFallback: Bool = false) async -> URL? {
+                 allowLegacyUnboundFallback: Bool = false,
+                 deduplicationID: String? = nil) async -> URL? {
         let keys = await localDecryptionKeys()
         guard !keys.isEmpty else {
             AppLogger.cryptoKit.error("Missing private encryption key; cannot decrypt message")
@@ -170,7 +173,11 @@ nonisolated extension CKContainer {
                 if let decryptedData = try? pki.decrypt(message, using: privateKey, from: signing, authenticating: aad) {
                     do {
                         let fileExtension: FileExtension = Self.isImageData(decryptedData) ? .heic : .mov
-                        let saveURL = URL.randomInboxSaveURL(fileExtension: fileExtension, date: creationDate)
+                        let saveURL = if let deduplicationID {
+                            URL.inboxSaveURL(deduplicationID: deduplicationID, fileExtension: fileExtension, date: creationDate)
+                        } else {
+                            URL.randomInboxSaveURL(fileExtension: fileExtension, date: creationDate)
+                        }
                         try decryptedData.write(to: saveURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                         return saveURL
                     } catch {

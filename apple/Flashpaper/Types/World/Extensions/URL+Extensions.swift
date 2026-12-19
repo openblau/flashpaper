@@ -1,6 +1,7 @@
 // URL+Extensions.swift
 // Copyright (c) 2020 Flashpaper, LLC
 
+import CryptoKit
 import Foundation
 
 nonisolated extension URL {
@@ -26,6 +27,18 @@ nonisolated extension URL {
         return inboxURL
             .appendingPathComponent(sortableTimestampUUID(for: date))
             .appendingPathExtension(fileExtension.rawValue)
+    }
+
+    static func inboxSaveURL(in directory: URL = inboxURL, deduplicationID: String,
+                             pathExtension: String, date: Date = Date()) -> URL {
+        ensureDirectoryExists(directory)
+        let digest = SHA256.hash(data: Data(deduplicationID.utf8)).map { String(format: "%02x", $0) }.joined()
+        let timestamp = String(format: "%017.6f", max(0, date.timeIntervalSince1970))
+        return directory.appendingPathComponent("\(timestamp)-\(digest)").appendingPathExtension(pathExtension)
+    }
+
+    static func inboxSaveURL(deduplicationID: String, fileExtension: FileExtension, date: Date = Date()) -> URL {
+        inboxSaveURL(deduplicationID: deduplicationID, pathExtension: fileExtension.rawValue, date: date)
     }
 
     static var inboxURL: URL {
@@ -71,7 +84,7 @@ nonisolated extension URL {
         return String(format: "%017.6f-%@", timestamp, UUID().uuidString)
     }
 
-    private static func ensureDirectoryExists(_ directory: URL) {
+    static func ensureDirectoryExists(_ directory: URL) {
         var dir = directory
         if !FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

@@ -159,8 +159,10 @@ struct VideoEnvelopeTests {
         }
         let a = publicKey("alice", alice)
         let b = publicKey("bob", bob)
-        func recipients(_ records: [CKRecord], _ scope: CKDatabase.Scope = .private) -> MessageRecipients {
-            MessageRecipients(group: group, groupName: "Test", scope: scope, expectedCount: 2, publicKeys: records)
+        func recipients(_ records: [CKRecord], _ scope: CKDatabase.Scope = .private,
+                        receiptsWritable: Bool = true) -> MessageRecipients {
+            MessageRecipients(group: group, groupName: "Test", scope: scope, expectedCount: 2,
+                              publicKeys: records, zoneReceiptsWritable: receiptsWritable)
         }
         let capture = MediaCapture.movie(.randomURL)
         #expect(recipients([a]).encryptionKeys == nil)
@@ -169,6 +171,7 @@ struct VideoEnvelopeTests {
         #expect(recipients([a, b]).usesVideoEnvelope(for: capture))
         #expect(recipients([a, b], .shared).usesVideoEnvelope(for: capture))
         #expect(!recipients([a, b], .public).usesVideoEnvelope(for: capture))
+        #expect(!recipients([a, b], receiptsWritable: false).usesVideoEnvelope(for: capture))
         #expect(!recipients([a, b]).usesVideoEnvelope(for: .photo(.randomURL)))
         b[CryptoKey.videoEnvelopeVersion] = nil
         #expect(!recipients([a, b]).usesVideoEnvelope(for: capture))
