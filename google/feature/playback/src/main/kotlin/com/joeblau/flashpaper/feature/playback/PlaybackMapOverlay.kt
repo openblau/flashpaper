@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -98,6 +99,8 @@ import coil3.imageLoader
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.toBitmap
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.maps.CameraUpdateFactory
 import com.google.android.gms.maps.model.CameraPosition
 import com.google.android.gms.maps.model.LatLng
@@ -411,6 +414,12 @@ object PrivacyMosaicGenerator {
 @Volatile
 private var cachedGoogleMapsRuntimeReady: Boolean? = null
 
+internal fun isGooglePlayServicesStatusUsable(status: Int): Boolean = status == ConnectionResult.SUCCESS
+
+internal fun hasSufficientMapLayoutForBounds(widthPx: Int, heightPx: Int, paddingPx: Int): Boolean =
+    paddingPx >= 0 && widthPx.toLong() > paddingPx.toLong() * 2L &&
+        heightPx.toLong() > paddingPx.toLong() * 2L
+
 private val SatelliteBackgroundBrush: Brush = Brush.verticalGradient(
     listOf(Color(0xFF10221C), Color(0xFF0A171C)),
 )
@@ -421,8 +430,8 @@ private val MapGlassPillShape: RoundedCornerShape = RoundedCornerShape(24.dp)
 
 /**
  * Checks whether a real Google Maps API key is declared in `AndroidManifest.xml` AND Google Play
- * Services is installed, so missing-key or offline environments smoothly use the stylized dark
- * vector/satellite fallback map without crashing the Google Maps SDK.
+ * Services is available, so missing-key, unavailable-service, or offline environments smoothly use
+ * the stylized dark vector/satellite fallback map without crashing the Google Maps SDK.
  *
  * Cached process-wide so repeated card transitions never execute `PackageManager` IPCs.
  */
@@ -453,7 +462,8 @@ fun isGoogleMapsRuntimeReady(context: Context): Boolean {
             @Suppress("DEPRECATION")
             pm.getPackageInfo("com.google.android.gms", 0)
         }
-        true
+        val status = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context)
+        isGooglePlayServicesStatusUsable(status)
     }.getOrDefault(false)
     cachedGoogleMapsRuntimeReady = ready
     return ready
@@ -669,6 +679,7 @@ private fun LiveGooglePlaybackMap(
             .build()
     }
     var mapLoaded by remember { mutableStateOf(false) }
+    var mapSize by remember { mutableStateOf(IntSize.Zero) }
     var lastInteractiveMovedTilt by remember { mutableStateOf<Float?>(null) }
 
     // Interactive tilt slider drag: stream live tilt directly via synchronous camera move()
@@ -700,6 +711,7 @@ private fun LiveGooglePlaybackMap(
     // Discrete camera updates (zoom +/-, 2D/3D toggle, framing toggle, new card coordinates).
     LaunchedEffect(
         mapLoaded,
+        mapSize,
         senderLatLng,
         viewerLatLng,
         controlState.zoom,
@@ -722,16 +734,18 @@ private fun LiveGooglePlaybackMap(
         }
         lastInteractiveMovedTilt = null
 
-        val update = if (
-            controlState.framing == MapCameraFraming.BOTH_LOCATIONS &&
+        val shouldFitBothLocations = controlState.framing == MapCameraFraming.BOTH_LOCATIONS &&
             viewerLatLng != null &&
             viewerLat != null &&
             viewerLon != null &&
             Formatters.haversineMeters(senderLat, senderLon, viewerLat, viewerLon) >= 5.0
-        ) {
+        if (shouldFitBothLocations && !hasSufficientMapLayoutForBounds(mapSize.width, mapSize.height, 72)) {
+            return@LaunchedEffect
+        }
+        val update = if (shouldFitBothLocations) {
             val bounds = LatLngBounds.Builder()
                 .include(senderLatLng)
-                .include(viewerLatLng)
+                .include(checkNotNull(viewerLatLng))
                 .build()
             CameraUpdateFactory.newLatLngBounds(bounds, 72)
         } else {
@@ -787,7 +801,9 @@ private fun LiveGooglePlaybackMap(
     val pinLabel = senderName?.trim()?.takeIf { it.isNotEmpty() && it != "-" } ?: "Sender"
 
     GoogleMap(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { mapSize = it },
         cameraPositionState = cameraPositionState,
         properties = mapProperties,
         uiSettings = mapUiSettings,

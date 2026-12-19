@@ -127,7 +127,10 @@ class MediaStoreExporter(
             val completeValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
-            resolver.update(itemUri, completeValues, null, null)
+            val publishedRows = resolver.update(itemUri, completeValues, null, null)
+            if (!isPublicationConfirmed(publishedRows)) {
+                throw IOException("MediaStore did not confirm photo publication.")
+            }
             ExportResult.Success(itemUri.toString())
         } catch (t: Throwable) {
             runCatching { resolver.delete(itemUri, null, null) }
@@ -176,7 +179,10 @@ class MediaStoreExporter(
                 val completeValues = ContentValues().apply {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
-                resolver.update(itemUri, completeValues, null, null)
+                val publishedRows = resolver.update(itemUri, completeValues, null, null)
+                if (!isPublicationConfirmed(publishedRows)) {
+                    throw IOException("MediaStore did not confirm video publication.")
+                }
                 ExportResult.Success(itemUri.toString())
             } catch (t: Throwable) {
                 runCatching { resolver.delete(itemUri, null, null) }
@@ -211,6 +217,8 @@ class MediaStoreExporter(
         const val PHOTO_RELATIVE_PATH: String = "Pictures/Flashpaper"
         const val VIDEO_RELATIVE_PATH: String = "Movies/Flashpaper"
         private const val STREAM_BUFFER_BYTES: Int = 64 * 1024
+
+        internal fun isPublicationConfirmed(updatedRows: Int): Boolean = updatedRows == 1
 
         /**
          * Pure scoped-storage spec builder used by [MediaStoreExporter] and JVM unit tests.

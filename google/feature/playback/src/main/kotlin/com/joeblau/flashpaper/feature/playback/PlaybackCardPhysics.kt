@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -788,6 +789,13 @@ fun PlaybackCardStack(
 
     LaunchedEffect(cardKey) {
         controller.isAdvancing = false
+    }
+
+    DisposableEffect(cardKey) {
+        onDispose {
+            activeJobRef.job?.cancel()
+            activeJobRef.isReturning = false
+        }
     }
 
     fun launchAdvance(

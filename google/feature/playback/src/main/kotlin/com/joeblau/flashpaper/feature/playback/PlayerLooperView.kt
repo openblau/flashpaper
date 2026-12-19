@@ -88,6 +88,9 @@ data class SeamlessLoopPlan(
         get() = alignedRangeUs != null && alignedRangeUs.isValid && repeatCount > 1
 }
 
+internal fun shouldPlayLoop(isActive: Boolean, isPaused: Boolean, isHostResumed: Boolean): Boolean =
+    isActive && !isPaused && isHostResumed
+
 /**
  * Pure Kotlin timeline alignment math mirroring `MovieTimelineAlignment` and
  * `PlayerLooper.buildSeamlessLoopComposition` from
@@ -164,8 +167,9 @@ object PlaybackTimelineAlignment {
     }
 
     /**
-     * Inspects local MP4/MOV track durations via [MediaExtractor] to align video and audio
-     * spans without decoding media frames. Returns `null` gracefully if inspection fails.
+     * Inspects local MP4/MOV track offsets and durations via [MediaExtractor], plus the container
+     * duration via [MediaMetadataRetriever], without decoding media frames. Returns `null` gracefully
+     * if inspection fails.
      */
     fun inspectTrackTimings(file: File): VideoTrackTimings? {
         if (!file.exists() || !file.isFile || file.length() <= 0L) return null
@@ -174,7 +178,7 @@ object PlaybackTimelineAlignment {
             extractor.setDataSource(file.absolutePath)
             var videoRange: PlaybackTimeRangeUs? = null
             var audioRange: PlaybackTimeRangeUs? = null
-            var maxDurationUs = 0L
+            var maxTrackEndUs = 0L
 
             for (trackIndex in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(trackIndex)
@@ -185,11 +189,13 @@ object PlaybackTimelineAlignment {
                     0L
                 }
                 if (durationUs <= 0L) continue
-                maxDurationUs = max(maxDurationUs, durationUs)
+                val startUs = readTrackStartUs(file, trackIndex)
+                val trackEndUs = runCatching { Math.addExact(startUs, durationUs) }.getOrDefault(Long.MAX_VALUE)
+                maxTrackEndUs = max(maxTrackEndUs, trackEndUs)
                 if (mime.startsWith("video/") && videoRange == null) {
-                    videoRange = PlaybackTimeRangeUs(startUs = 0L, durationUs = durationUs)
+                    videoRange = PlaybackTimeRangeUs(startUs = startUs, durationUs = durationUs)
                 } else if (mime.startsWith("audio/") && audioRange == null) {
-                    audioRange = PlaybackTimeRangeUs(startUs = 0L, durationUs = durationUs)
+                    audioRange = PlaybackTimeRangeUs(startUs = startUs, durationUs = durationUs)
                 }
             }
 
@@ -197,12 +203,40 @@ object PlaybackTimelineAlignment {
             VideoTrackTimings(
                 videoRange = vRange,
                 audioRange = audioRange,
-                containerDurationUs = maxDurationUs,
+                containerDurationUs = readContainerDurationUs(file) ?: maxTrackEndUs,
             )
         } catch (_: Throwable) {
             null
         } finally {
             runCatching { extractor.release() }
+        }
+    }
+
+    private fun readTrackStartUs(file: File, trackIndex: Int): Long {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            extractor.selectTrack(trackIndex)
+            extractor.sampleTime.coerceAtLeast(0L)
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun readContainerDurationUs(file: File): Long? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+                ?.let { durationMs -> Math.multiplyExact(durationMs, 1_000L) }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 
@@ -291,7 +325,24 @@ fun PlayerLooperView(
     val latestOnFirstFrame by rememberUpdatedState(onFirstFrameRendered)
     val latestIsActive by rememberUpdatedState(isActive)
     val latestIsPaused by rememberUpdatedState(isPaused)
+    var isHostResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    val latestIsHostResumed by rememberUpdatedState(isHostResumed)
     val videoFile = remember(filePath) { File(filePath) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            isHostResumed = when (event) {
+                Lifecycle.Event.ON_RESUME -> true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_DESTROY -> false
+                else -> lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        isHostResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var fileExists by remember(filePath) { mutableStateOf<Boolean?>(null) }
     var posterBitmap by remember(filePath) { mutableStateOf<Bitmap?>(null) }
@@ -358,13 +409,13 @@ fun PlayerLooperView(
         player.repeatMode = repeatMode
         player.setMediaItems(items, /* resetPosition = */ true)
         player.prepare()
-        player.playWhenReady = latestIsActive && !latestIsPaused
+        player.playWhenReady = shouldPlayLoop(latestIsActive, latestIsPaused, latestIsHostResumed)
     }
 
     // Instant play/pause synchronization.
-    LaunchedEffect(exoPlayer, isActive, isPaused) {
+    LaunchedEffect(exoPlayer, isActive, isPaused, isHostResumed) {
         val player = exoPlayer ?: return@LaunchedEffect
-        player.playWhenReady = isActive && !isPaused
+        player.playWhenReady = shouldPlayLoop(isActive, isPaused, isHostResumed)
     }
 
     // Observe first rendered video frame and app lifecycle pause/resume, and deterministically
@@ -387,7 +438,11 @@ fun PlayerLooperView(
             val lifecycleObserver = LifecycleEventObserver { _, event ->
                 when (event) {
                     Lifecycle.Event.ON_PAUSE -> player.playWhenReady = false
-                    Lifecycle.Event.ON_RESUME -> player.playWhenReady = latestIsActive && !latestIsPaused
+                    Lifecycle.Event.ON_RESUME -> player.playWhenReady = shouldPlayLoop(
+                        latestIsActive,
+                        latestIsPaused,
+                        latestIsHostResumed,
+                    )
                     else -> Unit
                 }
             }
