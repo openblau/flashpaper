@@ -158,6 +158,7 @@ fun CurrentSongBanner(
                     !song.artworkUrl.isNullOrBlank() -> {
                         AsyncImage(
                             model = song.artworkUrl,
+                            imageLoader = rememberMusicArtworkImageLoader(),
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),

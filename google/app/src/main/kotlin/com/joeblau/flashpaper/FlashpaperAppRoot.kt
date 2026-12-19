@@ -499,18 +499,15 @@ private fun FlashpaperMainNavHost(
                     onOpenAppSettings = { openAndroidAppSettings(context) },
                     onConnectSpotify = {
                         scope.launch {
-                            runCatching {
-                                val authorization = container.spotifyClient.beginAuthorization()
-                                val launched = container.spotifyClient.launchAuthorizationInCustomTab(
-                                    context = context,
-                                    authorization = authorization,
-                                )
-                                if (!launched) {
-                                    container.spotifyClient.cancelAuthorization()
-                                }
-                            }.onFailure {
-                                container.spotifyClient.cancelAuthorization()
-                            }
+                            // A rejected begin means another attempt is already in flight: leave it alone.
+                            val authorization = runCatching {
+                                container.spotifyClient.beginAuthorization()
+                            }.getOrNull() ?: return@launch
+                            // Cancels only this attempt when the Custom Tab cannot be launched.
+                            container.spotifyClient.launchAuthorizationInCustomTab(
+                                context = context,
+                                authorization = authorization,
+                            )
                         }
                     },
                     onOpenMusicApp = { provider ->

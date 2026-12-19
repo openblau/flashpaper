@@ -826,15 +826,22 @@ class MusicProviderCoordinator(
     @Synchronized
     private fun onLocalSpotifyPlaybackUpdate(playback: SpotifyPlayback?, canSeek: Boolean) {
         if (playback?.device?.isPrivateSession == null && playback?.item != null) {
-            latestSpotifyPlayback = null
-            if (attachedTrack?.provider == MusicProviderType.SPOTIFY) {
-                clearAttachmentInternal()
+            // Local metadata cannot tell whether Spotify is in a private session. Reuse the last
+            // Web API verdict only for the same track it covered (play, pause, seek); anything else
+            // is held back, leaving the last verified state and the user's sync choice untouched,
+            // until the Web API answers. A private answer then clears the attachment.
+            val verified = latestSpotifyPlayback
+            val localTrackId = SpotifyTrackId.fromRaw(playback.item.id)
+            if (localTrackId != null && verified?.device?.isPrivateSession == false &&
+                verified.track?.id == localTrackId
+            ) {
+                errorMessage = null
+                onSpotifyPlaybackUpdate(playback.copy(device = verified.device), canSeek = canSeek)
             }
-            publishState()
-            if (spotifyPrivacyRefreshJob?.isActive != true) {
-                spotifyPrivacyRefreshJob = scope.launch {
-                    refreshSpotifyPlayback()
-                }
+            // Restart so the answer reflects playback after this event, not an older request.
+            spotifyPrivacyRefreshJob?.cancel()
+            spotifyPrivacyRefreshJob = scope.launch {
+                refreshSpotifyPlayback()
             }
             return
         }

@@ -308,22 +308,6 @@ object MusicUrlSecurity {
     fun isAllowedArtworkUrl(url: String?): Boolean =
         isAllowedSpotifyArtworkUrl(url) || isAllowedYouTubeArtworkUrl(url)
 
-    fun isAllowedYouTubeDestinationUrl(url: String?): Boolean {
-        val text = url?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-        val uri = parseStrictHttpsUri(text) ?: return false
-        if (uri.rawFragment != null) return false
-        if (YouTubeMusicTrackId.fromLink(text) != null) return true
-        if (!uri.host.equals("music.youtube.com", ignoreCase = true)) return false
-        when (uri.rawPath.orEmpty()) {
-            "", "/" -> return uri.rawQuery == null
-            "/search" -> {
-                val query = parseRawQuery(uri.rawQuery)
-                return query.size == 1 && query[0].first == "q" && query[0].second.isNotBlank()
-            }
-        }
-        return false
-    }
-
     fun isAllowedYouTubeMusicDestinationUrl(url: String?): Boolean {
         val uri = parseStrictHttpsUri(url ?: return false) ?: return false
         if (!uri.host.equals("music.youtube.com", ignoreCase = true)) return false

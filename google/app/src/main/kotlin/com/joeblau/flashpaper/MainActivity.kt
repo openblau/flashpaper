@@ -106,6 +106,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // A Spotify sign-in whose Custom Tab was dismissed never delivers a callback (callbacks
+        // arrive through onNewIntent, before onResume), so end that abandoned attempt here.
+        if (isContainerInitialized) {
+            container.spotifyClient.onAuthorizationHostResumed()
+        }
+    }
+
     override fun onStop() {
         if (isContainerInitialized) {
             container.cloud.peerPush.mediaForeground(false)

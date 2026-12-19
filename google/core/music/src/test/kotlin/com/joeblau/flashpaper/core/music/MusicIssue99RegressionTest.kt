@@ -117,10 +117,12 @@ class MusicIssue99RegressionTest {
                 remote.startCalls > 0,
             )
 
+            // The panel-open path already started observation; selecting YouTube must start it again.
+            val startsBeforeYouTubeSelection = youtube.startObservingCalls
             coordinator.setPreference(MusicProviderType.YOUTUBE_MUSIC)
             runCurrent()
             val startsAfterYouTubeSelection = youtube.startObservingCalls
-            assertTrue(startsAfterYouTubeSelection > 0)
+            assertTrue(startsAfterYouTubeSelection > startsBeforeYouTubeSelection)
             assertTrue(remote.stopCalls > 0)
 
             coordinator.onPanelOpened()
@@ -205,6 +207,24 @@ class MusicIssue99RegressionTest {
             runCurrent()
             assertTrue(withContext(Dispatchers.IO) { remote.started.await(5, TimeUnit.SECONDS) })
 
+            // A new track with unknown privacy is never published before the Web API verdict.
+            remote.emit(
+                SpotifyAppRemoteBridge.Event.State(
+                    playback = spotifyPlayback(isPlaying = true, trackId = otherSpotifyId).copy(
+                        device = SpotifyDevice(isPrivateSession = null, isRestricted = false),
+                    ),
+                    canSeek = true,
+                ),
+            )
+            assertNotEquals(otherSpotifyId.url, coordinator.state.value.track?.externalUrl)
+            assertNotEquals(otherSpotifyId.url, coordinator.applyMusicToMetadata(PlaybackMetadata()).musicUrl)
+
+            // The Web API reports a private session: the attachment and track are dropped.
+            waitUntil { coordinator.state.value.track == null }
+            assertNull(coordinator.state.value.track)
+            assertFalse(coordinator.state.value.syncEnabled)
+            assertNull(coordinator.applyMusicToMetadata(PlaybackMetadata()).musicTitle)
+
             remote.emit(
                 SpotifyAppRemoteBridge.Event.State(
                     playback = spotifyPlayback(isPlaying = true).copy(
@@ -214,11 +234,70 @@ class MusicIssue99RegressionTest {
                 ),
             )
             assertNull(coordinator.state.value.track)
-            assertFalse(coordinator.state.value.syncEnabled)
             assertNull(coordinator.applyMusicToMetadata(PlaybackMetadata()).musicTitle)
+        } finally {
+            server.shutdown()
+        }
+    }
 
+    @Test
+    fun unverifiedLocalSpotifyUpdatesKeepSyncAndFollowTheWebApiVerdict() = runTest(UnconfinedTestDispatcher()) {
+        val webTrack = java.util.concurrent.atomic.AtomicReference(spotifyId)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path.orEmpty()) {
+                "/api/token" -> tokenResponse()
+                "/v1/me/player" -> MockResponse().setResponseCode(200)
+                    .setBody(playbackJson(privateSession = false, isPlaying = true, trackId = webTrack.get()))
+                else -> MockResponse().setResponseCode(204)
+            }
+        }
+        server.start()
+        try {
+            val remote = Issue99SpotifyRemote()
+            val client = connectedClient(server, remote = remote)
+            val coordinator = MusicProviderCoordinator(
+                youtubeMusicController = Issue99YouTubeController(),
+                spotifyClient = client,
+                preferenceStore = InMemoryMusicPreferenceStore(MusicProviderType.SPOTIFY),
+                scope = backgroundScope,
+                ioDispatcher = coroutineContext[kotlinx.coroutines.CoroutineDispatcher]!!,
+            )
+            coordinator.onSpotifyPlaybackUpdate(spotifyPlayback(isPlaying = true))
+            coordinator.setSyncEnabled(true)
+            assertTrue(coordinator.state.value.syncEnabled)
+            coordinator.onPanelOpened()
             runCurrent()
-            assertNull(coordinator.state.value.track)
+            assertTrue(withContext(Dispatchers.IO) { remote.started.await(5, TimeUnit.SECONDS) })
+
+            // Flashpaper's own pause comes back through the local bridge without privacy info:
+            // same verified track, so it applies at once and sync stays on.
+            remote.emit(
+                SpotifyAppRemoteBridge.Event.State(
+                    playback = spotifyPlayback(isPlaying = false).copy(
+                        device = SpotifyDevice(isPrivateSession = null, isRestricted = false),
+                    ),
+                    canSeek = true,
+                ),
+            )
+            assertFalse(coordinator.state.value.isPlaying)
+            assertTrue(coordinator.state.value.syncEnabled)
+            assertEquals(spotifyId.url, coordinator.applyMusicToMetadata(PlaybackMetadata()).musicUrl)
+
+            // The song changes: held until the Web API confirms it is not private, then followed.
+            webTrack.set(otherSpotifyId)
+            remote.emit(
+                SpotifyAppRemoteBridge.Event.State(
+                    playback = spotifyPlayback(isPlaying = true, trackId = otherSpotifyId).copy(
+                        device = SpotifyDevice(isPrivateSession = null, isRestricted = false),
+                    ),
+                    canSeek = true,
+                ),
+            )
+            assertTrue(coordinator.state.value.syncEnabled)
+            waitUntil { coordinator.state.value.track?.externalUrl == otherSpotifyId.url }
+            assertTrue(coordinator.state.value.syncEnabled)
+            assertEquals(otherSpotifyId.url, coordinator.applyMusicToMetadata(PlaybackMetadata()).musicUrl)
         } finally {
             server.shutdown()
         }
@@ -227,14 +306,15 @@ class MusicIssue99RegressionTest {
     @Test
     fun savedDestinationsAndArtworkUseCanonicalProviderPolicies() {
         val youtubeId = "dQw4w9WgXcQ"
-        assertTrue(MusicUrlSecurity.isAllowedYouTubeDestinationUrl("https://music.youtube.com/"))
-        assertTrue(MusicUrlSecurity.isAllowedYouTubeDestinationUrl("https://music.youtube.com/watch?v=$youtubeId"))
-        assertTrue(MusicUrlSecurity.isAllowedYouTubeDestinationUrl("https://music.youtube.com/search?q=Song%20Artist"))
-        assertFalse(MusicUrlSecurity.isAllowedYouTubeDestinationUrl("https://evil.example/watch?v=$youtubeId"))
-        assertFalse(MusicUrlSecurity.isAllowedYouTubeDestinationUrl("https://music.youtube.com/redirect?u=https%3A%2F%2Fevil.example"))
-        assertFalse(MusicUrlSecurity.isAllowedYouTubeDestinationUrl("http://music.youtube.com/watch?v=$youtubeId"))
-        assertFalse(MusicUrlSecurity.isAllowedYouTubeDestinationUrl("https://music.youtube.com/search?q=Song&x=1"))
-        assertFalse(MusicUrlSecurity.isAllowedYouTubeDestinationUrl("https://music.youtube.com/watch?v=$youtubeId#fragment"))
+        // The launch-boundary validator used by YouTubeMusicController.openInYouTubeMusic.
+        assertTrue(MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl("https://music.youtube.com/"))
+        assertTrue(MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl("https://music.youtube.com/watch?v=$youtubeId"))
+        assertTrue(MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl("https://music.youtube.com/search?q=Song%20Artist"))
+        assertFalse(MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl("https://evil.example/watch?v=$youtubeId"))
+        assertFalse(MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl("https://music.youtube.com/redirect?u=https%3A%2F%2Fevil.example"))
+        assertFalse(MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl("http://music.youtube.com/watch?v=$youtubeId"))
+        assertFalse(MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl("https://music.youtube.com/watch?v=short"))
+        assertFalse(MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl("https://music.youtube.com/?next=https%3A%2F%2Fevil.example"))
 
         assertTrue(MusicUrlSecurity.isAllowedYouTubeArtworkUrl("https://lh3.googleusercontent.com/art"))
         assertTrue(MusicUrlSecurity.isAllowedYouTubeArtworkUrl("https://lh4.googleusercontent.com/art"))
@@ -560,14 +640,26 @@ class MusicIssue99RegressionTest {
             """{"access_token":"access-token","expires_in":3600,"refresh_token":"$refreshToken"}""",
         )
 
-    private fun playbackJson(privateSession: Boolean, isPlaying: Boolean): String =
+    private suspend fun waitUntil(condition: () -> Boolean) = withContext(Dispatchers.IO) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!condition()) {
+            if (System.nanoTime() > deadline) throw AssertionError("Condition not met within 5s")
+            Thread.sleep(10)
+        }
+    }
+
+    private fun playbackJson(
+        privateSession: Boolean,
+        isPlaying: Boolean,
+        trackId: SpotifyTrackId = spotifyId,
+    ): String =
         """
         {
           "device":{"id":"phone","is_private_session":$privateSession,"is_restricted":false},
           "is_playing":$isPlaying,
           "progress_ms":10000,
           "item":{
-            "id":"${spotifyId.value}",
+            "id":"${trackId.value}",
             "name":"Synthetic Track",
             "type":"track",
             "duration_ms":100000,
@@ -576,11 +668,15 @@ class MusicIssue99RegressionTest {
         }
         """.trimIndent()
 
-    private fun spotifyPlayback(progressMs: Long = 10_000L, isPlaying: Boolean): SpotifyPlayback =
+    private fun spotifyPlayback(
+        progressMs: Long = 10_000L,
+        isPlaying: Boolean,
+        trackId: SpotifyTrackId = spotifyId,
+    ): SpotifyPlayback =
         SpotifyPlayback(
             device = SpotifyDevice(id = "phone", isPrivateSession = false, isRestricted = false),
             item = SpotifyTrackItem(
-                id = spotifyId.value,
+                id = trackId.value,
                 name = "Synthetic Track",
                 type = "track",
                 durationMs = 100_000L,

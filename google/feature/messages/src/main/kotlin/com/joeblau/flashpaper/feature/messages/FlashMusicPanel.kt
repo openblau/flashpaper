@@ -52,6 +52,7 @@ import com.joeblau.flashpaper.core.music.FlashpaperMusicNotificationListenerServ
 import com.joeblau.flashpaper.core.music.MusicProviderMeta
 import com.joeblau.flashpaper.core.music.MusicUrlSecurity
 import com.joeblau.flashpaper.core.music.YouTubeMusicController
+import com.joeblau.flashpaper.core.music.rememberMusicArtworkImageLoader
 
 /**
  * Now-playing track candidate discovered from Android MediaSession (YouTube Music, Spotify,
@@ -227,6 +228,7 @@ fun FlashMusicPanel(
                     !artworkUrl.isNullOrBlank() -> {
                         AsyncImage(
                             model = artworkUrl,
+                            imageLoader = rememberMusicArtworkImageLoader(),
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),

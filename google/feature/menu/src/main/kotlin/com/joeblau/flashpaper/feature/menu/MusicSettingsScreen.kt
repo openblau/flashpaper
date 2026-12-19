@@ -116,20 +116,29 @@ class SpotifyClientAccountConnector(
     override val isConfigured: Boolean
         get() = spotifyClient.isConfigured
 
-    override suspend fun connect(): Result<SpotifyConnectOutcome> = try {
-        val authorization = spotifyClient.beginAuthorization()
-        val launched = spotifyClient.launchAuthorizationInCustomTab(context, authorization)
-        if (launched) {
-            Result.success(SpotifyConnectOutcome.AUTHORIZATION_LAUNCHED)
-        } else {
-            spotifyClient.cancelAuthorization()
-            Result.failure(SpotifyError.Unavailable)
+    override suspend fun connect(): Result<SpotifyConnectOutcome> {
+        // A rejected begin means another attempt is already in flight: report it without cancelling it.
+        val authorization = try {
+            spotifyClient.beginAuthorization()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            return Result.failure(t)
         }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (t: Throwable) {
-        spotifyClient.cancelAuthorization()
-        Result.failure(t)
+        return try {
+            if (spotifyClient.launchAuthorizationInCustomTab(context, authorization)) {
+                Result.success(SpotifyConnectOutcome.AUTHORIZATION_LAUNCHED)
+            } else {
+                spotifyClient.cancelAuthorization(authorization)
+                Result.failure(SpotifyError.Unavailable)
+            }
+        } catch (e: CancellationException) {
+            spotifyClient.cancelAuthorization(authorization)
+            throw e
+        } catch (t: Throwable) {
+            spotifyClient.cancelAuthorization(authorization)
+            Result.failure(t)
+        }
     }
 
     override suspend fun disconnect(): Result<Unit> = try {
@@ -142,9 +151,7 @@ class SpotifyClientAccountConnector(
     }
 
     override fun cancelPendingIfNeeded() {
-        if (spotifyClient.isConnecting.value && !spotifyClient.isConnected) {
-            spotifyClient.cancelAuthorization()
-        }
+        spotifyClient.onAuthorizationHostResumed()
     }
 }
 
