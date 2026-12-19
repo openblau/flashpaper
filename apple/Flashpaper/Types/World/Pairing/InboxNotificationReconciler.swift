@@ -81,6 +81,7 @@ final class InboxNotificationReconciler {
     private let bridge: NotificationCenterBridge
     private let now: () -> TimeInterval
     private var ephemeralPeerTapIDs = Set<String>()
+    private var latestUnreadInboxCount = 0
 
     init(
         defaults: UserDefaults = .standard,
@@ -120,11 +121,21 @@ final class InboxNotificationReconciler {
         Set(prunedPendingPeerMedia().keys)
     }
 
+    /// Clear only the alerts shown at confirmation time. A late file must still be accepted.
+    func clearPendingPeerMedia(_ ids: Set<String>, unreadURLs: [URL]) async {
+        let pending = prunedPendingPeerMedia()
+        if !ids.isDisjoint(with: pending.keys) {
+            savePendingPeerMedia(pending.filter { !ids.contains($0.key) })
+        }
+        // The system badge and old notification cards can outlive the last pending alert.
+        await reconcile(unreadURLs: unreadURLs)
+    }
+
     func recordEphemeralPeerTap(_ tapID: String) {
         ephemeralPeerTapIDs.insert(tapID)
     }
 
-    /// Opening the app acknowledges alerts. Only a completed download or expiry clears a transfer.
+    /// Opening the app acknowledges alerts while keeping the pending list visible.
     func acknowledgePeerAlerts() {
         ephemeralPeerTapIDs.removeAll()
         let active = pendingPeerMediaIDs()
@@ -142,11 +153,15 @@ final class InboxNotificationReconciler {
         return max(0, unreadInboxCount) + pendingMedia + ephemeralPeerTapIDs.count
     }
 
+    private var currentBadgeCount: Int {
+        totalBadgeCount(unreadInboxCount: latestUnreadInboxCount)
+    }
+
     /// Posts stacked per-tap notifications with deterministic identifiers, per-group `threadIdentifier`,
     /// single-chime batch alerting, and an explicit cumulative `badge` count.
     func postDeliveredTaps(_ taps: [DeliveredTapNotification], totalUnreadInboxCount: Int) async {
         guard !taps.isEmpty else { return }
-        let badge = totalBadgeCount(unreadInboxCount: max(totalUnreadInboxCount, taps.count))
+        latestUnreadInboxCount = max(totalUnreadInboxCount, taps.count)
         let batch = Array(taps.suffix(Self.maxBatchNotifications))
         let lastIndex = batch.count - 1
 
@@ -163,7 +178,7 @@ final class InboxNotificationReconciler {
             } else {
                 content.threadIdentifier = Self.defaultThreadIdentifier
             }
-            content.badge = NSNumber(value: badge)
+            content.badge = NSNumber(value: currentBadgeCount)
             content.sound = index == lastIndex ? .default : nil
             content.userInfo = [
                 "tapID": tap.tapID,
@@ -181,7 +196,7 @@ final class InboxNotificationReconciler {
             }
         }
 
-        await updateBadgeCount(badge)
+        await updateBadgeCount()
     }
 
     /// Posts or silently upgrades a cross-platform `peer_sync_v1` tap/media alert in Notification Center,
@@ -197,6 +212,7 @@ final class InboxNotificationReconciler {
         unreadInboxCount: Int,
         silent: Bool
     ) async {
+        latestUnreadInboxCount = unreadInboxCount
         if let route = replacingRemoteRoute, let box = replacingRemoteBox {
             let delivered = await bridge.deliveredRequests()
             let matchingRemote = delivered
@@ -207,14 +223,13 @@ final class InboxNotificationReconciler {
             }
         }
 
-        let badge = totalBadgeCount(unreadInboxCount: unreadInboxCount)
         let content = UNMutableNotificationContent()
         content.title = title.isEmpty ? "Flashpaper" : title
         content.body = body
         content.threadIdentifier = (threadIdentifier?.isEmpty == false)
             ? threadIdentifier!
             : Self.defaultThreadIdentifier
-        content.badge = NSNumber(value: badge)
+        content.badge = NSNumber(value: currentBadgeCount)
         content.sound = silent ? nil : .default
         if silent {
             content.interruptionLevel = .passive
@@ -235,11 +250,11 @@ final class InboxNotificationReconciler {
 
         // The scene can become active while Notification Center is adding the card.
         let pending = isMedia ? unacknowledgedMediaIDs().contains(id) : ephemeralPeerTapIDs.contains(id)
-        guard pending else {
+        if !pending {
             bridge.removeDelivered([identifier])
-            return
         }
-        await updateBadgeCount(badge)
+        // Adding the notification can apply its old badge after a clear has finished.
+        await updateBadgeCount()
     }
 
     /// Removes the delivered notification for a single consumed tap file immediately.
@@ -251,12 +266,11 @@ final class InboxNotificationReconciler {
     /// unread inbox file list on disk plus any unresolved cross-platform peer media hints.
     func reconcile(unreadURLs: [URL]) async {
         let unreadFileNames = Set(unreadURLs.map(\.lastPathComponent))
-        let activePendingMedia = unacknowledgedMediaIDs()
-        let badge = unreadURLs.count + activePendingMedia.count + ephemeralPeerTapIDs.count
-
-        await updateBadgeCount(badge)
+        latestUnreadInboxCount = unreadURLs.count
+        await updateBadgeCount()
 
         let delivered = await bridge.deliveredRequests()
+        let activePendingMedia = unacknowledgedMediaIDs()
         var staleIdentifiers = [String]()
         for item in delivered {
             // A deferred push may be the only copy of the event until PeerPush reads it.
@@ -285,9 +299,14 @@ final class InboxNotificationReconciler {
         }
     }
 
-    private func updateBadgeCount(_ count: Int) async {
+    private func updateBadgeCount() async {
         do {
-            try await bridge.setBadgeCount(count)
+            // Notification Center can finish overlapping writes out of order.
+            var count: Int
+            repeat {
+                count = currentBadgeCount
+                try await bridge.setBadgeCount(count)
+            } while count != currentBadgeCount
         } catch {
             AppLogger.userNotification.error("Failed updating badge count: \(error.localizedDescription, privacy: .public)")
         }
@@ -309,6 +328,12 @@ final class InboxNotificationReconciler {
             defaults.removeObject(forKey: Self.acknowledgedMediaKey)
         } else {
             defaults.set(map, forKey: Self.pendingMediaKey)
+            if let acknowledged = defaults.stringArray(forKey: Self.acknowledgedMediaKey) {
+                let remaining = acknowledged.filter { map[$0] != nil }
+                if remaining.count != acknowledged.count {
+                    defaults.set(remaining, forKey: Self.acknowledgedMediaKey)
+                }
+            }
         }
         if pendingMediaCount != map.count { pendingMediaCount = map.count }
     }

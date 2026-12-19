@@ -784,7 +784,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         return .noData
     }
 
-    private func currentUnreadInboxURLs() -> [URL] {
+    func currentUnreadInboxURLs() -> [URL] {
         if case let .completedFetching(urls) = Current.inboxURLsSubject.value {
             return urls ?? []
         }

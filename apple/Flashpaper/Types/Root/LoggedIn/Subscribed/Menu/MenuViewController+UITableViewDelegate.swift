@@ -36,6 +36,8 @@ extension MenuViewController: UITableViewDelegate {
             navigationController?.pushViewController(MusicSettingsViewController(), animated: true)
         case IndexPath(row: 3, section: 2):
             navigationController?.pushViewController(SensorSettingsViewController(), animated: true)
+        case Self.clearPendingMediaPath:
+            present(clearPendingMediaAlert(), animated: true)
         case IndexPath(row: 0, section: 3):
             guard let settings = URL(string: UIApplication.openSettingsURLString) else { return }
             UIApplication.shared.open(settings)

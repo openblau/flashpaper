@@ -1547,6 +1547,114 @@ struct InboxNotificationReconcilerTests {
         #expect(restarted.totalBadgeCount(unreadInboxCount: 0) == 1)
     }
 
+    @Test func `clearing pending media preserves new alerts and playable media across relaunch`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+        inbox.recordPendingPeerMedia("late")
+        inbox.recordPendingPeerMedia("arriving")
+        let confirmed = inbox.pendingPeerMediaIDs()
+        // While the confirmation is open, one video finishes and another alert appears.
+        #expect(inbox.markPendingPeerMediaResolved("arriving"))
+        inbox.recordPendingPeerMedia("new")
+        inbox.recordEphemeralPeerTap("tap")
+        for id in ["late", "new", "tap"] {
+            await inbox.postPeerNotification(
+                id: id, title: "Group", body: "Flash", threadIdentifier: nil,
+                isMedia: id != "tap", replacingRemoteRoute: nil, replacingRemoteBox: nil,
+                unreadInboxCount: 1, silent: false
+            )
+        }
+        #expect(center.delivered.count == 3)
+        let unread = [URL(filePath: "/tmp/inbox/arriving.mov")]
+        await inbox.clearPendingPeerMedia(confirmed, unreadURLs: unread)
+        #expect(inbox.pendingMediaCount == 1)
+        #expect(inbox.pendingPeerMediaIDs() == ["new"])
+        #expect(center.delivered.map(\.identifier) == ["flashpaper-peer-media-new", "tap"])
+        #expect(center.badgeHistory.last == 3)
+        let restarted = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+        #expect(restarted.pendingPeerMediaIDs() == ["new"])
+        await restarted.clearPendingPeerMedia(["new"], unreadURLs: unread)
+        #expect(center.badgeHistory.last == 1)
+        #expect(InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge()).pendingMediaCount == 0)
+    }
+
+    @Test func `reset removes a stale app badge and media cards even when the last alert already expired`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var time: TimeInterval = 100
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge(), now: { time })
+        inbox.recordPendingPeerMedia("old")
+        await inbox.postPeerNotification(
+            id: "old", title: "Group", body: "Flash", threadIdentifier: nil,
+            isMedia: true, replacingRemoteRoute: nil, replacingRemoteBox: nil,
+            unreadInboxCount: 0, silent: false
+        )
+        #expect(center.badgeHistory.last == 1)
+        time += InboxNotificationReconciler.pendingTTL + 1
+        #expect(inbox.pendingPeerMediaIDs().isEmpty)
+        await inbox.clearPendingPeerMedia([], unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test func `a notification finishing after Clear cannot put the badge back`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var bridge = center.makeBridge()
+        let add = bridge.add
+        var onAdd: (@MainActor () async -> Void)?
+        bridge.add = { request in
+            await onAdd?()
+            try await add(request)
+            center.badgeHistory.append(request.content.badge?.intValue ?? 0)
+        }
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: bridge)
+        inbox.recordPendingPeerMedia("late")
+        onAdd = { [weak inbox] in
+            await inbox?.clearPendingPeerMedia(["late"], unreadURLs: [])
+        }
+        await inbox.postPeerNotification(
+            id: "late", title: "Group", body: "Flash", threadIdentifier: nil,
+            isMedia: true, replacingRemoteRoute: nil, replacingRemoteBox: nil,
+            unreadInboxCount: 0, silent: false
+        )
+        #expect(center.badgeHistory == [0, 1, 0])
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test @MainActor func `settings clears seven pending alerts and offers a badge reset when empty`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+        let menu = MenuViewController()
+        menu.inboxNotifications = inbox
+        menu.loadViewIfNeeded()
+        let path = MenuViewController.clearPendingMediaPath
+        let empty = menu.tableView(menu.tableView, cellForRowAt: path)
+        #expect(empty.textLabel?.text == "Reset App Badge")
+        #expect(empty.isUserInteractionEnabled)
+        #expect(menu.clearPendingMediaAlert().actions.map(\.style) == [.cancel, .default])
+        for i in 1...7 { inbox.recordPendingPeerMedia("pending-\(i)", foreground: true) }
+        let pending = menu.tableView(menu.tableView, cellForRowAt: path)
+        #expect(pending.textLabel?.text == "Clear Pending Media")
+        #expect(pending.detailTextLabel?.text == "7 pending on this iPhone")
+        #expect(pending.isUserInteractionEnabled)
+        #expect(pending.imageView?.image != nil)
+        let alert = menu.clearPendingMediaAlert()
+        #expect(alert.message?.contains("7 pending alerts") == true)
+        #expect(alert.message?.contains("app badge") == true)
+        #expect(alert.actions.map(\.style) == [.cancel, .destructive])
+        #expect(inbox.pendingMediaCount == 7)
+        await inbox.clearPendingPeerMedia(inbox.pendingPeerMediaIDs(), unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
+        #expect(menu.tableView(menu.tableView, cellForRowAt: path).textLabel?.text == "Reset App Badge")
+    }
+
     @Test func `pending peer media upgrades generic APNs alert silently and deduplicates on commit`() async {
         let (defaults, suite) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
