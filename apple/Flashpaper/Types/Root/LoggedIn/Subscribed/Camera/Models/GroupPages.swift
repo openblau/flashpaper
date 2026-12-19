@@ -24,15 +24,25 @@ final class GroupPages {
         return [id.zoneID.ownerName, id.zoneID.zoneName, id.recordName]
     }
 
-    func save(_ records: [CKRecord], account: String) {
-        defaults.set(records.map(identity), forKey: "camera.groupOrder.\(account)")
+    private func orderKey(_ account: String) -> String { "camera.groupOrder.\(account)" }
+
+    func save(_ records: [CKRecord], account: String, legacyAccount: String? = nil) {
+        defaults.set(records.map(identity), forKey: orderKey(account))
+        if let legacyAccount, legacyAccount != account {
+            defaults.removeObject(forKey: orderKey(legacyAccount))
+        }
         changes.send(())
     }
 
-    func ordered(_ records: [CKRecord], account: String?) -> [CKRecord] {
-        guard let account, let ids = defaults.array(forKey: "camera.groupOrder.\(account)") as? [[String]] else {
-            return records
+    func ordered(_ records: [CKRecord], account: String?, legacyAccount: String? = nil) -> [CKRecord] {
+        guard let account else { return records }
+        if defaults.array(forKey: orderKey(account)) == nil,
+           let legacyAccount, legacyAccount != account,
+           let legacyIDs = defaults.array(forKey: orderKey(legacyAccount)) as? [[String]] {
+            defaults.set(legacyIDs, forKey: orderKey(account))
+            defaults.removeObject(forKey: orderKey(legacyAccount))
         }
+        guard let ids = defaults.array(forKey: orderKey(account)) as? [[String]] else { return records }
         var remaining = Dictionary(uniqueKeysWithValues: records.map { (identity($0), $0) })
         var ordered = ids.compactMap { remaining.removeValue(forKey: $0) }
         // Append new groups in the existing creation order. A partial fetch
@@ -51,7 +61,8 @@ final class GroupPages {
     }
 
     static func reordered(from initial: NSDiffableDataSourceSnapshot<Int, GroupValue>,
-                          to final: NSDiffableDataSourceSnapshot<Int, GroupValue>) -> [CKRecord] {
+                          to final: NSDiffableDataSourceSnapshot<Int, GroupValue>) -> [CKRecord]
+    {
         // UIKit leaves the source page short and the destination overfull.
         // Pin the dragged tile to the requested page before packing the others.
         var values = final.itemIdentifiers

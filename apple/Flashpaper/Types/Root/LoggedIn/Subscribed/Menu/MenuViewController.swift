@@ -1,5 +1,5 @@
 // MenuViewController.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import CloudKit
 import Combine
@@ -11,46 +11,61 @@ import WeatherKit
 
 final class MenuViewController: UIViewController {
     var isFlushingMessages = false
-    static let clearPendingMediaPath = IndexPath(row: 4, section: 2)
     var inboxNotifications = InboxNotificationReconciler.shared
     private var pendingMediaObservation: AnyCancellable?
 
-    let menuSections: [SectionItem] = [
+    static let sections: [SectionItem] = [
         SectionItem(header: L10n.titleProfile, menuItems: [
-            MenuItem(systemName: "person.crop.square", titleText: L10n.titleProfile),
-            MenuItem(systemName: "heart.fill", titleText: L10n.titleSavedTaps, subtitleText: "On this iPhone"),
+            MenuItem(action: .profile, systemName: "person.crop.square", titleText: L10n.titleProfile),
+            MenuItem(action: .savedTaps, systemName: "heart.fill", titleText: L10n.titleSavedTaps, subtitleText: "On this iPhone"),
         ]),
         SectionItem(menuItems: [
-            MenuItem(systemName: "person.2", titleText: L10n.titleMyGroups),
-            MenuItem(systemName: "iphone.gen3.radiowaves.left.and.right",
+            MenuItem(action: .myGroups, systemName: "person.2", titleText: L10n.titleMyGroups),
+            MenuItem(action: .pairNearby, systemName: "iphone.gen3.radiowaves.left.and.right",
                      titleText: "Tap to Pair",
                      subtitleText: "Touch two iPhones together to share or join a group"),
         ]),
         SectionItem(menuItems: [
-            MenuItem(systemName: "square.and.arrow.down", titleText: L10n.titleAutoSave, subtitleText: L10n.subtitleAutoAve),
-            MenuItem(systemName: "hand.draw", titleText: L10n.titleVisualizer, subtitleText: L10n.subtitleVisualizer),
-            MenuItem(systemName: "music.note", titleText: "Music"),
-            MenuItem(systemName: "slider.horizontal.3", titleText: "Sensors", subtitleText: "Location, motion and weather"),
-            MenuItem(systemName: "xmark.circle", titleText: "Clear Pending Media"),
+            MenuItem(action: .autoSave, systemName: "square.and.arrow.down", titleText: L10n.titleAutoSave, subtitleText: L10n.subtitleAutoAve),
+            MenuItem(action: .visualizer, systemName: "hand.draw", titleText: L10n.titleVisualizer, subtitleText: L10n.subtitleVisualizer),
+            MenuItem(action: .music, systemName: "music.note", titleText: "Music"),
+            MenuItem(action: .sensors, systemName: "slider.horizontal.3", titleText: "Sensors", subtitleText: "Location, motion and weather"),
+            MenuItem(action: .clearPendingMedia, systemName: "xmark.circle", titleText: "Clear Pending Media"),
         ]),
         SectionItem(menuItems: [
-            MenuItem(systemName: "gear", titleText: L10n.titleSettings, subtitleText: L10n.subtitleSettings),
-            MenuItem(systemName: "cloud.sun.fill", titleText: "Apple Weather", subtitleText: "Data Sources"),
+            MenuItem(action: .settings, systemName: "gear", titleText: L10n.titleSettings, subtitleText: L10n.subtitleSettings),
+            MenuItem(action: .weatherSources, systemName: "cloud.sun.fill", titleText: "Apple Weather", subtitleText: "Data Sources"),
         ]),
         SectionItem(header: "iCloud Storage",
                     menuItems: [
-                        MenuItem(systemName: "icloud.slash",
+                        MenuItem(action: .flushMessages, systemName: "icloud.slash",
                                  titleText: "Flush Undownloaded Messages",
                                  subtitleText: "Delete unopened messages from iCloud"),
-                        MenuItem(systemName: "clock.arrow.circlepath",
+                        MenuItem(action: .autoFlushPolicy, systemName: "clock.arrow.circlepath",
                                  titleText: "Auto-Flush Server Messages",
                                  subtitleText: AutoFlushPolicy.current().subtitle),
                     ]),
         SectionItem(header: "Security",
                     menuItems: [
-                        MenuItem(systemName: "lock.shield", titleText: L10n.titleResetKeys, subtitleText: L10n.subtilteResetKeys),
+                        MenuItem(action: .resetKeys, systemName: "lock.shield", titleText: L10n.titleResetKeys, subtitleText: L10n.subtilteResetKeys),
                     ]),
     ]
+
+    var menuSections: [SectionItem] { Self.sections }
+
+    static func indexPath(for action: MenuAction) -> IndexPath? {
+        for (section, item) in sections.enumerated() {
+            if let row = item.menuItems.firstIndex(where: { $0.action == action }) {
+                return IndexPath(row: row, section: section)
+            }
+        }
+        return nil
+    }
+
+    static let clearPendingMediaPath: IndexPath = {
+        guard let path = indexPath(for: .clearPendingMedia) else { preconditionFailure("Missing clear-pending-media row") }
+        return path
+    }()
 
     lazy var tableView: UITableView = {
         let t = UITableView(frame: .zero, style: .insetGrouped)
@@ -93,7 +108,8 @@ final class MenuViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        tableView.reloadRows(at: [IndexPath(row: 0, section: 0), IndexPath(row: 2, section: 2), IndexPath(row: 1, section: 4)], with: .none)
+        let paths = [MenuAction.profile, .music, .autoFlushPolicy].compactMap { Self.indexPath(for: $0) }
+        tableView.reloadRows(at: paths, with: .none)
     }
 
     // MARK: - Actions
@@ -101,7 +117,7 @@ final class MenuViewController: UIViewController {
     func showWeatherSources() {
         Task { [weak self] in
             let source = try? await WeatherService.shared.attribution
-            guard let self, viewIfLoaded?.window != nil, presentedViewController == nil else { return }
+            guard let self, canPresentGroupShare else { return }
             if let source {
                 present(SFSafariViewController(url: source.legalPageURL), animated: true)
             } else {
@@ -279,7 +295,9 @@ final class MenuViewController: UIViewController {
                 Haptics.play(.selection)
                 AutoFlushPolicy.setCurrent(policy)
                 UserDefaults.standard.removeObject(forKey: Constant.lastAutoFlushDate)
-                self?.tableView.reloadRows(at: [IndexPath(row: 1, section: 4)], with: .automatic)
+                if let path = Self.indexPath(for: .autoFlushPolicy) {
+                    self?.tableView.reloadRows(at: [path], with: .automatic)
+                }
                 if policy != .off {
                     Task {
                         await CKContainer.flashpaper.autoFlushExpiredMessagesIfEnabled()
@@ -324,11 +342,13 @@ final class MenuViewController: UIViewController {
                     message = "Deleted \(report.deletedCount) of \(report.matchedCount) messages (\(report.failedCount) could not be removed)."
                 }
 
+                guard self.canPresentGroupShare else { return }
                 let alert = UIAlertController(title: "iCloud Storage", message: message, preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default) { _ in Haptics.play(.tap) })
                 self.present(alert, animated: true)
             } catch {
                 Haptics.play(.error)
+                guard self.canPresentGroupShare else { return }
                 let alert = UIAlertController(
                     title: "Flush Failed",
                     message: error.localizedDescription,
@@ -357,7 +377,8 @@ extension MenuViewController: PHPickerViewControllerDelegate {
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
         guard let itemProvider = results.first?.itemProvider,
-              itemProvider.canLoadObject(ofClass: UIImage.self) else {
+              itemProvider.canLoadObject(ofClass: UIImage.self)
+        else {
             return
         }
 

@@ -19,6 +19,7 @@ final class ProfileSetupViewController: UIViewController {
     private var selectedPhoto: Data?
     private var editedName = false
     private var saving = false
+    private var dismissalPending = false
     private var loadingPhoto = false
     private var busy: Bool { saving || loadingPhoto }
     private let photoButton = UIButton(type: .custom)
@@ -32,7 +33,12 @@ final class ProfileSetupViewController: UIViewController {
     let continueButton = UIButton(configuration: .prominentGlass())
 
     static func shouldPresent(for profile: CKRecord, duringOnboarding: Bool, defaults: UserDefaults = .standard) -> Bool {
-        guard !defaults.bool(forKey: Constant.profileSetupKey(for: profile.recordID.recordName)) else { return false }
+        let key = Constant.profileSetupKey(for: profile.stableAccountIdentifier)
+        let legacyKey = Constant.profileSetupKey(for: profile.recordID.recordName)
+        if defaults.bool(forKey: key) || defaults.bool(forKey: legacyKey) {
+            defaults.set(true, forKey: key)
+            return false
+        }
         let missingName = ProfileName.usable(profile[UserAliasKey.name] as? String) == nil
         return missingName || (duringOnboarding && profile[UserAliasKey.avatar] == nil)
     }
@@ -170,6 +176,15 @@ final class ProfileSetupViewController: UIViewController {
         if let scene = view.window?.windowScene {
             overrideUserInterfaceStyle = scene.traitCollection.userInterfaceStyle
         }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard dismissalPending else { return }
+        dismissalPending = false
+        saving = false
+        continueButton.configuration?.showsActivityIndicator = false
+        refresh()
     }
 
     private func makePhotoControl() -> UIView {
@@ -334,8 +349,9 @@ final class ProfileSetupViewController: UIViewController {
 
     private func finish() {
         saving = true
+        dismissalPending = true
         refresh()
-        UserDefaults.standard.set(true, forKey: Constant.profileSetupKey(for: profile.recordID.recordName))
+        UserDefaults.standard.set(true, forKey: Constant.profileSetupKey(for: profile.stableAccountIdentifier))
         dismiss(animated: true, completion: onFinish)
     }
 }

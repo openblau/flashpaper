@@ -1,5 +1,5 @@
 // CKContainer+User.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import CloudKit
 import os
@@ -20,7 +20,7 @@ extension CKContainer {
 
     nonisolated static func signInRetryDelay(for error: CKError) -> TimeInterval? {
         let delay = error.retryAfterSeconds ?? (error.userInfo[CKErrorRetryAfterKey] as? NSNumber)?.doubleValue
-        guard let delay, delay.isFinite, (0...5).contains(delay) else { return nil }
+        guard let delay, delay.isFinite, (0 ... 5).contains(delay) else { return nil }
         return delay
     }
 
@@ -61,7 +61,8 @@ extension CKContainer {
         // If we already have a cached record matching this iCloud user, emit it immediately.
         if !refresh, let data = UserDefaults.standard.data(forKey: Constant.userAccount),
            let cached = try? CKRecord.unarchive(data: data),
-           (cached[UserAliasKey.creator] as? CKRecord.Reference)?.recordID == recordID {
+           (cached[UserAliasKey.creator] as? CKRecord.Reference)?.recordID == recordID
+        {
             Current.cloudKitUserSubject.send(cached)
             let cachedName = ProfileName.usable(cached[UserAliasKey.name] as? String) ?? ProfileName.placeholder
             UserDefaults.standard.set(cachedName, forKey: Constant.currentUserName)
@@ -72,7 +73,8 @@ extension CKContainer {
         let aliasRecordID = Self.userAliasRecordID(for: recordID)
         if let existing = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase),
            existing.isCreatedBy(recordID, currentUserID: recordID),
-           (existing[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == recordID.recordName {
+           (existing[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == recordID.recordName
+        {
             cacheUserRecord(existing)
             return existing
         }
@@ -84,11 +86,12 @@ extension CKContainer {
             let existingRecords = try await fetchAllRecords(matching: query, in: publicCloudDatabase)
                 .filter {
                     $0.isCreatedBy(recordID, currentUserID: recordID) &&
-                    ($0[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == recordID.recordName
+                        ($0[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == recordID.recordName
                 }
             if let existing = existingRecords
                 .sorted(by: { ($0.modificationDate ?? .distantPast) > ($1.modificationDate ?? .distantPast) })
-                .first {
+                .first
+            {
                 cacheUserRecord(existing)
                 return existing
             }
@@ -108,12 +111,14 @@ extension CKContainer {
             return saved
         } catch let ckError as CKError where ckError.code == .serverRecordChanged {
             if let serverRecord = ckError.userInfo[CKRecordChangedErrorServerRecordKey] as? CKRecord,
-               serverRecord.isCreatedBy(recordID, currentUserID: recordID) {
+               serverRecord.isCreatedBy(recordID, currentUserID: recordID)
+            {
                 cacheUserRecord(serverRecord)
                 return serverRecord
             }
             if let fetched = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase),
-               fetched.isCreatedBy(recordID, currentUserID: recordID) {
+               fetched.isCreatedBy(recordID, currentUserID: recordID)
+            {
                 cacheUserRecord(fetched)
                 return fetched
             }
@@ -201,7 +206,8 @@ extension CKContainer {
                     guard participant != share.currentUserParticipant,
                           let userID = participant.userIdentity.userRecordID,
                           userID != currentUserID,
-                          userID.recordName != CKCurrentUserDefaultName else {
+                          userID.recordName != CKCurrentUserDefaultName
+                    else {
                         continue
                     }
                     participantIDs.insert(userID)
@@ -274,7 +280,8 @@ extension CKContainer {
             var image: UIImage?
             if let avatarAsset = userRecord[UserAliasKey.avatar] as? CKAsset,
                let avatarURL = avatarAsset.fileURL,
-               let imageData = try? Data(contentsOf: avatarURL) {
+               let imageData = try? Data(contentsOf: avatarURL)
+            {
                 image = UIImage(data: imageData)
             }
 
@@ -293,7 +300,8 @@ extension CKContainer {
 
     private func isCurrentUserAlias(_ record: CKRecord) -> Bool {
         if let cachedData = UserDefaults.standard.data(forKey: Constant.userAccount),
-           let cached = try? CKRecord.unarchive(data: cachedData) {
+           let cached = try? CKRecord.unarchive(data: cachedData)
+        {
             return cached.recordID == record.recordID
         }
         return false
@@ -305,8 +313,9 @@ extension CKContainer {
         if let uploadedAvatar {
             UserDefaults.standard.set(uploadedAvatar, forKey: Constant.currentUserAvatar)
         } else if let avatarAsset = record[UserAliasKey.avatar] as? CKAsset,
-           let avatarURL = avatarAsset.fileURL,
-           let imageData = try? Data(contentsOf: avatarURL) {
+                  let avatarURL = avatarAsset.fileURL,
+                  let imageData = try? Data(contentsOf: avatarURL)
+        {
             UserDefaults.standard.set(imageData, forKey: Constant.currentUserAvatar)
         } else if record[UserAliasKey.avatar] == nil || !isCurrentUserAlias(record) {
             UserDefaults.standard.removeObject(forKey: Constant.currentUserAvatar)
@@ -315,6 +324,12 @@ extension CKContainer {
             UserDefaults.standard.set(data, forKey: Constant.userAccount)
         }
         Current.cloudKitUserSubject.send(record)
+    }
+}
+
+nonisolated extension CKRecord {
+    var stableAccountIdentifier: String {
+        (self[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName ?? recordID.recordName
     }
 }
 
@@ -330,7 +345,8 @@ nonisolated enum ProfileName {
     // Only the public profile is eligible for capture, never a private sign-in suggestion.
     static func cachedSender(defaults: UserDefaults = .standard) -> String? {
         if let data = defaults.data(forKey: Constant.userAccount),
-           let record = try? CKRecord.unarchive(data: data) {
+           let record = try? CKRecord.unarchive(data: data)
+        {
             guard let owner = record[UserAliasKey.creator] as? CKRecord.Reference,
                   owner.recordID.recordName == defaults.string(forKey: Constant.currentUserRecordName) else { return nil }
             if let name = sender(record[UserAliasKey.name] as? String) { return name }

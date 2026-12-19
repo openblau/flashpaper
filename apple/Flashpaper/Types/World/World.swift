@@ -1,5 +1,5 @@
 // World.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import AVFoundation
 import CloudKit
@@ -63,6 +63,13 @@ nonisolated struct FriendContact: Hashable, Sendable {
     let displayName: String
 }
 
+nonisolated enum CameraGroupSnapshot {
+    static func combining(native: [CKRecord]?, joined: [CKRecord]) -> [CKRecord]? {
+        guard let native else { return nil }
+        return native + joined
+    }
+}
+
 struct World {
     let pki = PublicKeyCryptography()
 
@@ -114,8 +121,7 @@ struct World {
             .receive(on: DispatchQueue.main)
             .map { snapshot, _ in
                 let joined = PeerPush.shared.memberships().filter { !$0.owned && $0.state == .member }
-                let native = snapshot.groups
-                let combined = joined.isEmpty ? native : (native ?? []) + joined.map { $0.displayRecord }
+                let combined = CameraGroupSnapshot.combining(native: snapshot.groups, joined: joined.map { $0.displayRecord })
                 return (groups: combined, account: snapshot.account)
             }
             .eraseToAnyPublisher()
@@ -124,8 +130,10 @@ struct World {
     var groupsByPage: AnyPublisher<(groups: [CKRecord]?, account: String?), Never> {
         cloudKitGroupsSubject.combineLatest(cloudKitUserSubject, groupPages.changes)
             .map { [groupPages] records, user, _ in
-                let account = user?.recordID.recordName
-                return (groups: records.map { groupPages.ordered($0, account: account) }, account: account)
+                let account = user?.stableAccountIdentifier
+                return (groups: records.map {
+                    groupPages.ordered($0, account: account, legacyAccount: user?.recordID.recordName)
+                }, account: account)
             }
             // An unchanged iCloud snapshot should not interrupt a camera gesture or
             // an in-progress reorder. Keep nil (loading) distinct from an empty page.
