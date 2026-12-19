@@ -88,6 +88,8 @@ resource "google_firestore_field" "push_routes_expiry" {
   database   = google_firestore_database.default.name
   collection = "pushRoutes"
   field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
+  index_config {}
   ttl_config {}
 }
 
@@ -96,6 +98,8 @@ resource "google_firestore_field" "push_limits_expiry" {
   database   = google_firestore_database.default.name
   collection = "pushLimits"
   field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
+  index_config {}
   ttl_config {}
 }
 
@@ -104,6 +108,8 @@ resource "google_firestore_field" "push_route_limits_expiry" {
   database   = google_firestore_database.default.name
   collection = "pushRouteLimits"
   field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
+  index_config {}
   ttl_config {}
 }
 
@@ -112,6 +118,8 @@ resource "google_firestore_field" "stream_tickets_expiry" {
   database   = google_firestore_database.default.name
   collection = "streamTickets"
   field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
+  index_config {}
   ttl_config {}
 }
 

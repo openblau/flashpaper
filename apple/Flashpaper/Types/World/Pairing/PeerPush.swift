@@ -200,6 +200,11 @@ final class PeerPush: NSObject, MessagingDelegate {
     var hasAPNSToken = false
     private(set) var registration: Task<Void, Never>?
     private var departureRetry: Task<Void, Never>?
+    /// Revocation of the previous account's routes; registration waits for it so it never races a re-register.
+    private(set) var accountRetirement: Task<Void, Never>?
+    private var rateLimitRetry: Task<Void, Never>?
+    /// How long registration pauses after peerPush answers HTTP 429 before resuming where it stopped.
+    var rateLimitPause: Duration = .seconds(60)
     private let log = Logger(subsystem: "com.joeblau.flashpaper", category: "PeerPush")
 
     init(
@@ -354,6 +359,11 @@ final class PeerPush: NSObject, MessagingDelegate {
         ])
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 403, let token {
+            // The server no longer holds a live route for this channel (revoked, expired or pruned after
+            // a permanent token error). Drop the 24h registration stamp so the next refresh re-registers.
+            defaults.removeObject(forKey: stamp(token, channel))
+        }
         guard status == 200,
               let json = try? JSONDecoder().decode([String: String].self, from: data),
               let ticket = json["ticket"], ticket.utf8.count == 43 else {
@@ -456,8 +466,42 @@ final class PeerPush: NSObject, MessagingDelegate {
     func resetForAccountChange() {
         registration?.cancel()
         registration = nil
+        rateLimitRetry?.cancel()
+        rateLimitRetry = nil
         PhoneMedia.shared.stop()
+        retireAccountRoutes()
         groupChanges.send()
+    }
+
+    /// Identity keys are account-scoped, so once the account changes or signs out nothing would ever revoke
+    /// its peer and link routes, and paired phones' alerts would keep reaching this device's token. Local
+    /// pairings, links and pending handoffs stay for when the same account returns: `refresh()` waits for
+    /// this retirement and re-registers because the registration stamps are cleared here.
+    private func retireAccountRoutes() {
+        var routes = [(route: String, owner: String)]()
+        for key in activeIdentities() {
+            for peer in deliveryPeers(key) {
+                guard let channel = try? PeerChannel(local: key, peer: peer) else { continue }
+                routes.append((channel.incoming, channel.owner))
+            }
+            let prefix = "peer.invite." + key.publicKey.rawRepresentation.pushBase64 + "."
+            for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+                guard let stored = storedCredential(for: slot), stored.count >= 2 else { continue }
+                routes.append((String(slot.dropFirst(prefix.count)), stored[1]))
+            }
+        }
+        guard !routes.isEmpty else { return }
+        for slot in defaults.dictionaryRepresentation().keys where slot.hasPrefix("peer.registration.") {
+            defaults.removeObject(forKey: slot)
+        }
+        let previous = accountRetirement
+        accountRetirement = Task {
+            await previous?.value
+            for (route, owner) in routes {
+                do { try await post(["action": "revoke", "route": route, "owner": owner]) }
+                catch { log.error("Previous account route revocation failed. The registration will expire.") }
+            }
+        }
     }
 
     /// Migrates a remote peer's local pairing, label, lists, groups, and profile cache after verifying `FPK1`.
@@ -671,7 +715,25 @@ final class PeerPush: NSObject, MessagingDelegate {
     }
 
     private func stamp(_ token: String, _ channel: PeerChannel) -> String {
-        "peer.registration." + Data(SHA256.hash(data: Data((token + channel.incoming).utf8))).pushBase64
+        stamp(token, route: channel.incoming)
+    }
+
+    private func stamp(_ token: String, route: String) -> String {
+        "peer.registration." + Data(SHA256.hash(data: Data((token + route).utf8))).pushBase64
+    }
+
+    /// Resumes a registration pass that peerPush paced with HTTP 429. Unregistered routes keep no stamp,
+    /// so the next pass continues exactly where this one stopped instead of dropping the remainder.
+    private func pauseForRateLimit() {
+        guard rateLimitRetry == nil else { return }
+        log.error("Peer push registration paused by rate limit")
+        let pause = rateLimitPause
+        rateLimitRetry = Task {
+            try? await Task.sleep(for: pause)
+            guard !Task.isCancelled else { return }
+            rateLimitRetry = nil
+            refresh()
+        }
     }
 
     private func registerChannel(_ channel: PeerChannel, token: String) async throws {
@@ -687,7 +749,9 @@ final class PeerPush: NSObject, MessagingDelegate {
         defaults.set([newPeer.pushBase64, id.uuidString], forKey: slot)
     }
 
-    private func completePendingHandoffs(token: String) async {
+    /// Returns `false` when peerPush paced the pass with HTTP 429 and remaining work must wait.
+    @discardableResult
+    private func completePendingHandoffs(token: String) async -> Bool {
         for key in activeIdentities() {
             let prefix = "peer.rotate.ack." + key.publicKey.rawRepresentation.pushBase64 + "."
             for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
@@ -715,12 +779,15 @@ final class PeerPush: NSObject, MessagingDelegate {
                     defaults.removeObject(forKey: slot)
                     defaults.removeObject(forKey: stamp(token, oldChannel))
                 } catch is CancellationError {
-                    return
+                    return true
+                } catch PushError.rejected(429) {
+                    return false
                 } catch {
                     log.error("Peer key rotation acknowledgement deferred")
                 }
             }
         }
+        return true
     }
 
     func pruneRouteMetadata(now: Int64 = Int64(Date().timeIntervalSince1970)) {
@@ -770,13 +837,16 @@ final class PeerPush: NSObject, MessagingDelegate {
         registration?.cancel()
         guard let token, let current = identity() else { return }
         let legacy = legacyIdentity()
+        let retirement = accountRetirement
         registration = Task {
+            await retirement?.value
             // 1. Register routes for all peers under the active key.
             for peer in deliveryPeers(current) {
                 guard !Task.isCancelled, self.token == token, identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
                 do {
                     try await registerChannel(try PeerChannel(local: current, peer: peer), token: token)
                 } catch is CancellationError { return }
+                catch PushError.rejected(429) { return pauseForRateLimit() }
                 catch { log.error("Peer push registration deferred") }
             }
 
@@ -799,12 +869,35 @@ final class PeerPush: NSObject, MessagingDelegate {
                             defaults.set(now, forKey: sentKey)
                         }
                     } catch is CancellationError { return }
+                    catch PushError.rejected(429) { return pauseForRateLimit() }
                     catch { log.error("Peer key rotation probe deferred") }
                 }
             }
             guard !Task.isCancelled, self.token == token,
                   identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
-            await completePendingHandoffs(token: token)
+            guard await completePendingHandoffs(token: token) else { return pauseForRateLimit() }
+
+            // 3. Keep unexpired phone links reachable, including after an account-change retirement.
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            for key in [current] + (legacy.map { [$0] } ?? []) {
+                let prefix = "peer.invite." + key.publicKey.rawRepresentation.pushBase64 + "."
+                for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+                    guard !Task.isCancelled, self.token == token,
+                          identity()?.publicKey.rawRepresentation == current.publicKey.rawRepresentation else { return }
+                    guard let stored = storedCredential(for: slot), stored.count >= 2,
+                          let link = try? PhoneGroupLink(stored[0], now: now) else { continue }
+                    let keyStamp = stamp(token, route: link.route)
+                    guard WallClock.isDue(defaults.double(forKey: keyStamp), now: Date().timeIntervalSince1970, interval: 86400) else {
+                        continue
+                    }
+                    do {
+                        try await post(["action": "register", "token": token, "route": link.route, "owner": stored[1]])
+                        defaults.set(Date().timeIntervalSince1970, forKey: keyStamp)
+                    } catch is CancellationError { return }
+                    catch PushError.rejected(429) { return pauseForRateLimit() }
+                    catch { log.error("Invite push registration deferred") }
+                }
+            }
         }
     }
 

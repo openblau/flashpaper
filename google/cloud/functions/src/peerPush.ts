@@ -89,20 +89,26 @@ export const peerPush = onRequest({
     }
     const body = req.body?.action === "stream" ? parseStream(req.body) : parseBody(req.body);
     const caller = await authenticate(req.get("X-Firebase-AppCheck"), req.get("Authorization"));
-    // No message documents. Caller and stable route counters are separate from private tokens.
+    // No message documents. Caller and stable owner counters are separate from private tokens.
+    // Route management (register/revoke/stream) is charged to the route *and* its owner credential,
+    // so it survives an App Check token refresh but never shares a bucket with senders: anyone who
+    // knows a destination route (every paired peer) cannot exhaust its owner's management calls.
+    // Sends are charged per caller here and per destination by transition()'s route send limit.
     const bucket = db.collection("pushLimits").doc(digest(caller));
-    const routeBucket = db.collection("pushRouteLimits").doc(digest(body.route));
+    const ownerBucket = "owner" in body
+      ? db.collection("pushRouteLimits").doc(digest("owner/v1\n" + body.route + "\n" + body.owner))
+      : undefined;
     const minute = Math.floor(now / 60000);
     await db.runTransaction(async tx => {
-      const [limit, routeLimit] = await Promise.all([tx.get(bucket), tx.get(routeBucket)]);
+      const [limit, ownerLimit] = await Promise.all([tx.get(bucket), ownerBucket ? tx.get(ownerBucket) : undefined]);
       const limitData = limit.data();
-      const routeLimitData = routeLimit.data();
+      const ownerLimitData = ownerLimit?.data();
       const count = limitData?.minute === minute ? limitData.count + 1 : 1;
-      const routeCount = routeLimitData?.minute === minute ? routeLimitData.count + 1 : 1;
-      if (count > 90 || routeCount > 90) throw new Rejected(429);
+      const ownerCount = ownerLimitData?.minute === minute ? ownerLimitData.count + 1 : 1;
+      if (count > 90 || ownerCount > 90) throw new Rejected(429);
       const expiresAt = new Date(now + 3600_000);
       tx.set(bucket, { minute, count, expiresAt });
-      tx.set(routeBucket, { minute, count: routeCount, expiresAt });
+      if (ownerBucket) tx.set(ownerBucket, { minute, count: ownerCount, expiresAt });
     });
     if (body.action === "stream") {
       const routes = db.collection("pushRoutes");

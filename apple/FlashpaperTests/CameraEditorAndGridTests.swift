@@ -2409,3 +2409,188 @@ struct PairedReliabilityTests {
         try await PhotoLibraryAsset.validateVideo(at: valid)
     }
 }
+
+@Suite("Paired route lifecycle", .serialized, .timeLimit(.minutes(2)))
+@MainActor
+struct PairedRouteLifecycleTests {
+    private typealias Key = Curve25519.KeyAgreement.PrivateKey
+
+    private func isolatedDefaults() throws -> (UserDefaults, String) {
+        let suite = "Flashpaper.issue80.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        return (defaults, suite)
+    }
+
+    private func pair(_ defaults: UserDefaults, local: Key, peer: Data) {
+        defaults.set(true, forKey: "pairedPhones." + local.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString())
+    }
+
+    private func stamps(_ defaults: UserDefaults) -> [String] {
+        defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("peer.registration.") }
+    }
+
+    @Test("A rotation acknowledgement is persisted, survives an account change and completes from refresh in order")
+    func persistedRotationHandoff() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        let oldPeer = Key()
+        let newPeer = Key()
+        let localPub = local.publicKey.rawRepresentation
+        pair(defaults, local: local, peer: oldPeer.publicKey.rawRepresentation)
+        let id = UUID()
+        let sender = try PeerChannel(local: oldPeer, peer: localPub)
+        let box = try sender.sealBytes(PeerKeyRotate.create(oldKey: oldPeer, newKey: newPeer, peer: localPub, id: id))
+
+        // Offline when FPK1 arrives: the acknowledgement must be persisted rather than fire-and-forget.
+        let offline = PeerPush(defaults: defaults, transport: { _ in throw PushError.rejected(503) }, identity: { local })
+        #expect(await offline.receive(["route": sender.destination, "box": box]) == .newData)
+        let slot = "peer.rotate.ack." + localPub.pushBase64 + "." + oldPeer.publicKey.rawRepresentation.pushBase64
+        #expect(defaults.array(forKey: slot) != nil)
+        offline.resetForAccountChange()
+        await offline.accountRetirement?.value
+        #expect(defaults.array(forKey: slot) != nil)
+
+        var requests = [[String: String]]()
+        let online = PeerPush(defaults: defaults, transport: { requests.append($0) }, identity: { local }, token: "synthetic-fcm")
+        online.refresh()
+        await online.registration?.value
+        let next = try PeerChannel(local: local, peer: newPeer.publicKey.rawRepresentation)
+        let old = try PeerChannel(local: local, peer: oldPeer.publicKey.rawRepresentation)
+        let register = try #require(requests.firstIndex { $0["action"] == "register" && $0["route"] == next.incoming })
+        let ack = try #require(requests.firstIndex { $0["action"] == "silent" && $0["route"] == next.destination })
+        let revoke = try #require(requests.firstIndex { $0["action"] == "revoke" && $0["route"] == old.incoming })
+        #expect(register < ack && ack < revoke)
+        #expect(!requests.contains { $0["action"] == "notify" })
+        let receiver = try PeerChannel(local: newPeer, peer: localPub)
+        let bytes = try receiver.decrypt(try #require(requests[ack]["box"]))
+        let now = Int64(Date().timeIntervalSince1970)
+        #expect(try PeerKeyRotate.decodeAck(bytes, expectedOldPublicKey: oldPeer.publicKey.rawRepresentation, now: now) == id)
+        #expect(defaults.object(forKey: slot) == nil)
+    }
+
+    @Test("An account change revokes the previous account's peer and link routes, then the same account re-registers")
+    func accountChangeRetiresRoutes() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = Key()
+        let peer = Key().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, credentials: PeerCredentialStore(directory: directory),
+                            transport: { requests.append($0) }, identity: { local }, token: "synthetic-fcm")
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let link = try PhoneGroupLink(owner: local.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: UUID(), generation: now, title: "Synthetic", sentAt: now / 1000
+        ))
+        try push.saveLink(link, credential: "link-credential", now: now)
+        let channel = try PeerChannel(local: local, peer: peer)
+        func registered(_ route: String) -> Bool {
+            requests.contains { $0["action"] == "register" && $0["route"] == route }
+        }
+        push.refresh()
+        await push.registration?.value
+        #expect(registered(channel.incoming) && registered(link.route))
+        #expect(stamps(defaults).count == 2)
+
+        requests.removeAll()
+        push.resetForAccountChange()
+        #expect(stamps(defaults).isEmpty)
+        await push.accountRetirement?.value
+        #expect(requests.contains {
+            $0["action"] == "revoke" && $0["route"] == channel.incoming && $0["owner"] == channel.owner
+        })
+        #expect(requests.contains {
+            $0["action"] == "revoke" && $0["route"] == link.route && $0["owner"] == "link-credential"
+        })
+        #expect(push.peers(local) == [peer])
+        #expect(push.storedCredential(for: "peer.invite." + local.publicKey.rawRepresentation.pushBase64 + "." + link.route) != nil)
+
+        requests.removeAll()
+        push.refresh()
+        await push.registration?.value
+        #expect(registered(channel.incoming) && registered(link.route))
+    }
+
+    @Test("A failed registration leaves no stamp and is retried by the next refresh")
+    func failedRegistrationRetries() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        pair(defaults, local: local, peer: Key().publicKey.rawRepresentation)
+        var registers = 0
+        var fail = true
+        let push = PeerPush(defaults: defaults, transport: { body in
+            guard body["action"] == "register" else { return }
+            registers += 1
+            if fail { throw PushError.rejected(503) }
+        }, identity: { local }, token: "synthetic-fcm")
+        push.refresh()
+        await push.registration?.value
+        #expect(registers == 1 && stamps(defaults).isEmpty)
+        fail = false
+        push.refresh()
+        await push.registration?.value
+        #expect(registers == 2 && stamps(defaults).count == 1)
+        push.refresh()
+        await push.registration?.value
+        #expect(registers == 2)
+    }
+
+    @Test("HTTP 429 pauses a registration burst and resumes it without repeating successes")
+    func rateLimitedRegistrationResumes() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        let peers = (0..<4).map { _ in Key().publicKey.rawRepresentation }
+        for peer in peers { pair(defaults, local: local, peer: peer) }
+        var outcomes = [(route: String, status: Int)]()
+        let push = PeerPush(defaults: defaults, transport: { body in
+            guard body["action"] == "register", let route = body["route"] else { return }
+            let status = outcomes.count == 1 ? 429 : 204
+            outcomes.append((route, status))
+            if status != 204 { throw PushError.rejected(status) }
+        }, identity: { local }, token: "synthetic-fcm")
+        push.rateLimitPause = .milliseconds(100)
+        push.refresh()
+        await push.registration?.value
+        #expect(outcomes.map(\.status) == [204, 429])
+
+        for _ in 0..<250 where outcomes.filter({ $0.status == 204 }).count < peers.count {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await push.registration?.value
+        let succeeded = outcomes.filter { $0.status == 204 }.map(\.route)
+        let expected = try peers.map { try PeerChannel(local: local, peer: $0).incoming }
+        #expect(succeeded.count == peers.count)
+        #expect(Set(succeeded) == Set(expected))
+        #expect(stamps(defaults).count == peers.count)
+    }
+
+    @Test("A rotation probe rejected by an older backend never falls back to a visible notify")
+    func silentRotationNeverNotifies() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = Key()
+        let legacy = Key()
+        let peer = Key().publicKey.rawRepresentation
+        pair(defaults, local: legacy, peer: peer)
+        for status in [400, 404, 503] {
+            var requests = [[String: String]]()
+            let push = PeerPush(defaults: defaults, transport: { body in
+                requests.append(body)
+                if body["action"] == "silent" { throw PushError.rejected(status) }
+            }, identity: { current }, legacyIdentity: { legacy }, token: "synthetic-fcm")
+            push.refresh()
+            await push.registration?.value
+            let probes = requests.filter { $0["action"] == "silent" }
+            #expect(probes.count == 1)
+            #expect(probes.first?["route"] == (try PeerChannel(local: legacy, peer: peer)).destination)
+            #expect(!requests.contains { $0["action"] == "notify" }, "HTTP \(status)")
+            #expect(defaults.object(forKey: "peer.rotate.sent." + peer.pushBase64) == nil)
+        }
+    }
+}

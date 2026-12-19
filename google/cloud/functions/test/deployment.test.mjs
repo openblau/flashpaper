@@ -25,3 +25,29 @@ test('App Check IDs use production defaults and accept explicit project override
   process.env.ALLOWED_APP_CHECK_IDS = '{invalid';
   assert.equal(isAllowedAppCheckId('synthetic-app'), false);
 });
+
+test('every short-lived peer routing collection is cleaned up by a Firestore TTL policy on both deploy paths', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const read = path => readFile(new URL(path, import.meta.url), 'utf8');
+  const [source, terraform, indexes] = await Promise.all([
+    read('../src/peerPush.ts'),
+    read('../../terraform/main.tf'),
+    read('../../firestore.indexes.json').then(JSON.parse),
+  ]);
+  // Every collection the endpoint writes holds only records stamped with `expiresAt`.
+  const collections = [...new Set([...source.matchAll(/collection\("([A-Za-z]+)"\)/g)].map(match => match[1]))].sort();
+  assert.deepEqual(collections, ['pushLimits', 'pushRouteLimits', 'pushRoutes', 'streamTickets']);
+  for (const collection of collections) {
+    const resource = [...terraform.matchAll(/^resource "google_firestore_field" "[a-z_]+" \{\n([\s\S]*?)^\}$/gm)]
+      .map(match => match[1])
+      .find(body => body.includes(`collection = "${collection}"`));
+    assert.ok(resource, `Terraform TTL for ${collection}`);
+    assert.match(resource, /field\s+= "expiresAt"/);
+    assert.match(resource, /ttl_config \{\}/);
+    assert.match(resource, /index_config \{\}/);
+    const override = indexes.fieldOverrides.find(field => field.collectionGroup === collection && field.fieldPath === 'expiresAt');
+    assert.ok(override, `Firebase CLI TTL for ${collection}`);
+    assert.equal(override.ttl, true);
+    assert.deepEqual(override.indexes, []);
+  }
+});
