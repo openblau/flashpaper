@@ -49,6 +49,8 @@ class FlashpaperAppContainer(context: Context) {
 
     private val musicHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         sharedHttpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
             .callTimeout(18, TimeUnit.SECONDS)
             .build()
     }
