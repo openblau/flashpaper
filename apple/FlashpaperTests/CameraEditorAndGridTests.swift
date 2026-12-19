@@ -3860,6 +3860,33 @@ struct PeerMigrationGapTests {
         }
     }
 
+    @Test("Refresh re-registers owner-minted links after the wall clock rolled back past the allowed skew")
+    func linkClockRollbackRefresh() async throws {
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let recorder = Recorder()
+        let h = try harness(identity: owner, recorder: recorder, token: "synthetic-fcm")
+        defer { h.cleanup() }
+        // Minted before the clock moved back three days, so its generation is ahead of the current clock.
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let generation = now + 3 * 86_400_000
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: UUID(), generation: generation, title: "Crew", sentAt: generation / 1000))
+        try h.push.saveLink(link, credential: "cred", now: now)
+
+        h.push.refresh()
+        await h.push.registration?.value
+        #expect(recorder.requests.contains { $0["action"] == "register" && $0["route"] == link.route && $0["owner"] == "cred" })
+
+        // After an account-change retirement clears the stamps, the next refresh registers it again.
+        h.push.resetForAccountChange()
+        await h.push.accountRetirement?.value
+        #expect(recorder.requests.contains { $0["action"] == "revoke" && $0["route"] == link.route })
+        recorder.requests.removeAll()
+        h.push.refresh()
+        await h.push.registration?.value
+        #expect(recorder.requests.contains { $0["action"] == "register" && $0["route"] == link.route && $0["owner"] == "cred" })
+    }
+
     @Test("Pre-upgrade invite titles are normalized on receive while legacy links are rejected")
     func legacyInviteTitles() throws {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -3978,6 +4005,74 @@ struct PeerMigrationGapTests {
                                            generation: now, state: state)
             #expect(GroupEffect.apply(signal, from: sender, rows: [received], now: now)?.entry.title == "New name")
         }
+    }
+
+    @Test("A member session asks for a roster once per UI request and keeps only solicited, newer responses")
+    func memberRosterExchange() throws {
+        var exchange = PhoneRosterExchange()
+        func ask(_ row: PhoneMembership) -> Bool { exchange.requestRefresh(row) }
+        func admit(_ frame: MediaFrame, _ row: PhoneMembership) -> Bool { exchange.admitRoster(frame, for: row) }
+        let member = row(Data(repeating: 2, count: 32))
+        let owned = PhoneMembership(group: member.group, title: member.title, peer: member.peer, owned: true,
+                                    generation: member.generation, state: .member)
+        func roster(_ row: PhoneMembership, generation: Int64? = nil, sent: Int64) -> MediaFrame {
+            MediaFrame(type: MediaFrame.roster, group: row.group, generation: generation ?? row.generation,
+                       toOwner: false, id: MediaFrame.profileID, sent: sent, size: 3)
+        }
+
+        // Nothing is solicited before the UI asks, and owners never ask.
+        #expect(exchange.refreshRequest(for: member) == nil)
+        #expect(!admit(roster(member, sent: 10), member))
+        #expect(!ask(owned))
+        #expect(!ask(row(member.peer, state: .invited)))
+
+        #expect(ask(member))
+        let request = try #require(exchange.refreshRequest(for: member, now: 100))
+        #expect(request.isRosterRequest && request.matches(owned, inbound: true) && request.sent == 100)
+        exchange.refreshSent(request, for: member)
+        #expect(exchange.refreshRequest(for: member) == nil, "one request per UI refresh")
+
+        // A newer generation of the same row was not asked about.
+        let renewed = PhoneMembership(group: member.group, title: member.title, peer: member.peer, owned: false,
+                                      generation: member.generation + 1, state: .member)
+        #expect(exchange.refreshRequest(for: renewed) == nil)
+        #expect(!admit(roster(renewed, sent: 10), renewed))
+        #expect(!admit(roster(member, generation: renewed.generation, sent: 10), member))
+
+        #expect(admit(roster(member, sent: 10), member))
+        #expect(!admit(roster(member, sent: 10), member), "a replay is ignored")
+        #expect(!admit(roster(member, sent: 9), member), "never an older snapshot")
+        #expect(admit(roster(member, sent: 11), member))
+
+        // A reconnect re-sends the outstanding request but still refuses older snapshots.
+        exchange.reset()
+        #expect(exchange.refreshRequest(for: member) != nil)
+        #expect(!admit(roster(member, sent: 11), member))
+        // A new UI request asks again on the same session.
+        exchange.refreshSent(try #require(exchange.refreshRequest(for: member)), for: member)
+        #expect(ask(member))
+        #expect(exchange.refreshRequest(for: member) != nil)
+    }
+
+    @Test("An owner session answers each member request time once and at most one snapshot per 5 s")
+    func ownerRosterThrottle() {
+        var exchange = PhoneRosterExchange()
+        func admit(_ frame: MediaFrame, at now: ContinuousClock.Instant) -> Bool {
+            exchange.admitRequest(frame, id: PhoneMembership.ID(group: frame.group, peer: Data(repeating: 2, count: 32), owned: true), now: now)
+        }
+        let member = row(Data(repeating: 2, count: 32))
+        let start = ContinuousClock.now
+        let first = MediaFrame.rosterRequest(for: member, now: 100)
+
+        #expect(admit(first, at: start))
+        #expect(!admit(first, at: start + .seconds(6)), "a replayed request time is ignored")
+        #expect(!admit(MediaFrame.rosterRequest(for: member, now: 101), at: start + .seconds(4)))
+        #expect(!admit(MediaFrame.profileRequest(for: member, now: 102), at: start + .seconds(6)))
+        #expect(admit(MediaFrame.rosterRequest(for: member, now: 103), at: start + .seconds(5)))
+
+        // The throttle is per session: a reconnect may answer at once.
+        exchange.reset()
+        #expect(admit(MediaFrame.rosterRequest(for: member, now: 104), at: start + .seconds(6)))
     }
 
     @Test("A member stores only member-row rosters and never an older snapshot")
