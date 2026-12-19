@@ -24,7 +24,7 @@ The renderer uses a dedicated service account with no project roles. The product
 
 ## Artwork
 
-The Flashpaper wordmark uses the same Newsreader font as [the website](https://flashpaper.joeblau.com/). The editor embeds a Newsreader subset containing the letters in “Flashpaper” from `@fontsource-variable/newsreader@5.2.10` (`newsreader-latin-standard-normal.woff2`). The subset fixes weight 405 and optical size 72 so browsers and the server use the same display glyphs. At the smaller card size, use −0.015em tracking and a 14 px gap beside the icon. Center the capital F vertically on the icon so the two p descenders do not pull the text up. Keep the color at `#fff6e9`. When changing the artwork, export the default editor card to `preview.png` and the “A GROUP” version with an empty inviter to `google/cloud/hosting/public/join/invite-31.jpg`.
+The Flashpaper wordmark uses the same Newsreader font as [the website](https://flashpaper.joeblau.com/). The editor embeds a Newsreader subset containing the letters in “Flashpaper” from `@fontsource-variable/newsreader@5.2.10` (`newsreader-latin-standard-normal.woff2`). The subset fixes weight 405 and optical size 72 so browsers and the server use the same display glyphs. Use −0.03em tracking and an 11 px gap beside the icon. Center the capital F vertically on the icon so the two p descenders do not pull the text up. Keep the color at `#fff6e9`. When changing the artwork, export the default editor card to `preview.png` and the “A GROUP” version with an empty inviter to `google/cloud/hosting/public/join/invite-31.jpg`.
 
 Both passes used the built-in ImageGen tool. The Flashpaper ivory texture and app icon come from the app. The editor includes the font licenses.
 

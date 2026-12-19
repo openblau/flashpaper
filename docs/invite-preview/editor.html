@@ -163,11 +163,11 @@ function draw(canvas, group, inviter, art = {
   }
 
   // Match the site wordmark. The bundled Newsreader subset fixes wght 405 and opsz 72.
-  const typeSize = 42, iconSize = 48, gapToName = 14
-  set(ctx, 'Newsreader', typeSize, -0.015 * typeSize)
+  const typeSize = 42, iconSize = 48, gapToName = 11
+  set(ctx, 'Newsreader', typeSize, -0.03 * typeSize)
   const wordmark = ctx.measureText('Flashpaper')
   const nameOffset = iconSize + gapToName + wordmark.actualBoundingBoxLeft
-  const markX = Math.round(cx - (nameOffset + wordmark.actualBoundingBoxRight) / 2)
+  const markX = cx - (nameOffset + wordmark.actualBoundingBoxRight) / 2
   const markY = 547 - iconSize / 2
   ctx.save()
   ctx.beginPath()
