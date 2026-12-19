@@ -161,17 +161,18 @@ object FlashMusicNowPlayingReader {
         )
     }
 
-    private fun selectPreferredController(controllers: List<MediaController>): MediaController? {
-        if (controllers.isEmpty()) return null
-        val playing = controllers.filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }
-        val pool = playing.ifEmpty { controllers }
+    internal fun selectPreferredController(controllers: List<MediaController>): MediaController? {
+        val candidates = controllers.filter { controller ->
+            val metadata = controller.metadata
+            val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
+            title != null
+        }
+        val playing = candidates.filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+        val pool = playing.ifEmpty { candidates }
         return pool.firstOrNull { it.packageName == MusicProviderMeta.YOUTUBE_MUSIC_PACKAGE }
             ?: pool.firstOrNull { it.packageName == MusicProviderMeta.SPOTIFY_PACKAGE }
-            ?: pool.firstOrNull { controller ->
-                val title = controller.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
-                    ?: controller.metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
-                !title.isNullOrBlank()
-            }
+            ?: pool.firstOrNull()
     }
 }
 

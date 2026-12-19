@@ -324,6 +324,22 @@ object MusicUrlSecurity {
         return false
     }
 
+    fun isAllowedYouTubeMusicDestinationUrl(url: String?): Boolean {
+        val uri = parseStrictHttpsUri(url ?: return false) ?: return false
+        if (!uri.host.equals("music.youtube.com", ignoreCase = true)) return false
+        return when (uri.rawPath.orEmpty()) {
+            "", "/" -> uri.rawQuery.isNullOrEmpty() && uri.rawFragment.isNullOrEmpty()
+            "/watch" -> YouTubeMusicTrackId.fromLink(url) != null
+            "/search" -> {
+                val queries = MusicUrlSecurity.parseRawQuery(uri.rawQuery)
+                    .filter { it.first == "q" }
+                    .map { it.second }
+                queries.size == 1 && queries.first().isNotBlank()
+            }
+            else -> false
+        }
+    }
+
     /**
      * RFC 3986 percent-encoding of query values (spaces become %20, '+' becomes %2B).
      */

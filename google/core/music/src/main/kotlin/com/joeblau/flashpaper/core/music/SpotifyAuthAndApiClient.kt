@@ -10,6 +10,7 @@ import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
@@ -358,6 +359,7 @@ data class SpotifyTrackItem(
     fun toTrack(): SpotifyTrack? {
         if (type != "track") return null
         val trackId = SpotifyTrackId.fromRaw(id) ?: return null
+        val title = name.trim().takeIf { it.isNotEmpty() } ?: return null
         val images = album?.images.orEmpty()
         val chosenArtwork = images.getOrNull(1)?.url ?: images.firstOrNull()?.url
         val artistNames = artists
@@ -367,7 +369,7 @@ data class SpotifyTrackItem(
             ?.takeIf { it.isNotEmpty() }
         return SpotifyTrack(
             id = trackId,
-            title = name,
+            title = title,
             artist = artistNames,
             album = album?.name?.trim()?.takeIf { it.isNotEmpty() },
             artworkUrl = chosenArtwork?.takeIf { it.isNotBlank() },
@@ -436,6 +438,8 @@ interface SpotifyAppRemoteBridge {
 
     val isConnected: Boolean
     val playingTrackId: SpotifyTrackId?
+    val currentTrackId: SpotifyTrackId?
+        get() = playingTrackId
 
     fun start(listener: (Event) -> Unit)
     fun stop()
@@ -461,12 +465,16 @@ class LocalMediaControllerSpotifyBridge(
     private var controller: MediaController? = null
     private var listener: ((SpotifyAppRemoteBridge.Event) -> Unit)? = null
     private var _playingTrackId: SpotifyTrackId? = null
+    private var _currentTrackId: SpotifyTrackId? = null
 
     override val isConnected: Boolean
         get() = controller != null
 
     override val playingTrackId: SpotifyTrackId?
         get() = _playingTrackId
+
+    override val currentTrackId: SpotifyTrackId?
+        get() = _currentTrackId
 
     private val callback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) {
@@ -509,6 +517,7 @@ class LocalMediaControllerSpotifyBridge(
         controller?.unregisterCallback(callback)
         controller = null
         _playingTrackId = null
+        _currentTrackId = null
     }
 
     override fun refreshState() {
@@ -558,10 +567,18 @@ class LocalMediaControllerSpotifyBridge(
     }
 
     override fun watchPreview(onEnd: () -> Unit) {
-        val targetId = _playingTrackId
+        val targetId = _currentTrackId
         listener = { event ->
-            if (event is SpotifyAppRemoteBridge.Event.Unavailable || _playingTrackId != targetId) {
-                onEnd()
+            when (event) {
+                SpotifyAppRemoteBridge.Event.Unavailable -> onEnd()
+                is SpotifyAppRemoteBridge.Event.State -> {
+                    val playback = event.playback
+                    val observedTrack = playback?.track?.id ?: SpotifyTrackId.fromRaw(playback?.item?.id)
+                    if (observedTrack != null && observedTrack != targetId) {
+                        onEnd()
+                    }
+                }
+                else -> Unit
             }
         }
     }
@@ -581,6 +598,7 @@ class LocalMediaControllerSpotifyBridge(
         val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
         if (trackId == null || title == null) {
             _playingTrackId = null
+            _currentTrackId = null
             listener?.invoke(SpotifyAppRemoteBridge.Event.State(playback = null, canSeek = false))
             return
         }
@@ -590,6 +608,7 @@ class LocalMediaControllerSpotifyBridge(
         val position = (playbackState?.position ?: 0L).coerceAtLeast(0L)
         val actions = playbackState?.actions ?: 0L
         val canSeek = duration > 0L && (actions == 0L || (actions and PlaybackState.ACTION_SEEK_TO) != 0L)
+        _currentTrackId = trackId
         _playingTrackId = if (isPlaying) trackId else null
 
         val playback = SpotifyPlayback(
@@ -637,7 +656,7 @@ private data class SpotifyStartBody(
 
 private data class CachedAccessToken(
     val token: String,
-    val expiresAtEpochMs: Long,
+    val expiresAtElapsedMs: Long,
 )
 
 /**
@@ -653,7 +672,7 @@ class SpotifyAuthAndApiClient(
     private val httpClient: OkHttpClient = defaultMusicHttpClient(),
     private val accountsBaseUrl: String = SpotifyAuthorization.DEFAULT_ACCOUNTS_BASE_URL,
     private val apiBaseUrl: String = DEFAULT_API_BASE_URL,
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val appRemoteFactory: (suspend (clientId: String, accessToken: String) -> SpotifyAppRemoteBridge?)? = null,
     private val onAttachmentInvalidated: (() -> Unit)? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -683,7 +702,7 @@ class SpotifyAuthAndApiClient(
     private var cachedAccess: CachedAccessToken? = null
 
     @Volatile
-    private var retryAfterEpochMs: Long = Long.MIN_VALUE
+    private var retryAfterElapsedMs: Long = Long.MIN_VALUE
 
     @Volatile
     private var pendingAuthorization: Pair<Int, SpotifyAuthorization>? = null
@@ -892,21 +911,24 @@ class SpotifyAuthAndApiClient(
 
     fun observePreview(state: SpotifyPlayback?) {
         val id = _previewTrackId ?: return
+        if (state == null) return
         val expectedDevice = previewDeviceId
-        val matches = state != null &&
-            state.isPlaying &&
-            state.track?.id == id &&
-            (expectedDevice == null || state.device?.id == expectedDevice)
-        if (!matches) {
+        val observedTrack = state.track?.id ?: SpotifyTrackId.fromRaw(state.item?.id)
+        val observedDevice = state.device?.id
+        val trackChanged = observedTrack != null && observedTrack != id
+        val deviceChanged = expectedDevice != null && observedDevice != null && observedDevice != expectedDevice
+        if (trackChanged || deviceChanged) {
             releasePreview()
             return
         }
-        previewDeviceId = state.device?.id
+        if (observedDevice != null) {
+            previewDeviceId = observedDevice
+        }
     }
 
     fun detachAppRemote(remote: SpotifyAppRemoteBridge) {
         val id = _previewTrackId
-        if (id == null || remote.playingTrackId != id) {
+        if (id == null || remote.currentTrackId != id) {
             remote.stop()
             if (id != null) releasePreview()
             return
@@ -946,7 +968,7 @@ class SpotifyAuthAndApiClient(
         val deviceMatches = device == null || state.device?.id == device
         if (state.track?.id == id &&
             state.isPlaying &&
-            state.device?.isRestricted == false &&
+            state.device?.isRestricted != true &&
             deviceMatches
         ) {
             val targetDevice = device ?: state.device?.id
@@ -1022,7 +1044,7 @@ class SpotifyAuthAndApiClient(
         command: SpotifyCommand?,
         allowRetry: Boolean,
     ): ByteArray? {
-        if (retryAfterEpochMs > clockMs()) throw SpotifyError.Busy
+        if (retryAfterElapsedMs > clockMs()) throw SpotifyError.Busy
         val expectedGen = generation.get()
         val token = getValidAccessToken()
         if (generation.get() != expectedGen) throw CancellationException("Spotify session disconnected")
@@ -1068,7 +1090,7 @@ class SpotifyAuthAndApiClient(
             404 -> throw SpotifyError.NoDevice
             429 -> {
                 val retrySeconds = response.retryAfterHeader?.trim()?.toLongOrNull()?.coerceAtLeast(1L) ?: 30L
-                retryAfterEpochMs = clockMs() + (retrySeconds * 1_000L)
+                retryAfterElapsedMs = clockMs() + (retrySeconds * 1_000L)
                 throw SpotifyError.Busy
             }
             else -> throw SpotifyError.Unavailable
@@ -1079,12 +1101,12 @@ class SpotifyAuthAndApiClient(
         initialLoadDeferred.await()
         refreshToken ?: throw SpotifyError.SignIn
         val existing = cachedAccess
-        if (existing != null && existing.expiresAtEpochMs > clockMs()) {
+        if (existing != null && existing.expiresAtElapsedMs > clockMs()) {
             return existing.token
         }
         return refreshMutex.withLock {
             val latest = cachedAccess
-            if (latest != null && latest.expiresAtEpochMs > clockMs()) {
+            if (latest != null && latest.expiresAtElapsedMs > clockMs()) {
                 return@withLock latest.token
             }
             val tokenToUse = refreshToken ?: throw SpotifyError.SignIn
@@ -1166,7 +1188,7 @@ class SpotifyAuthAndApiClient(
             if (refreshToken == null) throw SpotifyError.SignIn
             cachedAccess = CachedAccessToken(
                 token = tokenPayload.accessToken,
-                expiresAtEpochMs = clockMs() + expiresInMs,
+                expiresAtElapsedMs = clockMs() + expiresInMs,
             )
             _connectedState.value = isConnected
         }
