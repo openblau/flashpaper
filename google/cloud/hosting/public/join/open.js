@@ -9,8 +9,8 @@ const openLink = document.getElementById('open');
 
 async function showCard(token, name, admin) {
   const [{ draw }] = await Promise.all([
-    import('./art/card.js'),
-    ...['Pen', 'Barlow', 'Body', 'Bold'].map(face => document.fonts.load('32px ' + face)),
+    import('./art/card.js?v=3'),
+    ...['Pen', 'Barlow', 'Body', 'Bold', 'Newsreader'].map(face => document.fonts.load('32px ' + face)),
     ...Array.from(document.querySelectorAll('img[data-src]'), img => {
       if (!img.src) img.src = img.dataset.src;
       return img.decode();

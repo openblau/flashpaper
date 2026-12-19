@@ -3,7 +3,7 @@ import { createCanvas, GlobalFonts, loadImage } from "@napi-rs/canvas";
 import { draw } from "./art/card.js";
 
 const asset = name => fileURLToPath(new URL("art/" + name, import.meta.url));
-for (const face of ["Barlow", "Pen", "Body", "Bold"]) {
+for (const face of ["Barlow", "Pen", "Body", "Bold", "Newsreader"]) {
   if (!GlobalFonts.registerFromPath(asset(face + ".woff2"), face)) throw new Error("Missing font " + face);
 }
 const emoji = import.meta.resolve("@fontsource/noto-color-emoji/files/noto-color-emoji-emoji-400-normal.woff2");

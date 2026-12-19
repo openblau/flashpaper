@@ -20,7 +20,7 @@ for (const [id, file] of [["paper", "paper.jpg"], ["bg", "background.png"]]) {
   await writeFile(new URL(file, out), Buffer.from(data, "base64"));
 }
 
-for (const face of ["Pen", "Body", "Bold", "Barlow"]) {
+for (const face of ["Pen", "Body", "Bold", "Barlow", "Newsreader"]) {
   const data = extract(new RegExp(`font-family:${face};src:url\\(data:font/woff2;base64,([^)]+)\\)`));
   await writeFile(new URL(face + ".woff2", out), Buffer.from(data, "base64"));
 }
