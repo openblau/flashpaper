@@ -99,19 +99,20 @@ extension CKContainer {
     func updateShareMetadataIfNeeded(_ share: CKShare, group: CKRecord) async throws -> CKShare {
         guard group.isOwnedByCurrentUser else { return share }
         guard try await verifyGroupOwnership(group) else { throw CKError(.permissionFailure) }
-        var needsSave = false
-
-        if let title = group[GroupKey.name] as? String, !title.isEmpty,
-           (share[CKShare.SystemFieldKey.title] as? String) != title {
-            share[CKShare.SystemFieldKey.title] = title
-            needsSave = true
-        }
-
-        guard needsSave else { return share }
+        guard Self.applyMetadata(to: share, group: group) else { return share }
         if let saved = try await privateCloudDatabase.save(share) as? CKShare {
             return saved
         }
         return share
+    }
+
+    /// Copies the group title onto its share. Participant roles and permissions are never touched,
+    /// so a member the owner made read-only stays read-only. Returns whether the share changed.
+    nonisolated static func applyMetadata(to share: CKShare, group: CKRecord) -> Bool {
+        guard let title = group[GroupKey.name] as? String, !title.isEmpty,
+              (share[CKShare.SystemFieldKey.title] as? String) != title else { return false }
+        share[CKShare.SystemFieldKey.title] = title
+        return true
     }
 
     /// Accepts a CloudKit group share strictly within Flashpaper's pinned CloudKit container.
@@ -282,11 +283,16 @@ extension CKContainer {
             let previous = Self.previousGroups(
                 Current.cloudKitGroupsSubject.value, for: account, loadedAccount: Self.groupSnapshotAccount
             )
-            guard let groups = await self.loadGroups(previous: previous),
+            guard let (groups, ownedZoneLoaded) = await self.loadGroups(previous: previous),
                   !Self.groupRefresh.hasPendingRefresh,
                   account == Current.cloudKitUserSubject.value?.recordID else { return }
             for removed in Self.removedOwnedGroups(previous: previous, current: groups) {
                 PeerPush.shared.deletedGroup(removed.recordID.recordName)
+            }
+            // The in-memory snapshot is empty on launch and after an account switch. A complete read
+            // of the owned zone is authoritative, so close paired memberships of groups it lacks.
+            if ownedZoneLoaded {
+                PeerPush.shared.reconcileOwnedGroups(present: Self.ownedGroupIDs(groups))
             }
             Self.groupSnapshotAccount = account
             Current.cloudKitGroupsSubject.send(groups)
@@ -294,7 +300,7 @@ extension CKContainer {
     }
 
     @concurrent
-    private func loadGroups(previous: [CKRecord]) async -> [CKRecord]? {
+    private func loadGroups(previous: [CKRecord]) async -> (groups: [CKRecord], ownedZoneLoaded: Bool)? {
         do {
             let status = try await accountStatus()
             guard status == .available else { return nil }
@@ -360,7 +366,8 @@ extension CKContainer {
             }
 
             guard loadedAnyZone || !previous.isEmpty else { return nil }
-            return Self.mergedGroups(groups, scopes: groupScopes, previous: previous, failedZones: failedZones)
+            let merged = Self.mergedGroups(groups, scopes: groupScopes, previous: previous, failedZones: failedZones)
+            return (merged, !failedZones.contains(sharedZoneID))
         } catch {
             AppLogger.cloudKit.error("Failed fetching groups: \(error.localizedDescription, privacy: .public)")
             return nil
@@ -370,6 +377,11 @@ extension CKContainer {
     nonisolated static func previousGroups(_ groups: [CKRecord]?, for account: CKRecord.ID?,
                                            loadedAccount: CKRecord.ID?) -> [CKRecord] {
         account == loadedAccount ? groups ?? [] : []
+    }
+
+    nonisolated static func ownedGroupIDs(_ groups: [CKRecord]) -> Set<UUID> {
+        Set(groups.filter { $0.recordType == .group && $0.isOwnedByCurrentUser }
+            .compactMap { UUID(uuidString: $0.recordID.recordName) })
     }
 
     nonisolated static func removedOwnedGroups(previous: [CKRecord], current: [CKRecord]) -> [CKRecord] {

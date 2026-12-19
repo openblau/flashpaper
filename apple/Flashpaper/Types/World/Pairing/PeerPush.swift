@@ -791,12 +791,11 @@ final class PeerPush: NSObject, MessagingDelegate {
     }
 
     func pruneRouteMetadata(now: Int64 = Int64(Date().timeIntervalSince1970)) {
-        let cutoff = now - Self.replayRetentionSeconds
         for (slot, value) in defaults.dictionaryRepresentation() {
             if slot.hasPrefix("peer.received."), let history = value as? [String: Int64] {
-                let active = history.filter { $0.value >= cutoff }
+                let active = Self.activeReplayHistory(history, now: now)
                 if active.isEmpty { defaults.removeObject(forKey: slot) }
-                else if active.count != history.count { defaults.set(active, forKey: slot) }
+                else if active != history { defaults.set(active, forKey: slot) }
             } else if slot.hasPrefix("media.seen.updated."), let updated = value as? NSNumber,
                       updated.int64Value < (now - Self.replayRetentionSeconds) * 1000 {
                 // Legacy whole-route stamp. Per-ID dictionaries are pruned by their own timestamps below,
@@ -808,9 +807,9 @@ final class PeerPush: NSObject, MessagingDelegate {
                 }
             } else if slot.hasPrefix("media.seen."), !slot.hasPrefix("media.seen.updated."),
                       let history = value as? [String: Int64] {
-                let active = history.filter { $0.value >= cutoff }
+                let active = Self.activeReplayHistory(history, now: now)
                 if active.isEmpty { defaults.removeObject(forKey: slot) }
-                else if active.count != history.count { defaults.set(active, forKey: slot) }
+                else if active != history { defaults.set(active, forKey: slot) }
             } else if slot.hasPrefix("peer.registration."), let stamp = value as? NSNumber,
                       stamp.doubleValue < Double(now - 31 * 86_400) {
                 defaults.removeObject(forKey: slot)
@@ -1109,13 +1108,23 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     /// Frames are accepted from one day in the past up to the allowed clock skew in the future, so
     /// replay evidence must outlive that whole acceptance window. There is no count-based eviction.
-    static let replayRetentionSeconds: Int64 = 86_400 + phoneClockSkewSeconds
+    nonisolated static let replayRetentionSeconds: Int64 = 86_400 + phoneClockSkewSeconds
+
+    /// Stamps written while the clock ran ahead are pulled back to `now`, so evidence recorded
+    /// before a clock correction expires one retention period later instead of living until
+    /// real time catches up.
+    nonisolated static func activeReplayHistory(_ stored: [String: Int64], now: Int64) -> [String: Int64] {
+        let cutoff = now - replayRetentionSeconds
+        return stored.compactMapValues { stamp in
+            let clamped = min(stamp, now)
+            return clamped >= cutoff ? clamped : nil
+        }
+    }
 
     private func replayHistory(_ historyKey: String, now: Int64) -> [String: Int64] {
-        let cutoff = now - Self.replayRetentionSeconds
         if let stored = defaults.dictionary(forKey: historyKey) as? [String: Int64] {
-            let active = stored.filter { $0.value >= cutoff }
-            if active.count != stored.count { defaults.set(active, forKey: historyKey) }
+            let active = Self.activeReplayHistory(stored, now: now)
+            if active != stored { defaults.set(active, forKey: historyKey) }
             return active
         }
         let legacy = defaults.stringArray(forKey: historyKey) ?? []

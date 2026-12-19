@@ -249,6 +249,37 @@ nonisolated struct ProcessedMessageStore: Sendable {
         defaults.set(existing.filter { !removed.contains($0) }, forKey: key)
     }
 
+    /// Clears IDs whose remote record is gone. A failed delete keeps the ID so the record is not
+    /// downloaded again while it still exists.
+    func applyCleanup(_ deleteResults: [CKRecord.ID: Result<Void, Error>], recipient: String,
+                      defaults: UserDefaults = .standard) {
+        var cleaned = [String]()
+        for (recordID, result) in deleteResults {
+            switch result {
+            case .success:
+                cleaned += [recordID.recordName, "\(recipient)/\(recordID.recordName)"]
+            case let .failure(error) where (error as? CKError)?.code == .unknownItem:
+                cleaned += [recordID.recordName, "\(recipient)/\(recordID.recordName)"]
+            case let .failure(error):
+                AppLogger.cloudKit.notice("Delivered message cleanup pending: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        markCleanedUp(cleaned, defaults: defaults)
+    }
+
+    /// Keeps only IDs whose record a complete inbox scan still saw. Call this only after every
+    /// source was read without failures; a partial scan is not evidence of deletion.
+    func retainOnly(presentRecordNames: Set<String>, recipient: String, defaults: UserDefaults = .standard) {
+        let existing = defaults.stringArray(forKey: key) ?? []
+        let prefix = recipient + "/"
+        let retained = existing.filter { name in
+            if presentRecordNames.contains(name) { return true }
+            return name.hasPrefix(prefix) && presentRecordNames.contains(String(name.dropFirst(prefix.count)))
+        }
+        guard retained.count != existing.count else { return }
+        defaults.set(retained, forKey: key)
+    }
+
     func clear(defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: key)
     }
@@ -526,7 +557,6 @@ extension CKContainer {
     }
 
     func prepareMessages(for lookup: Result<MessageRecipients, Error>, with media: MediaCapture) async -> SendPreparationResult {
-        var records = [CKRecord]()
         do {
             let recipients = try lookup.get()
             let group = recipients.group
@@ -538,21 +568,65 @@ extension CKContainer {
             guard recipients.expectedCount > 0 || !targets.isEmpty else {
                 return .noOtherParticipants(groupName: recipients.groupName)
             }
-            records = try await buildEncryptedMessages(for: recipients, with: media)
-            guard recipients.expectedCount == 0 || !records.isEmpty else {
-                return .missingRecipientKeys(groupName: recipients.groupName, expectedCount: recipients.expectedCount)
-            }
-            let payload = targets.isEmpty ? nil : try await PhonePayload.read(media, targets: targets, sender: currentSenderDisplayName())
-            return .ready(OutgoingMessageBatch(records: records, databaseScope: recipients.scope, groupName: recipients.groupName, phonePayload: payload))
+            return try await Self.preparingRecords({
+                try await self.buildEncryptedMessages(for: recipients, with: media)
+            }, then: { records in
+                guard recipients.expectedCount == 0 || !records.isEmpty else {
+                    return .missingRecipientKeys(groupName: recipients.groupName, expectedCount: recipients.expectedCount)
+                }
+                let payload = targets.isEmpty ? nil : try await PhonePayload.read(media, targets: targets, sender: self.currentSenderDisplayName())
+                return .ready(OutgoingMessageBatch(records: records, databaseScope: recipients.scope, groupName: recipients.groupName, phonePayload: payload))
+            }, cleanUp: cleanUpAssetFiles)
         } catch {
-            cleanUpAssetFiles(for: records)
             AppLogger.cloudKit.error("Failed preparing messages for group: \(error.localizedDescription, privacy: .public)")
             return .failed(error.localizedDescription)
         }
     }
 
+    /// Sealed upload assets live in the encrypted outbox. A step that fails after they were built
+    /// removes them, so a failed preparation never leaves ciphertext behind.
+    nonisolated static func preparingRecords<T>(_ build: () async throws -> [CKRecord],
+                                                then finish: ([CKRecord]) async throws -> T,
+                                                cleanUp: ([CKRecord]) -> Void) async throws -> T {
+        let records = try await build()
+        do {
+            return try await finish(records)
+        } catch {
+            cleanUp(records)
+            throw error
+        }
+    }
+
+    /// Uploads independent records in chunks below CloudKit's per-request limit. A failed chunk is
+    /// recorded and the remaining chunks are still attempted.
+    nonisolated static func uploadInChunks(_ records: [CKRecord], chunkSize: Int = 50,
+                                           modify: ([CKRecord]) async throws -> [CKRecord.ID: Result<CKRecord, Error>])
+        async -> (savedCount: Int, firstError: Error?) {
+        var savedCount = 0
+        var firstError: Error?
+        for chunk in records.chunked(into: chunkSize) {
+            do {
+                for (recordID, saveResult) in try await modify(chunk) {
+                    switch saveResult {
+                    case .success:
+                        savedCount += 1
+                    case let .failure(error):
+                        AppLogger.cloudKit.error("Failed saving message \(recordID.recordName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        if firstError == nil { firstError = error }
+                    }
+                }
+            } catch {
+                AppLogger.cloudKit.error("Failed uploading outbox chunk: \(error.localizedDescription, privacy: .public)")
+                if firstError == nil { firstError = error }
+            }
+        }
+        return (savedCount, firstError)
+    }
+
+    typealias ModifyRecords = ([CKRecord]) async throws -> [CKRecord.ID: Result<CKRecord, Error>]
+
     @discardableResult
-    func sendMessages(_ batch: OutgoingMessageBatch) async -> SendUploadResult {
+    func sendMessages(_ batch: OutgoingMessageBatch, modifyRecords: ModifyRecords? = nil) async -> SendUploadResult {
         let phoneCount = batch.phonePayload?.targets.count ?? 0
         let expectedCount = batch.records.count + phoneCount
         var deliveredCount = 0
@@ -580,29 +654,18 @@ extension CKContainer {
         let start = ContinuousClock.now
         defer { AppLogger.cloudKit.info("Upload of \(batch.records.count) encrypted messages took \(String(describing: start.duration(to: .now)), privacy: .public)") }
         let targetDatabase = database(with: batch.databaseScope)
-        for chunk in batch.records.chunked(into: 50) {
-            do {
-                let result = try await targetDatabase.modifyRecords(
-                    saving: chunk,
-                    deleting: [],
-                    savePolicy: .ifServerRecordUnchanged,
-                    atomically: batch.databaseScope != .public
-                )
-                for (recordID, saveResult) in result.saveResults {
-                    switch saveResult {
-                    case .success:
-                        savedCloudCount += 1
-                        deliveredCount += 1
-                    case let .failure(error):
-                        AppLogger.cloudKit.error("Failed saving message \(recordID.recordName, privacy: .public) to scope \(batch.databaseScope.rawValue): \(error.localizedDescription, privacy: .public)")
-                        if firstError == nil { firstError = error }
-                    }
-                }
-            } catch {
-                AppLogger.cloudKit.error("Failed uploading outbox chunk: \(error.localizedDescription, privacy: .public)")
-                if firstError == nil { firstError = error }
-            }
+        let upload = await Self.uploadInChunks(batch.records) { chunk in
+            if let modifyRecords { return try await modifyRecords(chunk) }
+            return try await targetDatabase.modifyRecords(
+                saving: chunk,
+                deleting: [],
+                savePolicy: .ifServerRecordUnchanged,
+                atomically: batch.databaseScope != .public
+            ).saveResults
         }
+        savedCloudCount = upload.savedCount
+        deliveredCount += upload.savedCount
+        if firstError == nil { firstError = upload.firstError }
 
         if savedCloudCount == batch.records.count {
             let subscriptionFlag = AccountScope.key(
@@ -634,6 +697,9 @@ extension CKContainer {
     nonisolated private struct InboxScan: Sendable {
         var messages = [CKRecord]()
         var completedVideos = [CKRecord.ID]()
+        /// Every record name the scan saw. Meaningful only when `isComplete` is true.
+        var recordNames = Set<String>()
+        var isComplete = true
     }
 
     nonisolated static func messageContextAAD(groupRecordName: String?, recipientRecordName: String) -> Data {
@@ -829,15 +895,24 @@ extension CKContainer {
             let processed = processedStore.recordNames()
             async let owned = inboxMessages(in: privateCloudDatabase, zoneID: sharedZoneID, for: myRecordName, processed: processed)
             async let joined = sharedInboxMessages(for: myRecordName, processed: processed)
-            async let legacy = legacyInboxMessages(for: currentUserID)
+            async let legacy = legacyInboxScan(for: currentUserID)
 
             var candidates: [(record: CKRecord, scope: CKDatabase.Scope)] = []
             var seen = Set<ScopedCloudKitRecordID>()
             var idsToDeleteByScope: [CKDatabase.Scope: [CKRecord.ID]] = [:]
             var receipts: [CKDatabase.Scope: [CKRecord]] = [:]
             let sources: [(CKDatabase.Scope, InboxScan)] = await [
-                (.private, owned), (.shared, joined), (.public, InboxScan(messages: legacy))
+                (.private, owned), (.shared, joined), (.public, legacy)
             ]
+            // Remote records this device never deletes (another member removed a completed envelope,
+            // or the sender removed a Message we could not delete) leave the inbox through zone
+            // deletions. Forget their processed IDs once every source was read completely.
+            if sources.allSatisfy(\.1.isComplete) {
+                processedStore.retainOnly(
+                    presentRecordNames: sources.reduce(into: Set<String>()) { $0.formUnion($1.1.recordNames) },
+                    recipient: myRecordName
+                )
+            }
             for (scope, scan) in sources {
                 idsToDeleteByScope[scope] = scan.completedVideos
                 for record in scan.messages where seen.insert(ScopedCloudKitRecordID(scope: scope, recordID: record.recordID)).inserted {
@@ -983,16 +1058,7 @@ extension CKContainer {
                 for chunk in recordIDs.chunked(into: 50) {
                     do {
                         let result = try await database(with: scope).modifyRecords(saving: [], deleting: chunk, atomically: false)
-                        for (recordID, deleteResult) in result.deleteResults {
-                            switch deleteResult {
-                            case .success:
-                                processedStore.markCleanedUp([recordID.recordName, "\(myRecordName)/\(recordID.recordName)"])
-                            case let .failure(error) where (error as? CKError)?.code == .unknownItem:
-                                processedStore.markCleanedUp([recordID.recordName, "\(myRecordName)/\(recordID.recordName)"])
-                            case let .failure(error):
-                                AppLogger.cloudKit.notice("Delivered message cleanup pending: \(error.localizedDescription, privacy: .public)")
-                            }
-                        }
+                        processedStore.applyCleanup(result.deleteResults, recipient: myRecordName)
                     } catch {
                         AppLogger.cloudKit.notice("Unable to delete delivered messages: \(error.localizedDescription, privacy: .public)")
                     }
@@ -1010,12 +1076,14 @@ extension CKContainer {
     private func inboxMessages(in database: CKDatabase, zoneID: CKRecordZone.ID,
                                for recipient: String, processed: Set<String>) async -> InboxScan {
         do {
-            let headers = try await fetchAllRecordsInZone(
+            let zone = try await scanZone(
                 zoneID: zoneID, in: database, recordType: .message, including: [.videoEnvelope, .videoReceipt],
                 desiredKeys: MessageRoutingHelper.routingKeys + VideoEnvelope.routingKeys
             )
+            let headers = zone.records
             let videos = VideoEnvelope.plan(headers: headers, recipient: recipient, processed: processed)
-            var scan = InboxScan(messages: videos.receiptRetries, completedVideos: videos.completed)
+            var scan = InboxScan(messages: videos.receiptRetries, completedVideos: videos.completed,
+                                 recordNames: Set(headers.map(\.recordID.recordName)), isComplete: zone.isComplete)
             let legacy = headers.filter { $0.recordType == .message }
             let messages = try await MessageRoutingHelper.inboxMessages(from: legacy, for: recipient, processed: processed) { ids in
                 try await self.fetchRecordsIfPresent(for: ids, in: database)
@@ -1028,7 +1096,7 @@ extension CKContainer {
             return InboxScan()
         } catch {
             AppLogger.cloudKit.error("Failed fetching inbox zone: \(error.localizedDescription, privacy: .public)")
-            return InboxScan()
+            return InboxScan(isComplete: false)
         }
     }
 
@@ -1039,23 +1107,28 @@ extension CKContainer {
                 let scan = await inboxMessages(in: sharedCloudDatabase, zoneID: zone.zoneID, for: recipient, processed: processed)
                 result.messages.append(contentsOf: scan.messages)
                 result.completedVideos.append(contentsOf: scan.completedVideos)
+                result.recordNames.formUnion(scan.recordNames)
+                result.isComplete = result.isComplete && scan.isComplete
             }
         } catch {
+            result.isComplete = false
             AppLogger.cloudKit.error("Failed listing shared zones for inbox: \(error.localizedDescription, privacy: .public)")
         }
         return result
     }
 
-    private func legacyInboxMessages(for userID: CKRecord.ID) async -> [CKRecord] {
+    private func legacyInboxScan(for userID: CKRecord.ID) async -> InboxScan {
         let reference = CKRecord.Reference(recordID: userID, action: .none)
         let query = CKQuery(recordType: .message, predicate: NSPredicate(format: "recipient == %@", reference))
         do {
-            return try await fetchAllRecords(matching: query, in: publicCloudDatabase)
+            let scan = try await scanQuery(matching: query, in: publicCloudDatabase)
+            return InboxScan(messages: scan.records, recordNames: Set(scan.records.map(\.recordID.recordName)),
+                             isComplete: scan.isComplete)
         } catch where Self.isMissingSchemaOrIndexError(error) {
-            return []
+            return InboxScan(isComplete: false)
         } catch {
             AppLogger.cloudKit.notice("Public DB fallback message fetch skipped: \(error.localizedDescription, privacy: .public)")
-            return []
+            return InboxScan(isComplete: false)
         }
     }
 
@@ -1331,17 +1404,33 @@ extension CKContainer {
 
     private func fetchRecipientKeys(for participantRecordIDs: [CKRecord.ID],
                                     currentUserID: CKRecord.ID? = nil) async throws -> [CKRecord] {
+        try await Self.resolveRecipientKeys(for: participantRecordIDs, currentUserID: currentUserID, fetchDirect: { ids in
+            try await self.fetchRecordsIfPresent(for: ids, in: self.publicCloudDatabase)
+        }, queryLegacy: { chunk in
+            // Legacy records have no deterministic ID and arrive unsorted. A missing page could hide a
+            // creator's newest key, so a chunk counts only when every page loaded.
+            let query = CKQuery(recordType: .publicKey, predicate: NSPredicate(format: "creator IN %@", chunk))
+            return try await self.fetchAllRecords(matching: query, in: self.publicCloudDatabase)
+        })
+    }
+
+    /// Direct lookups and each legacy chunk fail independently. One failure never discards keys
+    /// that another lookup already resolved.
+    nonisolated static func resolveRecipientKeys(
+        for participantRecordIDs: [CKRecord.ID],
+        currentUserID: CKRecord.ID? = nil,
+        fetchDirect: ([CKRecord.ID]) async throws -> [CKRecord.ID: CKRecord],
+        queryLegacy: ([CKRecord.Reference]) async throws -> [CKRecord],
+        isCreatedBy: (CKRecord, CKRecord.ID, CKRecord.ID?) -> Bool = { $0.isCreatedBy($1, currentUserID: $2) }
+    ) async throws -> [CKRecord] {
         guard !participantRecordIDs.isEmpty else { return [] }
         // 1. Direct batch lookup by deterministic PublicKey record IDs (no CloudKit queryable indexes needed).
-        let deterministicIDMap = Dictionary(uniqueKeysWithValues: participantRecordIDs.map {
+        let deterministicIDMap = Dictionary(participantRecordIDs.map {
             (Self.publicKeyRecordID(for: $0), $0)
-        })
+        }) { first, _ in first }
         let directRecords: [CKRecord.ID: CKRecord]
         do {
-            directRecords = try await fetchRecordsIfPresent(
-                for: Array(deterministicIDMap.keys),
-                in: publicCloudDatabase
-            )
+            directRecords = try await fetchDirect(Array(deterministicIDMap.keys))
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -1353,7 +1442,7 @@ extension CKContainer {
         var resolvedParticipantIDs = Set<CKRecord.ID>()
         for (publicKeyID, record) in directRecords {
             guard let userID = deterministicIDMap[publicKeyID],
-                  record.isCreatedBy(userID, currentUserID: currentUserID),
+                  isCreatedBy(record, userID, currentUserID),
                   (record[CryptoKey.creator] as? CKRecord.Reference)?.recordID.recordName == userID.recordName else { continue }
             resolvedParticipantIDs.insert(userID)
             fetchedPublicKeys.append(record)
@@ -1363,27 +1452,21 @@ extension CKContainer {
         let missingRefs = participantRecordIDs
             .filter { !resolvedParticipantIDs.contains($0) }
             .map { CKRecord.Reference(recordID: $0, action: .none) }
-        if !missingRefs.isEmpty {
-            for chunk in missingRefs.chunked(into: 100) {
-                do {
-                    let predicate = NSPredicate(format: "creator IN %@", chunk)
-                    let query = CKQuery(recordType: .publicKey, predicate: predicate)
-                    let records = try await fetchAllRecords(
-                        matching: query, in: publicCloudDatabase, allowsPartialPageFailure: true
-                    )
-                    let expected = Set(chunk.map(\.recordID.recordName))
-                    fetchedPublicKeys.append(contentsOf: records.filter { record in
-                        guard let creator = record[CryptoKey.creator] as? CKRecord.Reference else { return false }
-                        return expected.contains(creator.recordID.recordName)
-                            && record.isCreatedBy(creator.recordID, currentUserID: currentUserID)
-                    })
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch where Self.isMissingSchemaOrIndexError(error) {
-                    AppLogger.cloudKit.notice("Skipping legacy PublicKey query on unindexed schema: \(error.localizedDescription, privacy: .public)")
-                } catch {
-                    AppLogger.cloudKit.notice("Skipping failed legacy PublicKey lookup: \(error.localizedDescription, privacy: .public)")
-                }
+        for chunk in missingRefs.chunked(into: 100) {
+            do {
+                let records = try await queryLegacy(chunk)
+                let expected = Set(chunk.map(\.recordID.recordName))
+                fetchedPublicKeys.append(contentsOf: records.filter { record in
+                    guard let creator = record[CryptoKey.creator] as? CKRecord.Reference else { return false }
+                    return expected.contains(creator.recordID.recordName)
+                        && isCreatedBy(record, creator.recordID, currentUserID)
+                })
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch where Self.isMissingSchemaOrIndexError(error) {
+                AppLogger.cloudKit.notice("Skipping legacy PublicKey query on unindexed schema: \(error.localizedDescription, privacy: .public)")
+            } catch {
+                AppLogger.cloudKit.notice("Skipping failed legacy PublicKey lookup: \(error.localizedDescription, privacy: .public)")
             }
         }
 

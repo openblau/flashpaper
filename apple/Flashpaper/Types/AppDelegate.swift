@@ -23,6 +23,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         } catch {
             AppLogger.fileManager.error("Failed creating media directories: \(error.localizedDescription, privacy: .public)")
         }
+        // No upload survives a relaunch. Sealed assets left by a crash or kill mid-upload are orphans.
+        CKContainer.flashpaper.cleanUpEncryptedOutbox()
 
         // Global appearance
         UIView.appearance().overrideUserInterfaceStyle = .dark
@@ -83,9 +85,19 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             return await PeerPush.shared.receive(userInfo, systemAlert: hasAlert)
         }
         let container = CKContainer.flashpaper
-        // Membership and write access can change without changing the group IDs.
-        await container.fetchAllGroups(afterChange: true)
-        return await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
+        return await Self.handleCloudKitPush(refreshGroups: {
+            await container.fetchAllGroups(afterChange: true)
+        }, fetchInbox: {
+            await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
+        })
+    }
+
+    /// Membership and write access can change without changing the group IDs, so group access is
+    /// always refreshed to completion before the inbox is read.
+    static func handleCloudKitPush(refreshGroups: () async -> Void,
+                                   fetchInbox: () async -> UIBackgroundFetchResult) async -> UIBackgroundFetchResult {
+        await refreshGroups()
+        return await fetchInbox()
     }
 
     func application(_: UIApplication,

@@ -440,6 +440,15 @@ extension PeerPush {
         Task { await retryDepartures() }
     }
 
+    /// Closes owned memberships whose cloud group is gone. `present` must come from a complete
+    /// read of the owned group zone, never from a partial or failed one.
+    func reconcileOwnedGroups(present: Set<UUID>) {
+        let missing = Set(activeIdentities().flatMap { key in
+            rows(key).filter { $0.owned && $0.state != .closed && !present.contains($0.group) }.map(\.group)
+        })
+        for group in missing { deletedGroup(group.uuidString) }
+    }
+
     func tapGroup(_ row: PhoneMembership) async throws {
         guard let key = localKey(for: row), rows(key).contains(row), row.state == .member else { throw PushError.invalid }
         if !row.owned { return try await transmit(row, .sendTap, key: key) }

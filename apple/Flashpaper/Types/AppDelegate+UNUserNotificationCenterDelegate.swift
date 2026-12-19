@@ -33,20 +33,33 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         let isOfflineWarning = request.trigger is UNTimeIntervalNotificationTrigger
 
         Task { @MainActor in
-            var options: UNNotificationPresentationOptions = []
-            if let peer {
-                await NotificationCallbackBudget.run {
-                    _ = await PeerPush.shared.receiveAlert(route: peer.route, box: peer.box)
-                }
-            } else if isPush {
-                await NotificationCallbackBudget.run {
-                    _ = await CKContainer.flashpaper.fetchUnreadMessages(silent: true, triggeredByPush: true)
-                }
-            } else if isOfflineWarning {
-                options = [.banner, .list, .sound]
-            }
+            let options = await Self.foregroundPresentation(peer: peer, isPush: isPush, isOfflineWarning: isOfflineWarning,
+                                                            receivePeer: { peer in
+                _ = await PeerPush.shared.receiveAlert(route: peer.route, box: peer.box)
+            }, fetchInbox: { triggeredByPush in
+                _ = await CKContainer.flashpaper.fetchUnreadMessages(silent: true, triggeredByPush: triggeredByPush)
+            })
             completionHandler(options)
         }
+    }
+
+    /// A CloudKit push in the foreground is marked as push-triggered, so one that lands during an
+    /// active poll schedules a follow-up scan. The presentation decision returns only after the
+    /// refresh finishes (or its budget runs out).
+    @MainActor
+    static func foregroundPresentation(peer: (route: String, box: String)?, isPush: Bool, isOfflineWarning: Bool,
+                                       budget: TimeInterval = 10,
+                                       receivePeer: @escaping @MainActor ((route: String, box: String)) async -> Void,
+                                       fetchInbox: @escaping @MainActor (_ triggeredByPush: Bool) async -> Void)
+        async -> UNNotificationPresentationOptions {
+        if let peer {
+            await NotificationCallbackBudget.run(seconds: budget) { await receivePeer(peer) }
+        } else if isPush {
+            await NotificationCallbackBudget.run(seconds: budget) { await fetchInbox(true) }
+        } else if isOfflineWarning {
+            return [.banner, .list, .sound]
+        }
+        return []
     }
 
     nonisolated func userNotificationCenter(

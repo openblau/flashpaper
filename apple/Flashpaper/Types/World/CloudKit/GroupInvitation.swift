@@ -5,6 +5,7 @@ import CloudKit
 import Combine
 import Foundation
 import os
+import UIKit
 
 struct GroupInvitation {
     let message: String
@@ -44,115 +45,52 @@ struct GroupInvitation {
 actor GroupInvitationInbox {
     static let shared = GroupInvitationInbox()
     @MainActor static let errorMessage = CurrentValueSubject<String?, Never>(nil)
-    private var account: String?
-    private var file: URL { Self.storageURL(account: account) }
-    private var pending: [CKShare.Metadata] = []
-    private var restored = false
-    private var processing = false
-    private var generation = 0
+    private let queue: InvitationQueue<CKShare.Metadata>
 
-    private init() {}
-
-    static func storageURL(base: URL = .applicationSupportDirectory, account: String?) -> URL {
-        guard let scope = AccountScope(recordName: account) else {
-            return base.appendingPathComponent("PendingGroupInvites")
-        }
-        return base.appendingPathComponent("PendingGroupInvites.\(scope.identifier)")
-    }
-
-    private func restoreIfNeeded() -> Bool {
-        guard !restored else { return true }
-        do {
-            if FileManager.default.fileExists(atPath: file.path) {
-                let data = try Data(contentsOf: file)
+    private init() {
+        queue = InvitationQueue(environment: .init(
+            base: .applicationSupportDirectory,
+            key: { metadata in
+                let id = metadata.share.recordID
+                return "\(id.zoneID.ownerName)/\(id.zoneID.zoneName)/\(id.recordName)"
+            },
+            isAllowed: { $0.containerIdentifier == CKContainer.flashpaperContainerIdentifier },
+            encode: { try NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true) },
+            decode: { data in
                 guard let shares = try NSKeyedUnarchiver.unarchivedArrayOfObjects(ofClass: CKShare.Metadata.self, from: data) else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
-                pending = shares.filter { $0.containerIdentifier == CKContainer.flashpaperContainerIdentifier }
-            }
-            restored = true
-            return true
-        } catch {
-            AppLogger.cloudKit.notice("Pending group invitations are still protected")
-            return false
-        }
+                return shares
+            },
+            protectedDataAvailable: { UIApplication.shared.isProtectedDataAvailable },
+            activeAccount: { AccountScope.current()?.recordName },
+            isSignedIn: { Current.cloudKitUserSubject.value != nil },
+            accept: { metadata in
+                let outcome = try await CKContainer.flashpaper.acceptGroupShare(metadata)
+                if case .joined = outcome { await Haptics.play(.success) }
+            },
+            report: { GroupInvitationInbox.errorMessage.send($0) }
+        ))
+    }
+
+    nonisolated static func storageURL(base: URL = .applicationSupportDirectory, account: String?) -> URL {
+        InvitationQueue<CKShare.Metadata>.storageURL(base: base, account: account)
     }
 
     func switchAccount(to account: String?) async {
-        guard self.account != account else { return }
-        generation += 1
-        self.account = account
-        pending = []
-        restored = false
-        processing = false
-        await MainActor.run { Self.errorMessage.send(nil) }
+        await queue.switchAccount(to: account)
     }
 
     nonisolated func receive(_ metadata: CKShare.Metadata) {
         guard metadata.containerIdentifier == CKContainer.flashpaperContainerIdentifier else { return }
-        Task { await process(receiving: metadata) }
+        Task { await queue.process(receiving: metadata) }
     }
 
     nonisolated func resumeAfterSignIn() {
-        Task { await process() }
+        Task { await queue.process() }
     }
 
-    private func process(receiving metadata: CKShare.Metadata? = nil) async {
-        guard restoreIfNeeded() else { return }
-        let activeAccount = await MainActor.run { AccountScope.current()?.recordName }
-        if account == nil, let activeAccount {
-            let unassigned = pending
-            account = activeAccount
-            pending = []
-            restored = false
-            guard restoreIfNeeded() else {
-                account = nil
-                pending = unassigned
-                restored = true
-                return
-            }
-            for invite in unassigned where !pending.contains(where: { $0.share.recordID == invite.share.recordID }) {
-                pending.append(invite)
-            }
-            if !unassigned.isEmpty {
-                guard persist() else { return }
-                try? FileManager.default.removeItem(at: Self.storageURL(account: nil))
-            }
-        } else if account != activeAccount {
-            return
-        }
-
-        if let metadata, !pending.contains(where: { $0.share.recordID == metadata.share.recordID }) {
-            pending.append(metadata)
-        }
-        _ = persist()
-        guard !pending.isEmpty, !processing else { return }
-        let run = generation
-        processing = true
-        defer { if generation == run { processing = false } }
-        var attempted = Set<CKRecord.ID>()
-        while let metadata = pending.first(where: { !attempted.contains($0.share.recordID) }) {
-            guard run == generation, persist() else { return }
-            guard await MainActor.run(body: { Current.cloudKitUserSubject.value != nil }) else { return }
-            let id = metadata.share.recordID
-            attempted.insert(id)
-            do {
-                let outcome = try await CKContainer.flashpaper.acceptGroupShare(metadata)
-                if case .joined = outcome { await Haptics.play(.success) }
-            } catch {
-                if Self.shouldRetry(error) {
-                    AppLogger.cloudKit.notice("Will retry the group invitation when Flashpaper reconnects")
-                    continue
-                }
-                await MainActor.run { Self.errorMessage.send("Couldn’t join the group. Ask for a new invite.") }
-            }
-            guard run == generation else { return }
-            pending.removeAll { $0.share.recordID == id }
-            _ = persist()
-        }
-    }
-
-    static func shouldRetry(_ error: Error) -> Bool {
+    nonisolated static func shouldRetry(_ error: Error) -> Bool {
         if let error = error as? CKError {
             switch error.code {
             case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited,
@@ -170,6 +108,162 @@ actor GroupInvitationInbox {
         }
         return false
     }
+}
+
+/// The durable invitation queue behind `GroupInvitationInbox`. It is generic so the storage and
+/// draining rules can be exercised with synthetic invitations.
+actor InvitationQueue<Invite: Sendable> {
+    nonisolated struct Environment: Sendable {
+        var base: URL
+        var key: @Sendable (Invite) -> String
+        var isAllowed: @Sendable (Invite) -> Bool
+        var encode: @Sendable ([Invite]) throws -> Data
+        var decode: @Sendable (Data) throws -> [Invite]
+        var readFile: @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
+        var protectedDataAvailable: @MainActor @Sendable () -> Bool
+        var activeAccount: @MainActor @Sendable () -> String?
+        var isSignedIn: @MainActor @Sendable () -> Bool
+        var accept: @Sendable (Invite) async throws -> Void
+        var shouldRetry: @Sendable (Error) -> Bool = { GroupInvitationInbox.shouldRetry($0) }
+        var report: @MainActor @Sendable (String?) -> Void
+    }
+
+    private let env: Environment
+    private var account: String?
+    private var file: URL { Self.storageURL(base: env.base, account: account) }
+    private var pending: [Invite] = []
+    private var restored = false
+    private var processing = false
+    private var generation = 0
+
+    init(environment: Environment) {
+        env = environment
+    }
+
+    var pendingKeys: [String] { pending.map(env.key) }
+
+    nonisolated static func storageURL(base: URL, account: String?) -> URL {
+        guard let scope = AccountScope(recordName: account) else {
+            return base.appendingPathComponent("PendingGroupInvites")
+        }
+        return base.appendingPathComponent("PendingGroupInvites.\(scope.identifier)")
+    }
+
+    private func add(_ invite: Invite) {
+        let key = env.key(invite)
+        guard !pending.contains(where: { env.key($0) == key }) else { return }
+        pending.append(invite)
+    }
+
+    /// Returns false only while protected data is unavailable. A file that cannot be decoded, or
+    /// cannot be read while protected data is available, is moved aside so it never blocks new
+    /// invitations. Invitations received in the meantime stay in memory and are merged here.
+    private func restoreIfNeeded() async -> Bool {
+        guard !restored else { return true }
+        let url = file
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            restored = true
+            return true
+        }
+        let data: Data
+        do {
+            data = try env.readFile(url)
+        } catch {
+            let available = await env.protectedDataAvailable()
+            guard !restored else { return true }
+            guard url == file else { return false }
+            guard available else {
+                AppLogger.cloudKit.notice("Pending group invitations are still protected")
+                return false
+            }
+            quarantine(url)
+            restored = true
+            return true
+        }
+        do {
+            let loaded = try env.decode(data).filter(env.isAllowed)
+            let received = pending
+            pending = []
+            for invite in loaded + received { add(invite) }
+        } catch {
+            quarantine(url)
+        }
+        restored = true
+        return true
+    }
+
+    private func quarantine(_ url: URL) {
+        let aside = url.appendingPathExtension("unreadable")
+        try? FileManager.default.removeItem(at: aside)
+        if (try? FileManager.default.moveItem(at: url, to: aside)) == nil {
+            try? FileManager.default.removeItem(at: url)
+        }
+        AppLogger.cloudKit.error("Set aside an unreadable pending group invitation file")
+    }
+
+    func switchAccount(to account: String?) async {
+        guard self.account != account else { return }
+        generation += 1
+        self.account = account
+        pending = []
+        restored = false
+        processing = false
+        await env.report(nil)
+    }
+
+    func process(receiving invite: Invite? = nil) async {
+        // Keep a new invitation even when the saved queue can't be read yet.
+        if let invite, env.isAllowed(invite) { add(invite) }
+        guard await restoreIfNeeded() else { return }
+        let activeAccount = await env.activeAccount()
+        if account == nil, let activeAccount {
+            let unassigned = pending
+            account = activeAccount
+            pending = []
+            restored = false
+            guard await restoreIfNeeded() else {
+                let received = pending
+                account = nil
+                pending = unassigned
+                for invite in received { add(invite) }
+                restored = true
+                return
+            }
+            for invite in unassigned { add(invite) }
+            if !unassigned.isEmpty {
+                guard persist() else { return }
+                try? FileManager.default.removeItem(at: Self.storageURL(base: env.base, account: nil))
+            }
+        } else if account != activeAccount {
+            return
+        }
+
+        _ = persist()
+        guard !pending.isEmpty, !processing else { return }
+        let run = generation
+        processing = true
+        defer { if generation == run { processing = false } }
+        var attempted = Set<String>()
+        // An invitation received while this loop awaits is appended to `pending` and picked up here.
+        while let invite = pending.first(where: { !attempted.contains(env.key($0)) }) {
+            guard run == generation, persist() else { return }
+            guard await env.isSignedIn() else { return }
+            let key = env.key(invite)
+            attempted.insert(key)
+            do {
+                try await env.accept(invite)
+            } catch {
+                if env.shouldRetry(error) {
+                    AppLogger.cloudKit.notice("Will retry the group invitation when Flashpaper reconnects")
+                    continue
+                }
+                await env.report("Couldn’t join the group. Ask for a new invite.")
+            }
+            guard run == generation else { return }
+            pending.removeAll { env.key($0) == key }
+            _ = persist()
+        }
+    }
 
     @discardableResult
     private func persist() -> Bool {
@@ -181,7 +275,7 @@ actor GroupInvitationInbox {
                 return true
             }
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try NSKeyedArchiver.archivedData(withRootObject: pending, requiringSecureCoding: true)
+            let data = try env.encode(pending)
             try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             var localFile = file
             var flags = URLResourceValues()
