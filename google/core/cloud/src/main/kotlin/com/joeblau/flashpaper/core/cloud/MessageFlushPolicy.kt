@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -384,6 +385,9 @@ class InboxRefreshCoordinator(
                         val next = try {
                             scan()
                         } catch (t: Throwable) {
+                            // A cancelled worker must not keep looping scan(); rethrow into the
+                            // NonCancellable cleanup below so waiters and the account slot are released.
+                            ensureActive()
                             InboxSyncResult(InboxSyncOutcome.FAILED, t)
                         }
                         // A failed follow-up pass fails every coalesced waiter; NEW_DATA survives otherwise.

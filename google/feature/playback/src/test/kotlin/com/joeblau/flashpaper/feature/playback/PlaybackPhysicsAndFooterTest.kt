@@ -1194,6 +1194,100 @@ class PlaybackPhysicsAndFooterTest {
     }
 
     @Test
+    fun `bounds fitting waits until the map fits both paddings`() {
+        // 3x density: 64dp bottom content padding is 192px.
+        val contentPaddingPx = 192
+        val bothLocations = PlaybackMapControlState(framing = MapCameraFraming.BOTH_LOCATIONS)
+        fun plan(widthPx: Int, heightPx: Int) = planPlaybackCamera(
+            senderLat = 37.7749,
+            senderLon = -122.4194,
+            viewerLat = 37.8044,
+            viewerLon = -122.2712,
+            controlState = bothLocations,
+            committedDragTilt = null,
+            camera = ObservedPlaybackCamera(37.7749, -122.4194, 15f, 0f),
+            mapWidthPx = widthPx,
+            mapHeightPx = heightPx,
+            contentPaddingHorizontalPx = 0,
+            contentPaddingVerticalPx = contentPaddingPx,
+        )
+
+        // Not laid out yet, and a 34%-height split-screen pane: the raw height clears 2 * 72px but
+        // the viewport left after the content padding does not.
+        assertEquals(PlaybackCameraPlan.AwaitLayout, plan(widthPx = 0, heightPx = 0))
+        assertEquals(PlaybackCameraPlan.AwaitLayout, plan(widthPx = 1080, heightPx = 300))
+        assertEquals(PlaybackCameraPlan.AwaitLayout, plan(widthPx = 1080, heightPx = 336))
+        assertEquals(
+            PlaybackCameraPlan.FitBounds(37.7749, -122.4194, 37.8044, -122.2712, PLAYBACK_MAP_BOUNDS_PADDING_PX),
+            plan(widthPx = 1080, heightPx = 337),
+        )
+        assertFalse(hasSufficientMapLayoutForBounds(1080, 300, 72, contentPaddingVerticalPx = 192))
+        assertFalse(hasSufficientMapLayoutForBounds(300, 1080, 72, contentPaddingHorizontalPx = 157))
+        assertTrue(hasSufficientMapLayoutForBounds(300, 1080, 72, contentPaddingHorizontalPx = 155))
+    }
+
+    @Test
+    fun `changed sender coordinates retarget the camera even after a committed tilt drag`() {
+        val tilted = PlaybackMapControlState(is3dEnabled = true, preferredTiltDegrees = 45f)
+        val cameraOnOldSender = ObservedPlaybackCamera(
+            lat = 37.7749,
+            lon = -122.4194,
+            zoom = tilted.zoom.googleZoom,
+            bearing = tilted.effectiveBearingDegrees,
+        )
+        fun plan(senderLat: Double, senderLon: Double, committedDragTilt: Float?) = planPlaybackCamera(
+            senderLat = senderLat,
+            senderLon = senderLon,
+            viewerLat = null,
+            viewerLon = null,
+            controlState = tilted,
+            committedDragTilt = committedDragTilt,
+            camera = cameraOnOldSender,
+            mapWidthPx = 1080,
+            mapHeightPx = 1920,
+            contentPaddingHorizontalPx = 0,
+            contentPaddingVerticalPx = 192,
+        )
+
+        // Same sender, camera already at the dragged pose: skip the redundant animation.
+        assertEquals(PlaybackCameraPlan.AlreadyPositioned, plan(37.7749, -122.4194, committedDragTilt = 45f))
+        val retargeted = PlaybackCameraPlan.FocusSender(
+            lat = 40.7128,
+            lon = -74.0060,
+            zoom = tilted.zoom.googleZoom,
+            tilt = 45f,
+            bearing = tilted.effectiveBearingDegrees,
+        )
+        // The sender moved while the slider was dragged: the committed tilt must not pin the old target.
+        assertEquals(retargeted, plan(40.7128, -74.0060, committedDragTilt = 45f))
+        assertEquals(retargeted, plan(40.7128, -74.0060, committedDragTilt = null))
+    }
+
+    @Test
+    fun `live maps consult play services on every check`() {
+        var status = ConnectionResult.SERVICE_UPDATING
+        var statusChecks = 0
+        val readStatus = { statusChecks += 1; status }
+
+        assertFalse(isGoogleMapsRuntimeReady(hasValidApiKey = { true }, playServicesStatus = readStatus))
+        status = ConnectionResult.SUCCESS
+        assertTrue(isGoogleMapsRuntimeReady(hasValidApiKey = { true }, playServicesStatus = readStatus))
+        status = ConnectionResult.SERVICE_DISABLED
+        assertFalse(isGoogleMapsRuntimeReady(hasValidApiKey = { true }, playServicesStatus = readStatus))
+        assertEquals(3, statusChecks)
+
+        status = ConnectionResult.SUCCESS
+        assertFalse(isGoogleMapsRuntimeReady(hasValidApiKey = { false }, playServicesStatus = readStatus))
+        assertEquals(3, statusChecks)
+        assertFalse(
+            isGoogleMapsRuntimeReady(
+                hasValidApiKey = { true },
+                playServicesStatus = { throw SecurityException("no package visibility") },
+            ),
+        )
+    }
+
+    @Test
     fun `loop gate requires active unpaused media and a resumed host`() {
         assertTrue(shouldPlayLoop(isActive = true, isPaused = false, isHostResumed = true))
         assertFalse(shouldPlayLoop(isActive = false, isPaused = false, isHostResumed = true))
