@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.GroupIconSpec
@@ -16,8 +17,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -282,6 +287,8 @@ class GroupPersistenceAndDeliveryTest {
                 revoked = false,
                 groupId = "group-1",
                 ownerUid = "owner",
+                createdAtEpochMs = null,
+                lifetimeMs = null,
                 expiresAtEpochMs = 2_000L,
                 expectedGroupId = "group-1",
                 expectedOwnerUid = "owner",
@@ -294,6 +301,8 @@ class GroupPersistenceAndDeliveryTest {
                 revoked = true,
                 groupId = "group-1",
                 ownerUid = "owner",
+                createdAtEpochMs = null,
+                lifetimeMs = null,
                 expiresAtEpochMs = 2_000L,
                 expectedGroupId = "group-1",
                 expectedOwnerUid = "owner",
@@ -306,6 +315,8 @@ class GroupPersistenceAndDeliveryTest {
                 revoked = false,
                 groupId = "group-1",
                 ownerUid = "owner",
+                createdAtEpochMs = null,
+                lifetimeMs = null,
                 expiresAtEpochMs = 1_000L,
                 expectedGroupId = "group-1",
                 expectedOwnerUid = "owner",
@@ -318,17 +329,153 @@ class GroupPersistenceAndDeliveryTest {
                 revoked = false,
                 groupId = "other-group",
                 ownerUid = "owner",
+                createdAtEpochMs = null,
+                lifetimeMs = null,
                 expiresAtEpochMs = null,
                 expectedGroupId = "group-1",
                 expectedOwnerUid = "owner",
                 nowEpochMs = 1_000L,
             ),
         )
+        // Current invites carry createdAt + lifetimeMs and no expiresAtEpochMs.
+        fun current(createdAt: Long?, lifetime: Long?, legacyExpiry: Long?, now: Long) = InviteFreshness.isUsable(
+            exists = true,
+            revoked = false,
+            groupId = "group-1",
+            ownerUid = "owner",
+            createdAtEpochMs = createdAt,
+            lifetimeMs = lifetime,
+            expiresAtEpochMs = legacyExpiry,
+            expectedGroupId = "group-1",
+            expectedOwnerUid = "owner",
+            nowEpochMs = now,
+        )
+        val day = 86_400_000L
+        assertTrue(current(createdAt = 1_000L, lifetime = day, legacyExpiry = null, now = day))
+        assertFalse(current(createdAt = 1_000L, lifetime = day, legacyExpiry = null, now = day + 1_000L))
+        assertFalse(current(createdAt = 1_000L, lifetime = day, legacyExpiry = 10 * day, now = 2 * day))
+        assertFalse(current(createdAt = 1_000L, lifetime = null, legacyExpiry = null, now = 2_000L))
+        assertFalse(current(createdAt = null, lifetime = null, legacyExpiry = null, now = 2_000L))
+        assertTrue(current(createdAt = null, lifetime = null, legacyExpiry = 3_000L, now = 2_000L))
+
         assertEquals("readWrite", allowedInviteRole(null))
         assertEquals("readOnly", allowedInviteRole("readOnly"))
         assertEquals(listOf("readWrite", "readOnly"), allowedInviteRoles(null))
         assertEquals(listOf("readOnly"), allowedInviteRoles("readOnly"))
         assertTrue(runCatching { allowedInviteRole("owner") }.exceptionOrNull() is CloudSyncError.InviteInvalid)
+    }
+
+    @Test
+    fun joinAndInvitePayloadsMatchFirestoreRuleShapes() {
+        val membership = GroupFirestorePayloads.membership(
+            mapOf("uid" to "alice", "displayName" to "Alice", "isOwner" to false, "isAccepted" to true),
+            role = "readOnly",
+            driveEmail = "alice@example.invalid",
+        )
+        // Rules deny member creates that carry the bearer token; it belongs in inviteProof/current only.
+        assertFalse("inviteToken" in membership)
+        assertEquals("readOnly", membership["permission"])
+        assertEquals("alice", membership["uid"])
+        assertEquals(true, membership["isAccepted"])
+
+        val group = ownedGroup().copy(shareUrl = InviteLinkParser.buildInviteUrl("InviteToken123"))
+        val invite = GroupFirestorePayloads.invite(group, "InviteToken123", nowEpochMs = 5_000L)
+        // Rules accept createdAt + lifetimeMs or legacy expiresAtEpochMs, never both.
+        assertEquals(FieldValue.serverTimestamp(), invite["createdAt"])
+        assertEquals(86_400_000L, invite["lifetimeMs"])
+        assertFalse("expiresAtEpochMs" in invite)
+        assertFalse("expiresAt" in invite)
+        assertEquals(false, invite["revoked"])
+        assertEquals(group.id, invite["groupId"])
+        assertEquals("owner", invite["ownerUid"])
+        assertEquals("readWrite", invite["permission"])
+    }
+
+    @Test
+    fun cachedMembershipIsRevalidatedAgainstTheServerRow() {
+        assertEquals(
+            ServerMembership.State.MEMBER,
+            ServerMembership.revalidate("alice", exists = true, memberUid = "alice", isAccepted = true),
+        )
+        // A locally cached membership whose server row is gone must re-join, not count as accepted.
+        assertEquals(
+            ServerMembership.State.MISSING,
+            ServerMembership.revalidate("alice", exists = false, memberUid = null, isAccepted = null),
+        )
+        assertEquals(
+            ServerMembership.State.INVALID,
+            ServerMembership.revalidate("alice", exists = true, memberUid = "alice", isAccepted = false),
+        )
+        assertEquals(
+            ServerMembership.State.INVALID,
+            ServerMembership.revalidate("alice", exists = true, memberUid = "mallory", isAccepted = true),
+        )
+    }
+
+    @Test
+    fun groupDeletionLeavesRuleProtectedSubcollectionsToTheServer() {
+        // Member, proof, envelope and receipt deletes are denied to clients; onGroupDeleted removes them.
+        assertEquals(listOf(CloudSchema.SUBCOLLECTION_MESSAGES), GroupCleanup.CLIENT_DELETED_SUBCOLLECTIONS)
+    }
+
+    @Test
+    fun accountDeletionRefreshDoesNotDropAConcurrentlyCreatedGroup() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val dataStore = createDataStore(scope)
+            val auth = GoogleAuthRepository(dataStore = dataStore, scope = scope)
+            val user = auth.signInDemoOffline("Owner").getOrThrow()
+            val existing = ownedGroup(owner = user.uid)
+            dataStore.edit { prefs ->
+                prefs[stringPreferencesKey("cached_groups.${user.uid}")] = json.encodeToString(
+                    ListSerializer(FlashGroup.serializer()),
+                    listOf(existing),
+                )
+            }
+            val gated = GatedDataStore(dataStore)
+            val repository = CloudGroupRepository(
+                dataStore = gated,
+                rootDir = tempFolder.newFolder("groups"),
+                authRepository = auth,
+                scope = CoroutineScope(SupervisorJob()).apply { cancel() },
+            )
+            repository.ensureCachedGroupsLoaded(user.uid)
+
+            // Pause the deletion refresh after it starts reading the stale snapshot.
+            val release = CompletableDeferred<Unit>()
+            gated.gate = release
+            val refresh = async(Dispatchers.IO) { repository.loadGroupsForAccountDeletion(user.uid) }
+            withTimeout(5_000) { gated.reached.await() }
+            gated.gate = null
+
+            val create = async(Dispatchers.IO) { repository.createGroup("Concurrent", GroupIconSpec(), byteArrayOf(1)) }
+            withTimeoutOrNull(1_000) { create.await() }
+            release.complete(Unit)
+            refresh.await()
+            val created = create.await().getOrThrow()
+
+            assertEquals(setOf(existing.id, created.id), repository.groups.value.map { it.id }.toSet())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private class GatedDataStore(private val delegate: DataStore<Preferences>) : DataStore<Preferences> {
+        @Volatile var gate: CompletableDeferred<Unit>? = null
+        val reached = CompletableDeferred<Unit>()
+
+        // Reads the current snapshot first, then holds it at the gate, so the caller sees stale data.
+        override val data: Flow<Preferences> = flow {
+            val snapshot = delegate.data.first()
+            gate?.let {
+                reached.complete(Unit)
+                it.await()
+            }
+            emit(snapshot)
+        }
+
+        override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences =
+            delegate.updateData(transform)
     }
 
     @Test
