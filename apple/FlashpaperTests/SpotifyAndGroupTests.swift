@@ -1,6 +1,7 @@
 // SpotifyAndGroupTests.swift
 // Copyright (c) 2026 Flashpaper, LLC
 
+import AuthenticationServices
 import AVFoundation
 import CloudKit
 import Contacts
@@ -17,12 +18,14 @@ import MediaPlayer
 import Metal
 import PencilKit
 import Synchronization
+import SpotifyiOS
 import Testing
 import UIKit
 @testable import Flashpaper
 
 private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked Sendable {
     static let commands = Mutex<[String]>([])
+    static let privateSession = Mutex(false)
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -38,8 +41,9 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
             switch (request.httpMethod, url.path, url.query) {
             case ("GET", "/v1/me/player", nil):
                 status = 200
+                let hidden = Self.privateSession.withLock { $0 }
                 body = """
-                {"device":{"id":"phone","is_private_session":false,"is_restricted":false},"is_playing":true,"progress_ms":10000,
+                {"device":{"id":"phone","is_private_session":\(hidden),"is_restricted":false},"is_playing":true,"progress_ms":10000,
                 "item":{"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
                 "artists":[{"name":"Artist"}],"album":{"images":[]}}}
                 """
@@ -81,6 +85,92 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
     }
 }
 
+/// Records App Remote connections without reaching the Spotify app.
+private nonisolated final class FakeSpotifyRemote: SPTAppRemote, @unchecked Sendable {
+    private let counts = Mutex((connects: 0, disconnects: 0))
+    var connects: Int { counts.withLock { $0.connects } }
+    var disconnects: Int { counts.withLock { $0.disconnects } }
+
+    static func make() -> FakeSpotifyRemote {
+        let configuration = SPTConfiguration(clientID: "fixture", redirectURL: URL(string: SpotifyAuthorization.redirect)!)
+        return FakeSpotifyRemote(configuration: configuration, logLevel: .none)
+    }
+
+    override var isConnected: Bool { false }
+    override var playerAPI: (any SPTAppRemotePlayerAPI)? { nil }
+    override var imageAPI: (any SPTAppRemoteImageAPI)? { nil }
+    override func connect() { counts.withLock { $0.connects += 1 } }
+    override func disconnect() { counts.withLock { $0.disconnects += 1 } }
+}
+
+private nonisolated final class FakeSpotifyTrack: NSObject, SPTAppRemoteTrack, SPTAppRemoteArtist, SPTAppRemoteAlbum,
+    @unchecked Sendable {
+    let name: String
+    let uri: String
+    let duration: UInt = 180_000
+    var artist: any SPTAppRemoteArtist { self }
+    var album: any SPTAppRemoteAlbum { self }
+    let isSaved = false
+    let isEpisode = false
+    let isPodcast = false
+    let isAdvertisement = false
+    let imageIdentifier = ""
+
+    init(id: String, name: String) {
+        self.name = name
+        uri = "spotify:track:" + id
+    }
+}
+
+private nonisolated final class FakeSpotifyState: NSObject, SPTAppRemotePlayerState, SPTAppRemotePlaybackRestrictions,
+    SPTAppRemotePlaybackOptions, @unchecked Sendable {
+    let track: any SPTAppRemoteTrack
+    let playbackPosition = 1000
+    let playbackSpeed: Float = 1
+    let isPaused = false
+    var playbackRestrictions: any SPTAppRemotePlaybackRestrictions { self }
+    var playbackOptions: any SPTAppRemotePlaybackOptions { self }
+    let contextTitle = ""
+    let contextURI = URL(string: "spotify:fixture")!
+    let canSkipNext = false
+    let canSkipPrevious = false
+    let canRepeatTrack = false
+    let canRepeatContext = false
+    let canToggleShuffle = false
+    let canSeek = true
+    let isShuffling = false
+    let repeatMode = SPTAppRemotePlaybackOptionsRepeatMode.off
+
+    init(id: String, name: String) {
+        track = FakeSpotifyTrack(id: id, name: name)
+    }
+}
+
+/// A browser sign-in that never calls its completion handler.
+private final class SilentSpotifyWebLogin: SpotifyWebLogin {
+    var presentationContextProvider: (any ASWebAuthenticationPresentationContextProviding)?
+    private(set) var started = false
+    private(set) var cancelled = false
+    func start() -> Bool {
+        started = true
+        return true
+    }
+    func cancel() { cancelled = true }
+}
+
+private final class SpotifyBox<Value> {
+    var value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+private func spotifyEventually(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition(), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(condition())
+}
+
 @Suite("Spotify and music provider selection", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 @MainActor
 struct SpotifyTests {
@@ -106,6 +196,185 @@ struct SpotifyTests {
             attempt.finish(.failure(SpotifyError.signIn))
         }
         #expect(callback == expected)
+    }
+
+    private func browserSignIn(cancel: (SpotifyClient, Task<Void, Error>) throws -> Void) async throws {
+        try #require(!MusicProvider.spotifyInstalled)
+        let client = SpotifyClient(clientID: UUID().uuidString.replacingOccurrences(of: "-", with: ""))
+        let session = SilentSpotifyWebLogin()
+        client.makeWebLogin = { _, _ in session }
+        let window = UIWindow()
+        let connect = Task { try await client.connect(from: window) }
+        try await spotifyEventually { session.started }
+        #expect(client.isConnecting)
+        try cancel(client, connect)
+        // Without a callback from the session, the attempt itself must resume the caller.
+        try await spotifyEventually { !client.isConnecting }
+        await #expect(throws: CancellationError.self) { try await connect.value }
+        #expect(session.cancelled)
+        #expect(!client.isConnected)
+    }
+
+    @Test func cancellingBrowserSignInFinishesWithoutASessionCallback() async throws {
+        try await browserSignIn { _, connect in connect.cancel() }
+    }
+
+    @Test func disconnectingFinishesAPendingBrowserSignIn() async throws {
+        try await browserSignIn { client, _ in try client.disconnect() }
+    }
+
+    @Test func phonePlayerDelegateCallbacksReachListenersOnTheMainThread() async {
+        let remote = FakeSpotifyRemote.make()
+        let player = SpotifyPhonePlayer(remote: remote)
+        let state = FakeSpotifyState(id: id, name: "Example")
+        let stateOnMain = await withCheckedContinuation { continuation in
+            var resumed = false
+            player.watchPreview {
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: Thread.isMainThread)
+            }
+            Task.detached { player.playerStateDidChange(state) }
+        }
+        #expect(stateOnMain)
+        let disconnectOnMain = await withCheckedContinuation { continuation in
+            var resumed = false
+            player.watchPreview {
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: Thread.isMainThread)
+            }
+            Task.detached { player.appRemote(remote, didDisconnectWithError: nil) }
+        }
+        #expect(disconnectOnMain)
+        #expect(remote.disconnects == 1)
+    }
+
+    @Test func phonePlayerIgnoresAConnectionThatCompletesAfterStop() async throws {
+        let remote = FakeSpotifyRemote.make()
+        let player = SpotifyPhonePlayer(remote: remote)
+        var events = 0
+        player.start { _ in events += 1 }
+        #expect(remote.connects == 1)
+        player.send(.start(try #require(SpotifyTrackID(id))))
+        player.stop()
+        #expect(remote.disconnects == 1)
+        Task.detached { player.appRemoteDidEstablishConnection(remote) }
+        try await Task.sleep(for: .milliseconds(200))
+        // A late connection must not subscribe, send the queued start or tear down again.
+        #expect(remote.disconnects == 1)
+        #expect(events == 0)
+    }
+
+    private func connectedSpotifyClient() throws -> (SpotifyClient, cleanup: () -> Void) {
+        let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        let store = GenericPasswordStore()
+        try store.storeKey(SymmetricKey(data: Data("fixture".utf8)), account: key)
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SpotifyFixtureProtocol.self]
+        let client = SpotifyClient(clientID: clientID, configuration: config)
+        return (client, {
+            try? store.deleteKey(account: key)
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment) }
+            Current.musicSyncSubject.send(originalSync)
+        })
+    }
+
+    @Test func phonePlayerArrivingAfterThePanelLeavesIsStoppedUnstarted() async throws {
+        let (client, cleanup) = try connectedSpotifyClient()
+        defer { cleanup() }
+        // A preview keeps the request alive after the panel leaves its window.
+        client.beginPreview(try #require(SpotifyTrackID(id)), device: nil)
+        defer { client.releasePreview() }
+        let pending = SpotifyBox<CheckedContinuation<SpotifyPhonePlayer?, Never>?>(nil)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client, phonePlayer: {
+            await withCheckedContinuation { pending.value = $0 }
+        })
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        window.addSubview(panel)
+        try await spotifyEventually { pending.value != nil }
+        panel.removeFromSuperview()
+        let remote = FakeSpotifyRemote.make()
+        pending.value?.resume(returning: SpotifyPhonePlayer(remote: remote))
+        try await spotifyEventually { remote.disconnects > 0 }
+        #expect(remote.connects == 0)
+    }
+
+    @Test func eventsFromAReplacedPhonePlayerAreIgnored() async throws {
+        let (client, cleanup) = try connectedSpotifyClient()
+        defer { cleanup() }
+        let remotes = [FakeSpotifyRemote.make(), FakeSpotifyRemote.make()]
+        let players = remotes.map(SpotifyPhonePlayer.init(remote:))
+        let queue = SpotifyBox(players)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client, phonePlayer: {
+            queue.value.isEmpty ? nil : queue.value.removeFirst()
+        })
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            panel.removeFromSuperview()
+            players.forEach { $0.stop() }
+            window.isHidden = true
+        }
+        window.addSubview(panel)
+        try await spotifyEventually { remotes[0].connects == 1 }
+        // The panel drops the first player and asks for a new one.
+        panel.receive(.unavailable)
+        panel.useNowPlaying()
+        try await spotifyEventually { remotes[1].connects == 1 }
+        players[0].playerStateDidChange(FakeSpotifyState(id: "4uLU6hMCjMI75M1A2tKUQC", name: "Stale"))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(panel.title.text != "Stale")
+        players[1].playerStateDidChange(FakeSpotifyState(id: id, name: "Fresh"))
+        try await spotifyEventually { panel.title.text == "Fresh" }
+    }
+
+    @Test func phonePlayerSongsAreNotSharedDuringPrivateSessions() async throws {
+        let (client, cleanup) = try connectedSpotifyClient()
+        defer {
+            SpotifyFixtureProtocol.privateSession.withLock { $0 = false }
+            cleanup()
+        }
+        SpotifyFixtureProtocol.privateSession.withLock { $0 = true }
+        let shared = "4uLU6hMCjMI75M1A2tKUQC"
+        MusicProvider.attach(SpotifyTrack(id: try #require(SpotifyTrackID(shared)), title: "Shared", artist: nil,
+                                          artworkURL: nil))
+        let remote = FakeSpotifyRemote.make()
+        let player = SpotifyPhonePlayer(remote: remote)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client, phonePlayer: { player })
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            panel.removeFromSuperview()
+            player.stop()
+            window.isHidden = true
+        }
+        window.addSubview(panel)
+        try await spotifyEventually { remote.connects == 1 }
+        player.playerStateDidChange(FakeSpotifyState(id: id, name: "Private song"))
+        // Catch the phone state as soon as it is shown, before the Web API answers.
+        for _ in 0 ..< 1000 where panel.title.text != "Private song" { await Task.yield() }
+        try #require(panel.title.text == "Private song")
+        // App Remote doesn't say whether the session is private, so nothing new is shared yet.
+        #expect(MusicProvider.attachedSpotify?.id.value == shared)
+        try await spotifyEventually { panel.title.text == "Not Playing" }
+        #expect(MusicProvider.attachedSpotify == nil)
+        #expect(!panel.toggle.isEnabled)
+
+        // Once the Web API reports a normal session, the phone song is shared again.
+        SpotifyFixtureProtocol.privateSession.withLock { $0 = false }
+        MusicProvider.attach(SpotifyTrack(id: try #require(SpotifyTrackID(shared)), title: "Shared", artist: nil,
+                                          artworkURL: nil))
+        let next = "0VjIjW4GlUZAMYd2vXMi3b"
+        player.playerStateDidChange(FakeSpotifyState(id: next, name: "Public song"))
+        try await spotifyEventually { MusicProvider.attachedSpotify?.id.value == next }
+        #expect(panel.title.text == "Public song")
     }
 
     @Test func playerUpdatesArriveOnTheMainActor() async {

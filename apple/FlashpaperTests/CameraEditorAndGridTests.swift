@@ -1725,6 +1725,48 @@ struct CameraFlipAnimationTests {
         #expect(FileManager.default.fileExists(atPath: current.path))
     }
 
+    @Test("A finished photo capture without processing fails its pending send")
+    @MainActor
+    func photoCaptureFinishFailsUnprocessedSend() async throws {
+        let controller = CameraViewController()
+        let sensors = CaptureSensors(location: nil, address: nil, activity: nil, weatherArea: nil)
+        let sendID = UUID()
+        controller.startCancelCountdown(for: sendID)
+        controller.photoCaptures[51] = .init(sendID: sendID, group: nil, watermark: nil, sensors: sensors)
+        controller.photoCaptureFinished(51)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while controller.isSendPending(sendID), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!controller.isSendPending(sendID))
+        #expect(controller.photoCaptures.isEmpty)
+        #expect(controller.statusToastLabel.text?.contains("Couldn’t capture photo.") == true)
+    }
+
+    @Test("Processing that arrives before the finish callback owns the capture")
+    @MainActor
+    func photoProcessingPrecedesFinishFailure() async throws {
+        let controller = CameraViewController()
+        let sensors = CaptureSensors(location: nil, address: nil, activity: nil, weatherArea: nil)
+        let sendID = UUID()
+        controller.startCancelCountdown(for: sendID)
+        // Without a group, processing fails with its own message. A finish callback that
+        // ran first would remove the capture and report a capture failure instead.
+        controller.photoCaptures[52] = .init(sendID: sendID, group: nil, watermark: nil, sensors: sensors)
+        let photo = makeSolidImage(size: CGSize(width: 64, height: 64), color: .systemRed)
+        controller.photoProcessed(52, data: try #require(photo.jpegData(compressionQuality: 0.8)))
+        controller.photoCaptureFinished(52)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while controller.isSendPending(sendID), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!controller.isSendPending(sendID))
+        #expect(controller.photoCaptures.isEmpty)
+        let message = controller.statusToastLabel.text ?? ""
+        #expect(message.contains("No group selected."))
+        #expect(!message.contains("Couldn’t capture photo."))
+    }
+
     @Test("Both the artwork and native switch toggle music sync exactly once")
     @MainActor
     func musicSyncCard() throws {

@@ -155,11 +155,14 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
     nonisolated func photoOutput(_: AVCapturePhotoOutput,
                                  didFinishProcessingPhoto photo: AVCapturePhoto,
                                  error: Error?) {
-        let id = photo.resolvedSettings.uniqueID
-        guard error == nil, let rawImageData = photo.fileDataRepresentation() else {
-            if let error {
-                AppLogger.avFoundation.error("Error capturing photo: \(error.localizedDescription, privacy: .public)")
-            }
+        if let error {
+            AppLogger.avFoundation.error("Error capturing photo: \(error.localizedDescription, privacy: .public)")
+        }
+        photoProcessed(photo.resolvedSettings.uniqueID, data: error == nil ? photo.fileDataRepresentation() : nil)
+    }
+
+    nonisolated func photoProcessed(_ id: Int64, data: Data?) {
+        guard let rawImageData = data else {
             Task { @MainActor [weak self] in self?.failPhoto(id) }
             return
         }
@@ -222,12 +225,16 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
     nonisolated func photoOutput(_: AVCapturePhotoOutput,
                                  didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings,
                                  error: Error?) {
-        let id = settings.uniqueID
-        // A successful finish normally follows processing, which already removed the capture.
-        // If processing never arrived, finish the pending send instead of leaving it stuck.
-        Task { @MainActor [weak self] in self?.failPhoto(id) }
         if let error {
             AppLogger.avFoundation.error("Photo capture finished with error: \(error.localizedDescription, privacy: .public)")
         }
+        photoCaptureFinished(settings.uniqueID)
+    }
+
+    /// A successful finish normally follows processing, whose main-actor job was
+    /// enqueued first and already removed the capture. If processing never arrived,
+    /// fail the pending send instead of leaving it stuck.
+    nonisolated func photoCaptureFinished(_ id: Int64) {
+        Task { @MainActor [weak self] in self?.failPhoto(id) }
     }
 }

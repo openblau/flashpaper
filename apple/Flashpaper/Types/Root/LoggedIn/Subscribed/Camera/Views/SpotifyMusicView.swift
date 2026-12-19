@@ -26,9 +26,16 @@ final class SpotifyMusicView: MusicCardPanel {
     private var lastUpdate = ContinuousClock.now
     private var pendingStart: SpotifyClient.Command?
     private var playbackRequest = SpotifyPlaybackRequest()
+    private let makePhonePlayer: @MainActor () async throws -> SpotifyPhonePlayer?
+    // App Remote doesn't report private sessions, so the Web API answers for each phone track.
+    private var privacy: (id: SpotifyTrackID, isPrivate: Bool)?
+    private var privacyCheck: (id: SpotifyTrackID, task: Task<Void, Never>)?
+    private var phoneState: (state: SpotifyPlayback, canSeek: Bool)?
 
-    init(keyboardHeight: CGFloat, client: SpotifyClient = .shared) {
+    init(keyboardHeight: CGFloat, client: SpotifyClient = .shared,
+         phonePlayer: (@MainActor () async throws -> SpotifyPhonePlayer?)? = nil) {
         self.client = client
+        makePhonePlayer = phonePlayer ?? { [client] in try await client.phonePlayer() }
         super.init(keyboardHeight: keyboardHeight, provider: .spotify)
         configure()
         display(MusicProvider.attachedSpotify)
@@ -67,6 +74,7 @@ final class SpotifyMusicView: MusicCardPanel {
         clock = nil
         if let phone { client.detachPlayer(phone) }
         phone = nil
+        endPrivacyCheck()
     }
 
     @objc private func checkPlayback() {
@@ -75,9 +83,9 @@ final class SpotifyMusicView: MusicCardPanel {
         nextCheck?.cancel()
         loading?.cancel()
         if track == nil { title.text = "Checking Spotify…" }
-        loading = Task { [weak self, client] in
+        loading = Task { [weak self, makePhonePlayer] in
             do {
-                let player = try await client.phonePlayer()
+                let player = try await makePhonePlayer()
                 guard let self, !Task.isCancelled, self.playbackRequest.isCurrent(request) else {
                     player?.stop()
                     return
@@ -99,11 +107,12 @@ final class SpotifyMusicView: MusicCardPanel {
     func receive(_ event: SpotifyPhonePlayer.Event) {
         switch event {
         case let .state(state, canSeek):
-            showNowPlaying(state, canSeek: canSeek)
+            showNowPlaying(checkingPrivacy(state, canSeek: canSeek), canSeek: canSeek)
         case let .artwork(id, image):
             if track?.id == id { showArtwork(image) }
         case .unavailable:
             phone = nil
+            endPrivacyCheck()
             let command = pendingStart
             pendingStart = nil
             refresh(command)
@@ -310,13 +319,53 @@ final class SpotifyMusicView: MusicCardPanel {
         }
     }
 
+    /// A phone state has no private-session flag. Hide a private song as the
+    /// Web API does, and never share one before the Web API has answered.
+    private func checkingPrivacy(_ state: SpotifyPlayback?, canSeek: Bool) -> SpotifyPlayback? {
+        guard let state, state.device?.is_private_session == nil, let id = state.item?.track?.id else { return state }
+        phoneState = (state, canSeek)
+        guard let privacy, privacy.id == id else {
+            checkPrivacy(of: id)
+            return state
+        }
+        return SpotifyPlayback(device: .init(is_private_session: privacy.isPrivate, is_restricted: state.device?.is_restricted,
+                                             id: state.device?.id),
+                               item: state.item, progress_ms: state.progress_ms, is_playing: state.is_playing)
+    }
+
+    private func checkPrivacy(of id: SpotifyTrackID) {
+        guard privacyCheck?.id != id else { return }
+        privacyCheck?.task.cancel()
+        let task = Task { [weak self, client] in
+            let snapshot = try? await client.playback()
+            guard let self, !Task.isCancelled else { return }
+            privacyCheck = nil
+            // Without an answer the song stays unshared. The next phone state asks again.
+            guard let isPrivate = snapshot?.device?.is_private_session else { return }
+            privacy = (id, isPrivate)
+            if let phoneState, phoneState.state.item?.track?.id == id {
+                receive(.state(phoneState.state, canSeek: phoneState.canSeek))
+            }
+        }
+        privacyCheck = (id, task)
+    }
+
+    private func endPrivacyCheck() {
+        privacyCheck?.task.cancel()
+        privacyCheck = nil
+        phoneState = nil
+    }
+
     private func showNowPlaying(_ state: SpotifyPlayback?, canSeek: Bool) {
         let song = state?.track
         if case let .start(id, _) = pendingStart, song?.id == id { pendingStart = nil }
         if pendingStart == nil { client.observePreview(state) }
         if MusicProvider.attachedSpotify != nil {
-            if let song { MusicProvider.attach(song) }
-            else { MusicProvider.clearAttachment() }
+            if let song {
+                if state?.device?.is_private_session == false { MusicProvider.attach(song) }
+            } else {
+                MusicProvider.clearAttachment()
+            }
         }
         display(song, playback: state, canSeek: canSeek)
         if song == nil { onNoTrack?() }

@@ -116,11 +116,15 @@ final class SpotifyPhonePlayer: NSObject, SPTAppRemoteDelegate, SPTAppRemotePlay
     private var pendingSeek: (id: SpotifyTrackID, position: Int)?
     private var queuedStart: SpotifyClient.Command?
 
-    init(clientID: String, token: String) {
+    convenience init(clientID: String, token: String) {
         let config = SPTConfiguration(clientID: clientID, redirectURL: URL(string: SpotifyAuthorization.redirect)!)
-        remote = SPTAppRemote(configuration: config, logLevel: .none)
-        super.init()
+        self.init(remote: SPTAppRemote(configuration: config, logLevel: .none))
         remote.connectionParameters.accessToken = token
+    }
+
+    init(remote: SPTAppRemote) {
+        self.remote = remote
+        super.init()
     }
 
     func start(_ listener: @escaping (Event) -> Void) {
@@ -137,6 +141,8 @@ final class SpotifyPhonePlayer: NSObject, SPTAppRemoteDelegate, SPTAppRemotePlay
         timeout?.cancel()
         timeout = nil
         listener = nil
+        queuedStart = nil
+        pendingSeek = nil
         remote.delegate = nil
         remote.disconnect()
     }
@@ -173,6 +179,8 @@ final class SpotifyPhonePlayer: NSObject, SPTAppRemoteDelegate, SPTAppRemotePlay
     }
 
     private func didEstablishConnection() {
+        // The hop to the main actor can land after stop().
+        guard listener != nil else { return }
         guard let player = remote.playerAPI else { fail(); return }
         player.delegate = self
         player.subscribe { [weak self] _, error in

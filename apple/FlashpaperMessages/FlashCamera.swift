@@ -114,12 +114,23 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     private let enable = UIButton(configuration: .prominentGlass())
     private var previewObservation: AnyCancellable?
     private var retryDelay: Task<Void, Never>?
-    private var configured = false
+    private(set) var configured = false
     private var generation: UUID?
+    var isStarted: Bool { generation != nil }
+    // Messages can change camera permission while the extension stays loaded.
+    var videoAuthorization: () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .video) }
+    var hasVideoDevice: () -> Bool = { AVCaptureDevice.default(for: .video) != nil }
+    var requestAccess: () async -> Bool = {
+        let authorized = await AVCaptureDevice.requestAccess(for: .video)
+        if authorized && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            _ = await AVCaptureDevice.requestAccess(for: .audio)
+        }
+        return authorized
+    }
     private var delay: Task<Void, Never>?
     private var modeTransition = RecordingModeTransition()
     private let processedPhotos = Mutex<Set<Int64>>([])
-    private var photoID: Int64? {
+    var photoID: Int64? {
         didSet { editor.isUserInteractionEnabled = photoID == nil && !pressed }
     }
     private var ready = false
@@ -317,7 +328,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     }
 
     func start() {
-        let access = AVCaptureDevice.authorizationStatus(for: .video)
+        let access = videoAuthorization()
         if generation != nil {
             if Self.shouldReconfigure(authorization: access, configured: configured) {
                 stop()
@@ -330,7 +341,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         generation = UUID()
         setReady(false)
         isUserInteractionEnabled = true
-        guard AVCaptureDevice.default(for: .video) != nil else {
+        guard hasVideoDevice() else {
             showOptions("This device needs a camera to create a flash.")
             return
         }
@@ -405,20 +416,19 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
 
     @objc private func requestCamera() {
         Haptics.play(.tap)
-        if AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
+        if videoAuthorization() == .authorized {
             stop()
             start()
             return
         }
-        guard let id = generation else { return }
+        guard generation != nil else { return }
         enable.isEnabled = false
         Task { [weak self] in
-            let authorized = await AVCaptureDevice.requestAccess(for: .video)
-            if authorized && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-                _ = await AVCaptureDevice.requestAccess(for: .audio)
-            }
-            guard let self, generation == id else { return }
-            stop()
+            guard let request = self?.requestAccess else { return }
+            _ = await request()
+            // Messages can restart the camera while the prompt is open. Apply the
+            // answer to whichever start is current, unless the camera was stopped.
+            guard let self, generation != nil else { return }
             start()
         }
     }
@@ -482,9 +492,11 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     }
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
-        let id = photo.resolvedSettings.uniqueID
+        photoProcessed(photo.resolvedSettings.uniqueID, data: error == nil ? photo.fileDataRepresentation() : nil)
+    }
+
+    nonisolated func photoProcessed(_ id: Int64, data: Data?) {
         _ = processedPhotos.withLock { $0.insert(id) }
-        let data = error == nil ? photo.fileDataRepresentation() : nil
         Task { @MainActor [weak self] in
             guard let self, id == photoID else { return }
             do {
@@ -502,7 +514,11 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor settings: AVCaptureResolvedPhotoSettings,
                                  error: Error?) {
-        let id = settings.uniqueID
+        photoCaptureFinished(settings.uniqueID)
+    }
+
+    /// Fails a capture that never received a processing callback.
+    nonisolated func photoCaptureFinished(_ id: Int64) {
         guard processedPhotos.withLock({ !$0.contains(id) }) else { return }
         Task { @MainActor [weak self] in
             guard let self, photoID == id else { return }
