@@ -55,6 +55,7 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.exifinterface)
     testImplementation(libs.androidx.compose.ui.test.junit4)
     testImplementation(libs.androidx.appcompat)
 }
