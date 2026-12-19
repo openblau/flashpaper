@@ -149,6 +149,7 @@ import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.pairing.PhonePairingSession
 import com.joeblau.flashpaper.core.pairing.PhonePairingState
 import com.joeblau.flashpaper.core.pairing.ProximityPairingCoordinator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -232,11 +233,15 @@ object ProximityPairingPresenter {
             }
         }
 
-    fun phone(state: PhonePairingState): ProximityPairingPresentation = when (state) {
+    fun phone(
+        state: PhonePairingState,
+        hasShareQrFallback: Boolean = false,
+    ): ProximityPairingPresentation = when (state) {
         PhonePairingState.Searching -> ProximityPairingPresentation(
             title = "Sharing nearby",
             subtitle = "Open Join Group on the other phone.",
             shouldPulseRadar = true,
+            showShareQrAction = hasShareQrFallback,
         )
         PhonePairingState.Discovering -> ProximityPairingPresentation(
             title = "Looking for a group",
@@ -289,10 +294,12 @@ object ProximityPairingPresenter {
         hasAvailableGroups: Boolean,
         isNfcEnabled: Boolean = false,
         nearbyDenied: Boolean = false,
+        hasPhoneShareQrFallback: Boolean = false,
     ): ProximityPairingPresentation {
         val summaryLines = formatPairedMemberLines(snapshot.pairedMembers)
         val currentShareUrl = snapshot.shareUrl
-        val hasValidShareUrl = !currentShareUrl.isNullOrBlank() && PairingQrCodec.isValidInviteUrl(currentShareUrl)
+        val hasValidShareUrl = hasPhoneShareQrFallback ||
+            (!currentShareUrl.isNullOrBlank() && PairingQrCodec.isValidInviteUrl(currentShareUrl))
 
         if (selectedMode == PairingMode.SHARE && !hasAvailableGroups && snapshot.state == PairingState.IDLE) {
             return ProximityPairingPresentation(
@@ -518,6 +525,84 @@ data class ProximityPairingScreenState(
     val availableGroups: List<FlashGroup> = emptyList(),
 )
 
+internal data class PhonePairingPreparation(
+    val publicKey: ByteArray,
+    val shareUrl: String?,
+)
+
+internal class PhonePairingPreparationException(message: String) : Exception(message)
+
+internal suspend fun preparePhonePairing(
+    peerNotifications: PeerNotifications,
+    pkiRepository: PkiRepository?,
+    sharedGroup: FlashGroup?,
+): PhonePairingPreparation {
+    try {
+        peerNotifications.refresh()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        throw PhonePairingPreparationException(
+            "Couldn’t initialize phone invitations. Check your connection and try again.",
+        )
+    }
+
+    val publicKey = try {
+        pkiRepository?.pairingPublicKey()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+    if (publicKey == null || publicKey.size != 32) {
+        throw PhonePairingPreparationException(
+            "Unlock your account to load your encryption key, then try again.",
+        )
+    }
+
+    val shareUrl = if (sharedGroup == null) {
+        null
+    } else {
+        try {
+            canonicalGroupInviteUrl(
+                peerNotifications.createPhoneLink(sharedGroup),
+                peerNotifications::canonicalPhoneLink,
+            ) ?: throw PhonePairingPreparationException("The group invitation could not be validated.")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: PhonePairingPreparationException) {
+            throw error
+        } catch (_: Exception) {
+            throw PhonePairingPreparationException(
+                "Couldn’t prepare this group invitation. Check your connection and try again.",
+            )
+        }
+    }
+    return PhonePairingPreparation(publicKey, shareUrl)
+}
+
+internal class PairedSessionJoinGate {
+    private var activeSession: Any? = null
+
+    fun tryStart(session: Any): Boolean {
+        if (activeSession === session) return false
+        activeSession = session
+        return true
+    }
+
+    fun finish(session: Any) {
+        if (activeSession === session) activeSession = null
+    }
+}
+
+internal fun PhonePairingState.Paired.withUpdatedMembership(
+    membership: PhoneMembership?,
+): PhonePairingState = if (membership == null) {
+    PhonePairingState.Failed("This invitation is no longer available. Ask the group owner for a new invitation.")
+} else {
+    PhonePairingState.Paired(membership, failed)
+}
+
 class ProximityPairingViewModel(
     val coordinator: ProximityPairingCoordinator,
     private val ownsCoordinator: Boolean,
@@ -530,8 +615,12 @@ class ProximityPairingViewModel(
 ) : ViewModel() {
     private val _phone = MutableStateFlow<PhonePairingState>(PhonePairingState.Searching)
     val phone = _phone.asStateFlow()
+    private val _shareUrl = MutableStateFlow<String?>(null)
+    val shareUrl = _shareUrl.asStateFlow()
     private var device: PhonePairingSession? = null
     private var preparation: Job? = null
+    private var joinJob: Job? = null
+    private val joinGate = PairedSessionJoinGate()
 
     fun confirmPhone() = device?.confirm()
 
@@ -539,20 +628,55 @@ class ProximityPairingViewModel(
         val session = device ?: return
         val previous = _phone.value as? PhonePairingState.Paired ?: return
         val row = previous.membership ?: return
-        viewModelScope.launch {
-            val push = requireNotNull(peerNotifications)
-            val failed = runCatching { push.joinGroup(row) }.isFailure
-            val latest = push.memberships().firstOrNull {
-                it.peer == row.peer && it.group == row.group && !it.owned && it.generation == row.generation
+        val push = peerNotifications
+        if (push == null) {
+            _phone.value = PhonePairingState.Failed(
+                "Phone invitations aren’t available. Sign in again, then try pairing.",
+            )
+            return
+        }
+        if (!joinGate.tryStart(session)) return
+        joinJob = viewModelScope.launch {
+            try {
+                val failed = try {
+                    push.joinGroup(row)
+                    false
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    true
+                }
+                val latest = push.memberships().firstOrNull {
+                    it.peer == row.peer && it.group == row.group && !it.owned && it.generation == row.generation
+                }
+                if (device === session) {
+                    _phone.value = when {
+                        latest != null -> PhonePairingState.Paired(latest, failed)
+                        failed -> PhonePairingState.Paired(row, failed = true)
+                        else -> PhonePairingState.Failed(
+                            "This invitation is no longer available. Ask the group owner for a new invitation.",
+                        )
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (device === session) {
+                    _phone.value = PhonePairingState.Paired(row, failed = true)
+                }
+            } finally {
+                joinGate.finish(session)
             }
-            if (device === session && latest != null) _phone.value = PhonePairingState.Paired(latest, failed)
         }
     }
 
     private fun stopPhone() {
         preparation?.cancel()
+        joinJob?.cancel()
+        joinJob = null
         device?.stop()
         device = null
+        _shareUrl.value = null
     }
 
 
@@ -625,25 +749,29 @@ class ProximityPairingViewModel(
         stopPhone()
         val current = _screenState.value
         val discoverPhone = current.selectedMode == PairingMode.JOIN
-        if (discoverPhone || current.selectedGroup?.isOwned == true) {
-            _phone.value = if (discoverPhone) PhonePairingState.Discovering else PhonePairingState.Searching
-            preparation = viewModelScope.launch {
-                coordinator.stopAndAwait()
+        val sharedGroup = current.selectedGroup.takeIf { !discoverPhone && it?.isOwned == true }
+        if (!discoverPhone && sharedGroup == null) {
+            coordinator.stop()
+            return
+        }
+        val push = peerNotifications
+        if (push == null) {
+            _phone.value = PhonePairingState.Failed(
+                "Phone invitations aren’t available. Sign in again, then try pairing.",
+            )
+            coordinator.stop()
+            return
+        }
+        _phone.value = if (discoverPhone) PhonePairingState.Discovering else PhonePairingState.Searching
+        preparation = viewModelScope.launch {
+            coordinator.stopAndAwait()
+            if (!canDiscover && discoverPhone) return@launch
+            try {
+                val prepared = preparePhonePairing(push, pkiRepository, sharedGroup)
+                _shareUrl.value = prepared.shareUrl
                 if (!canDiscover) return@launch
-                val key = try {
-                    pkiRepository?.pairingPublicKey()
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    null
-                }
-                if (key == null || key.size != 32) {
-                    _phone.value = PhonePairingState.Failed("Unlock your account to load your encryption key, then try again.")
-                    return@launch
-                }
-                val push = requireNotNull(peerNotifications)
-                device = PhonePairingSession(appContext, viewModelScope, key, discoverPhone,
-                    offer = { push.nearbyOffer(requireNotNull(current.selectedGroup), it) },
+                device = PhonePairingSession(appContext, viewModelScope, prepared.publicKey, discoverPhone,
+                    offer = { push.nearbyOffer(requireNotNull(sharedGroup), it) },
                     receiveOffer = push::receiveOffer,
                 ) { state ->
                     _phone.value = state
@@ -652,23 +780,66 @@ class ProximityPairingViewModel(
                     }
                 }
                 device?.start()
-                push.groupChanges.collect {
-                    val row = (_phone.value as? PhonePairingState.Paired)?.membership ?: return@collect
-                    val next = push.memberships().firstOrNull {
-                        !it.owned && it.group == row.group && it.peer == row.peer && it.generation == row.generation
-                    }
-                    _phone.value = next?.let { PhonePairingState.Paired(it) }
-                        ?: PhonePairingState.Failed("This invitation is no longer available.")
-                }
+                collectPhoneMembershipUpdates(push)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: PhonePairingPreparationException) {
+                _shareUrl.value = null
+                _phone.value = PhonePairingState.Failed(
+                    error.localizedMessage ?: "Couldn’t prepare phone pairing. Try again.",
+                )
+            } catch (_: Exception) {
+                _shareUrl.value = null
+                device?.stop()
+                device = null
+                _phone.value = PhonePairingState.Failed(
+                    "Couldn’t start phone pairing. Check your connection and try again.",
+                )
             }
-        } else coordinator.stop()
+        }
+    }
+
+    private suspend fun collectPhoneMembershipUpdates(push: PeerNotifications) {
+        push.groupChanges.collect {
+            val currentPhone = _phone.value as? PhonePairingState.Paired ?: return@collect
+            val row = currentPhone.membership ?: return@collect
+            val next = push.memberships().firstOrNull {
+                !it.owned && it.group == row.group && it.peer == row.peer && it.generation == row.generation
+            }
+            _phone.value = currentPhone.withUpdatedMembership(next)
+        }
     }
 
     fun sendInviteManually() {
         coordinator.sendInviteManually()
     }
 
+    fun canonicalInviteUrl(rawUrl: String): String? =
+        canonicalGroupInviteUrl(rawUrl, peerNotifications?.let { it::canonicalPhoneLink })
+
     fun acceptScannedInvite(rawUrl: String): Boolean {
+        val phoneLink = peerNotifications?.canonicalPhoneLink(rawUrl)
+        if (phoneLink != null) {
+            val push = requireNotNull(peerNotifications)
+            stopPhone()
+            haptics?.play(HapticCue.TAP)
+            _screenState.update { it.copy(selectedMode = PairingMode.JOIN) }
+            _phone.value = PhonePairingState.Exchanging
+            preparation = viewModelScope.launch {
+                try {
+                    _phone.value = PhonePairingState.Paired(push.joinPhoneLink(phoneLink))
+                    collectPhoneMembershipUpdates(push)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    haptics?.play(HapticCue.ERROR)
+                    _phone.value = PhonePairingState.Failed(
+                        "This invitation couldn’t be used. Ask for a new invitation, then scan it again.",
+                    )
+                }
+            }
+            return true
+        }
         val normalized = PairingQrCodec.parseScannedPayload(rawUrl)
         if (normalized == null) {
             haptics?.play(HapticCue.ERROR)
@@ -883,17 +1054,22 @@ fun ProximityPairingScreen(
     }
 
     val phone by viewModel.phone.collectAsStateWithLifecycle()
+    val phoneShareUrl by viewModel.shareUrl.collectAsStateWithLifecycle()
     val presentation = remember(
         phone,
+        phoneShareUrl,
         snapshot,
         screenState.selectedMode,
         screenState.availableGroups.size,
         isNfcEnabled,
         nearbyDenied,
     ) {
-        if (!nearbyDenied && snapshot.state == PairingState.IDLE &&
+        if ((!nearbyDenied || phone is PhonePairingState.Failed) && snapshot.state == PairingState.IDLE &&
             (screenState.selectedMode == PairingMode.JOIN || screenState.selectedGroup != null)) {
-            return@remember ProximityPairingPresenter.phone(phone)
+            return@remember ProximityPairingPresenter.phone(
+                phone,
+                hasShareQrFallback = phoneShareUrl != null,
+            )
         }
         ProximityPairingPresenter.present(
             snapshot = snapshot,
@@ -901,6 +1077,7 @@ fun ProximityPairingScreen(
             hasAvailableGroups = screenState.availableGroups.isNotEmpty(),
             isNfcEnabled = isNfcEnabled,
             nearbyDenied = nearbyDenied,
+            hasPhoneShareQrFallback = phoneShareUrl != null,
         )
     }
 
@@ -1301,12 +1478,13 @@ fun ProximityPairingScreen(
 
     // Host Share QR Code Modal Sheet
     if (showShareQrSheet) {
-        val shareUrl = snapshot.shareUrl
-        if (!shareUrl.isNullOrBlank() && PairingQrCodec.isValidInviteUrl(shareUrl)) {
+        val shareUrl = (phoneShareUrl ?: snapshot.shareUrl)?.let(viewModel::canonicalInviteUrl)
+        if (shareUrl != null) {
             ShareQrFallbackSheet(
                 groupName = snapshot.groupName ?: screenState.selectedGroup?.name ?: "Flashpaper Group",
                 inviteUrl = shareUrl,
                 haptics = haptics,
+                normalizePayload = viewModel::canonicalInviteUrl,
                 onDismiss = { showShareQrSheet = false },
             )
         } else {
@@ -1319,6 +1497,7 @@ fun ProximityPairingScreen(
         JoinQrFallbackSheet(
             haptics = haptics,
             onRequestCameraQrScan = onRequestCameraQrScan,
+            normalizePayload = viewModel::canonicalInviteUrl,
             onInviteSubmitted = { rawUrl ->
                 viewModel.acceptScannedInvite(rawUrl)
             },
@@ -1552,6 +1731,7 @@ private fun ShareQrFallbackSheet(
     groupName: String,
     inviteUrl: String,
     haptics: HapticsEngine?,
+    normalizePayload: (String) -> String?,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1560,7 +1740,13 @@ private fun ShareQrFallbackSheet(
 
     val qrImageBitmap by produceState<ImageBitmap?>(initialValue = null, inviteUrl) {
         value = withContext(Dispatchers.Default) {
-            runCatching { PairingQrCodec.encodeBitmap(inviteUrl, sizePx = 512)?.asImageBitmap() }.getOrNull()
+            runCatching {
+                PairingQrCodec.encodeBitmap(
+                    inviteUrl,
+                    sizePx = 512,
+                    normalizePayload = normalizePayload,
+                ).asImageBitmap()
+            }.getOrNull()
         }
     }
 
@@ -1697,6 +1883,7 @@ private fun ShareQrFallbackSheet(
 private fun JoinQrFallbackSheet(
     haptics: HapticsEngine?,
     onRequestCameraQrScan: (((String) -> Unit) -> Unit)?,
+    normalizePayload: (String) -> String?,
     onInviteSubmitted: (String) -> Boolean,
     onDismiss: () -> Unit,
 ) {
@@ -1721,7 +1908,7 @@ private fun JoinQrFallbackSheet(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val decoded = withContext(Dispatchers.IO) {
-                decodeQrInviteFromUri(context, uri)
+                decodeQrInviteFromUri(context, uri, normalizePayload)
             }
             if (decoded != null) {
                 submitAndDismissIfValid(decoded, "Invalid Flashpaper invite QR code.")
@@ -1755,7 +1942,7 @@ private fun JoinQrFallbackSheet(
                 color = Color.White,
             )
             Text(
-                text = "Scan a friend's group QR code or paste an invite link starting with https://flashpaper.app/invite/.",
+                text = "Scan a friend's group QR code or paste a Flashpaper invite link.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1864,7 +2051,7 @@ private fun JoinQrFallbackSheet(
                     onClick = {
                         submitAndDismissIfValid(
                             linkInput,
-                            "Enter a valid https://flashpaper.app/invite/ link.",
+                            "Enter a valid Flashpaper group invite link.",
                         )
                     },
                     enabled = linkInput.isNotBlank(),
@@ -1904,7 +2091,11 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-private fun decodeQrInviteFromUri(context: Context, uri: Uri): String? = runCatching {
+private fun decodeQrInviteFromUri(
+    context: Context,
+    uri: Uri,
+    normalizePayload: (String) -> String?,
+): String? = runCatching {
     val resolver = context.contentResolver
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     resolver.openInputStream(uri)?.use { stream ->
@@ -1920,7 +2111,7 @@ private fun decodeQrInviteFromUri(context: Context, uri: Uri): String? = runCatc
         BitmapFactory.decodeStream(stream, null, opts)
     } ?: return@runCatching null
     try {
-        PairingQrCodec.decodeBitmap(bitmap)
+        PairingQrCodec.decodeBitmap(bitmap, normalizePayload)
     } finally {
         bitmap.recycle()
     }
