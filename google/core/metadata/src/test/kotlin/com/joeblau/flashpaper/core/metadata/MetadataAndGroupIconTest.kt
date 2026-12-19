@@ -610,6 +610,62 @@ class MetadataAndGroupIconTest {
     }
 
     @Test
+    fun jpegExportRemovesLegacyMusicAndDeviceMetadataWithoutRecompressingScanData() {
+        val jpegFile = tempFolder.newFile("device_tagged.jpg")
+        jpegFile.writeBytes(createMinimalJpeg())
+        val legacyJson = """{"group":"Weekend","author":"Jane","songTitle":"Title","songArtist":"Artist"}"""
+        ExifInterface(jpegFile).apply {
+            setAttribute(ExifInterface.TAG_MAKE, "Google")
+            setAttribute(ExifInterface.TAG_MODEL, "Pixel 9 Pro")
+            setAttribute(ExifInterface.TAG_SOFTWARE, "HDR+ 1.0.123")
+            setAttribute(ExifInterface.TAG_LENS_MAKE, "Google")
+            setAttribute(ExifInterface.TAG_LENS_MODEL, "Pixel 9 Pro back camera")
+            setAttribute(ExifInterface.TAG_BODY_SERIAL_NUMBER, "SN-123456")
+            setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, "2026:12:01 10:00:00")
+            setAttribute(ExifInterface.TAG_USER_COMMENT, legacyJson)
+            saveAttributes()
+        }
+        val original = jpegFile.readBytes()
+
+        val exported = FlashpaperMetadataCodec.stripPhotoMetadataForExport(original)
+        assertEquals(0xFF.toByte(), exported[0])
+        assertEquals(0xD8.toByte(), exported[1])
+        assertArrayEquals(extractJpegScanSection(original), extractJpegScanSection(exported))
+
+        val exportedFile = tempFolder.newFile("device_tagged_exported.jpg").apply { writeBytes(exported) }
+        val exif = ExifInterface(exportedFile)
+        for (tag in listOf(
+            ExifInterface.TAG_MAKE,
+            ExifInterface.TAG_MODEL,
+            ExifInterface.TAG_SOFTWARE,
+            ExifInterface.TAG_LENS_MAKE,
+            ExifInterface.TAG_LENS_MODEL,
+            ExifInterface.TAG_BODY_SERIAL_NUMBER,
+        )) {
+            assertNull(tag, exif.getAttribute(tag))
+        }
+        assertEquals("2026:12:01 10:00:00", exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
+        val comment = exif.getAttributeBytes(ExifInterface.TAG_USER_COMMENT)
+            ?.let(FlashpaperMetadataCodec::decodeExifUserCommentBytes)
+            ?: exif.getAttribute(ExifInterface.TAG_USER_COMMENT)!!
+        val obj = Json.parseToJsonElement(comment) as JsonObject
+        assertEquals("Weekend", (obj["group"] as JsonPrimitive).content)
+        assertEquals("Jane", (obj["author"] as JsonPrimitive).content)
+        assertFalse("songTitle" in obj)
+        assertFalse("songArtist" in obj)
+        for (secret in listOf("Pixel 9 Pro", "HDR+", "SN-123456", "songTitle")) {
+            assertFalse(secret, String(exported, Charsets.ISO_8859_1).contains(secret))
+        }
+
+        // Music-only stripping keeps device tags; export stripping is idempotent.
+        val musicOnlyFile = tempFolder.newFile("device_tagged_music_only.jpg").apply {
+            writeBytes(FlashpaperMetadataCodec.stripLegacyPhotoMusic(original))
+        }
+        assertEquals("Pixel 9 Pro", ExifInterface(musicOnlyFile).getAttribute(ExifInterface.TAG_MODEL))
+        assertArrayEquals(exported, FlashpaperMetadataCodec.stripPhotoMetadataForExport(exported))
+    }
+
+    @Test
     fun heicExportRemovesLegacyMusicAndDeviceMetadataInPlace() {
         val legacyJson = """{"group":"Weekend","author":"Joe","songTitle":"Title","musicArtist":"Artist"}"""
         val original = buildMinimalHeic(
