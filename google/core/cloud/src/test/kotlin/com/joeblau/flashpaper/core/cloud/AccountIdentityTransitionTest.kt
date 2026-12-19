@@ -127,8 +127,16 @@ internal class FakePersonalDrive : PersonalDrive(authorization = { throw IOExcep
     override suspend fun download(uid: String, id: String, limit: Long): ByteArray =
         files[id]?.copyOf() ?: throw IOException("Missing synthetic Drive file")
 
+    /** Delivery files in My Drive, keyed by file ID. */
+    val deliveryFiles = ConcurrentHashMap<String, ByteArray>()
+
+    /** File IDs whose delete call succeeds without removing anything. */
+    val undeletable: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     override suspend fun delete(uid: String, id: String) {
+        if (id in undeletable) return
         files.remove(id)
+        deliveryFiles.remove(id)
     }
 
     override suspend fun remove(uid: String, name: String) {
@@ -139,7 +147,44 @@ internal class FakePersonalDrive : PersonalDrive(authorization = { throw IOExcep
         files["$uid-$name"] = bytes.copyOf()
     }
 
-    override suspend fun deliveries(uid: String): List<Entry> = emptyList()
+    override suspend fun deliveries(uid: String): List<Entry> =
+        deliveryFiles.keys.filter { it.startsWith("$uid-") }.map { Entry(it, it, mapOf("sender" to uid)) }
+}
+
+/** `users/{uid}`, its device registrations, and public messages in memory. */
+internal class FakeAccountCloudRecords : AccountCloudRecordStore {
+    val devices: MutableSet<Pair<String, String>> = ConcurrentHashMap.newKeySet()
+    val publicMessages = ConcurrentHashMap<String, String>()
+    val userRecords: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Kind of record ("device", "publicMessage", "user") whose deletes silently do nothing. */
+    @Volatile var stuck: String? = null
+
+    /** Called before every delete, so tests can check what had already happened. */
+    @Volatile var onDelete: (kind: String) -> Unit = {}
+
+    override suspend fun deviceRegistrationIds(uid: String): List<String> =
+        devices.filter { it.first == uid }.map { it.second }
+
+    override suspend fun deleteDeviceRegistration(uid: String, deviceId: String) {
+        onDelete("device")
+        if (stuck != "device") devices.remove(uid to deviceId)
+    }
+
+    override suspend fun publicMessageIds(uid: String): Set<String> =
+        publicMessages.filterValues { it == uid }.keys.toSet()
+
+    override suspend fun deletePublicMessage(messageId: String) {
+        onDelete("publicMessage")
+        if (stuck != "publicMessage") publicMessages.remove(messageId)
+    }
+
+    override suspend fun deleteUserRecord(uid: String) {
+        onDelete("user")
+        if (stuck != "user") userRecords.remove(uid)
+    }
+
+    override suspend fun userRecordExists(uid: String): Boolean = uid in userRecords
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -643,6 +688,141 @@ class AccountIdentityTransitionTest {
         } finally {
             container.close()
         }
+    }
+
+    private class RemoteDeletionFixture(
+        val container: FlashpaperCloudContainer,
+        val firebase: FakeFirebaseIdentityBackend,
+        val records: FakeAccountCloudRecords,
+        val drive: FakePersonalDrive,
+        val keyStore: InMemorySecretKeyStore,
+        val agreement: com.joeblau.flashpaper.core.crypto.AgreementKeyPair,
+    )
+
+    /** A Firebase-backed container signed in as alice, with remote records on every surface. */
+    private suspend fun remoteDeletionFixture(): RemoteDeletionFixture {
+        val app = RuntimeEnvironment.getApplication()
+        val firebase = fakeFirebase().apply { recentSignInMs = System.currentTimeMillis() }
+        val keyStore = InMemorySecretKeyStore()
+        val agreement = PublicKeyCryptography.generateAgreementKeyPair()
+        keyStore.storeAgreementKeyPair(agreement)
+        val container = FlashpaperCloudContainer(
+            context = app,
+            secretKeyStore = keyStore,
+            clockMs = { nowMs },
+            firebaseIdentityBackend = firebase,
+        )
+        val drive = FakePersonalDrive()
+        val records = FakeAccountCloudRecords()
+        container.authRepository.driveOverride = drive
+        container.accountCloudRecords = records
+        container.authRepository.signInWithGoogle("alice-token", "Alice", "alice@example.com", null).getOrThrow()
+        container.groupRepository.sharedGroupsFetcherOverride = { emptyList() }
+
+        records.userRecords += setOf("alice", "bob")
+        records.devices += setOf("alice" to "phone", "alice" to "tablet", "bob" to "phone")
+        records.publicMessages += mapOf("sent-1" to "alice", "received-1" to "alice", "bob-1" to "bob")
+        drive.files["alice-pending-invites"] = byteArrayOf(1)
+        drive.files["alice-keys-v1"] = byteArrayOf(2)
+        drive.files["bob-pending-invites"] = byteArrayOf(3)
+        drive.deliveryFiles["alice-delivery-1"] = byteArrayOf(4)
+        drive.deliveryFiles["bob-delivery-1"] = byteArrayOf(5)
+        return RemoteDeletionFixture(container, firebase, records, drive, keyStore, agreement)
+    }
+
+    // G1_115: Firestore records and Drive data are removed and re-read before Auth deletion, and
+    // only this account's records are touched.
+    @Test
+    fun accountDeletionRemovesAndVerifiesRemoteRecordsBeforeAuthDeletion() = runBlocking {
+        val fixture = remoteDeletionFixture()
+        val deletes = CopyOnWriteArrayList<String>()
+        fixture.records.onDelete = { kind ->
+            assertEquals("Auth was deleted before $kind", 0, fixture.firebase.deleteCount.get())
+            assertEquals("Keys were deleted before $kind", fixture.agreement, fixture.keyStore.readAgreementKeyPair())
+            deletes += kind
+        }
+        try {
+            val result = fixture.container.deleteAccount()
+
+            assertTrue("Deletion failed: ${result.exceptionOrNull()?.stackTraceToString()}", result.isSuccess)
+            assertEquals(listOf("device", "device", "publicMessage", "publicMessage", "user"), deletes)
+            assertEquals(setOf("bob" to "phone"), fixture.records.devices.toSet())
+            assertEquals(mapOf("bob-1" to "bob"), fixture.records.publicMessages.toMap())
+            assertEquals(setOf("bob"), fixture.records.userRecords.toSet())
+            assertEquals(setOf("bob-pending-invites"), fixture.drive.files.keys.toSet())
+            assertEquals(setOf("bob-delivery-1"), fixture.drive.deliveryFiles.keys.toSet())
+            assertEquals(1, fixture.firebase.deleteCount.get())
+            assertNull(fixture.container.authRepository.currentUidOrNull())
+            assertNull(fixture.keyStore.readAgreementKeyPair())
+        } finally {
+            fixture.container.close()
+        }
+    }
+
+    /** A record that survives its delete stops deletion before keys and Auth are removed. */
+    private fun assertRemainingRemoteRecordStopsDeletion(
+        expectedMessage: String,
+        arrange: (RemoteDeletionFixture) -> Unit,
+    ) = runBlocking {
+        val fixture = remoteDeletionFixture()
+        try {
+            arrange(fixture)
+
+            val result = fixture.container.deleteAccount()
+
+            val error = result.exceptionOrNull()
+            assertTrue("Expected IllegalStateException, got $error", error is IllegalStateException)
+            assertEquals(expectedMessage, error?.message)
+            assertEquals(0, fixture.firebase.deleteCount.get())
+            assertEquals("alice", fixture.container.authRepository.currentUidOrNull())
+            assertEquals(fixture.agreement, fixture.keyStore.readAgreementKeyPair())
+        } finally {
+            fixture.container.close()
+        }
+    }
+
+    // G1_115
+    @Test
+    fun accountDeletionStopsWhenDeviceRegistrationsRemain() =
+        assertRemainingRemoteRecordStopsDeletion("Device registrations could not be removed.") {
+            it.records.stuck = "device"
+        }
+
+    // G1_115
+    @Test
+    fun accountDeletionStopsWhenPublicMessagesRemain() =
+        assertRemainingRemoteRecordStopsDeletion("Some public messages could not be removed.") {
+            it.records.stuck = "publicMessage"
+        }
+
+    // G1_115
+    @Test
+    fun accountDeletionStopsWhenTheUserRecordRemains() =
+        assertRemainingRemoteRecordStopsDeletion("The cloud profile could not be removed.") {
+            it.records.stuck = "user"
+        }
+
+    // G1_115
+    @Test
+    fun accountDeletionStopsWhenPrivateDriveFilesRemain() =
+        assertRemainingRemoteRecordStopsDeletion("Some private Drive files could not be removed.") {
+            it.drive.undeletable += "alice-pending-invites"
+        }
+
+    // G1_115
+    @Test
+    fun accountDeletionStopsWhenDriveDeliveriesRemain() =
+        assertRemainingRemoteRecordStopsDeletion("Some Drive deliveries could not be removed.") {
+            it.drive.undeletable += "alice-delivery-1"
+        }
+
+    // G1_115: the deletion checks above are only meaningful if the store reads past the cache.
+    @Test
+    fun accountCloudRecordStoreReadsOnlyFromTheServer() {
+        val text = File("src/main/kotlin/com/joeblau/flashpaper/core/cloud/AccountCloudRecordStore.kt").readText()
+        val reads = Regex("""\.get\(([^)]*)\)""").findAll(text).map { it.groupValues[1] }.toList()
+        assertEquals(5, reads.size)
+        assertEquals(reads.map { "Source.SERVER" }, reads)
     }
 
     // G1_116: deletion clears Coil's memory and disk caches, which can hold account images.

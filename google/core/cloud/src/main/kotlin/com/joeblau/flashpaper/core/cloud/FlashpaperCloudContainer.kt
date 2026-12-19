@@ -5,7 +5,6 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import coil3.imageLoader
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.SetOptions
 import com.joeblau.flashpaper.core.crypto.AndroidKeyStoreSecretKeyStore
 import com.joeblau.flashpaper.core.crypto.SecretKeyStore
@@ -93,6 +92,9 @@ class FlashpaperCloudContainer(
     )
 
     private var peerPushRef: PeerPush? = null
+
+    /** Firestore records removed during account deletion. Tests replace it with a fake. */
+    internal var accountCloudRecords: AccountCloudRecordStore = FirestoreAccountCloudRecordStore()
 
     val pkiRepository: CloudPkiRepository = CloudPkiRepository(
         secretKeyStore = secretKeyStore,
@@ -400,52 +402,11 @@ class FlashpaperCloudContainer(
                 }
                 peerPush.revokeAllForKeyReset()
 
-                // 3. Delete cloud and local PKI keys.
-                pkiRepository.deleteKeysForAccount(uid)
+                // 3. Delete Firestore user records, device registrations, and Drive app data,
+                //    re-reading each from the server to confirm it is gone.
+                if (useFirebase) deleteRemoteAccountRecords(uid)
 
-                // 4. Delete Firestore user records, device registrations, and Drive app data.
-                if (useFirebase) {
-                    val db = FirebaseFirestore.getInstance()
-                    val userRef = db.collection(CloudSchema.COLLECTION_USERS).document(uid)
-                    val devicesRef = userRef.collection(CloudSchema.SUBCOLLECTION_DEVICES)
-                    val devices = devicesRef.get(Source.SERVER).await()
-                    for (doc in devices.documents) doc.reference.delete().await()
-                    check(devicesRef.get(Source.SERVER).await().isEmpty) {
-                        "Device registrations could not be removed."
-                    }
-
-                    val publicMessages = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
-                    val sentPublic = publicMessages.whereEqualTo("creatorUid", uid).get(Source.SERVER).await()
-                    for (doc in sentPublic.documents) {
-                        if (!doc.id.startsWith("movie-")) doc.reference.delete().await()
-                    }
-                    val receivedByRecordName = publicMessages
-                        .whereEqualTo(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue, uid)
-                        .get(Source.SERVER)
-                        .await()
-                    for (doc in receivedByRecordName.documents) doc.reference.delete().await()
-                    val receivedPublic = publicMessages.whereEqualTo("recipientUid", uid).get(Source.SERVER).await()
-                    for (doc in receivedPublic.documents) doc.reference.delete().await()
-
-                    userRef.delete().await()
-                    check(!userRef.get(Source.SERVER).await().exists()) {
-                        "The cloud profile could not be removed."
-                    }
-                    for (entry in authRepository.drive.groupIndex(uid)) {
-                        authRepository.drive.delete(uid, entry.id)
-                    }
-                    for (entry in authRepository.drive.deliveries(uid)) {
-                        authRepository.drive.delete(uid, entry.id)
-                    }
-                    check(authRepository.drive.groupIndex(uid).isEmpty()) {
-                        "Some private Drive files could not be removed."
-                    }
-                    check(authRepository.drive.deliveries(uid).isEmpty()) {
-                        "Some Drive deliveries could not be removed."
-                    }
-                }
-
-                // 5. Verify local account media, icons, invitations, and image caches are gone.
+                // 4. Verify local account media, icons, invitations, and image caches are gone.
                 deleteRequired(MediaStoragePaths.inboxDirectory(rootDir, uid))
                 deleteRequired(MediaStoragePaths.outboxDirectory(rootDir, uid))
                 deleteRequired(MediaStoragePaths.encryptedOutboxDirectory(rootDir, uid))
@@ -458,9 +419,41 @@ class FlashpaperCloudContainer(
                 appContext.imageLoader.diskCache?.clear()
                 deleteRequired(File(appContext.cacheDir, "FlashpaperDrafts"))
                 onLocalCleanup?.invoke(uid)
+
+                // 5. Delete cloud and local PKI keys last, so a failure in any earlier step
+                //    leaves the still-signed-in account with working keys.
+                pkiRepository.deleteKeysForAccount(uid)
             },
             reauthenticate = reauthenticate,
         )
+    }
+
+    private suspend fun deleteRemoteAccountRecords(uid: String) {
+        val records = accountCloudRecords
+        for (deviceId in records.deviceRegistrationIds(uid)) records.deleteDeviceRegistration(uid, deviceId)
+        check(records.deviceRegistrationIds(uid).isEmpty()) {
+            "Device registrations could not be removed."
+        }
+
+        for (messageId in records.publicMessageIds(uid)) records.deletePublicMessage(messageId)
+        check(records.publicMessageIds(uid).isEmpty()) {
+            "Some public messages could not be removed."
+        }
+
+        records.deleteUserRecord(uid)
+        check(!records.userRecordExists(uid)) {
+            "The cloud profile could not be removed."
+        }
+
+        val drive = authRepository.drive
+        for (entry in drive.groupIndex(uid)) drive.delete(uid, entry.id)
+        for (entry in drive.deliveries(uid)) drive.delete(uid, entry.id)
+        check(drive.groupIndex(uid).isEmpty()) {
+            "Some private Drive files could not be removed."
+        }
+        check(drive.deliveries(uid).isEmpty()) {
+            "Some Drive deliveries could not be removed."
+        }
     }
 
     fun close() {

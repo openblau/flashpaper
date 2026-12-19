@@ -1067,8 +1067,9 @@ class CloudGroupRepository(
     }
 
     private suspend fun refreshDenormalizedGroupMembers(groups: List<FlashGroup>): List<FlashGroup> {
-        val users = FirebaseFirestore.getInstance().collection(CloudSchema.COLLECTION_USERS)
+        // Firestore is opened only when there are members to look up.
         return refreshDenormalizedGroupMembers(groups) { chunk ->
+            val users = FirebaseFirestore.getInstance().collection(CloudSchema.COLLECTION_USERS)
             users.whereIn(FieldPath.documentId(), chunk).get(Source.SERVER).await().documents.associate { doc ->
                 doc.id to GroupMemberProfile(
                     displayName = doc.getString(CloudSchema.UserAliasKey.NAME.rawValue),
