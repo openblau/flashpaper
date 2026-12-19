@@ -223,6 +223,15 @@ struct GroupCapturePreferences {
                 defaults.set(value, forKey: currentKey)
             }
             defaults.removeObject(forKey: legacyKey)
+            // Sensor settings briefly saved app-wide choices under the alias record name.
+            // A pause chosen under either name keeps the sensor off.
+            let currentSharing = "camera.sharing.\(account).\(setting.rawValue)"
+            let legacySharing = "camera.sharing.\(legacyAccount).\(setting.rawValue)"
+            if let value = defaults.object(forKey: legacySharing) as? Bool {
+                let current = defaults.object(forKey: currentSharing) as? Bool
+                defaults.set((current ?? value) && value, forKey: currentSharing)
+            }
+            defaults.removeObject(forKey: legacySharing)
         }
         for group in groups {
             let currentKey = Self.key(account: account, group: group.recordID)

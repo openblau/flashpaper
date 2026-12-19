@@ -55,7 +55,8 @@ final class RootViewController: UIViewController {
     private var isTransitioningPresentation = false
     private var isRestoringAccount = false
     private var navigationState = RootNavigationState()
-    private var loggedInAccount: String?
+    private weak var rootController: UIViewController?
+    private var rootDestination: RootDestination?
     private var permissionRequests = OnboardingPermissionRequests()
 
     static func mediaPermissionAction(_ status: AVAuthorizationStatus,
@@ -467,10 +468,12 @@ final class RootViewController: UIViewController {
         requestRoot(.loggedOut)
     }
 
-    private func requestRoot(_ destination: RootDestination) {
+    func requestRoot(_ destination: RootDestination) {
         navigationState.request(destination)
         reconcileRoot()
     }
+
+    var isSettlingRoot: Bool { isTransitioningPresentation || navigationState.requested != nil }
 
     private func reconcileRoot() {
         guard !isTransitioningPresentation, let destination = navigationState.requested else { return }
@@ -484,48 +487,76 @@ final class RootViewController: UIViewController {
             return
         }
 
-        isTransitioningPresentation = true
-        let dismissal = UUID()
-        navigationState.beginDismissal(dismissal)
-        presented.transitionCoordinator?.notifyWhenInteractionChanges { [weak self] context in
-            guard context.isCancelled else { return }
-            self?.finishRootDismissal(dismissal, completed: false)
-        }
+        let dismissal = beginRootTransition()
         presented.dismiss(animated: true) { [weak self] in
-            self?.finishRootDismissal(dismissal, completed: true)
+            self?.finishRootTransition(dismissal)
+        }
+        watchRootTransition(dismissal, controller: presented)
+    }
+
+    // A presentation or dismissal UIKit refuses (for example once the root view has
+    // left the window) never calls its completion. Release the lock and retry instead.
+    private func beginRootTransition() -> UUID {
+        isTransitioningPresentation = true
+        let id = UUID()
+        navigationState.beginDismissal(id)
+        return id
+    }
+
+    // Call after present or dismiss, once UIKit has created the transition.
+    private func watchRootTransition(_ id: UUID, controller: UIViewController) {
+        controller.transitionCoordinator?.animate(alongsideTransition: nil) { [weak self] context in
+            guard context.isCancelled else { return }
+            self?.finishRootTransition(id)
+        }
+        checkRootTransition(id, controller: controller)
+    }
+
+    private func checkRootTransition(_ id: UUID, controller: UIViewController) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak controller] in
+            guard let self, navigationState.dismissalID == id else { return }
+            if let controller, controller.isBeingPresented || controller.isBeingDismissed {
+                checkRootTransition(id, controller: controller)
+                return
+            }
+            finishRootTransition(id)
         }
     }
 
-    private func finishRootDismissal(_ id: UUID, completed: Bool) {
+    private func finishRootTransition(_ id: UUID) {
         guard navigationState.finishDismissal(id) else { return }
         isTransitioningPresentation = false
-        if completed { reconcileRoot() }
+        // Completions can run inside UIKit's transition bookkeeping.
+        DispatchQueue.main.async { [weak self] in self?.reconcileRoot() }
     }
 
     private func rootMatches(_ destination: RootDestination) -> Bool {
-        switch (destination, presentedViewController) {
-        case let (.loggedIn(account), .some(presented)):
-            return presented is LoggedInViewController && loggedInAccount == account
-        case let (.loggedOut, .some(presented)):
-            return presented is LoggedOutViewController
-        default:
-            return false
+        guard let presented = presentedViewController else { return false }
+        return presented === rootController && rootDestination == destination
+    }
+
+    // Tests replace the signed-in camera, which would otherwise start CloudKit work.
+    var makeRootController: (RootDestination) -> UIViewController = { destination in
+        switch destination {
+        case .loggedIn: LoggedInViewController()
+        case .loggedOut: LoggedOutViewController()
         }
     }
 
     private func showRoot(_ destination: RootDestination) {
-        switch destination {
-        case let .loggedIn(account):
-            loggedInAccount = account
-            let loggedIn = LoggedInViewController()
-            loggedIn.modalPresentationStyle = .fullScreen
-            present(loggedIn, animated: false)
-        case .loggedOut:
-            loggedInAccount = nil
-            let loggedOut = LoggedOutViewController()
-            loggedOut.modalPresentationStyle = .fullScreen
-            present(loggedOut, animated: true)
+        let controller = makeRootController(destination)
+        controller.modalPresentationStyle = .fullScreen
+        rootController = controller
+        rootDestination = destination
+        guard destination == .loggedOut else {
+            present(controller, animated: false)
+            return
         }
+        let presentation = beginRootTransition()
+        present(controller, animated: true) { [weak self] in
+            self?.finishRootTransition(presentation)
+        }
+        watchRootTransition(presentation, controller: controller)
     }
 
     private func openAppSettings(for step: OnboardingStep) {

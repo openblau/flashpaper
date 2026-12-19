@@ -1,6 +1,7 @@
 // SensorSettingsViewController.swift
 // Copyright (c) 2026 Flashpaper, LLC
 
+import CloudKit
 import Combine
 import CoreLocation
 import CoreMotion
@@ -28,7 +29,7 @@ final class SensorSettingsViewController: UITableViewController {
     typealias Setting = GroupCapturePreferences.Setting
     private enum Access { case authorized, notDetermined, denied, unavailable }
 
-    private let preferences: GroupCapturePreferences
+    let preferences: GroupCapturePreferences
     private let locationStatus: () -> CLAuthorizationStatus
     private let requestLocation: () -> Void
     static let rows: [(setting: Setting, title: String, symbol: String, prompt: SensorSharingPrompt)] = [
@@ -39,8 +40,19 @@ final class SensorSettingsViewController: UITableViewController {
     private var pendingAccess: Setting?
     private var cancellables = Set<AnyCancellable>()
 
-    init(preferences: GroupCapturePreferences = GroupCapturePreferences(
-        account: Current.cloudKitUserSubject.value?.recordID.recordName
+    // The camera reads choices for the stable creator account, which survives alias updates.
+    static func preferences(for profile: CKRecord?, groups: [CKRecord] = [],
+                            defaults: UserDefaults = .standard) -> GroupCapturePreferences
+    {
+        let preferences = GroupCapturePreferences(defaults: defaults, account: profile?.stableAccountIdentifier)
+        if let profile {
+            preferences.migrateAccount(profile.stableAccountIdentifier, from: profile.recordID.recordName, groups: groups)
+        }
+        return preferences
+    }
+
+    init(preferences: GroupCapturePreferences = SensorSettingsViewController.preferences(
+        for: Current.cloudKitUserSubject.value, groups: Current.cloudKitGroupsSubject.value ?? []
     ),
          locationStatus: @escaping () -> CLAuthorizationStatus = { Current.locationManager.authorizationStatus },
          requestLocation: @escaping () -> Void = { Current.locationManager.requestWhenInUseAuthorization() })

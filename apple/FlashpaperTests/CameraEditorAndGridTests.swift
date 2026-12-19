@@ -50,6 +50,36 @@ struct GroupInvitationTests {
         #expect(defaults.object(forKey: SceneDelegate.pendingLink) as? Bool == true)
     }
 
+    @Test("A queued phone invitation survives a profile alias update")
+    func phoneLinkSurvivesAliasUpdate() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let credentials = PeerCredentialStore(directory: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let creator = CKRecord.ID(recordName: "_stable-\(UUID().uuidString)")
+        func alias(_ recordName: String) -> CKRecord {
+            let record = CKRecord(recordType: .userAlias, recordID: .init(recordName: recordName))
+            record[UserAliasKey.creator] = CKRecord.Reference(recordID: creator, action: .none)
+            return record
+        }
+        let original = alias("legacy-alias-\(UUID().uuidString)")
+        let updated = alias("flashpaper-user-\(creator.recordName)")
+        let previousProfile = Current.cloudKitUserSubject.value
+        defer { Current.cloudKitUserSubject.send(previousProfile) }
+        Current.cloudKitUserSubject.send(original)
+        let incoming = try #require(URL(string: PhoneGroupLink.app + "fixture"))
+        #expect(SceneDelegate.queuePhoneLink([incoming], defaults: defaults, credentials: credentials))
+        let stored = try #require(credentials.read(SceneDelegate.pendingLink))
+        #expect(stored.last == creator.recordName)
+        #expect(SceneDelegate.scopedPhoneLink(stored, for: updated) == [incoming.absoluteString, creator.recordName])
+        // Links queued before stable scoping still belong to the current alias.
+        #expect(SceneDelegate.scopedPhoneLink([incoming.absoluteString, original.recordID.recordName], for: original) != nil)
+        let other = CKRecord(recordType: .userAlias, recordID: .init(recordName: "other-alias"))
+        #expect(SceneDelegate.scopedPhoneLink(stored, for: other) == nil)
+    }
+
     @Test("A rejected phone invitation presentation clears its in-flight state for retry")
     func rejectedPhoneLinkPresentation() async throws {
         let defaults = UserDefaults.standard
@@ -303,6 +333,102 @@ struct GroupInvitationTests {
             editor.loadViewIfNeeded()
             #expect(editor.view.descendant(UIButton.self, label: "Invite Link") == nil)
             #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone or Android") == nil)
+        }
+    }
+
+    @Test("Deferred weather sources and flush results do not present once the menu is hidden or covered")
+    func deferredMenuPresentations() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let menu = MenuViewController()
+        window.rootViewController = UINavigationController(rootViewController: menu)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        func dismissPresented() async throws {
+            menu.presentedViewController?.dismiss(animated: false)
+            try await waitFor { menu.presentedViewController == nil }
+        }
+        var weather: CheckedContinuation<URL?, Never>?
+        menu.weatherSourcesURL = { await withCheckedContinuation { weather = $0 } }
+        var flush: CheckedContinuation<MessageFlushReport, Error>?
+        menu.flushServerMessages = { _ in try await withCheckedThrowingContinuation { flush = $0 } }
+        let report = MessageFlushReport(scannedCount: 0, matchedCount: 0, deletedCount: 0, failedCount: 0)
+
+        // A visible menu presents the result.
+        menu.showWeatherSources()
+        try await waitFor { weather != nil }
+        weather?.resume(returning: nil)
+        weather = nil
+        try await waitFor { menu.presentedViewController is UIAlertController }
+        #expect(menu.presentedViewController is UIAlertController)
+        try await dismissPresented()
+
+        // The menu's window was hidden while the request ran.
+        menu.showWeatherSources()
+        try await waitFor { weather != nil }
+        window.isHidden = true
+        weather?.resume(returning: nil)
+        weather = nil
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(menu.presentedViewController == nil)
+        window.isHidden = false
+
+        menu.performServerMessageFlush(olderThan: .oneWeek)
+        try await waitFor { flush != nil }
+        window.isHidden = true
+        flush?.resume(returning: report)
+        flush = nil
+        try await waitFor { !menu.isFlushingMessages }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(menu.presentedViewController == nil)
+        window.isHidden = false
+
+        // Another sheet covered the menu while the flush ran.
+        menu.performServerMessageFlush(olderThan: .oneWeek)
+        try await waitFor { flush != nil }
+        let sheet = UIViewController()
+        menu.present(sheet, animated: false)
+        try await waitFor { menu.presentedViewController === sheet }
+        flush?.resume(throwing: CKError(.networkFailure))
+        flush = nil
+        try await waitFor { !menu.isFlushingMessages }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(menu.presentedViewController === sheet)
+        try await dismissPresented()
+    }
+
+    @Test("Menu rows render the action their section declares after the sections are reordered")
+    func menuRowsFollowDefinitions() {
+        let menu = MenuViewController()
+        menu.menuSections = MenuViewController.sections.reversed().map {
+            SectionItem(header: $0.header, footer: $0.footer, menuItems: $0.menuItems.reversed())
+        }
+        menu.loadViewIfNeeded()
+        for (section, definition) in menu.menuSections.enumerated() {
+            for (row, item) in definition.menuItems.enumerated() {
+                let path = IndexPath(row: row, section: section)
+                #expect(menu.menuIndexPath(for: item.action) == path)
+                let cell = menu.tableView(menu.tableView, cellForRowAt: path)
+                switch item.action {
+                case .profile:
+                    #expect(cell is AvatarNameTableViewCell)
+                case .autoSave, .visualizer:
+                    #expect(cell is ToggleTableViewCell && cell.textLabel?.text == item.titleText)
+                case .music:
+                    #expect((cell.contentConfiguration as? UIListContentConfiguration)?.text == item.titleText)
+                case .clearPendingMedia:
+                    #expect(["Reset App Badge", item.titleText].contains(cell.textLabel?.text))
+                default:
+                    #expect(cell is MenuCellTableViewCell && cell.textLabel?.text == item.titleText, "\(item.action)")
+                }
+            }
         }
     }
 
@@ -611,10 +737,88 @@ struct CameraGroupGridTests {
         #expect(list.groupsDataSource.snapshot().sectionIdentifiers.isEmpty)
     }
 
+    @Test("My Groups shows the empty state when the final group disappears from iCloud")
+    func myGroupsRemovesFinalGroup() async throws {
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        let previousLoading = Current.loadingInitialGroups.value
+        defer {
+            Current.cloudKitGroupsSubject.send(previousGroups)
+            Current.loadingInitialGroups.send(previousLoading)
+        }
+        Current.loadingInitialGroups.send(false)
+        let group = CKRecord(recordType: .group, recordID: .init(recordName: UUID().uuidString))
+        group[GroupKey.name] = "Friends"
+        Current.cloudKitGroupsSubject.send([group])
+        let controller = MyGroupsViewController()
+        controller.refreshGroups = {}
+        controller.memberships = { [] }
+        controller.loadViewIfNeeded()
+        let list = controller.myGroupsCollectionView
+        try await waitFor { list.groupsDataSource.snapshot().numberOfItems == 1 }
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 1)
+        #expect(controller.emptyLabel.isHidden)
+
+        Current.cloudKitGroupsSubject.send([])
+        try await waitFor { list.groupsDataSource.snapshot().numberOfItems == 0 }
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 0)
+        #expect(!controller.emptyLabel.isHidden)
+    }
+
+    @Test("Phone groups and invitations stay visible when a load ends without an iCloud snapshot")
+    func phoneGroupsWithoutCloudSnapshot() async throws {
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        let previousLoading = Current.loadingInitialGroups.value
+        defer {
+            Current.cloudKitGroupsSubject.send(previousGroups)
+            Current.loadingInitialGroups.send(previousLoading)
+        }
+        Current.loadingInitialGroups.send(true)
+        Current.cloudKitGroupsSubject.send(nil)
+        let joined = PhoneMembership(group: UUID(), title: "Joined", peer: Data([1]), owned: false, generation: 1, state: .member)
+        let invited = PhoneMembership(group: UUID(), title: "Invited", peer: Data([2]), owned: false, generation: 1, state: .invited)
+        let controller = MyGroupsViewController()
+        controller.refreshGroups = {}
+        controller.memberships = { [joined, invited] }
+        controller.loadViewIfNeeded()
+        let list = controller.myGroupsCollectionView
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 0)
+
+        // The load finished without a snapshot (offline, account unavailable).
+        Current.loadingInitialGroups.send(false)
+        try await waitFor { list.groupsDataSource.snapshot().numberOfItems == 2 }
+        let shown = Set(list.groupsDataSource.snapshot().itemIdentifiers.compactMap(\.recordID))
+        #expect(shown == [joined.displayRecord.recordID, invited.displayRecord.recordID])
+        #expect(controller.emptyLabel.isHidden)
+
+        // A later reload keeps the phone groups instead of clearing them.
+        Current.loadingInitialGroups.send(true)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 2)
+
+        var cameraGroups: [[CKRecord]?] = []
+        let camera = Current.cameraGroupsByPage(memberships: { [joined] }).sink { cameraGroups.append($0.groups) }
+        defer { camera.cancel() }
+        try await waitFor { !cameraGroups.isEmpty }
+        #expect(cameraGroups.last.map { $0 == nil } == true)
+        Current.loadingInitialGroups.send(false)
+        try await waitFor { cameraGroups.last??.count == 1 }
+        #expect(cameraGroups.last??.map(\.recordID) == [joined.displayRecord.recordID])
+    }
+
+    private func waitFor(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     @Test("Phone memberships do not turn a loading cloud snapshot into replacement groups")
     func loadingSnapshotPreservesGroups() {
         let phone = CKRecord(recordType: "PhoneGroup")
         #expect(CameraGroupSnapshot.combining(native: nil, joined: [phone]) == nil)
+        #expect(CameraGroupSnapshot.combining(native: nil, joined: [phone], loading: false)?.map(\.recordID) == [phone.recordID])
+        #expect(CameraGroupSnapshot.combining(native: nil, joined: [], loading: false) == nil)
         let combined = CameraGroupSnapshot.combining(native: [], joined: [phone])
         #expect(combined?.map(\.recordID) == [phone.recordID])
         let cloud = CKRecord(recordType: .group)
