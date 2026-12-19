@@ -261,6 +261,35 @@ object FlashpaperNfcProtocol {
     }
 }
 
+internal class FlashpaperNfcReadSession {
+    private var aidSelected = false
+    private var selectedPayload: NfcInvitePayload? = null
+
+    @Synchronized
+    fun process(commandApdu: ByteArray?, activePayload: NfcInvitePayload?): ApduProcessResult {
+        val isSelect = commandApdu?.getOrNull(1) == FlashpaperNfcProtocol.INS_SELECT
+        if (!isSelect && aidSelected && activePayload == null) {
+            reset()
+            return ApduProcessResult(FlashpaperNfcProtocol.SW_CONDITIONS_NOT_SATISFIED.copyOf(), isAidSelected = false)
+        }
+        val result = FlashpaperNfcProtocol.processApdu(
+            commandApdu = commandApdu,
+            currentlySelected = aidSelected,
+            activePayload = if (isSelect) activePayload else selectedPayload,
+        )
+        aidSelected = result.isAidSelected
+        if (isSelect) selectedPayload = activePayload.takeIf { result.isAidSelected }
+        if (!aidSelected) selectedPayload = null
+        return result
+    }
+
+    @Synchronized
+    fun reset() {
+        aidSelected = false
+        selectedPayload = null
+    }
+}
+
 /**
  * Process-scoped thread-safe holder bridging [ProximityPairingCoordinator] (when sharing a group)
  * with Android's system-instantiated [FlashpaperNfcHceService].
@@ -308,16 +337,10 @@ object FlashpaperNfcHceRegistry {
  * Enables physical phone-to-phone Tap-to-Pair group invites on non-UWB Android devices.
  */
 class FlashpaperNfcHceService : HostApduService() {
-    @Volatile
-    private var aidSelected: Boolean = false
+    private val readSession = FlashpaperNfcReadSession()
 
     override fun processCommandApdu(commandApdu: ByteArray?, extras: Bundle?): ByteArray {
-        val result = FlashpaperNfcProtocol.processApdu(
-            commandApdu = commandApdu,
-            currentlySelected = aidSelected,
-            activePayload = FlashpaperNfcHceRegistry.currentOffer(),
-        )
-        aidSelected = result.isAidSelected
+        val result = readSession.process(commandApdu, FlashpaperNfcHceRegistry.currentOffer())
         if (result.completedFullRead) {
             FlashpaperNfcHceRegistry.notifyInviteServed()
         }
@@ -325,7 +348,7 @@ class FlashpaperNfcHceService : HostApduService() {
     }
 
     override fun onDeactivated(reason: Int) {
-        aidSelected = false
+        readSession.reset()
     }
 }
 

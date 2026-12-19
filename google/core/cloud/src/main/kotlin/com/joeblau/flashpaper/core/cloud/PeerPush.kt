@@ -20,8 +20,10 @@ import com.joeblau.flashpaper.core.crypto.AgreementKeyPair
 import com.joeblau.flashpaper.core.crypto.KeyStoreAliases
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.crypto.SecretKeyStore
+import com.joeblau.flashpaper.core.model.NearbyPairingOffer
 import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PairedContacts
+import com.joeblau.flashpaper.core.model.PhonePairingIdentity
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Base64
@@ -552,7 +554,9 @@ class PeerPush internal constructor(
         val prefix = Base64.getEncoder().encodeToString(key.publicKey) + "."
         return pairs.all.mapNotNull { (name, paired) ->
             if (paired != true || !name.startsWith(prefix)) return@mapNotNull null
-            runCatching { Base64.getDecoder().decode(name.removePrefix(prefix)) }.getOrNull()?.takeIf { it.size == 32 }
+            runCatching { Base64.getDecoder().decode(name.removePrefix(prefix)) }.getOrNull()?.takeIf {
+                PhonePairingIdentity.isValidPublicKey(it) && !it.contentEquals(key.publicKey)
+            }
         }
     }
 
@@ -1131,9 +1135,33 @@ class PeerPush internal constructor(
         transmit(key, makeOffer(group, peer, key, user), GroupSignal.Action.INVITE)
     }
 
-    override suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray): ByteArray = withContext(Dispatchers.IO) {
+    override suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray): NearbyPairingOffer = withContext(Dispatchers.IO) {
         val user = requireNotNull(uid())
-        makeOffer(group, peer.web64(), requireNotNull(local(user)), user).signal(GroupSignal.Action.INVITE).encode()
+        val key = requireNotNull(local(user))
+        val invite = makeOffer(group, peer.web64(), key, user)
+        try {
+            NearbyPairingOffer(invite.signal(GroupSignal.Action.INVITE).encode(), invite)
+        } catch (t: Throwable) {
+            withdrawOffer(key, invite)
+            throw t
+        }
+    }
+
+    override suspend fun withdrawNearbyOffer(offer: PhoneMembership) = withContext(Dispatchers.IO) {
+        val user = uid() ?: return@withContext
+        val key = localKeyForPeer(user, offer.peer) ?: return@withContext
+        withdrawOffer(key, offer)
+    }
+
+    private fun withdrawOffer(key: AgreementKeyPair, offer: PhoneMembership) {
+        if (!offer.owned || offer.state != State.INVITED) return
+        synchronized(this@PeerPush) {
+            val current = rows(key)
+            val matching = current.singleOrNull {
+                it.owned && it.group == offer.group && it.peer == offer.peer && it.generation == offer.generation
+            }
+            if (matching == offer) store(key, current - matching)
+        }
     }
 
     override suspend fun receiveOffer(bytes: ByteArray, peer: ByteArray): PhoneMembership = withContext(Dispatchers.IO) {

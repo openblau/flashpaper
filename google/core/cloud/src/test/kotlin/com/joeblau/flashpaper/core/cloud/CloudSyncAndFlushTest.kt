@@ -119,6 +119,50 @@ class CloudSyncAndFlushTest {
         assertEquals(5, push.memberships().size)
     }
 
+    @Test fun nearbyOfferEnrollmentRejectsInvalidPeersAndWithdrawsExactInvitation() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val owner = PublicKeyCryptography.generateAgreementKeyPair()
+        val peer = PublicKeyCryptography.generateAgreementKeyPair()
+        val group = FlashGroup(UUID.randomUUID().toString(), "Synthetic", "owner", isOwned = true)
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(owner)
+            storeKey("pairing.owner", owner.publicKey)
+        }
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() },
+            ownedGroup = { group }, onInbox = {}, uid = { "owner" },
+        )
+        val preferences = app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE)
+        val encoder = java.util.Base64.getEncoder()
+        val prefix = encoder.encodeToString(owner.publicKey) + "."
+        preferences.edit().clear()
+            .putBoolean(prefix + encoder.encodeToString(peer.publicKey), true)
+            .putBoolean(prefix + encoder.encodeToString(ByteArray(32)), true)
+            .putBoolean(prefix + encoder.encodeToString(owner.publicKey), true)
+            .commit()
+
+        try {
+            assertTrue(runCatching { push.nearbyOffer(group, ByteArray(32)) }.isFailure)
+            assertTrue(runCatching { push.nearbyOffer(group, owner.publicKey) }.isFailure)
+            val offer = push.nearbyOffer(group, peer.publicKey)
+            assertEquals(PhoneMembership.State.INVITED, offer.membership.state)
+            assertEquals(1, push.memberships().size)
+
+            push.withdrawNearbyOffer(offer.membership)
+            assertTrue(push.memberships().isEmpty())
+
+            val retained = push.nearbyOffer(group, peer.publicKey)
+            push.withdrawNearbyOffer(retained.membership.copy(generation = retained.membership.generation - 1))
+            push.withdrawNearbyOffer(retained.membership.copy(state = PhoneMembership.State.MEMBER))
+            assertEquals(1, push.memberships().size)
+            push.withdrawNearbyOffer(retained.membership)
+            assertTrue(push.memberships().isEmpty())
+        } finally {
+            preferences.edit().clear().commit()
+        }
+    }
+
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test fun phoneRosterDecodesInlineAvatarAndKeepsNamesWhenPhotosAreMissing() {
         val image = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)

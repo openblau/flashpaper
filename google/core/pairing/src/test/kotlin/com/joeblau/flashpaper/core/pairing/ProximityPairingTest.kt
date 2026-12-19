@@ -14,6 +14,7 @@ import com.joeblau.flashpaper.core.model.PairingCloudRepository
 import com.joeblau.flashpaper.core.model.PkiRepository
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.model.UserRepository
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -406,6 +407,41 @@ class ProximityPairingTest {
         }
     }
 
+    @Test
+    fun nfcReadSessionKeepsSelectedPayloadStableAcrossChunks() {
+        val first = NfcInvitePayload(
+            inviteUrl = "https://flashpaper.app/invite/first_synthetic_offer",
+            groupName = "First Group",
+            hostName = "First Host",
+        )
+        val second = NfcInvitePayload(
+            inviteUrl = "https://flashpaper.app/invite/second_synthetic_offer",
+            groupName = "Second Group",
+            hostName = "Second Host",
+        )
+        val session = FlashpaperNfcReadSession()
+        var active = first
+        var reads = 0
+
+        val result = NfcPairingReader.readFromTransceiver(maxChunkBytes = 24) { command ->
+            val response = session.process(command, active)
+            if (command.getOrNull(1) == FlashpaperNfcProtocol.INS_READ_BINARY) {
+                reads += 1
+                if (reads == 1) active = second
+            }
+            response.response
+        }
+
+        assertTrue(reads > 1)
+        assertEquals(first, result.getOrThrow())
+        session.reset()
+        val reselected = session.process(FlashpaperNfcProtocol.buildSelectAidApdu(), second)
+        assertTrue(reselected.isAidSelected)
+        val withdrawn = session.process(FlashpaperNfcProtocol.buildReadBinaryApdu(), null)
+        assertArrayEquals(FlashpaperNfcProtocol.SW_CONDITIONS_NOT_SATISFIED, withdrawn.response)
+        assertFalse(withdrawn.isAidSelected)
+    }
+
     // MARK: - ZXing QR Codec & Invite URL Validation
 
     @Test
@@ -465,6 +501,36 @@ class ProximityPairingTest {
         val pixels = PairingQrCodec.matrixToArgbPixels(matrix)
         val decoded = PairingQrCodec.decodePixels(pixels = pixels, width = matrix.width, height = matrix.height)
         assertEquals(inviteUrl, decoded)
+    }
+
+    @Test
+    fun uwbRangingCredentialsAreValidatedBeforeSessionUse() {
+        val controller = UwbLocalCredentials(
+            addressBytes = byteArrayOf(1, 2),
+            channel = 9,
+            preambleIndex = 10,
+            sessionId = 42,
+            sessionKeyInfo = ByteArray(8) { 3 },
+            isController = true,
+        )
+        val controlee = UwbRemoteCredentials(addressBytes = byteArrayOf(3, 4))
+        assertNull(validateUwbRangingCredentials(controller, controlee))
+        assertNotNull(validateUwbRangingCredentials(controller, controlee.copy(addressBytes = byteArrayOf(3))))
+        assertNotNull(validateUwbRangingCredentials(controller, controlee.copy(addressBytes = byteArrayOf(1, 2))))
+        assertNotNull(validateUwbRangingCredentials(controller.copy(sessionKeyInfo = ByteArray(7)), controlee))
+        assertNotNull(validateUwbRangingCredentials(controller.copy(sessionId = 0), controlee))
+
+        val localControlee = UwbLocalCredentials(addressBytes = byteArrayOf(1, 2), isController = false)
+        val remoteController = UwbRemoteCredentials(
+            addressBytes = byteArrayOf(3, 4),
+            channel = 9,
+            preambleIndex = 10,
+            sessionId = 42,
+            sessionKeyInfo = ByteArray(8) { 3 },
+        )
+        assertNull(validateUwbRangingCredentials(localControlee, remoteController))
+        assertNotNull(validateUwbRangingCredentials(localControlee, remoteController.copy(channel = null)))
+        assertNotNull(validateUwbRangingCredentials(localControlee, remoteController.copy(sessionKeyInfo = null)))
     }
 
     // MARK: - ProximityPairingCoordinator End-to-End State Machine Tests
@@ -588,6 +654,11 @@ class ProximityPairingTest {
             assertTrue(HapticCue.SUCCESS in hostHaptics.playedCues)
             assertEquals(1, hostGroups.fetchCount)
             assertEquals(1, hostUsers.refreshCount)
+
+            host.startHosting(targetGroup.copy(id = "grp-other", name = "Other Group"))
+            advanceUntilIdle()
+            assertTrue(host.pairedMembers.value.isEmpty())
+            assertTrue(host.uiState.value.pairedMembers.isEmpty())
         } finally {
             host.close()
             joiner.close()
@@ -706,6 +777,194 @@ class ProximityPairingTest {
     }
 
     @Test
+    fun coordinatorDuplicateOffersCommitOnlyOneJoin() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fabric = InMemoryTransportFabric()
+        val gate = CompletableDeferred<Unit>()
+        val targetGroup = FlashGroup(id = "grp-once", name = "One Join", ownerUid = "u1", isOwned = true)
+        val inviteUrl = "https://flashpaper.app/invite/one_join_only"
+        val cloudRepo = FakePairingCloudRepository(inviteUrl, targetGroup, acceptGate = gate)
+        val noUwb = FakeUwbRangingEngine(hardwareSupported = false)
+        val host = ProximityPairingCoordinator(cloudRepo, { fabric.createHostTransport(it) }, noUwb, dispatcher = dispatcher)
+        val joiner = ProximityPairingCoordinator(cloudRepo, { fabric.createJoinerTransport(it) }, noUwb, dispatcher = dispatcher)
+
+        try {
+            host.startHosting(targetGroup)
+            joiner.startJoining()
+            advanceUntilIdle()
+            fabric.connectPeers("ep-j", "ep-h")
+            advanceUntilIdle()
+            val offer = PairingWireMessage.GroupOffer(inviteUrl, targetGroup.name, "Host", targetGroup.id)
+
+            fabric.sendToJoiner(offer)
+            fabric.sendToJoiner(offer)
+            advanceUntilIdle()
+            assertEquals(1, cloudRepo.acceptCount)
+            assertEquals(PairingState.EXCHANGING, joiner.uiState.value.state)
+
+            gate.complete(Unit)
+            advanceUntilIdle()
+            fabric.sendToJoiner(offer)
+            advanceUntilIdle()
+            assertEquals(1, cloudRepo.acceptCount)
+            assertEquals(PairingState.JOINED, joiner.uiState.value.state)
+        } finally {
+            host.close()
+            joiner.close()
+        }
+    }
+
+    @Test
+    fun coordinatorFailedAcceptanceRearmsHostForRetry() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fabric = InMemoryTransportFabric()
+        val targetGroup = FlashGroup(id = "grp-retry", name = "Retry Group", ownerUid = "u1", isOwned = true)
+        val cloudRepo = FakePairingCloudRepository(
+            "https://flashpaper.app/invite/retry_after_failure",
+            targetGroup,
+            failuresBeforeSuccess = 1,
+        )
+        val noUwb = FakeUwbRangingEngine(hardwareSupported = false)
+        val host = ProximityPairingCoordinator(cloudRepo, { fabric.createHostTransport(it) }, noUwb, dispatcher = dispatcher)
+        val joiner = ProximityPairingCoordinator(cloudRepo, { fabric.createJoinerTransport(it) }, noUwb, dispatcher = dispatcher)
+
+        try {
+            host.startHosting(targetGroup)
+            joiner.startJoining()
+            advanceUntilIdle()
+            fabric.connectPeers("ep-j", "ep-h")
+            advanceUntilIdle()
+
+            host.sendInviteManually()
+            advanceUntilIdle()
+            assertEquals(1, cloudRepo.acceptCount)
+            assertEquals(PairingState.FAILED, joiner.uiState.value.state)
+            assertEquals(PairingState.NEARBY, host.uiState.value.state)
+            assertTrue(host.pairedMembers.value.single().outcome is PairingJoinResult.Failed)
+
+            host.sendInviteManually()
+            advanceUntilIdle()
+            assertEquals(2, cloudRepo.acceptCount)
+            assertEquals(PairingState.JOINED, joiner.uiState.value.state)
+            assertEquals(PairingState.SEARCHING, host.uiState.value.state)
+            assertEquals(PairingJoinResult.Joined, host.pairedMembers.value.first().outcome)
+        } finally {
+            host.close()
+            joiner.close()
+        }
+    }
+
+    @Test
+    fun coordinatorDeliveryFailureClearsPendingHostOffer() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fabric = InMemoryTransportFabric()
+        val targetGroup = FlashGroup(id = "grp-delivery", name = "Delivery Group", ownerUid = "u1", isOwned = true)
+        val cloudRepo = FakePairingCloudRepository("https://flashpaper.app/invite/delivery_retry", targetGroup)
+        val noUwb = FakeUwbRangingEngine(hardwareSupported = false)
+        val host = ProximityPairingCoordinator(cloudRepo, { fabric.createHostTransport(it) }, noUwb, dispatcher = dispatcher)
+        val joiner = ProximityPairingCoordinator(cloudRepo, { fabric.createJoinerTransport(it) }, noUwb, dispatcher = dispatcher)
+
+        try {
+            host.startHosting(targetGroup)
+            joiner.startJoining()
+            advanceUntilIdle()
+            fabric.connectPeers("ep-j", "ep-h")
+            advanceUntilIdle()
+            fabric.forwardHostMessages = false
+
+            host.sendInviteManually()
+            advanceUntilIdle()
+            assertEquals(PairingState.EXCHANGING, host.uiState.value.state)
+            assertEquals(0, cloudRepo.acceptCount)
+
+            fabric.failHostDelivery()
+            advanceUntilIdle()
+            assertEquals(PairingState.SEARCHING, host.uiState.value.state)
+            assertNull(host.currentConnectedPeerKey)
+
+            fabric.forwardHostMessages = true
+            fabric.connectPeers("ep-j", "ep-h")
+            advanceUntilIdle()
+            host.sendInviteManually()
+            advanceUntilIdle()
+            assertEquals(1, cloudRepo.acceptCount)
+            assertEquals(PairingState.JOINED, joiner.uiState.value.state)
+        } finally {
+            host.close()
+            joiner.close()
+        }
+    }
+
+    @Test
+    fun coordinatorIgnoresStalePeersAndRequiresFreshProximityEvidence() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fabric = InMemoryTransportFabric()
+        val hostUwb = FakeUwbRangingEngine(true, byteArrayOf(0x0A, 0x0B))
+        val joinerUwb = FakeUwbRangingEngine(true, byteArrayOf(0x0C, 0x0D))
+        val targetGroup = FlashGroup(id = "grp-fresh", name = "Fresh Group", ownerUid = "u1", isOwned = true)
+        val cloudRepo = FakePairingCloudRepository("https://flashpaper.app/invite/fresh_distance", targetGroup)
+        var clock = 10_000L
+        val host = ProximityPairingCoordinator(
+            cloudRepo,
+            { fabric.createHostTransport(it) },
+            hostUwb,
+            dispatcher = dispatcher,
+            clockMs = { clock },
+        )
+        val joiner = ProximityPairingCoordinator(
+            cloudRepo,
+            { fabric.createJoinerTransport(it) },
+            joinerUwb,
+            dispatcher = dispatcher,
+            clockMs = { clock },
+        )
+
+        try {
+            host.startHosting(targetGroup)
+            advanceUntilIdle()
+            val staleTransport = fabric.currentHostListener()
+            host.startHosting(targetGroup)
+            advanceUntilIdle()
+            staleTransport?.onPeerConnected("stale-endpoint")
+            advanceUntilIdle()
+            assertNull(host.currentConnectedPeerKey)
+
+            joiner.startJoining()
+            advanceUntilIdle()
+            fabric.connectPeers("ep-j", "ep-h")
+            advanceUntilIdle()
+            assertEquals(1, hostUwb.sessionCount)
+            fabric.disconnectPeers()
+            advanceUntilIdle()
+            fabric.connectPeers("ep-j", "ep-h")
+            advanceUntilIdle()
+            assertEquals(2, hostUwb.sessionCount)
+
+            hostUwb.emitEvent(UwbRangingEvent.Distance(0.10f), sessionIndex = 0)
+            host.submitProximitySample(0.10f, peerKey = "unassociated-peer")
+            advanceUntilIdle()
+            assertEquals(0, cloudRepo.acceptCount)
+
+            hostUwb.emitEvent(UwbRangingEvent.Distance(0.28f), sessionIndex = 1)
+            advanceUntilIdle()
+            clock += ProximityPairingCoordinator.HOST_TAP_CONFIRM_MAX_AGE_MS + 1L
+            fabric.sendToHost(PairingWireMessage.TapDetected(0.10f))
+            advanceUntilIdle()
+            assertEquals(0, cloudRepo.acceptCount)
+
+            hostUwb.emitEvent(UwbRangingEvent.Distance(0.27f), sessionIndex = 1)
+            advanceUntilIdle()
+            fabric.sendToHost(PairingWireMessage.TapDetected(0.10f))
+            advanceUntilIdle()
+            assertEquals(1, cloudRepo.acceptCount)
+            assertEquals(PairingState.JOINED, joiner.uiState.value.state)
+        } finally {
+            host.close()
+            joiner.close()
+        }
+    }
+
+    @Test
     fun coordinatorExternalNfcQrAcceptanceAlreadyMemberAndStopCleanup() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val haptics = FakeHapticsEngine()
@@ -767,6 +1026,8 @@ class ProximityPairingTest {
     private class InMemoryTransportFabric {
         private var hostListener: PairingTransportListener? = null
         private var joinerListener: PairingTransportListener? = null
+        var forwardHostMessages = true
+        var forwardJoinerMessages = true
         private var advertisedHostName: String? = null
         private var advertisedGroupName: String? = null
         private var peerKeyOnHost: String = "ep-joiner"
@@ -785,7 +1046,7 @@ class ProximityPairingTest {
                 override fun send(message: PairingWireMessage, peerKey: String) {
                     // Round-trip through JSON codec to verify wire fidelity in integration tests!
                     val roundTripped = PairingWireCodec.decode(PairingWireCodec.encode(message))
-                    joinerListener?.onReceiveMessage(roundTripped, peerKeyOnJoiner)
+                    if (forwardHostMessages) joinerListener?.onReceiveMessage(roundTripped, peerKeyOnJoiner)
                 }
 
                 override fun stop() = Unit
@@ -800,7 +1061,7 @@ class ProximityPairingTest {
 
                 override fun send(message: PairingWireMessage, peerKey: String) {
                     val roundTripped = PairingWireCodec.decode(PairingWireCodec.encode(message))
-                    hostListener?.onReceiveMessage(roundTripped, peerKeyOnHost)
+                    if (forwardJoinerMessages) hostListener?.onReceiveMessage(roundTripped, peerKeyOnHost)
                 }
 
                 override fun stop() = Unit
@@ -813,6 +1074,25 @@ class ProximityPairingTest {
             joinerListener?.onFoundHost(peerKeyOnJoiner, advertisedHostName, advertisedGroupName)
             hostListener?.onPeerConnected(peerKeyOnHost)
             joinerListener?.onPeerConnected(peerKeyOnJoiner)
+        }
+
+        fun currentHostListener(): PairingTransportListener? = hostListener
+
+        fun sendToJoiner(message: PairingWireMessage) {
+            joinerListener?.onReceiveMessage(message, peerKeyOnJoiner)
+        }
+
+        fun sendToHost(message: PairingWireMessage) {
+            hostListener?.onReceiveMessage(message, peerKeyOnHost)
+        }
+
+        fun failHostDelivery() {
+            hostListener?.onDeliveryFailed(peerKeyOnHost)
+        }
+
+        fun disconnectPeers() {
+            hostListener?.onPeerDisconnected(peerKeyOnHost)
+            joinerListener?.onPeerDisconnected(peerKeyOnJoiner)
         }
     }
 
@@ -827,12 +1107,16 @@ class ProximityPairingTest {
         private val hardwareSupported: Boolean,
         private val localAddr: ByteArray = byteArrayOf(0x01, 0x02),
     ) : UwbRangingEngine {
-        private val events = MutableSharedFlow<UwbRangingEvent>(extraBufferCapacity = 32)
+        private val eventStreams = mutableListOf<MutableSharedFlow<UwbRangingEvent>>()
+        val sessionCount: Int
+            get() = eventStreams.size
 
         override fun isHardwareSupported(): Boolean = hardwareSupported
 
         override suspend fun openSession(isController: Boolean): UwbRangingSessionHandle? {
             if (!hardwareSupported) return null
+            val events = MutableSharedFlow<UwbRangingEvent>(extraBufferCapacity = 32)
+            eventStreams.add(events)
             val creds = if (isController) {
                 UwbLocalCredentials(
                     addressBytes = localAddr,
@@ -855,17 +1139,32 @@ class ProximityPairingTest {
             }
         }
 
-        fun emitEvent(event: UwbRangingEvent) {
-            events.tryEmit(event)
+        fun emitEvent(event: UwbRangingEvent, sessionIndex: Int = eventStreams.lastIndex) {
+            eventStreams.getOrNull(sessionIndex)?.tryEmit(event)
         }
     }
 
     private class FakePairingCloudRepository(
         private val generatedUrl: String,
         private val acceptedGroup: FlashGroup,
+        private val acceptGate: CompletableDeferred<Unit>? = null,
+        failuresBeforeSuccess: Int = 0,
     ) : PairingCloudRepository {
+        private var remainingFailures = failuresBeforeSuccess
+        var acceptCount = 0
+            private set
+
         override suspend fun generateInviteUrl(groupId: String): Result<String> = Result.success(generatedUrl)
-        override suspend fun acceptTapToPairInvite(inviteUrl: String): Result<FlashGroup> = Result.success(acceptedGroup)
+
+        override suspend fun acceptTapToPairInvite(inviteUrl: String): Result<FlashGroup> {
+            acceptCount += 1
+            acceptGate?.await()
+            if (remainingFailures > 0) {
+                remainingFailures -= 1
+                return Result.failure(IllegalStateException("Synthetic acceptance failure"))
+            }
+            return Result.success(acceptedGroup)
+        }
     }
 
     private class FakeHapticsEngine : HapticsEngine {
