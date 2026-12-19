@@ -294,6 +294,9 @@ final class CameraViewController: UIViewController {
 
     // Top right
     private let unreadButton = UnreadTapsButton(frame: .zero)
+    private lazy var pendingTransfersItem = UIBarButtonItem(
+        title: nil, style: .plain, target: self, action: #selector(showPendingTransfers)
+    )
     private lazy var notificationButtonItem: UIBarButtonItem = {
         unreadButton.addTarget(self, action: #selector(showPlaybackAction), for: .touchUpInside)
         // Keep the 44-point hit area as the count grows inside the navigation bar.
@@ -480,7 +483,18 @@ final class CameraViewController: UIViewController {
         Haptics.play(.selection)
     }
 
-    func updateInbox(_ state: InboxRequestState) {
+    @objc private func showPendingTransfers() {
+        PhoneMedia.shared.refresh()
+        let alert = UIAlertController(
+            title: "Waiting for media",
+            message: "Keep Flashpaper open on both phones. Photos and videos will appear here as they arrive.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        present(alert, animated: true)
+    }
+
+    func updateInbox(_ state: InboxRequestState, pendingCount: Int = 0) {
         switch state {
         case .idle:
             break
@@ -490,7 +504,9 @@ final class CameraViewController: UIViewController {
         case let .completedFetching(urls):
             inboxMessageURLs = urls ?? []
             if inboxMessageURLs.isEmpty {
-                navigationItem.rightBarButtonItem = nil
+                pendingTransfersItem.title = "\(pendingCount) pending"
+                pendingTransfersItem.accessibilityHint = "Shows how to receive pending photos and videos."
+                navigationItem.rightBarButtonItem = pendingCount > 0 ? pendingTransfersItem : nil
             } else {
                 if navigationItem.rightBarButtonItem !== notificationButtonItem {
                     navigationItem.rightBarButtonItem = notificationButtonItem
@@ -1085,8 +1101,9 @@ extension CameraViewController: ViewBootstrappable {
 
         Current.inboxURLsSubject
             .removeDuplicates()
+            .combineLatest(InboxNotificationReconciler.shared.$pendingMediaCount)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] state in self?.updateInbox(state) }
+            .sink { [weak self] state, count in self?.updateInbox(state, pendingCount: count) }
             .store(in: &cancellables)
 
         Current.reachability

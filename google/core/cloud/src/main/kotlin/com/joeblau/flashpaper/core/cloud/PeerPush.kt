@@ -306,14 +306,12 @@ class PeerPush internal constructor(
         }
     }
 
-    fun clearEphemeralPeerTaps(user: String? = uid()) {
-        if (ephemeralPeerTaps.isEmpty()) return
-        if (user == null) {
-            ephemeralPeerTaps.clear()
-        } else {
-            val prefix = "$user:"
-            ephemeralPeerTaps.keys.removeIf { it.startsWith(prefix) }
-            onNotificationsChanged?.invoke(user, false)
+    /** Acknowledge notification hints only. PhoneMedia owns transfers and delivery receipts. */
+    internal fun acknowledgePeerAlerts(user: String) {
+        val prefix = "$user:"
+        ephemeralPeerTaps.keys.removeIf { it.startsWith(prefix) }
+        synchronized(pendingMediaLock) {
+            if (prefs.contains("pending.media.$user")) writePendingPeerMediaLocked(user, emptyList())
         }
     }
 
@@ -642,29 +640,34 @@ class PeerPush internal constructor(
         Unit
     }
 
-    private suspend fun buildPeerPushRequest(user: String, fields: Map<String, String>): Request {
+    private suspend fun buildPeerPushRequest(
+        user: String,
+        fields: Map<String, String>,
+        preferAppCheck: Boolean,
+    ): Pair<Request, Boolean> {
         require(user == uid())
         val text = Json.encodeToString(fields)
         val builder = Request.Builder()
             .url("https://us-central1-flashpaper-app.cloudfunctions.net/peerPush")
             .post(text.toRequestBody("application/json".toMediaType()))
-        val appCheckToken = runCatching {
-            FirebaseAppCheck.getInstance().getAppCheckToken(false).await().token
-        }.getOrNull()?.takeIf { it.isNotBlank() }
+        val appCheckToken = if (preferAppCheck) {
+            runCatching {
+                FirebaseAppCheck.getInstance().getAppCheckToken(false).await().token
+            }.getOrNull()?.takeIf { it.isNotBlank() && it.count { c -> c == '.' } == 2 }
+        } else null
         if (appCheckToken != null) {
             builder.header("X-Firebase-AppCheck", appCheckToken)
-        } else {
-            val account = requireNotNull(FirebaseAuth.getInstance().currentUser)
-            require(user == account.uid)
-            val auth = requireNotNull(account.getIdToken(false).await().token)
-            builder.header("Authorization", "Bearer $auth")
+            return builder.build() to true
         }
-        return builder.build()
+        val account = requireNotNull(FirebaseAuth.getInstance().currentUser)
+        require(user == account.uid)
+        val auth = requireNotNull(account.getIdToken(false).await().token)
+        builder.header("Authorization", "Bearer $auth")
+        return builder.build() to false
     }
 
-    private suspend fun postForResponse(user: String, fields: Map<String, String>): Pair<Int, String> {
-        val request = buildPeerPushRequest(user, fields)
-        return suspendCancellableCoroutine { cont ->
+    private suspend fun executeRequest(request: Request): Pair<Int, String> =
+        suspendCancellableCoroutine { cont ->
             val call = http.newCall(request)
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -678,6 +681,17 @@ class PeerPush internal constructor(
                 }
             })
         }
+
+    private suspend fun postForResponse(user: String, fields: Map<String, String>): Pair<Int, String> {
+        val (request, usedAppCheck) = buildPeerPushRequest(user, fields, preferAppCheck = true)
+        val result = executeRequest(request)
+        if (usedAppCheck && result.first == 401) {
+            // Fall back directly to Firebase Auth against our own Firebase peerPush function
+            // (never sent to Cloudflare) if Play Integrity attestation is unavailable on this device.
+            val (fallbackRequest, _) = buildPeerPushRequest(user, fields, preferAppCheck = false)
+            return executeRequest(fallbackRequest)
+        }
+        return result
     }
 
     private suspend fun post(user: String, fields: Map<String, String>) {

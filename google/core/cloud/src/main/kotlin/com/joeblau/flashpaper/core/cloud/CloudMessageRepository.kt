@@ -376,7 +376,9 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
 
     override suspend fun scanInbox(groups: List<FlashGroup>, recipientUid: String): RemoteInboxScanResult =
         coroutineScope {
-            val eligibleGroups = groups.filterNot { it.isOwned && it.shareUrl == null }
+            val eligibleGroups = groups.filterNot {
+                it.isOwned && it.shareUrl == null && it.members.none { m -> m.uid != it.ownerUid }
+            }
             val groupScans = eligibleGroups.map { group ->
                 async {
                     val scope = if (group.isOwned) CloudDatabaseScope.PRIVATE else CloudDatabaseScope.SHARED
@@ -587,7 +589,9 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         groups: List<FlashGroup>,
         currentUserUid: String,
     ): List<FlushableServerRecord> = coroutineScope {
-        val eligibleGroups = groups.filterNot { it.isOwned && it.shareUrl == null }
+        val eligibleGroups = groups.filterNot {
+            it.isOwned && it.shareUrl == null && it.members.none { m -> m.uid != it.ownerUid }
+        }
         val groupDeferreds = eligibleGroups.map { group ->
             async {
                 val scope = if (group.isOwned) CloudDatabaseScope.PRIVATE else CloudDatabaseScope.SHARED
@@ -782,6 +786,7 @@ class CloudMessageRepository(
         }
         scope.launch {
             authRepository.authState.collect { state ->
+                if (state is AuthState.Loading) return@collect
                 val user = (state as? AuthState.SignedIn)?.user
                 if (user == null) {
                     loadedInboxUid = null
@@ -1237,10 +1242,12 @@ class CloudMessageRepository(
                 timestampMs = tap.receivedAtEpochMs,
             )
         }
-        val peerItems = peerPush?.activePendingNotificationItems(uid).orEmpty()
+        val foreground = isAppInForeground()
+        if (foreground && uid != null) peerPush?.acknowledgePeerAlerts(uid)
+        val peerItems = if (foreground) emptyList() else peerPush?.activePendingNotificationItems(uid).orEmpty()
         helper.reconcileInboxNotificationsSync(
             items = localItems + peerItems,
-            alertNewArrival = alertNewArrival,
+            alertNewArrival = alertNewArrival && !foreground,
         )
     }
 
@@ -1439,7 +1446,9 @@ class CloudMessageRepository(
                 val isPreviousKey = senderKey.previousSigningPublicKey?.let {
                     java.security.MessageDigest.isEqual(matchedSigner, it)
                 } == true
-                val allowLegacyUnbound = (senderKey.cryptoVersion ?: 1) < CloudPkiRepository.CURRENT_CRYPTO_VERSION || isPreviousKey
+                val allowLegacyUnbound = (senderKey.cryptoVersion ?: 1) < CloudPkiRepository.CURRENT_CRYPTO_VERSION ||
+                    isPreviousKey ||
+                    pkiRepository.isWithinRollingUpgradeGrace()
                 val aadCandidates = if (allowLegacyUnbound) listOf<ByteArray?>(aad, null) else listOf<ByteArray?>(aad)
                 val keyCandidates = listOf(agreementPair.privateKey) + fallbackPrivateKeys
                 var decrypted = false

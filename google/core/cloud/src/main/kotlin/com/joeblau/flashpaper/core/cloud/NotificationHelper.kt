@@ -186,16 +186,13 @@ class NotificationHelper(
             val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             val compat = NotificationManagerCompat.from(appContext)
             val ordered = deduplicateAndSort(items)
+            val active = runCatching { manager?.activeNotifications.orEmpty().toList() }.getOrDefault(emptyList())
+                .filter { it.notification.channelId == CHANNEL_TAPS }
 
             if (ordered.isEmpty()) {
-                val active = runCatching { manager?.activeNotifications.orEmpty().toList() }.getOrDefault(emptyList())
                 for (sbn in active) {
-                    if (sbn.tag == TAP_NOTIFICATION_TAG || sbn.tag == PENDING_SYNC_TAG) {
-                        runCatching { compat.cancel(sbn.tag, sbn.id) }
-                    }
+                    runCatching { compat.cancel(sbn.tag, sbn.id) }
                 }
-                runCatching { compat.cancel(SUMMARY_NOTIFICATION_ID) }
-                runCatching { compat.cancel(PENDING_SYNC_TAG, PENDING_SYNC_NOTIFICATION_ID) }
                 lastPlaceholderAlertMs = 0L
                 return
             }
@@ -208,7 +205,9 @@ class NotificationHelper(
             if (!hasNotificationPermission()) return
             createChannels()
 
-            val active = runCatching { manager?.activeNotifications.orEmpty().toList() }.getOrDefault(emptyList())
+            // Build 29 used untagged, sequential IDs. Replace these with the remaining unread taps.
+            val legacy = active.filter { it.tag == null && it.id != SUMMARY_NOTIFICATION_ID }
+            for (sbn in legacy) runCatching { compat.cancel(sbn.id) }
             val activeTapChildren = active.filter { it.tag == TAP_NOTIFICATION_TAG }
             val hasActiveSummary = active.any { it.tag == null && it.id == SUMMARY_NOTIFICATION_ID }
             val hadActivePlaceholder = active.any { it.tag == PENDING_SYNC_TAG && it.id == PENDING_SYNC_NOTIFICATION_ID }
@@ -218,7 +217,7 @@ class NotificationHelper(
             }
 
             // On silent consumption reconciliation, never resurrect notifications the user already swiped away.
-            if (!alertNewArrival && activeTapChildren.isEmpty() && !hasActiveSummary && !hadActivePlaceholder) {
+            if (!alertNewArrival && activeTapChildren.isEmpty() && legacy.isEmpty() && !hasActiveSummary && !hadActivePlaceholder) {
                 return
             }
 

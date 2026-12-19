@@ -1625,4 +1625,104 @@ class CloudSyncAndFlushTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun v2SenderUnboundMessageEncryptedBeforeRecipientUpgradeDecryptsDuringRollingGrace() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val sharedPkiBackend = InMemoryRemotePkiStoreBackend()
+            val sharedMessageBackend = InMemoryMessageStoreBackend()
+            val aliceDir = tempFolder.newFolder("v2grace-alice")
+            val bobDir = tempFolder.newFolder("v2grace-bob")
+
+            val aliceAuth = GoogleAuthRepository(createDataStore(scope), ioDispatcher = Dispatchers.IO, scope = scope)
+            val bobAuth = GoogleAuthRepository(createDataStore(scope), ioDispatcher = Dispatchers.IO, scope = scope)
+            aliceAuth.signInDemoOffline("Alice").getOrThrow()
+            val aliceUid = aliceAuth.currentUidOrNull()!!
+            bobAuth.signInWithGoogle("token-bob-v2grace", "Bob", "bob@flashpaper.app", null).getOrThrow()
+            val bobUid = bobAuth.currentUidOrNull()!!
+
+            // Alice is already on v2 keys, while Bob is still on v1 (cryptoVersion = 1).
+            val alicePki = CloudPkiRepository(InMemorySecretKeyStore(), { aliceUid }, remoteBackendOverride = sharedPkiBackend)
+            alicePki.ensureKeysBootstrapped().getOrThrow()
+            val aliceSigning = alicePki.localSigningKeyPair()!!
+
+            val bobStore = InMemorySecretKeyStore()
+            val bobOldAgreement = PublicKeyCryptography.generateAgreementKeyPair()
+            val bobOldSigning = PublicKeyCryptography.generateSigningKeyPair()
+            bobStore.storeAgreementKeyPair(bobOldAgreement)
+            bobStore.storeSigningKeyPair(bobOldSigning)
+            sharedPkiBackend.savePublicKey(
+                RemotePublicKeyRecord(
+                    documentId = CloudSchema.publicKeyDocumentId(bobUid),
+                    ownerUid = bobUid,
+                    creatorUid = bobUid,
+                    agreementPublicKey = bobOldAgreement.publicKey,
+                    signingPublicKey = bobOldSigning.publicKey,
+                    videoEnvelopeVersion = 1,
+                    updatedAtEpochMs = 1_000L,
+                    cryptoVersion = 1,
+                ),
+            )
+
+            // v2 Alice encrypts an unbound (no AAD) message to v1 Bob using Alice's current v2 signing key.
+            val sourcePhoto = File(aliceDir, "v2_to_v1.jpg")
+            val jpegBytes = createJpeg(sourcePhoto)
+            val sealed = PublicKeyCryptography().encrypt(
+                plaintext = jpegBytes,
+                recipientAgreementPublicKey = bobOldAgreement.publicKey,
+                senderSigningPrivateKey = aliceSigning.privateKey,
+                additionalData = null,
+            )
+            sharedMessageBackend.uploadEncryptedMessages(
+                listOf(
+                    RemoteEncryptedMessage(
+                        recordId = "V2-TO-V1-BEFORE-UPGRADE",
+                        groupId = "grp-v2grace",
+                        scope = CloudDatabaseScope.SHARED,
+                        senderUid = aliceUid,
+                        recipientUid = bobUid,
+                        mediaType = CaptureMediaType.PHOTO,
+                        notificationTitle = "",
+                        senderSigningPublicKey = aliceSigning.publicKey,
+                        ephemeralPublicKey = sealed.ephemeralPublicKey,
+                        ciphertext = sealed.ciphertext,
+                        signature = sealed.signature,
+                        createdAtEpochMs = 2_000L,
+                    ),
+                ),
+            )
+
+            // Bob now upgrades to v2 BEFORE reading Alice's message.
+            val bobPki = CloudPkiRepository(bobStore, { bobUid }, remoteBackendOverride = sharedPkiBackend)
+            bobPki.ensureKeysBootstrapped().getOrThrow()
+            assertTrue(bobPki.isWithinRollingUpgradeGrace())
+
+            val group = FlashGroup(
+                id = "grp-v2grace",
+                name = "Rolling Grace Crew",
+                ownerUid = aliceUid,
+                isOwned = false,
+                members = listOf(
+                    GroupMember(uid = aliceUid, displayName = "Alice", isOwner = true, isAccepted = true),
+                    GroupMember(uid = bobUid, displayName = "Bob", isOwner = false, isAccepted = true),
+                ),
+            )
+            val bobMessages = CloudMessageRepository(
+                dataStore = createDataStore(scope),
+                rootDir = bobDir,
+                authRepository = bobAuth,
+                pkiRepository = bobPki,
+                groupsProvider = { listOf(group) },
+                remoteBackendOverride = sharedMessageBackend,
+                scope = scope,
+            )
+
+            val taps = bobMessages.syncInbox().getOrThrow()
+            assertEquals(1, taps.size)
+            assertArrayEquals(jpegBytes, File(taps[0].filePath).readBytes())
+        } finally {
+            scope.cancel()
+        }
+    }
 }

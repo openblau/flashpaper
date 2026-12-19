@@ -420,7 +420,7 @@ private final class MediaConnection {
                 let members = push.memberships().filter { $0.peer == peer && $0.state == .member }
                 for row in members {
                     try Task.checkCancellation()
-                    guard local == push.identity()?.publicKey.rawRepresentation, push.memberships().contains(row) else { return }
+                    guard local == push.localKey(for: peer)?.publicKey.rawRepresentation, push.memberships().contains(row) else { return }
                     if requested[row.id] != row.generation {
                         let request = MediaFrame.profileRequest(for: row)
                         let box = try ChaChaPoly.seal(request.encode(), using: channel.mediaSend)
@@ -430,7 +430,7 @@ private final class MediaConnection {
                     guard row.owned, subscribers[row.id] == row.generation,
                           let roster = await PhoneRoster.snapshot(for: row) else { continue }
                     try Task.checkCancellation()
-                    guard local == push.identity()?.publicKey.rawRepresentation, push.memberships().contains(row) else { return }
+                    guard local == push.localKey(for: peer)?.publicKey.rawRepresentation, push.memberships().contains(row) else { return }
                     let header = MediaFrame(type: MediaFrame.roster, group: row.group, generation: row.generation,
                                             toOwner: false, id: MediaFrame.profileID, sent: MediaFrame.now, size: roster.count)
                     let box = try ChaChaPoly.seal(header.encode(roster), using: channel.mediaSend)
@@ -455,7 +455,7 @@ private final class MediaConnection {
         task.resume()
         while !Task.isCancelled {
             let message = try await task.receive()
-            guard !Task.isCancelled, local == push.identity()?.publicKey.rawRepresentation else { return }
+            guard !Task.isCancelled, local == push.localKey(for: peer)?.publicKey.rawRepresentation else { return }
             switch message {
             case let .string(value):
                 reset()

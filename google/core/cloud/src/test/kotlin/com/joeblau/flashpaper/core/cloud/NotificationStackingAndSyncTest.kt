@@ -332,6 +332,31 @@ class NotificationStackingAndSyncTest {
     }
 
     @Test
+    fun upgradeClearsUntaggedTapCardsWithoutClearingInvitations() {
+        val app = RuntimeEnvironment.getApplication()
+        val manager = app.getSystemService(NotificationManager::class.java)
+        manager.cancelAll()
+        val helper = NotificationHelper(app, ioDispatcher = Dispatchers.Unconfined)
+        helper.createChannels()
+        fun post(id: Int, channel: String) {
+            manager.notify(id, NotificationCompat.Builder(app, channel)
+                .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Test").build())
+        }
+        post(1001, NotificationHelper.CHANNEL_INVITES)
+        post(1002, NotificationHelper.CHANNEL_TAPS)
+        helper.reconcileInboxNotificationsSync(
+            listOf(InboxNotificationItem("unread", "Photo", timestampMs = 1L)), alertNewArrival = false,
+        )
+        val unread = manager.activeNotifications.single { it.notification.channelId == NotificationHelper.CHANNEL_TAPS }
+        assertEquals(NotificationHelper.TAP_NOTIFICATION_TAG, unread.tag)
+        assertEquals(1, unread.notification.number)
+
+        post(1003, NotificationHelper.CHANNEL_TAPS)
+        helper.reconcileInboxNotificationsSync(emptyList(), alertNewArrival = false)
+        assertEquals(1001, manager.activeNotifications.single().id)
+    }
+
+    @Test
     fun pendingSyncPlaceholderReplacesSilentlyAndExpeditedWorkerRetriesTransientFailure() = runBlocking {
         val app = RuntimeEnvironment.getApplication()
         val manager = app.getSystemService(NotificationManager::class.java)
@@ -438,6 +463,7 @@ class NotificationStackingAndSyncTest {
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
+            var foreground = false
             val bobDir = tempFolder.newFolder("bob-peer")
             val bobStore = createDataStore(scope)
             val bobAuth = GoogleAuthRepository(bobStore, scope = scope)
@@ -470,7 +496,7 @@ class NotificationStackingAndSyncTest {
                 groupsProvider = { emptyList() },
                 peerPush = peerPush,
                 notificationHelper = helper,
-                isAppInForeground = { false },
+                isAppInForeground = { foreground },
                 scope = scope,
             )
 
@@ -515,6 +541,14 @@ class NotificationStackingAndSyncTest {
             val tapsSummary = manager.activeNotifications.single { it.id == NotificationHelper.SUMMARY_NOTIFICATION_ID }
             assertEquals(5, tapsSummary.notification.number)
             assertFalse(groupEvent.tag == NotificationHelper.TAP_NOTIFICATION_TAG)
+
+            foreground = true
+            bobMessages.reconcileInboxNotifications(alertNewArrival = false, uid = bobUid)
+            assertTrue(peerPush.activePendingNotificationItems(bobUid).isEmpty())
+            val summary3 = manager.activeNotifications.single { it.id == NotificationHelper.SUMMARY_NOTIFICATION_ID }
+            assertEquals(3, summary3.notification.number)
+            bobMessages.inboxTaps.value.forEach { bobMessages.consumeLocalTap(it.id).getOrThrow() }
+            assertEquals(NotificationHelper.CHANNEL_INVITES, manager.activeNotifications.single().notification.channelId)
         } finally {
             scope.cancel()
         }

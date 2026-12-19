@@ -609,7 +609,7 @@ final class PeerPush: NSObject, MessagingDelegate {
             let payload = notification.request.content.userInfo
             guard notification.request.trigger is UNPushNotificationTrigger,
                   payload["type"] as? String == "peer_sync_v1" else { continue }
-            _ = await receive(payload, systemAlert: true)
+            _ = await receive(payload, systemAlert: true, deliveredIdentifier: notification.request.identifier)
         }
     }
 
@@ -617,7 +617,11 @@ final class PeerPush: NSObject, MessagingDelegate {
         await receive(["route": route, "box": box], systemAlert: true) == .newData
     }
 
-    func receive(_ data: [AnyHashable: Any], systemAlert: Bool = false) async -> UIBackgroundFetchResult {
+    func receive(
+        _ data: [AnyHashable: Any],
+        systemAlert: Bool = false,
+        deliveredIdentifier: String? = nil
+    ) async -> UIBackgroundFetchResult {
         guard let route = data["route"] as? String, let box = data["box"] as? String, let current = identity() else { return .noData }
         let legacy = legacyIdentity()
         for key in activeIdentities() {
@@ -686,6 +690,13 @@ final class PeerPush: NSObject, MessagingDelegate {
                     signal = nil
                     id = notice.id.uuidString
                 }
+                let isTapSignal = signal == nil || signal?.action == .sendTap || signal?.action == .groupTap
+                // Only acknowledge a decoded tap or media hint. A background callback may
+                // already have handled this same push, so do this before the replay check.
+                if let deliveredIdentifier, UIApplication.shared.applicationState == .active,
+                   isTapSignal || signal?.action.isMedia == true {
+                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [deliveredIdentifier])
+                }
                 let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
                 guard recordReplayID(id, historyKey: history, now: Int64(now)) else { return .noData }
                 let effect: GroupEffect?
@@ -705,9 +716,9 @@ final class PeerPush: NSObject, MessagingDelegate {
                     if defaults.stringArray(forKey: "media.seen." + route)?.contains(id) == true {
                         return .newData
                     }
-                    InboxNotificationReconciler.shared.recordPendingPeerMedia(id)
                     let title = effect?.entry.title.isEmpty == false ? effect!.entry.title : "Flashpaper"
                     let body = effect?.notificationBody(peerLabel: label) ?? "\(label) sent a flash."
+                    InboxNotificationReconciler.shared.recordPendingPeerMedia(id, foreground: !isBackground)
                     if isBackground {
                         await InboxNotificationReconciler.shared.postPeerNotification(
                             id: id,
@@ -730,7 +741,6 @@ final class PeerPush: NSObject, MessagingDelegate {
                     return .newData
                 }
 
-                let isTapSignal = signal == nil || signal?.action == .sendTap || signal?.action == .groupTap
                 if isTapSignal {
                     let title = effect?.entry.title.isEmpty == false ? effect!.entry.title : "Flashpaper"
                     let body: String

@@ -69,9 +69,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard scene === window?.windowScene else { return }
         launchView?.start()
         showPhoneLink()
-        InboxNotificationReconciler.shared.clearEphemeralPeerTaps()
-        if case let .completedFetching(urls) = Current.inboxURLsSubject.value {
-            Task { await InboxNotificationReconciler.shared.reconcile(unreadURLs: urls ?? []) }
+        InboxNotificationReconciler.shared.acknowledgePeerAlerts()
+        Task {
+            await CKContainer.flashpaper.loadInbox().value
+            if case let .completedFetching(urls) = Current.inboxURLsSubject.value {
+                await InboxNotificationReconciler.shared.reconcile(unreadURLs: urls ?? [])
+            }
         }
         PeerPush.shared.refresh()
         Task { await PeerPush.shared.checkDeliveredGroups() }

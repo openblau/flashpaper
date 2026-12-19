@@ -1446,7 +1446,12 @@ struct CameraFlipAnimationTests {
         }
         camera.updateInbox(.completedFetching([]))
         #expect(navigation.rightBarButtonItem == nil)
-        camera.updateInbox(.completedFetching([urls[99]]))
+        camera.updateInbox(.completedFetching([]), pendingCount: 3)
+        #expect(navigation.rightBarButtonItem?.title == "3 pending")
+        #expect(navigation.rightBarButtonItem !== item)
+        camera.updateInbox(.completedFetching([urls[99]]), pendingCount: 2)
+        #expect(navigation.rightBarButtonItem === item)
+        #expect(button.accessibilityValue == "1")
         #expect(button.accessibilityValue == "1")
         #expect(button.layer.animation(forKey: "arrival") != nil)
     }

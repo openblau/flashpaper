@@ -124,6 +124,15 @@ nonisolated extension CKContainer {
         return try? store.readKey(account: Constant.privateEncryptionKey)
     }
 
+    /// Returns `true` while this device is within the rolling v1 -> v2 migration grace window
+    /// (allowing decryption of in-flight messages encrypted to our pre-upgrade record before
+    /// `cryptoVersion = 2` was visible to senders).
+    var isWithinRollingUpgradeGrace: Bool {
+        let rotatedAt = UserDefaults.standard.double(forKey: Constant.legacyEncryptionKeyRotatedAt)
+        guard rotatedAt > 0 else { return false }
+        return Date().timeIntervalSince1970 - rotatedAt < Self.legacyKeyMaxGraceSeconds
+    }
+
     /// Returns active decryption keys `[current, legacy?]` so in-flight messages encrypted to a recently
     /// rotated key continue to open seamlessly during the 14-day grace period.
     func localDecryptionKeys() async -> [Curve25519.KeyAgreement.PrivateKey] {
@@ -231,14 +240,46 @@ nonisolated extension CKContainer {
                                          signing: Curve25519.Signing.PublicKey,
                                          previousSigning: Curve25519.Signing.PublicKey? = nil,
                                          creatorReference: CKRecord.Reference) async throws {
+        do {
+            try await savePublicKeyRecord(
+                encryption: encryption,
+                signing: signing,
+                previousSigning: previousSigning,
+                creatorReference: creatorReference,
+                includeExtendedFields: true
+            )
+        } catch where Self.isProductionSchemaFieldError(error) {
+            // CloudKit Production disables JIT schema creation. If `cryptoVersion` / `previousSigning`
+            // have not yet been deployed to Production in CloudKit Dashboard, fall back cleanly to the
+            // core deployed PublicKey fields so key publishing and rotation never fail.
+            AppLogger.cloudKit.notice("PublicKey extended fields not deployed in CloudKit schema yet; saving core PublicKey fields")
+            try await savePublicKeyRecord(
+                encryption: encryption,
+                signing: signing,
+                previousSigning: nil,
+                creatorReference: creatorReference,
+                includeExtendedFields: false
+            )
+        }
+    }
+
+    private func savePublicKeyRecord(encryption: Curve25519.KeyAgreement.PublicKey,
+                                     signing: Curve25519.Signing.PublicKey,
+                                     previousSigning: Curve25519.Signing.PublicKey?,
+                                     creatorReference: CKRecord.Reference,
+                                     includeExtendedFields: Bool) async throws {
         let recordID = Self.publicKeyRecordID(for: creatorReference.recordID)
         let record = CKRecord(recordType: .publicKey, recordID: recordID)
         record[CryptoKey.videoEnvelopeVersion] = NSNumber(value: VideoEnvelope.version)
-        record[CryptoKey.cryptoVersion] = NSNumber(value: Self.currentCryptoProtocolVersion)
         record[CryptoKey.encryption] = encryption.rawRepresentation
         record[CryptoKey.signing] = signing.rawRepresentation
-        record[CryptoKey.previousSigning] = previousSigning?.rawRepresentation
         record[CryptoKey.creator] = creatorReference
+        if includeExtendedFields {
+            record[CryptoKey.cryptoVersion] = NSNumber(value: Self.currentCryptoProtocolVersion)
+            if let previousSigning {
+                record[CryptoKey.previousSigning] = previousSigning.rawRepresentation
+            }
+        }
 
         let result = try await publicCloudDatabase.modifyRecords(
             saving: [record],
@@ -259,22 +300,35 @@ nonisolated extension CKContainer {
         if let existing = try await fetchRecordIfExists(for: recordID, in: publicCloudDatabase),
            (existing[CryptoKey.encryption] as? Data) == encryption.rawRepresentation,
            (existing[CryptoKey.signing] as? Data) == signing.rawRepresentation {
-            var needsSave = false
+            var needsCoreSave = false
+            var needsExtendedSave = false
             if (existing[CryptoKey.videoEnvelopeVersion] as? NSNumber)?.intValue != VideoEnvelope.version {
                 existing[CryptoKey.videoEnvelopeVersion] = NSNumber(value: VideoEnvelope.version)
-                needsSave = true
+                needsCoreSave = true
             }
             if (existing[CryptoKey.cryptoVersion] as? NSNumber)?.intValue != Self.currentCryptoProtocolVersion {
                 existing[CryptoKey.cryptoVersion] = NSNumber(value: Self.currentCryptoProtocolVersion)
-                needsSave = true
+                needsExtendedSave = true
             }
             if clearPreviousSigning && existing[CryptoKey.previousSigning] != nil {
                 existing[CryptoKey.previousSigning] = nil
-                needsSave = true
+                needsExtendedSave = true
             }
-            if needsSave {
-                // Preserve the change tag so an upgrade cannot overwrite a concurrent key rotation.
-                _ = try await publicCloudDatabase.save(existing)
+            if needsCoreSave || needsExtendedSave {
+                do {
+                    // Preserve the change tag so an upgrade cannot overwrite a concurrent key rotation.
+                    _ = try await publicCloudDatabase.save(existing)
+                } catch where needsExtendedSave && Self.isProductionSchemaFieldError(error) {
+                    if needsCoreSave {
+                        try await savePublicKeyRecord(
+                            encryption: encryption,
+                            signing: signing,
+                            previousSigning: nil,
+                            creatorReference: creatorReference,
+                            includeExtendedFields: false
+                        )
+                    }
+                }
             }
             return
         }

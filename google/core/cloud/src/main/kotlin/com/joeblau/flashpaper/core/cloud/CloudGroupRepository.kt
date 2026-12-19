@@ -302,7 +302,9 @@ class CloudGroupRepository(
 
             if (useFirebase()) {
                 val token = InviteLinkParser.parseInviteToken(updated.shareUrl)
-                if (token != null) saveGroupToFirestore(updated, inviteToken = token)
+                if (token != null || updated.members.any { it.uid != updated.ownerUid }) {
+                    saveGroupToFirestore(updated, inviteToken = token)
+                }
                 savePersonalGroup(updated)
             }
             registerLocalInvite(updated)
@@ -327,7 +329,7 @@ class CloudGroupRepository(
                 throw CloudSyncError.PermissionDenied("Only the group owner can delete this group.")
             }
 
-            if (useFirebase() && existing.shareUrl != null) {
+            if (useFirebase() && (existing.shareUrl != null || existing.members.any { it.uid != existing.ownerUid })) {
                 val db = FirebaseFirestore.getInstance()
                 InviteLinkParser.parseInviteToken(existing.shareUrl)?.let { token ->
                     runCatching {
@@ -801,7 +803,7 @@ class CloudGroupRepository(
                 fetchGroupsFromFirestore(uid, joined + cached.filterNot { it.isOwned }.map { it.id })
             } catch (error: FirebaseFirestoreException) {
                 if (error.code != FirebaseFirestoreException.Code.UNAVAILABLE) throw error
-                cached.filter { !it.isOwned || !it.shareUrl.isNullOrBlank() }
+                cached.filter { !it.isOwned || !it.shareUrl.isNullOrBlank() || it.members.any { m -> m.uid != it.ownerUid } }
             }
         }
 
@@ -866,7 +868,10 @@ class CloudGroupRepository(
         )
         val batch = db.batch()
         val groupRef = db.collection(CloudSchema.COLLECTION_GROUPS).document(group.id)
-        if (readPersistedGroups(group.ownerUid).any { it.id == group.id && it.shareUrl != null }) {
+        if (readPersistedGroups(group.ownerUid).any {
+                it.id == group.id && (it.shareUrl != null || it.members.any { m -> m.uid != group.ownerUid })
+            }
+        ) {
             // Owner edits and invite rotation must not overwrite freshly joined members.
             payload.keys.removeAll(setOf("memberUids", "members", CloudSchema.GroupKey.USER_COUNT.rawValue))
         }

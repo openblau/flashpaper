@@ -445,6 +445,16 @@ class CloudPkiRepository(
         }
     }
 
+    /**
+     * Returns `true` while this device is within the rolling v1 -> v2 migration grace window
+     * (allowing decryption of in-flight messages encrypted to our pre-upgrade record before
+     * `cryptoVersion = 2` was visible to senders).
+     */
+    fun isWithinRollingUpgradeGrace(): Boolean {
+        val (_, rotatedAtMs) = readKeyMetadata()
+        return rotatedAtMs > 0L && (clockMs() - rotatedAtMs) < LEGACY_KEY_MAX_GRACE_MS
+    }
+
     /** Returns `[current, legacy?]` X25519 key pairs for seamless decryption during graceful key rotation. */
     suspend fun localDecryptionKeyPairs(): List<AgreementKeyPair> {
         val current = localAgreementKeyPair() ?: return emptyList()

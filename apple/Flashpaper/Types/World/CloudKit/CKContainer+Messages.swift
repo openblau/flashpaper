@@ -402,7 +402,7 @@ extension CKContainer {
                 targetScope = .public
             }
 
-            let keys = try await fetchRecipientKeys(for: participantRecordIDs)
+            let keys = try await fetchRecipientKeys(for: participantRecordIDs, currentUserID: currentUserID)
             return .success(MessageRecipients(group: group, groupName: groupName, scope: targetScope,
                                               expectedCount: participantRecordIDs.count, publicKeys: keys))
         } catch {
@@ -544,19 +544,29 @@ extension CKContainer {
             groups = await MainActor.run { Current.cloudKitGroupsSubject.value }
         }
         for group in (groups ?? []) where group.recordType == .group {
-            guard let shareID = group.share?.recordID else { continue }
-            let db = database(for: group)
-            guard let share = try? await db.record(for: shareID) as? CKShare else { continue }
             var members = Set<String>()
-            for participant in share.participants {
-                guard participant.role == .owner || participant.acceptanceStatus == .accepted,
-                      let userID = participant.userIdentity.userRecordID,
-                      userID != currentUserID,
-                      userID.recordName != CKCurrentUserDefaultName else { continue }
-                members.insert(userID.recordName)
-                allMembers.insert(userID.recordName)
+            // For joined groups in sharedCloudDatabase, the zone owner is always the group owner.
+            if !group.isOwnedByCurrentUser {
+                let ownerName = group.recordID.zoneID.ownerName
+                if !ownerName.isEmpty && ownerName != CKCurrentUserDefaultName && ownerName != currentUserID.recordName {
+                    members.insert(ownerName)
+                    allMembers.insert(ownerName)
+                }
             }
-            byGroup[group.recordID.recordName] = members
+            if let shareID = group.share?.recordID,
+               let share = try? await database(for: group).record(for: shareID) as? CKShare {
+                for participant in share.participants {
+                    guard participant.role == .owner || participant.acceptanceStatus == .accepted,
+                          let userID = participant.userIdentity.userRecordID,
+                          userID.recordName != currentUserID.recordName,
+                          userID.recordName != CKCurrentUserDefaultName else { continue }
+                    members.insert(userID.recordName)
+                    allMembers.insert(userID.recordName)
+                }
+            }
+            if !members.isEmpty {
+                byGroup[group.recordID.recordName] = members
+            }
         }
         return (byGroup, allMembers)
     }
@@ -573,10 +583,11 @@ extension CKContainer {
     }
 
     @concurrent
-    private func fetchAuthoritativeSenders(for senderRecordNames: Set<String>) async -> [String: AuthoritativeSender] {
+    private func fetchAuthoritativeSenders(for senderRecordNames: Set<String>,
+                                           currentUserID: CKRecord.ID? = nil) async -> [String: AuthoritativeSender] {
         guard !senderRecordNames.isEmpty else { return [:] }
         let ids = senderRecordNames.map { CKRecord.ID(recordName: $0) }
-        guard let records = try? await fetchRecipientKeys(for: ids) else { return [:] }
+        guard let records = try? await fetchRecipientKeys(for: ids, currentUserID: currentUserID) else { return [:] }
         var senders = [String: AuthoritativeSender]()
         for record in records {
             guard let creator = record[CryptoKey.creator] as? CKRecord.Reference,
@@ -648,9 +659,12 @@ extension CKContainer {
             groupRecordName: message.parent?.recordID.recordName,
             recipientRecordName: recipientRecordName
         )
-        // Allow v1 unbound fallback ONLY for senders still on older apps or in-flight messages signed by their previous grace key.
+        // Allow v1 unbound fallback for senders on older apps, in-flight messages signed by their
+        // previous grace key, or messages encrypted to our pre-upgrade record during our grace window.
         let isPreviousKey = sender.previousSigning?.rawRepresentation == matchedSigner.rawRepresentation
-        let allowLegacyUnbound = sender.cryptoVersion < Self.currentCryptoProtocolVersion || isPreviousKey
+        let allowLegacyUnbound = sender.cryptoVersion < Self.currentCryptoProtocolVersion
+            || isPreviousKey
+            || isWithinRollingUpgradeGrace
 
         guard let output = await decrypt(
             sealed: sealedMessage,
@@ -703,7 +717,7 @@ extension CKContainer {
                 }
             )
             let candidateSenders = Set(candidates.compactMap { $0.record.creatorUserRecordID?.recordName })
-            let verifiedSenders = await fetchAuthoritativeSenders(for: candidateSenders)
+            let verifiedSenders = await fetchAuthoritativeSenders(for: candidateSenders, currentUserID: currentUserID)
 
             for (message, scope) in candidates {
                 guard let senderName = message.creatorUserRecordID?.recordName,
@@ -1118,7 +1132,8 @@ extension CKContainer {
 
     // MARK: - Private
 
-    private func fetchRecipientKeys(for participantRecordIDs: [CKRecord.ID]) async throws -> [CKRecord] {
+    private func fetchRecipientKeys(for participantRecordIDs: [CKRecord.ID],
+                                    currentUserID: CKRecord.ID? = nil) async throws -> [CKRecord] {
         guard !participantRecordIDs.isEmpty else { return [] }
         // 1. Direct batch lookup by deterministic PublicKey record IDs (no CloudKit queryable indexes needed).
         let deterministicIDMap = Dictionary(uniqueKeysWithValues: participantRecordIDs.map {
@@ -1133,8 +1148,8 @@ extension CKContainer {
         var resolvedParticipantIDs = Set<CKRecord.ID>()
         for (publicKeyID, record) in directRecords {
             guard let userID = deterministicIDMap[publicKeyID],
-                  record.creatorUserRecordID == userID,
-                  (record[CryptoKey.creator] as? CKRecord.Reference)?.recordID == userID else { continue }
+                  record.isCreatedBy(userID, currentUserID: currentUserID),
+                  (record[CryptoKey.creator] as? CKRecord.Reference)?.recordID.recordName == userID.recordName else { continue }
             resolvedParticipantIDs.insert(userID)
             fetchedPublicKeys.append(record)
         }
@@ -1149,10 +1164,11 @@ extension CKContainer {
                     let predicate = NSPredicate(format: "creator IN %@", chunk)
                     let query = CKQuery(recordType: .publicKey, predicate: predicate)
                     let records = try await fetchAllRecords(matching: query, in: publicCloudDatabase)
-                    let expected = Set(chunk.map(\.recordID))
+                    let expected = Set(chunk.map(\.recordID.recordName))
                     fetchedPublicKeys.append(contentsOf: records.filter { record in
                         guard let creator = record[CryptoKey.creator] as? CKRecord.Reference else { return false }
-                        return expected.contains(creator.recordID) && record.creatorUserRecordID == creator.recordID
+                        return expected.contains(creator.recordID.recordName)
+                            && record.isCreatedBy(creator.recordID, currentUserID: currentUserID)
                     })
                 }
             } catch where Self.isMissingSchemaOrIndexError(error) {

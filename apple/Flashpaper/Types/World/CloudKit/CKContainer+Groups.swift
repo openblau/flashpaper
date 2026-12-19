@@ -79,17 +79,14 @@ extension CKContainer {
         return url
     }
 
-    /// Ensures explicitly invited participants have `.readWrite` permission without making the share public.
-    /// Never downgrades private shares to public `.readWrite` links (which would allow removed members to rejoin).
+    /// Ensures explicitly invited participants have `.readWrite` permission and keeps the share title
+    /// in sync. Never forces `publicPermission = .none` (which in CloudKit immediately evicts all
+    /// participants who joined via a public share link) and never forces `.readWrite` on a private share.
     @discardableResult
     func upgradeShareToReadWriteIfNeeded(_ share: CKShare, group: CKRecord) async throws -> CKShare {
         guard group.isOwnedByCurrentUser else { return share }
         var needsSave = false
 
-        if share.publicPermission != .none {
-            share.publicPermission = .none
-            needsSave = true
-        }
         if let title = group[GroupKey.name] as? String, !title.isEmpty,
            (share[CKShare.SystemFieldKey.title] as? String) != title {
             share[CKShare.SystemFieldKey.title] = title

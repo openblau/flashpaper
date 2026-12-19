@@ -71,8 +71,8 @@ extension CKContainer {
         // 1. Direct lookup by deterministic record ID (must be owned by this iCloud user to prevent pre-squatting).
         let aliasRecordID = Self.userAliasRecordID(for: recordID)
         if let existing = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase),
-           existing.creatorUserRecordID == recordID,
-           (existing[UserAliasKey.creator] as? CKRecord.Reference)?.recordID == recordID {
+           existing.isCreatedBy(recordID, currentUserID: recordID),
+           (existing[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == recordID.recordName {
             cacheUserRecord(existing)
             return existing
         }
@@ -83,8 +83,8 @@ extension CKContainer {
             let query = CKQuery(recordType: .userAlias, predicate: predicate)
             let existingRecords = try await fetchAllRecords(matching: query, in: publicCloudDatabase)
                 .filter {
-                    $0.creatorUserRecordID == recordID &&
-                    ($0[UserAliasKey.creator] as? CKRecord.Reference)?.recordID == recordID
+                    $0.isCreatedBy(recordID, currentUserID: recordID) &&
+                    ($0[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == recordID.recordName
                 }
             if let existing = existingRecords
                 .sorted(by: { ($0.modificationDate ?? .distantPast) > ($1.modificationDate ?? .distantPast) })
@@ -108,12 +108,12 @@ extension CKContainer {
             return saved
         } catch let ckError as CKError where ckError.code == .serverRecordChanged {
             if let serverRecord = ckError.userInfo[CKRecordChangedErrorServerRecordKey] as? CKRecord,
-               serverRecord.creatorUserRecordID == recordID {
+               serverRecord.isCreatedBy(recordID, currentUserID: recordID) {
                 cacheUserRecord(serverRecord)
                 return serverRecord
             }
             if let fetched = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase),
-               fetched.creatorUserRecordID == recordID {
+               fetched.isCreatedBy(recordID, currentUserID: recordID) {
                 cacheUserRecord(fetched)
                 return fetched
             }
@@ -236,16 +236,17 @@ extension CKContainer {
     }
 
     /// Batch lookup shared by the group portrait grid and contact list, including legacy aliases.
-    /// Enforces `creatorUserRecordID == userID` to prevent public-database spoofing/pre-squatting.
+    /// Enforces `creatorUserRecordID` ownership (accounting for `CKCurrentUserDefaultName`) to prevent spoofing/pre-squatting.
     func userAliases(for userIDs: Set<CKRecord.ID>) async -> [CKRecord.ID: CKRecord] {
         guard !userIDs.isEmpty, !Task.isCancelled else { return [:] }
+        let currentUserID = try? await resolveUserRecordID()
         let ids = Dictionary(uniqueKeysWithValues: userIDs.map { (Self.userAliasRecordID(for: $0), $0) })
         let direct = (try? await fetchRecordsIfPresent(for: Array(ids.keys), in: publicCloudDatabase)) ?? [:]
         var aliases = [CKRecord.ID: CKRecord]()
         for (id, record) in direct {
             guard let userID = ids[id],
-                  record.creatorUserRecordID == userID,
-                  (record[UserAliasKey.creator] as? CKRecord.Reference)?.recordID == userID else { continue }
+                  record.isCreatedBy(userID, currentUserID: currentUserID),
+                  (record[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName == userID.recordName else { continue }
             aliases[userID] = record
         }
 
@@ -258,7 +259,7 @@ extension CKContainer {
             for record in records {
                 guard let creator = record[UserAliasKey.creator] as? CKRecord.Reference,
                       missing.contains(creator.recordID),
-                      record.creatorUserRecordID == creator.recordID else { continue }
+                      record.isCreatedBy(creator.recordID, currentUserID: currentUserID) else { continue }
                 aliases[creator.recordID] = record
             }
         }

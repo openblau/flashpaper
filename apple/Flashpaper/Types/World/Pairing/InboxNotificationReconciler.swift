@@ -1,6 +1,7 @@
 // InboxNotificationReconciler.swift
 // Copyright (c) 2020 Flashpaper, LLC
 
+import Combine
 import Foundation
 import os
 import UserNotifications
@@ -17,7 +18,7 @@ nonisolated struct DeliveredNotificationSnapshot: Equatable, Sendable {
     let route: String?
     let box: String?
     let isPushTrigger: Bool
-    let isTapOrPeerMedia: Bool
+    let peerTapID: String?
 }
 
 struct NotificationCenterBridge {
@@ -25,6 +26,17 @@ struct NotificationCenterBridge {
     var setBadgeCount: @MainActor (Int) async throws -> Void
     var deliveredRequests: @MainActor () async -> [DeliveredNotificationSnapshot]
     var removeDelivered: @MainActor ([String]) -> Void
+
+    static func snapshot(_ request: UNNotificationRequest) -> DeliveredNotificationSnapshot {
+        let info = request.content.userInfo
+        return DeliveredNotificationSnapshot(
+            identifier: request.identifier,
+            route: info["route"] as? String,
+            box: info["box"] as? String,
+            isPushTrigger: request.trigger is UNPushNotificationTrigger,
+            peerTapID: info["isPeerMedia"] as? Bool == false ? info["peerNotificationID"] as? String : nil
+        )
+    }
 
     static let live = NotificationCenterBridge(
         add: { request in
@@ -35,22 +47,7 @@ struct NotificationCenterBridge {
         },
         deliveredRequests: {
             let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
-            return delivered.map { notification in
-                let id = notification.request.identifier
-                let info = notification.request.content.userInfo
-                let type = info["type"] as? String
-                let thread = notification.request.content.threadIdentifier
-                let isTapOrPeerMedia = id.hasPrefix(InboxNotificationReconciler.tapIdentifierPrefix) ||
-                    id.hasPrefix(InboxNotificationReconciler.peerMediaIdentifierPrefix) ||
-                    (type == "peer_sync_v1" && thread != "phone-groups")
-                return DeliveredNotificationSnapshot(
-                    identifier: id,
-                    route: info["route"] as? String,
-                    box: info["box"] as? String,
-                    isPushTrigger: notification.request.trigger is UNPushNotificationTrigger,
-                    isTapOrPeerMedia: isTapOrPeerMedia
-                )
-            }
+            return delivered.map { snapshot($0.request) }
         },
         removeDelivered: { ids in
             guard !ids.isEmpty else { return }
@@ -77,6 +74,9 @@ final class InboxNotificationReconciler {
 
     private static let pendingMediaKey = "inbox.pending.peer.media.v1"
 
+    private static let acknowledgedMediaKey = "inbox.acknowledged.peer.media.v1"
+    @Published private(set) var pendingMediaCount = 0
+
     private let defaults: UserDefaults
     private let bridge: NotificationCenterBridge
     private let now: () -> TimeInterval
@@ -90,6 +90,7 @@ final class InboxNotificationReconciler {
         self.defaults = defaults
         self.bridge = bridge
         self.now = now
+        pendingMediaCount = prunedPendingPeerMedia().count
     }
 
     static func tapNotificationIdentifier(for tapID: String) -> String {
@@ -100,10 +101,11 @@ final class InboxNotificationReconciler {
         peerMediaIdentifierPrefix + mediaID
     }
 
-    func recordPendingPeerMedia(_ mediaID: String) {
+    func recordPendingPeerMedia(_ mediaID: String, foreground: Bool = false) {
         var active = prunedPendingPeerMedia()
         active[mediaID] = now()
         savePendingPeerMedia(active)
+        if foreground { acknowledgePeerAlerts() }
     }
 
     @discardableResult
@@ -122,12 +124,21 @@ final class InboxNotificationReconciler {
         ephemeralPeerTapIDs.insert(tapID)
     }
 
-    func clearEphemeralPeerTaps() {
+    /// Opening the app acknowledges alerts. Only a completed download or expiry clears a transfer.
+    func acknowledgePeerAlerts() {
         ephemeralPeerTapIDs.removeAll()
+        let active = pendingPeerMediaIDs()
+        if !active.isEmpty {
+            defaults.set(Array(active), forKey: Self.acknowledgedMediaKey)
+        }
+    }
+
+    private func unacknowledgedMediaIDs() -> Set<String> {
+        pendingPeerMediaIDs().subtracting(defaults.stringArray(forKey: Self.acknowledgedMediaKey) ?? [])
     }
 
     func totalBadgeCount(unreadInboxCount: Int) -> Int {
-        let pendingMedia = prunedPendingPeerMedia().count
+        let pendingMedia = unacknowledgedMediaIDs().count
         return max(0, unreadInboxCount) + pendingMedia + ephemeralPeerTapIDs.count
     }
 
@@ -222,6 +233,12 @@ final class InboxNotificationReconciler {
             AppLogger.userNotification.error("Failed posting peer notification: \(error.localizedDescription, privacy: .public)")
         }
 
+        // The scene can become active while Notification Center is adding the card.
+        let pending = isMedia ? unacknowledgedMediaIDs().contains(id) : ephemeralPeerTapIDs.contains(id)
+        guard pending else {
+            bridge.removeDelivered([identifier])
+            return
+        }
         await updateBadgeCount(badge)
     }
 
@@ -234,7 +251,7 @@ final class InboxNotificationReconciler {
     /// unread inbox file list on disk plus any unresolved cross-platform peer media hints.
     func reconcile(unreadURLs: [URL]) async {
         let unreadFileNames = Set(unreadURLs.map(\.lastPathComponent))
-        let activePendingMedia = prunedPendingPeerMedia()
+        let activePendingMedia = unacknowledgedMediaIDs()
         let badge = unreadURLs.count + activePendingMedia.count + ephemeralPeerTapIDs.count
 
         await updateBadgeCount(badge)
@@ -242,6 +259,8 @@ final class InboxNotificationReconciler {
         let delivered = await bridge.deliveredRequests()
         var staleIdentifiers = [String]()
         for item in delivered {
+            // A deferred push may be the only copy of the event until PeerPush reads it.
+            guard !item.isPushTrigger else { continue }
             if item.identifier.hasPrefix(Self.tapIdentifierPrefix) {
                 let fileName = String(item.identifier.dropFirst(Self.tapIdentifierPrefix.count))
                 if !unreadFileNames.contains(fileName) {
@@ -249,10 +268,15 @@ final class InboxNotificationReconciler {
                 }
             } else if item.identifier.hasPrefix(Self.peerMediaIdentifierPrefix) {
                 let mediaID = String(item.identifier.dropFirst(Self.peerMediaIdentifierPrefix.count))
-                if activePendingMedia[mediaID] == nil {
+                if !activePendingMedia.contains(mediaID) {
                     staleIdentifiers.append(item.identifier)
                 }
-            } else if badge == 0 && item.isTapOrPeerMedia {
+            } else if let id = item.peerTapID {
+                if !ephemeralPeerTapIDs.contains(id) {
+                    staleIdentifiers.append(item.identifier)
+                }
+            } else if item.identifier.hasPrefix("flashpaper-inbox-") && unreadFileNames.isEmpty {
+                // Build 29 posted one summary per batch with a random identifier.
                 staleIdentifiers.append(item.identifier)
             }
         }
@@ -282,8 +306,10 @@ final class InboxNotificationReconciler {
     private func savePendingPeerMedia(_ map: [String: TimeInterval]) {
         if map.isEmpty {
             defaults.removeObject(forKey: Self.pendingMediaKey)
+            defaults.removeObject(forKey: Self.acknowledgedMediaKey)
         } else {
             defaults.set(map, forKey: Self.pendingMediaKey)
         }
+        if pendingMediaCount != map.count { pendingMediaCount = map.count }
     }
 }

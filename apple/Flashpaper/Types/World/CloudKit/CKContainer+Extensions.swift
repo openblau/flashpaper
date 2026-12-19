@@ -90,6 +90,56 @@ nonisolated extension CKContainer {
         CKRecord.ID(recordName: "flashpaper-public-key-\(userRecordID.recordName)")
     }
 
+    /// Returns `true` when CloudKit Production rejects a save because a newly introduced optional
+    /// field (e.g. `cryptoVersion` or `previousSigning`) has not yet been deployed from Development
+    /// to Production in CloudKit Dashboard.
+    static func isProductionSchemaFieldError(_ error: Error) -> Bool {
+        guard let ckError = error as? CKError else { return false }
+        switch ckError.code {
+        case .serverRejectedRequest, .invalidArguments:
+            return true
+        case .partialFailure:
+            if let partials = ckError.userInfo[CKPartialErrorsByItemIDKey] as? [AnyHashable: Error] {
+                return partials.values.contains { isProductionSchemaFieldError($0) }
+            }
+            return false
+        default:
+            return false
+        }
+    }
+}
+
+nonisolated extension CKRecord {
+    /// Verifies record creator ownership in CloudKit public databases.
+    /// For records created by the currently signed-in iCloud user, CloudKit populates
+    /// `creatorUserRecordID` with `CKCurrentUserDefaultName` (`"__defaultOwner__"`),
+    /// while records created by other users carry their concrete `"_..."` user record name.
+    func isCreatedBy(_ expectedUserID: CKRecord.ID, currentUserID: CKRecord.ID? = nil) -> Bool {
+        Self.matchesCreatorRecordName(
+            creatorUserRecordID?.recordName,
+            expectedUserID: expectedUserID,
+            currentUserID: currentUserID
+        )
+    }
+
+    static func matchesCreatorRecordName(_ creatorRecordName: String?,
+                                         expectedUserID: CKRecord.ID,
+                                         currentUserID: CKRecord.ID? = nil) -> Bool {
+        guard let creatorRecordName else { return false }
+        if creatorRecordName == expectedUserID.recordName {
+            return true
+        }
+        if creatorRecordName == CKCurrentUserDefaultName,
+           let currentUserID,
+           expectedUserID.recordName == currentUserID.recordName {
+            return true
+        }
+        return false
+    }
+}
+
+nonisolated extension CKContainer {
+
     /// Returns `true` when CloudKit reports a record type or queryable index has not been created yet
     /// (common on a brand-new CloudKit Development container before records/indexes exist).
     static func isMissingSchemaOrIndexError(_ error: Error) -> Bool {

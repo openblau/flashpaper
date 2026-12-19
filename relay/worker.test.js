@@ -110,3 +110,38 @@ test("only bounded binary frames are sent to the opposite online side", () => {
   live.webSocketMessage(socket, chunk);
   assert.equal(sent.pop(), 4001);
 });
+
+test("build 29 keeps working on both platforms while the verifier rolls out", async t => {
+  const room = "r".repeat(43);
+  const env = { LEGACY_RELAY_GRACE: "1" };
+  const ctx = { exports: { Live: { getByName(name) {
+    assert.equal(name, room);
+    return { fetch(url, init) {
+      assert.equal(url, "https://live/a");
+      assert.deepEqual(init.headers, { Upgrade: "websocket" });
+      return "connected";
+    }};
+  }}}};
+  let session;
+  t.mock.method(globalThis, "fetch", async (endpoint, init) => {
+    assert.equal(endpoint, "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush");
+    assert.equal(init.redirect, "manual");
+    assert.equal(JSON.parse(init.body).action, "stream");
+    return Response.json(session);
+  });
+  for (const auth of [{Authorization:"Bearer test"}, {"X-Firebase-AppCheck":"test"}]) {
+    const request = new Request("https://test.invalid/v1", { headers: {
+      Upgrade: "websocket", "X-Route": "a".repeat(43), "X-Owner": "b".repeat(43),
+      "X-Peer": "c".repeat(43), ...auth,
+    }});
+    session = {room, side:"a"};
+    assert.equal(await worker.fetch(request, env, ctx), "connected");
+    assert.equal((await worker.fetch(request, {}, ctx)).status, 400);
+    session = {room: "bad", side:"a"};
+    assert.equal((await worker.fetch(request, env, ctx)).status, 403);
+    session = {room, side:"unexpected"};
+    assert.equal((await worker.fetch(request, env, ctx)).status, 403);
+    session = {room, side:"a", ticket:"invalid"};
+    assert.equal((await worker.fetch(request, env, ctx)).status, 401);
+  }
+});

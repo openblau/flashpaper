@@ -4,6 +4,12 @@ const verifier = "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush
 const reject = status => new Response(null, {status});
 const forbiddenHeaders = ["authorization", "x-firebase-appcheck", "x-owner", "x-route", "x-peer"];
 const keyPattern = /^[\w-]{43}$/;
+function connectRoom(session, ctx) {
+  const { room, side } = session ?? {};
+  if (typeof room !== "string" || !keyPattern.test(room) || !["a", "b"].includes(side)) return reject(403);
+  return ctx.exports.Live.getByName(room).fetch("https://live/" + side, {headers:{Upgrade:"websocket"}});
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (new URL(request.url).pathname !== "/v1" || request.method !== "GET" ||
@@ -30,7 +36,10 @@ export default {
       });
       if (!minted.ok) return reject(minted.status >= 400 ? minted.status : 502);
       const payload = await minted.json();
-      ticket = typeof payload?.ticket === "string" ? payload.ticket : "";
+      // During rollout the previous verifier returns the authorized room directly.
+      // Only accept that response from the fixed verifier on the opt-in legacy path.
+      if (payload?.ticket === undefined) return connectRoom(payload, ctx);
+      ticket = typeof payload.ticket === "string" ? payload.ticket : "";
     }
     if (!keyPattern.test(ticket)) return reject(401);
     // Redeem the single-use stream ticket at the push service. The relay never
@@ -41,9 +50,7 @@ export default {
       body: JSON.stringify({action:"redeem", ticket}),
     });
     if (!proof.ok) return reject(proof.status >= 400 ? proof.status : 502);
-    const {room, side} = await proof.json();
-    if (!keyPattern.test(room) || !["a", "b"].includes(side)) return reject(403);
-    return ctx.exports.Live.getByName(room).fetch("https://live/" + side, {headers:{Upgrade:"websocket"}});
+    return connectRoom(await proof.json(), ctx);
   }
 };
 

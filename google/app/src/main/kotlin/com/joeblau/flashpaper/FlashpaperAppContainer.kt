@@ -184,7 +184,11 @@ class FlashpaperAppContainer(context: Context) {
                 musicCoordinator.refresh()
             }
             containerScope.launch {
-                runCatching { cloud.peerPush.clearEphemeralPeerTaps() }
+                // Android can retain cards across process death and app upgrades.
+                cloud.authRepository.awaitSessionRestored()
+                if (isAppInForeground()) {
+                    cloud.messageRepository.reconcileInboxNotifications(alertNewArrival = false)
+                }
                 runCatching { cloud.peerPush.refresh() }
             }
             containerScope.launch {

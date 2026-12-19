@@ -964,6 +964,45 @@ struct CloudKitBootstrapAndOnboardingTests {
         #expect(!CKContainer.isMissingSchemaOrIndexError(networkError))
     }
 
+    @Test("CloudKit Production undeployed field errors are detected for safe fallback")
+    func productionSchemaFieldErrorDetection() {
+        let rejected = NSError(domain: CKErrorDomain, code: CKError.serverRejectedRequest.rawValue)
+        let invalidArgs = NSError(domain: CKErrorDomain, code: CKError.invalidArguments.rawValue)
+        let partial = NSError(
+            domain: CKErrorDomain,
+            code: CKError.partialFailure.rawValue,
+            userInfo: [CKPartialErrorsByItemIDKey: [CKRecord.ID(recordName: "pk"): rejected]]
+        )
+        let networkError = NSError(domain: CKErrorDomain, code: CKError.networkUnavailable.rawValue)
+        let authError = NSError(domain: CKErrorDomain, code: CKError.notAuthenticated.rawValue)
+
+        #expect(CKContainer.isProductionSchemaFieldError(rejected))
+        #expect(CKContainer.isProductionSchemaFieldError(invalidArgs))
+        #expect(CKContainer.isProductionSchemaFieldError(partial))
+        #expect(!CKContainer.isProductionSchemaFieldError(networkError))
+        #expect(!CKContainer.isProductionSchemaFieldError(authError))
+    }
+
+    @Test("Creator ownership check accepts __defaultOwner__ for self and blocks other users")
+    func creatorOwnershipHandlesDefaultOwner() {
+        let me = CKRecord.ID(recordName: "_self_user_id")
+        let bob = CKRecord.ID(recordName: "_bob_user_id")
+
+        // Self-created records in CloudKit public DB report __defaultOwner__.
+        #expect(CKRecord.matchesCreatorRecordName(CKCurrentUserDefaultName, expectedUserID: me, currentUserID: me))
+        #expect(CKRecord.matchesCreatorRecordName(me.recordName, expectedUserID: me, currentUserID: me))
+        // __defaultOwner__ must NEVER authenticate someone else's record or when currentUserID is unknown.
+        #expect(!CKRecord.matchesCreatorRecordName(CKCurrentUserDefaultName, expectedUserID: bob, currentUserID: me))
+        #expect(!CKRecord.matchesCreatorRecordName(CKCurrentUserDefaultName, expectedUserID: me, currentUserID: nil))
+        // Concrete record names match only the exact expected user.
+        #expect(CKRecord.matchesCreatorRecordName(bob.recordName, expectedUserID: bob, currentUserID: me))
+        #expect(!CKRecord.matchesCreatorRecordName(bob.recordName, expectedUserID: me, currentUserID: me))
+        #expect(!CKRecord.matchesCreatorRecordName(nil, expectedUserID: me, currentUserID: me))
+        // Unsaved local record has nil creatorUserRecordID and fails closed.
+        let unsaved = CKRecord(recordType: .publicKey)
+        #expect(!unsaved.isCreatedBy(me, currentUserID: me))
+    }
+
     @Test("OnboardingViewController toggles loading, errors, and button titles cleanly")
     @MainActor
     func onboardingControllerStates() {
@@ -1341,21 +1380,8 @@ struct InboxNotificationReconcilerTests {
             NotificationCenterBridge(
                 add: { [self] request in
                     addedRequests.append(request)
-                    let info = request.content.userInfo
-                    let id = request.identifier
-                    let isTapOrPeer = id.hasPrefix(InboxNotificationReconciler.tapIdentifierPrefix) ||
-                        id.hasPrefix(InboxNotificationReconciler.peerMediaIdentifierPrefix) ||
-                        (info["isPeerMedia"] as? Bool == true)
-                    delivered.removeAll { $0.identifier == id }
-                    delivered.append(
-                        DeliveredNotificationSnapshot(
-                            identifier: id,
-                            route: info["route"] as? String,
-                            box: info["box"] as? String,
-                            isPushTrigger: false,
-                            isTapOrPeerMedia: isTapOrPeer
-                        )
-                    )
+                    delivered.removeAll { $0.identifier == request.identifier }
+                    delivered.append(NotificationCenterBridge.snapshot(request))
                 },
                 setBadgeCount: { [self] count in
                     badgeHistory.append(count)
@@ -1471,6 +1497,56 @@ struct InboxNotificationReconcilerTests {
         #expect(center.delivered.isEmpty)
     }
 
+    @Test func `opening the app clears peer notices but preserves real unread taps and invitations`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+        let file = URL(fileURLWithPath: "/tmp/inbox/unread.jpg")
+        await reconciler.postDeliveredTaps(
+            [.init(tapID: file.lastPathComponent, title: "Photo", groupID: nil, groupName: nil)],
+            totalUnreadInboxCount: 1
+        )
+        let group = UNMutableNotificationContent()
+        group.threadIdentifier = "phone-groups"
+        group.userInfo = ["type": "peer_sync_v1"]
+        for id in ["invite", "flashpaper-inbox-old"] {
+            center.delivered.append(NotificationCenterBridge.snapshot(.init(identifier: id, content: group, trigger: nil)))
+        }
+        reconciler.recordEphemeralPeerTap("tap")
+        reconciler.recordPendingPeerMedia("media")
+        for id in ["tap", "media"] {
+            await reconciler.postPeerNotification(
+                id: id, title: "Weekend", body: "New Flash", threadIdentifier: "weekend",
+                isMedia: id == "media", replacingRemoteRoute: nil, replacingRemoteBox: nil,
+                unreadInboxCount: 1, silent: true
+            )
+        }
+        await reconciler.reconcile(unreadURLs: [file])
+        #expect(center.badgeHistory.last == 3)
+        #expect(center.delivered.count == 5)
+
+        // On cold start, the in-memory tap set is gone but iOS still has its card.
+        let restarted = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
+        restarted.acknowledgePeerAlerts()
+        #expect(restarted.pendingMediaCount == 1)
+        #expect(restarted.pendingPeerMediaIDs() == ["media"])
+        await restarted.reconcile(unreadURLs: [file])
+        #expect(center.badgeHistory.last == 1)
+        #expect(center.delivered.map(\.identifier) == ["flashpaper-tap-unread.jpg", "invite", "flashpaper-inbox-old"])
+        await restarted.reconcile(unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
+        #expect(center.delivered.map(\.identifier) == ["invite"])
+        #expect(restarted.markPendingPeerMediaResolved("media"))
+        #expect(restarted.pendingMediaCount == 0)
+        restarted.recordPendingPeerMedia("foreground", foreground: true)
+        #expect(restarted.pendingMediaCount == 1)
+        #expect(restarted.totalBadgeCount(unreadInboxCount: 0) == 0)
+        restarted.recordPendingPeerMedia("next")
+        #expect(restarted.pendingMediaCount == 2)
+        #expect(restarted.totalBadgeCount(unreadInboxCount: 0) == 1)
+    }
+
     @Test func `pending peer media upgrades generic APNs alert silently and deduplicates on commit`() async {
         let (defaults, suite) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1485,9 +1561,14 @@ struct InboxNotificationReconcilerTests {
                 route: "route-abc",
                 box: "box-xyz",
                 isPushTrigger: true,
-                isTapOrPeerMedia: true
+                peerTapID: nil
             )
         )
+
+        // Foreground inbox reads can finish before the deferred remote payload is decoded.
+        await reconciler.reconcile(unreadURLs: [])
+        #expect(center.delivered.map(\.identifier) == ["apns-remote-uuid-1"])
+        #expect(center.removedIdentifierBatches.isEmpty)
 
         let mediaID = "media-uuid-42"
         reconciler.recordPendingPeerMedia(mediaID)
@@ -1525,7 +1606,7 @@ struct InboxNotificationReconcilerTests {
         // Ephemeral tap-only notifications clear on foreground without disturbing unread inbox file counts.
         reconciler.recordEphemeralPeerTap("tap-ephemeral-1")
         #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 4)
-        reconciler.clearEphemeralPeerTaps()
+        reconciler.acknowledgePeerAlerts()
         #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 3)
     }
 }
