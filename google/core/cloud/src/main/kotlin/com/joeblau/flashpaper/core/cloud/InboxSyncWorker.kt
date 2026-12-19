@@ -58,6 +58,29 @@ class InboxSyncWorker(
                 }
             }
 
+            MODE_PEER_PUSH_REPLAY -> {
+                // FCM's window closed before peer state was restored: process the push now.
+                val payload = PEER_PUSH_KEYS.mapNotNull { key -> inputData.getString(key)?.let { key to it } }.toMap()
+                val outcome = runCatching { delegate.onPeerPushReceived(payload) }.getOrNull()
+                if (outcome == null) {
+                    return if (runAttemptCount < MAX_PEER_PUSH_RETRIES) Result.retry() else Result.failure()
+                }
+                val mediaPeerId = outcome.mediaPeerId
+                if (mediaPeerId != null && !delegate.isAppInForeground()) {
+                    val downloaded = runCatching {
+                        delegate.onPeerMediaBackgroundSyncRequested(
+                            peerId = mediaPeerId,
+                            expectedMediaId = outcome.mediaId,
+                            timeoutMs = PEER_MEDIA_WORKER_TIMEOUT_MS,
+                        )
+                    }.getOrDefault(false)
+                    if (!downloaded) enqueuePeerMediaSync(applicationContext, mediaPeerId, outcome.mediaId)
+                }
+                awaitFollowUps(delegate)
+            }
+
+            MODE_PEER_FOLLOW_UPS -> awaitFollowUps(delegate)
+
             else -> {
                 val payload = buildMap {
                     inputData.getString(FlashpaperMessagingService.KEY_TYPE)?.let {
@@ -91,6 +114,14 @@ class InboxSyncWorker(
         }
     }
 
+    // Follow-ups are in-memory requests started by the push delegate. Running this worker keeps the
+    // process alive until they finish instead of letting the FCM callback's budget cancel them.
+    private suspend fun awaitFollowUps(delegate: CloudPushSyncDelegate): Result {
+        val finished = runCatching { delegate.awaitPeerPushFollowUps(PEER_FOLLOW_UP_WORKER_TIMEOUT_MS) }
+            .getOrDefault(false)
+        return if (finished || runAttemptCount >= MAX_PEER_PUSH_RETRIES) Result.success() else Result.retry()
+    }
+
     companion object {
         private const val TAG = "InboxSyncWorker"
         const val UNIQUE_INBOX_SYNC_WORK: String = "flashpaper_inbox_sync"
@@ -103,6 +134,12 @@ class InboxSyncWorker(
 
         const val MODE_INBOX_SYNC: String = "inbox_sync"
         const val MODE_PEER_MEDIA_SYNC: String = "peer_media_sync"
+        const val MODE_PEER_PUSH_REPLAY: String = "peer_push_replay"
+        const val MODE_PEER_FOLLOW_UPS: String = "peer_follow_ups"
+        const val UNIQUE_PEER_FOLLOW_UP_WORK: String = "flashpaper_peer_follow_ups"
+        private val PEER_PUSH_KEYS = listOf(FlashpaperMessagingService.KEY_TYPE, "route", "box")
+        private const val MAX_PEER_PUSH_RETRIES: Int = 2
+        private const val PEER_FOLLOW_UP_WORKER_TIMEOUT_MS: Long = 60_000L
 
         private const val MAX_INBOX_SYNC_RETRIES: Int = 3
         private const val MAX_PEER_MEDIA_RETRIES: Int = 1
@@ -174,6 +211,38 @@ class InboxSyncWorker(
                 )
             }.onFailure { error ->
                 FirebaseRuntime.safeLogWarn(TAG, "Unable to enqueue peer media worker: ${error.javaClass.simpleName}")
+            }
+        }
+
+        fun enqueuePeerPushReplay(context: Context, payload: Map<String, String>) {
+            val data = Data.Builder().putString(KEY_MODE, MODE_PEER_PUSH_REPLAY)
+            PEER_PUSH_KEYS.forEach { key -> data.putString(key, payload[key]) }
+            val request = OneTimeWorkRequestBuilder<InboxSyncWorker>()
+                .setInputData(data.build())
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                .build()
+            runCatching {
+                WorkManager.getInstance(context.applicationContext).enqueue(request)
+            }.onFailure { error ->
+                FirebaseRuntime.safeLogWarn(TAG, "Unable to enqueue peer push replay: ${error.javaClass.simpleName}")
+            }
+        }
+
+        fun enqueuePeerFollowUps(context: Context) {
+            val request = OneTimeWorkRequestBuilder<InboxSyncWorker>()
+                .setInputData(Data.Builder().putString(KEY_MODE, MODE_PEER_FOLLOW_UPS).build())
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                .build()
+            runCatching {
+                WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                    UNIQUE_PEER_FOLLOW_UP_WORK,
+                    ExistingWorkPolicy.KEEP,
+                    request,
+                )
+            }.onFailure { error ->
+                FirebaseRuntime.safeLogWarn(TAG, "Unable to enqueue peer follow-ups: ${error.javaClass.simpleName}")
             }
         }
     }
