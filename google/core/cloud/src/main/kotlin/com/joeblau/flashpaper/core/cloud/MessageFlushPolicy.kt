@@ -9,10 +9,12 @@ import com.joeblau.flashpaper.core.model.FlashGroup
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.ListSerializer
@@ -403,8 +405,11 @@ class InboxRefreshCoordinator(
                     }
                     created.deferred.complete(InboxSyncResult(outcome, failure))
                 } catch (t: Throwable) {
-                    mutex.withLock { activeByAccount.remove(accountUid, created) }
-                    created.deferred.complete(InboxSyncResult(InboxSyncOutcome.FAILED, failure ?: t))
+                    // #106: cleanup must run even when the scan coroutine was cancelled.
+                    withContext(NonCancellable) {
+                        mutex.withLock { activeByAccount.remove(accountUid, created) }
+                        created.deferred.complete(InboxSyncResult(InboxSyncOutcome.FAILED, failure ?: t))
+                    }
                 }
             }
             created

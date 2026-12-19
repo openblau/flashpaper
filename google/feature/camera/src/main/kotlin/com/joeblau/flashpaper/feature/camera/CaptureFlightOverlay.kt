@@ -80,6 +80,28 @@ data class FlightRect(
  * Active CaptureFlight visual payload emitted immediately after shutter / recording-stop
  * while full-resolution compositing and upload preparation proceed off the UI thread.
  */
+internal class CaptureFlightResourceLease<T : Any>(
+    primary: T?,
+    secondary: T? = null,
+    private val recycle: (T) -> Unit,
+) {
+    private val resources = listOfNotNull(primary, secondary).distinct()
+    private val lock = Any()
+    private var released = false
+
+    val isReleased: Boolean
+        get() = synchronized(lock) { released }
+
+    fun release() {
+        val toRelease = synchronized(lock) {
+            if (released) return
+            released = true
+            resources
+        }
+        toRelease.forEach { resource -> runCatching { recycle(resource) } }
+    }
+}
+
 @Immutable
 data class CaptureFlightEvent(
     val sendId: String,
@@ -88,7 +110,11 @@ data class CaptureFlightEvent(
     val watermarkBitmap: Bitmap?,
     val mediaType: CaptureMediaType,
     val createdAtMs: Long = System.currentTimeMillis(),
-)
+) {
+    internal val resourceLease = CaptureFlightResourceLease(thumbnailBitmap, watermarkBitmap) { bitmap ->
+        if (!bitmap.isRecycled) bitmap.recycle()
+    }
+}
 
 /**
  * Interpolated visual transform of the flying capture card and landing tile flash at a normalized
@@ -519,26 +545,32 @@ fun CaptureFlightOverlay(
     targetRect: FlightRect?,
     reduceMotion: Boolean,
     onFlightFinished: (sendId: String) -> Unit,
+    onFlightRenderingChanged: (CaptureFlightEvent, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
-    if (event == null || targetRect == null || previewRect.isEmpty || targetRect.isEmpty) {
+    if (event == null) return
+
+    val latestOnFinished by rememberUpdatedState(onFlightFinished)
+    val latestOnRenderingChanged by rememberUpdatedState(onFlightRenderingChanged)
+    DisposableEffect(event) {
+        latestOnRenderingChanged(event, true)
+        onDispose {
+            latestOnFinished(event.sendId)
+            event.resourceLease.release()
+            latestOnRenderingChanged(event, false)
+        }
+    }
+
+    if (targetRect == null || previewRect.isEmpty || targetRect.isEmpty) {
+        LaunchedEffect(event.sendId) {
+            latestOnFinished(event.sendId)
+        }
         return
     }
 
     val density = LocalDensity.current
-    val latestOnFinished by rememberUpdatedState(onFlightFinished)
     val progress = remember(event.sendId) { Animatable(0f) }
     val useReducedFlash = reduceMotion || event.thumbnailBitmap == null
-
-    // Safely recycle transient flight bitmaps once the overlay leaves composition.
-    DisposableEffect(event.sendId) {
-        val thumb = event.thumbnailBitmap
-        val watermark = event.watermarkBitmap
-        onDispose {
-            if (thumb != null && !thumb.isRecycled) thumb.recycle()
-            if (watermark != null && !watermark.isRecycled) watermark.recycle()
-        }
-    }
 
     LaunchedEffect(event.sendId, useReducedFlash) {
         progress.snapTo(0f)

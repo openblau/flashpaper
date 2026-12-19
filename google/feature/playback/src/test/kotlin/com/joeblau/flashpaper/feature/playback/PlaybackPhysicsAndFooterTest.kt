@@ -17,7 +17,9 @@ import com.joeblau.flashpaper.core.model.SavedTapRepository
 import com.joeblau.flashpaper.core.model.WeatherArea
 import com.joeblau.flashpaper.core.model.WeatherRepository
 import com.joeblau.flashpaper.core.sensors.LocationFix
+import com.google.android.gms.common.ConnectionResult
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +41,7 @@ import org.junit.Test
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import kotlin.coroutines.CoroutineContext
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -882,18 +885,338 @@ class PlaybackPhysicsAndFooterTest {
         assertEquals(2, savedRepo.savedPaths.size)
 
         // Confirm removal deletes s1 and keeps s2
+        vm.onMapZoomOut()
+        assertEquals("Neighborhood", vm.uiState.value.mapControls.zoom.name)
         vm.onToggleHeart()
         vm.onConfirmRemoveFromGallery()
         advanceUntilIdle()
         assertFalse(savedRepo.savedPaths.contains(s1.filePath))
         assertEquals(1, vm.uiState.value.galleryCards.size)
         assertEquals("s2", vm.uiState.value.activeCard?.id)
+        assertEquals("Street", vm.uiState.value.mapControls.zoom.name)
 
         // Back closes gallery with HapticCue.CANCEL without deleting s2
         vm.onBackPressed()
         assertTrue(vm.uiState.value.shouldExitSession)
         assertEquals(HapticCue.CANCEL, haptics.lastCue)
         assertTrue(savedRepo.savedPaths.contains(s2.filePath))
+    }
+
+    @Test
+    fun `inbox hydration from an exited session cannot restore its card`() = runTest(testDispatcher) {
+        val io = GatedDispatcher().apply { holdTasks = true }
+        val repo = FakeMessageRepository(listOf(sampleTap("t1")))
+        val vm = PlaybackViewModel(
+            source = PlaybackSource.INBOX,
+            messageRepository = repo,
+            fileExistsChecker = { true },
+            metadataReader = { _, _ -> null },
+            ioDispatcher = io,
+        )
+        advanceUntilIdle()
+        io.runNext()
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.activeCard)
+
+        vm.onBackPressed()
+        io.releaseTasks()
+        advanceUntilIdle()
+
+        assertNull(vm.uiState.value.activeCard)
+        assertTrue(vm.uiState.value.shouldExitSession)
+        assertEquals(listOf("t1"), repo.consumedIds)
+    }
+
+    @Test
+    fun `rapid swipes exhaust pending taps instead of exiting before preview hydration`() = runTest(testDispatcher) {
+        val io = GatedDispatcher()
+        val repo = FakeMessageRepository(listOf(sampleTap("t3"), sampleTap("t2"), sampleTap("t1")))
+        val vm = PlaybackViewModel(
+            source = PlaybackSource.INBOX,
+            messageRepository = repo,
+            fileExistsChecker = { true },
+            metadataReader = { _, _ -> null },
+            ioDispatcher = io,
+        )
+        advanceUntilIdle()
+        assertEquals("t1", vm.uiState.value.activeCard?.id)
+        assertEquals("t2", vm.uiState.value.previewCard?.id)
+
+        io.holdTasks = true
+        vm.onCardSwipedAway()
+        assertEquals("t2", vm.uiState.value.activeCard?.id)
+        assertNull(vm.uiState.value.previewCard)
+        vm.onCardSwipedAway()
+        io.releaseTasks()
+        advanceUntilIdle()
+
+        assertEquals("t3", vm.uiState.value.activeCard?.id)
+        assertFalse(vm.uiState.value.shouldExitSession)
+        assertEquals(listOf("t1", "t2"), repo.consumedIds)
+    }
+
+    @Test
+    fun `queue advance drains pending taps when no preview was hydrated`() {
+        val queue = PlaybackSessionQueue()
+        queue.enqueue(listOf(sampleTap("t3"), sampleTap("t2"), sampleTap("t1")))
+        assertEquals("t2", queue.promotePreviewToActive()?.id)
+        assertNull(queue.previewTap)
+
+        assertEquals("t3", queue.advance()?.id)
+        assertNull(queue.previewTap)
+        assertNull(queue.advance())
+    }
+
+    @Test
+    fun `pending preview lookup cannot overwrite a newer queue selection`() {
+        val queue = PlaybackSessionQueue()
+        queue.enqueue(listOf(sampleTap("t3"), sampleTap("t2"), sampleTap("t1")))
+        assertEquals("t2", queue.promotePreviewToActive()?.id)
+        val lookedUp = queue.peekNextPendingCandidate()!!
+        assertEquals("t3", lookedUp.id)
+
+        queue.enqueue(listOf(sampleTap("t4")), fileExists = { path -> !path.contains("t3") })
+
+        assertEquals("t4", queue.previewTap?.id)
+        assertFalse(queue.setPreviewTapIfEmpty(lookedUp))
+        assertEquals("t4", queue.previewTap?.id)
+    }
+
+    @Test
+    fun `consumed inbox tap stays absent when a second session starts`() = runTest(testDispatcher) {
+        val repo = FakeMessageRepository(listOf(sampleTap("t1")))
+        fun newViewModel() = PlaybackViewModel(
+            source = PlaybackSource.INBOX,
+            messageRepository = repo,
+            fileExistsChecker = { true },
+            metadataReader = { _, _ -> null },
+            ioDispatcher = testDispatcher,
+        )
+        val first = newViewModel()
+        advanceUntilIdle()
+        assertEquals("t1", first.uiState.value.activeCard?.id)
+
+        first.onBackPressed()
+        val second = newViewModel()
+        advanceUntilIdle()
+
+        assertNull(second.uiState.value.activeCard)
+        assertEquals(listOf("t1"), repo.consumedIds)
+    }
+
+    @Test
+    fun `exports finish independently and retain per-card status across gallery changes`() = runTest(testDispatcher) {
+        val savedRepo = FakeSavedTapRepository()
+        val taps = listOf(
+            SavedTap("s1", "/tmp/s1.mp4", CaptureMediaType.VIDEO, senderName = "One"),
+            SavedTap("s2", "/tmp/s2.mp4", CaptureMediaType.VIDEO, senderName = "Two"),
+        )
+        savedRepo.savedPaths.addAll(taps.map { it.filePath })
+        val exporter = DeferredMediaExporter(taps.map { it.filePath })
+        val vm = PlaybackViewModel(
+            source = PlaybackSource.GALLERY,
+            savedTapRepository = savedRepo,
+            mediaExporter = exporter,
+            initialGalleryTaps = taps,
+            metadataReader = { _, _ -> null },
+            ioDispatcher = testDispatcher,
+        )
+        advanceUntilIdle()
+
+        vm.onExportTap()
+        advanceUntilIdle()
+        vm.onGalleryPageChanged(1)
+        advanceUntilIdle()
+        vm.onExportTap()
+        advanceUntilIdle()
+        assertEquals(setOf("/tmp/s1.mp4", "/tmp/s2.mp4"), exporter.started.toSet())
+
+        exporter.gates.values.forEach { it.complete(Unit) }
+        advanceUntilIdle()
+
+        assertEquals(setOf("/tmp/s1.mp4", "/tmp/s2.mp4"), exporter.completed.toSet())
+        assertEquals(ExportStatus.SAVED, vm.uiState.value.exportStatus)
+        vm.onGalleryPageChanged(0)
+        advanceUntilIdle()
+        assertEquals(ExportStatus.SAVED, vm.uiState.value.exportStatus)
+    }
+
+    @Test
+    fun `favorite completion only updates the card that started it`() = runTest(testDispatcher) {
+        val saveGate = CompletableDeferred<Unit>()
+        val savedRepo = FakeSavedTapRepository(saveGate = saveGate)
+        val repo = FakeMessageRepository(listOf(sampleTap("t2"), sampleTap("t1")))
+        val vm = PlaybackViewModel(
+            source = PlaybackSource.INBOX,
+            messageRepository = repo,
+            savedTapRepository = savedRepo,
+            fileExistsChecker = { true },
+            metadataReader = { _, _ -> null },
+            ioDispatcher = testDispatcher,
+        )
+        advanceUntilIdle()
+        vm.onToggleHeart()
+        advanceUntilIdle()
+        vm.onCardSwipedAway()
+        advanceUntilIdle()
+        assertEquals("t2", vm.uiState.value.activeCard?.id)
+
+        saveGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(savedRepo.savedPaths.contains("/tmp/t1.jpg"))
+        assertFalse(vm.uiState.value.isHearted)
+    }
+
+    @Test
+    fun `removal confirmation deletes its original card after gallery navigation`() = runTest(testDispatcher) {
+        val savedRepo = FakeSavedTapRepository()
+        val taps = listOf(
+            SavedTap("s1", "/tmp/s1.jpg", CaptureMediaType.PHOTO),
+            SavedTap("s2", "/tmp/s2.jpg", CaptureMediaType.PHOTO),
+        )
+        savedRepo.savedPaths.addAll(taps.map { it.filePath })
+        val vm = PlaybackViewModel(
+            source = PlaybackSource.GALLERY,
+            savedTapRepository = savedRepo,
+            initialGalleryTaps = taps,
+            metadataReader = { _, _ -> null },
+            ioDispatcher = testDispatcher,
+        )
+        advanceUntilIdle()
+
+        vm.onToggleHeart()
+        assertEquals("s1", vm.uiState.value.pendingAlert?.targetCardId)
+        vm.onGalleryPageChanged(1)
+        advanceUntilIdle()
+        vm.onConfirmRemoveFromGallery()
+        advanceUntilIdle()
+
+        assertFalse(savedRepo.savedPaths.contains("/tmp/s1.jpg"))
+        assertTrue(savedRepo.savedPaths.contains("/tmp/s2.jpg"))
+        assertEquals("s2", vm.uiState.value.activeCard?.id)
+    }
+
+    @Test
+    fun `gallery hydrates only its neighboring window and refreshes active weather`() = runTest(testDispatcher) {
+        val area = WeatherArea(37.8, -122.4)
+        val taps = (0 until 6).map { index ->
+            SavedTap("s$index", "/tmp/s$index.jpg", CaptureMediaType.PHOTO, senderName = "Placeholder $index")
+        }
+        val readIds = mutableListOf<String>()
+        val vm = PlaybackViewModel(
+            source = PlaybackSource.GALLERY,
+            savedTapRepository = FakeSavedTapRepository(),
+            weatherRepository = FakeWeatherRepository { _, _ ->
+                FlashWeather(18.0, "cloud.rain.fill", "Rain", isDaylight = true)
+            },
+            initialGalleryTaps = taps,
+            metadataReader = { file, _ ->
+                val id = file.nameWithoutExtension
+                readIds.add(id)
+                PlaybackMetadata(
+                    senderName = "Hydrated $id",
+                    weatherArea = area,
+                    capturedAtEpochMs = 1_797_085_413_000L,
+                )
+            },
+            ioDispatcher = testDispatcher,
+        )
+        advanceUntilIdle()
+
+        assertEquals(setOf("s0", "s1"), readIds.toSet())
+        vm.onGalleryPageChanged(2)
+        advanceUntilIdle()
+
+        assertEquals(setOf("s0", "s1", "s2", "s3"), readIds.toSet())
+        assertEquals("Hydrated s2", vm.uiState.value.activeCard?.metadata?.senderName)
+        assertEquals("Rain", vm.uiState.value.activeWeather?.conditionDescription)
+        assertEquals("Placeholder 4", vm.uiState.value.galleryCards[4].metadata.senderName)
+        assertEquals("Placeholder 5", vm.uiState.value.galleryCards[5].metadata.senderName)
+    }
+
+    @Test
+    fun `avatar name fallback is unique and missing local files use remote artwork`() {
+        val tap = sampleTap("t1").copy(
+            senderUid = null,
+            metadata = PlaybackMetadata(senderName = "Alex"),
+        )
+        val duplicateNames = listOf(
+            FlashUser("a", "Alex", avatarUrl = "https://img.test/a"),
+            FlashUser("b", "alex", avatarUrl = "https://img.test/b"),
+        )
+        val ambiguous = PlaybackViewModel.hydrateInboxTap(
+            tap = tap,
+            friends = duplicateNames,
+            localAvatarExists = { true },
+        ) { _, _ -> null }
+        assertNull(ambiguous.senderAvatarUrl)
+
+        val friend = FlashUser(
+            "a",
+            "Alex",
+            avatarUrl = "https://img.test/a",
+            localAvatarPath = "/avatars/a.jpg",
+        )
+        val remote = PlaybackViewModel.hydrateInboxTap(
+            tap = tap,
+            friends = listOf(friend),
+            localAvatarExists = { false },
+        ) { _, _ -> null }
+        assertEquals("https://img.test/a", remote.senderAvatarUrl)
+        val local = PlaybackViewModel.hydrateInboxTap(
+            tap = tap,
+            friends = listOf(friend),
+            localAvatarExists = { it == "/avatars/a.jpg" },
+        ) { _, _ -> null }
+        assertEquals("/avatars/a.jpg", local.senderAvatarUrl)
+    }
+
+    @Test
+    fun `map layout play services and settled camera limits are validated`() {
+        assertFalse(hasSufficientMapLayoutForBounds(0, 300, 72))
+        assertFalse(hasSufficientMapLayoutForBounds(144, 300, 72))
+        assertFalse(hasSufficientMapLayoutForBounds(300, 144, 72))
+        assertTrue(hasSufficientMapLayoutForBounds(145, 145, 72))
+        assertFalse(hasSufficientMapLayoutForBounds(300, 300, -1))
+        assertTrue(isGooglePlayServicesStatusUsable(ConnectionResult.SUCCESS))
+        assertFalse(isGooglePlayServicesStatusUsable(ConnectionResult.SERVICE_MISSING))
+        assertFalse(isGooglePlayServicesStatusUsable(ConnectionResult.SERVICE_DISABLED))
+
+        val limited = PlaybackMapControlState(is3dEnabled = true, preferredTiltDegrees = 60f)
+        assertEquals(limited, limited.reflectCameraLimit(observedZoom = 3f, actualPitchDegrees = 10f))
+        val settled = limited.reflectCameraLimit(
+            observedZoom = limited.zoom.googleZoom,
+            actualPitchDegrees = 30f,
+        )
+        assertEquals(30f, settled.maxAllowedTiltDegrees, 0.001f)
+        assertEquals(60f, settled.preferredTiltDegrees, 0.001f)
+    }
+
+    @Test
+    fun `loop gate requires active unpaused media and a resumed host`() {
+        assertTrue(shouldPlayLoop(isActive = true, isPaused = false, isHostResumed = true))
+        assertFalse(shouldPlayLoop(isActive = false, isPaused = false, isHostResumed = true))
+        assertFalse(shouldPlayLoop(isActive = true, isPaused = true, isHostResumed = true))
+        assertFalse(shouldPlayLoop(isActive = true, isPaused = false, isHostResumed = false))
+    }
+
+    @Test
+    fun `timeline uses nonzero track offsets and actual container duration`() {
+        val aligned = PlaybackTimelineAlignment.alignedTimeRange(
+            videoRange = PlaybackTimeRangeUs(100_000L, 1_000_000L),
+            audioRange = PlaybackTimeRangeUs(200_000L, 1_200_000L),
+            containerDurationUs = 950_000L,
+        )
+        assertEquals(PlaybackTimeRangeUs(200_000L, 750_000L), aligned)
+    }
+
+    @Test
+    fun `media export requires one confirmed published row`() {
+        assertFalse(MediaStoreExporter.isPublicationConfirmed(0))
+        assertFalse(MediaStoreExporter.isPublicationConfirmed(-1))
+        assertFalse(MediaStoreExporter.isPublicationConfirmed(2))
+        assertTrue(MediaStoreExporter.isPublicationConfirmed(1))
     }
 
     // -------------------------------------------------------------------------
@@ -913,6 +1236,38 @@ class PlaybackPhysicsAndFooterTest {
             capturedAtEpochMs = 1_797_085_413_000L,
         ),
     )
+
+    private class GatedDispatcher : CoroutineDispatcher() {
+        private val tasks = ArrayDeque<Runnable>()
+        var holdTasks: Boolean = false
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (holdTasks) tasks.addLast(block) else block.run()
+        }
+
+        fun runNext() {
+            check(tasks.isNotEmpty()) { "Expected a queued task" }
+            tasks.removeFirst().run()
+        }
+
+        fun releaseTasks() {
+            holdTasks = false
+            while (tasks.isNotEmpty()) tasks.removeFirst().run()
+        }
+    }
+
+    private class DeferredMediaExporter(paths: List<String>) : PlaybackMediaExporter {
+        val gates = paths.associateWith { CompletableDeferred<Unit>() }
+        val started = mutableListOf<String>()
+        val completed = mutableListOf<String>()
+
+        override suspend fun export(file: File, mediaType: CaptureMediaType): ExportResult {
+            started.add(file.path)
+            gates.getValue(file.path).await()
+            completed.add(file.path)
+            return ExportResult.Success("content://media/test/${file.name}")
+        }
+    }
 
     private class FakeMessageRepository(initial: List<InboxTap>) : MessageRepository {
         private val _inboxTaps = MutableStateFlow(initial)
@@ -939,10 +1294,14 @@ class PlaybackPhysicsAndFooterTest {
         override suspend fun flushUndownloadedMessages(manual: Boolean): Result<Int> = Result.success(0)
     }
 
-    private class FakeSavedTapRepository : SavedTapRepository {
+    private class FakeSavedTapRepository(
+        private val saveGate: CompletableDeferred<Unit>? = null,
+        private val removeGate: CompletableDeferred<Unit>? = null,
+    ) : SavedTapRepository {
         val savedPaths = linkedSetOf<String>()
 
         override suspend fun save(source: File): Result<File> {
+            saveGate?.await()
             savedPaths.add(source.path)
             return Result.success(source)
         }
@@ -950,6 +1309,7 @@ class PlaybackPhysicsAndFooterTest {
         override suspend fun contains(source: File): Boolean = savedPaths.contains(source.path)
 
         override suspend fun remove(source: File): Result<Unit> {
+            removeGate?.await()
             savedPaths.remove(source.path)
             return Result.success(Unit)
         }

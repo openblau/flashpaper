@@ -175,7 +175,7 @@ fun CameraGroupPagerGrid(
     onTapPhoto: (FlashGroup) -> Unit,
     onPrimeVideo: (touchDownMs: Long) -> Unit,
     onCancelPrime: () -> Unit,
-    onStartVideoRecording: (FlashGroup) -> Unit,
+    onStartVideoRecording: (FlashGroup) -> Boolean,
     onEndVideoRecording: () -> Unit,
     onVerticalDragZoom: (deltaYDp: Float) -> Unit,
     onCreateGroupClick: () -> Unit,
@@ -322,7 +322,7 @@ private fun GroupGridPage(
     onTapPhoto: (FlashGroup) -> Unit,
     onPrimeVideo: (touchDownMs: Long) -> Unit,
     onCancelPrime: () -> Unit,
-    onStartVideoRecording: (FlashGroup) -> Unit,
+    onStartVideoRecording: (FlashGroup) -> Boolean,
     onEndVideoRecording: () -> Unit,
     onVerticalDragZoom: (deltaYDp: Float) -> Unit,
 ) {
@@ -382,7 +382,7 @@ private fun GroupCaptureTile(
     onTapPhoto: () -> Unit,
     onPrimeVideo: (touchDownMs: Long) -> Unit,
     onCancelPrime: () -> Unit,
-    onStartVideoRecording: () -> Unit,
+    onStartVideoRecording: () -> Boolean,
     onEndVideoRecording: () -> Unit,
     onVerticalDragZoom: (deltaYDp: Float) -> Unit,
     modifier: Modifier = Modifier,
@@ -409,6 +409,7 @@ private fun GroupCaptureTile(
                 coroutineScope {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        if (down.isConsumed) return@awaitEachGesture
                         val pointerId = down.id
                         val touchSlop = viewConfiguration.touchSlop
 
@@ -418,13 +419,17 @@ private fun GroupCaptureTile(
                         var endedRecording = false
                         var movedVerticallyPastSlop = false
                         var cancelledByHorizontalSwipe = false
+                        var consumedByAnotherGesture = false
+                        var recordingStartRejected = false
                         var accumX = 0f
                         var accumY = 0f
 
                         val holdJob = launch {
                             delay(CameraTileGestureConfig.VIDEO_HOLD_THRESHOLD_MS)
-                            holdingVideo = true
-                            latestOnStartVideo()
+                            if (!consumedByAnotherGesture && !cancelledByHorizontalSwipe) {
+                                holdingVideo = latestOnStartVideo()
+                                recordingStartRejected = !holdingVideo
+                            }
                         }
 
                         try {
@@ -439,12 +444,21 @@ private fun GroupCaptureTile(
                                         latestOnEndVideo()
                                     } else {
                                         holdJob.cancel()
-                                        if (!cancelledByHorizontalSwipe && !movedVerticallyPastSlop && !change.isConsumed) {
+                                        if (!cancelledByHorizontalSwipe && !movedVerticallyPastSlop &&
+                                            !recordingStartRejected && !change.isConsumed
+                                        ) {
                                             latestOnTapPhoto()
                                         } else {
                                             latestOnCancelPrime()
                                         }
                                     }
+                                    break
+                                }
+
+                                if (change.isConsumed) {
+                                    consumedByAnotherGesture = true
+                                    holdJob.cancel()
+                                    latestOnCancelPrime()
                                     break
                                 }
 

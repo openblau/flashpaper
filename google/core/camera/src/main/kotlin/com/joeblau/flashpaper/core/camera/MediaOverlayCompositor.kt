@@ -19,6 +19,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.Presentation
 import androidx.media3.effect.StaticOverlaySettings
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
@@ -40,6 +41,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -63,6 +65,11 @@ data class UprightVideoLayout(
     val renderHeight: Int,
     val rotationDegrees: Int,
     val isPortrait9By16: Boolean,
+)
+
+data class VideoOutputSize(
+    val width: Int,
+    val height: Int,
 )
 
 /**
@@ -104,6 +111,28 @@ object VideoTrackLayout {
             renderHeight = renderH,
             rotationDegrees = normalizedRotation,
             isPortrait9By16 = isPortrait9x16,
+        )
+    }
+
+    fun computeCropMatchedSize(
+        canvasWidth: Float,
+        canvasHeight: Float,
+        sourceWidth: Int,
+        sourceHeight: Int,
+    ): VideoOutputSize {
+        if (sourceWidth <= 0 || sourceHeight <= 0) return VideoOutputSize(2, 2)
+        if (!canvasWidth.isFinite() || !canvasHeight.isFinite() || canvasWidth <= 0f || canvasHeight <= 0f) {
+            return VideoOutputSize(
+                width = max(2, (sourceWidth / 2) * 2),
+                height = max(2, (sourceHeight / 2) * 2),
+            )
+        }
+        val scale = min(sourceWidth.toFloat() / canvasWidth, sourceHeight.toFloat() / canvasHeight)
+        val fitW = canvasWidth * scale
+        val fitH = canvasHeight * scale
+        return VideoOutputSize(
+            width = max(2, (floor((fitW / 2f).toDouble()) * 2.0).toInt()),
+            height = max(2, (floor((fitH / 2f).toDouble()) * 2.0).toInt()),
         )
     }
 
@@ -439,7 +468,8 @@ object MediaOverlayCompositor {
      * Media3 `Transformer` + `OverlayEffect` + `BitmapOverlay`.
      *
      * An optional local soundtrack is mixed before sending. With no edits or soundtrack the
-     * captured video passes through without decoding or transcoding.
+     * captured video passes through without decoding or transcoding. When [cropToOverlay] is true,
+     * the video is center-cropped to [drawingBitmap]'s aspect before the overlay is applied.
      */
     @OptIn(UnstableApi::class)
     suspend fun compositeVideoFile(
@@ -451,6 +481,7 @@ object MediaOverlayCompositor {
         musicBadgeBitmap: Bitmap? = null,
         musicTrack: MusicTrack? = null,
         soundtrack: VideoSoundtrack? = null,
+        cropToOverlay: Boolean = false,
     ): Result<File> {
         val inputExists = withContext(Dispatchers.IO) { inputVideoFile.exists() }
         if (!inputExists) {
@@ -471,19 +502,34 @@ object MediaOverlayCompositor {
                 succeeded = fastPath.isSuccess
                 fastPath
             } else {
-                val (durationMs, overlay) = withContext(Dispatchers.IO) {
+                val (durationMs, overlay, outputSize) = withContext(Dispatchers.IO) {
                     val duration = if (soundtrack != null) movieDurationMs(inputVideoFile) else 0L
-                    if (!hasOverlay) return@withContext duration to null
+                    if (!hasOverlay) return@withContext Triple(duration, null, null)
                     val layout = inspectVideoLayout(inputVideoFile)
                     val width = layout.renderWidth.takeIf { it > 0 } ?: 1080
                     val height = layout.renderHeight.takeIf { it > 0 } ?: 1920
-                    duration to buildCombinedTransparentOverlay(
-                        canvasWidth = width,
-                        canvasHeight = height,
-                        drawingBitmap = drawingBitmap,
-                        textBitmap = textBitmap,
-                        musicBadgeBitmap = musicBadgeBitmap,
-                        musicTrack = musicTrack,
+                    // #104 (C0438): crop edited video to the editor aspect before the full-frame overlay.
+                    val targetSize = if (cropToOverlay && drawingBitmap != null) {
+                        VideoTrackLayout.computeCropMatchedSize(
+                            canvasWidth = drawingBitmap.width.toFloat(),
+                            canvasHeight = drawingBitmap.height.toFloat(),
+                            sourceWidth = width,
+                            sourceHeight = height,
+                        )
+                    } else {
+                        null
+                    }
+                    Triple(
+                        duration,
+                        buildCombinedTransparentOverlay(
+                            canvasWidth = targetSize?.width ?: width,
+                            canvasHeight = targetSize?.height ?: height,
+                            drawingBitmap = drawingBitmap,
+                            textBitmap = textBitmap,
+                            musicBadgeBitmap = musicBadgeBitmap,
+                            musicTrack = musicTrack,
+                        ),
+                        targetSize,
                     )
                 }
                 combinedOverlay = overlay
@@ -504,6 +550,7 @@ object MediaOverlayCompositor {
                         combinedOverlay = combinedOverlay,
                         soundtrack = soundtrack,
                         durationMs = durationMs,
+                        outputSize = outputSize,
                     )
                 }
                 val finalMovie = withContext(Dispatchers.IO) {
@@ -537,11 +584,22 @@ object MediaOverlayCompositor {
         soundtrack: VideoSoundtrack?,
         musicGains: FloatArray?,
         durationMs: Long,
+        outputSize: VideoOutputSize?,
     ): Result<File> {
         val soundtrackProgress = soundtrack?.let { SoundtrackProcessingTracker() }
+        val videoEffects = listOfNotNull(
+            outputSize?.let {
+                Presentation.createForWidthAndHeight(
+                    it.width,
+                    it.height,
+                    Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP,
+                )
+            },
+            combinedOverlay?.let { buildVideoOverlayEffect(it) },
+        )
         val effects = Effects(
             if (soundtrack != null) listOf(SoundtrackGain(floatArrayOf(MusicDucking.MICROPHONE_GAIN))) else emptyList(),
-            listOfNotNull(combinedOverlay?.let { buildVideoOverlayEffect(it) }),
+            videoEffects,
         )
         val editedMediaItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(inputVideoFile)))
             .setEffects(effects)

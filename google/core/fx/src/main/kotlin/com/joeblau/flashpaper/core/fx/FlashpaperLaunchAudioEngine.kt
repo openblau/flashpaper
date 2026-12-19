@@ -9,6 +9,8 @@ import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -205,6 +207,17 @@ object WavPcmMixer {
     private const val PCM16_DIVISOR: Float = 32_768f
     private const val PCM16_MAX_SCALE: Float = 32_767f
 
+    fun isSupportedSampleRate(sampleRate: Int): Boolean = sampleRate in 8_000..192_000
+
+    fun isValidCachedStereoLayout(sampleRate: Int, sampleCount: Int): Boolean =
+        isSupportedSampleRate(sampleRate) &&
+            sampleCount > 0 &&
+            sampleCount % 2 == 0 &&
+            sampleCount <= MAX_STEM_FRAMES * 4
+
+    fun playbackMarkerFrame(sampleCount: Int): Int =
+        if (sampleCount > 0 && sampleCount % 2 == 0) sampleCount / 2 else 0
+
     /**
      * Parses a RIFF/WAVE PCM16 byte array cleanly by walking sub-chunks (`fmt `, `data`, skipping
      * optional `LIST`/`JUNK`/`fact`/`bext` metadata chunks).
@@ -240,12 +253,16 @@ object WavPcmMixer {
             val chunkSize = buffer.getInt(offset + 4)
             require(chunkSize >= 0) { "Negative WAV chunk size for '$chunkId'" }
             val chunkDataStart = offset + 8
-            val available = (bytes.size - chunkDataStart).coerceAtLeast(0)
-            val boundedSize = min(chunkSize, available)
+            val chunkEnd = chunkDataStart.toLong() + chunkSize.toLong()
+            require(chunkEnd <= bytes.size.toLong()) {
+                "Truncated WAV chunk '$chunkId' (declared $chunkSize bytes)"
+            }
+            val next = chunkEnd + (chunkSize and 1).toLong()
+            require(next <= bytes.size.toLong()) { "Missing WAV padding after '$chunkId'" }
 
             when (chunkId) {
                 "fmt " -> {
-                    require(boundedSize >= 16) { "Truncated fmt chunk ($boundedSize bytes)" }
+                    require(chunkSize >= 16) { "Truncated fmt chunk ($chunkSize bytes)" }
                     audioFormat = buffer.getShort(chunkDataStart).toInt() and 0xFFFF
                     channels = buffer.getShort(chunkDataStart + 2).toInt() and 0xFFFF
                     sampleRate = buffer.getInt(chunkDataStart + 4)
@@ -253,15 +270,12 @@ object WavPcmMixer {
                 }
                 "data" -> {
                     dataOffset = chunkDataStart
-                    dataSize = boundedSize
+                    dataSize = chunkSize
                     break
                 }
             }
 
             // RIFF chunks are word-aligned (padded by 1 byte if chunkSize is odd).
-            val step = chunkSize + (chunkSize and 1)
-            val next = chunkDataStart.toLong() + step.toLong()
-            if (next > bytes.size.toLong()) break
             offset = next.toInt()
         }
 
@@ -270,8 +284,9 @@ object WavPcmMixer {
         require(channels == 1 || channels == 2) { "Unsupported WAV channel count $channels (expected 1 or 2)" }
         require(sampleRate > 0) { "Invalid WAV sample rate $sampleRate" }
         require(dataOffset >= 0 && dataSize >= 2 * channels) { "Missing or empty WAV data chunk" }
+        require(dataSize % (2 * channels) == 0) { "WAV data does not contain complete PCM frames" }
 
-        val sampleCount = (dataSize / 2) - ((dataSize / 2) % channels)
+        val sampleCount = dataSize / 2
         val samples = FloatArray(sampleCount)
         var bytePos = dataOffset
         for (i in 0 until sampleCount) {
@@ -297,7 +312,8 @@ object WavPcmMixer {
         channels: Int = 2,
     ): ByteArray {
         require(channels == 1 || channels == 2) { "Channels must be 1 or 2" }
-        require(sampleRate > 0) { "Sample rate must be positive" }
+        require(isSupportedSampleRate(sampleRate)) { "Unsupported sample rate $sampleRate" }
+        require(interleavedSamples.size % channels == 0) { "Samples must contain complete PCM frames" }
         val dataSize = interleavedSamples.size * 2
         val byteRate = sampleRate * channels * 2
         val blockAlign = channels * 2
@@ -335,7 +351,16 @@ object WavPcmMixer {
         wav.channels == 1 &&
             wav.sampleRate == SAMPLE_RATE &&
             wav.bitsPerSample == 16 &&
+            wav.samples.isNotEmpty() &&
             wav.frameCount > 0 &&
+            wav.frameCount < MAX_STEM_FRAMES
+
+    fun validatePlaybackWav(wav: WavData): Boolean =
+        (wav.channels == 1 || wav.channels == 2) &&
+            isSupportedSampleRate(wav.sampleRate) &&
+            wav.bitsPerSample == 16 &&
+            wav.samples.isNotEmpty() &&
+            wav.samples.size % wav.channels == 0 &&
             wav.frameCount < MAX_STEM_FRAMES
 
     /**
@@ -358,6 +383,9 @@ object WavPcmMixer {
         rolloffFactor: Float = ROLLOFF_FACTOR,
         sampleRate: Int = SAMPLE_RATE,
     ): SpatialProjection {
+        require(isSupportedSampleRate(sampleRate)) { "Unsupported sample rate $sampleRate" }
+        require(referenceDistance > 0f) { "Reference distance must be positive" }
+        require(rolloffFactor >= 0f) { "Rolloff factor must be non-negative" }
         val dist = sqrt(position.x * position.x + position.y * position.y + position.z * position.z)
         val safeDist = max(dist, 1e-4f)
         val clampedDist = max(safeDist, referenceDistance)
@@ -404,6 +432,7 @@ object WavPcmMixer {
      * shorts with optional master gain.
      */
     fun stereoWavToPcm16(wav: WavData, masterGain: Float = 1.0f): ShortArray {
+        require(validatePlaybackWav(wav)) { "Invalid PCM16 mono/stereo playback buffer" }
         if (wav.channels == 2) {
             return ShortArray(wav.samples.size) { i ->
                 floatToPcm16(wav.samples[i] * masterGain, softClip = false)
@@ -430,6 +459,7 @@ object WavPcmMixer {
         masterGain: Float = 1.0f,
         softClip: Boolean = false,
     ): ShortArray {
+        require(isSupportedSampleRate(sampleRate)) { "Unsupported sample rate $sampleRate" }
         if (outputFrames <= 0) return ShortArray(0)
         val left = FloatArray(outputFrames)
         val right = FloatArray(outputFrames)
@@ -574,6 +604,7 @@ object WavPcmMixer {
         masterGain: Float = 1.0f,
         includeSmallRoomReverb: Boolean = true,
     ): ShortArray {
+        require(isSupportedSampleRate(sampleRate)) { "Unsupported sample rate $sampleRate" }
         val maxStemFrames = stems.values.maxOfOrNull { it.size } ?: 0
         if (maxStemFrames <= 0) return ShortArray(0)
 
@@ -726,6 +757,151 @@ object WavPcmMixer {
     }
 }
 
+internal data class LaunchAudioSourceRevision(
+    val versionCode: Long,
+    val updatedAtMs: Long,
+)
+
+internal class CachedLaunchMix(
+    val pcm: ShortArray,
+    val sampleRate: Int,
+    val isSpatialMix: Boolean,
+    val sourceRevision: LaunchAudioSourceRevision,
+)
+
+internal object LaunchAudioCache {
+    private const val MAGIC: Int = 0x4650424D
+    private const val VERSION: Int = 2
+    private const val HEADER_BYTES: Int = 36
+
+    fun encode(mix: CachedLaunchMix): ByteArray {
+        require(WavPcmMixer.isValidCachedStereoLayout(mix.sampleRate, mix.pcm.size)) {
+            "Invalid cached stereo PCM layout"
+        }
+        return ByteBuffer.allocate(HEADER_BYTES + mix.pcm.size * 2)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .apply {
+                putInt(MAGIC)
+                putInt(VERSION)
+                putInt(mix.sampleRate)
+                putInt(if (mix.isSpatialMix) 1 else 0)
+                putInt(mix.pcm.size)
+                putLong(mix.sourceRevision.versionCode)
+                putLong(mix.sourceRevision.updatedAtMs)
+                asShortBuffer().put(mix.pcm)
+            }
+            .array()
+    }
+
+    fun decode(
+        bytes: ByteArray,
+        expectedSourceRevision: LaunchAudioSourceRevision,
+    ): CachedLaunchMix? = runCatching {
+        if (bytes.size < HEADER_BYTES) return null
+        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val magic = buffer.int
+        val version = buffer.int
+        val sampleRate = buffer.int
+        val flags = buffer.int
+        val sampleCount = buffer.int
+        val sourceRevision = LaunchAudioSourceRevision(buffer.long, buffer.long)
+        if (magic != MAGIC ||
+            version != VERSION ||
+            (flags != 0 && flags != 1) ||
+            sourceRevision != expectedSourceRevision ||
+            !WavPcmMixer.isValidCachedStereoLayout(sampleRate, sampleCount) ||
+            bytes.size.toLong() != HEADER_BYTES.toLong() + sampleCount.toLong() * 2L
+        ) {
+            return null
+        }
+        val pcm = ShortArray(sampleCount)
+        buffer.asShortBuffer().get(pcm)
+        CachedLaunchMix(
+            pcm = pcm,
+            sampleRate = sampleRate,
+            isSpatialMix = flags == 1,
+            sourceRevision = sourceRevision,
+        )
+    }.getOrNull()
+}
+
+internal interface LaunchAudioTrack {
+    val state: Int
+    val playState: Int
+
+    fun write(samples: ShortArray, offset: Int, size: Int): Int
+    fun setNotificationMarkerPosition(framePosition: Int): Int
+    fun setPlaybackPositionUpdateListener(listener: () -> Unit)
+    fun setVolume(gain: Float)
+    fun play()
+    fun pause()
+    fun flush()
+    fun stop()
+    fun release()
+}
+
+internal fun interface LaunchAudioTrackFactory {
+    fun create(sampleRate: Int, bufferSizeInBytes: Int): LaunchAudioTrack?
+}
+
+private class AndroidLaunchAudioTrack(
+    private val delegate: AudioTrack,
+) : LaunchAudioTrack {
+    override val state: Int
+        get() = delegate.state
+    override val playState: Int
+        get() = delegate.playState
+
+    override fun write(samples: ShortArray, offset: Int, size: Int): Int =
+        delegate.write(samples, offset, size)
+
+    override fun setNotificationMarkerPosition(framePosition: Int): Int =
+        delegate.setNotificationMarkerPosition(framePosition)
+
+    override fun setPlaybackPositionUpdateListener(listener: () -> Unit) {
+        delegate.setPlaybackPositionUpdateListener(
+            object : AudioTrack.OnPlaybackPositionUpdateListener {
+                override fun onMarkerReached(callbackTrack: AudioTrack?) {
+                    if (callbackTrack === delegate) listener()
+                }
+
+                override fun onPeriodicNotification(callbackTrack: AudioTrack?) = Unit
+            },
+        )
+    }
+
+    override fun setVolume(gain: Float) {
+        delegate.setVolume(gain)
+    }
+
+    override fun play() = delegate.play()
+    override fun pause() = delegate.pause()
+    override fun flush() = delegate.flush()
+    override fun stop() = delegate.stop()
+    override fun release() = delegate.release()
+}
+
+private object DefaultLaunchAudioTrackFactory : LaunchAudioTrackFactory {
+    override fun create(sampleRate: Int, bufferSizeInBytes: Int): LaunchAudioTrack? = runCatching {
+        val attributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val format = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRate)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+            .build()
+        val delegate = AudioTrack.Builder()
+            .setAudioAttributes(attributes)
+            .setAudioFormat(format)
+            .setBufferSizeInBytes(bufferSizeInBytes)
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .build()
+        AndroidLaunchAudioTrack(delegate)
+    }.getOrNull()
+}
+
 /**
  * Multi-stem 3D spatial launch burn audio engine matching `FlashpaperLaunchSound` +
  * `FlashpaperSpatialBurn` in Apple Flashpaper:
@@ -744,6 +920,7 @@ object WavPcmMixer {
 class FlashpaperLaunchAudioEngine internal constructor(
     private val context: Context?,
     private val audioExecutor: Executor,
+    private val trackFactory: LaunchAudioTrackFactory = DefaultLaunchAudioTrackFactory,
 ) {
     constructor(context: Context? = null) : this(
         context = context,
@@ -751,11 +928,14 @@ class FlashpaperLaunchAudioEngine internal constructor(
     )
 
     private val lock = Any()
+    private val prepareMutex = Mutex()
     private var preparedPcm: ShortArray? = null
     private var preparedSampleRate: Int = WavPcmMixer.SAMPLE_RATE
-    private var audioTrack: AudioTrack? = null
+    private var audioTrack: LaunchAudioTrack? = null
     private var usingSpatialMix: Boolean = false
     private var started: Boolean = false
+    @Volatile
+    private var paused: Boolean = false
     @Volatile
     private var finished: Boolean = false
 
@@ -769,6 +949,12 @@ class FlashpaperLaunchAudioEngine internal constructor(
     val isUsingSpatialMix: Boolean
         get() = usingSpatialMix
 
+    val isPaused: Boolean
+        get() = paused
+
+    internal val preparedTrackForTesting: LaunchAudioTrack?
+        get() = synchronized(lock) { audioTrack }
+
     val isDeviceSpatializerEnabled: Boolean
         get() {
             val ctx = context ?: return false
@@ -780,7 +966,18 @@ class FlashpaperLaunchAudioEngine internal constructor(
         }
 
     init {
-        currentRef.set(this)
+        claimCurrent()
+    }
+
+    private fun claimCurrent() {
+        while (true) {
+            val previous = currentRef.get()
+            if (previous === this) return
+            if (currentRef.compareAndSet(previous, this)) {
+                previous?.finish()
+                return
+            }
+        }
     }
 
     /**
@@ -788,43 +985,55 @@ class FlashpaperLaunchAudioEngine internal constructor(
      * and pre-builds + pre-writes the `MODE_STATIC` [AudioTrack] so [start] on frame 0 is instant.
      */
     suspend fun prepare() {
-        val ctx = context ?: return
-        val shouldProceed = withContext(Dispatchers.IO) {
-            !finished && currentRef.get() === this@FlashpaperLaunchAudioEngine && canPlayRespectingEtiquette()
-        }
-        if (!shouldProceed) return
-
-        val mix = loadOrBuildCachedMix(ctx) ?: return
-        currentCoroutineContext().ensureActive()
-        if (finished || currentRef.get() !== this@FlashpaperLaunchAudioEngine) return
-
-        // Pre-build MODE_STATIC AudioTrack and write PCM off the main thread so frame 0 only calls play().
-        val prebuiltTrack = withContext(Dispatchers.IO) {
-            if (finished || currentRef.get() !== this@FlashpaperLaunchAudioEngine) return@withContext null
-            buildAndWriteStaticTrack(mix.pcm, mix.sampleRate)
-        }
-
-        var trackToDiscard: AudioTrack? = null
-        synchronized(lock) {
-            if (finished || currentRef.get() !== this@FlashpaperLaunchAudioEngine) {
-                trackToDiscard = prebuiltTrack
-            } else {
-                preparedPcm = mix.pcm
-                preparedSampleRate = mix.sampleRate
-                usingSpatialMix = mix.isSpatialMix
-                audioTrack = prebuiltTrack
+        prepareMutex.withLock {
+            val ctx = context ?: return@withLock
+            val shouldPrepare = synchronized(lock) {
+                !finished && !started && audioTrack == null &&
+                    currentRef.get() === this@FlashpaperLaunchAudioEngine
             }
-        }
-        if (trackToDiscard != null) {
-            audioExecutor.execute { runCatching { trackToDiscard.release() } }
+            if (!shouldPrepare) return@withLock
+            val shouldProceed = withContext(Dispatchers.IO) {
+                !finished && currentRef.get() === this@FlashpaperLaunchAudioEngine &&
+                    canPlayRespectingEtiquette()
+            }
+            if (!shouldProceed) return@withLock
+
+            val mix = loadOrBuildCachedMix(ctx) ?: return@withLock
+            currentCoroutineContext().ensureActive()
+            if (finished || currentRef.get() !== this@FlashpaperLaunchAudioEngine) return@withLock
+
+            // Pre-build MODE_STATIC AudioTrack and write PCM off the main thread so frame 0 only calls play().
+            val prebuiltTrack = withContext(Dispatchers.IO) {
+                if (finished || currentRef.get() !== this@FlashpaperLaunchAudioEngine) {
+                    return@withContext null
+                }
+                buildAndWriteStaticTrack(mix.pcm, mix.sampleRate)
+            }
+
+            var trackToDiscard: LaunchAudioTrack? = null
+            synchronized(lock) {
+                if (finished || started || currentRef.get() !== this@FlashpaperLaunchAudioEngine) {
+                    trackToDiscard = prebuiltTrack
+                } else {
+                    trackToDiscard = audioTrack
+                    preparedPcm = mix.pcm
+                    preparedSampleRate = mix.sampleRate
+                    usingSpatialMix = mix.isSpatialMix
+                    audioTrack = prebuiltTrack
+                }
+            }
+            if (trackToDiscard != null) {
+                audioExecutor.execute { runCatching { trackToDiscard.release() } }
+            }
         }
     }
 
-    private suspend fun loadOrBuildCachedMix(ctx: Context): CachedMix? {
-        cachedMix?.let { return it }
+    private suspend fun loadOrBuildCachedMix(ctx: Context): CachedLaunchMix? {
+        val sourceRevision = launchAudioSourceRevision(ctx)
+        cachedMix?.takeIf { it.sourceRevision == sourceRevision }?.let { return it }
 
         // Check version-stamped disk cache on Dispatchers.IO before touching APK assets or DSP.
-        val diskHit = withContext(Dispatchers.IO) { readDiskCache(ctx) }
+        val diskHit = withContext(Dispatchers.IO) { readDiskCache(ctx, sourceRevision) }
         if (diskHit != null) {
             cachedMix = diskHit
             return diskHit
@@ -857,7 +1066,7 @@ class FlashpaperLaunchAudioEngine internal constructor(
                         WavPcmMixer.parseWav(stream.readBytes())
                     }
                 }.getOrNull()
-                if (fallbackWav != null) {
+                if (fallbackWav != null && WavPcmMixer.validatePlaybackWav(fallbackWav)) {
                     LoadedAssetBundle(stems = null, fallbackWav = fallbackWav)
                 } else {
                     null
@@ -878,17 +1087,19 @@ class FlashpaperLaunchAudioEngine internal constructor(
                     masterGain = 1.0f,
                     includeSmallRoomReverb = true,
                 )
-                CachedMix(
+                CachedLaunchMix(
                     pcm = mixed,
                     sampleRate = WavPcmMixer.SAMPLE_RATE,
                     isSpatialMix = true,
+                    sourceRevision = sourceRevision,
                 )
             } else {
                 val fallback = rawAssets.fallbackWav ?: return@withContext null
-                CachedMix(
+                CachedLaunchMix(
                     pcm = WavPcmMixer.stereoWavToPcm16(fallback, masterGain = 1.0f),
                     sampleRate = fallback.sampleRate,
                     isSpatialMix = false,
+                    sourceRevision = sourceRevision,
                 )
             }
         } ?: return null
@@ -900,38 +1111,48 @@ class FlashpaperLaunchAudioEngine internal constructor(
         return builtMix
     }
 
-    private fun buildAndWriteStaticTrack(samples: ShortArray, sampleRate: Int): AudioTrack? {
-        if (samples.isEmpty()) return null
-        val byteCount = samples.size * 2
-        val track = runCatching {
-            val attributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
-            val format = AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(sampleRate)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                .build()
-            AudioTrack.Builder()
-                .setAudioAttributes(attributes)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(byteCount)
-                .setTransferMode(AudioTrack.MODE_STATIC)
-                .build()
-        }.getOrNull() ?: return null
-
+    private fun buildAndWriteStaticTrack(samples: ShortArray, sampleRate: Int): LaunchAudioTrack? {
+        if (!WavPcmMixer.isValidCachedStereoLayout(sampleRate, samples.size)) return null
+        val track = trackFactory.create(sampleRate, samples.size * 2) ?: return null
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             runCatching { track.release() }
             return null
         }
 
-        val written = runCatching { track.write(samples, 0, samples.size) }.getOrDefault(-1)
-        if (written <= 0) {
+        var offset = 0
+        while (offset < samples.size) {
+            val written = runCatching {
+                track.write(samples, offset, samples.size - offset)
+            }.getOrDefault(-1)
+            if (written <= 0) {
+                runCatching { track.release() }
+                return null
+            }
+            offset += written
+        }
+
+        val markerResult = runCatching {
+            track.setNotificationMarkerPosition(WavPcmMixer.playbackMarkerFrame(samples.size))
+        }.getOrDefault(AudioTrack.ERROR)
+        if (markerResult != AudioTrack.SUCCESS) {
+            runCatching { track.release() }
+            return null
+        }
+        val listenerInstalled = runCatching {
+            track.setPlaybackPositionUpdateListener { onPlaybackDrained(track) }
+        }.isSuccess
+        if (!listenerInstalled) {
             runCatching { track.release() }
             return null
         }
         return track
+    }
+
+    private fun onPlaybackDrained(track: LaunchAudioTrack) {
+        val ownsTrack = synchronized(lock) {
+            !finished && started && audioTrack === track
+        }
+        if (ownsTrack) finish()
     }
 
     /**
@@ -939,7 +1160,7 @@ class FlashpaperLaunchAudioEngine internal constructor(
      * system audio focus and without blocking the main thread on frame 0.
      */
     fun start() {
-        var prebuiltTrack: AudioTrack? = null
+        var prebuiltTrack: LaunchAudioTrack? = null
         var fallbackPcm: ShortArray? = null
         var sampleRate = WavPcmMixer.SAMPLE_RATE
         var shouldFinish = false
@@ -960,9 +1181,48 @@ class FlashpaperLaunchAudioEngine internal constructor(
             finish()
             return
         }
+        enqueuePlay(prebuiltTrack, fallbackPcm, sampleRate)
+    }
 
+    fun pause() {
+        val track = synchronized(lock) {
+            if (finished || paused) return
+            paused = true
+            audioTrack
+        }
+        if (track != null) {
+            audioExecutor.execute {
+                if (paused) {
+                    runCatching {
+                        if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
+                    }
+                }
+            }
+        }
+    }
+
+    fun resume() {
+        var track: LaunchAudioTrack? = null
+        var samples: ShortArray? = null
+        var sampleRate = WavPcmMixer.SAMPLE_RATE
+        val shouldPlay = synchronized(lock) {
+            if (finished || !paused) return
+            paused = false
+            if (started) {
+                track = audioTrack
+                samples = preparedPcm
+                sampleRate = preparedSampleRate
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldPlay) enqueuePlay(track, samples, sampleRate)
+    }
+
+    private fun enqueuePlay(prebuiltTrack: LaunchAudioTrack?, fallbackPcm: ShortArray?, sampleRate: Int) {
         audioExecutor.execute {
-            if (finished) return@execute
+            if (finished || paused) return@execute
             if (!canPlayRespectingEtiquette()) {
                 finish()
                 return@execute
@@ -987,7 +1247,7 @@ class FlashpaperLaunchAudioEngine internal constructor(
             }
 
             runCatching {
-                if (!finished) {
+                if (!finished && !paused) {
                     track.setVolume(1.0f)
                     track.play()
                 }
@@ -1006,7 +1266,7 @@ class FlashpaperLaunchAudioEngine internal constructor(
      *   invokes [finish] once `timeUntilInteractionSec <= 0`.
      */
     fun update(timeUntilInteractionSec: Float) {
-        if (finished || onFinish == null) return
+        if (finished || paused || onFinish == null) return
         if (timeUntilInteractionSec <= 0f) {
             finish()
             return
@@ -1030,7 +1290,7 @@ class FlashpaperLaunchAudioEngine internal constructor(
      * Strictly idempotent.
      */
     fun finish() {
-        val trackToRelease: AudioTrack?
+        val trackToRelease: LaunchAudioTrack?
         val callback: (() -> Unit)?
         synchronized(lock) {
             if (finished) return
@@ -1073,22 +1333,13 @@ class FlashpaperLaunchAudioEngine internal constructor(
         val fallbackWav: WavData?,
     )
 
-    private class CachedMix(
-        val pcm: ShortArray,
-        val sampleRate: Int,
-        val isSpatialMix: Boolean,
-    )
-
     companion object {
-        private const val CACHE_FILE_NAME: String = "flashpaper_launch_burn_mix_v1.pcm"
-        private const val CACHE_MAGIC: Int = 0x4650424D // "FPBM"
-        private const val CACHE_VERSION: Int = 1
-        private const val CACHE_HEADER_BYTES: Int = 20
+        private const val CACHE_FILE_NAME: String = "flashpaper_launch_burn_mix_v2.pcm"
 
         private val currentRef = AtomicReference<FlashpaperLaunchAudioEngine?>(null)
 
         @Volatile
-        private var cachedMix: CachedMix? = null
+        private var cachedMix: CachedLaunchMix? = null
 
         private val defaultAudioExecutor: Executor by lazy {
             Executors.newSingleThreadExecutor { runnable ->
@@ -1113,50 +1364,34 @@ class FlashpaperLaunchAudioEngine internal constructor(
             cachedMix = null
         }
 
-        private fun readDiskCache(context: Context): CachedMix? = runCatching {
-            val cacheDir = context.cacheDir ?: return null
-            val file = File(cacheDir, CACHE_FILE_NAME)
-            if (!file.isFile) return null
-            val bytes = file.readBytes()
-            if (bytes.size < CACHE_HEADER_BYTES) return null
-            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-            val magic = buf.int
-            val version = buf.int
-            val sampleRate = buf.int
-            val flags = buf.int
-            val sampleCount = buf.int
-            if (magic != CACHE_MAGIC ||
-                version != CACHE_VERSION ||
-                sampleRate !in 8_000..192_000 ||
-                sampleCount <= 0 ||
-                sampleCount > WavPcmMixer.MAX_STEM_FRAMES * 4 ||
-                bytes.size != CACHE_HEADER_BYTES + sampleCount * 2
-            ) {
-                return null
+        private fun launchAudioSourceRevision(context: Context): LaunchAudioSourceRevision = runCatching {
+            val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+            val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                packageInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                packageInfo.versionCode.toLong()
             }
-            val pcm = ShortArray(sampleCount)
-            buf.asShortBuffer().get(pcm)
-            CachedMix(
-                pcm = pcm,
-                sampleRate = sampleRate,
-                isSpatialMix = (flags and 1) != 0,
+            LaunchAudioSourceRevision(
+                versionCode = versionCode,
+                updatedAtMs = packageInfo.lastUpdateTime,
             )
+        }.getOrDefault(LaunchAudioSourceRevision(versionCode = 0L, updatedAtMs = 0L))
+
+        private fun readDiskCache(
+            context: Context,
+            sourceRevision: LaunchAudioSourceRevision,
+        ): CachedLaunchMix? = runCatching {
+            val file = File(context.cacheDir, CACHE_FILE_NAME)
+            if (!file.isFile) return null
+            LaunchAudioCache.decode(file.readBytes(), sourceRevision)
         }.getOrNull()
 
-        private fun writeDiskCache(context: Context, mix: CachedMix) {
+        private fun writeDiskCache(context: Context, mix: CachedLaunchMix) {
             runCatching {
-                val cacheDir = context.cacheDir ?: return
-                val target = File(cacheDir, CACHE_FILE_NAME)
-                val temp = File(cacheDir, "$CACHE_FILE_NAME.tmp")
-                val buf = ByteBuffer.allocate(CACHE_HEADER_BYTES + mix.pcm.size * 2)
-                    .order(ByteOrder.LITTLE_ENDIAN)
-                buf.putInt(CACHE_MAGIC)
-                buf.putInt(CACHE_VERSION)
-                buf.putInt(mix.sampleRate)
-                buf.putInt(if (mix.isSpatialMix) 1 else 0)
-                buf.putInt(mix.pcm.size)
-                buf.asShortBuffer().put(mix.pcm)
-                temp.writeBytes(buf.array())
+                val target = File(context.cacheDir, CACHE_FILE_NAME)
+                val temp = File(context.cacheDir, "$CACHE_FILE_NAME.tmp")
+                temp.writeBytes(LaunchAudioCache.encode(mix))
                 if (!temp.renameTo(target)) {
                     temp.copyTo(target, overwrite = true)
                     temp.delete()

@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
@@ -17,10 +18,15 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.feature.camera.CameraGroupPagerGrid
+import com.joeblau.flashpaper.feature.camera.CaptureFlightEvent
+import com.joeblau.flashpaper.feature.camera.CaptureFlightOverlay
 import com.joeblau.flashpaper.feature.camera.FlightRect
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -49,7 +55,7 @@ class CameraGroupGridTest {
                 onTapPhoto = { taps += it.id },
                 onPrimeVideo = {},
                 onCancelPrime = {},
-                onStartVideoRecording = {},
+                onStartVideoRecording = { true },
                 onEndVideoRecording = {},
                 onVerticalDragZoom = {},
                 onCreateGroupClick = { error("A placeholder cannot open the group editor") },
@@ -113,5 +119,147 @@ class CameraGroupGridTest {
         compose.onNodeWithContentDescription("Page 1 of 2").assertIsDisplayed()
         compose.onNodeWithContentDescription("Page 2 of 2").assertIsDisplayed()
         assertEquals(loadingBounds, grid.fetchSemanticsNode().boundsInRoot)
+    }
+
+    @Test
+    fun rejectedSecondHoldCannotZoomOrBecomePhoto() {
+        val groups = List(2) { FlashGroup("id$it", "Group $it", "owner", isOwned = true) }
+        val bounds = mutableMapOf<String, FlightRect>()
+        val recording = mutableStateOf(false)
+        val recordingGroupId = mutableStateOf<String?>(null)
+        val starts = mutableListOf<String>()
+        val taps = mutableListOf<String>()
+        val zooms = mutableListOf<Float>()
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CameraGroupPagerGrid(
+                pages = listOf(groups),
+                currentPage = 0,
+                isRecording = recording.value,
+                recordingGroupId = recordingGroupId.value,
+                currentUserUid = "owner",
+                reduceMotion = true,
+                onPageSelected = {},
+                onPagerDragStarted = {},
+                onTileBoundsChanged = { id, rect -> bounds[id] = rect },
+                onTapPhoto = { taps += it.id },
+                onPrimeVideo = {},
+                onCancelPrime = {},
+                onStartVideoRecording = { group ->
+                    if (starts.isEmpty()) {
+                        starts += group.id
+                        recording.value = true
+                        recordingGroupId.value = group.id
+                        true
+                    } else {
+                        false
+                    }
+                },
+                onEndVideoRecording = {},
+                onVerticalDragZoom = { zooms += it },
+                onCreateGroupClick = {},
+                modifier = Modifier.width(320.dp).testTag("grid"),
+            )
+        }
+        val first = compose.runOnIdle { bounds.getValue("id0").let { Offset(it.centerX, it.centerY) } }
+        val second = compose.runOnIdle { bounds.getValue("id1").let { Offset(it.centerX, it.centerY) } }
+        compose.onNodeWithTag("grid").performTouchInput {
+            down(0, first)
+            down(1, second)
+        }
+        compose.mainClock.advanceTimeBy(400)
+        compose.onNodeWithTag("grid").performTouchInput {
+            moveBy(1, Offset(0f, -48f))
+            up(0)
+            up(1)
+        }
+
+        compose.runOnIdle {
+            assertEquals(listOf("id0"), starts)
+            assertTrue(zooms.isEmpty())
+            assertTrue(taps.isEmpty())
+        }
+    }
+
+    @Test
+    fun consumedPagerGestureDoesNotStartDeferredRecording() {
+        val groups = List(9) { FlashGroup("id$it", "Group $it", "owner", isOwned = true) }
+        val bounds = mutableMapOf<String, FlightRect>()
+        val starts = mutableListOf<String>()
+        val taps = mutableListOf<String>()
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CameraGroupPagerGrid(
+                pages = listOf(groups.take(8), groups.drop(8)),
+                currentPage = 0,
+                isRecording = false,
+                recordingGroupId = null,
+                currentUserUid = "owner",
+                reduceMotion = true,
+                onPageSelected = {},
+                onPagerDragStarted = {},
+                onTileBoundsChanged = { id, rect -> bounds[id] = rect },
+                onTapPhoto = { taps += it.id },
+                onPrimeVideo = {},
+                onCancelPrime = {},
+                onStartVideoRecording = { starts += it.id; true },
+                onEndVideoRecording = {},
+                onVerticalDragZoom = {},
+                onCreateGroupClick = {},
+                modifier = Modifier.width(320.dp).testTag("grid"),
+            )
+        }
+        val first = compose.runOnIdle { bounds.getValue("id0").let { Offset(it.centerX, it.centerY) } }
+        compose.onNodeWithTag("grid").performTouchInput {
+            down(0, first)
+            moveBy(0, Offset(-120f, 0f))
+        }
+        compose.mainClock.advanceTimeBy(400)
+        compose.onNodeWithTag("grid").performTouchInput { up(0) }
+
+        compose.runOnIdle {
+            assertTrue(starts.isEmpty())
+            assertTrue(taps.isEmpty())
+        }
+    }
+
+    @Test
+    fun interruptedFlightRetainsBitmapsUntilTargetLossCompletesAndOverlayLeaves() {
+        val thumbnail = Bitmap.createBitmap(8, 12, Bitmap.Config.ARGB_8888)
+        val watermark = Bitmap.createBitmap(8, 12, Bitmap.Config.ARGB_8888)
+        val event = CaptureFlightEvent(
+            sendId = "flight",
+            recipientGroupId = "group",
+            thumbnailBitmap = thumbnail,
+            watermarkBitmap = watermark,
+            mediaType = CaptureMediaType.PHOTO,
+        )
+        val currentEvent = mutableStateOf<CaptureFlightEvent?>(event)
+        val target = mutableStateOf<FlightRect?>(FlightRect(200f, 500f, 100f, 100f))
+        val finished = mutableListOf<String>()
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            CaptureFlightOverlay(
+                event = currentEvent.value,
+                previewRect = FlightRect(0f, 0f, 200f, 400f),
+                targetRect = target.value,
+                reduceMotion = false,
+                onFlightFinished = { finished += it },
+            )
+        }
+
+        compose.mainClock.advanceTimeBy(100)
+        assertFalse(thumbnail.isRecycled)
+        assertFalse(watermark.isRecycled)
+        assertTrue(finished.isEmpty())
+        compose.runOnIdle { target.value = null }
+        compose.mainClock.advanceTimeBy(1)
+        compose.waitForIdle()
+        assertEquals(listOf("flight"), finished)
+        compose.runOnIdle { currentEvent.value = null }
+        compose.mainClock.advanceTimeBy(1)
+        compose.waitForIdle()
+        assertTrue(thumbnail.isRecycled)
+        assertTrue(watermark.isRecycled)
     }
 }

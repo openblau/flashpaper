@@ -306,6 +306,11 @@ class AndroidLocationGeocoder(
     }
 }
 
+data class LocationReading(
+    val fix: LocationFix,
+    val placeName: String?,
+)
+
 /**
  * Capture-time location & reverse-geocoding sensor with exact Apple 5-minute refresh
  * (`WEATHER_LOCATION_REFRESH_MS = 300s`) and 15-minute expiry (`WEATHER_LOCATION_MAX_AGE_MS = 900s`)
@@ -321,13 +326,21 @@ class LocationSensor(
         geocoder = AndroidLocationGeocoder(context.applicationContext),
     )
 
+    private data class Cache(
+        val reading: LocationReading? = null,
+        val geocodedFix: LocationFix? = null,
+    )
+
+    private val lock = Any()
+    private var cache = Cache()
+    private var latestRequestId = 0L
+    private var newestCommittedRequestId = 0L
+
     private val _lastKnownLocation = MutableStateFlow<LocationFix?>(null)
     val lastKnownLocation: StateFlow<LocationFix?> = _lastKnownLocation.asStateFlow()
 
     private val _lastKnownPlaceName = MutableStateFlow<String?>(null)
     val lastKnownPlaceName: StateFlow<String?> = _lastKnownPlaceName.asStateFlow()
-
-    private var lastGeocodedFix: LocationFix? = null
 
     val hasLocationPermission: Boolean
         get() = backend.hasLocationPermission()
@@ -335,107 +348,142 @@ class LocationSensor(
     val hasFineLocationPermission: Boolean
         get() = backend.hasFineLocationPermission()
 
+    fun onPermissionStateChanged(): Boolean {
+        val granted = backend.hasLocationPermission()
+        if (!granted) clear()
+        return granted
+    }
+
+    fun currentLocation(): LocationReading? {
+        if (!onPermissionStateChanged()) return null
+        return synchronized(lock) {
+            cache.reading?.takeIf { it.fix.isValidCoordinates && it.fix.hasValidAccuracy }
+        }
+    }
+
     /**
      * Returns `true` when there is no valid cached location fix or the cached fix is
-     * at least 5 minutes (`300_000 ms`) old/skewed from [nowEpochMs], matching
-     * Apple `GroupSensorControls.swift:124` (`abs(fix.timestamp.timeIntervalSinceNow) < 300`).
+     * at least 5 minutes (`300_000 ms`) old/skewed from [nowEpochMs].
      */
     fun isWeatherLocationStale(nowEpochMs: Long = clockMs()): Boolean {
-        val fix = _lastKnownLocation.value ?: return true
-        if (!fix.isValidCoordinates || !fix.hasValidAccuracy) return true
+        val fix = currentLocation()?.fix ?: return true
         return fix.ageMs(nowEpochMs) >= Constants.WEATHER_LOCATION_REFRESH_MS
     }
 
-    /**
-     * Refreshes location ONLY when permission is granted and the cached fix is missing or
-     * at least 5 minutes (`300s`) old. Returns `true` if a fresh fix was fetched and stored.
-     */
+    /** Refreshes a missing or stale weather fix when location access is granted. */
     suspend fun refreshWeatherLocationIfStale(nowEpochMs: Long = clockMs()): Boolean {
-        if (!backend.hasLocationPermission()) return false
+        if (!onPermissionStateChanged()) return false
         if (!isWeatherLocationStale(nowEpochMs)) return false
+        val requestId = nextRequestId()
         val fresh = backend.getCurrentLocation(highAccuracy = false) ?: return false
-        return acceptLocationFix(fresh, reverseGeocode = true)
+        return acceptLocationFix(fresh, reverseGeocode = true, requestId = requestId)
     }
 
-    /**
-     * Explicitly requests an updated location fix (e.g., on camera launch or enabling Map Location).
-     */
+    /** Explicitly requests an updated location fix for camera entry or Map Location. */
     suspend fun refreshCurrentLocation(highAccuracy: Boolean = true): LocationFix? {
-        if (!backend.hasLocationPermission()) return null
+        if (!onPermissionStateChanged()) return null
+        val requestId = nextRequestId()
         val fresh = backend.getCurrentLocation(highAccuracy = highAccuracy) ?: return null
-        return if (acceptLocationFix(fresh, reverseGeocode = true)) fresh else null
+        return if (acceptLocationFix(fresh, reverseGeocode = true, requestId = requestId)) fresh else null
     }
 
-    /**
-     * Hydrates the cache from Play Services' passive last-known location without spinning up GPS.
-     */
+    /** Hydrates the cache from Play Services' passive last-known location without spinning up GPS. */
     suspend fun hydrateLastKnownLocation(): LocationFix? {
-        if (!backend.hasLocationPermission()) return null
+        if (!onPermissionStateChanged()) return null
+        val requestId = nextRequestId()
         val cached = backend.getLastKnownLocation() ?: return null
-        val existing = _lastKnownLocation.value
-        if (existing != null && cached.timestampEpochMs <= existing.timestampEpochMs) {
-            return existing
-        }
-        return if (acceptLocationFix(cached, reverseGeocode = true)) cached else null
+        val existing = currentLocation()?.fix
+        if (existing != null && cached.timestampEpochMs <= existing.timestampEpochMs) return existing
+        return if (acceptLocationFix(cached, reverseGeocode = true, requestId = requestId)) cached else null
     }
 
-    /**
-     * Resolves a coarse ~11 km [WeatherArea] from [lastKnownLocation], rejecting fixes when
-     * permission is missing, coordinates/accuracy are invalid, or age exceeds 15 minutes (`900s`).
-     */
-    fun resolveWeatherArea(nowEpochMs: Long = clockMs()): WeatherArea? {
-        if (!backend.hasLocationPermission()) return null
-        val fix = _lastKnownLocation.value ?: return null
-        return fix.toWeatherArea(nowEpochMs)
-    }
+    /** Resolves a coarse weather area only from a valid, permitted, non-expired fix. */
+    fun resolveWeatherArea(nowEpochMs: Long = clockMs()): WeatherArea? =
+        currentLocation()?.fix?.toWeatherArea(nowEpochMs)
 
-    /**
-     * Resolves an Apple 1:1 `v1/<row>/<col>` [WeatherGridCell] enforcing the same 15-minute ceiling.
-     */
-    fun resolveWeatherGridCell(nowEpochMs: Long = clockMs()): WeatherGridCell? {
-        if (!backend.hasLocationPermission()) return null
-        val fix = _lastKnownLocation.value ?: return null
-        return fix.toWeatherGridCell(nowEpochMs)
-    }
+    /** Resolves a weather grid cell with the same permission and freshness checks. */
+    fun resolveWeatherGridCell(nowEpochMs: Long = clockMs()): WeatherGridCell? =
+        currentLocation()?.fix?.toWeatherGridCell(nowEpochMs)
 
-    /** Seeds a known location fix (e.g., from persisted cache or unit tests). */
+    /** Seeds a known location fix and its own place name, replacing any previous pairing. */
     fun seedLocation(fix: LocationFix, placeName: String? = null) {
         if (!fix.isValidCoordinates || !fix.hasValidAccuracy) return
-        _lastKnownLocation.value = fix
-        if (placeName != null) {
-            _lastKnownPlaceName.value = placeName.trim().takeIf { it.isNotEmpty() }
-            lastGeocodedFix = fix
+        val cleanPlace = placeName?.trim()?.takeIf { it.isNotEmpty() }
+        synchronized(lock) {
+            latestRequestId++
+            newestCommittedRequestId = latestRequestId
+            commitLocked(LocationReading(fix, cleanPlace), geocodedFix = fix.takeIf { cleanPlace != null })
         }
     }
 
-    /** Clears all cached location and place-name state (e.g., on permission revocation or sign-out). */
+    /** Clears cached coordinates and place names and invalidates in-flight reads. */
     fun clear() {
-        _lastKnownLocation.value = null
-        _lastKnownPlaceName.value = null
-        lastGeocodedFix = null
+        synchronized(lock) {
+            latestRequestId++
+            newestCommittedRequestId = latestRequestId
+            cache = Cache()
+            _lastKnownLocation.value = null
+            _lastKnownPlaceName.value = null
+        }
+    }
+
+    private fun nextRequestId(): Long = synchronized(lock) {
+        latestRequestId++
+        latestRequestId
     }
 
     private suspend fun acceptLocationFix(
         fix: LocationFix,
         reverseGeocode: Boolean,
+        requestId: Long,
     ): Boolean {
-        if (!fix.isValidCoordinates || !fix.hasValidAccuracy) return false
-        _lastKnownLocation.value = fix
-        if (reverseGeocode && shouldReverseGeocode(fix)) {
-            val resolvedPlace = geocoder.reverseGeocode(fix.latitude, fix.longitude)
+        if (!fix.isValidCoordinates || !fix.hasValidAccuracy || !backend.hasLocationPermission()) return false
+        val shouldGeocode = synchronized(lock) {
+            if (!canCommitLocked(fix, requestId)) return false
+            reverseGeocode && shouldReverseGeocodeLocked(fix)
+        }
+        val resolvedPlace = if (shouldGeocode) {
+            geocoder.reverseGeocode(fix.latitude, fix.longitude)
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
-            if (resolvedPlace != null) {
-                _lastKnownPlaceName.value = resolvedPlace
-                lastGeocodedFix = fix
-            }
+        } else {
+            null
         }
-        return true
+        if (!backend.hasLocationPermission()) {
+            clear()
+            return false
+        }
+        return synchronized(lock) {
+            if (!canCommitLocked(fix, requestId)) return false
+            val placeName = when {
+                !reverseGeocode -> null
+                shouldGeocode -> resolvedPlace
+                else -> cache.reading?.placeName
+            }
+            commitLocked(
+                reading = LocationReading(fix, placeName),
+                geocodedFix = fix.takeIf { placeName != null },
+            )
+            newestCommittedRequestId = maxOf(newestCommittedRequestId, requestId)
+            true
+        }
     }
 
-    private fun shouldReverseGeocode(fix: LocationFix): Boolean {
-        val previous = lastGeocodedFix ?: return true
-        if (_lastKnownPlaceName.value.isNullOrBlank()) return true
+    private fun canCommitLocked(fix: LocationFix, requestId: Long): Boolean {
+        if (requestId < newestCommittedRequestId) return false
+        val existing = cache.reading?.fix ?: return true
+        return fix.timestampEpochMs >= existing.timestampEpochMs
+    }
+
+    private fun commitLocked(reading: LocationReading, geocodedFix: LocationFix?) {
+        cache = Cache(reading = reading, geocodedFix = geocodedFix)
+        _lastKnownLocation.value = reading.fix
+        _lastKnownPlaceName.value = reading.placeName
+    }
+
+    private fun shouldReverseGeocodeLocked(fix: LocationFix): Boolean {
+        val previous = cache.geocodedFix ?: return true
+        if (cache.reading?.placeName.isNullOrBlank()) return true
         val movedMeters = Formatters.haversineMeters(
             previous.latitude,
             previous.longitude,

@@ -329,6 +329,10 @@ class GoogleAuthRepository(
         }
     }
 
+    override suspend fun hasCompletedProfileSetup(uid: String): Boolean = withContext(ioDispatcher) {
+        safeReadPreferences()[profileSetupKey(uid)] ?: false
+    }
+
     override suspend fun signInDemoOffline(displayName: String): Result<FlashUser> =
         withContext(ioDispatcher) {
             stateMutex.withLock {

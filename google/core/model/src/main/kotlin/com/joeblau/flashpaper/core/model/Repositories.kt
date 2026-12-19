@@ -24,6 +24,7 @@ interface AuthRepository {
     val authState: StateFlow<AuthState>
     suspend fun signInWithGoogle(idToken: String, displayName: String?, email: String?, photoUrl: String?): Result<FlashUser>
     suspend fun signInDemoOffline(displayName: String = "Flashpaper User"): Result<FlashUser>
+    suspend fun hasCompletedProfileSetup(uid: String): Boolean = false
     suspend fun refreshSession(): AuthState
     suspend fun signOut()
     suspend fun deleteAccount(): Result<Unit> =
@@ -95,6 +96,8 @@ interface PeerNotifications {
     suspend fun phoneRoster(row: PhoneMembership): PhoneRoster? = null
     fun requestPhoneRoster(row: PhoneMembership) {}
     suspend fun createPhoneLink(group: FlashGroup): String = error("Link sharing unavailable")
+    fun canonicalPhoneLink(text: String): String? = null
+    suspend fun joinPhoneLink(text: String): PhoneMembership = error("Link joining unavailable")
     suspend fun invitePhone(group: FlashGroup, peer: String)
     suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray): NearbyPairingOffer
     suspend fun receiveOffer(bytes: ByteArray, peer: ByteArray): PhoneMembership

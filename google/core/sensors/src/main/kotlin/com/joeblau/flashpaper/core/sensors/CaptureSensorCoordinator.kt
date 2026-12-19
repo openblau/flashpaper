@@ -54,10 +54,17 @@ class CaptureSensorCoordinator(
             hasEnabledTargetGroup = anyMotionEnabled,
         )
 
-        val anyWeatherEnabled = activeGroupIds.any { groupId ->
-            prefs.isEnabled(groupId, SensorSetting.WEATHER)
+        val anyLocationEnabled = activeGroupIds.any { groupId ->
+            prefs.isEffectiveEnabled(groupId, SensorSetting.LOCATION)
         }
-        if (prefs.isSharingAllowed(SensorSetting.WEATHER) && anyWeatherEnabled) {
+        if (anyLocationEnabled) {
+            locationSensor.refreshCurrentLocation(highAccuracy = true)
+        }
+
+        val anyWeatherEnabled = activeGroupIds.any { groupId ->
+            prefs.isEffectiveEnabled(groupId, SensorSetting.WEATHER)
+        }
+        if (anyWeatherEnabled) {
             locationSensor.refreshWeatherLocationIfStale(clockMs())
         }
 
@@ -67,6 +74,11 @@ class CaptureSensorCoordinator(
     /** Immediately stops motion monitoring when the camera leaves the foreground. */
     fun onCameraBackgrounded() {
         motionSensor.stop()
+    }
+
+    fun resetForAccountChange() {
+        motionSensor.stop()
+        locationSensor.clear()
     }
 
     /**
@@ -81,22 +93,56 @@ class CaptureSensorCoordinator(
         isForeground: Boolean = true,
     ): GroupCapturePreferences {
         val updated = preferencesStore.toggle(accountUid, groupId, setting)
-        if (isForeground) {
-            val anyMotionEnabled = activeGroupIds.any { id ->
-                updated.isEnabled(id, SensorSetting.MOTION)
-            }
-            motionSensor.updateMonitoring(
-                isForeground = true,
-                isGloballyAllowed = updated.isSharingAllowed(SensorSetting.MOTION),
-                hasEnabledTargetGroup = anyMotionEnabled,
-            )
-            if (setting == SensorSetting.WEATHER && updated.isEffectiveEnabled(groupId, SensorSetting.WEATHER)) {
-                locationSensor.refreshWeatherLocationIfStale(clockMs())
-            } else if (setting == SensorSetting.LOCATION && updated.isEffectiveEnabled(groupId, SensorSetting.LOCATION)) {
-                locationSensor.refreshCurrentLocation(highAccuracy = true)
-            }
-        }
+        updateAfterGroupSettingChange(
+            updated = updated,
+            groupId = groupId,
+            setting = setting,
+            activeGroupIds = activeGroupIds,
+            isForeground = isForeground,
+        )
         return updated
+    }
+
+    suspend fun setGroupSetting(
+        accountUid: String,
+        groupId: String,
+        setting: SensorSetting,
+        enabled: Boolean,
+        activeGroupIds: Collection<String>,
+        isForeground: Boolean = true,
+    ): GroupCapturePreferences {
+        val updated = preferencesStore.setEnabled(accountUid, groupId, setting, enabled)
+        updateAfterGroupSettingChange(
+            updated = updated,
+            groupId = groupId,
+            setting = setting,
+            activeGroupIds = activeGroupIds,
+            isForeground = isForeground,
+        )
+        return updated
+    }
+
+    private suspend fun updateAfterGroupSettingChange(
+        updated: GroupCapturePreferences,
+        groupId: String,
+        setting: SensorSetting,
+        activeGroupIds: Collection<String>,
+        isForeground: Boolean,
+    ) {
+        if (!isForeground) return
+        val anyMotionEnabled = activeGroupIds.any { id ->
+            updated.isEnabled(id, SensorSetting.MOTION)
+        }
+        motionSensor.updateMonitoring(
+            isForeground = true,
+            isGloballyAllowed = updated.isSharingAllowed(SensorSetting.MOTION),
+            hasEnabledTargetGroup = anyMotionEnabled,
+        )
+        if (setting == SensorSetting.WEATHER && updated.isEffectiveEnabled(groupId, SensorSetting.WEATHER)) {
+            locationSensor.refreshWeatherLocationIfStale(clockMs())
+        } else if (setting == SensorSetting.LOCATION && updated.isEffectiveEnabled(groupId, SensorSetting.LOCATION)) {
+            locationSensor.refreshCurrentLocation(highAccuracy = true)
+        }
     }
 
     /**
@@ -160,19 +206,9 @@ class CaptureSensorCoordinator(
             null
         }
 
-        val validPin = if (selection.includeLocation && locationSensor.hasLocationPermission) {
-            locationSensor.lastKnownLocation.value?.takeIf { fix ->
-                fix.isValidCoordinates && fix.hasValidAccuracy
-            }
-        } else {
-            null
-        }
-
-        val placeName = if (validPin != null) {
-            locationSensor.lastKnownPlaceName.value?.trim()?.takeIf { it.isNotEmpty() }
-        } else {
-            null
-        }
+        val reading = if (selection.includeLocation) locationSensor.currentLocation() else null
+        val validPin = reading?.fix
+        val placeName = reading?.placeName?.trim()?.takeIf { it.isNotEmpty() }
 
         val weatherArea = if (selection.includeWeather) {
             locationSensor.resolveWeatherArea(nowEpochMs)

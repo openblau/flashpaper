@@ -221,6 +221,7 @@ fun CameraPreviewSurface(
     previewState: CameraPreviewState = rememberCameraPreviewState(),
     initialFacing: CameraFacing = CameraFacing.BACK,
     lifecycleOwner: LifecycleOwner? = null,
+    sessionKey: Any? = null,
     gesturesEnabled: Boolean = true,
     verticalDragZoomEnabled: Boolean = true,
     reduceMotion: Boolean = false,
@@ -256,7 +257,7 @@ fun CameraPreviewSurface(
         }
     }
 
-    LaunchedEffect(controller, resolvedLifecycleOwner, previewViewRef) {
+    LaunchedEffect(controller, resolvedLifecycleOwner, previewViewRef, sessionKey) {
         val owner = resolvedLifecycleOwner ?: return@LaunchedEffect
         val targetView = previewViewRef ?: return@LaunchedEffect
         controller.bind(
@@ -266,7 +267,7 @@ fun CameraPreviewSurface(
         )
     }
 
-    DisposableEffect(controller) {
+    DisposableEffect(controller, sessionKey) {
         onDispose {
             controller.unbind()
         }

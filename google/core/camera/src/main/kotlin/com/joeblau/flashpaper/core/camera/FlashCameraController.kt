@@ -149,11 +149,31 @@ data class VideoRecordingResult(
  * - 10-second hard video duration cap with `HapticCue.RECORDING_ENDING` ticks at 7s, 8s, and 9s.
  * - Music Sync–safe microphone detach/restore lifecycle without stealing playback audio focus.
  */
+interface VideoCaptureController {
+    val state: StateFlow<CameraState>
+
+    fun handleZoomCommand(command: CameraZoomCommand)
+
+    fun primeRecording(touchDownRealtimeMs: Long = SystemClock.elapsedRealtime())
+
+    fun discardPrimedRecording()
+
+    fun startRecording(
+        outputFile: File,
+        withAudio: Boolean = true,
+        resetZoomOnStopAnimated: Boolean = true,
+        onWarningTick: ((thresholdMs: Long) -> Unit)? = null,
+        onFinalized: (Result<VideoRecordingResult>) -> Unit,
+    ): Boolean
+
+    fun stopRecording()
+}
+
 class FlashCameraController(
     context: Context,
     private val haptics: HapticsEngine? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
-) {
+) : VideoCaptureController {
     private val appContext: Context = context.applicationContext
     private val mainExecutor: Executor = ContextCompat.getMainExecutor(appContext)
     private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -161,7 +181,7 @@ class FlashCameraController(
     }
 
     private val _state = MutableStateFlow(CameraState())
-    val state: StateFlow<CameraState> = _state.asStateFlow()
+    override val state: StateFlow<CameraState> = _state.asStateFlow()
 
     private val sessionMutex = Mutex()
     private val zoomCoalescer = ZoomDeltaCoalescer()
@@ -316,7 +336,7 @@ class FlashCameraController(
      * Dispatches any zoom command (vertical drag, pinch, optical preset cycle, ramp, or reset).
      * Mirrors `CameraSessionController.handleZoomCommand` in `AVCaptureSession+Extensions.swift`.
      */
-    fun handleZoomCommand(command: CameraZoomCommand) {
+    override fun handleZoomCommand(command: CameraZoomCommand) {
         when (command) {
             is CameraZoomCommand.VerticalDrag -> {
                 if (zoomCoalescer.enqueueVerticalDrag(command.deltaYDp)) {
@@ -359,12 +379,12 @@ class FlashCameraController(
     /**
      * Records touch-down timestamp while gesture recognizer disambiguates tap vs hold-to-record.
      */
-    fun primeRecording(touchDownRealtimeMs: Long = SystemClock.elapsedRealtime()) {
+    override fun primeRecording(touchDownRealtimeMs: Long) {
         primedAtMs = touchDownRealtimeMs
     }
 
     /** Discards primed touch-down timestamp when a tap resolves to photo capture or cancellation. */
-    fun discardPrimedRecording() {
+    override fun discardPrimedRecording() {
         primedAtMs = null
     }
 
@@ -415,12 +435,16 @@ class FlashCameraController(
                         }
                         if (continuation.isActive) {
                             continuation.resume(Result.success(outputFile))
+                        } else {
+                            outputFile.delete()
                         }
                     }
 
                     override fun onError(exception: ImageCaptureException) {
                         if (continuation.isActive) {
                             continuation.resume(Result.failure(exception))
+                        } else {
+                            outputFile.delete()
                         }
                     }
                 },
@@ -439,11 +463,11 @@ class FlashCameraController(
      */
     @SuppressLint("MissingPermission")
     @OptIn(ExperimentalPersistentRecording::class)
-    fun startRecording(
+    override fun startRecording(
         outputFile: File,
-        withAudio: Boolean = true,
-        resetZoomOnStopAnimated: Boolean = true,
-        onWarningTick: ((thresholdMs: Long) -> Unit)? = null,
+        withAudio: Boolean,
+        resetZoomOnStopAnimated: Boolean,
+        onWarningTick: ((thresholdMs: Long) -> Unit)?,
         onFinalized: (Result<VideoRecordingResult>) -> Unit,
     ): Boolean {
         val videoCapture = videoCaptureUseCase
@@ -548,7 +572,7 @@ class FlashCameraController(
     }
 
     /** Stops the currently active video recording cleanly. */
-    fun stopRecording() {
+    override fun stopRecording() {
         recordingCountdownJob?.cancel()
         recordingCountdownJob = null
         activeRecording?.stop()

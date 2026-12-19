@@ -30,7 +30,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -822,6 +824,8 @@ class CloudSyncAndFlushTest {
             assertTrue(bobMessages.consumeLocalTap(tap.id).isSuccess)
             assertFalse(File(tap.filePath).exists())
             assertTrue(bobMessages.inboxTaps.value.isEmpty())
+            assertTrue(bobMessages.loadLocalInbox(bobUid).isEmpty())
+            assertTrue(bobMessages.inboxTaps.value.isEmpty())
             assertTrue(savedHardLink.exists())
             assertArrayEquals(receivedBytes, savedHardLink.readBytes())
         } finally {
@@ -1454,6 +1458,36 @@ class CloudSyncAndFlushTest {
     }
 
     @Test
+    fun appPreferenceSensorPausesFollowTheCurrentAccount() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val accountUid = MutableStateFlow("alice")
+            val prefs = DataStoreAppPreferencesRepository(
+                dataStore = createDataStore(scope),
+                scope = scope,
+                accountUidFlow = accountUid,
+                currentAccountUid = { accountUid.value },
+            )
+            prefs.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) }
+            assertTrue(prefs.globalSensorPauses.value.hasMotionConsent)
+
+            accountUid.value = "bob"
+            prefs.globalSensorPauses.first { !it.hasMotionConsent }
+            prefs.updateGlobalSensorPauses { it.copy(hasWeatherConsent = true, weatherPaused = true) }
+            assertTrue(prefs.globalSensorPauses.value.hasWeatherConsent)
+            assertFalse(prefs.globalSensorPauses.value.hasMotionConsent)
+
+            accountUid.value = "alice"
+            val restored = prefs.globalSensorPauses.first { it.hasMotionConsent && !it.hasWeatherConsent }
+            assertTrue(restored.hasMotionConsent)
+            assertFalse(restored.hasWeatherConsent)
+            assertFalse(restored.weatherPaused)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun processedMessageStoreEnforces500IdFifoCapAndInboxCoordinatorCoalescesPushes() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
@@ -1500,6 +1534,47 @@ class CloudSyncAndFlushTest {
             assertEquals(InboxSyncOutcome.NEW_DATA, firstCall.await())
             assertEquals(InboxSyncOutcome.NEW_DATA, pushCall.await())
             assertEquals(2, scanCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun inboxCoordinatorReleasesCancelledWorkerBeforeContendedRefresh() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val coordinator = InboxRefreshCoordinator(scope)
+            val workerStarted = CompletableDeferred<Unit>()
+            val cancelled = async {
+                coordinator.request(triggeredByPush = false) {
+                    workerStarted.complete(Unit)
+                    currentCoroutineContext().cancel()
+                    awaitCancellation()
+                }
+            }
+            workerStarted.await()
+            assertEquals(InboxSyncOutcome.FAILED, withTimeout(5_000) { cancelled.await() })
+
+            val scanCount = AtomicInteger(0)
+            val scanStarted = CompletableDeferred<Unit>()
+            val releaseScan = CompletableDeferred<Unit>()
+            val waiting = (1..24).map {
+                async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    withTimeout(5_000) {
+                        coordinator.request(triggeredByPush = false) {
+                            if (scanCount.incrementAndGet() == 1) {
+                                scanStarted.complete(Unit)
+                                releaseScan.await()
+                            }
+                            InboxSyncOutcome.NO_DATA
+                        }
+                    }
+                }
+            }
+            scanStarted.await()
+            releaseScan.complete(Unit)
+            assertEquals(List(24) { InboxSyncOutcome.NO_DATA }, waiting.map { it.await() })
+            assertEquals(1, scanCount.get())
         } finally {
             scope.cancel()
         }

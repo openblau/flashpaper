@@ -111,9 +111,13 @@ import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -148,6 +152,45 @@ fun renderMessagesWatermarkBitmap(
         songBadgeText = editor.selectedSong,
         songAtBottom = FlashSongPlacement.isSongAtBottom(mediaType),
     )
+}
+
+@OptIn(FlowPreview::class)
+internal fun Flow<Float>.settledKeyboardHeights(
+    settleMs: Long = FlashMediaGeometry.KEYBOARD_SETTLE_MS,
+): Flow<Float> = debounce(settleMs).filter { it > 100f }
+
+internal fun activateShutterAccessibility(
+    isRecording: Boolean,
+    onPressDown: () -> Boolean,
+    onTakePhoto: () -> Unit,
+    onStopRecording: () -> Unit,
+): Boolean {
+    if (isRecording) {
+        onStopRecording()
+        return true
+    }
+    if (!onPressDown()) return false
+    onTakePhoto()
+    return true
+}
+
+internal fun stopRecordingForPreviewLoss(
+    previewAvailable: Boolean,
+    isRecording: Boolean,
+    stopRecording: () -> Unit,
+) {
+    if (!previewAvailable && isRecording) stopRecording()
+}
+
+internal suspend fun Job?.settleForShutterRelease(
+    endedCleanly: Boolean,
+    holdAttempted: Boolean,
+) {
+    if (endedCleanly && holdAttempted) {
+        this?.join()
+    } else {
+        this?.cancel()
+    }
 }
 
 /**
@@ -213,10 +256,17 @@ fun MessagesCompanionScreen(
     val navBarInsets = WindowInsets.navigationBars
 
     // Sync live CameraX binding availability into coordinator state machine
-    LaunchedEffect(cameraState.isBound, uiState.cameraSessionActive) {
-        coordinator.onPreviewAvailabilityChanged(
-            available = cameraState.isBound && uiState.cameraSessionActive,
+    LaunchedEffect(cameraState.isBound, uiState.cameraSessionActive, coordinator.currentCameraGeneration) {
+        val previewAvailable = cameraState.isBound && uiState.cameraSessionActive
+        stopRecordingForPreviewLoss(
+            previewAvailable = previewAvailable,
+            isRecording = coordinator.uiState.value.isRecording,
+            stopRecording = {
+                coordinator.onRecordingStopped()
+                cameraController.stopRecording()
+            },
         )
+        coordinator.onPreviewAvailabilityChanged(available = previewAvailable)
     }
 
     // 3-second startup timeout -> "The camera hasn’t started yet." + "Try Camera Again"
@@ -269,7 +319,8 @@ fun MessagesCompanionScreen(
             coordinator.report("Hold the shutter to record a video flash.")
             return
         }
-        if (!cameraState.isBound) {
+        val captureSession = coordinator.currentCaptureSession()
+        if (!cameraState.isBound || captureSession == null || !coordinator.isCaptureSessionActive(captureSession)) {
             coordinator.onPhotoCaptureFailed("The camera is temporarily unavailable.")
             return
         }
@@ -280,7 +331,13 @@ fun MessagesCompanionScreen(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
-                coordinator.onPhotoCaptureFailed("Free up some storage and try again.")
+                if (coordinator.isCaptureSessionActive(captureSession)) {
+                    coordinator.onPhotoCaptureFailed("Free up some storage and try again.")
+                }
+                return@launch
+            }
+            if (!coordinator.isCaptureSessionActive(captureSession) || !coordinator.uiState.value.cameraReady) {
+                withContext(Dispatchers.IO) { files.cleanup() }
                 return@launch
             }
             val rawResult = cameraController.takePhoto(
@@ -294,7 +351,11 @@ fun MessagesCompanionScreen(
                         destination = files.photoFile,
                     )
                     normalized.fold(
-                        onSuccess = { cleanFile ->
+                        onSuccess = normalizedSuccess@{ cleanFile ->
+                            if (!coordinator.isCaptureSessionActive(captureSession)) {
+                                withContext(Dispatchers.IO) { files.cleanup() }
+                                return@normalizedSuccess
+                            }
                             latestOnCaptureReady(
                                 FlashMedia.Photo(file = cleanFile, draftFiles = files),
                                 previewSizePx,
@@ -303,13 +364,17 @@ fun MessagesCompanionScreen(
                         },
                         onFailure = {
                             withContext(Dispatchers.IO) { files.cleanup() }
-                            coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                            if (coordinator.isCaptureSessionActive(captureSession)) {
+                                coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                            }
                         },
                     )
                 },
                 onFailure = {
                     withContext(Dispatchers.IO) { files.cleanup() }
-                    coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                    if (coordinator.isCaptureSessionActive(captureSession)) {
+                        coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                    }
                 },
             )
         }
@@ -327,6 +392,12 @@ fun MessagesCompanionScreen(
             onRequestAudioPermission()
             return false
         }
+        val captureSession = coordinator.currentCaptureSession()
+        if (captureSession == null || !coordinator.isCaptureSessionActive(captureSession)) {
+            coordinator.onShutterCancelled()
+            cameraController.discardPrimedRecording()
+            return false
+        }
         val files = try {
             withContext(Dispatchers.IO) { latestCreateDraftFiles() }
         } catch (cancelled: CancellationException) {
@@ -334,18 +405,23 @@ fun MessagesCompanionScreen(
             cameraController.discardPrimedRecording()
             throw cancelled
         } catch (_: Throwable) {
-            coordinator.onShutterCancelled()
-            coordinator.report("Free up some storage and try again.")
+            if (coordinator.isCaptureSessionActive(captureSession)) {
+                coordinator.onShutterCancelled()
+                coordinator.report("Free up some storage and try again.")
+            }
             return false
         }
-        val startedGeneration = coordinator.currentCameraGeneration
+        if (!coordinator.isCaptureSessionActive(captureSession) || !coordinator.uiState.value.cameraReady) {
+            withContext(Dispatchers.IO) { files.cleanup() }
+            return false
+        }
         coordinator.onRecordingStarted()
         val started = cameraController.startRecording(
             outputFile = files.recordingFile,
             withAudio = true,
             resetZoomOnStopAnimated = true,
         ) { result ->
-            if (coordinator.currentCameraGeneration != startedGeneration) {
+            if (!coordinator.isCaptureSessionActive(captureSession)) {
                 scope.launch(Dispatchers.IO) { files.cleanup() }
                 return@startRecording
             }
@@ -366,8 +442,10 @@ fun MessagesCompanionScreen(
         }
         if (!started) {
             scope.launch(Dispatchers.IO) { files.cleanup() }
-            coordinator.onRecordingStopped()
-            coordinator.report("Couldn’t record the video. Try again.")
+            if (coordinator.isCaptureSessionActive(captureSession) && coordinator.uiState.value.isRecording) {
+                coordinator.onRecordingStopped()
+                coordinator.report("Couldn’t record the video. Try again.")
+            }
         }
         return started
     }
@@ -439,6 +517,8 @@ fun MessagesCompanionScreen(
                         }
                     }
                         .distinctUntilChanged()
+                        // #104 (C0518): commit only settled keyboard geometry, not animation frames.
+                        .debounce(FlashMediaGeometry.KEYBOARD_SETTLE_MS)
                         .collect { (imeWidthDp, imeHeightDp, navDp) ->
                             if (imeWidthDp != null && CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
                                     viewportWidthDp = viewportWidthDp,
@@ -535,6 +615,7 @@ fun MessagesCompanionScreen(
                                 CameraPreviewSurface(
                                     controller = cameraController,
                                     previewState = previewState,
+                                    sessionKey = coordinator.currentCameraGeneration,
                                     gesturesEnabled = false,
                                     verticalDragZoomEnabled = false,
                                     modifier = Modifier.fillMaxSize(),
@@ -903,6 +984,7 @@ private fun FlashShutterControl(
     val latestOnCancelPress by rememberUpdatedState(onCancelPress)
     val latestOnVerticalDragZoom by rememberUpdatedState(onVerticalDragZoom)
     val latestOnAccessibilityToggleVideo by rememberUpdatedState(onAccessibilityToggleVideo)
+    val latestRecording by rememberUpdatedState(recording)
 
     val cardColor = when {
         !expanded -> Color.Transparent
@@ -925,15 +1007,15 @@ private fun FlashShutterControl(
                 contentDescription = accessibilityLabel
                 stateDescription = accessibilityHint
                 onClick(label = accessibilityLabel) {
-                    if (latestOnPressDown()) {
-                        latestOnTapPhoto()
-                        true
-                    } else {
-                        false
-                    }
+                    activateShutterAccessibility(
+                        isRecording = latestRecording,
+                        onPressDown = { latestOnPressDown() },
+                        onTakePhoto = { latestOnTapPhoto() },
+                        onStopRecording = { latestOnReleaseVideo() },
+                    )
                 }
                 customActions = listOf(
-                    CustomAccessibilityAction(label = "Start or stop video") {
+                    CustomAccessibilityAction(label = if (recording) "Stop video" else "Start video") {
                         latestOnAccessibilityToggleVideo()
                         true
                     },
@@ -973,15 +1055,28 @@ private fun FlashShutterControl(
                             }
                         }
                     } finally {
-                        holdJob?.cancel()
-                        holdJob = null
-                        if (!endedCleanly) {
-                            latestOnCancelPress()
-                        } else if (startedVideo) {
-                            latestOnReleaseVideo()
-                        } else if (!holdAttempted) {
-                            latestOnTapPhoto()
+                        val pendingStart = holdJob?.takeIf {
+                            endedCleanly && holdAttempted && !it.isCompleted
                         }
+                        if (pendingStart != null) {
+                            scope.launch {
+                                pendingStart.settleForShutterRelease(
+                                    endedCleanly = true,
+                                    holdAttempted = true,
+                                )
+                                if (startedVideo) latestOnReleaseVideo()
+                            }
+                        } else {
+                            holdJob?.cancel()
+                            if (!endedCleanly) {
+                                latestOnCancelPress()
+                            } else if (startedVideo) {
+                                latestOnReleaseVideo()
+                            } else if (!holdAttempted) {
+                                latestOnTapPhoto()
+                            }
+                        }
+                        holdJob = null
                     }
                 }
             },

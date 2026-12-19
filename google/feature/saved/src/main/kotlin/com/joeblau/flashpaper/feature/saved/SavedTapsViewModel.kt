@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.SavedTapRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,6 +17,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.text.NumberFormat
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 private val cachedIntegerFormat: ThreadLocal<Pair<Locale, NumberFormat>> = ThreadLocal()
 
@@ -153,18 +155,21 @@ class SavedTapsViewModel(
 
     private val _uiState = MutableStateFlow(SavedTapsUiState())
     val uiState: StateFlow<SavedTapsUiState> = _uiState.asStateFlow()
+    private val reloadGeneration = AtomicLong(0L)
 
     fun reload(): Job = scope.launch {
         reloadTaps()
     }
 
     suspend fun reloadTaps() {
+        val generation = reloadGeneration.incrementAndGet()
         val result = store.listItems()
         result.fold(
             onSuccess = { all ->
                 val videos = all.filter { SavedTapMedia.isVideo(it) }
                 val photos = all.filterNot { SavedTapMedia.isVideo(it) }
                 _uiState.update { current ->
+                    if (generation != reloadGeneration.get()) return@update current
                     val nextTab = if (videos.isEmpty() || photos.isEmpty()) {
                         if (videos.isEmpty() && photos.isNotEmpty()) {
                             SavedTapsTab.PHOTOS
@@ -196,7 +201,9 @@ class SavedTapsViewModel(
                 }
             },
             onFailure = { error ->
+                if (error is CancellationException) throw error
                 _uiState.update { current ->
+                    if (generation != reloadGeneration.get()) return@update current
                     current.copy(
                         isLoading = false,
                         videos = emptyList(),
@@ -365,6 +372,7 @@ class SavedTapsViewModel(
      */
     suspend fun deleteTaps(files: List<File>) {
         if (files.isEmpty() || _uiState.value.isDeleting) return
+        reloadGeneration.incrementAndGet()
         _uiState.update { state ->
             state.copy(
                 isEditing = false,
@@ -391,8 +399,11 @@ class SavedTapsViewModel(
                 }
             }
         } finally {
-            reloadTaps()
-            _uiState.update { state -> state.copy(isDeleting = false) }
+            try {
+                reloadTaps()
+            } finally {
+                _uiState.update { state -> state.copy(isDeleting = false) }
+            }
         }
     }
 

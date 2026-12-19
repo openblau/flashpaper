@@ -17,6 +17,7 @@
             android:exported="true"
             android:label="Flashpaper"
             android:launchMode="singleTop"
+            android:screenOrientation="portrait"
             android:theme="@style/Theme.Flashpaper.Messages"
             android:windowSoftInputMode="adjustResize">
 
@@ -43,7 +44,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:host="flashpaper.app"
-                    android:pathPrefix="/flash/"
+                    android:pathPrefix="/flash/v1/"
                     android:scheme="https" />
             </intent-filter>
 
@@ -55,10 +56,6 @@
                 <data
                     android:host="flashpaper.joeblau.com"
                     android:path="/"
-                    android:scheme="https" />
-                <data
-                    android:host="flashpaper.joeblau.com"
-                    android:pathPrefix="/flash/"
                     android:scheme="https" />
             </intent-filter>
 

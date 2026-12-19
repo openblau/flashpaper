@@ -490,8 +490,10 @@ object PairingQrCodec {
         inviteUrl: String,
         sizePx: Int = DEFAULT_QR_SIZE_PX,
         marginModules: Int = 2,
+        normalizePayload: (String) -> String? = PairingQrCodec::parseScannedPayload,
     ): BitMatrix {
-        require(isValidInviteUrl(inviteUrl)) { "Invalid Flashpaper invite URL: $inviteUrl" }
+        val normalizedPayload = normalizePayload(inviteUrl)
+        require(normalizedPayload != null) { "Invalid Flashpaper invite URL: $inviteUrl" }
         require(sizePx in MIN_QR_SIZE_PX..MAX_QR_SIZE_PX) {
             "QR sizePx must be in $MIN_QR_SIZE_PX..$MAX_QR_SIZE_PX, got $sizePx"
         }
@@ -502,7 +504,7 @@ object PairingQrCodec {
             put(EncodeHintType.CHARACTER_SET, "UTF-8")
             put(EncodeHintType.MARGIN, marginModules)
         }
-        return QRCodeWriter().encode(inviteUrl, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+        return QRCodeWriter().encode(normalizedPayload, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
     }
 
     /**
@@ -534,8 +536,14 @@ object PairingQrCodec {
         foregroundColor: Int = Color.BLACK,
         backgroundColor: Int = Color.WHITE,
         marginModules: Int = 2,
+        normalizePayload: (String) -> String? = PairingQrCodec::parseScannedPayload,
     ): Bitmap {
-        val matrix = encodeMatrix(inviteUrl = inviteUrl, sizePx = sizePx, marginModules = marginModules)
+        val matrix = encodeMatrix(
+            inviteUrl = inviteUrl,
+            sizePx = sizePx,
+            marginModules = marginModules,
+            normalizePayload = normalizePayload,
+        )
         val pixels = matrixToArgbPixels(
             matrix = matrix,
             foregroundColor = foregroundColor,
@@ -550,7 +558,12 @@ object PairingQrCodec {
      * Decodes an ARGB pixel buffer containing a QR code and returns the validated Flashpaper
      * invite URL, or `null` if no valid Flashpaper invite QR code was found.
      */
-    fun decodePixels(pixels: IntArray, width: Int, height: Int): String? {
+    fun decodePixels(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        normalizePayload: (String) -> String? = PairingQrCodec::parseScannedPayload,
+    ): String? {
         if (width <= 0 || height <= 0 || pixels.size < width * height) return null
         val source = RGBLuminanceSource(width, height, pixels)
         val binaryBitmap = BinaryBitmap(HybridBinarizer(source))
@@ -560,7 +573,7 @@ object PairingQrCodec {
         }
         return try {
             val decodedText = QRCodeReader().decode(binaryBitmap, hints).text
-            parseScannedPayload(decodedText)
+            normalizePayload(decodedText)
         } catch (_: Throwable) {
             null
         }
@@ -569,12 +582,20 @@ object PairingQrCodec {
     /**
      * Decodes an Android [Bitmap] containing a QR code into a validated Flashpaper invite URL.
      */
-    fun decodeBitmap(bitmap: Bitmap): String? {
+    fun decodeBitmap(
+        bitmap: Bitmap,
+        normalizePayload: (String) -> String? = PairingQrCodec::parseScannedPayload,
+    ): String? {
         val width = bitmap.width
         val height = bitmap.height
         if (width <= 0 || height <= 0) return null
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        return decodePixels(pixels = pixels, width = width, height = height)
+        return decodePixels(
+            pixels = pixels,
+            width = width,
+            height = height,
+            normalizePayload = normalizePayload,
+        )
     }
 }

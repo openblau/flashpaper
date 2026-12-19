@@ -12,7 +12,11 @@ import com.joeblau.flashpaper.core.model.GroupMember
 import com.joeblau.flashpaper.core.model.GroupPages
 import com.joeblau.flashpaper.core.model.GroupRepository
 import com.joeblau.flashpaper.core.model.HapticCue
+import com.joeblau.flashpaper.core.model.NearbyPairingOffer
+import com.joeblau.flashpaper.core.model.PairedContacts
+import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.PkiRepository
 import com.joeblau.flashpaper.core.model.UserRepository
 import com.joeblau.flashpaper.core.pairing.PairedMemberEvent
 import com.joeblau.flashpaper.core.pairing.PairingJoinResult
@@ -21,6 +25,7 @@ import com.joeblau.flashpaper.core.pairing.PairingPeerSummary
 import com.joeblau.flashpaper.core.pairing.PairingState
 import com.joeblau.flashpaper.core.pairing.PairingUiSnapshot
 import com.joeblau.flashpaper.core.pairing.PhonePairingState
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -370,14 +375,14 @@ class GroupsAndPairingUiTest {
         )
         val vm = ContactSearchViewModel(
             userRepository = userRepo, groupRepository = groupRepo,
-            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
+            createInviteLink = { "https://flashpaper.app/invite/group-" + it.id },
         )
         advanceUntilIdle()
 
         var invite: String? = null
         vm.prepareGroupInvite(group) { _, url -> invite = url }
         advanceUntilIdle()
-        assertEquals("https://flashpaper-app.web.app/join/#g1", invite)
+        assertEquals("https://flashpaper.app/invite/group-g1", invite)
 
         assertEquals(2, vm.uiState.value.filteredFriends.size)
         assertFalse(vm.uiState.value.isEmptyVisible)
@@ -397,6 +402,85 @@ class GroupsAndPairingUiTest {
         )
         assertEquals(1, vm.uiState.value.filteredDeviceContacts.size)
         assertFalse(vm.uiState.value.isEmptyVisible)
+    }
+
+    @Test
+    fun contactSearchCanonicalizesPhoneInvitesBeforeSharing() = runTest(testDispatcher) {
+        val group = sampleGroup(id = "g1", name = "Friends", isOwned = true)
+        val raw = "https://flashpaper-app.web.app/join/invite?group=Friends#synthetic-token"
+        val canonical = "https://flashpaper-app.web.app/join/#synthetic-token"
+        val vm = ContactSearchViewModel(
+            userRepository = FakeUserRepository(currentUser = FlashUser(uid = "me", displayName = "Me")),
+            groupRepository = FakeGroupRepository(initialGroups = listOf(group)),
+            createInviteLink = { raw },
+            canonicalPhoneLink = { candidate ->
+                canonical.takeIf { candidate == raw || candidate == canonical }
+            },
+        )
+        advanceUntilIdle()
+
+        var invite: String? = null
+        vm.prepareGroupInvite(group) { _, url -> invite = url }
+        advanceUntilIdle()
+
+        assertEquals(canonical, invite)
+    }
+
+    @Test
+    fun contactSearchAppliesOnlyLatestFilterResults() = runTest(testDispatcher) {
+        val background = ManualDispatcher()
+        val oldFriends = (1..39).map { FlashUser(uid = "old$it", displayName = "Person $it") } +
+            FlashUser(uid = "old-match", displayName = "Needle Old")
+        val newFriends = (1..39).map { FlashUser(uid = "new$it", displayName = "Person $it") } +
+            FlashUser(uid = "new-match", displayName = "Needle New")
+        val userRepo = FakeUserRepository(
+            currentUser = FlashUser(uid = "me", displayName = "Me"),
+            friends = oldFriends,
+        )
+        val vm = ContactSearchViewModel(
+            userRepository = userRepo,
+            groupRepository = FakeGroupRepository(),
+            createInviteLink = { error("Not used") },
+            filterDispatcher = background,
+        )
+        runCurrent()
+        background.runOldest()
+        runCurrent()
+        assertEquals("old-match", vm.uiState.value.allFriends.single { it.displayName.startsWith("Needle") }.uid)
+
+        vm.updateQuery("Needle")
+        runCurrent()
+        userRepo.updateFriends(newFriends)
+        runCurrent()
+
+        background.runLatest()
+        runCurrent()
+        background.runLatest()
+        runCurrent()
+        background.runLatest()
+        runCurrent()
+
+        assertEquals(listOf("Needle New"), vm.uiState.value.filteredFriends.map { it.displayName })
+        assertEquals("new-match", vm.uiState.value.allFriends.single { it.displayName.startsWith("Needle") }.uid)
+    }
+
+    @Test
+    fun contactSearchFiltersSyntheticEntriesBeyondFiveHundred() {
+        val contacts = (1..750).map { index ->
+            DeviceContact(
+                id = "contact-$index",
+                displayName = if (index == 701) "Beyond Five Hundred" else "Contact $index",
+                detail = "555-${index.toString().padStart(4, '0')}",
+            )
+        }
+        assertEquals(
+            listOf("contact-701"),
+            ContactSearchFilter.filterDeviceContacts(contacts, "beyond").map { it.id },
+        )
+        assertEquals(
+            listOf("contact-750"),
+            ContactSearchFilter.filterDeviceContacts(contacts, "0750").map { it.id },
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -458,6 +542,34 @@ class GroupsAndPairingUiTest {
         assertEquals(HapticCue.SUCCESS, haptics.lastCue)
     }
 
+    @Test
+    fun groupEditorSaveUsesOneImmutableSnapshotForFieldsAndIcon() = runTest(testDispatcher) {
+        val iconDispatcher = StandardTestDispatcher()
+        val original = sampleGroup(id = "g1", name = "Before", isOwned = true)
+        val repo = FakeGroupRepository(initialGroups = listOf(original))
+        val vm = GroupEditorViewModel(
+            existingGroup = original,
+            groupRepository = repo,
+            workDispatcher = iconDispatcher,
+        )
+        vm.updateName("Snapshot Name")
+        assertTrue(vm.selectEmoji("🔥"))
+
+        vm.save { }
+        runCurrent()
+        vm.updateName("Later Mutation")
+        assertTrue(vm.selectEmoji("🎉"))
+        iconDispatcher.scheduler.runCurrent()
+        advanceUntilIdle()
+
+        assertEquals("Snapshot Name", repo.lastUpdateName)
+        assertEquals(GroupIconSpec(GroupIconMark.Emoji("🔥"), GroupIconTint.BLUE), repo.lastUpdateIconSpec)
+        assertEquals(
+            GroupIconSpec(GroupIconMark.Emoji("🔥"), GroupIconTint.BLUE),
+            GroupIconCodec.readGroupIconSpec(repo.lastUpdateIconPngBytes!!),
+        )
+    }
+
     // -------------------------------------------------------------------------
     // 6. ProximityPairingPresenter States & GroupShareLinkFormatter
     // -------------------------------------------------------------------------
@@ -492,6 +604,67 @@ class GroupsAndPairingUiTest {
         val prompt = ProximityPairingPresenter.phone(PhonePairingState.Verify("0Z-_7"))
         assertEquals("0Z-_7", prompt.title)
         assertEquals(PairingPrimaryAction.CONFIRM_PHONE, prompt.primaryAction)
+    }
+
+    @Test
+    fun pairedSessionJoinsAreSerializedAndCanRetryAfterCompletion() {
+        val gate = PairedSessionJoinGate()
+        val firstSession = Any()
+        val secondSession = Any()
+        assertTrue(gate.tryStart(firstSession))
+        assertFalse(gate.tryStart(firstSession))
+        assertTrue(gate.tryStart(secondSession))
+        gate.finish(secondSession)
+        gate.finish(firstSession)
+        assertTrue(gate.tryStart(firstSession))
+    }
+
+    @Test
+    fun membershipUpdatesPreserveJoinErrorsAndMissingInvitationsFailActionably() {
+        val row = PhoneMembership("group", "Weekend", "owner", false, 7, PhoneMembership.State.JOINING)
+        val failed = PhonePairingState.Paired(row, failed = true)
+        val updated = failed.withUpdatedMembership(row.copy(title = "Updated")) as PhonePairingState.Paired
+        assertTrue(updated.failed)
+        assertEquals("Updated", updated.membership?.title)
+
+        val missing = failed.withUpdatedMembership(null)
+        assertTrue(missing is PhonePairingState.Failed)
+        val presentation = ProximityPairingPresenter.phone(missing)
+        assertEquals(PairingPrimaryAction.RETRY, presentation.primaryAction)
+        assertTrue(presentation.subtitle.contains("new invitation"))
+    }
+
+    @Test
+    fun phonePairingPreparationInitializesNotificationsBeforeKeysAndShareLink() = runTest(testDispatcher) {
+        val events = mutableListOf<String>()
+        val rawUrl = "https://flashpaper-app.web.app/join/invite?group=Weekend#synthetic-token"
+        val canonicalUrl = "https://flashpaper-app.web.app/join/#synthetic-token"
+        val phones = RecordingPeerNotifications(events, rawUrl, canonicalUrl)
+        val pki = RecordingPkiRepository(events)
+        val prepared = preparePhonePairing(
+            peerNotifications = phones,
+            pkiRepository = pki,
+            sharedGroup = sampleGroup(id = "g1", name = "Weekend", isOwned = true),
+        )
+
+        assertEquals(listOf("refresh", "key", "create"), events)
+        assertEquals(canonicalUrl, prepared.shareUrl)
+        assertEquals(32, prepared.publicKey.size)
+
+        val share = ProximityPairingPresenter.phone(
+            PhonePairingState.Searching,
+            hasShareQrFallback = prepared.shareUrl != null,
+        )
+        assertTrue(share.showShareQrAction)
+        val denied = ProximityPairingPresenter.present(
+            snapshot = PairingUiSnapshot(mode = PairingMode.SHARE, state = PairingState.IDLE),
+            selectedMode = PairingMode.SHARE,
+            hasAvailableGroups = true,
+            nearbyDenied = true,
+            hasPhoneShareQrFallback = prepared.shareUrl != null,
+        )
+        assertTrue(denied.showShareQrAction)
+        assertEquals(PairingPrimaryAction.OPEN_SETTINGS, denied.primaryAction)
     }
 
     @Test
@@ -745,9 +918,84 @@ class GroupsAndPairingUiTest {
         assertEquals(listOf("g1", "g2", "g3"), repo.savedOrdersHistory[1])
     }
 
+    @Test
+    fun canonicalPhoneInvitesAreAcceptedByShareValidation() {
+        val raw = "https://flashpaper-app.web.app/join/invite?group=Weekend#synthetic-token"
+        val canonical = "https://flashpaper-app.web.app/join/#synthetic-token"
+        val canonicalizer: (String) -> String? = { candidate ->
+            canonical.takeIf { candidate == raw || candidate == canonical }
+        }
+        assertTrue(GroupShareLinkFormatter.isValidShareUrl(raw, canonicalizer))
+        assertEquals(canonical, canonicalGroupInviteUrl(raw, canonicalizer))
+        assertFalse(GroupShareLinkFormatter.isValidShareUrl("https://evil.example/#synthetic-token", canonicalizer))
+        assertTrue(GroupShareLinkFormatter.isValidShareUrl("https://flashpaper.app/invite/cloud-token", canonicalizer))
+    }
+
     // -------------------------------------------------------------------------
     // Test Doubles
     // -------------------------------------------------------------------------
+
+    private class ManualDispatcher : CoroutineDispatcher() {
+        private val tasks = ArrayDeque<Runnable>()
+
+        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+            tasks.addLast(block)
+        }
+
+        fun runOldest() {
+            tasks.removeFirst().run()
+        }
+
+        fun runLatest() {
+            tasks.removeLast().run()
+        }
+    }
+
+    private class RecordingPeerNotifications(
+        private val events: MutableList<String>,
+        private val rawUrl: String,
+        private val canonicalUrl: String,
+    ) : PeerNotifications {
+        override val groupChanges = MutableStateFlow(0L)
+
+        override suspend fun refresh() {
+            events += "refresh"
+        }
+
+        override suspend fun createPhoneLink(group: FlashGroup): String {
+            events += "create"
+            return rawUrl
+        }
+
+        override fun canonicalPhoneLink(text: String): String? =
+            canonicalUrl.takeIf { text == rawUrl || text == canonicalUrl }
+
+        override suspend fun memberships(): List<PhoneMembership> = emptyList()
+        override suspend fun contacts() = PairedContacts()
+        override suspend fun invitePhone(group: FlashGroup, peer: String) = Unit
+        override suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray): NearbyPairingOffer = error("Not used")
+        override suspend fun receiveOffer(bytes: ByteArray, peer: ByteArray): PhoneMembership = error("Not used")
+        override suspend fun joinGroup(membership: PhoneMembership) = Unit
+        override suspend fun endMembership(membership: PhoneMembership) = Unit
+        override suspend fun tapGroup(membership: PhoneMembership) = Unit
+        override suspend fun saveList(name: String, selection: Set<String>) = Unit
+        override suspend fun renamePhone(id: String, name: String) = Unit
+        override suspend fun unpair(id: String) = Unit
+        override suspend fun sendTap(peer: ByteArray) = Unit
+    }
+
+    private class RecordingPkiRepository(
+        private val events: MutableList<String>,
+    ) : PkiRepository {
+        override suspend fun pairingPublicKey(): ByteArray {
+            events += "key"
+            return ByteArray(32) { 7 }
+        }
+
+        override suspend fun ensureKeysBootstrapped(): Result<Unit> = Result.success(Unit)
+        override suspend fun resetKeys(): Result<Unit> = Result.success(Unit)
+        override suspend fun keyByteCount(): Int = 64
+    }
 
     private fun sampleGroup(
         id: String,
@@ -786,6 +1034,9 @@ class GroupsAndPairingUiTest {
         var deleteAttempts = 0
         var leaveAttempts = 0
         var saveOrderAttempts = 0
+        var lastUpdateName: String? = null
+        var lastUpdateIconSpec: GroupIconSpec? = null
+        var lastUpdateIconPngBytes: ByteArray? = null
 
         override suspend fun fetchAllGroups(): Result<List<FlashGroup>> {
             fetchGate?.await()
@@ -814,6 +1065,9 @@ class GroupsAndPairingUiTest {
             iconSpec: GroupIconSpec,
             iconPngBytes: ByteArray?,
         ): Result<FlashGroup> {
+            lastUpdateName = name
+            lastUpdateIconSpec = iconSpec
+            lastUpdateIconPngBytes = iconPngBytes
             val existing = _groups.value.firstOrNull { it.id == groupId }
                 ?: return Result.failure(IllegalArgumentException("Group not found"))
             val updated = existing.copy(name = name, iconSpec = iconSpec)
@@ -866,6 +1120,10 @@ class GroupsAndPairingUiTest {
 
         private val _friends = MutableStateFlow(friends)
         override val friends: StateFlow<List<FlashUser>> = _friends.asStateFlow()
+
+        fun updateFriends(value: List<FlashUser>) {
+            _friends.value = value
+        }
 
         override suspend fun updateProfile(displayName: String, avatarBytes: ByteArray?): Result<FlashUser> =
             Result.failure(UnsupportedOperationException())

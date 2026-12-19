@@ -17,23 +17,35 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.io.IOException
 
 /**
  * Jetpack DataStore Preferences implementation of [AppPreferencesRepository].
  * Personal settings are isolated by authenticated account; onboarding completion remains device-level.
+ *
+ * Account source, in order of precedence:
+ * - [authState] (production, #95): every personal setting is scoped to the signed-in account; while
+ *   signed out the defaults are shown and nothing personal is written.
+ * - [accountUidFlow]/[currentAccountUid] (#101): only sensor pauses and consent follow the supplied
+ *   account; other personal settings use the device-wide keys.
+ * - neither: device-wide keys for everything.
  */
 class DataStoreAppPreferencesRepository(
     private val dataStore: DataStore<Preferences>,
     private val sensorPreferencesStore: GroupCapturePreferencesStore? = null,
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val authState: StateFlow<AuthState>? = null,
+    private val accountUidFlow: Flow<String>? = null,
+    currentAccountUid: (() -> String)? = null,
 ) : AppPreferencesRepository {
 
     constructor(
@@ -70,8 +82,18 @@ class DataStoreAppPreferencesRepository(
         if (dataStoreLoaded && sensorStoreLoaded) _isHydrated.value = true
     }
 
+    private val sensorAccountUid: (() -> String)? = currentAccountUid
+
     @Volatile
-    private var currentAccountUid: String? = (authState?.value as? AuthState.SignedIn)?.user?.uid
+    private var activeAccountUid: String? = (authState?.value as? AuthState.SignedIn)?.user?.uid
+
+    // #101 (C0573): a slower update must not overwrite a newer one in the published state.
+    private val sensorUpdateLock = Any()
+    private var sensorUpdateRevision = 0L
+
+    private val safeData: Flow<Preferences> = dataStore.data.catch { error ->
+        if (error is IOException) emit(emptyPreferences()) else throw error
+    }
 
     private val _autoSaveEnabled = MutableStateFlow(false)
     override val autoSaveEnabled: StateFlow<Boolean> = _autoSaveEnabled.asStateFlow()
@@ -100,7 +122,20 @@ class DataStoreAppPreferencesRepository(
                 }
         }
 
-        if (authState == null) {
+        if (authState == null && accountUidFlow != null) {
+            scope.launch {
+                accountUidFlow.collectLatest { accountUid ->
+                    val pausesFlow = sensorPreferencesStore?.observeGlobalPauses(accountUid)
+                        ?: safeData.map { prefs -> prefs.toGlobalSensorPauses(accountUid) }
+                    pausesFlow.collect { pauses ->
+                        if (sensorAccountUid?.invoke() == accountUid) {
+                            _globalSensorPauses.value = pauses
+                        }
+                        markSensorStoreLoaded()
+                    }
+                }
+            }
+        } else if (authState == null) {
             if (sensorPreferencesStore != null) {
                 scope.launch {
                     sensorPreferencesStore.observeGlobalPauses().collect { pauses ->
@@ -114,7 +149,7 @@ class DataStoreAppPreferencesRepository(
                 var sensorObservation: Job? = null
                 authState.collect { state ->
                     val uid = (state as? AuthState.SignedIn)?.user?.uid
-                    currentAccountUid = uid
+                    activeAccountUid = uid
                     sensorObservation?.cancel()
                     resetPersonalState()
                     if (uid != null) {
@@ -123,7 +158,7 @@ class DataStoreAppPreferencesRepository(
                         if (sensorPreferencesStore != null) {
                             sensorObservation = scope.launch {
                                 sensorPreferencesStore.observeGlobalPauses(uid).collect { pauses ->
-                                    if (currentAccountUid == uid) {
+                                    if (activeAccountUid == uid) {
                                         _globalSensorPauses.value = pauses
                                     }
                                     markSensorStoreLoaded()
@@ -143,16 +178,16 @@ class DataStoreAppPreferencesRepository(
 
     override suspend fun setAutoSave(enabled: Boolean) {
         if (!canWritePersonalSettings()) return
-        val uid = currentAccountUid
+        val uid = activeAccountUid
         dataStore.edit { prefs -> prefs[autoSaveKey(uid)] = enabled }
-        if (currentAccountUid == uid) _autoSaveEnabled.value = enabled
+        if (activeAccountUid == uid) _autoSaveEnabled.value = enabled
     }
 
     override suspend fun setVisualizerEnabled(enabled: Boolean) {
         if (!canWritePersonalSettings()) return
-        val uid = currentAccountUid
+        val uid = activeAccountUid
         dataStore.edit { prefs -> prefs[visualizerKey(uid)] = enabled }
-        if (currentAccountUid == uid) _visualizerEnabled.value = enabled
+        if (activeAccountUid == uid) _visualizerEnabled.value = enabled
     }
 
     override suspend fun setOnboardingCompleted(completed: Boolean) {
@@ -162,31 +197,37 @@ class DataStoreAppPreferencesRepository(
 
     override suspend fun setMusicProvider(provider: MusicProviderType) {
         if (!canWritePersonalSettings()) return
-        val uid = currentAccountUid
+        val uid = activeAccountUid
         dataStore.edit { prefs -> prefs[musicProviderKey(uid)] = provider.rawValue }
-        if (currentAccountUid == uid) _musicProvider.value = provider
+        if (activeAccountUid == uid) _musicProvider.value = provider
     }
 
     override suspend fun updateGlobalSensorPauses(
         transform: (GlobalSensorPauses) -> GlobalSensorPauses,
     ) {
         if (!canWritePersonalSettings()) return
-        val uid = currentAccountUid
-        if (sensorPreferencesStore != null) {
-            val updated = sensorPreferencesStore.updateGlobalPauses(uid, transform)
-            dataStore.edit { prefs -> writeGlobalPauses(prefs, updated, uid) }
-            if (currentAccountUid == uid) _globalSensorPauses.value = updated
-            return
+        val uid = sensorAccountForWrite()
+        val revision = synchronized(sensorUpdateLock) { ++sensorUpdateRevision }
+        val updated = if (sensorPreferencesStore != null) {
+            sensorPreferencesStore.updateGlobalPauses(uid, transform).also { result ->
+                dataStore.edit { prefs -> writeGlobalPauses(prefs, result, uid) }
+            }
+        } else {
+            var result = GlobalSensorPauses()
+            dataStore.edit { prefs ->
+                val current = prefs.toGlobalSensorPauses(uid)
+                result = transform(current)
+                writeGlobalPauses(prefs, result, uid)
+            }
+            result
         }
-
-        var updated = GlobalSensorPauses()
-        dataStore.edit { prefs ->
-            val current = prefs.toGlobalSensorPauses(uid)
-            updated = transform(current)
-            writeGlobalPauses(prefs, updated, uid)
-        }
-        if (currentAccountUid == uid) _globalSensorPauses.value = updated
+        val stillCurrent = sensorAccountForWrite() == uid &&
+            synchronized(sensorUpdateLock) { sensorUpdateRevision == revision }
+        if (stillCurrent) _globalSensorPauses.value = updated
     }
+
+    private fun sensorAccountForWrite(): String? =
+        if (authState == null && sensorAccountUid != null) sensorAccountUid.invoke() else activeAccountUid
 
     suspend fun clearAccount(accountUid: String) {
         sensorPreferencesStore?.clearAccount(accountUid)
@@ -206,13 +247,13 @@ class DataStoreAppPreferencesRepository(
             }
             prefs.remove(personalMigrationKey(accountUid))
         }
-        if (currentAccountUid == accountUid) resetPersonalState()
+        if (activeAccountUid == accountUid) resetPersonalState()
     }
 
     private fun canWritePersonalSettings(): Boolean {
         if (authState == null) return true
         val uid = (authState.value as? AuthState.SignedIn)?.user?.uid
-        currentAccountUid = uid
+        activeAccountUid = uid
         return uid != null
     }
 
@@ -225,7 +266,7 @@ class DataStoreAppPreferencesRepository(
 
     private fun render(prefs: Preferences) {
         _onboardingCompleted.value = prefs[KEY_ONBOARDING_COMPLETE] ?: false
-        val uid = currentAccountUid
+        val uid = activeAccountUid
         if (authState != null && uid == null) {
             resetPersonalState()
             return
@@ -233,7 +274,7 @@ class DataStoreAppPreferencesRepository(
         _autoSaveEnabled.value = prefs[autoSaveKey(uid)] ?: false
         _visualizerEnabled.value = prefs[visualizerKey(uid)] ?: false
         _musicProvider.value = MusicProviderType.fromRaw(prefs[musicProviderKey(uid)])
-        if (sensorPreferencesStore == null) {
+        if (sensorPreferencesStore == null && !(authState == null && accountUidFlow != null)) {
             _globalSensorPauses.value = prefs.toGlobalSensorPauses(uid)
         }
     }
@@ -279,6 +320,9 @@ class DataStoreAppPreferencesRepository(
     }
 
     companion object {
+        /** Account used by #101 callers when nobody is signed in. */
+        const val DEFAULT_ACCOUNT_UID = "local"
+
         val KEY_AUTO_SAVE: Preferences.Key<Boolean> =
             booleanPreferencesKey("automatically_save_sent_taps_to_camera_roll")
         val KEY_SHOW_VISUALIZER: Preferences.Key<Boolean> =
