@@ -19,6 +19,11 @@ import android.view.inspector.WindowInspector
 import androidx.annotation.VisibleForTesting
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.window.DialogWindowProvider
@@ -30,7 +35,8 @@ import androidx.compose.ui.window.DialogWindowProvider
  * Compose dialogs and Material bottom sheets live in their own windows, so the overlay's pointer
  * modifier never sees their touches. While enabled, every dialog window of the host activity (found
  * through [DialogWindowProvider]) is observed at the [Window.Callback] level, without consuming events,
- * and the same rings are drawn in that window's overlay.
+ * and the same rings are drawn in that window's overlay. Popups have no window object; see
+ * [visualizePopupTouches].
  */
 @Composable
 internal fun VisualizeDialogWindowTouches(enabled: Boolean) {
@@ -42,6 +48,34 @@ internal fun VisualizeDialogWindowTouches(enabled: Boolean) {
         onDispose { visualizer.stop() }
     }
 }
+
+/** Whether an enclosing [TouchVisualizerOverlay] is on; read inside popups, which inherit locals. */
+internal val LocalTouchVisualizerEnabled = compositionLocalOf { false }
+
+private val observedPopupPointers = LinkedHashSet<TouchPointerBuffer>()
+
+/**
+ * Draws touch rings inside a Compose popup (DropdownMenu, Popup) while the visualizer is on.
+ *
+ * A popup is a bare view added to the WindowManager: it has no [Window] or [DialogWindowProvider],
+ * and its root view exposes no public touch hook, so [VisualizeDialogWindowTouches] cannot see it.
+ * Popup content does inherit composition locals, so every popup's content applies this modifier
+ * (a source-guard test enforces it). Touches are observed on the Initial pass and never consumed.
+ */
+fun Modifier.visualizePopupTouches(): Modifier = composed {
+    val enabled = LocalTouchVisualizerEnabled.current
+    val pointerBuffer = remember { TouchPointerBuffer() }
+    val pointerVersion = remember { mutableIntStateOf(0) }
+    DisposableEffect(pointerBuffer, enabled) {
+        if (enabled) observedPopupPointers += pointerBuffer
+        onDispose { observedPopupPointers -= pointerBuffer }
+    }
+    touchRings(enabled, pointerBuffer, pointerVersion)
+}
+
+/** Test hook: pointers currently visualized in each popup observed by [visualizePopupTouches]. */
+@VisibleForTesting
+fun visualizedPopupTouchPointerCounts(): List<Int> = observedPopupPointers.map { it.count }
 
 /** Test hook: pointers currently visualized in [window], or `null` when the window is not observed. */
 @VisibleForTesting
