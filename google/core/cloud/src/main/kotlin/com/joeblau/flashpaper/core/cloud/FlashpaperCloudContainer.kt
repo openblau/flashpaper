@@ -186,8 +186,14 @@ class FlashpaperCloudContainer(
     private val pushDelegate = object : CloudPushSyncDelegate {
         override fun isAppInForeground(): Boolean = isAppInForeground.invoke()
 
-        override fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult =
-            peerPush.receive(payload)
+        override suspend fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult {
+            authRepository.awaitSessionRestored()
+            val result = peerPush.receive(payload)
+            kotlinx.coroutines.coroutineScope {
+                result.followUps.forEach { followUp -> launch { followUp() } }
+            }
+            return result
+        }
 
         override suspend fun onPeerMediaBackgroundSyncRequested(
             peerId: String?,
@@ -216,6 +222,7 @@ class FlashpaperCloudContainer(
                 groupRepository = groupRepository,
                 messageRepository = messageRepository,
                 targetGroupId = payload[FlashpaperMessagingService.KEY_GROUP_ID],
+                targetAccountUid = payload[FlashpaperMessagingService.KEY_RECIPIENT_UID],
             )
             return result.isSuccess
         }

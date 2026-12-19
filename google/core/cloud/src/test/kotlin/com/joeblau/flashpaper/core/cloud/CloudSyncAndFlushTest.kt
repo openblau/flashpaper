@@ -1978,4 +1978,39 @@ class CloudSyncAndFlushTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun coalescedFollowUpFailureIsReturnedToEveryWaiter() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val coordinator = InboxRefreshCoordinator(scope)
+            val firstStarted = CompletableDeferred<Unit>()
+            val releaseFirst = CompletableDeferred<Unit>()
+            val scans = AtomicInteger(0)
+            val first = async {
+                coordinator.request(triggeredByPush = false) {
+                    if (scans.incrementAndGet() == 1) {
+                        firstStarted.complete(Unit)
+                        releaseFirst.await()
+                        InboxSyncOutcome.NO_DATA
+                    } else {
+                        InboxSyncOutcome.FAILED
+                    }
+                }
+            }
+            firstStarted.await()
+            val pushed = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                coordinator.request(triggeredByPush = true) {
+                    InboxSyncOutcome.NO_DATA
+                }
+            }
+            kotlinx.coroutines.yield()
+            releaseFirst.complete(Unit)
+            assertEquals(InboxSyncOutcome.FAILED, first.await())
+            assertEquals(InboxSyncOutcome.FAILED, pushed.await())
+            assertEquals(2, scans.get())
+        } finally {
+            scope.cancel()
+        }
+    }
 }

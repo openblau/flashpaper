@@ -66,6 +66,9 @@ class InboxSyncWorker(
                     inputData.getString(FlashpaperMessagingService.KEY_RECORD_ID)?.let {
                         put(FlashpaperMessagingService.KEY_RECORD_ID, it)
                     }
+                    inputData.getString(FlashpaperMessagingService.KEY_RECIPIENT_UID)?.let {
+                        put(FlashpaperMessagingService.KEY_RECIPIENT_UID, it)
+                    }
                     inputData.getString(KEY_RECORD_TYPE)?.let {
                         put(KEY_RECORD_TYPE, it)
                     }
@@ -111,6 +114,7 @@ class InboxSyncWorker(
                 .putString(FlashpaperMessagingService.KEY_TYPE, payload[FlashpaperMessagingService.KEY_TYPE])
                 .putString(FlashpaperMessagingService.KEY_GROUP_ID, payload[FlashpaperMessagingService.KEY_GROUP_ID])
                 .putString(FlashpaperMessagingService.KEY_RECORD_ID, payload[FlashpaperMessagingService.KEY_RECORD_ID])
+                .putString(FlashpaperMessagingService.KEY_RECIPIENT_UID, payload[FlashpaperMessagingService.KEY_RECIPIENT_UID])
                 .putString(KEY_RECORD_TYPE, payload[KEY_RECORD_TYPE])
                 .build()
 

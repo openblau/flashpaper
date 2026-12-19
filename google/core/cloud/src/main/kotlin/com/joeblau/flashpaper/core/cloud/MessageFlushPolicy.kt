@@ -384,7 +384,12 @@ class InboxRefreshCoordinator(
                         } catch (t: Throwable) {
                             InboxSyncResult(InboxSyncOutcome.FAILED, t)
                         }
-                        if (outcome != InboxSyncOutcome.NEW_DATA) outcome = next.outcome
+                        // A failed follow-up pass fails every coalesced waiter; NEW_DATA survives otherwise.
+                        outcome = when {
+                            next.outcome == InboxSyncOutcome.FAILED -> InboxSyncOutcome.FAILED
+                            outcome == InboxSyncOutcome.NEW_DATA -> InboxSyncOutcome.NEW_DATA
+                            else -> next.outcome
+                        }
                         failure = next.failure
                         val repeatAgain = mutex.withLock {
                             if (created.needsRefresh) {

@@ -381,7 +381,10 @@ class CloudPkiRepository(
                     if (restored == null) {
                         localAgreement = null
                         localSigning = null
-                        clearActiveIdentitySecrets()
+                        // An incomplete identity in this account's (or an unscoped legacy) slot is
+                        // regenerated in place so its grace keys survive; only another account's
+                        // active identity is cleared.
+                        if (!matchesAccount && activeUid != null) clearActiveIdentitySecrets()
                     }
                 }
 
@@ -475,8 +478,12 @@ class CloudPkiRepository(
 
                 // 2. Fresh device install: generate fresh device-local v2 keys,
                 // publish ONLY the public keys, and purge any legacy cloud private key backups.
+                // A surviving grace key keeps its original rotation time so every reader agrees on
+                // when it expires; without one the metadata records no rotation.
+                val (_, graceRotatedAtMs) = readKeyMetadata()
+                val keepsGraceKey = secretKeyStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY) != null
                 generateAndPublishNewKeys(uid = uid, backend = backend)
-                writeKeyMetadata(CURRENT_KEY_GENERATION, 0L)
+                writeKeyMetadata(CURRENT_KEY_GENERATION, if (keepsGraceKey) graceRotatedAtMs else 0L)
                 rememberIdentity(uid)
                 if (backend is FirestoreRemotePkiStoreBackend) {
                     backend.purgeLegacyPrivateKeys(uid)
@@ -527,7 +534,10 @@ class CloudPkiRepository(
                 ?.takeIf { it.size == PublicKeyCryptography.KEY_SIZE_BYTES }
                 ?: return@withLock listOf(current)
             val legacyPub = PublicKeyCryptography.deriveAgreementPublicKey(legacyPriv)
-            if (legacyPub.contentEquals(current.publicKey)) return@withLock listOf(current)
+            // Only a grace key this account rotated away from may decrypt its traffic.
+            val uid = currentUidProvider() ?: return@withLock listOf(current)
+            val owned = secretKeyStore.readKey("legacyPairing.$uid")?.contentEquals(legacyPub) == true
+            if (!owned || legacyPub.contentEquals(current.publicKey)) return@withLock listOf(current)
             listOf(current, AgreementKeyPair(legacyPriv, legacyPub))
         }
     }
