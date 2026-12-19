@@ -110,6 +110,7 @@ import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -117,7 +118,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -154,10 +154,39 @@ fun renderMessagesWatermarkBitmap(
     )
 }
 
+/** Raw keyboard geometry sample: usable IME width, IME bottom inset and nav-bar inset, in dp. */
+internal data class KeyboardGeometrySample(
+    val imeWidthDp: Float?,
+    val imeHeightDp: Float,
+    val navBarDp: Float,
+)
+
+/**
+ * #104 (C0518): commits keyboard geometry only once it has stopped changing for [settleMs] and
+ * passes the docked full-width filter, so IME animation frames are never committed as the
+ * measured keyboard size.
+ */
 @OptIn(FlowPreview::class)
-internal fun Flow<Float>.settledKeyboardHeights(
+internal suspend fun Flow<KeyboardGeometrySample>.collectSettledKeyboardMeasurements(
+    viewportWidthDp: Float,
     settleMs: Long = FlashMediaGeometry.KEYBOARD_SETTLE_MS,
-): Flow<Float> = debounce(settleMs).filter { it > 100f }
+    onCommit: (imeWidthDp: Float, imeHeightDp: Float) -> Unit,
+) {
+    distinctUntilChanged()
+        .debounce(settleMs)
+        .collect { sample ->
+            val imeWidthDp = sample.imeWidthDp ?: return@collect
+            if (CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
+                    viewportWidthDp = viewportWidthDp,
+                    imeWidthDp = imeWidthDp,
+                    imeHeightDp = sample.imeHeightDp,
+                    bottomInsetDp = sample.navBarDp,
+                )
+            ) {
+                onCommit(imeWidthDp, sample.imeHeightDp)
+            }
+        }
+}
 
 internal fun activateShutterAccessibility(
     isRecording: Boolean,
@@ -182,14 +211,48 @@ internal fun stopRecordingForPreviewLoss(
     if (!previewAvailable && isRecording) stopRecording()
 }
 
-internal suspend fun Job?.settleForShutterRelease(
-    endedCleanly: Boolean,
-    holdAttempted: Boolean,
+/**
+ * One shutter press: after [holdThresholdMs] it begins video through [onHoldBeginVideo], which
+ * may suspend while draft storage initializes. [release] decides between photo, cancel, and
+ * stopping video.
+ *
+ * #104 (C0520): a clean release that arrives while the hold start is still pending must not
+ * cancel it. It waits for the start to finish, then stops the recording that just started.
+ */
+internal class ShutterPressSession(
+    private val scope: CoroutineScope,
+    holdThresholdMs: Long,
+    onHoldBeginVideo: suspend () -> Boolean,
 ) {
-    if (endedCleanly && holdAttempted) {
-        this?.join()
-    } else {
-        this?.cancel()
+    private var holdAttempted = false
+    private var startedVideo = false
+    private var holdJob: Job? = scope.launch {
+        delay(holdThresholdMs)
+        holdAttempted = true
+        startedVideo = onHoldBeginVideo()
+    }
+
+    fun release(
+        endedCleanly: Boolean,
+        onTapPhoto: () -> Unit,
+        onReleaseVideo: () -> Unit,
+        onCancelPress: () -> Unit,
+    ) {
+        val job = holdJob ?: return
+        holdJob = null
+        if (endedCleanly && holdAttempted && !job.isCompleted) {
+            scope.launch {
+                job.join()
+                if (startedVideo) onReleaseVideo()
+            }
+            return
+        }
+        job.cancel()
+        when {
+            !endedCleanly -> onCancelPress()
+            startedVideo -> onReleaseVideo()
+            !holdAttempted -> onTapPhoto()
+        }
     }
 }
 
@@ -256,7 +319,7 @@ fun MessagesCompanionScreen(
     val navBarInsets = WindowInsets.navigationBars
 
     // Sync live CameraX binding availability into coordinator state machine
-    LaunchedEffect(cameraState.isBound, uiState.cameraSessionActive, coordinator.currentCameraGeneration) {
+    LaunchedEffect(cameraState.isBound, uiState.cameraSessionActive, uiState.cameraGeneration) {
         val previewAvailable = cameraState.isBound && uiState.cameraSessionActive
         stopRecordingForPreviewLoss(
             previewAvailable = previewAvailable,
@@ -270,7 +333,7 @@ fun MessagesCompanionScreen(
     }
 
     // 3-second startup timeout -> "The camera hasn’t started yet." + "Try Camera Again"
-    LaunchedEffect(uiState.cameraSessionActive, uiState.cameraReady, coordinator.currentCameraGeneration) {
+    LaunchedEffect(uiState.cameraSessionActive, uiState.cameraReady, uiState.cameraGeneration) {
         val generation = coordinator.currentCameraGeneration
         if (uiState.cameraSessionActive && !uiState.cameraReady && generation != null) {
             delay(MessagesCompanionCoordinator.CAMERA_STARTUP_TIMEOUT_MS)
@@ -505,33 +568,21 @@ fun MessagesCompanionScreen(
                         with(density) {
                             val imeLeftDp = imeInsets.getLeft(this, layoutDirection).toDp().value
                             val imeRightDp = imeInsets.getRight(this, layoutDirection).toDp().value
-                            Triple(
-                                CameraEditorPanelMetrics.usableKeyboardWidthDp(
+                            KeyboardGeometrySample(
+                                imeWidthDp = CameraEditorPanelMetrics.usableKeyboardWidthDp(
                                     viewportWidthDp = viewportWidthDp,
                                     imeLeftDp = imeLeftDp,
                                     imeRightDp = imeRightDp,
                                 ),
-                                imeInsets.getBottom(this).toDp().value,
-                                navBarInsets.getBottom(this).toDp().value,
+                                imeHeightDp = imeInsets.getBottom(this).toDp().value,
+                                navBarDp = navBarInsets.getBottom(this).toDp().value,
                             )
                         }
+                    }.collectSettledKeyboardMeasurements(viewportWidthDp) { imeWidthDp, imeHeightDp ->
+                        measuredImeHeightDp = imeHeightDp
+                        measuredImeWidthDp = imeWidthDp
+                        measuredImeViewportHeightDp = viewportHeightDp
                     }
-                        .distinctUntilChanged()
-                        // #104 (C0518): commit only settled keyboard geometry, not animation frames.
-                        .debounce(FlashMediaGeometry.KEYBOARD_SETTLE_MS)
-                        .collect { (imeWidthDp, imeHeightDp, navDp) ->
-                            if (imeWidthDp != null && CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
-                                    viewportWidthDp = viewportWidthDp,
-                                    imeWidthDp = imeWidthDp,
-                                    imeHeightDp = imeHeightDp,
-                                    bottomInsetDp = navDp,
-                                )
-                            ) {
-                                measuredImeHeightDp = imeHeightDp
-                                measuredImeWidthDp = imeWidthDp
-                                measuredImeViewportHeightDp = viewportHeightDp
-                            }
-                        }
                 }
 
                 val previewHeightDp = if (uiState.isExpanded) {
@@ -615,7 +666,7 @@ fun MessagesCompanionScreen(
                                 CameraPreviewSurface(
                                     controller = cameraController,
                                     previewState = previewState,
-                                    sessionKey = coordinator.currentCameraGeneration,
+                                    sessionKey = uiState.cameraGeneration,
                                     gesturesEnabled = false,
                                     verticalDragZoomEnabled = false,
                                     modifier = Modifier.fillMaxSize(),
@@ -1027,13 +1078,11 @@ private fun FlashShutterControl(
                     if (!latestOnPressDown()) return@awaitEachGesture
                     down.consume()
 
-                    var holdAttempted = false
-                    var startedVideo = false
-                    var holdJob: Job? = scope.launch {
-                        delay(MessagesCompanionCoordinator.HOLD_TO_RECORD_THRESHOLD_MS)
-                        holdAttempted = true
-                        startedVideo = latestOnHoldBeginVideo()
-                    }
+                    val press = ShutterPressSession(
+                        scope = scope,
+                        holdThresholdMs = MessagesCompanionCoordinator.HOLD_TO_RECORD_THRESHOLD_MS,
+                        onHoldBeginVideo = { latestOnHoldBeginVideo() },
+                    )
 
                     var lastY = down.position.y
                     var endedCleanly = false
@@ -1055,28 +1104,12 @@ private fun FlashShutterControl(
                             }
                         }
                     } finally {
-                        val pendingStart = holdJob?.takeIf {
-                            endedCleanly && holdAttempted && !it.isCompleted
-                        }
-                        if (pendingStart != null) {
-                            scope.launch {
-                                pendingStart.settleForShutterRelease(
-                                    endedCleanly = true,
-                                    holdAttempted = true,
-                                )
-                                if (startedVideo) latestOnReleaseVideo()
-                            }
-                        } else {
-                            holdJob?.cancel()
-                            if (!endedCleanly) {
-                                latestOnCancelPress()
-                            } else if (startedVideo) {
-                                latestOnReleaseVideo()
-                            } else if (!holdAttempted) {
-                                latestOnTapPhoto()
-                            }
-                        }
-                        holdJob = null
+                        press.release(
+                            endedCleanly = endedCleanly,
+                            onTapPhoto = { latestOnTapPhoto() },
+                            onReleaseVideo = { latestOnReleaseVideo() },
+                            onCancelPress = { latestOnCancelPress() },
+                        )
                     }
                 }
             },

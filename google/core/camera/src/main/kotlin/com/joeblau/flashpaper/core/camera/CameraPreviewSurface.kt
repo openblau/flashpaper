@@ -201,6 +201,36 @@ fun rememberCameraPreviewState(
 }
 
 /**
+ * Binds the camera once [owner] and [target] exist, and unbinds then binds again whenever
+ * [controller] or [sessionKey] changes, so a restarted capture session always gets a fresh
+ * preview binding.
+ */
+@Composable
+internal fun <O : Any, V : Any> CameraSessionBindingEffect(
+    controller: Any,
+    owner: O?,
+    target: V?,
+    sessionKey: Any?,
+    bind: suspend (owner: O, target: V) -> Unit,
+    unbind: () -> Unit,
+) {
+    val latestBind by rememberUpdatedState(bind)
+    val latestUnbind by rememberUpdatedState(unbind)
+
+    LaunchedEffect(controller, owner, target, sessionKey) {
+        val resolvedOwner = owner ?: return@LaunchedEffect
+        val resolvedTarget = target ?: return@LaunchedEffect
+        latestBind(resolvedOwner, resolvedTarget)
+    }
+
+    DisposableEffect(controller, sessionKey) {
+        onDispose {
+            latestUnbind()
+        }
+    }
+}
+
+/**
  * Full-bleed 4-layer camera preview surface mirroring `CameraPreviewView.swift` 1:1:
  * 1. CameraX `PreviewView` (`FILL_CENTER`, `COMPATIBLE` texture mode for guaranteed Compose overlay z-order,
  *    strictly identity transform — never 3D flipped or scaled down).
@@ -257,21 +287,20 @@ fun CameraPreviewSurface(
         }
     }
 
-    LaunchedEffect(controller, resolvedLifecycleOwner, previewViewRef, sessionKey) {
-        val owner = resolvedLifecycleOwner ?: return@LaunchedEffect
-        val targetView = previewViewRef ?: return@LaunchedEffect
-        controller.bind(
-            lifecycleOwner = owner,
-            previewView = targetView,
-            initialFacing = initialFacing,
-        )
-    }
-
-    DisposableEffect(controller, sessionKey) {
-        onDispose {
-            controller.unbind()
-        }
-    }
+    CameraSessionBindingEffect(
+        controller = controller,
+        owner = resolvedLifecycleOwner,
+        target = previewViewRef,
+        sessionKey = sessionKey,
+        bind = { owner, targetView ->
+            controller.bind(
+                lifecycleOwner = owner,
+                previewView = targetView,
+                initialFacing = initialFacing,
+            )
+        },
+        unbind = { controller.unbind() },
+    )
 
     Box(
         modifier = modifier

@@ -7,8 +7,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.toList
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -74,12 +75,34 @@ class MessagesReliabilityTest {
     fun routeChangesReplacePickerMimeFilters() {
         val coordinator = MessagesCompanionCoordinator()
         assertEquals(PickerMediaFilter.ALL, coordinator.uiState.value.pickerFilter)
+        val local = UUID.randomUUID()
+        // An explicit host conversation key keeps the same thread across new intents, so the
+        // filter must change even when the conversation does not.
+        val thread = FlashThread(local = local, conversationKey = "host:conversation-a")
 
-        coordinator.updatePickerFilter(PickerMediaFilter.PHOTO_ONLY)
+        fun pickerRoute(mimeType: String?) = FlashIncomingIntentRouter.resolve(
+            action = Intent.ACTION_GET_CONTENT,
+            dataUriString = null,
+            mimeType = mimeType,
+            conversationKey = "conversation-a",
+        )
+
+        coordinator.applyIncomingRoute(pickerRoute("image/*"), thread)
         assertEquals(PickerMediaFilter.PHOTO_ONLY, coordinator.uiState.value.pickerFilter)
-        coordinator.updatePickerFilter(PickerMediaFilter.VIDEO_ONLY)
+
+        coordinator.applyIncomingRoute(pickerRoute("video/*"), thread)
         assertEquals(PickerMediaFilter.VIDEO_ONLY, coordinator.uiState.value.pickerFilter)
-        coordinator.updatePickerFilter(PickerMediaFilter.ALL)
+
+        coordinator.applyIncomingRoute(
+            pickerRoute("image/jpeg"),
+            FlashThread(local = local, conversationKey = "host:conversation-b"),
+        )
+        assertEquals(PickerMediaFilter.PHOTO_ONLY, coordinator.uiState.value.pickerFilter)
+
+        coordinator.applyIncomingRoute(
+            FlashIncomingIntentRouter.resolve(action = null, dataUriString = null, mimeType = null),
+            thread,
+        )
         assertEquals(PickerMediaFilter.ALL, coordinator.uiState.value.pickerFilter)
     }
 
@@ -140,6 +163,29 @@ class MessagesReliabilityTest {
     }
 
     @Test
+    fun cameraRestartPublishesNewGenerationThroughObservableState() {
+        val coordinator = MessagesCompanionCoordinator()
+        coordinator.willBecomeActive(FlashThread(local = UUID.randomUUID()))
+        coordinator.didBecomeActive()
+
+        val before = coordinator.uiState.value
+        assertNotNull(before.cameraGeneration)
+        assertEquals(coordinator.currentCameraGeneration, before.cameraGeneration)
+
+        coordinator.stopCamera()
+        assertNull(coordinator.uiState.value.cameraGeneration)
+        coordinator.startCamera()
+        val after = coordinator.uiState.value
+
+        // The preview's rebind key lives in uiState, so a restart is observable even when every
+        // other field ends up equal to the state before the restart.
+        assertNotEquals(before.cameraGeneration, after.cameraGeneration)
+        assertEquals(coordinator.currentCameraGeneration, after.cameraGeneration)
+        assertEquals(before.copy(cameraGeneration = after.cameraGeneration), after)
+        assertNotEquals(before, after)
+    }
+
+    @Test
     fun previewLossStopsRecordingWithoutDuplicateStopActions() {
         var stopCount = 0
         stopRecordingForPreviewLoss(previewAvailable = false, isRecording = true) { stopCount += 1 }
@@ -193,44 +239,96 @@ class MessagesReliabilityTest {
     @Test
     fun cleanReleaseDuringDraftInitializationStartsThenStopsRecording() = runTest {
         val storageReady = CompletableDeferred<Unit>()
-        var isRecording = false
-        var stopCount = 0
-        val holdJob = launch {
-            storageReady.await()
-            isRecording = true
-        }
-        val releaseJob = launch {
-            holdJob.settleForShutterRelease(endedCleanly = true, holdAttempted = true)
-            if (isRecording) {
-                isRecording = false
-                stopCount += 1
-            }
-        }
+        val events = mutableListOf<String>()
+        val press = ShutterPressSession(
+            scope = this,
+            holdThresholdMs = HOLD_MS,
+            onHoldBeginVideo = {
+                events += "beginRequested"
+                storageReady.await()
+                events += "recordingStarted"
+                true
+            },
+        )
 
-        testScheduler.runCurrent()
-        assertEquals(0, stopCount)
+        advanceTimeBy(HOLD_MS + 1)
+        assertEquals(listOf("beginRequested"), events)
+
+        // Finger lifts while draft storage is still initializing.
+        press.release(
+            endedCleanly = true,
+            onTapPhoto = { events += "photo" },
+            onReleaseVideo = { events += "stop" },
+            onCancelPress = { events += "cancel" },
+        )
+        runCurrent()
+        assertEquals(listOf("beginRequested"), events)
+
         storageReady.complete(Unit)
-        releaseJob.join()
+        advanceUntilIdle()
+        assertEquals(listOf("beginRequested", "recordingStarted", "stop"), events)
+    }
 
-        assertEquals(1, stopCount)
-        assertFalse(isRecording)
-        assertTrue(holdJob.isCompleted)
+    @Test
+    fun shutterReleaseDecisionsCoverTapCancelAndStartedVideo() = runTest {
+        fun session(events: MutableList<String>, began: Boolean = true) = ShutterPressSession(
+            scope = this,
+            holdThresholdMs = HOLD_MS,
+            onHoldBeginVideo = {
+                events += "begin"
+                began
+            },
+        )
+        fun ShutterPressSession.releaseInto(events: MutableList<String>, cleanly: Boolean) = release(
+            endedCleanly = cleanly,
+            onTapPhoto = { events += "photo" },
+            onReleaseVideo = { events += "stop" },
+            onCancelPress = { events += "cancel" },
+        )
+
+        val tap = mutableListOf<String>()
+        session(tap).also { advanceTimeBy(HOLD_MS / 2) }.releaseInto(tap, cleanly = true)
+        advanceUntilIdle()
+        assertEquals(listOf("photo"), tap)
+
+        val cancelled = mutableListOf<String>()
+        session(cancelled).also { advanceTimeBy(HOLD_MS / 2) }.releaseInto(cancelled, cleanly = false)
+        advanceUntilIdle()
+        assertEquals(listOf("cancel"), cancelled)
+
+        val recorded = mutableListOf<String>()
+        session(recorded).also { advanceTimeBy(HOLD_MS + 1) }.releaseInto(recorded, cleanly = true)
+        advanceUntilIdle()
+        assertEquals(listOf("begin", "stop"), recorded)
+
+        val refused = mutableListOf<String>()
+        session(refused, began = false).also { advanceTimeBy(HOLD_MS + 1) }.releaseInto(refused, cleanly = true)
+        advanceUntilIdle()
+        assertEquals(listOf("begin"), refused)
     }
 
     @Test
     fun keyboardHeightCommitsOnlyAfterAnimationSettles() = runTest {
-        val settled = flow {
-            emit(180f)
+        val viewport = 400f
+        val commits = mutableListOf<Pair<Float, Float>>()
+        flow {
+            emit(KeyboardGeometrySample(imeWidthDp = viewport, imeHeightDp = 180f, navBarDp = 24f))
             delay(40)
-            emit(240f)
+            emit(KeyboardGeometrySample(imeWidthDp = viewport, imeHeightDp = 240f, navBarDp = 24f))
             delay(40)
-            emit(300f)
+            emit(KeyboardGeometrySample(imeWidthDp = viewport, imeHeightDp = 300f, navBarDp = 24f))
             delay(120)
-            emit(0f)
+            // Settled but floating (not full width): rejected by the docked filter.
+            emit(KeyboardGeometrySample(imeWidthDp = 300f, imeHeightDp = 280f, navBarDp = 24f))
             delay(120)
-        }.settledKeyboardHeights(settleMs = 100).toList()
+            // Collapsed keyboard is not taller than the nav bar: rejected.
+            emit(KeyboardGeometrySample(imeWidthDp = viewport, imeHeightDp = 0f, navBarDp = 24f))
+            delay(120)
+        }.collectSettledKeyboardMeasurements(viewportWidthDp = viewport, settleMs = 100) { width, height ->
+            commits += width to height
+        }
 
-        assertEquals(listOf(300f), settled)
+        assertEquals(listOf(viewport to 300f), commits)
     }
 
     @Test
@@ -413,5 +511,9 @@ class MessagesReliabilityTest {
         assertEquals(188, size.height)
         assertEquals(0, size.width % 2)
         assertEquals(0, size.height % 2)
+    }
+
+    private companion object {
+        const val HOLD_MS: Long = MessagesCompanionCoordinator.HOLD_TO_RECORD_THRESHOLD_MS
     }
 }

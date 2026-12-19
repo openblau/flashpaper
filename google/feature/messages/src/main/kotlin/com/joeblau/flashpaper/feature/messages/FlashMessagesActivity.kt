@@ -10,6 +10,7 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -59,6 +60,8 @@ class FlashMessagesActivity : ComponentActivity() {
     private var hasPromptedAudioPermission: Boolean = false
     private val localDeviceThreadId: UUID = UUID.randomUUID()
     private var anonymousIntentId: UUID = UUID.randomUUID()
+    /** True only while the current intent is the initial launch and it came from Flashpaper itself. */
+    private var currentIntentLaunchedBySelf: Boolean = false
 
     private val cameraAndAudioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -106,6 +109,8 @@ class FlashMessagesActivity : ComponentActivity() {
             scope = lifecycleScope,
         )
 
+        currentIntentLaunchedBySelf = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            launchedFromUid == Process.myUid()
         val initialRoute = FlashIncomingIntentRouter.resolve(intent, callingPackage)
         activeRoute = initialRoute
 
@@ -166,6 +171,8 @@ class FlashMessagesActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        // launchedFromUid describes the original launch, not this new intent.
+        currentIntentLaunchedBySelf = false
         anonymousIntentId = UUID.randomUUID()
         val nextRoute = FlashIncomingIntentRouter.resolve(intent, callingPackage)
         activeRoute = nextRoute
@@ -202,11 +209,6 @@ class FlashMessagesActivity : ComponentActivity() {
 
     private fun applyIncomingRoute(route: FlashIncomingRoute) {
         cameraController.stopRecording()
-        val pickerFilter = when (route) {
-            is FlashIncomingRoute.AttachmentPicker -> route.filter
-            else -> PickerMediaFilter.ALL
-        }
-        coordinator.updatePickerFilter(pickerFilter)
         val threadKey = when (route) {
             is FlashIncomingRoute.AttachmentPicker -> FlashConversationIdentity.key(
                 routeKind = "picker",
@@ -227,29 +229,9 @@ class FlashMessagesActivity : ComponentActivity() {
             conversationKey = threadKey,
         )
 
-        when (route) {
-            is FlashIncomingRoute.AttachmentPicker -> {
-                coordinator.willBecomeActive(
-                    thread = thread,
-                    presentationStyle = FlashPresentationStyle.COMPACT,
-                )
-            }
-
-            is FlashIncomingRoute.DirectCompose -> {
-                coordinator.willBecomeActive(
-                    thread = thread,
-                    presentationStyle = FlashPresentationStyle.COMPACT,
-                )
-                route.initialErrorMessage?.let { coordinator.report(it) }
-            }
-
-            is FlashIncomingRoute.OpenReceivedFlash -> {
-                coordinator.willBecomeActive(
-                    thread = thread,
-                    presentationStyle = FlashPresentationStyle.COMPACT,
-                )
-                openIncomingFlashAsync(route)
-            }
+        coordinator.applyIncomingRoute(route, thread)
+        if (route is FlashIncomingRoute.OpenReceivedFlash) {
+            openIncomingFlashAsync(route)
         }
     }
 
@@ -281,7 +263,13 @@ class FlashMessagesActivity : ComponentActivity() {
     private fun openIncomingFlashAsync(route: FlashIncomingRoute.OpenReceivedFlash) {
         val mediaUri = route.mediaUriString
         val linkUrl = route.link?.canonicalAppLink
-        if (mediaUri == null || !FlashReceivedMediaAccess.hasAuthorizedReadAccess(this, intent, mediaUri)) {
+        if (mediaUri == null || !FlashReceivedMediaAccess.hasAuthorizedReadAccess(
+                context = this,
+                intent = intent,
+                uriString = mediaUri,
+                trustedInternalLaunch = currentIntentLaunchedBySelf,
+            )
+        ) {
             coordinator.replyInConversation()
             return
         }

@@ -80,13 +80,40 @@ object FlashReceivedMediaAccess {
     internal fun hasReadGrantFlag(intentFlags: Int): Boolean =
         intentFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0
 
+    /**
+     * The platform only verifies the sender's access for `Intent.data` and `Intent.clipData` when
+     * `FLAG_GRANT_READ_URI_PERMISSION` is set; a URI carried only in an extra is never checked.
+     * The media URI must therefore be one of those platform-checked URIs.
+     */
+    internal fun isPlatformGrantedUri(intent: Intent, uriString: String): Boolean {
+        if (intent.data?.toString() == uriString) return true
+        val clip = intent.clipData ?: return false
+        for (index in 0 until clip.itemCount) {
+            if (clip.getItemAt(index)?.uri?.toString() == uriString) return true
+        }
+        return false
+    }
+
+    /** True when [uriString] points into Flashpaper's own private Messages draft provider. */
+    internal fun isPrivateDraftUri(context: Context, uriString: String): Boolean =
+        Uri.parse(uriString).authority.equals(FlashMessagesFileProvider.authority(context), ignoreCase = true)
+
+    /**
+     * Requires the received media URI to be a strict `content://` URI that the sender granted
+     * through the platform (data or clip data with the read-grant flag) and that is readable.
+     * Flashpaper's own draft provider is never accepted from an external launch, because
+     * Flashpaper can always read it and would otherwise expose private drafts.
+     */
     fun hasAuthorizedReadAccess(
         context: Context,
         intent: Intent?,
         uriString: String?,
+        trustedInternalLaunch: Boolean = false,
     ): Boolean {
         val allowedUri = FlashIncomingIntentRouter.allowedLocalMediaUri(uriString) ?: return false
         if (intent == null || !hasReadGrantFlag(intent.flags)) return false
+        if (!isPlatformGrantedUri(intent, allowedUri)) return false
+        if (!trustedInternalLaunch && isPrivateDraftUri(context, allowedUri)) return false
         return runCatching {
             context.contentResolver.openAssetFileDescriptor(Uri.parse(allowedUri), "r")?.use { true } == true
         }.getOrDefault(false)

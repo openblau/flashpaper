@@ -120,7 +120,28 @@ class MessagesMediaInstrumentedTest {
                 flashLink = FlashMessageLink.encodeAppLink(),
                 shouldExpire = false,
             )
-            assertTrue(FlashReceivedMediaAccess.hasAuthorizedReadAccess(context, viewer, uri.toString()))
+            // Private drafts are only readable through the viewer for Flashpaper's own launches.
+            assertFalse(FlashReceivedMediaAccess.hasAuthorizedReadAccess(context, viewer, uri.toString()))
+            assertTrue(
+                FlashReceivedMediaAccess.hasAuthorizedReadAccess(
+                    context,
+                    viewer,
+                    uri.toString(),
+                    trustedInternalLaunch = true,
+                ),
+            )
+            val forgedExtraOnly = Intent(Intent.ACTION_VIEW, Uri.parse(FlashMessageLink.encodeAppLink())).apply {
+                putExtra(FlashMessageLink.EXTRA_MEDIA_URI, uri.toString())
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            assertFalse(
+                FlashReceivedMediaAccess.hasAuthorizedReadAccess(
+                    context,
+                    forgedExtraOnly,
+                    uri.toString(),
+                    trustedInternalLaunch = true,
+                ),
+            )
             assertNotNull(viewer.clipData)
             val route = FlashIncomingIntentRouter.resolve(viewer, context.packageName)
             assertTrue(route is FlashIncomingRoute.OpenReceivedFlash)

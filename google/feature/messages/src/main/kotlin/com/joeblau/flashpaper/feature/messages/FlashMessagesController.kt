@@ -254,6 +254,11 @@ data class MessagesCompanionUiState(
     val viewer: FlashViewerUiState? = null,
     val alert: FlashAlertState? = null,
     val pickerFilter: PickerMediaFilter = PickerMediaFilter.ALL,
+    /**
+     * Current camera session generation. Observable so the preview rebinds on every restart,
+     * even when the rest of the state is unchanged (#104 C0436).
+     */
+    val cameraGeneration: UUID? = null,
 ) {
     val isExpanded: Boolean
         get() = presentationStyle == FlashPresentationStyle.EXPANDED
@@ -361,6 +366,27 @@ class MessagesCompanionCoordinator(
 
     fun updatePickerFilter(filter: PickerMediaFilter) {
         _uiState.update { it.copy(pickerFilter = filter) }
+    }
+
+    /**
+     * Applies a freshly resolved incoming route (initial launch or `onNewIntent`): replaces the
+     * picker MIME filter, activates [thread], and surfaces any routing error. Received-flash
+     * media opening stays with the host, which owns the intent and its URI grants.
+     */
+    fun applyIncomingRoute(route: FlashIncomingRoute, thread: FlashThread) {
+        updatePickerFilter(
+            when (route) {
+                is FlashIncomingRoute.AttachmentPicker -> route.filter
+                else -> PickerMediaFilter.ALL
+            },
+        )
+        willBecomeActive(
+            thread = thread,
+            presentationStyle = FlashPresentationStyle.COMPACT,
+        )
+        if (route is FlashIncomingRoute.DirectCompose) {
+            route.initialErrorMessage?.let { report(it) }
+        }
     }
 
     // MARK: - Conversation & Presentation Lifecycle (MessagesViewController.swift parity)
@@ -509,6 +535,7 @@ class MessagesCompanionCoordinator(
         cameraGeneration = gen
         _uiState.update {
             it.copy(
+                cameraGeneration = gen,
                 cameraReady = false,
                 cameraSessionActive = false,
                 isShutterPressed = false,
@@ -542,6 +569,7 @@ class MessagesCompanionCoordinator(
         cameraGeneration = null
         _uiState.update { state ->
             state.copy(
+                cameraGeneration = null,
                 editor = state.editor.showTool(CameraEditorTool.NONE, expanded = state.isExpanded)
                     .setRecordingVideo(false),
                 cameraReady = false,
