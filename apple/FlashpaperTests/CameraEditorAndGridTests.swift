@@ -99,6 +99,39 @@ struct GroupInvitationTests {
         #expect(confirmed.entry.state == .member && confirmed.entry.viaLink == true)
     }
 
+    @Test func handoffAcknowledgesBeforeRevocationAndStopsAfterFailure() async throws {
+        enum SyntheticFailure: Error { case step }
+        var events = [String]()
+        try await PeerHandoff.run(
+            registerRoute: { events.append("register") },
+            sendAcknowledgement: { events.append("acknowledge") },
+            revokeOldRoute: { events.append("revoke") }
+        )
+        #expect(events == ["register", "acknowledge", "revoke"])
+
+        for failedStep in 1...2 {
+            events.removeAll()
+            var failed = false
+            do {
+                try await PeerHandoff.run(
+                    registerRoute: {
+                        events.append("register")
+                        if failedStep == 1 { throw SyntheticFailure.step }
+                    },
+                    sendAcknowledgement: {
+                        events.append("acknowledge")
+                        if failedStep == 2 { throw SyntheticFailure.step }
+                    },
+                    revokeOldRoute: { events.append("revoke") }
+                )
+            } catch {
+                failed = true
+            }
+            #expect(failed)
+            #expect(events == (failedStep == 1 ? ["register"] : ["register", "acknowledge"]))
+        }
+    }
+
     @Test("Each phone link admits one new member independently, even when issued together")
     func independentPhoneLinks() throws {
         let suite = UUID().uuidString

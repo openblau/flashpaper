@@ -82,6 +82,7 @@ export class Live extends DurableObject {
       socket.close(4001, "Session limit");
       return;
     }
+    socket.serializeAttachment(state);
     const other = this.other(state.side);
     if (!other) { socket.send("wait"); return; }
     if (Date.now() >= other.deserializeAttachment().expires) {
@@ -89,7 +90,6 @@ export class Live extends DurableObject {
       socket.send("wait");
       return;
     }
-    socket.serializeAttachment(state);
     other.send(data);
   }
 

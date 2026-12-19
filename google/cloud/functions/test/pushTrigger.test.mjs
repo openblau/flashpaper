@@ -260,6 +260,7 @@ describe("Firestore-to-FCM silent push trigger", () => {
 
     const deletedDevices = [];
     const sent = [];
+    let aliceDeadToken = "tok-alice-dead";
 
     const deviceDocsByUid = {
       owner: [
@@ -267,7 +268,8 @@ describe("Firestore-to-FCM silent push trigger", () => {
       ],
       alice: [
         { id: "dev-good", get: (k) => (k === "fcmToken" ? "tok-alice-good" : undefined) },
-        { id: "dev-dead", get: (k) => (k === "fcmToken" ? "tok-alice-dead" : undefined) },
+        { id: "dev-dead", get: (k) => (k === "fcmToken" ? aliceDeadToken : undefined) },
+        { id: "dev-expired", get: (k) => (k === "fcmToken" ? "tok-alice-expired" : undefined) },
       ],
       charlie: [
         { id: "tok-charlie-id", get: () => undefined },
@@ -277,6 +279,10 @@ describe("Firestore-to-FCM silent push trigger", () => {
     globalThis.__fpAdminMock = {
       apps: [{}],
       db: {
+        runTransaction: async (run) => run({
+          get: async (ref) => ref.get(),
+          delete: async (ref) => ref.delete(),
+        }),
         collection: (col) => ({
           doc: (id) => ({
             get: async () => ({
@@ -298,10 +304,22 @@ describe("Firestore-to-FCM silent push trigger", () => {
             collection: (sub) => {
               if (col === "users" && sub === "devices") {
                 return {
-                  get: async () => ({ docs: deviceDocsByUid[id] ?? [] }),
+                  get: async () => ({
+                    docs: (deviceDocsByUid[id] ?? []).filter((doc) => !deletedDevices.includes(`${id}/${doc.id}`)),
+                  }),
                   doc: (tokenId) => ({
+                    id: tokenId,
+                    get: async () => ({
+                      id: tokenId,
+                      exists: !deletedDevices.includes(`${id}/${tokenId}`),
+                      get: (field) => {
+                        if (deletedDevices.includes(`${id}/${tokenId}`)) return undefined;
+                        return deviceDocsByUid[id]?.find((doc) => doc.id === tokenId)?.get(field);
+                      },
+                    }),
                     delete: async () => {
-                      deletedDevices.push(`${id}/${tokenId}`);
+                      const path = `${id}/${tokenId}`;
+                      if (!deletedDevices.includes(path)) deletedDevices.push(path);
                     },
                   }),
                 };
@@ -328,13 +346,13 @@ describe("Firestore-to-FCM silent push trigger", () => {
       messaging: {
         sendEachForMulticast: async (message) => {
           sent.push(message);
-          return {
-            responses: message.tokens.map((t) =>
-              t === "tok-alice-dead"
-                ? { success: false, error: { code: "messaging/registration-token-not-registered" } }
-                : { success: true },
-            ),
-          };
+          const responses = message.tokens.map((t) =>
+            t === "tok-alice-dead" || t === "tok-alice-expired"
+              ? { success: false, error: { code: "messaging/registration-token-not-registered" } }
+              : { success: true },
+          );
+          if (message.tokens.includes("tok-alice-dead")) aliceDeadToken = "tok-alice-new";
+          return { responses };
         },
       },
     };
@@ -363,7 +381,7 @@ describe("Firestore-to-FCM silent push trigger", () => {
     });
     assert.deepEqual(sent[0].android, { priority: "high", collapseKey: "inbox_sync", ttl: 86_400_000 });
     // Group owner + accepted members (excluding sender bob) ALL receive the VideoEnvelope push!
-    assert.deepEqual(sent[1].tokens, ["tok-owner-1", "tok-alice-good", "tok-alice-dead", "tok-charlie-id"]);
+    assert.deepEqual(sent[1].tokens, ["tok-owner-1", "tok-alice-good", "tok-alice-new", "tok-charlie-id"]);
     assert.deepEqual(sent[1].data, {
       type: "inbox_sync",
       groupId: "g-1",
@@ -377,7 +395,39 @@ describe("Firestore-to-FCM silent push trigger", () => {
       recordType: "Message",
       recordId: "pub-1",
     });
-    assert.deepEqual(deletedDevices, ["alice/dev-dead", "alice/dev-dead"]);
+    assert.deepEqual(deletedDevices, ["alice/dev-expired"]);
+    assert.equal(aliceDeadToken, "tok-alice-new");
+  });
+
+  it("bounds fan-out batches and emits the same coalesced wakeup on trigger retries", async () => {
+    const devices = Array.from({ length: 501 }, (_, i) => ({
+      uid: "alice", tokenId: `device-${i}`, token: `token-${i}`,
+    }));
+    const sent = [];
+    const params = {
+      groupId: "group-capacity",
+      recordType: "Message",
+      recordId: "message-retry",
+      recipientUids: ["alice"],
+      senderUid: "bob",
+      loadDeviceTokens: async () => devices,
+      sendMulticast: async (message) => {
+        sent.push(message);
+        return { responses: message.tokens.map(() => ({ success: true })) };
+      },
+      pruneTokens: async () => assert.fail("successful deliveries must not prune tokens"),
+    };
+
+    const result = await dispatchSilentPushForRecord(params);
+    assert.equal(result.deliveredCount, 501);
+    assert.deepEqual(sent.map((message) => message.tokens.length), [500, 1]);
+    assert.ok(sent.every((message) => message.android.collapseKey === "inbox_sync"));
+    assert.deepEqual(sent[0].data, sent[1].data);
+
+    await dispatchSilentPushForRecord(params);
+    assert.equal(sent.length, 4);
+    assert.deepEqual(sent[2], sent[0]);
+    assert.deepEqual(sent[3], sent[1]);
   });
 });
 
