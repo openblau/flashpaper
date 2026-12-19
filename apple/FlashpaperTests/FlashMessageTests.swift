@@ -61,6 +61,25 @@ struct FlashMessageTests {
         #expect(shutter.isHidden)
     }
 
+    @Test func cameraModeChangeWaitsForActiveRecording() {
+        var transition = RecordingModeTransition()
+        let immediate = transition.request(isRecording: false)
+        #expect(immediate)
+        let firstDeferred = transition.request(isRecording: true)
+        #expect(!firstDeferred)
+        let secondDeferred = transition.request(isRecording: true)
+        #expect(!secondDeferred)
+        let resolved = transition.recordingResolved()
+        #expect(resolved)
+        let duplicate = transition.recordingResolved()
+        #expect(!duplicate)
+        let cancelledRequest = transition.request(isRecording: true)
+        #expect(!cancelledRequest)
+        transition.cancel()
+        let cancelled = transition.recordingResolved()
+        #expect(!cancelled)
+    }
+
     @Test func sizeControlFollowsMessagesAndNeverInsertsACapture() throws {
         let host = MessageHost()
         let camera = try host.openCamera()

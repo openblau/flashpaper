@@ -49,6 +49,8 @@ nonisolated enum MediaCapture: Sendable {
 nonisolated enum FileExtension: String, Sendable {
     case mov
     case heic
+    case jpg
+    case png
     case dat
 }
 
@@ -93,6 +95,7 @@ struct World {
 
     let currentLocationSubject = CurrentValueSubject<CLLocation?, Never>(nil)
     let currentAddressSubject = CurrentValueSubject<String?, Never>(nil)
+    let currentLocationSnapshotSubject = CurrentValueSubject<LocationSnapshot?, Never>(nil)
 
     let musicSyncSubject = CurrentValueSubject<Bool, Never>(false)
     let inboxURLsSubject = CurrentValueSubject<InboxRequestState, Never>(.idle)

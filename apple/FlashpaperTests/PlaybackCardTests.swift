@@ -246,6 +246,44 @@ struct PlaybackCardTests {
         #expect(files.dropFirst().allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
     }
 
+    @Test("Metal dissolve pauses in the background and resumes without a time jump")
+    @MainActor
+    func suspendDissolve() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let stack = UIView(frame: CGRect(origin: .zero, size: size))
+        controller.view.addSubview(stack)
+        let effect = FlashpaperCardDissolve()
+        let rendererDeadline = ContinuousClock.now + .seconds(10)
+        while !effect.hasPreparedRenderer, ContinuousClock.now < rendererDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(effect.hasPreparedRenderer)
+        var completed = false
+        effect.run(on: stack) { completed = true }
+        let preparedDeadline = ContinuousClock.now + .seconds(10)
+        while effect.isDisplayLinkPaused == nil, !completed, ContinuousClock.now < preparedDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(!completed)
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: UIApplication.shared)
+        #expect(effect.isRenderingSuspended && effect.isDisplayLinkPaused == true)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!completed)
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: UIApplication.shared)
+        #expect(!effect.isRenderingSuspended && effect.isDisplayLinkPaused == false)
+        let finishDeadline = ContinuousClock.now + .seconds(10)
+        while !completed, ContinuousClock.now < finishDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(completed && stack.isHidden && stack.layer.mask == nil)
+    }
+
     @Test("A preview arriving under a moving card leaves the gesture intact")
     @MainActor
     func arrivalDuringDrag() throws {

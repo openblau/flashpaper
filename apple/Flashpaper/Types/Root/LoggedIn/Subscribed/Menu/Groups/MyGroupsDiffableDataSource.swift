@@ -62,7 +62,7 @@ final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<Int, 
         }
         reorderingHandlers.didReorder = { transaction in
             guard let account = Current.cloudKitUserSubject.value?.recordID.recordName else { return }
-            let records = GroupPages.reordered(from: transaction.initialSnapshot, to: transaction.finalSnapshot)
+            guard let records = GroupPages.reordered(from: transaction.initialSnapshot, to: transaction.finalSnapshot) else { return }
             Current.groupPages.save(records.filter { $0.recordType != "PhoneGroup" }, account: account)
         }
     }

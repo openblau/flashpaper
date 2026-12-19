@@ -104,14 +104,14 @@ nonisolated enum MovieTimelineAlignment {
             ? min(videoRange.end, containerDuration)
             : videoRange.end
 
-        if let audioRange, audioRange.isValid, !audioRange.isEmpty,
-           audioRange.duration.isNumeric, audioRange.duration > .zero {
+        if let audioRange {
+            guard audioRange.isValid, !audioRange.isEmpty,
+                  audioRange.duration.isNumeric, audioRange.duration > .zero else { return .invalid }
             let overlapStart = max(start, max(.zero, audioRange.start))
             let overlapEnd = min(end, audioRange.end)
-            if overlapEnd > overlapStart {
-                start = overlapStart
-                end = overlapEnd
-            }
+            guard overlapEnd > overlapStart else { return .invalid }
+            start = overlapStart
+            end = overlapEnd
         }
 
         let duration = end - start
@@ -456,9 +456,13 @@ nonisolated final class CapturePreroll {
 
         // Keep a rolling window up to live handoff instead of freezing early and leaving a startup hole.
         let cutoffTime = time - CMTime(seconds: Self.maxWindowSeconds, preferredTimescale: 600)
-        while let oldest = frames.first,
-              oldest.sample.presentationTimeStamp < cutoffTime || frames.count >= Self.maxTotalFrames {
+        while let oldest = frames.first, oldest.sample.presentationTimeStamp < cutoffTime {
             let removed = frames.removeFirst()
+            if removed.video { videoCount = max(0, videoCount - 1) }
+        }
+        while frames.count >= Self.maxTotalFrames {
+            let index = isVideo ? 0 : (frames.firstIndex(where: { !$0.video }) ?? 0)
+            let removed = frames.remove(at: index)
             if removed.video { videoCount = max(0, videoCount - 1) }
         }
 
@@ -482,6 +486,8 @@ nonisolated final class CapturePreroll {
             frames.append((sample, false))
         }
     }
+
+    var bufferedCounts: (video: Int, total: Int) { (videoCount, frames.count) }
 
     func drain(into recording: MovieRecording, startingAt overrideStart: CMTime? = nil) throws {
         let effectiveStart = overrideStart.map { max(pressedAt, $0) } ?? pressedAt
@@ -627,8 +633,11 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
                     recording = movie
                     self.completion = completion
                 } catch {
-                    movie.cancel()
-                    Task { @MainActor in completion(.failure(error)) }
+                    let cancelled = movie.cancel()
+                    Task { @MainActor in
+                        await cancelled.value
+                        completion(.failure(error))
+                    }
                 }
             }
         } catch {
@@ -714,12 +723,15 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
             try recording.append(sample, isVideo: isVideo, residualRotationDegrees: residualRotation)
             if drainID != nil, recording.hasReachedRelease { finishRecording() }
         } catch {
-            recording?.cancel()
+            let cancelled = recording?.cancel()
             drainID = nil
             self.recording = nil
             let callback = completion
             completion = nil
-            Task { @MainActor in callback?(.failure(error)) }
+            Task { @MainActor in
+                await cancelled?.value
+                callback?(.failure(error))
+            }
         }
     }
 }
@@ -757,9 +769,10 @@ private nonisolated final class MovieTrack: Sendable {
         }
     }
 
-    func cancel() {
+    func cancel() -> Task<Void, Error> {
         consumer.cancel()
         samples.finish()
+        return consumer
     }
 
     func finish() -> Task<Void, Error> {
@@ -792,8 +805,10 @@ nonisolated final class MovieRecording {
     private var lastVideoEnd: CMTime?
     private var observedFrameDuration = CMTime(value: 1, timescale: 30)
     private var pendingAudio: [CMSampleBuffer] = []
+    private static let maximumPendingAudioBuffers = 256
     private var lastAudioTime: CMTime?
     let targetVideoSize: CGSize
+    var pendingAudioCount: Int { pendingAudio.count }
 
     init(url: URL,
          videoSettings: [String: Any],
@@ -905,7 +920,8 @@ nonisolated final class MovieRecording {
             // Buffer continuous microphone audio across stabilization delay and mid-recording
             // camera flips so no audio packets are dropped while waiting for the next lens.
             pendingAudio.append(sample)
-            while sessionStart == nil, let first = pendingAudio.first, (time - first.presentationTimeStamp).seconds > 2.0 {
+            while pendingAudio.count > Self.maximumPendingAudioBuffers ||
+                    (sessionStart == nil && pendingAudio.first.map({ (time - $0.presentationTimeStamp).seconds > 2.0 }) == true) {
                 pendingAudio.removeFirst()
             }
         }
@@ -941,12 +957,18 @@ nonisolated final class MovieRecording {
         ]
     }
 
-    func cancel() {
+    @discardableResult
+    func cancel() -> Task<Void, Never> {
         lastFrame = nil
         normalizer.invalidate()
-        video.cancel()
-        audio?.cancel()
-        writer.cancelWriting()
+        let picture = video.cancel()
+        let sound = audio?.cancel()
+        nonisolated(unsafe) let writer = self.writer
+        if writer.status == .writing { writer.cancelWriting() }
+        return Task {
+            _ = await picture.result
+            if let sound { _ = await sound.result }
+        }
     }
 
     func finish(_ completion: @escaping @Sendable (Result<URL, Error>) -> Void) {
@@ -973,25 +995,37 @@ nonisolated final class MovieRecording {
                 self.lastVideoEnd = cutoff
                 try flushAudio()
             } catch {
-                cancel()
-                completion(.failure(error))
+                let cancelled = cancel()
+                Task {
+                    await cancelled.value
+                    completion(.failure(error))
+                }
                 return
             }
         }
         guard let lastVideoEnd, let sessionStart else {
-            cancel()
-            completion(.failure(RecordingError.noFrames))
+            let cancelled = cancel()
+            Task {
+                await cancelled.value
+                completion(.failure(RecordingError.noFrames))
+            }
             return
         }
         let end = min(cutoff ?? lastVideoEnd, lastVideoEnd)
         guard end > sessionStart else {
-            cancel()
-            completion(.failure(RecordingError.noFrames))
+            let cancelled = cancel()
+            Task {
+                await cancelled.value
+                completion(.failure(RecordingError.noFrames))
+            }
             return
         }
         guard audio == nil || lastAudioTime != nil else {
-            cancel()
-            completion(.failure(RecordingError.noAudio))
+            let cancelled = cancel()
+            Task {
+                await cancelled.value
+                completion(.failure(RecordingError.noAudio))
+            }
             return
         }
         if let onLastFrame, let buffer = lastFrame {
@@ -1018,6 +1052,8 @@ nonisolated final class MovieRecording {
                 picture.cancel()
                 sound?.cancel()
                 if writer.status == .writing { writer.cancelWriting() }
+                _ = await picture.result
+                if let sound { _ = await sound.result }
                 completion(.failure(error))
             }
         }

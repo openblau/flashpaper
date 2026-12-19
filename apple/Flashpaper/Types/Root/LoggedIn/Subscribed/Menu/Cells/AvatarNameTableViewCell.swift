@@ -47,8 +47,7 @@ final class AvatarNameTableViewCell: UITableViewCell {
         let cachedName = UserDefaults.standard.string(forKey: Constant.currentUserName)
         nameView.text = (cachedName?.isEmpty == false) ? cachedName : "Flashpaper User"
 
-        if let avatarData = UserDefaults.standard.data(forKey: Constant.currentUserAvatar),
-           let image = UIImage(data: avatarData) {
+        if let avatarData = ProfileName.cachedAvatar(), let image = UIImage(data: avatarData) {
             avatarView.setImage(image, for: .normal)
         } else {
             avatarView.setImage(UIImage(systemName: "person.crop.circle.fill"), for: .normal)

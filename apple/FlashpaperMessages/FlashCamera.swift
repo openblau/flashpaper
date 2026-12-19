@@ -8,6 +8,25 @@ import UIKit
 @testable import Flashpaper
 #endif
 
+nonisolated struct RecordingModeTransition {
+    private var pending = false
+
+    mutating func request(isRecording: Bool) -> Bool {
+        guard !isRecording else {
+            pending = true
+            return false
+        }
+        return true
+    }
+
+    mutating func recordingResolved() -> Bool {
+        defer { pending = false }
+        return pending
+    }
+
+    mutating func cancel() { pending = false }
+}
+
 private final class FlashShutter: UIButton {
     private let ring = CAShapeLayer()
     private let centerMark = CAShapeLayer()
@@ -97,6 +116,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     private var configured = false
     private var generation: UUID?
     private var delay: Task<Void, Never>?
+    private var modeTransition = RecordingModeTransition()
     private var photoID: Int64? {
         didSet { editor.isUserInteractionEnabled = photoID == nil && !pressed }
     }
@@ -148,8 +168,13 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         resize.floatButton()
         setExpanded(false)
         resize.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
             Haptics.play(.tap)
-            self?.onToggleSize?()
+            if self.modeTransition.request(isRecording: self.recording) {
+                self.onToggleSize?()
+            } else {
+                self.endMovie()
+            }
         }, for: .touchUpInside)
         NSLayoutConstraint.activate([
             resize.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: 12),
@@ -214,6 +239,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private var keyboardSize: CGSize?
+    private var restingExpandedImage: (container: CGSize, height: CGFloat)?
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -230,11 +256,21 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
             let height = CameraEditorBar.panelHeight(in: screen, measuredKeyboard: keyboardSize)
             let controls = height + editor.bar.bounds.height + 18
             image.size.height = max(bounds.height * 0.35, bounds.height - controls)
-            if editor.mode != .none, editor.bar.frame.minY > 8 {
-                image.size.height = min(image.height, editor.bar.frame.minY - 8)
+            if editor.mode != .none {
+                let currentHeight = editor.frame.height > 0 ? editor.frame.height : image.height
+                image.size.height = min(currentHeight, image.height)
+                if editor.bar.frame.minY > 8 {
+                    image.size.height = min(image.height, editor.bar.frame.minY - 8)
+                }
             }
         }
+        if editor.mode == .none, let resting = restingExpandedImage, resting.container == bounds.size {
+            image.size.height = resting.height
+        }
         editor.frame = image
+        if editor.mode == .none {
+            restingExpandedImage = (bounds.size, image.height)
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         preview.frame = image
@@ -254,6 +290,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     }
 
     func setExpanded(_ expanded: Bool) {
+        if !expanded { restingExpandedImage = nil }
         editor.expanded = expanded
         shutter.expanded = expanded
         welcomePanel.backgroundColor = expanded ? .secondarySystemBackground : .clear
@@ -340,6 +377,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
 
     func stop() {
         editor.show(.none)
+        modeTransition.cancel()
         generation = nil
         previewObservation = nil
         retryDelay?.cancel()
@@ -418,7 +456,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         cancelPress()
         guard takePhoto else { return }
         Haptics.play(.shutter)
-        guard camera.photoOutput.connection(with: .video)?.isActive == true else {
+        guard camera.hasActivePhotoConnection else {
             onError?("The camera is temporarily unavailable.")
             return
         }
@@ -492,6 +530,9 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
                 self.onCapture?(.video(files))
             case .failure:
                 self.onError?("Couldn’t record the video. Try again.")
+            }
+            if self.modeTransition.recordingResolved() {
+                self.onToggleSize?()
             }
         }
     }

@@ -43,7 +43,7 @@ final class ProfileSetupViewController: UIViewController {
         self.onFinish = onFinish
         savedName = ProfileName.usable(profile[UserAliasKey.name] as? String)
         if profile[UserAliasKey.avatar] != nil, Current.cloudKitUserSubject.value?.recordID == profile.recordID,
-           let data = UserDefaults.standard.data(forKey: Constant.currentUserAvatar)
+           let data = ProfileName.cachedAvatar()
         {
             savedPhoto = UIImage(data: data)
         } else {

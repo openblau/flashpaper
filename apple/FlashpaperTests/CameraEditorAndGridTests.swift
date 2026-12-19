@@ -401,8 +401,23 @@ struct CameraGroupGridTests {
         }
     }
 
+    @Test("Camera pages deduplicate records without creating invalid visible items")
+    func uniqueVisibleGroups() throws {
+        let original = CKRecord(recordType: .group)
+        let refreshed = CKRecord(recordType: .group, recordID: original.recordID)
+        refreshed[GroupKey.name] = "Current name"
+        let snapshot = GroupPages.snapshot([original, refreshed])
+        #expect(snapshot.numberOfItems == 1)
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 375, height: 187.5)
+        #expect(grid.showGroups([original, refreshed]) == 1)
+        grid.layoutIfNeeded()
+        #expect(grid.numberOfItems(inSection: 0) == 1)
+        #expect(grid.visibleCell(for: original.recordID) != nil)
+    }
+
     @Test("Dragging a group keeps it on its destination page and repacks the other rows")
-    func moveAcrossPages() {
+    func moveAcrossPages() throws {
         let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
         let initial = GroupPages.snapshot(groups)
         let items = initial.itemIdentifiers
@@ -411,7 +426,7 @@ struct CameraGroupGridTests {
             var final = initial
             final.deleteItems([items[source]])
             final.insertItems([items[source]], beforeItem: items[before])
-            let result = GroupPages.reordered(from: initial, to: final)
+            let result = try #require(GroupPages.reordered(from: initial, to: final))
             var expectedIDs = groups.map(\.recordID)
             let moved = expectedIDs.remove(at: source)
             expectedIDs.insert(moved, at: expected)
@@ -420,8 +435,36 @@ struct CameraGroupGridTests {
         var last = initial
         last.deleteItems([items[16]])
         last.appendItems([items[16]], toSection: 0)
-        let moved = GroupPages.reordered(from: initial, to: last)
+        let moved = try #require(GroupPages.reordered(from: initial, to: last))
         #expect(moved[7].recordID == groups[16].recordID)
+    }
+
+    @Test("Reordering rejects missing, foreign, nil, and duplicate group identifiers")
+    func validateReorderedGroups() {
+        let groups = (0..<3).map { _ in CKRecord(recordType: .group) }
+        let initial = GroupPages.snapshot(groups)
+        let items = initial.itemIdentifiers
+
+        var missing = initial
+        missing.deleteItems([items[1]])
+        #expect(GroupPages.reordered(from: initial, to: missing) == nil)
+
+        var foreign = initial
+        foreign.deleteItems([items[1]])
+        foreign.insertItems([GroupValue(record: CKRecord(recordType: .group))], beforeItem: items[2])
+        #expect(GroupPages.reordered(from: initial, to: foreign) == nil)
+
+        var duplicate = initial
+        let refreshed = CKRecord(recordType: .group, recordID: groups[0].recordID)
+        refreshed[GroupKey.name] = "Refreshed"
+        duplicate.deleteItems([items[1]])
+        duplicate.insertItems([GroupValue(record: refreshed)], beforeItem: items[2])
+        #expect(GroupPages.reordered(from: initial, to: duplicate) == nil)
+
+        var nilRecord = initial
+        nilRecord.deleteItems([items[1]])
+        nilRecord.insertItems([GroupValue(record: nil)], beforeItem: items[2])
+        #expect(GroupPages.reordered(from: initial, to: nilRecord) == nil)
     }
 
     @Test("Group order survives refresh and renaming, isolates accounts and appends new groups")
@@ -712,6 +755,60 @@ struct CameraGroupGridTests {
 
 @Suite("Camera editing and switching", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct CameraFlipAnimationTests {
+    @Test("Pending camera presentations wait for visibility and are consumed once")
+    func presentationQueue() {
+        var queue = CameraPresentationQueue()
+        queue.request(.playback)
+        let blocked = queue.consume(ready: false)
+        #expect(blocked == nil)
+        #expect(queue.pending == .playback)
+        queue.request(.menu)
+        let presented = queue.consume(ready: true)
+        #expect(presented == .menu)
+        let duplicate = queue.consume(ready: true)
+        #expect(duplicate == nil && queue.pending == nil)
+        queue.request(.playback)
+        queue.request(.camera)
+        let dismissed = queue.consume(ready: true)
+        #expect(queue.pending == nil && dismissed == nil)
+        queue.request(.search)
+        queue.request(.none)
+        #expect(queue.pending == nil)
+    }
+
+    @MainActor @Test("The camera menu can reopen without overlapping its previous presentation")
+    func reopenCameraMenu() async throws {
+        let previous = Current.presentViewContollersSubject.value
+        Current.presentViewContollersSubject.send(.none)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = CameraViewController()
+        window.rootViewController = UINavigationController(rootViewController: camera)
+        window.isHidden = false
+        defer {
+            camera.dismiss(animated: false)
+            window.isHidden = true
+            Current.presentViewContollersSubject.send(previous)
+        }
+        window.layoutIfNeeded()
+        let item = try #require(camera.navigationItem.leftBarButtonItem)
+        let action = try #require(item.action)
+        for _ in 0..<2 {
+            UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while camera.presentedViewController == nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let menu = try #require(camera.presentedViewController as? UINavigationController)
+            #expect(menu.topViewController is MenuViewController)
+            camera.dismiss(animated: false)
+            while camera.presentedViewController != nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(camera.presentedViewController == nil)
+        }
+    }
+
     @Test("A stalled preview gets one automatic repair and a retry only if it is still blank")
     @MainActor
     func previewRecovery() async {

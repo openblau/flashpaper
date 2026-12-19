@@ -302,15 +302,14 @@ extension CKContainer {
     private func cacheUserRecord(_ record: CKRecord, uploadedAvatar: Data? = nil) {
         let name = ProfileName.usable(record[UserAliasKey.name] as? String) ?? ProfileName.placeholder
         UserDefaults.standard.set(name, forKey: Constant.currentUserName)
-        if let uploadedAvatar {
-            UserDefaults.standard.set(uploadedAvatar, forKey: Constant.currentUserAvatar)
-        } else if let avatarAsset = record[UserAliasKey.avatar] as? CKAsset,
-           let avatarURL = avatarAsset.fileURL,
-           let imageData = try? Data(contentsOf: avatarURL) {
-            UserDefaults.standard.set(imageData, forKey: Constant.currentUserAvatar)
-        } else if record[UserAliasKey.avatar] == nil || !isCurrentUserAlias(record) {
-            UserDefaults.standard.removeObject(forKey: Constant.currentUserAvatar)
+        let avatar: Data? = if let uploadedAvatar {
+            uploadedAvatar
+        } else if let asset = record[UserAliasKey.avatar] as? CKAsset, let url = asset.fileURL {
+            try? Data(contentsOf: url)
+        } else {
+            nil
         }
+        ProfileName.cacheAvatar(avatar, for: record)
         if let data = try? CKRecord.archive(record: record) {
             UserDefaults.standard.set(data, forKey: Constant.userAccount)
         }
@@ -336,6 +335,30 @@ nonisolated enum ProfileName {
             if let name = sender(record[UserAliasKey.name] as? String) { return name }
         }
         return sender(defaults.string(forKey: Constant.currentUserName))
+    }
+
+    private static func avatarKey(for profile: CKRecord) -> String {
+        "\(Constant.currentUserAvatar).\(profile.recordID.recordName)"
+    }
+
+    static func cacheAvatar(_ data: Data?, for profile: CKRecord, defaults: UserDefaults = .standard) {
+        let scoped = avatarKey(for: profile)
+        if let data {
+            defaults.set(data, forKey: scoped)
+            defaults.set(data, forKey: Constant.currentUserAvatar)
+        } else {
+            defaults.removeObject(forKey: scoped)
+            defaults.removeObject(forKey: Constant.currentUserAvatar)
+        }
+    }
+
+    static func cachedAvatar(defaults: UserDefaults = .standard) -> Data? {
+        guard let data = defaults.data(forKey: Constant.userAccount),
+              let record = try? CKRecord.unarchive(data: data),
+              let owner = record[UserAliasKey.creator] as? CKRecord.Reference,
+              owner.recordID.recordName == defaults.string(forKey: Constant.currentUserRecordName),
+              record[UserAliasKey.avatar] != nil else { return nil }
+        return defaults.data(forKey: avatarKey(for: record))
     }
 
     static func usable(_ name: String?) -> String? {
