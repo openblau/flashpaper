@@ -219,10 +219,8 @@ class CloudGroupRepository(
         runCatching {
             val user = authRepository.currentUserOrNull()
                 ?: throw CloudSyncError.AccountUnavailable()
-            val title = name.trim()
-            if (title.isEmpty()) {
-                throw CloudSyncError.ValidationError("Group name must not be empty.")
-            }
+            val title = GroupName.usable(name)
+                ?: throw CloudSyncError.ValidationError("Group name must contain 1 to 120 characters.")
 
             val now = clockMs()
             val groupId = UUID.randomUUID().toString()
@@ -267,10 +265,8 @@ class CloudGroupRepository(
         runCatching {
             val uid = authRepository.currentUidOrNull()
                 ?: throw CloudSyncError.AccountUnavailable()
-            val title = name.trim()
-            if (title.isEmpty()) {
-                throw CloudSyncError.ValidationError("Group name must not be empty.")
-            }
+            val title = GroupName.usable(name)
+                ?: throw CloudSyncError.ValidationError("Group name must contain 1 to 120 characters.")
 
             val currentList = if (_groups.value.isNotEmpty()) _groups.value else readPersistedGroups(uid)
             val existing = currentList.firstOrNull { it.id == groupId }
@@ -303,7 +299,7 @@ class CloudGroupRepository(
             if (useFirebase()) {
                 val token = InviteLinkParser.parseInviteToken(updated.shareUrl)
                 if (token != null || updated.members.any { it.uid != updated.ownerUid }) {
-                    saveGroupToFirestore(updated, inviteToken = token)
+                    saveGroupToFirestore(updated, inviteToken = null)
                 }
                 savePersonalGroup(updated)
             }
@@ -331,31 +327,13 @@ class CloudGroupRepository(
 
             if (useFirebase() && (existing.shareUrl != null || existing.members.any { it.uid != existing.ownerUid })) {
                 val db = FirebaseFirestore.getInstance()
-                InviteLinkParser.parseInviteToken(existing.shareUrl)?.let { token ->
-                    runCatching {
-                        db.collection(CloudSchema.COLLECTION_INVITES).document(token).delete().await()
-                    }
-                }
-                val ref = db.collection(CloudSchema.COLLECTION_GROUPS).document(groupId)
-                // Clean up orphaned messages, videoEnvelopes, videoReceipts, and member docs before deleting the group.
-                for (sub in listOf(
-                    CloudSchema.SUBCOLLECTION_MESSAGES,
-                    CloudSchema.SUBCOLLECTION_VIDEO_ENVELOPES,
-                    CloudSchema.SUBCOLLECTION_VIDEO_RECEIPTS,
-                )) {
-                    runCatching {
-                        val docs = ref.collection(sub).get(Source.SERVER).await().documents
-                        for (chunk in docs.chunked(400)) {
-                            val subBatch = db.batch()
-                            chunk.forEach { subBatch.delete(it.reference) }
-                            subBatch.commit().await()
-                        }
-                    }
-                }
-                val members = ref.collection("members").get(Source.SERVER).await()
                 val batch = db.batch()
-                members.documents.filterNot { it.id == uid }.forEach { batch.delete(it.reference) }
-                batch.delete(ref)
+                InviteLinkParser.parseInviteToken(existing.shareUrl)?.let { token ->
+                    batch.delete(db.collection(CloudSchema.COLLECTION_INVITES).document(token))
+                }
+                batch.delete(db.collection(CloudSchema.COLLECTION_GROUPS).document(groupId))
+                // The retried group-deletion trigger recursively removes members, messages,
+                // envelopes, receipts, invite proofs and legacy Storage blobs.
                 batch.commit().await()
             }
 
@@ -404,23 +382,11 @@ class CloudGroupRepository(
                 throw CloudSyncError.NotFound("This person is no longer in the group.")
             }
             val shared = useFirebase()
-            val remaining = if (shared) removeSharedMembership(groupId, uid, memberUid)
+            val oldToken = InviteLinkParser.parseInviteToken(group.shareUrl)
+            val remaining = if (shared) removeSharedMembership(groupId, uid, memberUid, oldToken)
                 else group.members.filterNot { it.uid == memberUid }
 
-            // Revoke the existing Firestore invite token so the removed member cannot rejoin using it.
-            val oldToken = InviteLinkParser.parseInviteToken(group.shareUrl)
-            if (oldToken != null) {
-                localInviteRegistry.remove(oldToken)
-                if (shared) {
-                    runCatching {
-                        FirebaseFirestore.getInstance()
-                            .collection(CloudSchema.COLLECTION_INVITES)
-                            .document(oldToken)
-                            .update(mapOf("revoked" to true, "updatedAtEpochMs" to clockMs()))
-                            .await()
-                    }
-                }
-            }
+            oldToken?.let(localInviteRegistry::remove)
 
             if (authRepository.currentUidOrNull() != uid) throw CloudSyncError.AccountUnavailable()
             val current = groups.value
@@ -429,6 +395,7 @@ class CloudGroupRepository(
             val updated = latest.copy(
                 members = remaining,
                 shareUrl = null,
+                hasActiveInvite = if (shared) false else latest.hasActiveInvite,
                 updatedAtEpochMs = clockMs(),
             )
             persistLocalGroups(uid, current.map { if (it.id == groupId) updated else it })
@@ -442,6 +409,7 @@ class CloudGroupRepository(
         groupId: String,
         actorUid: String,
         memberUid: String,
+        inviteToken: String? = null,
     ): List<GroupMember> {
         require(memberUid.isNotBlank() && '/' !in memberUid)
         val db = FirebaseFirestore.getInstance()
@@ -455,13 +423,21 @@ class CloudGroupRepository(
             }
             val fresh = parseGroupSnapshot(snapshot, actorUid)
             val remaining = fresh.members.filterNot { it.uid == memberUid }
-            if (tx.get(membership).exists()) tx.delete(membership)
-            tx.update(ref, mapOf(
-                "memberUids" to FieldValue.arrayRemove(memberUid),
-                "members" to remaining.map(::memberToMap),
-                CloudSchema.GroupKey.USER_COUNT.rawValue to remaining.size,
-                "updatedAtEpochMs" to clockMs(),
-            ))
+            if (tx.get(membership).exists()) {
+                tx.delete(membership.collection("inviteProof").document("current"))
+                tx.delete(membership)
+            }
+            if (inviteToken != null) {
+                tx.delete(db.collection(CloudSchema.COLLECTION_INVITES).document(inviteToken))
+            }
+            tx.update(ref, buildMap {
+                put("memberUids", FieldValue.arrayRemove(memberUid))
+                put("members", remaining.map(::memberToMap))
+                put(CloudSchema.GroupKey.USER_COUNT.rawValue, remaining.size)
+                put("rosterChangeUid", memberUid)
+                put("updatedAtEpochMs", clockMs())
+                if (inviteToken != null) put("hasActiveInvite", false)
+            })
             remaining
         }.await()
     }
@@ -493,6 +469,7 @@ class CloudGroupRepository(
         if (group.isReadOnly) {
             return Result.failure(CloudSyncError.MissingShareUrl())
         }
+        if (group.hasActiveInvite == false) return Result.failure(CloudSyncError.MissingShareUrl())
         val valid = InviteLinkParser.canonicalizeInviteUrl(group.shareUrl)
             ?: return Result.failure(CloudSyncError.MissingShareUrl())
         return Result.success(valid)
@@ -521,21 +498,17 @@ class CloudGroupRepository(
                 val rotated = existing.copy(
                     isReadOnly = false,
                     shareUrl = newUrl,
+                    hasActiveInvite = true,
                     updatedAtEpochMs = clockMs(),
                 )
 
                 if (useFirebase()) {
-                    saveGroupToFirestore(rotated, inviteToken = newToken)
+                    saveGroupToFirestore(
+                        group = rotated,
+                        inviteToken = newToken,
+                        previousInviteToken = previousToken,
+                    )
                     savePersonalGroup(rotated)
-                    if (!previousToken.isNullOrBlank() && previousToken != newToken) {
-                        runCatching {
-                            FirebaseFirestore.getInstance()
-                                .collection(CloudSchema.COLLECTION_INVITES)
-                                .document(previousToken)
-                                .delete()
-                                .await()
-                        }
-                    }
                 }
                 if (!previousToken.isNullOrBlank()) {
                     localInviteRegistry.remove(previousToken)
@@ -567,7 +540,7 @@ class CloudGroupRepository(
                 ?: throw CloudSyncError.MissingShareReference()
 
             val existingCanonical = InviteLinkParser.canonicalizeInviteUrl(existing.shareUrl)
-            if (existingCanonical != null && (!existing.isOwned || !existing.isReadOnly)) {
+            if (existingCanonical != null && existing.hasActiveInvite != false && (!existing.isOwned || !existing.isReadOnly)) {
                 registerLocalInvite(existing.copy(shareUrl = existingCanonical))
                 return@runCatching existingCanonical
             }
@@ -577,11 +550,15 @@ class CloudGroupRepository(
             }
 
             // Owner upgrade to read-write + create invite URL directly in Firestore if absent.
-            val finalToken = InviteLinkParser.parseInviteToken(existingCanonical) ?: generateSecureInviteToken()
+            val finalToken = existingCanonical
+                .takeIf { existing.hasActiveInvite != false }
+                ?.let(InviteLinkParser::parseInviteToken)
+                ?: generateSecureInviteToken()
             val finalUrl = InviteLinkParser.buildInviteUrl(finalToken)
             val upgraded = existing.copy(
                 isReadOnly = false,
                 shareUrl = finalUrl,
+                hasActiveInvite = true,
                 updatedAtEpochMs = clockMs(),
             )
 
@@ -695,9 +672,8 @@ class CloudGroupRepository(
         val now = clockMs()
 
         val invite = inviteRef.get(Source.SERVER).await()
-        val expiresAt = invite.getLong("expiresAtEpochMs")
-        if (!invite.exists() || invite.getBoolean("revoked") == true ||
-            (expiresAt != null && expiresAt > 0L && expiresAt <= now)) throw CloudSyncError.InviteInvalid()
+        if (!invite.exists() || invite.getBoolean("revoked") == true) throw CloudSyncError.InviteInvalid()
+        // Expiry is evaluated by Firestore against the server clock. Device time is not authoritative.
         val id = invite.getString("groupId")?.takeIf { Regex("[A-Za-z0-9_-]{1,128}").matches(it) }
             ?: throw CloudSyncError.InviteInvalid()
         val ref = db.collection(CloudSchema.COLLECTION_GROUPS).document(id)
@@ -713,19 +689,28 @@ class CloudGroupRepository(
         if (previous == null) {
             val batch = db.batch()
             val fields = memberToMap(member)
-            batch.set(ref.collection("members").document(user.uid), fields + mapOf(
-                "inviteToken" to token, "permission" to "readWrite",
+            val membership = ref.collection("members").document(user.uid)
+            batch.set(membership, fields + mapOf(
+                "permission" to "readWrite",
                 "driveEmail" to authRepository.driveAccess.readerEmail(user.uid),
             ))
+            batch.set(membership.collection("inviteProof").document("current"), mapOf("inviteToken" to token))
             batch.update(ref, mapOf(
                 "memberUids" to FieldValue.arrayUnion(user.uid),
                 "members" to FieldValue.arrayUnion(fields),
                 CloudSchema.GroupKey.USER_COUNT.rawValue to FieldValue.increment(1L),
+                "rosterChangeUid" to user.uid,
                 "updatedAtEpochMs" to now,
             ))
             batch.commit().await()
         }
         val group = parseGroupSnapshot(previous ?: ref.get(Source.SERVER).await(), user.uid)
+        if (previous != null) {
+            val confirmed = group.isOwned || group.members.any {
+                it.uid == user.uid && (it.isAccepted || it.isOwner)
+            }
+            if (!confirmed) throw CloudSyncError.InviteInvalid()
+        }
         if (!group.isOwned) authRepository.drive.put(user.uid, "joined-$id", id.encodeToByteArray())
         if (previous != null) return GroupInvitationOutcome.AlreadyMember(group)
         return GroupInvitationOutcome.Joined(group.copy(shareUrl = group.shareUrl ?: canonicalUrl))
@@ -814,7 +799,11 @@ class CloudGroupRepository(
         for (group in personal) {
             val live = merged[group.id]
             merged[group.id] = if (live != null && live.ownerUid == uid) {
-                group.copy(members = live.members, shareUrl = live.shareUrl ?: group.shareUrl)
+                group.copy(
+                    members = live.members,
+                    shareUrl = if (live.hasActiveInvite == false) null else group.shareUrl,
+                    hasActiveInvite = live.hasActiveInvite,
+                )
             } else group
         }
         merged.values.toList()
@@ -847,7 +836,11 @@ class CloudGroupRepository(
             result
         }
 
-    private suspend fun saveGroupToFirestore(group: FlashGroup, inviteToken: String?) {
+    private suspend fun saveGroupToFirestore(
+        group: FlashGroup,
+        inviteToken: String?,
+        previousInviteToken: String? = null,
+    ) {
         val db = FirebaseFirestore.getInstance()
         val memberUids = (group.members.map { it.uid } + group.ownerUid).distinct()
         val payload = hashMapOf<String, Any?>(
@@ -860,6 +853,7 @@ class CloudGroupRepository(
             "iconSpecJson" to json.encodeToString(GroupIconSpec.serializer(), group.iconSpec),
             "isReadOnly" to group.isReadOnly,
             "publicPermission" to if (group.isReadOnly) "readOnly" else "readWrite",
+            "hasActiveInvite" to (group.shareUrl != null),
             // Never expose activeInviteToken or shareUrl inside member-readable group docs.
             "memberUids" to memberUids,
             "members" to group.members.map(::memberToMap),
@@ -887,12 +881,16 @@ class CloudGroupRepository(
                 "ownerUid" to group.ownerUid,
                 "shareUrl" to group.shareUrl,
                 "revoked" to false,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "lifetimeMs" to com.joeblau.flashpaper.core.model.Constants.INVITE_LIFETIME_MS,
                 "createdAtEpochMs" to now,
                 "updatedAtEpochMs" to now,
-                "expiresAtEpochMs" to (now + 86_400_000L),
             )
             val inviteRef = db.collection(CloudSchema.COLLECTION_INVITES).document(inviteToken)
-            batch.set(inviteRef, invitePayload, SetOptions.merge())
+            batch.set(inviteRef, invitePayload)
+            if (!previousInviteToken.isNullOrBlank() && previousInviteToken != inviteToken) {
+                batch.delete(db.collection(CloudSchema.COLLECTION_INVITES).document(previousInviteToken))
+            }
         }
         batch.commit().await()
     }
@@ -940,6 +938,7 @@ class CloudGroupRepository(
             shareUrl = shareUrl,
             createdAtEpochMs = createdAt,
             updatedAtEpochMs = updatedAt,
+            hasActiveInvite = doc.getBoolean("hasActiveInvite"),
         )
     }
 

@@ -167,6 +167,22 @@ object MessageRoutingHelper {
         return seen.toList()
     }
 
+    fun isAuthorizedSender(
+        scope: CloudDatabaseScope,
+        groupId: String?,
+        senderUid: String,
+        acceptedMembersByGroup: Map<String, Set<String>>,
+    ): Boolean {
+        val allowed = if (groupId != null) {
+            acceptedMembersByGroup[groupId] ?: return false
+        } else if (scope == CloudDatabaseScope.PUBLIC) {
+            acceptedMembersByGroup.values.flatten().toSet()
+        } else {
+            return false
+        }
+        return senderUid in allowed
+    }
+
     /**
      * Enforces Apple's exact undownloaded-message flush eligibility & video protection rules:
      *

@@ -11,7 +11,8 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test test/*.test.mjs"
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:rules": "firebase emulators:exec --only auth,firestore,storage --project demo-flashpaper 'node --test test/securityRules.emulator.mjs'"
   },
   "dependencies": {
     "firebase-admin": "^14.7.0",

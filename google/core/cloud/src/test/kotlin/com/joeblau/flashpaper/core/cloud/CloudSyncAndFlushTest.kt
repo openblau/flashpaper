@@ -228,6 +228,53 @@ class CloudSyncAndFlushTest {
     }
 
     @Test
+    fun cloudNameLimitsAndLegacySenderMembershipMatchServerPolicy() {
+        val longest = "a".repeat(Constants.MAX_CLOUD_NAME_LENGTH)
+        assertEquals(longest, ProfileName.usable(longest))
+        assertEquals(longest, GroupName.usable(longest))
+        assertNull(ProfileName.usable(longest + "x"))
+        assertNull(GroupName.usable(longest + "x"))
+        assertEquals("🌎".repeat(60), ProfileName.usable("🌎".repeat(60)))
+        assertNull(GroupName.usable("🌎".repeat(61)))
+        assertNull(GroupName.usable(" \n"))
+
+        val accepted = mapOf(
+            "group-a" to setOf("owner-a", "alice"),
+            "group-b" to setOf("owner-b", "bob"),
+        )
+        assertTrue(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.PUBLIC, null, "alice", accepted))
+        assertFalse(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.PUBLIC, null, "mallory", accepted))
+        assertTrue(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.SHARED, "group-a", "alice", accepted))
+        assertFalse(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.SHARED, "group-a", "bob", accepted))
+        assertFalse(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.PRIVATE, null, "alice", accepted))
+    }
+
+    @Test
+    fun deliveredDriveFilesAreReclaimedOnlyAfterTheirMessageDisappears() {
+        val now = 1_800_000_000_000L
+        fun file(id: String, created: Long, sender: String = "alice") = PersonalDrive.Entry(
+            id = id,
+            name = "Flashpaper encrypted message",
+            properties = mapOf("created" to created.toString(), "sender" to sender),
+        )
+        val files = listOf(
+            file("orphaned", now - 120_000),
+            file("still-live", now - 120_000),
+            file("too-new", now - 1_000),
+            file("other-sender", now - 120_000, sender = "mallory"),
+        )
+        assertEquals(
+            listOf("orphaned"),
+            DeliveredMediaCleanup.orphanedDeliveryIds(
+                files = files,
+                senderUid = "alice",
+                liveStoragePaths = setOf("drive:still-live"),
+                nowEpochMs = now,
+            ),
+        )
+    }
+
+    @Test
     fun groupInvitationInboxEncryptsAtRestRetriesTransientAndPlaysSuccessOnlyOnJoin() = runBlocking {
         val queueFile = File(tempFolder.root, "PendingGroupInvites.enc")
         val keyStore = InMemorySecretKeyStore()
@@ -531,6 +578,14 @@ class CloudSyncAndFlushTest {
             val aliceUid = aliceAuth.currentUidOrNull()!!
             bobAuth.signInWithGoogle("token-bob", "Bob", "bob@flashpaper.app", null).getOrThrow()
             val bobUid = bobAuth.currentUidOrNull()!!
+            var refreshedRecipients = false
+            val refreshingBackend = object : RemoteMessageStoreBackend by sharedMessageBackend {
+                override suspend fun refreshRecipientUids(group: FlashGroup, senderUid: String): Set<String> {
+                    refreshedRecipients = true
+                    assertEquals(aliceUid, senderUid)
+                    return setOf(bobUid)
+                }
+            }
 
             val alicePki = CloudPkiRepository(InMemorySecretKeyStore(), { aliceUid }, remoteBackendOverride = sharedPkiBackend)
             val bobPki = CloudPkiRepository(InMemorySecretKeyStore(), { bobUid }, remoteBackendOverride = sharedPkiBackend)
@@ -546,6 +601,7 @@ class CloudSyncAndFlushTest {
                 members = listOf(
                     GroupMember(uid = aliceUid, displayName = "Alice", isOwner = true, isAccepted = true),
                     GroupMember(uid = bobUid, displayName = "Bob", isOwner = false, isAccepted = true),
+                    GroupMember(uid = "stale-member", displayName = "Removed", isOwner = false, isAccepted = true),
                 ),
             )
             val bobGroup = group.copy(isOwned = false)
@@ -557,7 +613,7 @@ class CloudSyncAndFlushTest {
                 authRepository = aliceAuth,
                 pkiRepository = alicePki,
                 groupsProvider = { listOf(group) },
-                remoteBackendOverride = sharedMessageBackend,
+                remoteBackendOverride = refreshingBackend,
                 scope = scope,
             )
             val bobMessages = CloudMessageRepository(
@@ -587,6 +643,7 @@ class CloudSyncAndFlushTest {
                 ),
             )
             assertTrue("Send failed: ${sendResult.exceptionOrNull()}", sendResult.isSuccess)
+            assertTrue(refreshedRecipients)
             assertArrayEquals(originalBytes, sourcePhoto.readBytes())
             assertEquals(1, sharedMessageBackend.allMessageIds().size)
             assertTrue(sharedMessageBackend.allVideoEnvelopeIds().isEmpty())
@@ -720,6 +777,15 @@ class CloudSyncAndFlushTest {
             assertTrue(sharedMessageBackend.allMessageIds().isEmpty())
             val envelopeId = sharedMessageBackend.allVideoEnvelopeIds().first()
             assertTrue(envelopeId.startsWith(VideoEnvelopeCodec.ENVELOPE_ID_PREFIX))
+            val uploaded = sharedMessageBackend.videoEnvelopeRecordForTesting(envelopeId)!!
+            assertEquals(setOf(bobUid, carolUid), uploaded.recipientUids.toSet())
+            val uploadedManifest = VideoEnvelopeCodec.decodeManifest(uploaded.manifestBytes)
+            assertEquals(
+                uploadedManifest.packets.values.map {
+                    java.util.HexFormat.of().formatHex(it.receiptHash)
+                }.toSet(),
+                uploaded.expectedReceiptHashes.toSet(),
+            )
 
             // Bob receives: decrypts video (+ embedded Flashpaper MP4 metadata atom), writes Bob's receipt; envelope MUST stay alive for Carol!
             val bobTaps = bobMessages.syncInbox().getOrThrow()

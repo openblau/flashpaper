@@ -22,6 +22,7 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.util.EnumMap
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -398,7 +399,11 @@ object PairingQrCodec {
     const val MIN_QR_SIZE_PX: Int = 64
     const val MAX_QR_SIZE_PX: Int = 2048
 
-    private val TOKEN_REGEX = Regex("^[A-Za-z0-9._~-]{1,256}$")
+    private val TOKEN_REGEX = Regex("^[A-Za-z0-9_-]{6,128}$")
+    private val ACCEPTED_INVITE_HOSTS = setOf(
+        Constants.INVITE_HOST.lowercase(Locale.US),
+        "flashpaper.joeblau.com",
+    )
 
     /**
      * Strictly validates that [rawUrl] is an HTTPS Flashpaper invite link
@@ -422,19 +427,16 @@ object PairingQrCodec {
         }
 
         if (!uri.scheme.equals("https", ignoreCase = true)) return null
-        if (uri.rawUserInfo != null) return null
-        if (uri.port != -1 && uri.port != 443) return null
+        if (uri.port != -1 || !uri.userInfo.isNullOrEmpty()) return null
 
-        val host = uri.host ?: return null
-        if (!host.equals(Constants.INVITE_HOST, ignoreCase = true)) return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
+        if (host !in ACCEPTED_INVITE_HOSTS) return null
 
         val rawPath = uri.rawPath ?: return null
         if (!rawPath.startsWith(Constants.INVITE_PATH_PREFIX)) return null
 
-        val token = rawPath.removePrefix(Constants.INVITE_PATH_PREFIX).removeSuffix("/")
-        if (token.isEmpty() || token == "." || token == ".." || token.contains("..")) return null
-        if (!TOKEN_REGEX.matches(token)) return null
-
+        val token = rawPath.removePrefix(Constants.INVITE_PATH_PREFIX).trimEnd('/')
+        if (token.isEmpty() || '/' in token || !TOKEN_REGEX.matches(token)) return null
         return token
     }
 
@@ -443,7 +445,7 @@ object PairingQrCodec {
      */
     fun buildInviteUrl(token: String): String {
         val clean = token.trim()
-        require(clean.isNotEmpty() && clean != "." && clean != ".." && !clean.contains("..") && TOKEN_REGEX.matches(clean)) {
+        require(TOKEN_REGEX.matches(clean)) {
             "Invalid Flashpaper invite token"
         }
         return "https://${Constants.INVITE_HOST}${Constants.INVITE_PATH_PREFIX}$clean"

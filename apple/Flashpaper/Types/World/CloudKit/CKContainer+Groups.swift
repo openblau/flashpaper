@@ -10,13 +10,20 @@ nonisolated enum GroupJoinOutcome: Equatable, Sendable {
     case alreadyMember(groupName: String?)
 }
 
+nonisolated enum GroupName {
+    static func usable(_ name: String?) -> String? {
+        guard let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty, trimmed.utf16.count <= 120 else { return nil }
+        return trimmed
+    }
+}
+
 extension CKContainer {
     private static let groupRefresh = RefreshCoordinator()
 
     /// New groups stay private. Keep existing iCloud memberships when editing older groups.
     func saveGroup(recordID: CKRecord.ID?, name: String, avatar: Data?) async throws -> CKRecord {
-        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { throw CocoaError(.validationMissingMandatoryProperty) }
+        guard let title = GroupName.usable(name) else { throw CocoaError(.validationMissingMandatoryProperty) }
 
         let group: CKRecord
         let share: CKShare?
@@ -140,22 +147,39 @@ extension CKContainer {
         return .joined(groupName: finalTitle)
     }
 
+    nonisolated static func groupChildDeletionPlan(records: [CKRecord], groupID: CKRecord.ID) -> [CKRecord.ID] {
+        let envelopes = records.filter {
+            $0.recordType == .videoEnvelope && $0.parent?.recordID == groupID
+        }
+        let envelopeIDs = Set(envelopes.map(\.recordID))
+        let receipts = records.filter { record in
+            guard record.recordType == .videoReceipt else { return false }
+            if let parent = record.parent?.recordID, parent == groupID || envelopeIDs.contains(parent) { return true }
+            guard let reference = record[MessageKey.videoReference] as? CKRecord.Reference else { return false }
+            return envelopeIDs.contains(reference.recordID)
+        }
+        let messages = records.filter {
+            $0.recordType == .message && $0.parent?.recordID == groupID
+        }
+        return receipts.map(\.recordID) + envelopes.map(\.recordID) + messages.map(\.recordID)
+    }
+
     @discardableResult
     func removeGroup(recordID: CKRecord.ID) async -> Bool {
         do {
-            // Delete orphaned child messages/envelopes/receipts in the group's zone before removing the group.
-            if let zoneRecords = try? await fetchAllRecordsInZone(
+            let zoneRecords = try await fetchAllRecordsInZone(
                 zoneID: recordID.zoneID,
                 in: privateCloudDatabase,
                 recordType: .message,
                 including: [.videoEnvelope, .videoReceipt],
-                desiredKeys: []
-            ) {
-                let childIDs = zoneRecords
-                    .filter { $0.parent?.recordID == recordID }
-                    .map(\.recordID)
-                for chunk in childIDs.chunked(into: 50) {
-                    _ = try? await privateCloudDatabase.modifyRecords(saving: [], deleting: chunk, atomically: false)
+                desiredKeys: [MessageKey.videoReference.rawValue]
+            )
+            let childIDs = Self.groupChildDeletionPlan(records: zoneRecords, groupID: recordID)
+            for chunk in childIDs.chunked(into: 50) {
+                let result = try await privateCloudDatabase.modifyRecords(saving: [], deleting: chunk, atomically: false)
+                for deleteResult in result.deleteResults.values {
+                    if case let .failure(error) = deleteResult,
+                       (error as? CKError)?.code != .unknownItem { throw error }
                 }
             }
             _ = try await privateCloudDatabase.deleteRecord(withID: recordID)

@@ -127,7 +127,10 @@ class FlashpaperCloudContainer(
         hapticsEngine = hapticsEngine,
         context = appContext,
         peerPush = peerPush,
-        onGroupDeleted = peerPush::deleted,
+        onGroupDeleted = { uid, groupId ->
+            peerPush.deleted(uid, groupId)
+            scope.launch { messageRepositoryRef?.collectDeliveredFiles(uid, deletedGroupId = groupId) }
+        },
         onGroupJoinedSync = {
             messageRepositoryRef?.syncInbox(silent = true, triggeredByPush = false)
         },

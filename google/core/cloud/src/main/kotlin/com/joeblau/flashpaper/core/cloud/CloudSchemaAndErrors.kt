@@ -257,7 +257,15 @@ object ProfileName {
     fun usable(name: String?): String? {
         val trimmed = name?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         if (trimmed.lowercase(Locale.US) in DISALLOWED_DEFAULTS) return null
+        if (trimmed.length > Constants.MAX_CLOUD_NAME_LENGTH) return null
         return trimmed
+    }
+}
+
+object GroupName {
+    fun usable(name: String?): String? {
+        val trimmed = name?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return trimmed.takeIf { it.length <= Constants.MAX_CLOUD_NAME_LENGTH }
     }
 }
 
