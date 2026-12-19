@@ -123,11 +123,18 @@ actor MediaFiles {
     var root: URL { rootOverride ?? (inbox ?? URL.inboxURL).deletingLastPathComponent().appendingPathComponent("peer-media") }
     private let fm = FileManager.default
     private let audit: PeerDataProtection.Audit?
+    private let protectionClass: @Sendable (URL) -> FileProtectionType?
 
-    init(inbox: URL? = nil, root: URL? = nil, audit: PeerDataProtection.Audit? = nil) {
+    /// `protectionClass` reads a file's current class. The simulator never reports one, so
+    /// tests inject the classes a device would report for files staged by older builds.
+    init(inbox: URL? = nil, root: URL? = nil, audit: PeerDataProtection.Audit? = nil,
+         protectionClass: (@Sendable (URL) -> FileProtectionType?)? = nil) {
         self.inbox = inbox
         rootOverride = root
         self.audit = audit
+        self.protectionClass = protectionClass ?? {
+            (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.protectionKey] as? FileProtectionType
+        }
     }
 
     private func folder(_ channel: PeerChannel) -> URL { root.appendingPathComponent(channel.incoming) }
@@ -156,13 +163,13 @@ actor MediaFiles {
     }
 
     /// Moves directories and chunks staged under an older protection class to the class
-    /// that stays readable in the background after first unlock.
+    /// that stays readable in the background after first unlock. Each file is checked on its
+    /// own: older builds wrote class A chunks into directories that kept the app's default
+    /// class, which already matches, so the directory says nothing about its chunks.
     private func upgradeProtection(_ item: URL) {
-        let current = (try? fm.attributesOfItem(atPath: item.path))?[.protectionKey] as? FileProtectionType
-        guard current != PeerDataProtection.fileProtection else { return }
-        try? protect(item)
-        for chunk in (try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: nil)) ?? [] {
-            try? protect(chunk)
+        let chunks = (try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: nil)) ?? []
+        for url in [item] + chunks where protectionClass(url) != PeerDataProtection.fileProtection {
+            try? protect(url)
         }
     }
 
