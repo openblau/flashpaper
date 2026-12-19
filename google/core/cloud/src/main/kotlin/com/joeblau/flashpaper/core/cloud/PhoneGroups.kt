@@ -3,7 +3,12 @@ package com.joeblau.flashpaper.core.cloud
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.UUID
+
+internal fun newOwnedGroupId(): String = UUID.randomUUID().toString().uppercase(Locale.US)
+
+internal fun canonicalOwnedGroupId(id: String): String = UUID.fromString(id).toString().uppercase(Locale.US)
 
 /** Encrypted media hint. One byte for photo/video leaves 109 UTF-8 bytes for the original sender. */
 internal data class FlashPreview(val sender: String, val video: Boolean) {

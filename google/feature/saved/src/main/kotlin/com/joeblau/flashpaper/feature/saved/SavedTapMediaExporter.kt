@@ -22,8 +22,8 @@ interface SavedTapMediaExporter {
 /**
  * Android API 29+ scoped-storage MediaStore exporter mirroring Apple's
  * `PlaybackViewController.saveToPhotos()` behavior:
- * - Photos are stripped of any legacy photo music EXIF keys via
- *   [FlashpaperMetadataCodec.stripLegacyPhotoMusic] before publishing.
+ * - Photos are stripped of legacy music and device metadata via
+ *   [FlashpaperMetadataCodec.stripPhotoMetadataForExport] before publishing.
  * - Videos are streamed directly to `Movies/Flashpaper` without buffering into memory.
  * - Both use `IS_PENDING = 1` -> atomic write -> `IS_PENDING = 0` and clean up incomplete
  *   MediaStore rows on failure.
@@ -47,7 +47,7 @@ class AndroidMediaStoreExporter(
     }
 
     private fun exportPhoto(file: File) {
-        val cleanedBytes = FlashpaperMetadataCodec.stripLegacyPhotoMusic(file.readBytes())
+        val cleanedBytes = FlashpaperMetadataCodec.stripPhotoMetadataForExport(file.readBytes())
         val mimeType = SavedTapMedia.mimeType(file)
         val resolver = context.contentResolver
         val values = ContentValues().apply {

@@ -13,6 +13,7 @@ import androidx.media3.common.util.UnstableApi
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -115,9 +116,23 @@ internal object MusicDucking {
     }
 }
 
+internal class SoundtrackProcessingTracker {
+    private val frames = AtomicLong()
+
+    val hasProcessedAudio: Boolean
+        get() = frames.get() > 0L
+
+    fun recordFrames(count: Long) {
+        if (count > 0L) frames.addAndGet(count)
+    }
+}
+
 /** Interpolate between gain points per frame, including across decoder buffer boundaries. */
 @OptIn(UnstableApi::class)
-internal class SoundtrackGain(private val gains: FloatArray) : BaseAudioProcessor() {
+internal class SoundtrackGain(
+    private val gains: FloatArray,
+    private val onFramesProcessed: (Long) -> Unit = {},
+) : BaseAudioProcessor() {
     private var position = 0L
 
     override fun onConfigure(input: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
@@ -134,8 +149,10 @@ internal class SoundtrackGain(private val gains: FloatArray) : BaseAudioProcesso
     override fun queueInput(inputBuffer: ByteBuffer) {
         val output = replaceOutputBuffer(inputBuffer.remaining())
         val format = inputAudioFormat
+        var processedFrames = 0L
         while (inputBuffer.remaining() >= format.bytesPerFrame) {
             val tick = position++ * MusicDucking.WINDOWS_PER_SECOND
+            processedFrames++
             val window = (tick / format.sampleRate).toInt()
             val gain = if (window >= gains.lastIndex) gains.last() else {
                 val fraction = (tick % format.sampleRate).toFloat() / format.sampleRate
@@ -150,5 +167,6 @@ internal class SoundtrackGain(private val gains: FloatArray) : BaseAudioProcesso
             }
         }
         output.flip()
+        onFramesProcessed(processedFrames)
     }
 }

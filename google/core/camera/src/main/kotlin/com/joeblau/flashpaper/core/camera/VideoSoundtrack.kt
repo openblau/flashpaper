@@ -2,6 +2,7 @@ package com.joeblau.flashpaper.core.camera
 
 import android.content.ContentResolver
 import android.content.Context
+import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -28,6 +29,7 @@ data class VideoSoundtrack(
         /** Only a user-selected audio document, never a streaming provider's track URL. */
         fun open(context: Context, uri: Uri): VideoSoundtrack {
             require(uri.scheme == ContentResolver.SCHEME_CONTENT)
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             return MediaMetadataRetriever().use { reader ->
                 reader.setDataSource(context, uri)
                 require(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes")
@@ -48,7 +50,12 @@ data class VideoSoundtrack(
     }
 
     @OptIn(UnstableApi::class)
-    internal fun mixWith(camera: EditedMediaItem, movieDurationMs: Long, gains: FloatArray): Composition {
+    internal fun mixWith(
+        camera: EditedMediaItem,
+        movieDurationMs: Long,
+        gains: FloatArray,
+        onFramesProcessed: (Long) -> Unit = {},
+    ): Composition {
         require(movieDurationMs > 0)
         val clip = MediaItem.ClippingConfiguration.Builder()
             .setStartPositionMs(startMs)
@@ -57,7 +64,7 @@ data class VideoSoundtrack(
         val source = MediaItem.Builder().setUri(uri).setClippingConfiguration(clip).build()
         val song = EditedMediaItem.Builder(source)
             .setRemoveVideo(true)
-            .setEffects(Effects(listOf(SoundtrackGain(gains)), emptyList()))
+            .setEffects(Effects(listOf(SoundtrackGain(gains, onFramesProcessed)), emptyList()))
             .build()
         return Composition.Builder(
             EditedMediaItemSequence.Builder(camera).build(),

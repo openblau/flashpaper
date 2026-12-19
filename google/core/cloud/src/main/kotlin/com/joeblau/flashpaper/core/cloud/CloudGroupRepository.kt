@@ -50,7 +50,6 @@ import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.Base64
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -225,7 +224,7 @@ class CloudGroupRepository(
             }
 
             val now = clockMs()
-            val groupId = UUID.randomUUID().toString()
+            val groupId = newOwnedGroupId()
             val renderedPng = iconPngBytes ?: GroupIconCodec.renderGroupIconPng(iconSpec)
             val iconUrl = saveGroupIcon(groupId = groupId, pngBytes = renderedPng)
 
