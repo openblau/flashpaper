@@ -431,6 +431,22 @@ class BurnFxAndAudioTest {
     }
 
     @Test
+    fun burnHapticControllerStopCancelsActiveSequenceAndPreventsLatePlayback() {
+        val haptics = RecordingHapticsEngine()
+        val controller = BurnHapticController(haptics)
+        controller.prepare(supportsHardwareHaptics = true)
+        controller.update(0.09f)
+        assertEquals(1, haptics.burnSequenceCalls)
+
+        controller.stop()
+        controller.update(0.20f)
+
+        assertEquals(BurnHapticState.STOPPED, controller.state)
+        assertEquals(1, haptics.cancelCalls)
+        assertEquals(1, haptics.burnSequenceCalls)
+    }
+
+    @Test
     fun cardDissolveStateTriggerIsIdempotentAndResetsCleanly() {
         val state = FlashpaperCardDissolveState(initialSeed = 42f)
         var completions = 0

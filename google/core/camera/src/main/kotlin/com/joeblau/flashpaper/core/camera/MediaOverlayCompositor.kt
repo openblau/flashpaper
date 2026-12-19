@@ -324,9 +324,9 @@ object MediaOverlayCompositor {
                 throw error
             }
 
+            val tempFile = File(outputFile.parentFile, ".${outputFile.name}.tmp")
             try {
                 outputFile.parentFile?.mkdirs()
-                val tempFile = File(outputFile.parentFile, ".${outputFile.name}.tmp")
                 FileOutputStream(tempFile).use { stream ->
                     val ok = composited.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(50, 100), stream)
                     check(ok) { "Failed to encode composited JPEG." }
@@ -336,6 +336,7 @@ object MediaOverlayCompositor {
                 check(tempFile.renameTo(outputFile)) { "Failed to commit composited JPEG atomically." }
                 outputFile
             } finally {
+                if (tempFile.exists()) tempFile.delete()
                 if (composited !== upright) composited.recycle()
                 upright.recycle()
             }
