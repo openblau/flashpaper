@@ -160,7 +160,9 @@ class AppParityIntegrationTest {
         val appManifest = File(root, "app/src/main/AndroidManifest.xml").readText()
         assertTrue(hasVerifiedFilter(appManifest, "flashpaper.app", "/invite/"))
         val messagesManifest = File(root, "feature/messages/src/main/AndroidManifest.xml").readText()
-        assertTrue(hasVerifiedFilter(messagesManifest, "flashpaper.app", "/flash/"))
+        // #104 C0502 narrows the verified Flash filter to the canonical v1 route
+        // (`https://flashpaper.app/flash/v1/<uuid>`); it must stay auto-verified (#89 C0230).
+        assertTrue(hasVerifiedFilter(messagesManifest, "flashpaper.app", "/flash/v1/"))
     }
 
     @Test
