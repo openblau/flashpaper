@@ -178,7 +178,31 @@ class CloudGroupRepository(
     }
 
     private fun useFirebase(): Boolean =
-        FirebaseRuntime.isConfigured(context) && !authRepository.isDemoSession()
+        authRepository.isFirebaseAvailable && !authRepository.isDemoSession()
+
+    /** Replaces the Firestore shared-membership query; tests use it to fail or delay the fetch. */
+    @Volatile
+    internal var sharedGroupsFetcherOverride: (suspend (uid: String) -> List<FlashGroup>)? = null
+
+    /**
+     * Reads the server-confirmed owner of a shared group, or `null` when the record is gone.
+     * Replaceable so tests can model a stale local owner.
+     */
+    @Volatile
+    internal var serverGroupOwnerLookup: suspend (groupId: String) -> ServerGroupOwner? = { groupId ->
+        val snapshot = FirebaseFirestore.getInstance()
+            .collection(CloudSchema.COLLECTION_GROUPS)
+            .document(groupId)
+            .get(Source.SERVER)
+            .await()
+        if (snapshot.exists()) {
+            ServerGroupOwner(
+                snapshot.getString("ownerUid") ?: snapshot.getString(CloudSchema.GroupKey.CREATOR.rawValue),
+            )
+        } else {
+            null
+        }
+    }
 
     /**
      * Synchronously hydrates persisted groups for [uid] from DataStore if the in-memory cache has
@@ -350,16 +374,12 @@ class CloudGroupRepository(
                 }
 
                 if (useFirebase() && (existing.shareUrl != null || existing.members.any { it.uid != existing.ownerUid })) {
-                    val db = FirebaseFirestore.getInstance()
-                    val ref = db.collection(CloudSchema.COLLECTION_GROUPS).document(groupId)
-                    val serverSnapshot = ref.get(Source.SERVER).await()
-                    if (serverSnapshot.exists()) {
-                        val serverOwner = serverSnapshot.getString("ownerUid")
-                            ?: serverSnapshot.getString(CloudSchema.GroupKey.CREATOR.rawValue)
-                        if (serverOwner != uid) {
-                            throw CloudSyncError.PermissionDenied("Only the current cloud group owner can delete this group.")
-                        }
+                    val serverOwner = serverGroupOwnerLookup(groupId)
+                    if (serverOwner != null && serverOwner.ownerUid != uid) {
+                        throw CloudSyncError.PermissionDenied("Only the current cloud group owner can delete this group.")
                     }
+                    val serverRecordExists = serverOwner != null
+                    val db by lazy { FirebaseFirestore.getInstance() }
                     // Delete only a live invite this owner holds; a stale token would fail the batch.
                     val liveInvite = InviteLinkParser.parseInviteToken(existing.shareUrl)?.takeIf { token ->
                         val invite = db.collection(CloudSchema.COLLECTION_INVITES).document(token)
@@ -369,7 +389,7 @@ class CloudGroupRepository(
                     // One batch: the invite and the group. Member rows, proofs, messages, envelopes and
                     // receipts are removed by the retried onGroupDeleted trigger, because the member
                     // delete rule only allows a member row to go with a same-write roster update.
-                    val writes = GroupFirestoreWrites.ownedGroupDeletion(groupId, liveInvite, serverSnapshot.exists())
+                    val writes = GroupFirestoreWrites.ownedGroupDeletion(groupId, liveInvite, serverRecordExists)
                     if (writes.isNotEmpty()) GroupFirestoreWrites.apply(db, writes).commit().await()
                 }
 
@@ -919,7 +939,7 @@ class CloudGroupRepository(
         }
         val sharedDeferred = async {
             try {
-                true to fetchGroupsFromFirestore(uid)
+                true to (sharedGroupsFetcherOverride?.invoke(uid) ?: fetchGroupsFromFirestore(uid))
             } catch (error: FirebaseFirestoreException) {
                 if (requireAuthoritative || error.code != FirebaseFirestoreException.Code.UNAVAILABLE) throw error
                 false to cached.filter {
@@ -1135,6 +1155,8 @@ class CloudGroupRepository(
         }
     }
 }
+
+internal data class ServerGroupOwner(val ownerUid: String?)
 
 internal class PerAccountGroupLocks {
     private val locks = ConcurrentHashMap<String, Mutex>()

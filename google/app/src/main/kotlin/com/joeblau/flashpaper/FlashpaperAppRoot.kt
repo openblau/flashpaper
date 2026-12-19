@@ -170,10 +170,13 @@ fun FlashpaperAppRoot(
     val driveConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val uid = pendingDriveUid
         pendingDriveUid = null
-        if (DriveAccess.consentMatchesAccount(uid, auth.currentUidOrNull())) {
-            driveReady = result.resultCode == android.app.Activity.RESULT_OK &&
-                runCatching { auth.driveAccess.finishConsent(requireNotNull(uid), result.data) }.isSuccess
-            driveError = !driveReady
+        DriveAccess.consentResult(
+            initiatingUid = uid,
+            currentUid = auth.currentUidOrNull(),
+            approved = result.resultCode == android.app.Activity.RESULT_OK,
+        ) { initiating -> auth.driveAccess.finishConsent(initiating, result.data) }?.let { ready ->
+            driveReady = ready
+            driveError = !ready
         }
     }
 

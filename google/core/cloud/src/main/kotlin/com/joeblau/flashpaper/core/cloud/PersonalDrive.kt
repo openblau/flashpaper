@@ -66,6 +66,21 @@ class DriveAccess(
     companion object {
         fun consentMatchesAccount(initiatingUid: String?, currentUid: String?): Boolean =
             !initiatingUid.isNullOrBlank() && initiatingUid == currentUid
+
+        /**
+         * Resolves a Drive consent activity result. Returns `null` when the result belongs to an
+         * account that is no longer signed in and must be discarded; otherwise whether Drive is ready.
+         * [finish] runs only for an approved result from the initiating account.
+         */
+        fun consentResult(
+            initiatingUid: String?,
+            currentUid: String?,
+            approved: Boolean,
+            finish: (uid: String) -> Unit,
+        ): Boolean? {
+            if (!consentMatchesAccount(initiatingUid, currentUid)) return null
+            return approved && runCatching { finish(requireNotNull(initiatingUid)) }.isSuccess
+        }
     }
 
     private suspend fun request(uid: String): AuthorizationResult = lock.withLock {
@@ -103,7 +118,7 @@ class DriveAccess(
 }
 
 /** appDataFolder is private to this user and app. Only encrypted delivery files enter My Drive. */
-internal class PersonalDrive(
+internal open class PersonalDrive(
     private val authorization: suspend (String) -> String,
     private val root: HttpUrl = "https://www.googleapis.com/".toHttpUrl(),
     httpClient: OkHttpClient? = null,
@@ -200,23 +215,23 @@ internal class PersonalDrive(
         return canonical.values.toList()
     }
 
-    suspend fun groupIndex(uid: String): List<Entry> = writes.withLock {
+    open suspend fun groupIndex(uid: String): List<Entry> = writes.withLock {
         deduplicate(uid, list(uid, "appDataFolder", "name contains '${safe(uid)}-'"))
     }
 
-    suspend fun read(uid: String, name: String): ByteArray? = writes.withLock {
+    open suspend fun read(uid: String, name: String): ByteArray? = writes.withLock {
         deduplicate(uid, privateEntries(uid, name)).firstOrNull()
             ?.let { download(uid, it.id, 2_097_152) }
     }
 
-    suspend fun download(uid: String, id: String, limit: Long) =
+    open suspend fun download(uid: String, id: String, limit: Long): ByteArray =
         call(uid, file(id), query = mapOf("alt" to "media"), limit = limit)
 
-    suspend fun delete(uid: String, id: String) {
+    open suspend fun delete(uid: String, id: String) {
         call(uid, file(id), "DELETE", missingOk = true)
     }
 
-    suspend fun remove(uid: String, name: String) = writes.withLock {
+    open suspend fun remove(uid: String, name: String): Unit = writes.withLock {
         privateEntries(uid, name).forEach { delete(uid, it.id) }
     }
 
@@ -228,7 +243,7 @@ internal class PersonalDrive(
         return safe(Json.parseToJsonElement(result.decodeToString()).jsonObject.getValue("id").jsonPrimitive.content)
     }
 
-    suspend fun put(uid: String, name: String, bytes: ByteArray) = writes.withLock {
+    open suspend fun put(uid: String, name: String, bytes: ByteArray): Unit = writes.withLock {
         val existing = deduplicate(uid, privateEntries(uid, name)).firstOrNull()
         if (existing == null) {
             create(uid, buildJsonObject {
@@ -241,7 +256,7 @@ internal class PersonalDrive(
         Unit
     }
 
-    suspend fun deliveries(uid: String) = list(uid, "drive", "appProperties has { key='sender' and value='${safe(uid)}' }")
+    open suspend fun deliveries(uid: String): List<Entry> = list(uid, "drive", "appProperties has { key='sender' and value='${safe(uid)}' }")
 
     suspend fun <T> withDeliveryLock(block: suspend () -> T): T = writes.withLock { block() }
 
