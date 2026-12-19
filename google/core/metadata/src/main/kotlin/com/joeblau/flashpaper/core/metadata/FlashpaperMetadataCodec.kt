@@ -261,6 +261,7 @@ object FlashpaperMetadataCodec {
     }
 
     private const val MAX_METADATA_PAYLOAD_BYTES = 1024 * 1024 // 1 MiB safety bound
+    internal const val MAX_SCANNED_BOXES_PER_READ = 4096
 
     private val LEGACY_PHOTO_MUSIC_KEYS: Set<String> = setOf(
         "songTitle",
@@ -340,7 +341,7 @@ object FlashpaperMetadataCodec {
             .appendOffset("+HHMM", "Z")
             .toFormatter(Locale.US)
 
-    private val ISO_6709_REGEX = Regex("""([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?""")
+    private val ISO_6709_REGEX = Regex("""([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?/""")
 
     private val json: Json = Json {
         ignoreUnknownKeys = true
@@ -450,7 +451,7 @@ object FlashpaperMetadataCodec {
             }
         }
 
-        val match = ISO_6709_REGEX.find(trimmed) ?: return null
+        val match = ISO_6709_REGEX.matchEntire(trimmed) ?: return null
         val lat = match.groupValues[1].toDoubleOrNull() ?: return null
         val lon = match.groupValues[2].toDoubleOrNull() ?: return null
         if (!WeatherAreaGrid.isValidCoordinate(lat, lon)) return null
@@ -963,7 +964,8 @@ object FlashpaperMetadataCodec {
         fallbackCapturedAtEpochMs: Long = System.currentTimeMillis(),
     ): PlaybackMetadata {
         if (mp4Bytes.size < 8) return PlaybackMetadata(capturedAtEpochMs = fallbackCapturedAtEpochMs)
-        val topBoxes = scanBoxesInArray(mp4Bytes, 0, mp4Bytes.size)
+        val scanBudget = Mp4ScanBudget()
+        val topBoxes = scanBoxesInArray(mp4Bytes, 0, mp4Bytes.size, scanBudget)
 
         var uuidPayload: EmbeddedFlashMetadata? = null
         val qtAccumulator = QuickTimeMetadataAccumulator()
@@ -983,7 +985,13 @@ object FlashpaperMetadataCodec {
                 "moov" -> {
                     val moovSize = box.endOffset - box.bodyOffset
                     if (moovSize in 8L..(32L * 1024L * 1024L)) {
-                        parseMoovContainer(mp4Bytes, box.bodyOffset.toInt(), box.endOffset.toInt(), qtAccumulator)
+                        parseMoovContainer(
+                            mp4Bytes,
+                            box.bodyOffset.toInt(),
+                            box.endOffset.toInt(),
+                            qtAccumulator,
+                            scanBudget,
+                        )
                     }
                 }
             }
@@ -1012,7 +1020,8 @@ object FlashpaperMetadataCodec {
         fallbackCapturedAtEpochMs: Long,
     ): PlaybackMetadata {
         val fileLength = raf.length()
-        val topBoxes = scanTopLevelBoxes(raf, fileLength)
+        val scanBudget = Mp4ScanBudget()
+        val topBoxes = scanTopLevelBoxes(raf, fileLength, scanBudget)
 
         var uuidPayload: EmbeddedFlashMetadata? = null
         val qtAccumulator = QuickTimeMetadataAccumulator()
@@ -1033,7 +1042,7 @@ object FlashpaperMetadataCodec {
                 }
                 "moov" -> {
                     // Only load `udta` and `meta` children inside `moov` without reading giant `trak` tables.
-                    val moovChildren = scanChildBoxes(raf, box.bodyOffset, box.endOffset)
+                    val moovChildren = scanChildBoxes(raf, box.bodyOffset, box.endOffset, scanBudget)
                     for (child in moovChildren) {
                         if (child.type == "udta" || child.type == "meta") {
                             val childBodySize = child.endOffset - child.bodyOffset
@@ -1042,9 +1051,9 @@ object FlashpaperMetadataCodec {
                                 raf.seek(child.bodyOffset)
                                 raf.readFully(bytes)
                                 if (child.type == "udta") {
-                                    parseUdtaContainer(bytes, 0, bytes.size, qtAccumulator)
+                                    parseUdtaContainer(bytes, 0, bytes.size, qtAccumulator, scanBudget)
                                 } else {
-                                    parseMetaContainer(bytes, 0, bytes.size, qtAccumulator, isInsideUdta = false)
+                                    parseMetaContainer(bytes, 0, bytes.size, qtAccumulator, isInsideUdta = false, scanBudget)
                                 }
                             }
                         }
@@ -1097,6 +1106,17 @@ object FlashpaperMetadataCodec {
     // ISO-BMFF / QuickTime Box Scanning & Parsing
     // -------------------------------------------------------------------------
 
+    private class Mp4ScanBudget {
+        var remaining: Int = MAX_SCANNED_BOXES_PER_READ
+            private set
+
+        fun tryConsume(): Boolean {
+            if (remaining == 0) return false
+            remaining -= 1
+            return true
+        }
+    }
+
     private data class Mp4Box(
         val type: String,
         val startOffset: Long,
@@ -1121,14 +1141,23 @@ object FlashpaperMetadataCodec {
         var musicProvider: MusicProviderType? = null
     }
 
-    private fun scanTopLevelBoxes(raf: RandomAccessFile, fileLength: Long): List<Mp4Box> =
-        scanChildBoxes(raf, 0L, fileLength)
+    private fun scanTopLevelBoxes(
+        raf: RandomAccessFile,
+        fileLength: Long,
+        budget: Mp4ScanBudget = Mp4ScanBudget(),
+    ): List<Mp4Box> = scanChildBoxes(raf, 0L, fileLength, budget)
 
-    private fun scanChildBoxes(raf: RandomAccessFile, start: Long, end: Long): List<Mp4Box> {
+    private fun scanChildBoxes(
+        raf: RandomAccessFile,
+        start: Long,
+        end: Long,
+        budget: Mp4ScanBudget = Mp4ScanBudget(),
+    ): List<Mp4Box> {
         val boxes = mutableListOf<Mp4Box>()
         val header = ByteArray(16)
         var pos = start
         while (pos + 8L <= end) {
+            if (!budget.tryConsume()) break
             raf.seek(pos)
             raf.readFully(header, 0, 8)
             val rawSize = readUInt32BE(header, 0)
@@ -1170,10 +1199,16 @@ object FlashpaperMetadataCodec {
         return boxes
     }
 
-    private fun scanBoxesInArray(data: ByteArray, start: Int, end: Int): List<Mp4Box> {
+    private fun scanBoxesInArray(
+        data: ByteArray,
+        start: Int,
+        end: Int,
+        budget: Mp4ScanBudget = Mp4ScanBudget(),
+    ): List<Mp4Box> {
         val boxes = mutableListOf<Mp4Box>()
         var pos = start
         while (pos + 8 <= end) {
+            if (!budget.tryConsume()) break
             val rawSize = readUInt32BE(data, pos)
             val type = String(data, pos + 4, 4, StandardCharsets.ISO_8859_1)
             val headerSize: Int
@@ -1234,11 +1269,12 @@ object FlashpaperMetadataCodec {
         start: Int,
         end: Int,
         out: QuickTimeMetadataAccumulator,
+        scanBudget: Mp4ScanBudget,
     ) {
-        for (child in scanBoxesInArray(data, start, end)) {
+        for (child in scanBoxesInArray(data, start, end, scanBudget)) {
             when (child.type) {
-                "udta" -> parseUdtaContainer(data, child.bodyOffset.toInt(), child.endOffset.toInt(), out)
-                "meta" -> parseMetaContainer(data, child.bodyOffset.toInt(), child.endOffset.toInt(), out, isInsideUdta = false)
+                "udta" -> parseUdtaContainer(data, child.bodyOffset.toInt(), child.endOffset.toInt(), out, scanBudget)
+                "meta" -> parseMetaContainer(data, child.bodyOffset.toInt(), child.endOffset.toInt(), out, isInsideUdta = false, scanBudget)
             }
         }
     }
@@ -1248,32 +1284,33 @@ object FlashpaperMetadataCodec {
         start: Int,
         end: Int,
         out: QuickTimeMetadataAccumulator,
+        scanBudget: Mp4ScanBudget,
     ) {
-        for (child in scanBoxesInArray(data, start, end)) {
+        for (child in scanBoxesInArray(data, start, end, scanBudget)) {
             val bodyStart = child.bodyOffset.toInt()
             val bodyEnd = child.endOffset.toInt()
             when (child.type) {
-                "meta" -> parseMetaContainer(data, bodyStart, bodyEnd, out, isInsideUdta = true)
+                "meta" -> parseMetaContainer(data, bodyStart, bodyEnd, out, isInsideUdta = true, scanBudget)
                 "\u00A9nam" -> {
-                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd)
+                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd, scanBudget)
                     if (!value.isNullOrBlank() && out.musicTitle == null) out.musicTitle = value
                 }
                 "\u00A9ART" -> {
-                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd)
+                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd, scanBudget)
                     if (!value.isNullOrBlank() && out.senderName == null) out.senderName = value
                 }
                 "\u00A9alb" -> {
-                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd)
+                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd, scanBudget)
                     if (!value.isNullOrBlank() && out.groupName == null) out.groupName = value
                 }
                 "\u00A9day" -> {
-                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd)
+                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd, scanBudget)
                     if (!value.isNullOrBlank() && out.capturedAtEpochMs == null) {
                         out.capturedAtEpochMs = parseIso8601OrTimestamp(value)
                     }
                 }
                 "\u00A9xyz" -> {
-                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd)
+                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd, scanBudget)
                     val coords = parseIso6709Location(value)
                     if (coords != null && out.latitude == null) {
                         out.latitude = coords.first
@@ -1281,7 +1318,7 @@ object FlashpaperMetadataCodec {
                     }
                 }
                 "\u00A9inf", "\u00A9des" -> {
-                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd)
+                    val value = decodeQuickTimeUserDataString(data, bodyStart, bodyEnd, scanBudget)
                     if (!value.isNullOrBlank() && out.placeName == null) out.placeName = value
                 }
             }
@@ -1294,6 +1331,7 @@ object FlashpaperMetadataCodec {
         end: Int,
         out: QuickTimeMetadataAccumulator,
         isInsideUdta: Boolean,
+        scanBudget: Mp4ScanBudget,
     ) {
         if (end - start < 8) return
         val knownChildren = setOf("hdlr", "keys", "ilst", "free", "pitm", "dinf")
@@ -1303,7 +1341,7 @@ object FlashpaperMetadataCodec {
             else -> start + 4
         }
 
-        val children = scanBoxesInArray(data, contentStart, end)
+        val children = scanBoxesInArray(data, contentStart, end, scanBudget)
         val keysBox = children.firstOrNull { it.type == "keys" }
         val ilstBox = children.firstOrNull { it.type == "ilst" } ?: return
 
@@ -1313,7 +1351,7 @@ object FlashpaperMetadataCodec {
             emptyList()
         }
 
-        val ilstEntries = scanBoxesInArray(data, ilstBox.bodyOffset.toInt(), ilstBox.endOffset.toInt())
+        val ilstEntries = scanBoxesInArray(data, ilstBox.bodyOffset.toInt(), ilstBox.endOffset.toInt(), scanBudget)
         for (entry in ilstEntries) {
             val entryStart = entry.bodyOffset.toInt()
             val entryEnd = entry.endOffset.toInt()
@@ -1321,7 +1359,7 @@ object FlashpaperMetadataCodec {
             // never be used for the sender pin.
             val index = readUInt32BE(data, entry.startOffset.toInt() + 4)
             if (index in 1L..mdtaKeys.size.toLong() && mdtaKeys[index.toInt() - 1] == "com.apple.quicktime.artwork") {
-                val artwork = scanBoxesInArray(data, entryStart, entryEnd).firstOrNull { it.type == "data" } ?: continue
+                val artwork = scanBoxesInArray(data, entryStart, entryEnd, scanBudget).firstOrNull { it.type == "data" } ?: continue
                 val start = artwork.bodyOffset.toInt() + 8
                 val end = artwork.endOffset.toInt()
                 if (end - start in 1..32_768) {
@@ -1329,7 +1367,7 @@ object FlashpaperMetadataCodec {
                 }
                 continue
             }
-            val value = extractIlstDataString(data, entryStart, entryEnd) ?: continue
+            val value = extractIlstDataString(data, entryStart, entryEnd, scanBudget) ?: continue
 
             if (mdtaKeys.isNotEmpty()) {
                 val keyIndex = readUInt32BE(data, entry.startOffset.toInt() + 4).toInt()
@@ -1414,8 +1452,13 @@ object FlashpaperMetadataCodec {
         }
     }
 
-    private fun extractIlstDataString(data: ByteArray, start: Int, end: Int): String? {
-        for (sub in scanBoxesInArray(data, start, end)) {
+    private fun extractIlstDataString(
+        data: ByteArray,
+        start: Int,
+        end: Int,
+        scanBudget: Mp4ScanBudget,
+    ): String? {
+        for (sub in scanBoxesInArray(data, start, end, scanBudget)) {
             if (sub.type != "data") continue
             val bodyStart = sub.bodyOffset.toInt()
             val bodyEnd = sub.endOffset.toInt()
@@ -1426,7 +1469,11 @@ object FlashpaperMetadataCodec {
             if (valueLen <= 0) continue
             val parsed = when (dataType) {
                 1 -> String(data, valueStart, valueLen, StandardCharsets.UTF_8).trimEnd('\u0000').trim()
-                2 -> String(data, valueStart, valueLen, StandardCharsets.UTF_16BE).trimEnd('\u0000').trim()
+                2 -> if (valueLen % 2 == 0) {
+                    String(data, valueStart, valueLen, StandardCharsets.UTF_16BE).trimEnd('\u0000').trim()
+                } else {
+                    null
+                }
                 21, 22 -> readBigEndianInteger(data, valueStart, valueLen)?.toString()
                 else -> null
             }?.takeIf { it.isNotEmpty() }
@@ -1435,12 +1482,17 @@ object FlashpaperMetadataCodec {
         return null
     }
 
-    private fun decodeQuickTimeUserDataString(data: ByteArray, start: Int, end: Int): String? {
+    private fun decodeQuickTimeUserDataString(
+        data: ByteArray,
+        start: Int,
+        end: Int,
+        scanBudget: Mp4ScanBudget,
+    ): String? {
         val len = end - start
         if (len <= 0) return null
 
         // Check for nested iTunes `data` atom first
-        extractIlstDataString(data, start, end)?.let { return it }
+        extractIlstDataString(data, start, end, scanBudget)?.let { return it }
 
         // Standard QuickTime international text atom: [u16 stringLength][u16 languageCode][UTF-8 bytes]
         if (len >= 4) {
@@ -1464,10 +1516,10 @@ object FlashpaperMetadataCodec {
         (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
 
     private fun JsonObject.doubleField(key: String): Double? =
-        (this[key] as? JsonPrimitive)?.doubleOrNull
+        (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
 
     private fun JsonObject.longField(key: String): Long? =
-        (this[key] as? JsonPrimitive)?.longOrNull
+        (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
 
     private fun ByteArray.startsWith(prefix: ByteArray): Boolean {
         if (size < prefix.size) return false

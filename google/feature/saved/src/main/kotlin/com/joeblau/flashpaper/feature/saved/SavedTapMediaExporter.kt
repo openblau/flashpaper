@@ -11,6 +11,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 
 /**
  * Exports a saved Flashpaper photo or video into the device Photos / Gallery via MediaStore.
@@ -19,12 +22,37 @@ interface SavedTapMediaExporter {
     suspend fun exportToPhotos(file: File): Result<Unit>
 }
 
+internal object SavedTapExportSnapshots {
+    fun create(source: File, tempDirectory: File): File {
+        if (!source.exists() || !source.isFile) {
+            throw IOException("Saved tap file no longer exists.")
+        }
+        if (!tempDirectory.exists() && !tempDirectory.mkdirs() && !tempDirectory.isDirectory) {
+            throw IOException("Unable to create export snapshot directory.")
+        }
+        val extension = source.extension.takeIf { it.isNotBlank() } ?: "media"
+        val target = File(tempDirectory, "${UUID.randomUUID()}.$extension")
+        return try {
+            try {
+                Files.createLink(target.toPath(), source.toPath())
+            } catch (_: Throwable) {
+                Files.copy(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            target
+        } catch (error: Throwable) {
+            target.delete()
+            throw error
+        }
+    }
+}
+
 /**
  * Android API 29+ scoped-storage MediaStore exporter mirroring Apple's
  * `PlaybackViewController.saveToPhotos()` behavior:
  * - Photos are stripped of any legacy photo music EXIF keys via
  *   [FlashpaperMetadataCodec.stripLegacyPhotoMusic] before publishing.
- * - Videos are streamed directly to `Movies/Flashpaper` without buffering into memory.
+ * - Videos are streamed from a temporary hard-link or copied snapshot to `Movies/Flashpaper`
+ *   without buffering into memory, so concurrent saved-tap removal cannot interrupt the export.
  * - Both use `IS_PENDING = 1` -> atomic write -> `IS_PENDING = 0` and clean up incomplete
  *   MediaStore rows on failure.
  */
@@ -69,25 +97,33 @@ class AndroidMediaStoreExporter(
     }
 
     private fun exportVideo(file: File) {
-        val mimeType = SavedTapMedia.mimeType(file)
-        val resolver = context.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$ALBUM_NAME")
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-
-        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw IOException("Unable to create MediaStore video entry for ${file.name}")
-
-        publishAtomically(uri) {
-            file.inputStream().use { input ->
-                resolver.openOutputStream(uri)?.use { output ->
-                    input.copyTo(output, bufferSize = STREAM_BUFFER_BYTES)
-                    output.flush()
-                } ?: throw IOException("Unable to open output stream for $uri")
+        val snapshot = SavedTapExportSnapshots.create(
+            source = file,
+            tempDirectory = File(context.cacheDir, "export_snapshots"),
+        )
+        try {
+            val mimeType = SavedTapMedia.mimeType(file)
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$ALBUM_NAME")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
+
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("Unable to create MediaStore video entry for ${file.name}")
+
+            publishAtomically(uri) {
+                snapshot.inputStream().use { input ->
+                    resolver.openOutputStream(uri)?.use { output ->
+                        input.copyTo(output, bufferSize = STREAM_BUFFER_BYTES)
+                        output.flush()
+                    } ?: throw IOException("Unable to open output stream for $uri")
+                }
+            }
+        } finally {
+            snapshot.delete()
         }
     }
 

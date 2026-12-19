@@ -53,7 +53,10 @@ class FlashpaperAppContainer(context: Context) {
             .build()
     }
 
-    val haptics: AndroidHapticsEngine = AndroidHapticsEngine(context = appContext)
+    val haptics: AndroidHapticsEngine = AndroidHapticsEngine(
+        context = appContext,
+        initiallyForegroundActive = foregroundState.get(),
+    )
 
     val secretKeyStore: AndroidKeyStoreSecretKeyStore = AndroidKeyStoreSecretKeyStore(context = appContext)
 
@@ -160,7 +163,10 @@ class FlashpaperAppContainer(context: Context) {
                     spotifyClient.disconnect()
                 }
                 runCatching {
-                    sensorPreferencesStore.clearAccount(uid)
+                    cloud.preferencesRepository.clearAccount(uid)
+                }
+                runCatching {
+                    cloud.messageRepository.clearAutoFlushPolicy(uid)
                 }
             },
         ).onSuccess {

@@ -9,6 +9,7 @@ import com.joeblau.flashpaper.core.model.senderDisplayName
 import com.joeblau.flashpaper.core.model.FlashUser
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.longPreferencesKey
@@ -762,6 +763,10 @@ class CloudMessageRepository(
     @Volatile
     private var loadedInboxUid: String? = null
 
+    @Volatile
+    private var autoFlushPolicyAccountUid: String? =
+        (authRepository.authState.value as? AuthState.SignedIn)?.user?.uid
+
     private val _inboxTaps = MutableStateFlow<List<InboxTap>>(emptyList())
     override val inboxTaps: StateFlow<List<InboxTap>> = _inboxTaps.asStateFlow()
 
@@ -781,14 +786,21 @@ class CloudMessageRepository(
                     if (error is java.io.IOException) emit(emptyPreferences()) else throw error
                 }
                 .collect { prefs ->
-                    _autoFlushPolicy.value = AutoFlushPolicy.fromRaw(prefs[KEY_AUTO_FLUSH_POLICY])
+                    val uid = activeAutoFlushAccountUid()
+                    _autoFlushPolicy.value = if (uid == null) {
+                        AutoFlushPolicy.OFF
+                    } else {
+                        AutoFlushPolicy.fromRaw(prefs[autoFlushPolicyKey(uid)])
+                    }
                 }
         }
         scope.launch {
             authRepository.authState.collect { state ->
                 if (state is AuthState.Loading) return@collect
                 val user = (state as? AuthState.SignedIn)?.user
+                autoFlushPolicyAccountUid = user?.uid
                 if (user == null) {
+                    _autoFlushPolicy.value = AutoFlushPolicy.OFF
                     loadedInboxUid = null
                     parsedInboxTapCache.clear()
                     tapGroupNameById.clear()
@@ -796,6 +808,10 @@ class CloudMessageRepository(
                     _inboxTaps.value = emptyList()
                     notificationHelper?.reconcileInboxNotifications(emptyList(), alertNewArrival = false)
                 } else {
+                    migrateAutoFlushPolicyIfNeeded(user.uid)
+                    _autoFlushPolicy.value = AutoFlushPolicy.fromRaw(
+                        safeReadPreferences()[autoFlushPolicyKey(user.uid)],
+                    )
                     loadLocalInbox(user.uid)
                 }
             }
@@ -1140,11 +1156,12 @@ class CloudMessageRepository(
     suspend fun autoFlushExpiredMessagesIfEnabled(
         nowEpochMs: Long = clockMs(),
     ): Result<MessageFlushReport?> = withContext(ioDispatcher) {
+        val accountUid = activeAutoFlushAccountUid() ?: return@withContext Result.success(null)
         val prefs = safeReadPreferences()
-        val policy = AutoFlushPolicy.fromRaw(prefs[KEY_AUTO_FLUSH_POLICY])
+        val policy = AutoFlushPolicy.fromRaw(prefs[autoFlushPolicyKey(accountUid)])
         val window = policy.flushWindow ?: return@withContext Result.success(null)
 
-        val lastRun = prefs[KEY_LAST_AUTO_FLUSH_EPOCH_MS]
+        val lastRun = prefs[autoFlushLastRunKey(accountUid)]
         if (lastRun != null && (nowEpochMs - lastRun) < Constants.AUTO_FLUSH_AGE_MS) {
             return@withContext Result.success(null)
         }
@@ -1152,17 +1169,54 @@ class CloudMessageRepository(
         val reportResult = flushUndownloadedMessages(window = window, nowEpochMs = nowEpochMs)
         if (reportResult.isSuccess) {
             dataStore.edit { mutable ->
-                mutable[KEY_LAST_AUTO_FLUSH_EPOCH_MS] = nowEpochMs
+                mutable[autoFlushLastRunKey(accountUid)] = nowEpochMs
             }
         }
         reportResult.map { it }
     }
 
     suspend fun setAutoFlushPolicy(policy: AutoFlushPolicy) {
+        val accountUid = activeAutoFlushAccountUid() ?: return
         dataStore.edit { prefs ->
-            prefs[KEY_AUTO_FLUSH_POLICY] = policy.rawValue
+            prefs[autoFlushPolicyKey(accountUid)] = policy.rawValue
         }
-        _autoFlushPolicy.value = policy
+        if (activeAutoFlushAccountUid() == accountUid) {
+            _autoFlushPolicy.value = policy
+        }
+    }
+
+    private fun activeAutoFlushAccountUid(): String? = when (val state = authRepository.authState.value) {
+        is AuthState.SignedIn -> state.user.uid
+        AuthState.SignedOut -> null
+        AuthState.Loading -> autoFlushPolicyAccountUid
+    }
+
+    suspend fun clearAutoFlushPolicy(accountUid: String) {
+        dataStore.edit { prefs ->
+            prefs.remove(autoFlushPolicyKey(accountUid))
+            prefs.remove(autoFlushLastRunKey(accountUid))
+            prefs.remove(autoFlushMigrationKey(accountUid))
+        }
+        if (activeAutoFlushAccountUid() == accountUid) {
+            _autoFlushPolicy.value = AutoFlushPolicy.OFF
+        }
+    }
+
+    private suspend fun migrateAutoFlushPolicyIfNeeded(accountUid: String) {
+        dataStore.edit { prefs ->
+            val migrationKey = autoFlushMigrationKey(accountUid)
+            if (prefs[migrationKey] == true) return@edit
+            if (prefs[KEY_AUTO_FLUSH_LEGACY_OWNER] == null) {
+                prefs[KEY_AUTO_FLUSH_POLICY]?.let { legacyPolicy ->
+                    prefs[autoFlushPolicyKey(accountUid)] = legacyPolicy
+                }
+                prefs[KEY_LAST_AUTO_FLUSH_EPOCH_MS]?.let { legacyLastRun ->
+                    prefs[autoFlushLastRunKey(accountUid)] = legacyLastRun
+                }
+                prefs[KEY_AUTO_FLUSH_LEGACY_OWNER] = accountUid
+            }
+            prefs[migrationKey] = true
+        }
     }
 
     fun loadLocalInbox(uid: String? = authRepository.currentUidOrNull()): List<InboxTap> {
@@ -1668,6 +1722,17 @@ class CloudMessageRepository(
             stringPreferencesKey("auto_flush_server_messages_policy")
         val KEY_LAST_AUTO_FLUSH_EPOCH_MS: Preferences.Key<Long> =
             longPreferencesKey("last_auto_flush_server_messages_date")
+        private val KEY_AUTO_FLUSH_LEGACY_OWNER =
+            stringPreferencesKey("auto_flush_server_messages_legacy_owner")
+
+        private fun autoFlushPolicyKey(accountUid: String): Preferences.Key<String> =
+            stringPreferencesKey("${KEY_AUTO_FLUSH_POLICY.name}.$accountUid")
+
+        private fun autoFlushLastRunKey(accountUid: String): Preferences.Key<Long> =
+            longPreferencesKey("${KEY_LAST_AUTO_FLUSH_EPOCH_MS.name}.$accountUid")
+
+        private fun autoFlushMigrationKey(accountUid: String): Preferences.Key<Boolean> =
+            booleanPreferencesKey("auto_flush_server_messages_migrated.$accountUid")
     }
 }
 

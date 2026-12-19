@@ -20,7 +20,12 @@ import com.joeblau.flashpaper.core.model.PhoneRoster
 import kotlinx.coroutines.flow.collectLatest
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal suspend fun <T> completeMembershipOperation(action: suspend () -> T): T =
+    withContext(NonCancellable) { action() }
 
 // Keep the original membership, including its invitation generation, for each phone action.
 // A paired phone can be a member of several different groups.
@@ -110,7 +115,7 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
         status = ""
         scope.launch {
             try {
-                action()
+                completeMembershipOperation(action)
                 status = success
             } catch (cancelled: CancellationException) {
                 throw cancelled

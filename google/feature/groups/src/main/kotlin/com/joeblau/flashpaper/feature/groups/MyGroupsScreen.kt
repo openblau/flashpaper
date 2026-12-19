@@ -91,12 +91,16 @@ import com.joeblau.flashpaper.core.model.GroupPages
 import com.joeblau.flashpaper.core.model.GroupRepository
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Presentation mode for [MyGroupsScreen]:
@@ -179,6 +183,9 @@ object GroupOrderController {
     }
 }
 
+internal fun retainedGroupSheetId(selectedGroupId: String?, groups: List<FlashGroup>): String? =
+    selectedGroupId?.takeIf { selected -> groups.any { it.id == selected } }
+
 data class MyGroupsUiState(
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
@@ -187,6 +194,7 @@ data class MyGroupsUiState(
     val ownedGroups: List<FlashGroup> = emptyList(),
     val memberGroups: List<FlashGroup> = emptyList(),
     val viewMode: MyGroupsViewMode = MyGroupsViewMode.CAMERA_PAGES,
+    val terminatingGroupIds: Set<String> = emptySet(),
     val errorMessage: String? = null,
 )
 
@@ -197,6 +205,8 @@ class MyGroupsViewModel(
 
     private val _uiState = MutableStateFlow(MyGroupsUiState())
     val uiState: StateFlow<MyGroupsUiState> = _uiState.asStateFlow()
+    private val groupOrderMutex = Mutex()
+    private val groupsBeingTerminated = mutableSetOf<String>()
 
     init {
         viewModelScope.launch {
@@ -248,20 +258,22 @@ class MyGroupsViewModel(
 
     fun moveGroup(fromFlatIndex: Int, toFlatIndex: Int) {
         val groups = groupRepository.groups.value
-        val savedOrder = groupRepository.groupOrderIds.value
-        val currentOrdered = GroupOrderController.orderedGroups(groups, savedOrder)
+        val currentOrdered = GroupOrderController.orderedGroups(groups, groupRepository.groupOrderIds.value)
         if (fromFlatIndex !in currentOrdered.indices || toFlatIndex !in currentOrdered.indices || fromFlatIndex == toFlatIndex) {
             return
         }
-        val newOrderIds = GroupOrderController.reorderIds(
-            groups = groups,
-            savedOrderIds = savedOrder,
-            fromFlatIndex = fromFlatIndex,
-            toFlatIndex = toFlatIndex,
-        )
         haptics?.play(HapticCue.SELECTION)
         viewModelScope.launch {
-            groupRepository.saveGroupOrder(newOrderIds)
+            groupOrderMutex.withLock {
+                val latestGroups = groupRepository.groups.value
+                val newOrderIds = GroupOrderController.reorderIds(
+                    groups = latestGroups,
+                    savedOrderIds = groupRepository.groupOrderIds.value,
+                    fromFlatIndex = fromFlatIndex,
+                    toFlatIndex = toFlatIndex,
+                )
+                groupRepository.saveGroupOrder(newOrderIds)
+            }
         }
     }
 
@@ -302,38 +314,67 @@ class MyGroupsViewModel(
             )
         }
         viewModelScope.launch {
-            groupRepository.saveGroupOrder(mergedIds)
+            groupOrderMutex.withLock {
+                val latestSavedOrder = groupRepository.groupOrderIds.value
+                val latestTrailingPreserved = latestSavedOrder.filter { it !in visibleSet }
+                val latestMergedIds = if (latestTrailingPreserved.isEmpty()) {
+                    visibleIds
+                } else {
+                    visibleIds + latestTrailingPreserved
+                }
+                groupRepository.saveGroupOrder(latestMergedIds)
+            }
         }
     }
 
     fun deleteGroup(groupId: String, confirmationInput: String): Boolean {
-        if (!DeleteGroupValidator.isConfirmationValid(confirmationInput)) {
+        if (!DeleteGroupValidator.isConfirmationValid(confirmationInput) || !beginTermination(groupId)) {
             return false
         }
         haptics?.play(HapticCue.TAP)
         viewModelScope.launch {
-            val result = groupRepository.deleteGroup(groupId)
-            haptics?.confirm(result.isSuccess)
-            if (result.isFailure) {
-                _uiState.update {
-                    it.copy(errorMessage = result.exceptionOrNull()?.localizedMessage ?: "Couldn't delete group.")
+            try {
+                val result = withContext(NonCancellable) { groupRepository.deleteGroup(groupId) }
+                haptics?.confirm(result.isSuccess)
+                if (result.isFailure) {
+                    _uiState.update {
+                        it.copy(errorMessage = result.exceptionOrNull()?.localizedMessage ?: "Couldn't delete group.")
+                    }
                 }
+            } finally {
+                endTermination(groupId)
             }
         }
         return true
     }
 
     fun leaveGroup(groupId: String) {
+        if (!beginTermination(groupId)) return
         haptics?.play(HapticCue.TAP)
         viewModelScope.launch {
-            val result = groupRepository.leaveGroup(groupId)
-            haptics?.confirm(result.isSuccess)
-            if (result.isFailure) {
-                _uiState.update {
-                    it.copy(errorMessage = result.exceptionOrNull()?.localizedMessage ?: "Couldn't leave group.")
+            try {
+                val result = withContext(NonCancellable) { groupRepository.leaveGroup(groupId) }
+                haptics?.confirm(result.isSuccess)
+                if (result.isFailure) {
+                    _uiState.update {
+                        it.copy(errorMessage = result.exceptionOrNull()?.localizedMessage ?: "Couldn't leave group.")
+                    }
                 }
+            } finally {
+                endTermination(groupId)
             }
         }
+    }
+
+    private fun beginTermination(groupId: String): Boolean {
+        if (!groupsBeingTerminated.add(groupId)) return false
+        _uiState.update { it.copy(terminatingGroupIds = it.terminatingGroupIds + groupId) }
+        return true
+    }
+
+    private fun endTermination(groupId: String) {
+        groupsBeingTerminated.remove(groupId)
+        _uiState.update { it.copy(terminatingGroupIds = it.terminatingGroupIds - groupId) }
     }
 
     fun clearError() {
@@ -384,6 +425,11 @@ fun MyGroupsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var sheetGroupId by remember(currentUserUid) { mutableStateOf<String?>(null) }
+    LaunchedEffect(sheetGroupId, state.orderedGroups) {
+        if (retainedGroupSheetId(sheetGroupId, state.orderedGroups) == null) {
+            sheetGroupId = null
+        }
+    }
     LaunchedEffect(createdGroupId, state.orderedGroups) {
         if (createdGroupId != null && state.orderedGroups.any { it.id == createdGroupId && it.isOwned }) {
             sheetGroupId = createdGroupId

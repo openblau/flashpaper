@@ -27,11 +27,19 @@ import com.joeblau.flashpaper.core.sensors.GroupCapturePreferences
 import com.joeblau.flashpaper.core.sensors.SensorAccess
 import com.joeblau.flashpaper.core.sensors.SensorSettingsMetadata
 import com.joeblau.flashpaper.core.sensors.SensorSharingPrompt
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -41,6 +49,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class MenuAndSettingsTest {
 
     // =========================================================================
@@ -605,6 +614,108 @@ class MenuAndSettingsTest {
     }
 
     @Test
+    fun menuController_manualFlushPassesEverySelectedWindowToRepository() = runTest {
+        val messages = FakeMessageRepository()
+        val requestedWindows = mutableListOf<MessageFlushWindow>()
+        val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
+            appPreferences = FakeAppPreferencesRepository(),
+            userRepository = FakeUserRepository(),
+            groupRepository = FakeGroupRepository(),
+            messageRepository = messages,
+            authRepository = FakeAuthRepository(),
+            onManualFlush = { window ->
+                requestedWindows.add(window)
+                Result.success(1)
+            },
+        )
+
+        for (window in MessageFlushWindow.entries) {
+            assertTrue(controller.flushPendingMessages(window).isSuccess)
+        }
+
+        assertEquals(MessageFlushWindow.entries, requestedWindows)
+        assertTrue(messages.flushManualFlags.isEmpty())
+    }
+
+    @Test
+    fun menuController_observesPersistedAutoFlushPolicyAfterInitialization() = runTest {
+        val persistedPolicy = MutableStateFlow(AutoFlushPolicy.ONE_YEAR)
+        val controllerScope = CoroutineScope(StandardTestDispatcher(testScheduler))
+        val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
+            appPreferences = FakeAppPreferencesRepository(),
+            userRepository = FakeUserRepository(),
+            groupRepository = FakeGroupRepository(),
+            messageRepository = FakeMessageRepository(),
+            authRepository = FakeAuthRepository(),
+            initialAutoFlushPolicy = persistedPolicy.value,
+            autoFlushPolicyFlow = persistedPolicy,
+            scope = controllerScope,
+        )
+
+        try {
+            advanceUntilIdle()
+            assertEquals(AutoFlushPolicy.ONE_YEAR, controller.uiState.value.autoFlushPolicy)
+
+            persistedPolicy.value = AutoFlushPolicy.ONE_WEEK
+            advanceUntilIdle()
+            assertEquals(AutoFlushPolicy.ONE_WEEK, controller.uiState.value.autoFlushPolicy)
+        } finally {
+            controllerScope.cancel()
+        }
+    }
+
+    @Test
+    fun deleteAccountFlow_confirmedOperationCompletesAfterCallerCancellation() = runTest {
+        val deletionGate = CompletableDeferred<Unit>()
+        var completedDeletions = 0
+        val controller = MenuController(
+            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
+            appPreferences = FakeAppPreferencesRepository(),
+            userRepository = FakeUserRepository(),
+            groupRepository = FakeGroupRepository(),
+            messageRepository = FakeMessageRepository(),
+            authRepository = FakeAuthRepository(),
+            onDeleteAccount = {
+                deletionGate.await()
+                completedDeletions += 1
+                Result.success(Unit)
+            },
+        )
+
+        controller.requestDeleteAccount()
+        controller.updateDeleteAccountInput("DELETE")
+        val operation = launch { controller.confirmDeleteAccount() }
+        runCurrent()
+        assertTrue(controller.uiState.value.isDeletingAccount)
+
+        operation.cancel()
+        deletionGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, completedDeletions)
+    }
+
+    @Test
+    fun resetKeysController_confirmedResetCompletesAfterCallerCancellation() = runTest {
+        val resetGate = CompletableDeferred<Unit>()
+        val pki = FakePkiRepository(resetGate = resetGate)
+        val controller = ResetKeysController(pkiRepository = pki)
+        controller.onConfirmationInputChanged("RESET KEYS")
+
+        val operation = launch { controller.confirmReset() }
+        runCurrent()
+        assertEquals(1, pki.resetCallCount)
+
+        operation.cancel()
+        resetGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, pki.completedResetCount)
+    }
+
+    @Test
     fun menuController_signOutConfirmationCallsAuthRepository() = runTest {
         val haptics = RecordingHapticsEngine()
         val auth = FakeAuthRepository()
@@ -636,17 +747,21 @@ class MenuAndSettingsTest {
         private val initialByteCount: Int = 32,
         private val byteCountAfterReset: Int = 32,
         var resetResult: Result<Unit> = Result.success(Unit),
+        private val resetGate: CompletableDeferred<Unit>? = null,
     ) : PkiRepository {
         var resetCallCount = 0
+        var completedResetCount = 0
         private var currentBytes = initialByteCount
 
         override suspend fun ensureKeysBootstrapped(): Result<Unit> = Result.success(Unit)
 
         override suspend fun resetKeys(): Result<Unit> {
             resetCallCount += 1
+            resetGate?.await()
             if (resetResult.isSuccess) {
                 currentBytes = byteCountAfterReset
             }
+            completedResetCount += 1
             return resetResult
         }
 

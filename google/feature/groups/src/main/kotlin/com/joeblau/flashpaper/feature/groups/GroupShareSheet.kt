@@ -84,7 +84,9 @@ import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.pairing.PairingQrCodec
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Pure-JVM share message formatter & App Link validator for group invitations
@@ -222,7 +224,7 @@ fun GroupShareSheetContent(
         actionError = null
         scope.launch {
             try {
-                action()
+                completeMembershipOperation(action)
                 haptics?.play(HapticCue.SUCCESS)
                 feedback = success
             } catch (cancelled: CancellationException) {
@@ -506,18 +508,22 @@ fun GroupShareSheetContent(
             confirmButton = {
                 Button(
                     onClick = {
+                        if (isMutating) return@Button
                         showLeaveConfirmation = false
                         haptics?.play(HapticCue.TAP)
                         isMutating = true
                         actionError = null
                         scope.launch {
-                            val result = groupRepository.leaveGroup(group.id)
-                            haptics?.confirm(result.isSuccess)
-                            isMutating = false
-                            result.onSuccess {
-                                onLeftGroup(group)
-                            }.onFailure { err ->
-                                actionError = err.localizedMessage ?: "Couldn't leave group."
+                            try {
+                                val result = withContext(NonCancellable) { groupRepository.leaveGroup(group.id) }
+                                haptics?.confirm(result.isSuccess)
+                                result.onSuccess {
+                                    onLeftGroup(group)
+                                }.onFailure { err ->
+                                    actionError = err.localizedMessage ?: "Couldn't leave group."
+                                }
+                            } finally {
+                                isMutating = false
                             }
                         }
                     },
@@ -548,19 +554,22 @@ fun GroupShareSheetContent(
             haptics = haptics,
             onDismiss = { showDeleteDialog = false },
             onConfirmDelete = { confirmation ->
-                if (!DeleteGroupValidator.isConfirmationValid(confirmation)) return@DeleteGroupDialog
+                if (isMutating || !DeleteGroupValidator.isConfirmationValid(confirmation)) return@DeleteGroupDialog
                 showDeleteDialog = false
                 haptics?.play(HapticCue.TAP)
                 isMutating = true
                 actionError = null
                 scope.launch {
-                    val result = groupRepository.deleteGroup(group.id)
-                    haptics?.confirm(result.isSuccess)
-                    isMutating = false
-                    result.onSuccess {
-                        onDeletedGroup(group)
-                    }.onFailure { err ->
-                        actionError = err.localizedMessage ?: "Couldn't delete group."
+                    try {
+                        val result = withContext(NonCancellable) { groupRepository.deleteGroup(group.id) }
+                        haptics?.confirm(result.isSuccess)
+                        result.onSuccess {
+                            onDeletedGroup(group)
+                        }.onFailure { err ->
+                            actionError = err.localizedMessage ?: "Couldn't delete group."
+                        }
+                    } finally {
+                        isMutating = false
                     }
                 }
             },
