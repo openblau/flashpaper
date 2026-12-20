@@ -708,4 +708,28 @@ describe("Firestore group and invitation rules", () => {
       await uploadBlob(users.owner.token, `${blobPath}.copy`, 403);
     }
   });
+
+  it("allows owners to publish and delete per-device public key documents", async () => {
+    const hash = "583f519609c5b46d320eeb62b8f6d2303e23db27c09b5bf8be106078901ab202";
+    const canonicalPath = `publicKeys/flashpaper-public-key-${users.alice.uid}`;
+    const devicePath = `publicKeys/flashpaper-public-key-${users.alice.uid}-${hash}`;
+    const badSuffixPath = `publicKeys/flashpaper-public-key-${users.alice.uid}-${"Z".repeat(64)}`;
+    const payload = {
+      ownerUid: users.alice.uid,
+      creator: users.alice.uid,
+      encryption: new Uint8Array(32).fill(1),
+      signing: new Uint8Array(32).fill(2),
+      videoEnvelopeVersion: 2,
+      cryptoVersion: 2,
+      updatedAtEpochMs: 1,
+    };
+
+    await commit(users.alice.token, [write(canonicalPath, payload)]);
+    await commit(users.alice.token, [write(devicePath, payload)]);
+    await commit(users.alice.token, [write(badSuffixPath, payload)], 403);
+    await commit(users.bob.token, [write(devicePath, { ...payload, ownerUid: users.bob.uid, creator: users.bob.uid })], 403);
+    await commit(users.bob.token, [remove(devicePath)], 403);
+    await commit(users.alice.token, [remove(devicePath)]);
+    await commit(users.alice.token, [remove(canonicalPath)]);
+  });
 });

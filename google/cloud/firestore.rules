@@ -301,12 +301,22 @@ service cloud.firestore {
       }
     }
 
+    function isOwnedPublicKeyDoc(docId, uid) {
+      let base = 'flashpaper-public-key-' + uid;
+      let prefix = base + '-';
+      return docId == uid
+        || docId == base
+        || (
+          docId.size() == prefix.size() + 64
+          && docId[0:prefix.size()] == prefix
+          && docId[prefix.size():docId.size()].matches('^[0-9a-f]{64}$')
+        );
+    }
+
     match /publicKeys/{docId} {
       allow read: if isSignedIn();
       allow create, update: if isSignedIn()
-        && (docId == request.auth.uid || docId == ('flashpaper-public-key-' + request.auth.uid)
-          || (docId.size() == ('flashpaper-public-key-' + request.auth.uid).size() + 65
-            && docId.startsWith('flashpaper-public-key-' + request.auth.uid + '-')))
+        && isOwnedPublicKeyDoc(docId, request.auth.uid)
         && matchesCreator(request.resource.data, request.auth.uid)
         && (!('ownerUid' in request.resource.data) || request.resource.data.ownerUid == request.auth.uid)
         && (
@@ -322,9 +332,7 @@ service cloud.firestore {
         && request.resource.data.videoEnvelopeVersion is int
         && request.resource.data.videoEnvelopeVersion >= 1;
       allow delete: if isSignedIn()
-        && (docId == request.auth.uid || docId == ('flashpaper-public-key-' + request.auth.uid)
-          || (docId.size() == ('flashpaper-public-key-' + request.auth.uid).size() + 65
-            && docId.startsWith('flashpaper-public-key-' + request.auth.uid + '-')));
+        && isOwnedPublicKeyDoc(docId, request.auth.uid);
     }
 
     match /privateKeys/{uid} {
