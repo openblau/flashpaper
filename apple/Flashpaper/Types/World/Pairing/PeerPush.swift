@@ -184,7 +184,14 @@ nonisolated enum PushError: Error { case invalid, unavailable, rejected(Int) }
 
 @MainActor
 final class PeerPush: NSObject, MessagingDelegate {
-    static let shared = PeerPush()
+    static let shared: PeerPush = {
+        let push = PeerPush()
+        push.onCameraTilesRenamed { renames in
+            PeerPush.renameTiles(renames, account: Current.cloudKitUserSubject.value?.stableAccountIdentifier,
+                                 defaults: .standard, pages: Current.groupPages)
+        }
+        return push
+    }()
     let profiles = PhoneProfileCache()
     let groupChanges = PassthroughSubject<Void, Never>()
     let defaults: UserDefaults
@@ -249,6 +256,22 @@ final class PeerPush: NSObject, MessagingDelegate {
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: $0)
         }
         super.init()
+    }
+
+    /// A phone tile's id embeds the remote peer's key, so a remote key rotation renames it. Layers
+    /// that save state under tile ids register here to move it to the new id (#85 C0123).
+    typealias CameraTileRenameHandler = @MainActor (_ renames: [String: String]) -> Void
+    private var cameraTileRenameHandlers: [CameraTileRenameHandler] = []
+
+    func onCameraTilesRenamed(_ handler: @escaping CameraTileRenameHandler) {
+        cameraTileRenameHandlers.append(handler)
+    }
+
+    /// Moves `account`'s sensor choices and saved tile order from old tile ids to new ones.
+    static func renameTiles(_ renames: [String: String], account: String?, defaults: UserDefaults, pages: GroupPages) {
+        guard let account, !renames.isEmpty else { return }
+        GroupCapturePreferences(defaults: defaults, account: account).renamePhoneTiles(renames, account: account)
+        pages.renameTiles(renames, account: account)
     }
 
     /// Key bootstrap is what makes `identity()` available, so routes register right after it.
@@ -692,6 +715,12 @@ final class PeerPush: NSObject, MessagingDelegate {
             }
             return updated
         }
+        var tileRenames: [String: String] = [:]
+        for (old, new) in zip(existing, migrated) where old.cameraID != new.cameraID {
+            tileRenames[old.cameraID] = new.cameraID
+        }
+        // Saved tile state moves before the rows do, so the regrouped camera reads it under the new id.
+        if !tileRenames.isEmpty { cameraTileRenameHandlers.forEach { $0(tileRenames) } }
         // Deterministic history merge keeps the newest generation when the new peer already has a row.
         replaceRows(mergeMembershipHistory(migrated), key: localKey)
         let departures = pendingDepartures(localKey).map { departure in

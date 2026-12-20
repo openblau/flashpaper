@@ -202,6 +202,28 @@ class SensorsAndWeatherTest {
     }
 
     @Test
+    fun renamingGroupsMovesBitmasksKeepsNewIdChoicesAndIsIdempotent() = runTest {
+        // #85 C0123: a remote key rotation renames phone tiles; saved choices follow the new id.
+        val file = newPreferencesFile()
+        val store = GroupCapturePreferencesStore(PreferenceDataStoreFactory.create(scope = backgroundScope) { file })
+        store.setEnabled("alice", "phone.old.crew", SensorSetting.MOTION, true)
+        store.setEnabled("alice", "phone.old.crew", SensorSetting.LOCK, true)
+        store.setEnabled("alice", "phone.old.club", SensorSetting.LOCATION, true)
+        store.setEnabled("alice", "phone.new.club", SensorSetting.WEATHER, true)
+        store.setEnabled("bob", "phone.old.crew", SensorSetting.LOCATION, true)
+        val renames = mapOf("phone.old.crew" to "phone.new.crew", "phone.old.club" to "phone.new.club")
+
+        store.renameGroups("alice", renames)
+        store.renameGroups("alice", renames)
+
+        val alice = store.read("alice")
+        assertEquals(SensorSetting.MOTION.bitMask or SensorSetting.LOCK.bitMask, alice.bitmaskFor("phone.new.crew"))
+        assertEquals("existing new-id choices win", SensorSetting.WEATHER.bitMask, alice.bitmaskFor("phone.new.club"))
+        assertEquals(setOf("phone.new.crew", "phone.new.club"), alice.groupBitmasks.keys)
+        assertEquals(SensorSetting.LOCATION.bitMask, store.read("bob").bitmaskFor("phone.old.crew"))
+    }
+
+    @Test
     fun accountPausesConsentAndRemovalAreIsolated() = runTest {
         val store = createTestStore(newPreferencesFile(), backgroundScope)
         store.setEnabled("alice", "friends", SensorSetting.MOTION, true)

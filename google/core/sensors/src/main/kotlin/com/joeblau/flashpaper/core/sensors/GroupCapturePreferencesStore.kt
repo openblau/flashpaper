@@ -363,6 +363,20 @@ class GroupCapturePreferencesStore(
         return migrated
     }
 
+    /**
+     * Moves per-group bitmasks from old group ids to new ones for [accountUid] (#85 C0123), e.g.
+     * when a remote peer's key rotation renames a phone tile. A bitmask already saved under the
+     * new id wins; the old id is always removed. Running it again changes nothing.
+     */
+    suspend fun renameGroups(accountUid: String, renames: Map<String, String>) {
+        if (renames.isEmpty()) return
+        dataStore.edit { prefs ->
+            val current = prefs.toGroupCapturePreferences(accountUid).groupBitmasks
+            val updated = renameGroupBitmasks(current, renames)
+            if (updated != current) writeGroupBitmasks(prefs, accountUid, updated)
+        }
+    }
+
     /** Removes all stored group choices, pauses, and consent for [accountUid]. */
     suspend fun clearAccount(accountUid: String) {
         dataStore.edit { prefs ->
@@ -482,6 +496,17 @@ class GroupCapturePreferencesStore(
             weatherConsentKey(accountUid),
             locationConsentKey(accountUid),
         )
+
+        /** Pure rename behind [renameGroups]: keeps existing new-id bitmasks and drops every old id. */
+        fun renameGroupBitmasks(bitmasks: Map<String, Int>, renames: Map<String, String>): Map<String, Int> {
+            val updated = bitmasks.toMutableMap()
+            for ((old, new) in renames) {
+                if (old == new) continue
+                val mask = updated.remove(old) ?: continue
+                if (bitmasks[new] == null && updated[new] == null) updated[new] = mask
+            }
+            return updated.toMap()
+        }
 
         /** Exact DataStore key name for [accountUid]: `"camera.groupSensors.<uid>"`. */
         fun accountPreferencesKeyName(accountUid: String): String =

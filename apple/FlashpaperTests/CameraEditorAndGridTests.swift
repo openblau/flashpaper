@@ -2701,6 +2701,69 @@ struct PairedReliabilityTests {
         #expect(push.rows(current) == [existing])
     }
 
+    @Test("A phone tile's id is the identifier its sensor choices are keyed by (#85 C0123)")
+    func phoneTileIDIsTheSensorPreferenceIdentifier() {
+        let row = PhoneMembership(group: UUID(), title: "Crew", peer: Data(repeating: 7, count: 32), owned: false,
+                                  generation: 1, state: .member)
+        let tile = row.displayRecord.recordID
+        #expect(tile.recordName == row.cameraID)
+        // GroupSensorControls keys each target by the tile's record id; the rename hook keys by cameraID.
+        #expect(GroupCapturePreferences.key(account: "A", group: tile)
+            == GroupCapturePreferences.phoneTileKey(account: "A", cameraID: row.cameraID))
+        #expect(GroupCapturePreferences.phoneTileKey(account: "A", cameraID: row.cameraID).hasPrefix("camera.phoneGroup."))
+    }
+
+    @Test("A remote key rotation moves sensor choices and tile order to the new phone tile id (#85 C0123)")
+    func remoteRotationMovesSavedTileState() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let oldPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let newPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: oldPeer)
+        let pages = GroupPages(defaults: defaults)
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { local })
+        push.onCameraTilesRenamed { PeerPush.renameTiles($0, account: "A", defaults: defaults, pages: pages) }
+        let crew = member(local, peer: oldPeer, owned: false)
+        let club = member(local, peer: oldPeer, owned: false)
+        push.replaceRows([crew, club], key: local)
+        let newCrew = "phone.\(newPeer.pushBase64).\(crew.group.uuidString)"
+        let newClub = "phone.\(newPeer.pushBase64).\(club.group.uuidString)"
+        let key = { (tile: String) in GroupCapturePreferences.phoneTileKey(account: "A", cameraID: tile) }
+        let motion = GroupCapturePreferences.Setting.motion.rawValue
+        let weather = GroupCapturePreferences.Setting.weather.rawValue
+        defaults.set(motion, forKey: key(crew.cameraID))
+        defaults.set(GroupCapturePreferences.Setting.location.rawValue, forKey: key(club.cameraID))
+        defaults.set(weather, forKey: key(newClub))
+        // Another account's choices for the same tile are not this account's to move.
+        let otherAccount = GroupCapturePreferences.phoneTileKey(account: "B", cameraID: crew.cameraID)
+        defaults.set(motion, forKey: otherAccount)
+        let native = ["__defaultOwner__", "_defaultZone", "Team", "private"]
+        defaults.set([native, ["__defaultOwner__", "_defaultZone", crew.cameraID],
+                      ["__defaultOwner__", "_defaultZone", club.cameraID],
+                      ["__defaultOwner__", "_defaultZone", newClub]],
+                     forKey: "camera.groupOrder.A")
+
+        push.migrateRemotePeer(from: oldPeer, to: newPeer, under: local)
+
+        #expect(Set(push.rows(local).map(\.cameraID)) == [newCrew, newClub])
+        #expect(defaults.integer(forKey: key(newCrew)) == motion)
+        #expect(defaults.integer(forKey: key(newClub)) == weather, "an existing new-id choice wins")
+        #expect(defaults.object(forKey: key(crew.cameraID)) == nil)
+        #expect(defaults.object(forKey: key(club.cameraID)) == nil)
+        #expect(defaults.integer(forKey: otherAccount) == motion)
+        let expectedOrder = [native, ["__defaultOwner__", "_defaultZone", newCrew],
+                             ["__defaultOwner__", "_defaultZone", newClub]]
+        #expect(defaults.array(forKey: "camera.groupOrder.A") as? [[String]] == expectedOrder)
+
+        // Idempotent: replaying the rename changes nothing.
+        PeerPush.renameTiles([crew.cameraID: newCrew, club.cameraID: newClub], account: "A",
+                             defaults: defaults, pages: pages)
+        #expect(defaults.integer(forKey: key(newCrew)) == motion)
+        #expect(defaults.integer(forKey: key(newClub)) == weather)
+        #expect(defaults.array(forKey: "camera.groupOrder.A") as? [[String]] == expectedOrder)
+    }
+
     @Test("Join and Retry revalidate the current membership before sending")
     func joinRevalidatesMembership() async throws {
         let (defaults, suite) = try isolatedDefaults()
