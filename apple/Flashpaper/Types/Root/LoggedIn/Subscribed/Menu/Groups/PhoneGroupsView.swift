@@ -70,6 +70,8 @@ struct PhoneGroupsView: View {
     @State private var busy = false
     @State private var status = ""
     @State private var ending: PhoneMembership?
+    @State private var confirmingDeleteGroup = false
+    @State private var deleteConfirmationText = ""
     @State private var driveEmail = GoogleDriveClient.shared.connectedEmail
     private let push = PeerPush.shared
 
@@ -125,6 +127,23 @@ struct PhoneGroupsView: View {
             }), titleVisibility: .visible, presenting: ending) { row in
                 Button(endLabel(row), role: .destructive) { end(row) }
             }
+            .alert(L10n.titleDeleteGroup, isPresented: $confirmingDeleteGroup) {
+                TextField(DeleteGroupAlertFactory.confirmationText, text: $deleteConfirmationText)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                Button(L10n.titleCancel, role: .cancel) {
+                    deleteConfirmationText = ""
+                    Haptics.play(.cancel)
+                }
+                Button(L10n.titleDelete, role: .destructive) {
+                    guard let group, deleteConfirmationText == DeleteGroupAlertFactory.confirmationText else { return }
+                    deleteConfirmationText = ""
+                    deleteOwnedGroup(group)
+                }
+                .disabled(deleteConfirmationText != DeleteGroupAlertFactory.confirmationText)
+            } message: {
+                Text(DeleteGroupAlertFactory.confirmationMessage(for: title))
+            }
             .onAppear {
                 driveEmail = GoogleDriveClient.shared.connectedEmail
                 reload()
@@ -147,6 +166,8 @@ struct PhoneGroupsView: View {
                         pairing = false
                         inviteSheet = nil
                         ending = nil
+                        confirmingDeleteGroup = false
+                        deleteConfirmationText = ""
                         cloudMembers = []
                     }
                     cloudRevision += 1
@@ -251,6 +272,18 @@ struct PhoneGroupsView: View {
 
             googleDriveSection
         }
+
+        Section {
+            Button(role: .destructive) {
+                Haptics.play(.tap)
+                deleteConfirmationText = ""
+                confirmingDeleteGroup = true
+            } label: {
+                Label(L10n.titleDeleteGroup, systemImage: "trash")
+            }
+        } footer: {
+            Text("Deleting this group permanently removes everybody from it.")
+        }
     }
 
     @ViewBuilder private var googleDriveSection: some View {
@@ -350,6 +383,24 @@ struct PhoneGroupsView: View {
         run("", failure: "Couldn’t confirm the change on the other phone. Check My Groups for the latest status.") {
             try await push.endMembership(row)
             if !row.owned { dismiss() }
+        }
+    }
+
+    private func deleteOwnedGroup(_ group: CKRecord) {
+        guard !busy else { return }
+        busy = true
+        status = ""
+        Haptics.play(.tap)
+        Task {
+            let deleted = await CKContainer.flashpaper.removeGroup(recordID: group.recordID)
+            Haptics.confirm(deleted)
+            if deleted {
+                dismiss()
+            } else {
+                status = "Couldn’t delete this group. Check your connection and try again."
+                busy = false
+                reload()
+            }
         }
     }
 

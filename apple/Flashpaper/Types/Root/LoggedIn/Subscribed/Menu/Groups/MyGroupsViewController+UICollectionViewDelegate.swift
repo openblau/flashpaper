@@ -79,7 +79,7 @@ extension MyGroupsViewController: UICollectionViewDelegate {
             let delete = UIAction(title: L10n.titleDelete, image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
                 guard let self else { return }
                 Haptics.play(.tap)
-                let alert = DeleteGroupAlertFactory.makeAlert(record: selectedGroup)
+                let alert = DeleteGroupAlertFactory.makeAlert(record: selectedGroup, presenter: self)
                 self.present(alert, animated: true)
             }
 

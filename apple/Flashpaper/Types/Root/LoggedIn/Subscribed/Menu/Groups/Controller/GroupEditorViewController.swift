@@ -44,6 +44,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     private var photoSelection: UUID?
     private var loadingPhoto = false
     private var saving = false
+    private var deleting = false
     private var inviteInFlight = false
     var loadGroupPhoto: (NSItemProvider, @escaping (UIImage?, Error?) -> Void) -> Void = { provider, completion in
         provider.loadObject(ofClass: UIImage.self) { object, error in
@@ -56,9 +57,11 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     private let nameField = UITextField()
     private let inviteButton = UIButton()
     private let phoneLinkButton = UIButton()
+    private let deleteButton = UIButton()
     private var inviteCrossPlatform = false
     var loadInviteURL: (CKRecord) async throws -> URL = { try await CKContainer.flashpaper.createOrReuseInvitationURL(for: $0) }
     var loadCrossPlatformInviteURL: (CKRecord) async throws -> URL = { try await PeerPush.shared.createLink(for: $0) }
+    var deleteGroup: (CKRecord.ID) async -> Bool = { await CKContainer.flashpaper.removeGroup(recordID: $0) }
     /// Pairing starts from `onCreated`, so it must see a group the save already finished writing.
     var saveGroup: (CKRecord.ID?, String, Data?) async throws -> CKRecord = {
         try await CKContainer.flashpaper.saveGroup(recordID: $0, name: $1, avatar: $2)
@@ -272,6 +275,25 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         }
         backgroundOptions.addArrangedSubview(row(colorButtons, spacing: 0))
         stack.addArrangedSubview(backgroundOptions)
+
+        if let group, group.recordType == .group, group.isOwnedByCurrentUser {
+            var deleteConfig = UIButton.Configuration.tinted()
+            deleteConfig.title = L10n.titleDeleteGroup
+            deleteConfig.subtitle = "Removes everybody from this group."
+            deleteConfig.image = UIImage(systemName: "trash")
+            deleteConfig.imagePadding = 10
+            deleteConfig.cornerStyle = .large
+            deleteConfig.baseForegroundColor = .systemRed
+            deleteConfig.baseBackgroundColor = .systemRed
+            deleteConfig.contentInsets = .init(top: 12, leading: 14, bottom: 12, trailing: 14)
+            deleteButton.configuration = deleteConfig
+            deleteButton.accessibilityLabel = L10n.titleDeleteGroup
+            deleteButton.accessibilityHint = deleteConfig.subtitle
+            deleteButton.addAction(UIAction { [weak self] _ in self?.confirmDelete(group) }, for: .touchUpInside)
+            stack.setCustomSpacing(28, after: backgroundOptions)
+            stack.addArrangedSubview(deleteButton)
+        }
+
         refresh()
     }
 
@@ -294,8 +316,38 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
 
     @objc private func updateName() {
         previewName.text = name.isEmpty ? L10n.titleGroupName : name
-        saveButton.isEnabled = !loadingPhoto && !saving && inviteButton.isEnabled && !name.isEmpty &&
+        saveButton.isEnabled = !loadingPhoto && !saving && !deleting && inviteButton.isEnabled && !name.isEmpty &&
             (name != originalName || icon != originalIcon || changedPhoto)
+    }
+
+    private func confirmDelete(_ group: CKRecord) {
+        guard !saving, !deleting, !inviteInFlight, presentedViewController == nil else { return }
+        view.endEditing(true)
+        Haptics.play(.tap)
+        let alert = DeleteGroupAlertFactory.makeAlert(
+            record: group,
+            onStart: { [weak self] in
+                guard let self else { return }
+                self.deleting = true
+                self.navigationItem.leftBarButtonItem?.isEnabled = false
+                self.navigationController?.isModalInPresentation = true
+                self.refresh()
+            },
+            onComplete: { [weak self] deleted in
+                guard let self else { return }
+                if deleted {
+                    self.dismiss(animated: true)
+                } else {
+                    self.deleting = false
+                    self.navigationItem.leftBarButtonItem?.isEnabled = true
+                    self.navigationController?.isModalInPresentation = false
+                    self.refresh()
+                    self.showError("Couldn’t delete this group. Check your connection and try again.")
+                }
+            },
+            deleteHandler: deleteGroup
+        )
+        present(alert, animated: true)
     }
 
     private func invite(to group: CKRecord, crossPlatform: Bool) {
@@ -355,13 +407,15 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     }
 
     private func refresh() {
-        let interactive = !loadingPhoto && !saving
+        let interactive = !loadingPhoto && !saving && !deleting
         nameField.isEnabled = interactive
         emojiField.isEnabled = interactive
         inviteButton.isEnabled = interactive && !inviteInFlight
         inviteButton.configuration?.showsActivityIndicator = inviteInFlight && !inviteCrossPlatform
         phoneLinkButton.isEnabled = interactive && !inviteInFlight
         phoneLinkButton.configuration?.showsActivityIndicator = inviteInFlight && inviteCrossPlatform
+        deleteButton.isEnabled = interactive && !inviteInFlight
+        deleteButton.configuration?.showsActivityIndicator = deleting
         for button in [emojiButton, photoButton, membersButton] + symbolButtons {
             button.isEnabled = interactive
         }

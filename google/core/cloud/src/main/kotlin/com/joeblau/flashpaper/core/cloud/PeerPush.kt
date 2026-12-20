@@ -257,6 +257,22 @@ internal data class PendingPeerMediaRecord(
 )
 
 @Serializable
+internal data class PendingDepartureRecord(
+    val row: PhoneMembership,
+    val action: String,
+    val signalId: String,
+    val sentAt: Long,
+) {
+    fun toSignal(nowSec: Long = sentAt): GroupSignal = GroupSignal(
+        action = GroupSignal.Action.valueOf(action),
+        group = row.group,
+        generation = row.generation,
+        sentAt = maxOf(sentAt, nowSec),
+        id = UUID.fromString(signalId),
+    )
+}
+
+@Serializable
 private data class StoredPeerProfile(val name: String?, val jpeg: String?, val sent: Long)
 
 /**
@@ -629,7 +645,9 @@ class PeerPush internal constructor(
                     changes.remove(slot)
                 }
             }
-            changes.remove("groups." + legacy.publicKey.web64()).apply()
+            changes.remove("groups." + legacy.publicKey.web64())
+                .remove("departures." + legacy.publicKey.web64())
+                .apply()
             val pairChanges = pairs.edit()
             for (entry in pairs.all.keys) {
                 if (entry.startsWith(ownerPrefix)) pairChanges.remove(entry)
@@ -1169,6 +1187,7 @@ class PeerPush internal constructor(
         var rateLimited = false
         registration.withLock {
             runCatching { retryPendingRevocations() }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            runCatching { retryDepartures() }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
             val token = CloudPushBridge.latestFcmToken ?: return@withLock
             val user = uid() ?: return@withLock
             val current = local(user) ?: return@withLock
@@ -1773,6 +1792,7 @@ class PeerPush internal constructor(
                     }
                 }
                 changes.remove("groups.$owner")
+                changes.remove("departures.$owner")
                 for (entry in pairs.all.keys) {
                     if (entry.startsWith(ownerPrefix)) pairChanges.remove(entry)
                 }
@@ -1971,37 +1991,111 @@ class PeerPush internal constructor(
         transmit(key, waiting, GroupSignal.Action.JOIN)
     }
 
+    private fun departureKey(key: AgreementKeyPair) = "departures." + key.publicKey.web64()
+
+    @Synchronized
+    internal fun pendingDepartures(key: AgreementKeyPair): List<PendingDepartureRecord> {
+        val raw = prefs.getString(departureKey(key), null) ?: return emptyList()
+        return runCatching { Json.decodeFromString<List<PendingDepartureRecord>>(raw) }.getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    private fun saveDepartures(key: AgreementKeyPair, departures: List<PendingDepartureRecord>) {
+        val slot = departureKey(key)
+        val editor = prefs.edit()
+        if (departures.isEmpty()) editor.remove(slot) else editor.putString(slot, Json.encodeToString(departures))
+        check(editor.commit())
+    }
+
+    @Synchronized
+    private fun queueDeparture(key: AgreementKeyPair, row: PhoneMembership): PendingDepartureRecord {
+        val action = if (row.owned) GroupSignal.Action.REMOVE else GroupSignal.Action.LEAVE
+        val departure = PendingDepartureRecord(
+            row = row,
+            action = action.name,
+            signalId = UUID.randomUUID().toString(),
+            sentAt = clockMs() / 1000,
+        )
+        val groupId = membershipGroupId(row.group)
+        val existing = pendingDepartures(key).filterNot {
+            membershipGroupId(it.row.group) == groupId && it.row.peer == row.peer && it.row.owned == row.owned
+        }
+        saveDepartures(key, (existing + departure).takeLast(256))
+        return departure
+    }
+
+    private fun completeDeparture(user: String, key: AgreementKeyPair, departure: PendingDepartureRecord) {
+        synchronized(this) {
+            val remaining = pendingDepartures(key).filterNot { it.signalId == departure.signalId }
+            saveDepartures(key, remaining)
+        }
+        revokeRouteIfUnused(user, key, departure.row.peer)
+    }
+
+    internal suspend fun retryDepartures(targetUser: String? = null) = withContext(Dispatchers.IO) {
+        val user = targetUser ?: uid() ?: return@withContext
+        if (user != uid()) return@withContext
+        val expiryCutoffSec = (clockMs() - 30L * 86_400_000L) / 1000
+        for (key in activeIdentities(user)) {
+            for (departure in pendingDepartures(key)) {
+                if (user != uid()) return@withContext
+                if (departure.sentAt < expiryCutoffSec) {
+                    completeDeparture(user, key, departure)
+                    continue
+                }
+                try {
+                    transmit(key, departure.row, departure.toSignal(clockMs() / 1000))
+                    completeDeparture(user, key, departure)
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    throw cancel
+                } catch (_: PeerPushRateLimited) {
+                    return@withContext
+                } catch (_: NoSuchElementException) {
+                    completeDeparture(user, key, departure)
+                } catch (_: IllegalArgumentException) {
+                    completeDeparture(user, key, departure)
+                } catch (_: Exception) {
+                    FirebaseRuntime.safeLogWarn("PeerPush", "Deferred group removal push for retry")
+                }
+            }
+        }
+    }
+
     override suspend fun endMembership(membership: PhoneMembership) = withContext(Dispatchers.IO) {
         val user = requireNotNull(uid())
         val key = requireNotNull(localKeyForPeer(user, membership.peer))
-        val closed = synchronized(this@PeerPush) {
+        val departure = synchronized(this@PeerPush) {
             require(membership in rows(key))
-            membership.copy(state = State.CLOSED).also { put(key, it) }
+            val closed = membership.copy(state = State.CLOSED)
+            put(key, closed)
+            queueDeparture(key, closed)
         }
-        transmit(key, closed, if (closed.owned) GroupSignal.Action.REMOVE else GroupSignal.Action.LEAVE)
-        revokeRouteIfUnused(user, key, closed.peer)
+        transmit(key, departure.row, departure.toSignal())
+        completeDeparture(user, key, departure)
     }
 
     internal fun deleted(user: String, deletedGroupId: String) {
         if (user != uid()) return
         val group = membershipGroupId(deletedGroupId)
+        var queuedAny = false
         for (key in activeIdentities(user)) {
             revokeLinksForGroup(user, key.publicKey, group)
             val closed = synchronized(this) {
-                val (affected, others) = rows(key).partition { it.owned && it.group == group && it.state != State.CLOSED }
+                val (affected, others) = rows(key).partition {
+                    it.owned && membershipGroupId(it.group) == group && it.state != State.CLOSED
+                }
                 if (affected.isEmpty()) emptyList()
                 else {
                     val ended = affected.map { it.copy(state = State.CLOSED) }
+                    for (row in ended) queueDeparture(key, row)
                     store(key, others + ended)
                     ended
                 }
             }
-            for (row in closed) {
-                scope.launch {
-                    runCatching { transmit(key, row, GroupSignal.Action.REMOVE) }
-                    revokeRouteIfUnused(user, key, row.peer)
-                }
-            }
+            if (closed.isNotEmpty()) queuedAny = true
+        }
+        if (queuedAny) {
+            scope.launch(Dispatchers.IO) { retryDepartures(user) }
         }
     }
 

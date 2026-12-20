@@ -289,4 +289,25 @@ class PeerPushTest {
         val withFutureFields = encoded.substringBeforeLast("}") + ",\"futureField\":{\"enabled\":true}}]"
         assertEquals(listOf(member), phoneMembershipJson.decodeFromString<List<PhoneMembership>>(withFutureFields))
     }
+
+    @Test fun pendingDepartureRefreshesTimestampSoDelayedGroupDeletionRemovesMember() {
+        val group = java.util.UUID.randomUUID().toString()
+        val oldNowSec = 1_700_000_000L
+        val retryNowSec = oldNowSec + 3L * 86_400L
+        val ownerRow = PhoneMembership(group, "Crew", b.publicKey.web64(), true, oldNowSec * 1000L, State.CLOSED)
+        val memberRow = PhoneMembership(group, "Crew", a.publicKey.web64(), false, oldNowSec * 1000L, State.MEMBER)
+        val departure = PendingDepartureRecord(
+            row = ownerRow,
+            action = GroupSignal.Action.REMOVE.name,
+            signalId = java.util.UUID.randomUUID().toString(),
+            sentAt = oldNowSec,
+        )
+        // Original 3-day-old sentAt would be rejected as stale, whereas refreshed retry timestamp is accepted.
+        assertTrue(runCatching { GroupSignal.decode(departure.toSignal().encode(), retryNowSec) }.isFailure)
+        val refreshed = GroupSignal.decode(departure.toSignal(retryNowSec).encode(), retryNowSec)
+        assertEquals(GroupSignal.Action.REMOVE, refreshed.action)
+        val effect = applyGroupSignal(listOf(memberRow), a.publicKey.web64(), refreshed, retryNowSec * 1000L)
+        assertNotNull(effect)
+        assertEquals(State.CLOSED, effect!!.entry.state)
+    }
 }

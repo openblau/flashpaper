@@ -347,7 +347,7 @@ struct GroupInvitationTests {
         #expect(iCloudButton.isEnabled && androidButton.isEnabled && editor.navigationItem.rightBarButtonItem?.isEnabled == false)
     }
 
-    @Test("Only existing groups owned by the editor have invite buttons")
+    @Test("Only existing groups owned by the editor have invite and delete buttons")
     func editorInviteOwnership() {
         let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: "anotherOwner")
         let member = CKRecord(recordType: .group, recordID: .init(recordName: "member", zoneID: zone))
@@ -355,7 +355,45 @@ struct GroupInvitationTests {
             editor.loadViewIfNeeded()
             #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone (iCloud)") == nil)
             #expect(editor.view.descendant(UIButton.self, label: "Invite Android") == nil)
+            #expect(editor.view.descendant(UIButton.self, label: L10n.titleDeleteGroup) == nil)
         }
+    }
+
+    @Test("Edit Group shows Delete Group with a CONFIRM alert warning that everybody is removed")
+    func editorDeleteGroupConfirmation() async throws {
+        let group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Hikers"
+        let editor = GroupEditorViewController(group: group)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UINavigationController(rootViewController: editor)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+
+        let deleteButton = try #require(editor.view.descendant(UIButton.self, label: L10n.titleDeleteGroup))
+        #expect(deleteButton.isEnabled)
+        deleteButton.sendActions(for: .touchUpInside)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while editor.presentedViewController == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let alert = try #require(editor.presentedViewController as? UIAlertController)
+        #expect(alert.title == L10n.titleDeleteGroup)
+        #expect(alert.message?.contains("Hikers") == true)
+        #expect(alert.message?.contains("remove everybody") == true)
+        let confirmAction = try #require(alert.actions.first { $0.title == L10n.titleDelete })
+        let field = try #require(alert.textFields?.first)
+        #expect(!confirmAction.isEnabled)
+        field.text = "confirm"
+        field.sendActions(for: .editingChanged)
+        #expect(!confirmAction.isEnabled)
+        field.text = "CONFIRM "
+        field.sendActions(for: .editingChanged)
+        #expect(!confirmAction.isEnabled)
+        field.text = "CONFIRM"
+        field.sendActions(for: .editingChanged)
+        #expect(confirmAction.isEnabled)
     }
 
     @Test("Deferred weather sources and flush results do not present once the menu is hidden or covered")
@@ -569,6 +607,22 @@ struct GroupInvitationTests {
             Issue.record("The complete retry should succeed: \(error)")
         }
         #expect(events == [50, 50, 20, -1])
+    }
+
+    @Test("Deleting an iCloud group deletes its CKShare first to remove all participants and ignores already-removed shares")
+    func groupDeletionRevokesShareFirst() async throws {
+        let shareID = CKRecord.ID(recordName: "share-1")
+        let groupID = CKRecord.ID(recordName: "group-1")
+        var deleted = [CKRecord.ID]()
+        try await CKContainer.deleteShareAndGroup(shareID: shareID, deleteRecord: { deleted.append($0) }, groupID: groupID)
+        #expect(deleted == [shareID, groupID])
+
+        deleted.removeAll()
+        try await CKContainer.deleteShareAndGroup(shareID: shareID, deleteRecord: { id in
+            deleted.append(id)
+            if id == shareID { throw CKError(.unknownItem) }
+        }, groupID: groupID)
+        #expect(deleted == [shareID, groupID])
     }
 
     @Test("Menu offers Invite and only the sender’s own groups can be included")

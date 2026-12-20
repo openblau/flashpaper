@@ -357,7 +357,9 @@ extension PeerPush {
             for departure in pendingDepartures(key) {
                 guard activeIdentities().contains(where: { $0.publicKey.rawRepresentation == key.publicKey.rawRepresentation }) else { return }
                 do {
-                    try await transmit(departure.row, departure.signal, key: key)
+                    var signal = departure.signal
+                    signal.sentAt = max(signal.sentAt, nowMS / 1000)
+                    try await transmit(departure.row, signal, key: key)
                     completeDeparture(departure, key: key)
                 } catch is CancellationError {
                     return
@@ -551,6 +553,16 @@ extension PeerPush {
     }
 
     func deletedGroup(_ id: String) {
+        queueGroupDeletionDepartures(id)
+        Task { await retryDepartures() }
+    }
+
+    func deletedGroupAndNotify(_ id: String) async {
+        queueGroupDeletionDepartures(id)
+        await retryDepartures()
+    }
+
+    private func queueGroupDeletionDepartures(_ id: String) {
         guard let group = UUID(uuidString: id) else { return }
         for key in activeIdentities() {
             revokeLinks(for: group, owner: key.publicKey.rawRepresentation)
@@ -560,7 +572,6 @@ extension PeerPush {
                 put(row, key: key)
             }
         }
-        Task { await retryDepartures() }
     }
 
     /// Closes owned memberships whose cloud group is gone. `present` must come from a complete

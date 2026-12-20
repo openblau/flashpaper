@@ -4,7 +4,7 @@
 
     <!-- Core Camera, Group & Account Body Copy (1:1 parity with Localizable.strings) -->
     <string name="body_camera_use">Tap a group to send a photo. Press and hold to record a video.</string>
-    <string name="body_delete_group">Type the word "CONFIRM" in caps to confirm group deletion</string>
+    <string name="body_delete_group">Deleting this group will permanently remove everybody from it. Type the word "CONFIRM" in caps to confirm group deletion.</string>
     <string name="body_google_account_use">Flashpaper uses your Google Account as your account. You will not be able to use Flashpaper without a Google Account.</string>
     <string name="body_location_use">Choose which groups see where you took a photo or video. Tap the location arrow in the camera to share.</string>
     <string name="body_microphone_use">Use your microphone to record sound with your videos.</string>

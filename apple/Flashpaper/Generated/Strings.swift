@@ -13,7 +13,7 @@ import Foundation
 nonisolated internal enum L10n {
   /// Tap a group to send a photo. Press and hold to record a video.
   internal static let bodyCameraUse = L10n.tr("Localizable", "body_camera_use")
-  /// Type the word "CONFIRM" in caps to confirm group deletion
+  /// Deleting this group will permanently remove everybody from it. Type "CONFIRM" in caps to confirm group deletion.
   internal static let bodyDeleteGroup = L10n.tr("Localizable", "body_delete_group")
   /// Flashpaper uses your iCloud Apple ID account as your account. You will not be able to use Flashpaper without an iCloud account.
   internal static let bodyIcloudUse = L10n.tr("Localizable", "body_icloud_use")

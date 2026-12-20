@@ -1,5 +1,5 @@
 "body_camera_use" = "Tap a group to send a photo. Press and hold to record a video.";
-"body_delete_group" = "Type the word \"CONFIRM\" in caps to confirm group deletion";
+"body_delete_group" = "Deleting this group will permanently remove everybody from it. Type \"CONFIRM\" in caps to confirm group deletion.";
 "body_icloud_use" = "Flashpaper uses your iCloud Apple ID account as your account. You will not be able to use Flashpaper without an iCloud account.";
 "body_location_use" = "Share a map pin and address with all groups by default. Tap the location arrow in the camera to turn it off for any group.";
 "body_microphone_use" = "Use your microphone to record sound with your videos.";

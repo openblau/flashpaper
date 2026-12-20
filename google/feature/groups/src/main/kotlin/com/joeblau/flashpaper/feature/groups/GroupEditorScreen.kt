@@ -157,7 +157,7 @@ fun DeleteGroupDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "Type the word \"CONFIRM\" in caps to confirm group deletion",
+                    text = "Deleting this group will permanently remove everybody from it. Type the word \"CONFIRM\" in caps to confirm group deletion.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

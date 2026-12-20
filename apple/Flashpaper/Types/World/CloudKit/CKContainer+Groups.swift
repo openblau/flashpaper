@@ -226,9 +226,13 @@ extension CKContainer {
                     }
                 }
             }, deleteGroup: {
-                _ = try await self.privateCloudDatabase.deleteRecord(withID: recordID)
+                try await Self.deleteShareAndGroup(
+                    shareID: group.share?.recordID,
+                    deleteRecord: { _ = try await self.privateCloudDatabase.deleteRecord(withID: $0) },
+                    groupID: recordID
+                )
             })
-            PeerPush.shared.deletedGroup(recordID.recordName)
+            await PeerPush.shared.deletedGroupAndNotify(recordID.recordName)
             await fetchAllGroups(afterChange: true)
             return true
         } catch {
@@ -245,6 +249,25 @@ extension CKContainer {
             try await deleteChildren(chunk)
         }
         try await deleteGroup()
+    }
+
+    /// Explicitly deletes the group's `CKShare` first so CloudKit immediately revokes every iCloud
+    /// participant's access, then removes the root `Group` record.
+    static func deleteShareAndGroup(shareID: CKRecord.ID?,
+                                    deleteRecord: (CKRecord.ID) async throws -> Void,
+                                    groupID: CKRecord.ID) async throws {
+        if let shareID {
+            do {
+                try await deleteRecord(shareID)
+            } catch let error as CKError where error.code == .unknownItem {
+                // Share already removed.
+            }
+        }
+        do {
+            try await deleteRecord(groupID)
+        } catch let error as CKError where error.code == .unknownItem {
+            // Group record already removed.
+        }
     }
 
     @discardableResult
