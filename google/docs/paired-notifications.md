@@ -69,11 +69,12 @@ The backend can be deployed per environment: the relay takes `FLASHPAPER_PROJECT
 | Push function | `https://us-central1-flashpaper-app.cloudfunctions.net/peerPush` | `PeerPush.swift` | `PeerPush.kt` |
 | Media relay | `wss://flashpaper-live.smelt-cash.workers.dev/v1` | `PhoneMedia.swift` | `PhoneMedia.kt` |
 | Invite link landing | `https://flashpaper-app.web.app/join/` | `PhoneGroupLink.swift` | `PhoneGroupLink.kt` |
-| App Link hosts | `flashpaper-app.web.app`, `flashpaper.app`, `flashpaper.joeblau.com` | | `app/src/main/AndroidManifest.xml` |
+| Invite and Flash link host | `flashpaper.app`, `flashpaper.joeblau.com` | `apple/FlashpaperMessages/FlashMessage.swift` | `Constants.kt` (`INVITE_HOST`, `ACCEPTED_INVITE_HOSTS`) |
+| App Link hosts | `flashpaper-app.web.app`, `flashpaper.app`, `flashpaper.joeblau.com` | | `google/app/src/main/AndroidManifest.xml`, `google/feature/messages/src/main/AndroidManifest.xml` |
 
-The Swift files are in `apple/Flashpaper/Types/World/Pairing/` and the Kotlin files in `google/core/cloud/src/main/kotlin/com/joeblau/flashpaper/core/cloud/`. Change all of them together, on both platforms, only when production moves. Do not point a release build at staging.
+The other Swift files are in `apple/Flashpaper/Types/World/Pairing/`, the Kotlin `PeerPush.kt`, `PhoneMedia.kt` and `PhoneGroupLink.kt` are in `google/core/cloud/src/main/kotlin/com/joeblau/flashpaper/core/cloud/`, and `Constants.kt` is in `google/core/model/src/main/kotlin/com/joeblau/flashpaper/core/model/`. Change all of them together, on both platforms, only when production moves. Do not point a release build at staging.
 
-Staging is tested with the emulators or with the production clients, never with staging builds of the apps. `npm run test:rules` in `google/cloud/functions` runs the security rules against the Firebase Auth, Firestore and Storage emulators, and `firebase emulators:start` in `google/cloud` starts the same emulators for manual checks. `npm test` in `google/cloud/functions`, `google/cloud/invites` and `relay/` covers the server logic offline.
+Staging is tested with the emulators or with the production clients, never with staging builds of the apps. `npm run test:rules` in `google/cloud/functions` runs the security rules against the Firebase Auth, Firestore and Storage emulators, and `firebase emulators:start` in `google/cloud` starts the same emulators for manual checks. `npm test` in `relay/`, and `npm ci` then `npm test` in `google/cloud/functions` and `google/cloud/invites`, cover the server logic offline.
 
 ## Deploy and verify
 
