@@ -456,6 +456,10 @@ class PeerPush internal constructor(
     @Volatile
     private var membershipsCache: CachedMembershipsSnapshot? = null
 
+    /** Test seam: runs inside [loadMemberships] after the stored rows are read and before the snapshot is cached. */
+    @Volatile
+    internal var afterMembershipsRead: ((List<PhoneMembership>) -> Unit)? = null
+
     private val pairsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         membershipsCache = null
     }
@@ -1065,7 +1069,7 @@ class PeerPush internal constructor(
     override suspend fun refresh() = withContext(Dispatchers.IO) {
         pruneRouteMetadata(clockMs())
         clampMembershipClock()
-        membershipsCache = null
+        invalidateMemberships()
         groupChanges.update { it + 1 }
         media.refresh()
         runCatching { applyPendingCameraTileRenames() }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
@@ -1192,8 +1196,10 @@ class PeerPush internal constructor(
             scheduleRateLimitedRefresh()
         }
         // Registration may have revoked routes whose membership changed; never start a media
-        // session from a roster snapshot taken before that revalidation.
-        membershipsCache = null
+        // session from a roster snapshot taken before that revalidation. A load that media.refresh()
+        // started earlier may still be publishing a snapshot read before the revalidation, so the
+        // cache is dropped under the same lock loadMemberships holds.
+        invalidateMemberships()
         media.syncInBackground(peerId = null)
         Unit
     }
@@ -1378,6 +1384,16 @@ class PeerPush internal constructor(
         store(key, active + closed, consumedInvite)
     }
 
+    /**
+     * Drops the cached roster under the lock [loadMemberships] holds, so a load already in flight
+     * finishes publishing first and its snapshot (possibly read before the caller's change) is
+     * discarded instead of outliving the invalidation.
+     */
+    @Synchronized
+    private fun invalidateMemberships() {
+        membershipsCache = null
+    }
+
     // A read started between two joins must not publish an older snapshot after the second write.
     @Synchronized
     private fun loadMemberships(user: String): CachedMembershipsSnapshot? {
@@ -1391,6 +1407,7 @@ class PeerPush internal constructor(
             peers(key).mapTo(pairedIds) { it.web64() }
             allRows += rows(key)
         }
+        afterMembershipsRead?.invoke(allRows)
         return CachedMembershipsSnapshot(user, mergeMembershipHistory(allRows), pairedIds)
             .also { membershipsCache = it }
     }

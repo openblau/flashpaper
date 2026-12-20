@@ -30,6 +30,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [32])
@@ -338,6 +340,48 @@ class PushRoutingTransferRegressionTest {
 
         assertEquals(listOf("register", "revoke"), calls.map { it["action"] })
         assertEquals(channel.incoming, calls.single { it["action"] == "revoke" }["route"])
+        fixture.scope.cancel()
+    }
+
+    /**
+     * Pins the interleaving that made [membershipChangeDuringRegistrationRevokesObsoleteRoute] flaky
+     * under full-suite load: the roster load started by media.refresh() reads the membership before
+     * registration revokes it and publishes that snapshot after refresh() has invalidated the cache.
+     * The stale snapshot must not drive a relay session for the revoked route.
+     */
+    @Test
+    fun rosterLoadInFlightDuringRevocationNeverStartsAStream() = runBlocking {
+        val fixture = fixture()
+        seedMembership(fixture)
+        val staleRead = CountDownLatch(1)
+        val revoked = CountDownLatch(1)
+        val calls = java.util.Collections.synchronizedList(mutableListOf<Map<String, String>>())
+        val push = makePush(fixture.uid, fixture.keys, fixture.scope) { _, fields ->
+            calls.add(fields)
+            when (fields["action"]) {
+                "register" -> {
+                    // Let the background roster load read the still-present membership first.
+                    staleRead.await(5, TimeUnit.SECONDS)
+                    RuntimeEnvironment.getApplication().getSharedPreferences("peer_push_v1", 0)
+                        .edit().remove("groups." + fixture.current.publicKey.web64()).commit()
+                }
+                "revoke" -> revoked.countDown()
+            }
+            204 to ""
+        }
+        push.afterMembershipsRead = { rows ->
+            if (rows.isNotEmpty() && staleRead.count > 0) {
+                staleRead.countDown()
+                // Publish the pre-revocation snapshot only after refresh() has invalidated the cache.
+                revoked.await(5, TimeUnit.SECONDS)
+                Thread.sleep(300)
+            }
+        }
+        CloudPushBridge.recordToken("token-stale-roster")
+        push.refresh()
+
+        assertEquals(0L, staleRead.count)
+        assertEquals(listOf("register", "revoke"), calls.map { it["action"] })
         fixture.scope.cancel()
     }
 
