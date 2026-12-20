@@ -324,7 +324,11 @@ struct PhoneGroupsView: View {
                     }
                 }
             } else if row.state == .joining {
-                Text("Waiting for confirmation").foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Connecting — waiting for confirmation")
+                }
+                .foregroundStyle(.secondary)
             }
         }
         Section {
@@ -332,7 +336,9 @@ struct PhoneGroupsView: View {
                 Button("Send Group Tap") { tap(row) }
             } else {
                 Button(row.state == .joining ? "Retry" : "Join Group") {
-                    run("") { try await push.joinGroup(row) }
+                    run("", failure: "Still connecting — keep Flashpaper open on both phones and retry.") {
+                        try await push.joinGroup(row)
+                    }
                 }
             }
             Button(endLabel(row), role: .destructive) { ending = row }

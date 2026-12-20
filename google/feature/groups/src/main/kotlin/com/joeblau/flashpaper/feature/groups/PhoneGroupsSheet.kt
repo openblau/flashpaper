@@ -118,7 +118,11 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
     fun ownerName(row: PhoneMembership) = rosters[row]?.people?.firstOrNull()?.displayName
         ?: names[row.peer] ?: "Paired phone"
 
-    fun perform(success: String, action: suspend () -> Unit) {
+    fun perform(
+        success: String,
+        failure: String = "Couldn’t reach the other phone. Check your connection and try again.",
+        action: suspend () -> Unit,
+    ) {
         if (busy) return
         busy = true
         status = ""
@@ -129,14 +133,17 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                status = "Couldn’t reach the other phone. Check your connection and try again."
+                status = failure
             } finally {
                 busy = false
             }
         }
     }
 
-    fun join(row: PhoneMembership) = perform("") { push.joinGroup(row) }
+    fun join(row: PhoneMembership) = perform(
+        success = "",
+        failure = "Still connecting — keep Flashpaper open on both phones and try again.",
+    ) { push.joinGroup(row) }
     fun open(row: PhoneMembership) {
         status = ""
         selected = row
@@ -146,7 +153,7 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
         items(rows, key = { "phone_row:${it.peer}:${it.group}:${it.generation}" }) { row ->
             val label = when (row.state) {
                 State.MEMBER -> "Joined"
-                State.JOINING -> "Waiting for confirmation"
+                State.JOINING -> "Connecting…"
                 else -> "Invitation"
             }
             ListItem(
@@ -207,6 +214,23 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
                 Text("Owner · ${ownerName(current)}")
             }
             if (joined) Text("You · Member")
+            if (current.state == State.JOINING) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = FlashpaperColors.SelectionBlue,
+                    )
+                    Text(
+                        text = "Connecting — waiting for confirmation from the owner.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (status.isNotEmpty()) Text(status)
             if (joined) {

@@ -219,6 +219,8 @@ final class PeerPush: NSObject, MessagingDelegate {
     private var rateLimitRetry: Task<Void, Never>?
     /// How long registration pauses after peerPush answers HTTP 429 before resuming where it stopped.
     var rateLimitPause: Duration = .seconds(60)
+    /// Short backoff when joining right after pairing while the owner's phone is still registering its route.
+    var joinRetryDelays: [Duration] = [.milliseconds(1500), .milliseconds(2500), .milliseconds(4000)]
     /// Every peerPush request is spaced to at most `requestBudget` per rolling `requestWindow`, below the
     /// server's 90 per caller per minute, so registration, tap, group and media bursts never hit 429.
     var requestBudget = 80

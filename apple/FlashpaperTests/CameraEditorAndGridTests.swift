@@ -2916,11 +2916,61 @@ struct PairedReliabilityTests {
         pair(defaults, local: local, peer: peer)
         var requests = [[String: String]]()
         let push = PeerPush(defaults: defaults, transport: { requests.append($0) }, identity: { local })
-        let row = member(local, peer: peer, owned: false, state: .invited)
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let row = member(local, peer: peer, owned: false, generation: now, state: .invited)
         _ = push.put(row, key: local)
         push.replaceRows([], key: local)
         await #expect(throws: PushError.self) { try await push.joinGroup(row) }
         #expect(requests.isEmpty)
+    }
+
+    @Test("joinGroup retries transient 404 responses until the owner route finishes registering")
+    func joinGroupRetriesTransient404UntilOwnerRouteRegisters() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var attempts = 0
+        let push = PeerPush(defaults: defaults, transport: { _ in
+            attempts += 1
+            if attempts < 3 { throw PushError.rejected(404) }
+        }, identity: { local })
+        push.joinRetryDelays = [.milliseconds(1), .milliseconds(1), .milliseconds(1)]
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let row = member(local, peer: peer, owned: false, generation: now, state: .invited)
+        _ = push.put(row, key: local)
+
+        try await push.joinGroup(row)
+        #expect(attempts == 3)
+        #expect(push.rows(local).first?.state == .joining)
+    }
+
+    @Test("Recipient Tap to Pair screen shows live connecting status while waiting for confirmation")
+    func pairingOfferShowsConnectingStatusWhileWaitingForConfirmation() {
+        let vc = ProximityPairingViewController()
+        vc.loadViewIfNeeded()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let invited = PhoneMembership(group: UUID(), title: "Googl", peer: peer, owned: false, generation: 1, state: .invited)
+        let joining = PhoneMembership(group: invited.group, title: "Googl", peer: peer, owned: false, generation: 1, state: .joining)
+        let joined = PhoneMembership(group: invited.group, title: "Googl", peer: peer, owned: false, generation: 1, state: .member)
+
+        vc.renderOffer(invited, connecting: true)
+        #expect(vc.spinnerView.isAnimating)
+        #expect(!vc.distancePillLabel.isHidden)
+        #expect(vc.distancePillLabel.text?.contains("Connecting") == true)
+        #expect(vc.actionButton.isHidden)
+
+        vc.renderOffer(joining, connecting: false)
+        #expect(vc.spinnerView.isAnimating)
+        #expect(!vc.distancePillLabel.isHidden)
+        #expect(vc.statusSubtitleLabel.text?.contains("Connecting") == true)
+        #expect(!vc.actionButton.isHidden)
+
+        vc.renderOffer(joined, connecting: false)
+        #expect(!vc.spinnerView.isAnimating)
+        #expect(vc.distancePillLabel.isHidden)
+        #expect(vc.actionButton.configuration?.title == "Done")
     }
 
     @Test("A sync event is complete only after processing and forwarding finishes")

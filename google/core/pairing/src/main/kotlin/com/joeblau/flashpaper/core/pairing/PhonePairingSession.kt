@@ -33,7 +33,11 @@ sealed interface PhonePairingState {
     data object Discovering : PhonePairingState
     data class Verify(val code: String) : PhonePairingState
     data object Exchanging : PhonePairingState
-    data class Paired(val membership: PhoneMembership?, val failed: Boolean = false) : PhonePairingState
+    data class Paired(
+        val membership: PhoneMembership?,
+        val failed: Boolean = false,
+        val connecting: Boolean = false,
+    ) : PhonePairingState
     data class Failed(val reason: String) : PhonePairingState
 }
 

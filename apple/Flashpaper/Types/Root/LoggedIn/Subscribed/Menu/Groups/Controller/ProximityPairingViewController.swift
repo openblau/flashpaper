@@ -114,14 +114,14 @@ final class ProximityPairingViewController: UIViewController {
         return iv
     }()
 
-    private let spinnerView: UIActivityIndicatorView = {
+    let spinnerView: UIActivityIndicatorView = {
         let v = UIActivityIndicatorView(style: .medium)
         v.translatesAutoresizingMaskIntoConstraints = false
         v.hidesWhenStopped = true
         return v
     }()
 
-    private let distancePillLabel: UILabel = {
+    let distancePillLabel: UILabel = {
         let l = UILabel()
         l.translatesAutoresizingMaskIntoConstraints = false
         l.font = UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
@@ -188,6 +188,7 @@ final class ProximityPairingViewController: UIViewController {
     }
 
     private var buttonMode: PrimaryButtonMode = .none
+    private var joiningOffer = false
 
     // MARK: - Init
 
@@ -271,6 +272,7 @@ final class ProximityPairingViewController: UIViewController {
     // MARK: - Mode Management
 
     private func stopPairing() {
+        joiningOffer = false
         phonePairing?.stop()
         phonePairing = nil
     }
@@ -418,16 +420,29 @@ final class ProximityPairingViewController: UIViewController {
         case .join:
             guard let session = phonePairing, let offer = session.offer,
                   let row = PeerPush.shared.memberships().first(where: { $0.id == offer.id && $0.generation == offer.generation }) else { return }
-            configureActionButton(mode: .none, title: nil)
+            joiningOffer = true
+            renderConnectingOffer(title: row.title, showRetry: false, subtitle: "Connecting to the group owner for confirmation…")
             Task { [weak self] in
                 do {
                     try await PeerPush.shared.joinGroup(row)
-                    guard self?.phonePairing === session else { return }
-                    self?.showOffer()
+                    guard let self, self.phonePairing === session else { return }
+                    self.joiningOffer = false
+                    self.showOffer()
                 } catch {
-                    guard self?.phonePairing === session else { return }
-                    self?.statusSubtitleLabel.text = "Open Flashpaper on both phones and retry."
-                    self?.configureActionButton(mode: .join, title: "Retry Join")
+                    guard let self, self.phonePairing === session else { return }
+                    self.joiningOffer = false
+                    if let latest = PeerPush.shared.memberships().first(where: { $0.id == offer.id && $0.generation == offer.generation }),
+                       latest.state == .member {
+                        self.showOffer()
+                        return
+                    }
+                    self.renderConnectingOffer(
+                        title: row.title,
+                        showRetry: true,
+                        pill: "  Waiting to connect  ",
+                        subtitle: "Still connecting — keep Flashpaper open on both phones and retry.",
+                        animate: false
+                    )
                 }
             }
         case .createGroup:
@@ -469,9 +484,9 @@ final class ProximityPairingViewController: UIViewController {
             spinnerView.startAnimating()
         case .paired:
             Haptics.play(.success)
-            updateAccentColor(.systemGreen)
-            centerIconView.image = UIImage(systemName: "checkmark.circle.fill")
             if modeControl.selectedSegmentIndex == 1 {
+                updateAccentColor(.systemGreen)
+                centerIconView.image = UIImage(systemName: "checkmark.circle.fill")
                 statusTitleLabel.text = "Invitation Sent"
                 statusSubtitleLabel.text = "The other person can join now or from My Groups."
                 configureActionButton(mode: .done, title: "Done")
@@ -488,15 +503,65 @@ final class ProximityPairingViewController: UIViewController {
     private func showOffer() {
         guard let offer = phonePairing?.offer else { return }
         guard let row = PeerPush.shared.memberships().first(where: { $0.id == offer.id && $0.generation == offer.generation }) else {
+            joiningOffer = false
+            spinnerView.stopAnimating()
+            stopIdlePulse()
+            distancePillLabel.isHidden = true
             statusTitleLabel.text = "Invitation Unavailable"
             configureActionButton(mode: .done, title: "Done")
             return
         }
-        let joined = row.state == .member
-        statusTitleLabel.text = row.title
-        statusSubtitleLabel.text = joined ? "You’re in this group." :
-            (row.state == .joining ? "Waiting for the owner’s phone to confirm." : "Join to send and receive photos and videos.")
-        configureActionButton(mode: joined ? .done : .join, title: joined ? "Done" : (row.state == .joining ? "Retry Join" : "Join Group"))
+        renderOffer(row, connecting: joiningOffer)
+    }
+
+    func renderOffer(_ row: PhoneMembership, connecting: Bool = false) {
+        if row.state == .member {
+            joiningOffer = false
+            spinnerView.stopAnimating()
+            stopIdlePulse()
+            distancePillLabel.isHidden = true
+            updateAccentColor(.systemGreen)
+            centerIconView.image = UIImage(systemName: "checkmark.circle.fill")
+            statusTitleLabel.text = row.title
+            statusSubtitleLabel.text = "You’re in this group."
+            configureActionButton(mode: .done, title: "Done")
+        } else if connecting {
+            renderConnectingOffer(title: row.title, showRetry: false, subtitle: "Connecting to the group owner for confirmation…")
+        } else if row.state == .joining {
+            renderConnectingOffer(title: row.title, showRetry: true, subtitle: "Connecting — waiting for confirmation from the group owner.")
+        } else {
+            spinnerView.stopAnimating()
+            stopIdlePulse()
+            distancePillLabel.isHidden = true
+            updateAccentColor(.systemBlue)
+            centerIconView.image = UIImage(systemName: "iphone.gen3.radiowaves.left.and.right")
+            statusTitleLabel.text = row.title
+            statusSubtitleLabel.text = "Join to send and receive photos and videos."
+            configureActionButton(mode: .join, title: "Join Group")
+        }
+    }
+
+    private func renderConnectingOffer(
+        title: String,
+        showRetry: Bool,
+        pill: String = "  Connecting…  ",
+        subtitle: String,
+        animate: Bool = true
+    ) {
+        updateAccentColor(.systemBlue)
+        centerIconView.image = UIImage(systemName: "iphone.gen3.radiowaves.left.and.right")
+        distancePillLabel.text = pill
+        distancePillLabel.isHidden = false
+        statusTitleLabel.text = title
+        statusSubtitleLabel.text = subtitle
+        if animate {
+            spinnerView.startAnimating()
+            startIdlePulseIfAllowed()
+        } else {
+            spinnerView.stopAnimating()
+            stopIdlePulse()
+        }
+        configureActionButton(mode: showRetry ? .join : .none, title: showRetry ? "Retry Join" : nil)
     }
 
     private func configureActionButton(mode: PrimaryButtonMode, title: String?) {

@@ -183,4 +183,32 @@ class PhoneMembershipClockTest {
         )
         assertFalse(signedOut.hasPairingIdentity())
     }
+
+    @Test fun joinGroupRetriesTransient404UntilOwnerRouteRegisters() = runBlocking {
+        val local = PublicKeyCryptography.generateAgreementKeyPair()
+        val peer = PublicKeyCryptography.generateAgreementKeyPair().publicKey
+        pair(local, peer)
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(local)
+            storeKey("pairing.owner", local.publicKey)
+        }
+        var attempts = 0
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() }, ownedGroup = { null }, onInbox = {}, uid = { "owner" },
+            clockMs = { start },
+            postForResponseOverride = { _, _ ->
+                attempts += 1
+                if (attempts < 3) 404 to "" else 204 to ""
+            },
+            joinRetryDelaysMs = listOf(1L, 1L, 1L),
+        )
+        val group = UUID.randomUUID().toString()
+        val offer = push.receiveOffer(invite(group, start, start), peer)
+        assertEquals(State.INVITED, offer.state)
+
+        push.joinGroup(offer)
+        assertEquals(3, attempts)
+        assertEquals(State.JOINING, stored(local).single().state)
+    }
 }

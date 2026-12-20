@@ -269,19 +269,37 @@ object ProximityPairingPresenter {
         is PhonePairingState.Paired -> {
             val row = state.membership
             val done = row == null || row.state == PhoneMembership.State.MEMBER
+            val waitingForConfirmation = !done && (state.connecting || (row?.state == PhoneMembership.State.JOINING && !state.failed))
             ProximityPairingPresentation(
                 title = row?.title ?: "Invitation sent",
                 subtitle = when {
                     row == null -> "Keep Flashpaper open while the other person joins."
                     done -> "You’ve joined this group."
-                    state.failed -> "Couldn’t send your request. Check your connection and try again."
-                    row.state == PhoneMembership.State.JOINING -> "Waiting for confirmation. You can also retry in My Groups."
+                    state.connecting -> "Connecting to the group owner for confirmation…"
+                    state.failed -> "Still connecting — keep Flashpaper open on both phones and try again."
+                    row.state == PhoneMembership.State.JOINING -> "Connecting — waiting for confirmation from the group owner."
                     else -> "Join this group to send and receive photos and videos."
+                },
+                distancePill = when {
+                    waitingForConfirmation -> "Connecting…"
+                    !done && state.failed -> "Waiting to connect"
+                    else -> null
                 },
                 icon = if (done) PairingIconKind.CHECKMARK else PairingIconKind.RADAR,
                 accent = if (done) PairingAccent.GREEN else PairingAccent.BLUE,
-                primaryAction = if (done) PairingPrimaryAction.DONE else PairingPrimaryAction.JOIN_GROUP,
-                primaryActionLabel = if (done) "Done" else if (row?.state == PhoneMembership.State.JOINING || state.failed) "Retry" else "Join Group",
+                showSpinner = waitingForConfirmation,
+                shouldPulseRadar = waitingForConfirmation,
+                primaryAction = when {
+                    done -> PairingPrimaryAction.DONE
+                    state.connecting -> PairingPrimaryAction.NONE
+                    else -> PairingPrimaryAction.JOIN_GROUP
+                },
+                primaryActionLabel = when {
+                    done -> "Done"
+                    state.connecting -> null
+                    row?.state == PhoneMembership.State.JOINING || state.failed -> "Retry"
+                    else -> "Join Group"
+                },
             )
         }
         is PhonePairingState.Failed -> ProximityPairingPresentation(
@@ -651,7 +669,12 @@ internal fun PhonePairingState.Paired.withUpdatedMembership(
 ): PhonePairingState = if (membership == null) {
     PhonePairingState.Failed("This invitation is no longer available. Ask the group owner for a new invitation.")
 } else {
-    PhonePairingState.Paired(membership, failed)
+    val joined = membership.state == PhoneMembership.State.MEMBER
+    PhonePairingState.Paired(
+        membership = membership,
+        failed = failed && !joined,
+        connecting = connecting && !joined,
+    )
 }
 
 class ProximityPairingViewModel(
@@ -697,6 +720,11 @@ class ProximityPairingViewModel(
             return
         }
         if (!joinGate.tryStart(session)) return
+        _phone.value = PhonePairingState.Paired(
+            membership = row.copy(state = PhoneMembership.State.JOINING),
+            failed = false,
+            connecting = true,
+        )
         joinJob = viewModelScope.launch {
             try {
                 val failed = try {
@@ -712,8 +740,12 @@ class ProximityPairingViewModel(
                 }
                 if (currentJoinSession() === session) {
                     _phone.value = when {
-                        latest != null -> PhonePairingState.Paired(latest, failed)
-                        failed -> PhonePairingState.Paired(row, failed = true)
+                        latest != null -> PhonePairingState.Paired(
+                            membership = latest,
+                            failed = failed && latest.state != PhoneMembership.State.MEMBER,
+                            connecting = false,
+                        )
+                        failed -> PhonePairingState.Paired(row.copy(state = PhoneMembership.State.JOINING), failed = true, connecting = false)
                         else -> PhonePairingState.Failed(
                             "This invitation is no longer available. Ask the group owner for a new invitation.",
                         )
@@ -723,7 +755,7 @@ class ProximityPairingViewModel(
                 throw cancelled
             } catch (_: Exception) {
                 if (currentJoinSession() === session) {
-                    _phone.value = PhonePairingState.Paired(row, failed = true)
+                    _phone.value = PhonePairingState.Paired(row.copy(state = PhoneMembership.State.JOINING), failed = true, connecting = false)
                 }
             } finally {
                 joinGate.finish(session)

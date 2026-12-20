@@ -242,6 +242,43 @@ class ProximityPairingViewModelTest {
     }
 
     @Test
+    fun joiningInvitationShowsLiveConnectingStatusUntilConfirmed() = runTest(dispatcher) {
+        val fixture = Fixture(ByteArray(32) { 1 })
+        try {
+            fixture.viewModel.updateNearbyAccess(false)
+            advanceUntilIdle()
+            assertTrue(fixture.viewModel.acceptScannedInvite(FakePeerNotifications.LINK))
+            advanceUntilIdle()
+
+            // Waiting for confirmation after link join shows live connecting spinner + pulsing radar.
+            val waiting = fixture.presentation(nearbyDenied = true)
+            assertTrue(waiting.showSpinner)
+            assertTrue(waiting.shouldPulseRadar)
+            assertEquals("Connecting…", waiting.distancePill)
+            assertTrue(waiting.subtitle.contains("Connecting"))
+
+            // While joinGroup is actively sending, the button hides and connecting status stays live.
+            fixture.phones.joinGroupGate = CompletableDeferred()
+            fixture.viewModel.joinGroup()
+            val active = fixture.presentation(nearbyDenied = true)
+            assertTrue(active.showSpinner)
+            assertTrue(active.shouldPulseRadar)
+            assertEquals("Connecting…", active.distancePill)
+            assertEquals(PairingPrimaryAction.NONE, active.primaryAction)
+
+            fixture.phones.joinGroupGate?.complete(Unit)
+            advanceUntilIdle()
+            val afterSend = fixture.presentation(nearbyDenied = true)
+            assertTrue(afterSend.showSpinner)
+            assertEquals("Connecting…", afterSend.distancePill)
+            assertEquals(PairingPrimaryAction.JOIN_GROUP, afterSend.primaryAction)
+        } finally {
+            fixture.close()
+            advanceUntilIdle()
+        }
+    }
+
+    @Test
     fun exchangingLinkJoinIsShownInsteadOfNearbyOffPrompt() {
         val shown = ProximityPairingPresenter.screen(
             phone = PhonePairingState.Exchanging,
@@ -458,6 +495,7 @@ class ProximityPairingViewModelTest {
         val joinedLinks get() = linkJoins
         var cancelledJoins = 0
         var joinGate: CompletableDeferred<Unit>? = null
+        var joinGroupGate: CompletableDeferred<Unit>? = null
         val linkMembership = PhoneMembership(
             "12345678-abcd-4000-8000-000000000003",
             "Link Group",
@@ -503,6 +541,7 @@ class ProximityPairingViewModelTest {
 
         override suspend fun joinGroup(membership: PhoneMembership) {
             joins += membership
+            joinGroupGate?.await()
             joinFailure?.let { throw it }
         }
         override suspend fun endMembership(membership: PhoneMembership) = Unit

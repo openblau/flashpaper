@@ -539,7 +539,17 @@ extension PeerPush {
         var waiting = stored
         waiting.state = .joining
         put(waiting, key: key)
-        try await transmit(waiting, .join, key: key)
+        let delays = joinRetryDelays
+        for attempt in 0...delays.count {
+            let current = rows(key).first { $0.id == waiting.id && $0.generation == waiting.generation }
+            guard let current, current.state != .member, current.state != .closed else { return }
+            do {
+                try await transmit(waiting, .join, key: key)
+                return
+            } catch PushError.rejected(404) where attempt < delays.count {
+                try await Task.sleep(for: delays[attempt])
+            }
+        }
     }
 
     func endMembership(_ row: PhoneMembership) async throws {

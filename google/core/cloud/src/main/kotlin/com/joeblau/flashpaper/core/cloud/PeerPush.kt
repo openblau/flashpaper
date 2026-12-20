@@ -309,6 +309,9 @@ private fun membershipRank(state: State): Int = when (state) {
     State.CLOSED -> 3
 }
 
+internal class PeerPushRejectedException(val statusCode: Int) :
+    IllegalStateException("Push unavailable (HTTP $statusCode)")
+
 class PeerPush internal constructor(
     internal val authState: StateFlow<AuthState>,
     private val context: Context,
@@ -326,6 +329,7 @@ class PeerPush internal constructor(
     private val rateLimitPauseMs: Long = RATE_LIMIT_PAUSE_MS,
     private val requestBudget: Int = REQUEST_BUDGET,
     private val requestWindowMs: Long = REQUEST_WINDOW_MS,
+    private val joinRetryDelaysMs: List<Long> = JOIN_RETRY_DELAYS_MS,
 ) : PeerNotifications {
     internal val media = PhoneMedia(context, scope, this, uid, onInbox, driveTransport)
     private val ephemeralPeerTaps = java.util.concurrent.ConcurrentHashMap<String, InboxNotificationItem>()
@@ -1095,7 +1099,7 @@ class PeerPush internal constructor(
         }
         if (statusCode == 502) throw com.joeblau.flashpaper.core.model.ApplePushUnavailable()
         if (statusCode == 429) throw PeerPushRateLimited()
-        check(statusCode == 204) { "Push unavailable (HTTP $statusCode)" }
+        if (statusCode != 204) throw PeerPushRejectedException(statusCode)
     }
 
     /** Sends a background-only control packet (`FPK1`/`FPK2` key rotation). */
@@ -1988,7 +1992,22 @@ class PeerPush internal constructor(
                 (membership.state == State.INVITED && !stored.expired(clockMs())))
             stored.copy(state = State.JOINING).also { put(key, it) }
         }
-        transmit(key, waiting, GroupSignal.Action.JOIN)
+        val delays = joinRetryDelaysMs
+        for (attempt in 0..delays.size) {
+            val current = synchronized(this@PeerPush) {
+                rows(key).firstOrNull {
+                    !it.owned && it.group == waiting.group && it.peer == waiting.peer && it.generation == waiting.generation
+                }
+            }
+            if (current == null || current.state == State.MEMBER || current.state == State.CLOSED) return@withContext
+            try {
+                transmit(key, waiting, GroupSignal.Action.JOIN)
+                return@withContext
+            } catch (error: PeerPushRejectedException) {
+                if (error.statusCode != 404 || attempt == delays.size) throw error
+                kotlinx.coroutines.delay(delays[attempt])
+            }
+        }
     }
 
     private fun departureKey(key: AgreementKeyPair) = "departures." + key.publicKey.web64()
@@ -2479,6 +2498,7 @@ class PeerPush internal constructor(
         private val PACED_SENDS = setOf("notify", "group")
         internal const val ACK_RETRY_WINDOW_MS = REPLAY_WINDOW_MS
         internal const val PENDING_REVOKE = "revoke.pending."
+        internal val JOIN_RETRY_DELAYS_MS = listOf(1_500L, 2_500L, 4_000L)
     }
 }
 
