@@ -212,7 +212,7 @@ Private groups, their icon images, profile images and private key backups live i
 
 Encrypted messages go into the sender’s My Drive. The sender grants reader access to the intended Google accounts. The app suppresses Drive notification emails. Firebase carries public keys, delivery references, signed headers, receipts and push notifications. A failed permission grant triggers cleanup before the app publishes a message. New uploads require Drive authorization.
 
-In **My Groups**, open the group and choose **Tap to Pair Nearby**. The recipient selects **Join Group** in Tap to Pair. Verify the code on both phones. The invitation appears directly in **My Groups** and the confirmed group becomes a camera destination. To invite someone you’ve paired with before, open the group and choose **Invite a Paired Phone**. Use the menu beside a member to remove them from that group. [Paired groups](docs/paired-notifications.md) use a live encrypted relay for photos and videos. Existing memberships from earlier Android and iCloud links keep their original delivery paths.
+In **My Groups**, open the group and choose **Tap to Pair Nearby**. The recipient selects **Join Group** in Tap to Pair. Verify the code on both phones. The invitation appears directly in **My Groups** and the confirmed group becomes a camera destination. To invite someone you’ve paired with before, open the group and choose **Invite a Paired Phone**. Use the menu beside a member to remove them from that group. [Paired groups](docs/paired-notifications.md) store encrypted photos and videos directly in the sender’s own Google Drive (`drive.file`, named reader permissions only) and exchange tiny encrypted push pointers via Firebase — zero media transits Flashpaper servers. Native iPhone-to-iPhone groups use Apple CloudKit `CKShare`.
 
 ### Shared Group Video Delivery (`VideoEnvelope` v1)
 
@@ -245,7 +245,7 @@ google/cloud/
 ├── firebase.json                     # Firestore, Storage, Functions & Hosting deploy manifest
 ├── firestore.rules                   # Firestore Native security rules (anti-spoofing, group ACLs, invites, video protection)
 ├── firestore.indexes.json            # Composite collection indexes
-├── storage.rules                     # Cloud Storage rules (32 KiB avatars, 50 MiB messages, 100 MiB VideoEnvelopes)
+├── storage.rules                     # Locked Cloud Storage rules (zero client uploads; all media lives in user-owned Google Drive / iCloud)
 ├── public/
 │   └── .well-known/assetlinks.json   # Static Verified Android App Links manifest
 └── functions/

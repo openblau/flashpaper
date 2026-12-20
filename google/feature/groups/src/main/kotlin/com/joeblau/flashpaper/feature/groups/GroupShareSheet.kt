@@ -769,7 +769,7 @@ internal fun GroupInviteLink(
             Text(if (loading) "Creating link…" else "Invite Link")
         }
         Text(
-            "Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person.",
+            "Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. Encrypted flashes stay in the sender’s Google Drive until members pull them.",
             style = MaterialTheme.typography.bodySmall,
             color = Color.White.copy(alpha = 0.7f),
         )

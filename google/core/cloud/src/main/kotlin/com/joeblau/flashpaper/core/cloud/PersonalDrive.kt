@@ -51,6 +51,8 @@ class DriveAccess(
 
     internal fun readerEmail(uid: String) = account(uid).name
 
+    internal fun readerEmailOrNull(uid: String): String? = runCatching { readerEmail(uid) }.getOrNull()
+
     private suspend fun request(uid: String): AuthorizationResult = lock.withLock {
         val account = account(uid)
         val request = AuthorizationRequest.builder().setAccount(account).setRequestedScopes(scopes).build()
@@ -84,6 +86,8 @@ class DriveAccess(
         httpClientProvider = httpClientProvider,
     )
 }
+
+internal class DriveFileNotFoundException(message: String) : IOException(message)
 
 /** appDataFolder is private to this user and app. Only encrypted delivery files enter My Drive. */
 internal class PersonalDrive(
@@ -128,6 +132,9 @@ internal class PersonalDrive(
                     try {
                         val bytes = response.use { res ->
                             if (res.code == 404 && missingOk) return@use ByteArray(0)
+                            if (res.code == 404) {
+                                throw DriveFileNotFoundException("Google Drive file is no longer available.")
+                            }
                             if (!res.isSuccessful) {
                                 throw IOException(when (res.code) {
                                     401 -> "Reconnect Google Drive to continue."
@@ -212,6 +219,70 @@ internal class PersonalDrive(
     }
 
     suspend fun deliveries(uid: String) = list(uid, "drive", "appProperties has { key='sender' and value='${safe(uid)}' }")
+
+    suspend fun peerDeliveries(uid: String) =
+        list(uid, "drive", "appProperties has { key='app' and value='flashpaper-peer' }")
+
+    /**
+     * Uploads one encrypted peer delivery blob to the sender's own Google Drive and grants
+     * reader access strictly to each named peer email (`type: "user", role: "reader"`).
+     * Never uses link sharing. Deletes the uploaded blob if any permission grant fails.
+     */
+    suspend fun deliverPeer(
+        uid: String,
+        addresses: Set<String>,
+        ciphertext: ByteArray,
+        transferId: String,
+        kind: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String {
+        require(addresses.isNotEmpty() && addresses.all { it.isNotBlank() && '@' in it })
+        val id = create(uid, buildJsonObject {
+            put("name", "Flashpaper encrypted $kind")
+            putJsonObject("appProperties") {
+                put("app", "flashpaper-peer")
+                put("sender", uid)
+                put("transfer", transferId)
+                put("kind", kind)
+                put("created", nowMs.toString())
+            }
+        }, ciphertext)
+        try {
+            for (address in addresses) {
+                val grant = buildJsonObject {
+                    put("type", "user")
+                    put("role", "reader")
+                    put("emailAddress", address)
+                }
+                call(
+                    uid,
+                    file(id) + "/permissions",
+                    "POST",
+                    grant.toString().toRequestBody(jsonType),
+                    mapOf("sendNotificationEmail" to "false"),
+                )
+            }
+            return id
+        } catch (error: Exception) {
+            withContext(NonCancellable) { runCatching { delete(uid, id) } }
+            throw error
+        }
+    }
+
+    suspend fun pruneExpiredPeerDeliveries(
+        uid: String,
+        maxAgeMs: Long = 86_400_000L,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val cutoff = nowMs - maxAgeMs
+        val entries = runCatching { peerDeliveries(uid) }.getOrDefault(emptyList())
+        for (entry in entries) {
+            val created = entry.properties["created"]?.toLongOrNull() ?: continue
+            if (created < cutoff) {
+                runCatching { delete(uid, entry.id) }
+            }
+        }
+    }
 
     /** Publish the delivery reference only after every named reader has access. Never use link sharing. */
     suspend fun deliver(

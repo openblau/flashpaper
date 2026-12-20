@@ -18,6 +18,7 @@
 		FBA200000000000000000011 /* PhoneMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000010 /* PhoneMedia.swift */; };
 		FBA200000000000000000015 /* PhoneProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000014 /* PhoneProfiles.swift */; };
 		FBA200000000000000000017 /* InboxNotificationReconciler.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000016 /* InboxNotificationReconciler.swift */; };
+		FBA200000000000000000019 /* GoogleDriveClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA200000000000000000018 /* GoogleDriveClient.swift */; };
 		B0DA00000000000000000003 /* NearbyConnections in Frameworks */ = {isa = PBXBuildFile; productRef = B0DA00000000000000000002 /* NearbyConnections */; };
 		82914DBC07E0606276FBBD51 /* SpotifyiOS in Frameworks */ = {isa = PBXBuildFile; productRef = 48707DD18699501614F2728B /* SpotifyiOS */; };
 		A2414A613902A5A55C9D6488 /* SpotifyPhonePlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */; };
@@ -236,6 +237,7 @@
 		FBA200000000000000000010 /* PhoneMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneMedia.swift; sourceTree = "<group>"; };
 		FBA200000000000000000014 /* PhoneProfiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneProfiles.swift; sourceTree = "<group>"; };
 		FBA200000000000000000016 /* InboxNotificationReconciler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxNotificationReconciler.swift; sourceTree = "<group>"; };
+		FBA200000000000000000018 /* GoogleDriveClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleDriveClient.swift; sourceTree = "<group>"; };
 		AD369FC2403E4C558622EDCB /* SpotifyPhonePlayer.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotifyPhonePlayer.swift; sourceTree = "<group>"; };
 		1C91A7E84958BFD9517292B6 /* Flashpaper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Flashpaper.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1E519411855163D974866C78 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
@@ -641,6 +643,7 @@
 				FBA200000000000000000010 /* PhoneMedia.swift */,
 				FBA200000000000000000014 /* PhoneProfiles.swift */,
 				FBA200000000000000000016 /* InboxNotificationReconciler.swift */,
+				FBA200000000000000000018 /* GoogleDriveClient.swift */,
 			);
 			path = Pairing;
 			sourceTree = "<group>";
@@ -1209,6 +1212,7 @@
 				FBA200000000000000000011 /* PhoneMedia.swift in Sources */,
 				FBA200000000000000000015 /* PhoneProfiles.swift in Sources */,
 				FBA200000000000000000017 /* InboxNotificationReconciler.swift in Sources */,
+				FBA200000000000000000019 /* GoogleDriveClient.swift in Sources */,
 				BB2026000000000000000005 /* ProximityPairingViewController.swift in Sources */,
 				EDBDACC3247DD7B400A3F4F1 /* UICollectionReusableView+Extensions.swift in Sources */,
 			);

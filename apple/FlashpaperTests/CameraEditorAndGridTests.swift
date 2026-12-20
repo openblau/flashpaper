@@ -167,16 +167,22 @@ struct GroupInvitationTests {
         #expect(recipients.scope == .private && group.share == nil)
     }
 
-    @Test("Edit Group has a single invite action without requiring an iCloud share")
+    @Test("Edit Group offers separate iCloud (iPhone) and Android / Cross-Platform invite actions")
     func editorInvite() async throws {
         let group = CKRecord(recordType: .group)
         group[GroupKey.name] = "Hikers"
         let editor = GroupEditorViewController(group: group)
-        let url = try #require(URL(string: PhoneGroupLink.web + "hikers"))
-        var requests: [CKRecord.ID] = []
+        let iCloudURL = try #require(URL(string: "https://www.icloud.com/share/hikers"))
+        let crossURL = try #require(URL(string: PhoneGroupLink.web + "hikers"))
+        var iCloudRequests: [CKRecord.ID] = []
+        var crossRequests: [CKRecord.ID] = []
         editor.loadInviteURL = { selected in
-            requests.append(selected.recordID)
-            return url
+            iCloudRequests.append(selected.recordID)
+            return iCloudURL
+        }
+        editor.loadCrossPlatformInviteURL = { selected in
+            crossRequests.append(selected.recordID)
+            return crossURL
         }
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -184,32 +190,47 @@ struct GroupInvitationTests {
         window.isHidden = false
         defer { window.isHidden = true }
         window.layoutIfNeeded()
-        let invite = try #require(editor.view.descendant(UIButton.self, label: "Invite Link"))
-        #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone or Android") == nil)
-        #expect(requests.isEmpty && invite.isEnabled && group.share == nil)
+        let iCloudButton = try #require(editor.view.descendant(UIButton.self, label: "Invite iPhone (iCloud)"))
+        let androidButton = try #require(editor.view.descendant(UIButton.self, label: "Invite Android"))
+        #expect(iCloudRequests.isEmpty && crossRequests.isEmpty && iCloudButton.isEnabled && androidButton.isEnabled)
         #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
-        invite.sendActions(for: .touchUpInside)
-        #expect(!invite.isEnabled)
-        let deadline = ContinuousClock.now + .seconds(5)
-        while editor.presentedViewController == nil && ContinuousClock.now < deadline {
+
+        iCloudButton.sendActions(for: .touchUpInside)
+        #expect(!iCloudButton.isEnabled && !androidButton.isEnabled)
+        let deadline1 = ContinuousClock.now + .seconds(5)
+        while editor.presentedViewController == nil && ContinuousClock.now < deadline1 {
             try await Task.sleep(for: .milliseconds(20))
         }
-        let options = try #require(editor.presentedViewController as? UIAlertController)
-        #expect(requests == [group.recordID])
-        #expect(options.message?.contains("once on iPhone or Android") == true)
-        #expect(options.actions.map(\.title).contains("Copy Link"))
-        #expect(options.actions.map(\.title).contains("Share Link"))
-        #expect(invite.isEnabled && editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+        let iCloudSheet = try #require(editor.presentedViewController as? UIAlertController)
+        #expect(iCloudRequests == [group.recordID] && crossRequests.isEmpty)
+        #expect(iCloudSheet.message?.contains("iCloud share") == true)
+        #expect(iCloudSheet.actions.map(\.title).contains("Copy Link"))
+        #expect(iCloudSheet.actions.map(\.title).contains("Share Link"))
+        iCloudSheet.dismiss(animated: false)
+        let dismissDeadline = ContinuousClock.now + .seconds(5)
+        while editor.presentedViewController != nil && ContinuousClock.now < dismissDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        androidButton.sendActions(for: .touchUpInside)
+        let deadline2 = ContinuousClock.now + .seconds(5)
+        while editor.presentedViewController == nil && ContinuousClock.now < deadline2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let androidSheet = try #require(editor.presentedViewController as? UIAlertController)
+        #expect(crossRequests == [group.recordID])
+        #expect(androidSheet.message?.contains("once on iPhone or Android") == true)
+        #expect(iCloudButton.isEnabled && androidButton.isEnabled && editor.navigationItem.rightBarButtonItem?.isEnabled == false)
     }
 
-    @Test("Only existing groups owned by the editor have an invite button")
+    @Test("Only existing groups owned by the editor have invite buttons")
     func editorInviteOwnership() {
         let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: "anotherOwner")
         let member = CKRecord(recordType: .group, recordID: .init(recordName: "member", zoneID: zone))
         for editor in [GroupEditorViewController(), GroupEditorViewController(group: member)] {
             editor.loadViewIfNeeded()
-            #expect(editor.view.descendant(UIButton.self, label: "Invite Link") == nil)
-            #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone or Android") == nil)
+            #expect(editor.view.descendant(UIButton.self, label: "Invite iPhone (iCloud)") == nil)
+            #expect(editor.view.descendant(UIButton.self, label: "Invite Android") == nil)
         }
     }
 
@@ -1302,6 +1323,12 @@ struct CameraFlipAnimationTests {
             Current.mediaActionSubject.send(action)
         }
         Current.mediaActionSubject.send(.captureVideoStart)
+        let button = try #require(overlay.descendant(UIButton.self, label: "Flip camera"))
+        button.sendActions(for: .touchUpInside)
+        #expect(Current.activeCameraSubject.value != start)
+        #expect(Current.mediaActionSubject.value == .captureVideoStart)
+        button.sendActions(for: .touchUpInside)
+        #expect(Current.activeCameraSubject.value == start)
         #expect(flip.actionHandler?(flip) == true)
         #expect(Current.activeCameraSubject.value != start)
         #expect(Current.mediaActionSubject.value == .captureVideoStart)
@@ -1421,21 +1448,73 @@ struct CameraFlipAnimationTests {
         #expect(button.intrinsicContentSize == CGSize(width: 44, height: 44))
     }
 
+    @Test("Cancel Send stays centered and tappable while messages download")
+    @MainActor
+    func cancelSendCenter() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = CameraViewController()
+        let nav = UINavigationController(navigationBarClass: PassthroughNavigationBar.self, toolbarClass: nil)
+        nav.setViewControllers([camera], animated: false)
+        window.rootViewController = nav
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let bar = nav.navigationBar
+        let sendID = UUID()
+        camera.updateInbox(.completedFetching([]), downloading: true)
+        window.layoutIfNeeded()
+        UIView.performWithoutAnimation { camera.startCancelCountdown(for: sendID) }
+        let cancel = try #require(bar.descendant(CancelSendButton.self))
+        for downloading in [true, false, true] {
+            camera.updateInbox(.completedFetching([]), downloading: downloading)
+            window.layoutIfNeeded()
+            let frame = cancel.convert(cancel.bounds, to: bar)
+            #expect(abs(frame.midX - bar.bounds.midX) <= 0.5)
+            #expect(frame.height >= 44)
+            #expect(bar.hitTest(CGPoint(x: bar.bounds.midX, y: frame.midY), with: nil) === cancel)
+            #expect((camera.navigationItem.rightBarButtonItem != nil) == downloading)
+            #expect(camera.navigationItem.leftBarButtonItem?.accessibilityLabel == "Menu")
+            #expect(camera.navigationItem.leftBarButtonItems?.count == 1)
+        }
+        let item = try #require(camera.navigationItem.rightBarButtonItem)
+        let slot = try #require(item.customView)
+        let spinner = try #require(slot.descendant(UIActivityIndicatorView.self))
+        let badge = try #require(slot.descendant(UnreadTapsButton.self))
+        let loading = spinner.convert(spinner.bounds, to: bar)
+        #expect(loading.midX > bar.bounds.midX && spinner.isAnimating && badge.isHidden)
+        camera.updateInbox(.completedFetching([URL(filePath: "/first.mov")]), downloading: true)
+        window.layoutIfNeeded()
+        let ready = badge.convert(badge.bounds, to: bar)
+        #expect(camera.navigationItem.rightBarButtonItem === item)
+        #expect(!badge.isHidden && spinner.isHidden && !spinner.isAnimating)
+        #expect(abs(loading.midX - ready.midX) <= 0.5 && abs(loading.midY - ready.midY) <= 0.5)
+        #expect(abs(cancel.convert(cancel.bounds, to: bar).midX - bar.bounds.midX) <= 0.5)
+        cancel.sendActions(for: .touchUpInside)
+        #expect(!camera.isSendPending(sendID))
+    }
+
     @Test("The unread button stays tappable and keeps its glass during rapid arrivals and refreshes")
     @MainActor
     func unreadBar() throws {
         let camera = CameraViewController()
         let navigation = camera.navigationItem
         camera.updateInbox(.fetching)
-        #expect(navigation.rightBarButtonItem?.customView is UIActivityIndicatorView)
-        let urls = (0..<100).map { URL(filePath: "/test-\($0).mov") }
-        camera.updateInbox(.completedFetching([urls[0]]))
         let item = try #require(navigation.rightBarButtonItem)
         let slot = try #require(item.customView as? UIStackView)
-        let button = try #require(slot.arrangedSubviews.first as? UnreadTapsButton)
+        let spinner = try #require(slot.descendant(UIActivityIndicatorView.self))
+        let button = try #require(slot.descendant(UnreadTapsButton.self))
+        #expect(spinner.isAnimating && button.isHidden)
+        #expect(navigation.leftBarButtonItem == nil)
+        let urls = (0..<100).map { URL(filePath: "/test-\($0).mov") }
+        camera.updateInbox(.completedFetching([urls[0]]))
+        #expect(navigation.rightBarButtonItem === item)
+        #expect(spinner.isHidden && !button.isHidden)
         #expect(item.hidesSharedBackground)
         for count in [2, 8, 9, 10, 11, 99, 100, 2] {
-            camera.updateInbox(.fetching)
+            camera.updateInbox(.fetching, downloading: true)
+            #expect(navigation.rightBarButtonItem === item)
+            #expect(!button.isHidden && spinner.isHidden && !spinner.isAnimating)
             camera.updateInbox(.completedFetching(Array(urls.prefix(count))))
             #expect(navigation.rightBarButtonItem === item)
             #expect(button.accessibilityValue == String(count))
@@ -1446,12 +1525,12 @@ struct CameraFlipAnimationTests {
         }
         camera.updateInbox(.completedFetching([]))
         #expect(navigation.rightBarButtonItem == nil)
-        camera.updateInbox(.completedFetching([]), pendingCount: 3)
-        #expect(navigation.rightBarButtonItem?.title == "3 pending")
-        #expect(navigation.rightBarButtonItem !== item)
-        camera.updateInbox(.completedFetching([urls[99]]), pendingCount: 2)
+        camera.updateInbox(.completedFetching([]), downloading: true)
+        #expect(spinner.isAnimating && spinner.accessibilityLabel == "Downloading messages")
+        #expect(navigation.rightBarButtonItem === item && button.isHidden)
+        camera.updateInbox(.completedFetching([urls[99]]), downloading: true)
+        #expect(spinner.isHidden && !button.isHidden)
         #expect(navigation.rightBarButtonItem === item)
-        #expect(button.accessibilityValue == "1")
         #expect(button.accessibilityValue == "1")
         #expect(button.layer.animation(forKey: "arrival") != nil)
     }
@@ -1500,7 +1579,7 @@ struct CameraFlipAnimationTests {
         #expect(bar.frame.maxY == 521)
     }
 
-    @Test("Sensors aligns with the Draw, Music and Text row and editor symbols stay white",
+    @Test("Sensors aligns with Draw, Music, Text and Flip, and editor symbols stay white",
           arguments: [320, 375, 402, 420])
     @MainActor
     func cameraTools(width: Int) throws {
@@ -1532,9 +1611,11 @@ struct CameraFlipAnimationTests {
         let left = sensors.convert(sensors.bounds, to: overlay)
         #expect(left.minX == 12)
         #expect(left.maxY == overlay.bounds.maxY - 12)
-        let tools = try ["Draw", "Music Sync", "Text"].map { name in
+        let tools = try ["Draw", "Music Sync", "Text", "Flip camera"].map { name in
             try #require(overlay.descendant(UIButton.self, label: name))
         }
+        let flipIcon = try #require(UIImage(systemName: "arrow.trianglehead.2.clockwise.rotate.90.camera"))
+        #expect(tools.last?.currentImage == flipIcon)
         for control in [sensors] + tools {
             let configuration = try #require(control.configuration)
             let glass = try #require(configuration.background.customView as? UIVisualEffectView)
@@ -1547,7 +1628,7 @@ struct CameraFlipAnimationTests {
         var previousRight = left.maxX
         for tool in tools {
             let frame = tool.convert(tool.bounds, to: overlay)
-            #expect(frame.minX >= previousRight + 16)
+            #expect(frame.minX >= previousRight + (width == 320 ? 14 : 16))
             #expect(frame.midY == left.midY)
             previousRight = frame.maxX
         }
@@ -1637,7 +1718,7 @@ struct CameraFlipAnimationTests {
             overlay.centerYAnchor.constraint(equalTo: host.centerYAnchor)
         ])
         host.layoutIfNeeded()
-        let buttons = try ["Sensors", "Draw", "Music Sync", "Text"].map { label in
+        let buttons = try ["Sensors", "Draw", "Music Sync", "Text", "Flip camera"].map { label in
             try #require(overlay.descendant(UIButton.self, label: label))
         }
         let frames = buttons.map { $0.convert($0.bounds, to: overlay) }
@@ -1687,7 +1768,7 @@ struct CameraFlipAnimationTests {
         host.layoutIfNeeded()
 
         #expect(overlay.descendant(UIButton.self, label: "Camera zoom") == nil)
-        #expect(overlay.descendant(UIButton.self, label: "Flip camera") == nil)
+        #expect(overlay.descendant(UIButton.self, label: "Flip camera") != nil)
         let gestures = overlay.gestureRecognizers?.compactMap { $0 as? UITapGestureRecognizer }
         #expect(gestures?.contains { $0.numberOfTapsRequired == 2 && $0.isEnabled } == true)
         let preview = try #require(overlay.descendant(UIView.self, label: "Camera preview"))

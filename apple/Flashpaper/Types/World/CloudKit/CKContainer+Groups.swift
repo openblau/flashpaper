@@ -57,6 +57,41 @@ extension CKContainer {
         return Current.cloudKitGroupsSubject.value?.first { $0.recordID == saved.recordID } ?? saved
     }
 
+    // Preparing a share sheet must not change who can access a group.
+    func invitationURL(for group: CKRecord) async throws -> URL {
+        guard group.isOwnedByCurrentUser, let shareID = group.share?.recordID,
+              let share = try await privateCloudDatabase.record(for: shareID) as? CKShare else {
+            throw CloudKitSyncError.missingShareReference
+        }
+        guard share.publicPermission == .readWrite, let url = share.url else {
+            throw CloudKitSyncError.missingShareURL
+        }
+        return url
+    }
+
+    /// Only an explicit owner action can create a new iCloud link for a previously unshared group.
+    func createOrReuseInvitationURL(for group: CKRecord) async throws -> URL {
+        guard group.recordType == .group, group.isOwnedByCurrentUser else {
+            throw CloudKitSyncError.missingShareReference
+        }
+        // The editor can outlive a revoked link. Use the saved record, never unsaved edits.
+        let saved = try await privateCloudDatabase.record(for: group.recordID)
+        if saved.share != nil { return try await ensureShareURL(for: saved) }
+
+        let share = CKShare(rootRecord: saved)
+        share.publicPermission = .readWrite
+        share[CKShare.SystemFieldKey.title] = GroupInvitation.name(of: saved)
+        if let thumbnailData = await loadGroupThumbnailData(from: saved) {
+            share[CKShare.SystemFieldKey.thumbnailImageData] = thumbnailData
+        }
+        let result = try await privateCloudDatabase.modifyRecords(saving: [saved, share], deleting: [], atomically: true)
+        for value in result.saveResults.values { _ = try value.get() }
+        guard let created = try result.saveResults[share.recordID]?.get() as? CKShare,
+              let url = created.url else { throw CloudKitSyncError.missingShareURL }
+        Task { await fetchAllGroups(afterChange: true) }
+        return url
+    }
+
     /// Resolves the CloudKit share URL for Tap to Pair.
     func ensureShareURL(for group: CKRecord) async throws -> URL {
         guard let shareRecordID = group.share?.recordID else {
@@ -186,14 +221,37 @@ extension CKContainer {
     }
 
     func manage(group record: CKRecord, sender: UIViewController) async {
-        guard let shareRecordID = record.share?.recordID else { return }
-
         do {
-            let db = database(for: record)
-            guard let share = try await db.record(for: shareRecordID) as? CKShare else { return }
-
             let groupTitle = record[GroupKey.name] as? String ?? L10n.titleJoinGroup
             let thumbnailData = await loadGroupThumbnailData(from: record)
+
+            let share: CKShare
+            if let shareRecordID = record.share?.recordID {
+                let db = database(for: record)
+                guard let existing = try await db.record(for: shareRecordID) as? CKShare else { return }
+                share = existing
+            } else {
+                guard record.isOwnedByCurrentUser else { return }
+                let saved = try await privateCloudDatabase.record(for: record.recordID)
+                if let existingID = saved.share?.recordID,
+                   let existing = try await privateCloudDatabase.record(for: existingID) as? CKShare {
+                    share = existing
+                } else {
+                    let created = CKShare(rootRecord: saved)
+                    created[CKShare.SystemFieldKey.title] = groupTitle
+                    if let thumbnailData {
+                        created[CKShare.SystemFieldKey.thumbnailImageData] = thumbnailData
+                    }
+                    let result = try await privateCloudDatabase.modifyRecords(saving: [saved, created], deleting: [], atomically: true)
+                    for value in result.saveResults.values { _ = try value.get() }
+                    guard let savedShare = try result.saveResults[created.recordID]?.get() as? CKShare else {
+                        throw CloudKitSyncError.missingShareReference
+                    }
+                    share = savedShare
+                    Task { await fetchAllGroups(afterChange: true) }
+                }
+            }
+
             guard !Task.isCancelled, sender.canPresentGroupShare else { return }
 
             if record.isOwnedByCurrentUser {

@@ -16,6 +16,17 @@ class PeerPushTest {
     private val a = makePair(0)
     private val b = makePair(32)
 
+    @Test fun driveEmailAndFileIdValidationRejectsMalformedInput() {
+        assertEquals("alice@example.com", normalizeDriveEmail("  ALICE@Example.COM \n"))
+        assertNull(normalizeDriveEmail("no-at-sign"))
+        assertNull(normalizeDriveEmail("bad email@example.com"))
+        assertNull(normalizeDriveEmail("a@"))
+        assertTrue(isValidDriveFileId("1AbC_dEf-0123456789"))
+        assertFalse(isValidDriveFileId(""))
+        assertFalse(isValidDriveFileId("../secret"))
+        assertFalse(isValidDriveFileId("a".repeat(129)))
+    }
+
     @Test fun phoneLinkMatchesSwiftAndBindsJoinToOneGroup() {
         val now = 1_800_000_000_123L
         val token = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9GUEcxAQAAAABrSdIAEAAAAAAAQACAAAAAAAAAASAAAAAAAEAAgAAAAAAAAAIAAAGjGFxQe1dlZWtlbmQg8J-agA"
@@ -74,76 +85,131 @@ class PeerPushTest {
         assertEquals(com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER, confirmed.entry.state)
     }
 
-    @Test fun confirmedPhoneRespondsWithOnlyItsProfileAndReceivesSwiftRoster() {
+    @Test fun driveProtocolSnapshotsAcksAndRostersMatchSwiftVectors() {
         val now = 1700000000123L
-        val decode = java.util.Base64.getUrlDecoder()
-        val request = MediaFrame.decode(decode.decode("BRI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAABAAAAAA"), now)
-        val membership = PhoneMembership(request.group, "Content", "owner", false, now, State.MEMBER, viaLink = true)
-        assertTrue(request.isProfileRequest && request.matches(membership, true))
-        assertFalse(request.matches(membership.copy(generation = now - 1), true))
-        assertFalse(request.matches(membership.copy(state = State.JOINING), true))
-        assertFalse(request.matches(membership.copy(owned = true), true))
-        assertFalse(request.copy(id = java.util.UUID.randomUUID()).isProfileRequest)
-        val refresh = MediaFrame.rosterRequest(membership, now)
-        assertArrayEquals(decode.decode("BRI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAACAAAAAA"), refresh.encode())
-        assertFalse(refresh.isProfileRequest)
-        assertTrue(refresh.matches(membership, false))
-        assertFalse(refresh.matches(membership.copy(generation = now - 1), false))
-        assertTrue(runCatching { MediaFrame.rosterRequest(membership.copy(state = State.CLOSED), now) }.isFailure)
-        assertTrue(runCatching { MediaFrame.rosterRequest(membership.copy(owned = true), now) }.isFailure)
-        val expected = decode.decode("BhI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAHAAAAAAZEb29kbGU")
-        assertArrayEquals(expected, request.profileResponse("  Doodle\n", null, now))
-        val photo = byteArrayOf(1, 2, 3)
-        assertArrayEquals(photo, request.profileResponse("Doodle", photo, now).takeLast(3).toByteArray())
-        assertArrayEquals(expected, request.profileResponse("Doodle", ByteArray(32769), now))
-        assertEquals(0, request.profileResponse("Flashpaper User", null, now).last().toInt())
+        val nowSec = 1700000000L
+        val group = "12345678-abcd-4000-8000-000000000002"
+        val tid = java.util.UUID.fromString("cafebabe-0000-4000-8000-000000000009")
+        val key = ByteArray(32) { it.toByte() }
+        val owner = PhoneMembership(group, "Content", "member", true, now, State.MEMBER, viaLink = true)
+        val joined = PhoneMembership(group, "Content", "owner", false, now, State.MEMBER, viaLink = true)
 
-        val bytes = decode.decode("BxI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAmAAAAAAEABANKb2UAAAZKb24gQy4AAAhQcmFzYW50aAAABkVsbGlucwAA")
-        val frame = MediaFrame.decode(bytes, now)
-        assertTrue(frame.isRoster && frame.matches(membership, true))
-        assertFalse(frame.matches(membership.copy(state = State.CLOSED), true))
-        assertFalse(frame.matches(membership.copy(group = "wrong"), true))
-        val body = bytes.copyOfRange(MediaFrame.HEADER, bytes.size)
-        val roster = decodePhoneRoster(body)
+        // FPD0 matches Swift golden vector byte-for-byte
+        val info = PeerDriveInfo(email = "  ALICE@Example.COM ", displayName = "Alice 🌞", sentAt = nowSec, id = tid)
+        val encodedInfo = info.encode()
+        assertEquals("RlBEMAAAAABlU_EAyv66vgAAQACAAAAAAAAACRFhbGljZUBleGFtcGxlLmNvbQpBbGljZSDwn4ye", encodedInfo.web64())
+        val decodedInfo = PeerDriveInfo.decode(encodedInfo, nowSec)
+        assertEquals("alice@example.com", decodedInfo.email)
+        assertEquals("Alice 🌞", decodedInfo.displayName)
+        assertEquals(tid, decodedInfo.id)
+        assertTrue(runCatching { PeerDriveInfo.decode(encodedInfo, nowSec + 86_401) }.isFailure)
+
+        // FPD2 matches Swift golden vector byte-for-byte
+        val ack = PeerDriveAck(PeerDriveAck.Kind.MEDIA, group, now, toOwner = false, id = tid, sent = now)
+        assertEquals("RlBEMgESNFZ4q81AAIAAAAAAAAACAAABi8_laHsAyv66vgAAQACAAAAAAAAACQAAAYvP5Wh7", ack.encode().web64())
+        assertEquals(ack, PeerDriveAck.decode(ack.encode(), now))
+        val req = PeerDriveAck(PeerDriveAck.Kind.ROSTER_REQUEST, group, now, toOwner = true, id = tid, sent = now)
+        assertEquals("RlBEMgQSNFZ4q81AAIAAAAAAAAACAAABi8_laHsByv66vgAAQACAAAAAAAAACQAAAYvP5Wh7", req.encode().web64())
+        assertTrue(req.matches(owner, inbound = true) && !req.matches(owner, inbound = false))
+        assertTrue(req.matches(joined, inbound = false))
+
+        // FPD3 roster snapshot matches Swift golden vector byte-for-byte
+        val joeBody = byteArrayOf(1, 0, 4) +
+            byteArrayOf(3) + "Joe".encodeToByteArray() + byteArrayOf(0, 0) +
+            byteArrayOf(6) + "Jon C.".encodeToByteArray() + byteArrayOf(0, 0) +
+            byteArrayOf(8) + "Prasanth".encodeToByteArray() + byteArrayOf(0, 0) +
+            byteArrayOf(6) + "Ellins".encodeToByteArray() + byteArrayOf(0, 0)
+        assertEquals(38, joeBody.size)
+        val snap = PeerDriveSnapshot(
+            kind = PeerDriveSnapshot.ROSTER_KIND, group = group, generation = now, toOwner = false,
+            id = tid, sent = now, size = joeBody.size, contentKey = key, fileId = "snapFile_99",
+        )
+        assertEquals(
+            "RlBEMwcSNFZ4q81AAIAAAAAAAAACAAABi8_laHsAyv66vgAAQACAAAAAAAAACQAAAYvP5Wh7AAAAJgABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fC3NuYXBGaWxlXzk5",
+            snap.encode().web64(),
+        )
+        assertEquals(
+            "Rmxhc2hwYXBlci9kcml2ZS1tZXRhL3YxABI0VnirzUAAgAAAAAAAAAIHyv66vgAAQACAAAAAAAAACQAAACY",
+            snap.blobAAD.web64(),
+        )
+        assertEquals(snap, PeerDriveSnapshot.decode(snap.encode(), now))
+        assertTrue(snap.matches(joined, inbound = true) && !snap.matches(owner, inbound = true))
+        assertTrue(runCatching { snap.copy(toOwner = true).encode() }.isFailure)
+
+        // Roster body decoding still validates exact framing
+        val roster = decodePhoneRoster(joeBody)
         assertTrue(roster.showMembers)
         assertEquals(listOf("Joe", "Jon C.", "Prasanth", "Ellins"), roster.people.map { it.displayName })
         assertEquals("Joe", roster.people.single { it.isOwner }.displayName)
-        val group = FlashGroup(membership.cameraId, "Content", "owner", false, phoneRoster = roster)
-        assertTrue(MessageRoutingHelper.recipientUids(group, "viewer").isEmpty())
-        assertTrue(runCatching { decodePhoneRoster(body.copyOf(body.size - 1)) }.isFailure)
-        assertTrue(runCatching { decodePhoneRoster(body + byteArrayOf(0)) }.isFailure)
-        assertTrue(runCatching { MediaFrame.decode(frame.copy(toOwner = true).encode(body), now) }.isFailure)
+        val groupModel = FlashGroup(joined.cameraId, "Content", "owner", false, phoneRoster = roster)
+        assertTrue(MessageRoutingHelper.recipientUids(groupModel, "viewer").isEmpty())
+        assertTrue(runCatching { decodePhoneRoster(joeBody.copyOf(joeBody.size - 1)) }.isFailure)
+        assertTrue(runCatching { decodePhoneRoster(joeBody + byteArrayOf(0)) }.isFailure)
     }
 
-    @Test fun mediaChunkMatchesAppleAndRequiresMembershipAndExactLength() {
-        val channel = PeerChannel(b, a.publicKey)
-        val box = java.util.Base64.getUrlDecoder().decode("AQIDBAUGBwgJCgsMWtRjSsh9d-jWRCUqVkcP5LNz1XGYJc0h92NmXlzLh_VnI1ME4XnQB3OvPwXEmgnACEdV_-Ij87Lb_AM6i-7P-xtPCcOiamt10ak1JZg")
-        val bytes = PublicKeyCryptography.openSymmetric(box, channel.mediaReceive)
+    @Test fun driveMediaPointerMatchesSwiftAndAuthenticatesEncryptedBlobWithAad() {
+        val sender = PeerChannel(a, b.publicKey)
+        val receiver = PeerChannel(b, a.publicKey)
         val now = 1700000000123L
-        val f = MediaFrame.decode(bytes, now)
-        assertEquals(3, f.type)
-        assertEquals(3, f.size)
-        assertEquals("12345678-abcd-4000-8000-000000000002", f.group)
-        assertTrue(f.toOwner)
-        assertArrayEquals(bytes, f.encode(byteArrayOf(1, 2, 3)))
-        assertEquals(f.ack, MediaFrame.decode(f.ack.encode(), now))
-        val member = com.joeblau.flashpaper.core.model.PhoneMembership(f.group, "Media", "peer", true, now,
-            com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER)
+        val group = "12345678-abcd-4000-8000-000000000002"
+        val tid = java.util.UUID.fromString("cafebabe-0000-4000-8000-000000000009")
+        val key = ByteArray(32) { it.toByte() }
+
+        // FPD1 matches Swift golden vector byte-for-byte
+        val pointer = PeerDriveMedia(
+            type = 3, group = group, generation = now, toOwner = true, id = tid,
+            sent = now, size = 3, contentKey = key, fileId = "1AbC_dEf-0123456789", senderName = "Doodle",
+        )
+        val wire = pointer.encode()
+        assertEquals(
+            "RlBEMQMSNFZ4q81AAIAAAAAAAAACAAABi8_laHsByv66vgAAQACAAAAAAAAACQAAAYvP5Wh7AAAAAwABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fEzFBYkNfZEVmLTAxMjM0NTY3ODkGRG9vZGxl",
+            wire.web64(),
+        )
+        assertEquals(
+            "Rmxhc2hwYXBlci9kcml2ZS1tZWRpYS92MQASNFZ4q81AAIAAAAAAAAACA8r-ur4AAEAAgAAAAAAAAAkAAAAD",
+            pointer.blobAAD.web64(),
+        )
+
+        // Round-trip through 512-char PeerChannel box (including max 128B fileId + 64B sender)
+        val sealedBox = sender.sealBytes(wire)
+        val decoded = PeerDriveMedia.decode(receiver.decrypt(sealedBox), now)
+        assertEquals(pointer, decoded)
+        val maxPointer = pointer.copy(
+            toOwner = false, size = 1024,
+            fileId = "a".repeat(128), senderName = "z".repeat(64),
+        )
+        val maxBox = sender.sealBytes(maxPointer.encode())
+        assertTrue(maxBox.length <= 512)
+        assertEquals(maxPointer, PeerDriveMedia.decode(receiver.decrypt(maxBox), now))
+
+        // Single Drive upload serves multiple recipients with distinct join generations
+        val plain = byteArrayOf(1, 2, 3)
+        val (ciphertext, contentKey) = PeerDriveMedia.seal(plain, group, type = 3, id = tid)
+        val forMemberA = pointer.copy(generation = now, toOwner = false, contentKey = contentKey)
+        val forMemberB = pointer.copy(generation = now - 5000, toOwner = false, contentKey = contentKey)
+        assertArrayEquals(plain, forMemberA.open(ciphertext))
+        assertArrayEquals(plain, forMemberB.open(ciphertext))
+        // Tampered ciphertext or mismatched AAD group fails decryption
+        val tamperedCiphertext = ciphertext.copyOf().also { it[10] = (it[10].toInt() xor 1).toByte() }
+        assertTrue(runCatching { forMemberA.open(tamperedCiphertext) }.isFailure)
+        assertTrue(runCatching { forMemberA.copy(group = java.util.UUID.randomUUID().toString()).open(ciphertext) }.isFailure)
+
+        val member = PhoneMembership(decoded.group, "Media", "peer", true, now, State.MEMBER)
         val other = member.copy(peer = "other", generation = now - 1)
-        val rows = listOf(member, other, other.copy(peer = "new", generation = now + 1),
+        val rows = listOf(
+            member, other,
+            other.copy(peer = "new", generation = now + 1),
             other.copy(group = java.util.UUID.randomUUID().toString()),
-            other.copy(state = com.joeblau.flashpaper.core.model.PhoneMembership.State.INVITED))
-        assertEquals(listOf(other), f.forwardingTargets(member, rows))
-        assertTrue(f.forwardingTargets(member.copy(owned = false), rows).isEmpty())
-        assertTrue(f.matches(member, true))
-        assertFalse(f.matches(member, false))
-        assertFalse(f.matches(member.copy(generation = now + 1), true))
-        assertFalse(f.matches(member.copy(state = com.joeblau.flashpaper.core.model.PhoneMembership.State.CLOSED), true))
-        assertTrue(runCatching { MediaFrame.decode(bytes.dropLast(1).toByteArray(), now) }.isFailure)
-        assertTrue(runCatching { MediaFrame.decode(bytes, now + MediaFrame.DAY + 1) }.isFailure)
-        assertTrue(runCatching { MediaFrame.decode(f.copy(offset = 1).encode(byteArrayOf(2, 3)), now) }.isFailure)
-        box[10] = (box[10].toInt() xor 1).toByte()
-        assertTrue(runCatching { PublicKeyCryptography.openSymmetric(box, channel.mediaReceive) }.isFailure)
+            other.copy(state = State.INVITED),
+        )
+        assertEquals(listOf(other), decoded.forwardingTargets(member, rows))
+        assertTrue(decoded.forwardingTargets(member.copy(owned = false), rows).isEmpty())
+        assertTrue(decoded.matches(member, true))
+        assertFalse(decoded.matches(member, false))
+        assertFalse(decoded.matches(member.copy(generation = now + 1), true))
+        assertFalse(decoded.matches(member.copy(state = State.CLOSED), true))
+        assertTrue(runCatching { PeerDriveMedia.decode(wire.dropLast(1).toByteArray(), now) }.isFailure)
+        assertTrue(runCatching { PeerDriveMedia.decode(wire, now + PeerDriveMedia.DAY_MS + 1) }.isFailure)
     }
 
     @Test fun compatibleWithAppleAndIndependentCryptoFixture() {

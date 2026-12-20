@@ -1,5 +1,6 @@
 // PhoneGroupsView.swift
 
+import AuthenticationServices
 import CloudKit
 import Combine
 import SwiftUI
@@ -60,6 +61,7 @@ struct PhoneGroupsView: View {
     @State private var group: CKRecord?
     @State private var awaitingSnapshot = true
     @State private var cloudMembers = [GroupMemberGrid.Portrait]()
+    @State private var otherMembers = [GroupMemberGrid.Portrait]()
     @State private var cloudRevision = 0
     @State private var loadingCloud = false
     @State private var cloudFailed = false
@@ -68,6 +70,7 @@ struct PhoneGroupsView: View {
     @State private var busy = false
     @State private var status = ""
     @State private var ending: PhoneMembership?
+    @State private var driveEmail = GoogleDriveClient.shared.connectedEmail
     private let push = PeerPush.shared
 
     private var title: String {
@@ -79,6 +82,9 @@ struct PhoneGroupsView: View {
     private func reload() {
         contacts = push.contacts()
         rows = selection.memberships(in: push.memberships())
+        if case .received = selection {
+            otherMembers = rows.first.flatMap { push.roster(for: $0) }?.people.dropFirst().map(\.portrait) ?? []
+        }
         portraits = Dictionary(uniqueKeysWithValues: rows.map { row in
             let person = push.profile(for: row)?.portrait
             return (row.id, GroupMemberGrid.Portrait(name: push.customLabel(row.peer) ?? person?.name, photo: person?.photo))
@@ -122,12 +128,19 @@ struct PhoneGroupsView: View {
                 Button(endLabel(row), role: .destructive) { end(row) }
             }
             .onAppear {
+                driveEmail = GoogleDriveClient.shared.connectedEmail
                 reload()
                 push.refresh()
             }
             .onReceive(push.groupChanges) { reload() }
+            .onReceive(GoogleDriveClient.shared.connectionChanged) {
+                driveEmail = GoogleDriveClient.shared.connectedEmail
+            }
             .task {
-                guard case let .owned(id) = selection else { return }
+                guard case let .owned(id) = selection else {
+                    if case let .received(row) = selection { await PhoneMedia.shared.requestRoster(row) }
+                    return
+                }
                 for await groups in Current.cloudKitGroupsSubject.values {
                     guard !Task.isCancelled else { return }
                     group = GroupInvitation.ownedGroups(groups ?? [], restrictedTo: id).first
@@ -146,7 +159,7 @@ struct PhoneGroupsView: View {
                 loadingCloud = true
                 let people = await GroupMemberGrid.portraits(for: group, limit: .max)
                 guard !Task.isCancelled else { return }
-                cloudMembers = people ?? []
+                if let people { cloudMembers = people }
                 cloudFailed = people == nil
                 loadingCloud = false
             }
@@ -180,6 +193,16 @@ struct PhoneGroupsView: View {
                     options(row)
                 }
             }
+        }
+
+        Section {
+            Button { run("") { await openSharing(group) } } label: {
+                Label(group.share == nil ? "Share via iCloud" : "Manage iCloud Members", systemImage: "person.icloud")
+            }
+        } header: {
+            Text("iCloud (iPhone to iPhone)")
+        } footer: {
+            Text("iPhone members pull photos and videos directly from your iCloud share. No Google account is needed.")
         }
 
         if let id = UUID(uuidString: group.recordID.recordName) {
@@ -222,18 +245,36 @@ struct PhoneGroupsView: View {
                         Label("Send Group Tap", systemImage: "hand.tap")
                     }
                 }
+            } header: {
+                Text("Android & Cross-Platform")
             } footer: {
-                Text("Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. Keep Flashpaper open on both phones to transfer photos and videos.")
+                Text("Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. Cross-platform flashes are stored encrypted in the sender’s Google Drive and pulled directly by members.")
             }
+
+            googleDriveSection
         }
-        if group.share != nil {
-            Section {
-                Button { run("") { await openSharing(group) } } label: {
-                    Label("Manage iCloud Members", systemImage: "person.icloud")
+    }
+
+    @ViewBuilder private var googleDriveSection: some View {
+        Section {
+            if let driveEmail {
+                LabeledContent {
+                    Text(driveEmail).foregroundStyle(.secondary)
+                } label: {
+                    Label("Connected", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green, .primary)
                 }
-            } footer: {
-                Text("Manage people who joined through an earlier iCloud invitation.")
+            } else {
+                Button { connectGoogleDrive() } label: {
+                    Label("Connect Google Drive", systemImage: "externaldrive.badge.plus")
+                }
             }
+        } header: {
+            Text("Google Drive (Android Sharing)")
+        } footer: {
+            Text(driveEmail == nil
+                 ? "Connect your Google Drive to send or pull encrypted photos and videos with Android members. Media never passes through Flashpaper servers."
+                 : "Encrypted cross-platform flashes are stored in your Google Drive until members pull them. Manage or disconnect in Menu → Cloud Storage.")
         }
     }
 
@@ -241,6 +282,12 @@ struct PhoneGroupsView: View {
         Section(row.state == .member ? "Members" : "Invitation") {
             LabeledContent { Text("Owner") } label: { phoneLabel(row) }
             if row.state == .member {
+                ForEach(otherMembers.indices, id: \.self) { index in
+                    let person = otherMembers[index]
+                    LabeledContent { Text("Member") } label: {
+                        memberLabel(person.name ?? "Member", photo: person.photo)
+                    }
+                }
                 LabeledContent("You", value: "Member")
             } else if row.state == .joining {
                 Text("Waiting for confirmation").foregroundStyle(.secondary)
@@ -256,6 +303,7 @@ struct PhoneGroupsView: View {
             }
             Button(endLabel(row), role: .destructive) { ending = row }
         }
+        googleDriveSection
     }
 
     private func phoneName(_ row: PhoneMembership) -> String {
@@ -310,6 +358,33 @@ struct PhoneGroupsView: View {
 
     private func tap(_ row: PhoneMembership) {
         run("Group tap sent.") { try await push.tapGroup(row) }
+    }
+
+    private func connectGoogleDrive() {
+        guard !busy else { return }
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+        guard let window else {
+            status = "Couldn’t open Google sign-in right now."
+            return
+        }
+        busy = true
+        status = ""
+        Task {
+            do {
+                try await GoogleDriveClient.shared.connect(from: window)
+                driveEmail = GoogleDriveClient.shared.connectedEmail
+                status = "Google Drive connected."
+            } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
+                status = ""
+            } catch {
+                status = error.localizedDescription
+            }
+            busy = false
+            reload()
+        }
     }
 
     private func run(_ success: String, failure: String = "Couldn’t reach every phone. Open Flashpaper on both phones and retry.",

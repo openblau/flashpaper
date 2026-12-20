@@ -62,7 +62,7 @@ nonisolated struct PeerChannel {
 
     func sealBytes(_ data: Data) throws -> String {
         let box = try ChaChaPoly.seal(data, using: sendingKey).combined.pushBase64
-        guard box.count <= 256 else { throw PushError.invalid }
+        guard box.count <= 512 else { throw PushError.invalid }
         return box
     }
 
@@ -71,7 +71,7 @@ nonisolated struct PeerChannel {
     }
 
     func decrypt(_ box: String) throws -> Data {
-        guard (64...256).contains(box.utf8.count), let bytes = Data(pushBase64: box) else { throw PushError.invalid }
+        guard (64...512).contains(box.utf8.count), let bytes = Data(pushBase64: box) else { throw PushError.invalid }
         return try ChaChaPoly.open(.init(combined: bytes), using: receivingKey)
     }
 
@@ -179,6 +179,7 @@ final class PeerPush: NSObject, MessagingDelegate {
     private let endpoint = URL(string: "https://us-central1-flashpaper-app.cloudfunctions.net/peerPush")!
     private(set) var token: String?
     private var registration: Task<Void, Never>?
+    private var driveObservation: AnyCancellable?
     private let log = Logger(subsystem: "com.joeblau.flashpaper", category: "PeerPush")
 
     init(defaults: UserDefaults = .standard) {
@@ -192,6 +193,17 @@ final class PeerPush: NSObject, MessagingDelegate {
             FirebaseApp.configure()
         }
         Messaging.messaging().delegate = self
+        if driveObservation == nil {
+            driveObservation = GoogleDriveClient.shared.connectionChanged
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] in
+                    guard let self else { return }
+                    Task {
+                        await self.announceDriveInfoToPeers(force: true)
+                        PhoneMedia.shared.refresh()
+                    }
+                }
+        }
     }
 
     func registerAPNS(_ data: Data) {
@@ -290,28 +302,78 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
     }
 
-    /// Exchanges route ownership directly with Firebase peerPush for a single-use WebSocket ticket.
-    /// The Cloudflare relay receives only the opaque ticket, never App Check tokens or route secrets.
-    func requestStreamTicket(for channel: PeerChannel) async throws -> String {
-        let proof = try await AppCheck.appCheck().token(forcingRefresh: false)
-        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(proof.token, forHTTPHeaderField: "X-Firebase-AppCheck")
-        request.httpBody = try JSONEncoder().encode([
-            "action": "stream",
-            "route": channel.incoming,
-            "owner": channel.owner,
-            "peer": channel.destination,
-        ])
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200,
-              let json = try? JSONDecoder().decode([String: String].self, from: data),
-              let ticket = json["ticket"], ticket.utf8.count == 43 else {
-            throw PushError.rejected(status)
+    /// Sends an authenticated silent control packet (`FPD0`, `FPD2`, `FPD3`) to a paired or link-joined peer.
+    func sendSilentControl(to peer: Data, payload: Data) async throws {
+        guard let key = localKey(for: peer), deliveryPeers(key).contains(peer) else {
+            throw PushError.unavailable
         }
-        return ticket
+        let channel = try PeerChannel(local: key, peer: peer)
+        try await postSilent(route: channel.destination, box: try channel.sealBytes(payload))
+    }
+
+    /// Sends an authenticated encrypted Google Drive media pointer (`FPD1`) via alert-priority push.
+    func sendMediaPointer(to peer: Data, pointer: PeerDriveMedia) async throws {
+        guard let key = localKey(for: peer), deliveryPeers(key).contains(peer) else {
+            throw PushError.unavailable
+        }
+        let channel = try PeerChannel(local: key, peer: peer)
+        let box = try channel.sealBytes(try pointer.encode())
+        try await post(["action": "notify", "route": channel.destination, "box": box])
+    }
+
+    private func driveEmailKey(owner: Data, peer: Data) -> String {
+        "peer.drive.email." + owner.pushBase64 + "." + peer.pushBase64
+    }
+
+    private func driveAnnouncedKey(owner: Data, peer: Data) -> String {
+        "peer.drive.announced." + owner.pushBase64 + "." + peer.pushBase64
+    }
+
+    func driveEmail(for peer: Data) -> String? {
+        guard let key = localKey(for: peer) else { return nil }
+        return GoogleDriveAuthorization.normalizedEmail(
+            defaults.string(forKey: driveEmailKey(owner: key.publicKey.rawRepresentation, peer: peer))
+        )
+    }
+
+    func rememberDriveEmail(_ email: String, for peer: Data, under key: Curve25519.KeyAgreement.PrivateKey) {
+        guard let normalized = GoogleDriveAuthorization.normalizedEmail(email) else { return }
+        let storageKey = driveEmailKey(owner: key.publicKey.rawRepresentation, peer: peer)
+        if defaults.string(forKey: storageKey) != normalized {
+            defaults.set(normalized, forKey: storageKey)
+            groupChanges.send()
+        }
+    }
+
+    /// Announces our connected Google Drive email and display name silently (`FPD0`) to all
+    /// confirmed cross-platform peers so they can grant named Drive reader permissions.
+    func announceDriveInfoToPeers(force: Bool = false) async {
+        guard let email = GoogleDriveClient.shared.connectedEmail else { return }
+        let name = ProfileName.cachedSender() ?? ""
+        let fingerprint = email + "|" + name
+        let now = Date().timeIntervalSince1970
+        for key in activeIdentities() {
+            let owner = key.publicKey.rawRepresentation
+            for peer in deliveryPeers(key) {
+                let stampKey = driveAnnouncedKey(owner: owner, peer: peer)
+                let stamp = defaults.string(forKey: stampKey)
+                if !force, let stamp, stamp.hasPrefix(fingerprint + "|"),
+                   let sent = Double(stamp.split(separator: "|").last ?? ""),
+                   now - sent < 12 * 3600 {
+                    continue
+                }
+                guard let info = try? PeerDriveInfo(email: email, displayName: name),
+                      let payload = try? info.encode(),
+                      let channel = try? PeerChannel(local: key, peer: peer),
+                      let box = try? channel.sealBytes(payload) else { continue }
+                do {
+                    try await postSilent(route: channel.destination, box: box)
+                    defaults.set("\(fingerprint)|\(Int64(now))", forKey: stampKey)
+                } catch {
+                    log.error("Drive identity announcement deferred")
+                }
+            }
+        }
     }
 
     func revokeRouteIfUnused(for peer: Data, key: Curve25519.KeyAgreement.PrivateKey) {
@@ -390,6 +452,12 @@ final class PeerPush: NSObject, MessagingDelegate {
             defaults.set(updated, forKey: prefix + "lists")
         }
         let localPub = localKey.publicKey.rawRepresentation
+        let oldDriveKey = driveEmailKey(owner: localPub, peer: oldPeer)
+        if let email = defaults.string(forKey: oldDriveKey) {
+            defaults.set(email, forKey: driveEmailKey(owner: localPub, peer: newPeer))
+            defaults.removeObject(forKey: oldDriveKey)
+        }
+        defaults.removeObject(forKey: driveAnnouncedKey(owner: localPub, peer: oldPeer))
         let existing = rows(localKey)
         var migrated = [PhoneMembership]()
         var seenIDs = Set<PhoneMembership.ID>()
@@ -399,10 +467,7 @@ final class PeerPush: NSObject, MessagingDelegate {
                     group: row.group, title: row.title, peer: newPeer, owned: row.owned,
                     generation: row.generation, state: row.state, viaLink: row.viaLink
                 )
-                if let cached = profiles.read(row, local: localPub) {
-                    _ = profiles.update(cached, row: updated, local: localPub)
-                    profiles.remove(row, local: localPub)
-                }
+                profiles.migrate(row, local: localPub, to: updated, newLocal: localPub)
                 if seenIDs.insert(updated.id).inserted { migrated.append(updated) }
             } else if seenIDs.insert(row.id).inserted {
                 migrated.append(row)
@@ -448,16 +513,19 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
         let legacyPub = legacyKey.publicKey.rawRepresentation
         let currentPub = currentKey.publicKey.rawRepresentation
+        let oldDriveKey = driveEmailKey(owner: legacyPub, peer: peer)
+        if let email = defaults.string(forKey: oldDriveKey) {
+            defaults.set(email, forKey: driveEmailKey(owner: currentPub, peer: peer))
+            defaults.removeObject(forKey: oldDriveKey)
+        }
+        defaults.removeObject(forKey: driveAnnouncedKey(owner: legacyPub, peer: peer))
         let oldRows = rows(legacyKey)
         let moving = oldRows.filter { $0.peer == peer }
         let staying = oldRows.filter { $0.peer != peer }
         var targetRows = rows(currentKey)
         var targetIDs = Set(targetRows.map(\.id))
         for row in moving {
-            if let cached = profiles.read(row, local: legacyPub) {
-                _ = profiles.update(cached, row: row, local: currentPub)
-                profiles.remove(row, local: legacyPub)
-            }
+            profiles.migrate(row, local: legacyPub, to: row, newLocal: currentPub)
             if targetIDs.insert(row.id).inserted { targetRows.append(row) }
         }
         replaceRows(targetRows, key: currentKey)
@@ -532,6 +600,8 @@ final class PeerPush: NSObject, MessagingDelegate {
         discardGroups(with: peer, key: key)
         defaults.removeObject(forKey: "pairedPhones." + key.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString())
         defaults.removeObject(forKey: scope(key) + peer.pushBase64)
+        defaults.removeObject(forKey: driveEmailKey(owner: key.publicKey.rawRepresentation, peer: peer))
+        defaults.removeObject(forKey: driveAnnouncedKey(owner: key.publicKey.rawRepresentation, peer: peer))
         defaults.set(contacts().lists, forKey: scope(key) + "lists")
         guard let channel = try? PeerChannel(local: key, peer: peer) else { return }
         if let token { defaults.removeObject(forKey: stamp(token, channel)) }
@@ -567,6 +637,7 @@ final class PeerPush: NSObject, MessagingDelegate {
                 } catch is CancellationError { return }
                 catch { log.error("Peer push registration deferred") }
             }
+            await self.announceDriveInfoToPeers()
 
             // 2. Gracefully keep legacy-key peers reachable while proposing in-band FPK1 rotation.
             if let legacy {
@@ -678,9 +749,59 @@ final class PeerPush: NSObject, MessagingDelegate {
                     return .newData
                 }
 
+                // Handle Drive peer protocol packets (`FPD0`, `FPD1`, `FPD2`, `FPD3`).
+                if bytes.prefix(4) == PeerDriveInfo.magic {
+                    guard let info = try? PeerDriveInfo.decode(bytes, now: Int64(now)) else { return .noData }
+                    let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
+                    guard recordReplayID("driveinfo:" + info.id.uuidString, historyKey: history, now: Int64(now)) else { return .noData }
+                    let hadEmail = driveEmail(for: peer) != nil
+                    rememberDriveEmail(info.email, for: peer, under: key)
+                    if !info.displayName.isEmpty {
+                        for row in memberships() where row.peer == peer && row.state == .member {
+                            remember(PhoneProfile(name: info.displayName, sent: Int64(now) * 1000), for: row, local: key.publicKey.rawRepresentation)
+                        }
+                    }
+                    if !hadEmail {
+                        Task { await self.announceDriveInfoToPeers(force: true) }
+                    }
+                    PhoneMedia.shared.refresh()
+                    log.info("Received authenticated peer Drive info")
+                    return .newData
+                }
+
+                if bytes.prefix(4) == PeerDriveMedia.magic {
+                    guard let pointer = try? PeerDriveMedia.decode(bytes, now: Int64(now) * 1000) else { return .noData }
+                    if let deliveredIdentifier, UIApplication.shared.applicationState == .active {
+                        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [deliveredIdentifier])
+                    }
+                    let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
+                    guard recordReplayID(pointer.id.uuidString, historyKey: history, now: Int64(now)) else { return .noData }
+                    return await PhoneMedia.shared.handleIncomingMediaPointer(
+                        pointer,
+                        peer: peer,
+                        route: route,
+                        systemAlert: systemAlert,
+                        replacingRemoteBox: box
+                    )
+                }
+
+                if bytes.prefix(4) == PeerDriveAck.magic {
+                    guard let ack = try? PeerDriveAck.decode(bytes, now: Int64(now) * 1000) else { return .noData }
+                    let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
+                    guard recordReplayID("ack:\(ack.kind.rawValue):\(ack.id.uuidString)", historyKey: history, now: Int64(now)) else { return .noData }
+                    return await PhoneMedia.shared.handleAck(ack, peer: peer)
+                }
+
+                if bytes.prefix(4) == PeerDriveSnapshot.magic {
+                    guard let snapshot = try? PeerDriveSnapshot.decode(bytes, now: Int64(now) * 1000) else { return .noData }
+                    let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
+                    guard recordReplayID("snap:" + snapshot.id.uuidString, historyKey: history, now: Int64(now)) else { return .noData }
+                    return await PhoneMedia.shared.handleIncomingSnapshot(snapshot, peer: peer)
+                }
+
                 let signal: GroupSignal?
                 let id: String
-                if bytes.first == 0x46 {
+                if bytes.prefix(4) == Data("FPG1".utf8) {
                     guard let decoded = try? GroupSignal.decode(bytes, now: Int64(now)) else { return .noData }
                     guard decoded.action != .invite || peers(key).contains(peer) else { return .noData }
                     signal = decoded
@@ -713,32 +834,9 @@ final class PeerPush: NSObject, MessagingDelegate {
                 let label = contacts().names[peer] ?? "A paired phone"
 
                 if let signal, signal.action.isMedia {
-                    if defaults.stringArray(forKey: "media.seen." + route)?.contains(id) == true {
-                        return .newData
-                    }
-                    let title = effect?.entry.title.isEmpty == false ? effect!.entry.title : "Flashpaper"
-                    let body = effect?.notificationBody(peerLabel: label) ?? "\(label) sent a flash."
-                    InboxNotificationReconciler.shared.recordPendingPeerMedia(id, foreground: !isBackground)
-                    if isBackground {
-                        await InboxNotificationReconciler.shared.postPeerNotification(
-                            id: id,
-                            title: title,
-                            body: body,
-                            threadIdentifier: effect?.entry.group.uuidString,
-                            isMedia: true,
-                            replacingRemoteRoute: systemAlert ? route : nil,
-                            replacingRemoteBox: systemAlert ? box : nil,
-                            unreadInboxCount: currentUnreadInboxCount(),
-                            silent: systemAlert
-                        )
-                        // Download the photo/video immediately while the sender's phone is still online.
-                        await PhoneMedia.shared.backgroundSync(peer: peer, expectedMediaID: signal.id, timeout: 15)
-                    } else {
-                        PhoneMedia.shared.refresh()
-                        await InboxNotificationReconciler.shared.reconcile(unreadURLs: currentUnreadInboxURLs())
-                    }
-                    log.info("Received authenticated peer media push")
-                    return .newData
+                    // Legacy media hint from older app version; Drive-backed clients use FPD1 pointers.
+                    PhoneMedia.shared.refresh()
+                    return .noData
                 }
 
                 if isTapSignal {

@@ -1,6 +1,7 @@
 // MenuViewController.swift
 // Copyright (c) 2020 Flashpaper, LLC
 
+import AuthenticationServices
 import CloudKit
 import Combine
 import os
@@ -11,9 +12,12 @@ import WeatherKit
 
 final class MenuViewController: UIViewController {
     var isFlushingMessages = false
+    var isConnectingDrive = false
     static let clearPendingMediaPath = IndexPath(row: 4, section: 2)
+    static let googleDrivePath = IndexPath(row: 2, section: 4)
     var inboxNotifications = InboxNotificationReconciler.shared
     private var pendingMediaObservation: AnyCancellable?
+    private var driveObservation: AnyCancellable?
 
     let menuSections: [SectionItem] = [
         SectionItem(header: L10n.titleProfile, menuItems: [
@@ -37,7 +41,7 @@ final class MenuViewController: UIViewController {
             MenuItem(systemName: "gear", titleText: L10n.titleSettings, subtitleText: L10n.subtitleSettings),
             MenuItem(systemName: "cloud.sun.fill", titleText: "Apple Weather", subtitleText: "Data Sources"),
         ]),
-        SectionItem(header: "iCloud Storage",
+        SectionItem(header: "Cloud Storage",
                     menuItems: [
                         MenuItem(systemName: "icloud.slash",
                                  titleText: "Flush Undownloaded Messages",
@@ -45,6 +49,9 @@ final class MenuViewController: UIViewController {
                         MenuItem(systemName: "clock.arrow.circlepath",
                                  titleText: "Auto-Flush Server Messages",
                                  subtitleText: AutoFlushPolicy.current().subtitle),
+                        MenuItem(systemName: "externaldrive.connected.to.line.below",
+                                 titleText: "Google Drive",
+                                 subtitleText: "Connect for Android groups"),
                     ]),
         SectionItem(header: "Security",
                     menuItems: [
@@ -89,11 +96,16 @@ final class MenuViewController: UIViewController {
             .sink { [weak self] _ in
                 self?.tableView.reloadRows(at: [Self.clearPendingMediaPath], with: .none)
             }
+        driveObservation = GoogleDriveClient.shared.connectionChanged
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.tableView.reloadRows(at: [Self.googleDrivePath], with: .none)
+            }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        tableView.reloadRows(at: [IndexPath(row: 0, section: 0), IndexPath(row: 2, section: 2), IndexPath(row: 1, section: 4)], with: .none)
+        tableView.reloadRows(at: [IndexPath(row: 0, section: 0), IndexPath(row: 2, section: 2), IndexPath(row: 1, section: 4), Self.googleDrivePath], with: .none)
     }
 
     // MARK: - Actions
@@ -135,7 +147,7 @@ final class MenuViewController: UIViewController {
         startInvite()
     }
 
-    private func startInvite(to selected: CKRecord? = nil) {
+    private func startInvite(to selected: CKRecord? = nil, crossPlatform: Bool? = nil) {
         guard inviteTask == nil else { return }
         Haptics.play(.tap)
         inviteTask = Task { [weak self] in
@@ -143,7 +155,11 @@ final class MenuViewController: UIViewController {
             self.inviteButton.isEnabled = false
             defer { if !Task.isCancelled { self.finishInvite() } }
             if let selected {
-                await self.prepareInvitation(to: selected)
+                if let crossPlatform {
+                    await self.prepareInvitation(to: selected, crossPlatform: crossPlatform)
+                } else {
+                    self.chooseInviteChannel(for: selected)
+                }
                 return
             }
             if Current.cloudKitGroupsSubject.value == nil {
@@ -154,7 +170,7 @@ final class MenuViewController: UIViewController {
             if groups.count > 1 {
                 self.chooseInviteGroup(groups)
             } else if let group = groups.first {
-                await self.prepareInvitation(to: group)
+                self.chooseInviteChannel(for: group)
             } else {
                 self.shareInvitation(GroupInvitation())
             }
@@ -162,7 +178,7 @@ final class MenuViewController: UIViewController {
     }
 
     private func chooseInviteGroup(_ groups: [CKRecord]) {
-        let picker = UIAlertController(title: "Invite to a group", message: "Each link works once on iPhone or Android.", preferredStyle: .actionSheet)
+        let picker = UIAlertController(title: "Invite to a group", message: "Choose a group to share.", preferredStyle: .actionSheet)
         for group in groups {
             picker.addAction(UIAlertAction(title: GroupInvitation.name(of: group), style: .default) { [weak self] _ in
                 self?.startInvite(to: group)
@@ -173,16 +189,38 @@ final class MenuViewController: UIViewController {
         present(picker, animated: true)
     }
 
-    private func prepareInvitation(to group: CKRecord) async {
+    private func chooseInviteChannel(for group: CKRecord) {
+        let sheet = UIAlertController(
+            title: "Invite to \(GroupInvitation.name(of: group))",
+            message: "iPhone members use iCloud directly. Android members pull encrypted flashes from your Google Drive.",
+            preferredStyle: .actionSheet
+        )
+        sheet.addAction(UIAlertAction(title: "iPhone (iCloud)", style: .default) { [weak self] _ in
+            self?.startInvite(to: group, crossPlatform: false)
+        })
+        sheet.addAction(UIAlertAction(title: "Android / Cross-Platform", style: .default) { [weak self] _ in
+            self?.startInvite(to: group, crossPlatform: true)
+        })
+        sheet.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+        sheet.popoverPresentationController?.sourceItem = inviteButton
+        present(sheet, animated: true)
+    }
+
+    private func prepareInvitation(to group: CKRecord, crossPlatform: Bool) async {
         inviteButton.title = "Preparing…"
         do {
-            let url = try await PeerPush.shared.createLink(for: group)
+            let url = crossPlatform
+                ? try await PeerPush.shared.createLink(for: group)
+                : try await CKContainer.flashpaper.createOrReuseInvitationURL(for: group)
             guard !Task.isCancelled, canPresentGroupShare else { return }
             shareInvitation(GroupInvitation(group: (GroupInvitation.name(of: group), url)))
         } catch {
             guard !Task.isCancelled, canPresentGroupShare else { return }
             Haptics.play(.error)
-            let alert = UIAlertController(title: "Couldn’t create invite", message: "Check your connection and notification settings, then try again.", preferredStyle: .alert)
+            let message = crossPlatform
+                ? "Check your connection and notification settings, then try again."
+                : error.localizedDescription
+            let alert = UIAlertController(title: "Couldn’t create invite", message: message, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default))
             present(alert, animated: true)
         }
@@ -215,12 +253,11 @@ final class MenuViewController: UIViewController {
     func clearPendingMediaAlert() -> UIAlertController {
         let inbox = inboxNotifications
         let ids = inbox.pendingPeerMediaIDs()
-        let count = ids.count == 1 ? "1 pending alert" : "\(ids.count) pending alerts"
         let alert = UIAlertController(
             title: ids.isEmpty ? "Reset App Badge?" : "Clear Pending Media?",
             message: ids.isEmpty
                 ? "Clear any stale count on the Flashpaper icon. Unread messages will still count."
-                : "Clear \(count) and update the app badge. Unread messages will still count, and delayed media can still arrive.",
+                : "Dismiss download alerts and update the app badge. Unread messages will still count, and delayed media can still arrive.",
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
@@ -297,6 +334,57 @@ final class MenuViewController: UIViewController {
             popover.sourceRect = (sourceView ?? view).bounds
         }
         present(sheet, animated: true)
+    }
+
+    func presentGoogleDriveAction(sourceView: UIView?) {
+        guard !isConnectingDrive else { return }
+        if let email = GoogleDriveClient.shared.connectedEmail {
+            let sheet = UIAlertController(
+                title: "Google Drive",
+                message: "Connected as \(email). Used only to store and pull encrypted flashes shared with Android members. iPhone-to-iPhone groups stay on iCloud.",
+                preferredStyle: .actionSheet
+            )
+            sheet.addAction(UIAlertAction(title: "Disconnect Google Drive", style: .destructive) { [weak self] _ in
+                Haptics.play(.warning)
+                try? GoogleDriveClient.shared.disconnect()
+                self?.tableView.reloadRows(at: [Self.googleDrivePath], with: .automatic)
+            })
+            sheet.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in
+                Haptics.play(.cancel)
+            })
+            if let popover = sheet.popoverPresentationController {
+                popover.sourceView = sourceView ?? view
+                popover.sourceRect = (sourceView ?? view).bounds
+            }
+            present(sheet, animated: true)
+            return
+        }
+
+        guard let window = view.window else { return }
+        isConnectingDrive = true
+        tableView.reloadRows(at: [Self.googleDrivePath], with: .none)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isConnectingDrive = false
+                self.tableView.reloadRows(at: [Self.googleDrivePath], with: .none)
+            }
+            do {
+                try await GoogleDriveClient.shared.connect(from: window)
+                Haptics.play(.success)
+            } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
+                Haptics.play(.cancel)
+            } catch {
+                Haptics.play(.error)
+                let alert = UIAlertController(
+                    title: "Google Drive",
+                    message: error.localizedDescription,
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default))
+                self.present(alert, animated: true)
+            }
+        }
     }
 
     private func performServerMessageFlush(olderThan window: MessageFlushWindow) {

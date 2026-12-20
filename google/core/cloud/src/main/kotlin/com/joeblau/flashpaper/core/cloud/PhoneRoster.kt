@@ -7,10 +7,12 @@ import com.joeblau.flashpaper.core.model.senderDisplayName
 import java.nio.ByteBuffer
 import java.util.Base64
 
+internal const val PHONE_ROSTER_MAX_PAYLOAD_BYTES: Int = 131_072
+
 // FPP1 snapshots contain an owner and accepted members other than the viewer.
 // Their positional IDs are only for rendering, never Firebase delivery addresses.
 internal fun decodePhoneRoster(payload: ByteArray): PhoneRoster {
-    require(payload.size in 6..MediaFrame.CHUNK)
+    require(payload.size in 6..PHONE_ROSTER_MAX_PAYLOAD_BYTES)
     val input = ByteBuffer.wrap(payload)
     val style = input.get().toInt()
     val count = input.short.toInt()

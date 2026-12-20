@@ -192,10 +192,10 @@ internal class PeerChannel(local: AgreementKeyPair, peer: ByteArray) {
     fun seal(notice: PeerNotice) = sealBytes(Json.encodeToString(PeerNotice.serializer(), notice).encodeToByteArray())
 
     fun sealBytes(bytes: ByteArray) = PublicKeyCryptography.sealSymmetric(bytes, sendingKey)
-        .web64().also { require(it.length <= 256) }
+        .web64().also { require(it.length <= 512) }
 
     fun decrypt(box: String): ByteArray {
-        require(box.length in 64..256)
+        require(box.length in 64..512)
         val data = Base64.getUrlDecoder().decode(box)
         require(data.web64() == box)
         return PublicKeyCryptography.openSymmetric(data, receivingKey)
@@ -241,9 +241,10 @@ class PeerPush internal constructor(
     onInbox: (String) -> Unit,
     private val httpClientProvider: (() -> OkHttpClient)? = null,
     private val onNotificationsChanged: ((uid: String, alertNewArrival: Boolean) -> Unit)? = null,
+    private val driveTransport: PeerDriveTransport? = null,
     private val uid: () -> String?,
 ) : PeerNotifications {
-    internal val media = PhoneMedia(context, scope, this, uid, onInbox, httpClientProvider)
+    internal val media = PhoneMedia(context, scope, this, uid, onInbox, driveTransport)
     private val ephemeralPeerTaps = java.util.concurrent.ConcurrentHashMap<String, InboxNotificationItem>()
     private val pendingMediaLock = Any()
 
@@ -340,11 +341,84 @@ class PeerPush internal constructor(
         return PeerChannel(key, Base64.getUrlDecoder().decode(peer))
     }
 
-    internal suspend fun mediaPending(row: PhoneMembership, id: java.util.UUID, preview: FlashPreview) {
-        val user = uid() ?: return
+    internal fun ownedGroupSnapshot(groupId: String): FlashGroup? = ownedGroup(groupId)
+
+    internal fun driveEmail(user: String, peerId: String): String? {
+        if (user != uid()) return null
+        val key = localKeyForPeer(user, peerId) ?: return null
+        return normalizeDriveEmail(prefs.getString("drive.email.${key.publicKey.web64()}.$peerId", null))
+    }
+
+    internal fun rememberDriveEmail(email: String, peerId: String, key: AgreementKeyPair) {
+        val normalized = normalizeDriveEmail(email) ?: return
+        prefs.edit().putString("drive.email.${key.publicKey.web64()}.$peerId", normalized).apply()
+    }
+
+    internal fun storePeerProfileSnapshot(user: String, row: PhoneMembership, payload: ByteArray) {
+        if (user != uid() || payload.isEmpty()) return
+        val length = payload[0].toInt() and 0xFF
+        if (length !in 1..109 || payload.size < 1 + length) return
+        val rawName = runCatching {
+            payload.copyOfRange(1, 1 + length).decodeToString(throwOnInvalidSequence = true)
+        }.getOrNull() ?: return
+        val clean = FlashPreview.from(rawName, 1).sender.trim()
+        if (clean.isEmpty()) return
         val key = localKeyForPeer(user, row.peer) ?: return
-        val action = if (row.owned) GroupSignal.Action.GROUP_MEDIA else GroupSignal.Action.SEND_MEDIA
-        transmit(key, row, row.signal(action).copy(id = id, preview = preview))
+        val profileKey = "profile.name.${key.publicKey.web64()}.${row.peer}"
+        if (prefs.getString(profileKey, null) != clean) {
+            prefs.edit().putString(profileKey, clean).apply()
+            groupChanges.update { it + 1 }
+        }
+    }
+
+    internal suspend fun sendSilentControl(user: String, peerId: String, payload: ByteArray) {
+        require(user == uid())
+        val ch = channel(user, peerId)
+        postSilent(user, ch.destination, ch.sealBytes(payload))
+    }
+
+    internal suspend fun sendMediaPointer(user: String, peerId: String, pointer: PeerDriveMedia) {
+        require(user == uid())
+        val ch = channel(user, peerId)
+        post(user, mapOf("action" to "notify", "route" to ch.destination, "box" to ch.sealBytes(pointer.encode())))
+    }
+
+    internal suspend fun announceDriveInfoToPeers(force: Boolean = false) = withContext(Dispatchers.IO) {
+        val user = uid() ?: return@withContext
+        val email = driveTransport?.readerEmail(user) ?: return@withContext
+        val displayName = (authState.value as? AuthState.SignedIn)
+            ?.takeIf { !it.needsProfileSetup && it.user.uid == user }
+            ?.user?.displayName.orEmpty()
+        val cleanName = clampUtf8(FlashPreview.from(displayName, 1).sender, 64)
+        val payload = runCatching { PeerDriveInfo(email = email, displayName = cleanName).encode() }.getOrNull()
+            ?: return@withContext
+        val now = System.currentTimeMillis()
+        val digest = "$email|$cleanName"
+        for (key in activeIdentities(user)) {
+            val ownerId = key.publicKey.web64()
+            for (peer in deliveryPeers(key)) {
+                if (user != uid()) return@withContext
+                val peerId = peer.web64()
+                val sentKey = "drive.announced.$ownerId.$peerId"
+                val digestKey = "drive.announced.digest.$ownerId.$peerId"
+                if (!force &&
+                    prefs.getString(digestKey, null) == digest &&
+                    prefs.getLong(sentKey, 0L) > now - 43_200_000L
+                ) continue
+                try {
+                    val ch = PeerChannel(key, peer)
+                    postSilent(user, ch.destination, ch.sealBytes(payload))
+                    prefs.edit()
+                        .putLong(sentKey, now)
+                        .putString(digestKey, digest)
+                        .apply()
+                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    FirebaseRuntime.safeLogWarn("PeerPush", "Drive info announce deferred")
+                }
+            }
+        }
     }
 
     private data class CachedMembershipsSnapshot(
@@ -433,6 +507,14 @@ class PeerPush internal constructor(
                     if (cred.isNotEmpty()) routesToRevoke.add(slot.removePrefix(invitePrefix) to cred)
                     changes.remove(slot).remove("deferred." + slot)
                 }
+                val legacyId = legacy.publicKey.web64()
+                if (slot.startsWith("drive.email.$legacyId.") ||
+                    slot.startsWith("drive.announced.$legacyId.") ||
+                    slot.startsWith("drive.announced.digest.$legacyId.") ||
+                    slot.startsWith("profile.name.$legacyId.")
+                ) {
+                    changes.remove(slot)
+                }
             }
             changes.remove("groups." + legacy.publicKey.web64()).apply()
             val pairChanges = pairs.edit()
@@ -467,6 +549,18 @@ class PeerPush internal constructor(
         prefs.getString(oldNameKey, null)?.let { existingLabel ->
             if (!prefs.contains(newNameKey)) changes.putString(newNameKey, existingLabel)
             changes.remove(oldNameKey)
+        }
+        val oldDriveKey = "drive.email.$ownerId.$oldId"
+        val newDriveKey = "drive.email.$ownerId.$newId"
+        prefs.getString(oldDriveKey, null)?.let { existingEmail ->
+            if (!prefs.contains(newDriveKey)) changes.putString(newDriveKey, existingEmail)
+            changes.remove(oldDriveKey)
+        }
+        val oldProfileKey = "profile.name.$ownerId.$oldId"
+        val newProfileKey = "profile.name.$ownerId.$newId"
+        prefs.getString(oldProfileKey, null)?.let { existingProfile ->
+            if (!prefs.contains(newProfileKey)) changes.putString(newProfileKey, existingProfile)
+            changes.remove(oldProfileKey)
         }
         val listPrefix = "list.$ownerId."
         for (slot in prefs.all.keys.filter { it.startsWith(listPrefix) }) {
@@ -513,6 +607,18 @@ class PeerPush internal constructor(
         prefs.getString(oldNameKey, null)?.let { existingLabel ->
             if (!prefs.contains(newNameKey)) changes.putString(newNameKey, existingLabel)
             changes.remove(oldNameKey)
+        }
+        val oldDriveKey = "drive.email.$oldOwnerId.$peerId"
+        val newDriveKey = "drive.email.$newOwnerId.$peerId"
+        prefs.getString(oldDriveKey, null)?.let { existingEmail ->
+            if (!prefs.contains(newDriveKey)) changes.putString(newDriveKey, existingEmail)
+            changes.remove(oldDriveKey)
+        }
+        val oldProfileKey = "profile.name.$oldOwnerId.$peerId"
+        val newProfileKey = "profile.name.$newOwnerId.$peerId"
+        prefs.getString(oldProfileKey, null)?.let { existingProfile ->
+            if (!prefs.contains(newProfileKey)) changes.putString(newProfileKey, existingProfile)
+            changes.remove(oldProfileKey)
         }
         val oldListPrefix = "list.$oldOwnerId."
         for (slot in prefs.all.keys.filter { it.startsWith(oldListPrefix) }) {
@@ -567,12 +673,18 @@ class PeerPush internal constructor(
         if (user != uid()) return null
         val key = localKeyForPeer(user, peerId) ?: return null
         val peer = runCatching { Base64.getUrlDecoder().decode(peerId) }.getOrNull()?.takeIf { it.size == 32 } ?: return null
-        return prefs.getString("name." + key.publicKey.web64() + "." + peer.web64(), null)
+        val ownerId = key.publicKey.web64()
+        val id = peer.web64()
+        return prefs.getString("name.$ownerId.$id", null) ?: prefs.getString("profile.name.$ownerId.$id", null)
     }
 
     private fun label(key: AgreementKeyPair, phone: ByteArray): String {
+        val ownerId = key.publicKey.web64()
+        val id = phone.web64()
+        prefs.getString("name.$ownerId.$id", null)?.let { return it }
+        prefs.getString("profile.name.$ownerId.$id", null)?.let { return it }
         val suffix = MessageDigest.getInstance("SHA-256").digest(phone).take(4).joinToString("") { "%02X".format(it) }
-        return prefs.getString("name." + key.publicKey.web64() + "." + phone.web64(), null) ?: "Phone $suffix"
+        return "Phone $suffix"
     }
 
     override suspend fun contacts(): PairedContacts = withContext(Dispatchers.IO) {
@@ -630,7 +742,14 @@ class PeerPush internal constructor(
             membershipsCache = null
             store(key, rows(key).filterNot { it.peer == id })
         }
-        prefs.edit().remove("name." + key.publicKey.web64() + "." + id).apply()
+        val ownerId = key.publicKey.web64()
+        prefs.edit()
+            .remove("name.$ownerId.$id")
+            .remove("drive.email.$ownerId.$id")
+            .remove("drive.announced.$ownerId.$id")
+            .remove("drive.announced.digest.$ownerId.$id")
+            .remove("profile.name.$ownerId.$id")
+            .apply()
         for ((name, members) in lists) if (id in members) saveList(name, members - id)
         registration.withLock {
             CloudPushBridge.latestFcmToken?.let { prefs.edit().remove("registered." + (it + channel.incoming).fingerprint()).apply() }
@@ -687,7 +806,7 @@ class PeerPush internal constructor(
         val result = executeRequest(request)
         if (usedAppCheck && result.first == 401) {
             // Fall back directly to Firebase Auth against our own Firebase peerPush function
-            // (never sent to Cloudflare) if Play Integrity attestation is unavailable on this device.
+            // if Play Integrity attestation is unavailable on this device.
             val (fallbackRequest, _) = buildPeerPushRequest(user, fields, preferAppCheck = false)
             return executeRequest(fallbackRequest)
         }
@@ -716,22 +835,6 @@ class PeerPush internal constructor(
         }
         if (statusCode == 502) throw com.joeblau.flashpaper.core.model.ApplePushUnavailable()
         check(false) { "Silent push unavailable (HTTP $statusCode)" }
-    }
-
-    internal suspend fun requestStreamTicket(user: String, channel: PeerChannel): String {
-        val (statusCode, body) = postForResponse(
-            user,
-            mapOf(
-                "action" to "stream",
-                "route" to channel.incoming,
-                "owner" to channel.owner,
-                "peer" to channel.destination,
-            ),
-        )
-        check(statusCode == 200) { "Stream ticket unavailable (HTTP $statusCode)" }
-        val ticket = Json.parseToJsonElement(body).jsonObject["ticket"]?.jsonPrimitive?.content.orEmpty()
-        require(ticket.length == 43) { "Malformed stream ticket" }
-        return ticket
     }
 
     fun mediaForeground(active: Boolean) = media.foreground(active)
@@ -793,6 +896,7 @@ class PeerPush internal constructor(
                 }
             }
         }
+        announceDriveInfoToPeers(force = false)
     }
 
     override suspend fun sendTap(peer: ByteArray) = withContext(Dispatchers.IO) {
@@ -1031,7 +1135,10 @@ class PeerPush internal constructor(
                 }
             }
             for (slot in prefs.all.keys) {
-                if (slot.startsWith("registered.") || slot.startsWith("received.") || slot.startsWith("rotate.sent.")) {
+                if (slot.startsWith("registered.") || slot.startsWith("received.") ||
+                    slot.startsWith("rotate.sent.") || slot.startsWith("drive.email.") ||
+                    slot.startsWith("drive.announced.") || slot.startsWith("profile.name.")
+                ) {
                     changes.remove(slot)
                 }
             }
@@ -1115,6 +1222,7 @@ class PeerPush internal constructor(
         scope.launch {
             runCatching { refresh() }
             runCatching { transmit(key, effect.entry, GroupSignal.Action.CONFIRM) }
+            runCatching { announceDriveInfoToPeers(force = true) }
             runCatching { post(user, mapOf("action" to "revoke", "route" to route, "owner" to stored.substringAfter(' '))) }
         }
         notifications.showGroupEventNotification(
@@ -1327,7 +1435,100 @@ class PeerPush internal constructor(
                     return PeerPushReceiveResult(handled = true)
                 }
 
-                val signal = if (bytes.firstOrNull() == 'F'.code.toByte()) {
+                // Handle Drive peer protocol packets (`FPD0`, `FPD1`, `FPD2`, `FPD3`).
+                val peerId = peer.web64()
+                if (PeerDriveInfo.isPacket(bytes)) {
+                    val info = runCatching { PeerDriveInfo.decode(bytes, now / 1000) }.getOrNull()
+                        ?: return PeerPushReceiveResult()
+                    if (uid() != user) return PeerPushReceiveResult()
+                    if (!recordReplayId("driveinfo:${info.id}", history, now)) return PeerPushReceiveResult()
+                    val hadEmail = driveEmail(user, peerId) != null
+                    rememberDriveEmail(info.email, peerId, key)
+                    if (info.displayName.isNotEmpty()) {
+                        val profileKey = "profile.name.${key.publicKey.web64()}.$peerId"
+                        if (prefs.getString(profileKey, null) != info.displayName) {
+                            prefs.edit().putString(profileKey, info.displayName).apply()
+                            groupChanges.update { it + 1 }
+                        }
+                    }
+                    if (!hadEmail) {
+                        scope.launch(Dispatchers.IO) { runCatching { announceDriveInfoToPeers(force = true) } }
+                    }
+                    media.refresh()
+                    FirebaseRuntime.safeLogInfo("PeerPush", "Received authenticated peer Drive info")
+                    return PeerPushReceiveResult(handled = true)
+                }
+
+                if (PeerDriveMedia.isPacket(bytes)) {
+                    val pointer = runCatching { PeerDriveMedia.decode(bytes, now) }.getOrNull()
+                        ?: return PeerPushReceiveResult()
+                    if (uid() != user) return PeerPushReceiveResult()
+                    val matchingRow = rows(key).firstOrNull { it.peer == peerId && pointer.matches(it, inbound = true) }
+                        ?: return PeerPushReceiveResult()
+                    if (!recordReplayId(pointer.id.toString(), history, now)) return PeerPushReceiveResult()
+                    val mediaId = pointer.id.toString()
+                    if (media.alreadyReceived(route, mediaId)) {
+                        scope.launch(Dispatchers.IO) { media.sendMediaAck(user, peerId, pointer) }
+                        return PeerPushReceiveResult(handled = true)
+                    }
+                    media.enqueuePendingMedia(user, peerId, route, pointer)
+                    val peerLabel = label(key, peer)
+                    val senderDisplay = pointer.senderName.ifBlank { peerLabel }
+                    val title = matchingRow.title.takeIf { it.isNotBlank() } ?: "Flashpaper"
+                    val body = "$senderDisplay sent a ${if (pointer.isVideo) "video" else "photo"}."
+                    recordPendingPeerMedia(
+                        user = user,
+                        record = PendingPeerMediaRecord(
+                            id = mediaId,
+                            route = route,
+                            title = title,
+                            body = body,
+                            groupId = matchingRow.group,
+                            timestampMs = now,
+                        ),
+                    )
+                    if (onNotificationsChanged != null) {
+                        onNotificationsChanged.invoke(user, true)
+                    } else {
+                        notifications.showInboxNotification(
+                            titles = listOf(title),
+                            tapId = "peer-media:$mediaId",
+                            groupId = matchingRow.group,
+                            body = body,
+                        )
+                    }
+                    media.refresh()
+                    FirebaseRuntime.safeLogInfo("PeerPush", "Received authenticated Drive media pointer")
+                    return PeerPushReceiveResult(
+                        handled = true,
+                        mediaPeerId = peerId,
+                        mediaId = mediaId,
+                    )
+                }
+
+                if (PeerDriveAck.isPacket(bytes)) {
+                    val ack = runCatching { PeerDriveAck.decode(bytes, now) }.getOrNull()
+                        ?: return PeerPushReceiveResult()
+                    if (uid() != user) return PeerPushReceiveResult()
+                    if (!recordReplayId("ack:${ack.kind.code}:${ack.id}", history, now)) return PeerPushReceiveResult()
+                    media.handleAck(user, peerId, ack)
+                    return PeerPushReceiveResult(handled = true)
+                }
+
+                if (PeerDriveSnapshot.isPacket(bytes)) {
+                    val snapshot = runCatching { PeerDriveSnapshot.decode(bytes, now) }.getOrNull()
+                        ?: return PeerPushReceiveResult()
+                    if (uid() != user) return PeerPushReceiveResult()
+                    if (rows(key).none { it.peer == peerId && snapshot.matches(it, inbound = true) }) {
+                        return PeerPushReceiveResult()
+                    }
+                    if (!recordReplayId("snap:${snapshot.id}", history, now)) return PeerPushReceiveResult()
+                    media.handleIncomingSnapshot(user, peerId, snapshot)
+                    return PeerPushReceiveResult(handled = true)
+                }
+
+                val isGroupSignal = bytes.size >= 4 && ByteBuffer.wrap(bytes, 0, 4).int == 0x46504731 // "FPG1"
+                val signal = if (isGroupSignal) {
                     runCatching { GroupSignal.decode(bytes, now / 1000) }.getOrNull() ?: return PeerPushReceiveResult()
                 } else null
                 val id = signal?.id?.toString()
@@ -1339,20 +1540,26 @@ class PeerPush internal constructor(
                 if (!recordReplayId(id, history, now)) return PeerPushReceiveResult()
                 val isPaired = peers(key).any { it.contentEquals(peer) }
                 val effect = if (signal != null) {
+                    val previousRows = rows(key)
                     val effect = applyGroupSignal(
-                        rows = rows(key),
-                        peer = peer.web64(),
+                        rows = previousRows,
+                        peer = peerId,
                         signal = signal,
                         now = now,
                         allowPreemptiveRemove = isPaired,
                     ) ?: return PeerPushReceiveResult()
-                    if (effect.entry !in rows(key)) put(key, effect.entry)
+                    val becameMember = effect.entry.state == State.MEMBER &&
+                        previousRows.none { it.group == effect.entry.group && it.peer == effect.entry.peer && it.owned == effect.entry.owned && it.state == State.MEMBER }
+                    if (effect.entry !in previousRows) put(key, effect.entry)
                     if (effect.entry.state == State.CLOSED) {
                         revokeRouteIfUnused(user, key, effect.entry.peer)
                     }
                     for ((target, action) in effect.replies) scope.launch {
                         runCatching { transmit(key, target, action) }
                             .onFailure { FirebaseRuntime.safeLogWarn("PeerPush", "Group reply unavailable") }
+                    }
+                    if (becameMember) {
+                        scope.launch(Dispatchers.IO) { runCatching { announceDriveInfoToPeers(force = true) } }
                     }
                     effect
                 } else null
@@ -1366,35 +1573,9 @@ class PeerPush internal constructor(
                 val title = effect?.entry?.title?.takeIf { it.isNotBlank() } ?: "Flashpaper"
 
                 if (signal != null && signal.action.isMedia) {
-                    // The transfer can finish in the foreground before FCM delivers its hint.
-                    if (media.alreadyReceived(route, id)) return PeerPushReceiveResult(handled = true)
-                    recordPendingPeerMedia(
-                        user = user,
-                        record = PendingPeerMediaRecord(
-                            id = id,
-                            route = route,
-                            title = title,
-                            body = body,
-                            groupId = effect?.entry?.group,
-                            timestampMs = now,
-                        ),
-                    )
-                    if (onNotificationsChanged != null) {
-                        onNotificationsChanged.invoke(user, true)
-                    } else {
-                        notifications.showInboxNotification(
-                            titles = listOf(title),
-                            tapId = "peer-media:$id",
-                            groupId = effect?.entry?.group,
-                            body = body,
-                        )
-                    }
-                    FirebaseRuntime.safeLogInfo("PeerPush", "Received authenticated peer media push")
-                    return PeerPushReceiveResult(
-                        handled = true,
-                        mediaPeerId = peer.web64(),
-                        mediaId = id,
-                    )
+                    // Legacy media hint from older app version; Drive-backed clients use FPD1 pointers.
+                    media.refresh()
+                    return PeerPushReceiveResult(handled = true)
                 }
 
                 // Group membership events go to CHANNEL_INVITES so they never distort the tap badge.

@@ -364,6 +364,9 @@ extension PeerPush {
         guard let effect = GroupEffect.apply(signal, from: peer, rows: list, now: nowMS,
                                              allowPreemptiveRemove: allowPreemptiveRemove) else { return nil }
         if !list.contains(effect.entry) { put(effect.entry, key: key) }
+        if effect.entry.state == .member {
+            Task { await self.announceDriveInfoToPeers(force: true) }
+        }
         if effect.entry.state == .closed { revokeRouteIfUnused(for: peer, key: key) }
         // Group media coming from the owner may have been forwarded for another member.
         if signal.action == .sendMedia, let preview = effect.preview {

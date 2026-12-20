@@ -524,6 +524,14 @@ struct GroupIconTests {
         let portrait = GroupMemberGrid.Portrait(alias: alias, fallback: "Alex")
         #expect(portrait.name == "Alex Lee")
         #expect(portrait.photo?.size == photo.size)
+        let blank = CKRecord(recordType: .userAlias)
+        blank[UserAliasKey.name] = ProfileName.placeholder
+        #expect(CKContainer.preferredAlias(blank, over: alias) === alias)
+        #expect(CKContainer.preferredAlias(alias, over: blank) === alias)
+        let nameOnly = CKRecord(recordType: .userAlias)
+        nameOnly[UserAliasKey.name] = "Alex Lee"
+        #expect(CKContainer.preferredAlias(nameOnly, over: alias) === alias)
+        #expect(CKContainer.preferredAlias(alias, over: nameOnly) === alias)
         alias[UserAliasKey.avatar] = nil
         alias[UserAliasKey.name] = ProfileName.placeholder
         let fallback = GroupMemberGrid.Portrait(alias: alias, fallback: "Alex")
@@ -621,29 +629,34 @@ struct ProximityPairingTests {
         }
     }
 
-    @Test("Android profile replies and iOS rosters agree on the encrypted phone channel format")
+    @Test("Drive peer snapshots, profiles and rosters agree with Android on the encrypted wire format")
     func phoneProfileWireFormat() throws {
         let now: Int64 = 1700000000123
+        let nowSec: Int64 = 1700000000
         let group = try #require(UUID(uuidString: "12345678-abcd-4000-8000-000000000002"))
+        let tid = try #require(UUID(uuidString: "cafebabe-0000-4000-8000-000000000009"))
+        let key = Data(0..<32)
         let row = PhoneMembership(group: group, title: "Content", peer: Data(0..<32), owned: true,
                                   generation: now, state: .member, viaLink: true)
-        let request = MediaFrame.profileRequest(for: row, now: now)
-        #expect(request.encode().pushBase64 == "BRI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAABAAAAAA")
-        #expect(try MediaFrame.decode(request.encode(), now: now) == request)
-        let refreshBytes = try #require(Data(pushBase64: "BRI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAACAAAAAA"))
-        let refresh = try MediaFrame.decode(refreshBytes, now: now)
-        #expect(refresh.isRosterRequest && refresh.matches(row, inbound: true))
-        #expect(!request.isRosterRequest)
-        #expect(!refresh.matches(row, inbound: false))
-        var bytes = try #require(Data(pushBase64: "BhI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewFGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAHAAAAAAZEb29kbGU"))
-        let frame = try MediaFrame.decode(bytes, now: now)
-        #expect(frame.type == MediaFrame.profile && frame.matches(row, inbound: true))
-        #expect(PhoneProfile(payload: bytes.dropFirst(58), sent: frame.sent)?.name == "Doodle")
-        bytes[26] ^= 1
-        #expect(throws: (any Error).self) { try MediaFrame.decode(bytes, now: now) }
-        #expect(PhoneProfile(payload: Data([110]), sent: now) == nil)
-        #expect(PhoneProfile(payload: Data([1, 0xff]), sent: now) == nil)
-        #expect(PhoneProfile(name: "Flashpaper User", jpeg: Data([1, 2, 3])).jpeg == nil)
+        let joined = PhoneMembership(group: group, title: "Content", peer: Data(32..<64), owned: false,
+                                     generation: now, state: .member, viaLink: true)
+
+        // FPD0: Drive reader email & display name announcement
+        let info = try PeerDriveInfo(email: "  ALICE@Example.COM ", displayName: "Alice 🌞", sentAt: nowSec, id: tid)
+        #expect(try info.encode().pushBase64 == "RlBEMAAAAABlU_EAyv66vgAAQACAAAAAAAAACRFhbGljZUBleGFtcGxlLmNvbQpBbGljZSDwn4ye")
+        #expect(try PeerDriveInfo.decode(info.encode(), now: nowSec) == info)
+        #expect(throws: PushError.self) { try PeerDriveInfo(email: "not-an-email") }
+
+        // FPD2: Delivery ACK & roster refresh request
+        let ack = PeerDriveAck(kind: .media, group: group, generation: now, toOwner: false, id: tid, sent: now)
+        #expect(ack.encode().pushBase64 == "RlBEMgESNFZ4q81AAIAAAAAAAAACAAABi8_laHsAyv66vgAAQACAAAAAAAAACQAAAYvP5Wh7")
+        #expect(try PeerDriveAck.decode(ack.encode(), now: now) == ack)
+        let req = PeerDriveAck(kind: .rosterRequest, group: group, generation: now, toOwner: true, id: tid, sent: now)
+        #expect(req.encode().pushBase64 == "RlBEMgQSNFZ4q81AAIAAAAAAAAACAAABi8_laHsByv66vgAAQACAAAAAAAAACQAAAYvP5Wh7")
+        #expect(req.matches(row, inbound: true) && !req.matches(row, inbound: false))
+        #expect(req.matches(joined, inbound: false))
+
+        // FPD3: Encrypted Drive snapshot pointer for roster & profile
         let jon = CKRecord.ID(recordName: "jon")
         let alias = CKRecord(recordType: .userAlias)
         alias[UserAliasKey.name] = "Jon C."
@@ -658,9 +671,172 @@ struct ProximityPairingTests {
         let people = [GroupMemberGrid.Portrait(name: "Joe")] + cloud.map { $0.portrait(aliases: [jon: alias, other: blank]) }
         #expect(people.map(\.name) == ["Joe", "Jon C.", "Prasanth", "Ellins"])
         let body = try #require(PhoneRoster.encode(people, showMembers: true))
-        let response = MediaFrame(type: MediaFrame.roster, group: group, generation: now, toOwner: false,
-                                  id: MediaFrame.profileID, sent: now, size: body.count)
-        #expect(response.encode(body).pushBase64 == "BxI0VnirzUAAgAAAAAAAAAIAAAGLz-VoewBGUFAxAAAAAAAAAAAAAAAAAAABi8_laHsAAAAmAAAAAAEABANKb2UAAAZKb24gQy4AAAhQcmFzYW50aAAABkVsbGlucwAA")
+        #expect(body.count == 38)
+        let snap = PeerDriveSnapshot(
+            kind: PeerDriveSnapshot.rosterKind,
+            group: group,
+            generation: now,
+            toOwner: false,
+            id: tid,
+            sent: now,
+            size: body.count,
+            contentKey: key,
+            fileID: "snapFile_99"
+        )
+        #expect(try snap.encode().pushBase64 == "RlBEMwcSNFZ4q81AAIAAAAAAAAACAAABi8_laHsAyv66vgAAQACAAAAAAAAACQAAAYvP5Wh7AAAAJgABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fC3NuYXBGaWxlXzk5")
+        #expect(snap.blobAAD.pushBase64 == "Rmxhc2hwYXBlci9kcml2ZS1tZXRhL3YxABI0VnirzUAAgAAAAAAAAAIHyv66vgAAQACAAAAAAAAACQAAACY")
+        #expect(try PeerDriveSnapshot.decode(snap.encode(), now: now) == snap)
+        #expect(snap.matches(joined, inbound: true) && !snap.matches(row, inbound: true))
+        let invalidRosterToOwner = PeerDriveSnapshot(
+            kind: PeerDriveSnapshot.rosterKind, group: group, generation: now, toOwner: true,
+            id: tid, sent: now, size: body.count, contentKey: key, fileID: "snapFile_99"
+        )
+        #expect(throws: PushError.self) { try invalidRosterToOwner.encode() }
+        #expect(PhoneProfile(payload: Data([110]), sent: now) == nil)
+        #expect(PhoneProfile(payload: Data([1, 0xff]), sent: now) == nil)
+        #expect(PhoneProfile(name: "Flashpaper User", jpeg: Data([1, 2, 3])).jpeg == nil)
+    }
+
+    @Test("Google Drive OAuth PKCE, email/fileID validation, and multipart body formatting")
+    func googleDriveAuthorizationValidation() throws {
+        let auth = GoogleDriveAuthorization(
+            clientID: "123.apps.googleusercontent.com",
+            reversedClientID: "com.googleusercontent.apps.123",
+            state: "fixed-state",
+            verifier: "fixed-verifier-value"
+        )
+        #expect(auth.redirectURI == "com.googleusercontent.apps.123:/oauth2redirect/google")
+        let query = try #require(URLComponents(url: auth.url, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(query.first { $0.name == "scope" }?.value == "openid email https://www.googleapis.com/auth/drive.file")
+        #expect(query.first { $0.name == "code_challenge_method" }?.value == "S256")
+        #expect(query.first { $0.name == "access_type" }?.value == "offline")
+        let callback = try #require(URL(string: "com.googleusercontent.apps.123:/oauth2redirect/google?state=fixed-state&code=abc123"))
+        #expect(try auth.code(from: callback) == "abc123")
+        let wrongState = try #require(URL(string: "com.googleusercontent.apps.123:/oauth2redirect/google?state=wrong&code=abc123"))
+        #expect(throws: GoogleDriveError.self) { try auth.code(from: wrongState) }
+        #expect(GoogleDriveAuthorization.normalizedEmail("  User@Gmail.com \n") == "user@gmail.com")
+        #expect(GoogleDriveAuthorization.normalizedEmail("bad email@gmail.com") == nil)
+        #expect(GoogleDriveAuthorization.isValidFileID("1AbC_dEf-0123456789"))
+        #expect(!GoogleDriveAuthorization.isValidFileID("../etc/passwd"))
+        #expect(!GoogleDriveAuthorization.isValidFileID(""))
+        let body = GoogleDriveAuthorization.multipartBody(
+            metadataJSON: Data("{\"name\":\"x\"}".utf8),
+            binary: Data([0xde, 0xad, 0xbe, 0xef]),
+            boundary: "b1"
+        )
+        let prefix = try #require(String(data: body.prefix(70), encoding: .utf8))
+        #expect(prefix.hasPrefix("--b1\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"x\"}"))
+    }
+
+    @MainActor @Test("Drive profile and roster snapshots round-trip encrypted payloads and stay scoped to the exact membership")
+    func iPhoneMemberPhotos() async throws {
+        let now = PeerDriveMedia.nowMS
+        let group = UUID()
+        let owner = PhoneMembership(group: group, title: "Friends", peer: Data(0..<32), owned: true,
+                                    generation: now, state: .member, viaLink: true)
+        let joined = PhoneMembership(group: group, title: "Friends", peer: Data(32..<64), owned: false,
+                                     generation: now, state: .member, viaLink: true)
+        let refresh = try PeerDriveAck.decode(PeerDriveAck(
+            kind: .rosterRequest, group: group, generation: now, toOwner: true, id: UUID(), sent: now
+        ).encode(), now: now)
+        #expect(refresh.kind == .rosterRequest && refresh.matches(owner, inbound: true))
+        let url = URL.randomURL
+        defer { try? FileManager.default.removeItem(at: url) }
+        try #require(makeSolidImage(size: CGSize(width: 150, height: 100), color: .blue).pngData()).write(to: url)
+        var people = [GroupMemberGrid.Portrait]()
+        for (sender, recipient, name) in [(owner, joined, "Owner 🌞"), (joined, owner, "Élodie")] {
+            let alias = CKRecord(recordType: .userAlias)
+            alias[UserAliasKey.name] = name
+            alias[UserAliasKey.avatar] = CKAsset(fileURL: url)
+            let payload = await PhoneRoster.profilePayload(alias)
+            let snapID = UUID()
+            let sealed = try PeerDriveSnapshot.seal(plaintext: payload, group: group, kind: PeerDriveSnapshot.profileKind, id: snapID)
+            let pointer = PeerDriveSnapshot(
+                kind: PeerDriveSnapshot.profileKind, group: group, generation: now, toOwner: !sender.owned,
+                id: snapID, sent: now, size: payload.count, contentKey: sealed.key, fileID: "profile_file_1"
+            )
+            let decodedPointer = try PeerDriveSnapshot.decode(pointer.encode(), now: now)
+            #expect(decodedPointer.matches(recipient, inbound: true))
+            #expect(!decodedPointer.matches(sender, inbound: true))
+            let plain = try decodedPointer.open(ciphertext: sealed.ciphertext)
+            let received = try #require(PhoneProfile(payload: plain, sent: decodedPointer.sent))
+            #expect(received.name == name)
+            #expect(received.portrait.photo?.size == CGSize(width: 96, height: 96))
+            people.append(received.portrait)
+        }
+        let body = try #require(PhoneRoster.encode(people, showMembers: true))
+        let rosterID = UUID()
+        let sealedRoster = try PeerDriveSnapshot.seal(plaintext: body, group: group, kind: PeerDriveSnapshot.rosterKind, id: rosterID)
+        let rosterPointer = PeerDriveSnapshot(
+            kind: PeerDriveSnapshot.rosterKind, group: group, generation: now, toOwner: false,
+            id: rosterID, sent: now, size: body.count, contentKey: sealedRoster.key, fileID: "roster_file_1"
+        )
+        let decodedRosterPointer = try PeerDriveSnapshot.decode(rosterPointer.encode(), now: now)
+        #expect(decodedRosterPointer.matches(joined, inbound: true) && !decodedRosterPointer.matches(owner, inbound: true))
+        let plainRoster = try decodedRosterPointer.open(ciphertext: sealedRoster.ciphertext)
+        let decoded = await PhoneRoster.decode(plainRoster, sent: decodedRosterPointer.sent)
+        let roster = try #require(decoded)
+        #expect(roster.showMembers && roster.people.map(\.name) == ["Owner 🌞", "Élodie"])
+        #expect(roster.people.allSatisfy { $0.portrait.photo != nil })
+        var tamperedCiphertext = sealedRoster.ciphertext
+        tamperedCiphertext[0] ^= 1
+        #expect(throws: (any Error).self) { try decodedRosterPointer.open(ciphertext: tamperedCiphertext) }
+        for bad in [body.dropLast(), body + Data([0]), Data([2, 0, 1, 0, 0, 0]), Data([0, 0, 0]),
+                    Data([1, 0, 1, 1, 0xff, 0, 0]), Data([1, 0, 1, 0, 0x80, 1])] {
+            #expect(PhoneRoster(payload: bad, sent: now) == nil)
+        }
+        let directory = URL.randomURL
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = PhoneProfileCache(directory: directory)
+        let local = owner.peer
+        #expect(!cache.update(roster, row: owner, local: local))
+        #expect(cache.update(roster, row: joined, local: local))
+        #expect(cache.roster(joined, local: local) == roster)
+        let rejoined = PhoneMembership(group: group, title: "Friends", peer: joined.peer, owned: false,
+                                       generation: now + 1, state: .member)
+        #expect(!decodedRosterPointer.matches(rejoined, inbound: true))
+        #expect(cache.roster(rejoined, local: local) == nil)
+        let rotated = Data(64..<96)
+        #expect(cache.roster(joined, local: rotated) == nil)
+        cache.migrate(joined, local: local, to: joined, newLocal: rotated)
+        #expect(cache.roster(joined, local: local) == nil)
+        #expect(cache.roster(joined, local: rotated) == roster)
+        let changed = try #require(PhoneRoster.encode([people[0]], showMembers: false))
+        let update = try #require(PhoneRoster(payload: changed, sent: now + 10))
+        #expect(cache.update(update, row: joined, local: rotated))
+        #expect(!cache.update(roster, row: joined, local: rotated))
+        #expect(cache.roster(joined, local: rotated) == update)
+        cache.remove(joined, local: rotated)
+        #expect(cache.roster(joined, local: rotated) == nil)
+    }
+
+    @MainActor @Test("Only the current public profile can recover an expired CloudKit avatar")
+    func expiredProfileAsset() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let alias = CKRecord(recordType: .userAlias)
+        let creator = CKRecord.ID(recordName: "account")
+        alias[UserAliasKey.creator] = CKRecord.Reference(recordID: creator, action: .none)
+        alias[UserAliasKey.name] = "Jo"
+        let url = URL.randomURL
+        let image = try #require(makeSolidImage(size: CGSize(width: 80, height: 80), color: .purple).pngData())
+        try image.write(to: url)
+        alias[UserAliasKey.avatar] = CKAsset(fileURL: url)
+        defaults.set(creator.recordName, forKey: Constant.currentUserRecordName)
+        defaults.set(try CKRecord.archive(record: alias), forKey: Constant.userAccount)
+        defaults.set(image, forKey: Constant.currentUserAvatar)
+        try FileManager.default.removeItem(at: url)
+        #expect(PhoneRoster.publishedPortrait(alias, defaults: defaults).photo != nil)
+        defaults.set("another", forKey: Constant.currentUserRecordName)
+        #expect(PhoneRoster.publishedPortrait(alias, defaults: defaults).photo == nil)
+        defaults.set(creator.recordName, forKey: Constant.currentUserRecordName)
+        defaults.set(try CKRecord.archive(record: CKRecord(recordType: .userAlias)), forKey: Constant.userAccount)
+        #expect(PhoneRoster.publishedPortrait(alias, defaults: defaults).photo == nil)
+        let zone = CKRecordZone.ID(zoneName: "shared", ownerName: creator.recordName)
+        #expect(GroupMemberGrid.participantID(nil, isOwner: true, zone: zone) == creator)
+        #expect(GroupMemberGrid.participantID(nil, isOwner: false, zone: zone) == nil)
+        #expect(GroupMemberGrid.participantID(nil, isOwner: true, zone: .default) == nil)
     }
 
     @MainActor @Test("Phone names and photos survive reopening and stay scoped to the exact membership")
@@ -701,37 +877,70 @@ struct ProximityPairingTests {
         #expect(cache.read(doodle, local: local) == nil)
     }
 
-    @Test("Apple and Android decrypt identical media chunks and reject expired, malformed and tampered frames")
+    @Test("Apple and Android share Drive media pointers, AAD-bound ciphertext, and reject expired or tampered payloads")
     func mediaWireFormat() throws {
         let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
         let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
-        let channel = try PeerChannel(local: b, peer: a.publicKey.rawRepresentation)
-        var box = try #require(Data(pushBase64: "AQIDBAUGBwgJCgsMWtRjSsh9d-jWRCUqVkcP5LNz1XGYJc0h92NmXlzLh_VnI1ME4XnQB3OvPwXEmgnACEdV_-Ij87Lb_AM6i-7P-xtPCcOiamt10ak1JZg"))
-        let bytes = try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: box), using: channel.mediaReceive)
+        let senderChannel = try PeerChannel(local: a, peer: b.publicKey.rawRepresentation)
+        let receiverChannel = try PeerChannel(local: b, peer: a.publicKey.rawRepresentation)
         let now: Int64 = 1700000000123
-        let f = try MediaFrame.decode(bytes, now: now)
-        #expect(f.type == 3 && f.size == 3 && f.toOwner)
-        #expect(f.group.uuidString.lowercased() == "12345678-abcd-4000-8000-000000000002")
-        #expect(f.encode(Data([1, 2, 3])) == bytes)
-        #expect(try MediaFrame.decode(f.ack.encode(), now: now) == f.ack)
-        var row = PhoneMembership(group: f.group, title: "Media", peer: a.publicKey.rawRepresentation,
+        let group = try #require(UUID(uuidString: "12345678-abcd-4000-8000-000000000002"))
+        let tid = try #require(UUID(uuidString: "cafebabe-0000-4000-8000-000000000009"))
+        let key = Data(0..<32)
+
+        let pointer = PeerDriveMedia(
+            type: 3, group: group, generation: now, toOwner: true, id: tid,
+            sent: now, size: 3, contentKey: key, fileID: "1AbC_dEf-0123456789", senderName: "Doodle"
+        )
+        let wire = try pointer.encode()
+        #expect(wire.pushBase64 == "RlBEMQMSNFZ4q81AAIAAAAAAAAACAAABi8_laHsByv66vgAAQACAAAAAAAAACQAAAYvP5Wh7AAAAAwABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fEzFBYkNfZEVmLTAxMjM0NTY3ODkGRG9vZGxl")
+        #expect(pointer.blobAAD.pushBase64 == "Rmxhc2hwYXBlci9kcml2ZS1tZWRpYS92MQASNFZ4q81AAIAAAAAAAAACA8r-ur4AAEAAgAAAAAAAAAkAAAAD")
+
+        // Fits cleanly inside the 512-char encrypted PeerChannel push box (even with max 128B fileID + 64B sender)
+        let sealedBox = try senderChannel.sealBytes(wire)
+        let decoded = try PeerDriveMedia.decode(try receiverChannel.decrypt(sealedBox), now: now)
+        #expect(decoded == pointer)
+        let maxPointer = PeerDriveMedia(
+            type: 3, group: group, generation: now, toOwner: false, id: tid, sent: now, size: 1024,
+            contentKey: key, fileID: String(repeating: "a", count: 128), senderName: String(repeating: "z", count: 64)
+        )
+        let maxBox = try senderChannel.sealBytes(try maxPointer.encode())
+        #expect(maxBox.count <= 512)
+        #expect(try PeerDriveMedia.decode(try receiverChannel.decrypt(maxBox), now: now) == maxPointer)
+
+        // One Drive upload serves multiple members with different join generations (generation excluded from blob AAD)
+        let plain = Data([1, 2, 3])
+        let sealed = try PeerDriveMedia.seal(plaintext: plain, group: group, type: 3, id: tid)
+        let memberA = PeerDriveMedia(type: 3, group: group, generation: now, toOwner: false, id: tid, sent: now,
+                                     size: plain.count, contentKey: sealed.key, fileID: "drive1", senderName: "Joe")
+        let memberB = PeerDriveMedia(type: 3, group: group, generation: now - 5000, toOwner: false, id: tid, sent: now,
+                                     size: plain.count, contentKey: sealed.key, fileID: "drive1", senderName: "Joe")
+        #expect(try memberA.open(ciphertext: sealed.ciphertext) == plain)
+        #expect(try memberB.open(ciphertext: sealed.ciphertext) == plain)
+        // Tampered ciphertext or mismatched group/type/id fails Poly1305 AAD check
+        var badCiphertext = sealed.ciphertext
+        badCiphertext[10] ^= 1
+        #expect(throws: (any Error).self) { try memberA.open(ciphertext: badCiphertext) }
+        let wrongGroup = PeerDriveMedia(type: 3, group: UUID(), generation: now, toOwner: false, id: tid, sent: now,
+                                        size: plain.count, contentKey: sealed.key, fileID: "drive1", senderName: "Joe")
+        #expect(throws: (any Error).self) { try wrongGroup.open(ciphertext: sealed.ciphertext) }
+
+        var row = PhoneMembership(group: decoded.group, title: "Media", peer: a.publicKey.rawRepresentation,
                                   owned: true, generation: now, state: .member)
-        #expect(f.matches(row, inbound: true))
-        #expect(!f.matches(row, inbound: false))
-        let other = PhoneMembership(group: f.group, title: "Media", peer: Data(64..<96),
+        #expect(decoded.matches(row, inbound: true))
+        #expect(!decoded.matches(row, inbound: false))
+        let other = PhoneMembership(group: decoded.group, title: "Media", peer: Data(64..<96),
                                     owned: true, generation: now - 1, state: .member)
-        let newer = PhoneMembership(group: f.group, title: "Media", peer: Data(96..<128),
+        let newer = PhoneMembership(group: decoded.group, title: "Media", peer: Data(96..<128),
                                     owned: true, generation: now + 1, state: .member)
         let wrong = PhoneMembership(group: UUID(), title: "Media", peer: Data(128..<160),
                                     owned: true, generation: now, state: .member)
-        #expect(f.forwardingTargets(from: row, members: [other, newer, row, wrong]) == [other])
+        #expect(decoded.forwardingTargets(from: row, members: [other, newer, row, wrong]) == [other])
         row.state = .closed
-        #expect(f.forwardingTargets(from: row, members: [other]).isEmpty)
-        #expect(!f.matches(row, inbound: true))
-        #expect(throws: (any Error).self) { try MediaFrame.decode(bytes.dropLast(), now: now) }
-        #expect(throws: (any Error).self) { try MediaFrame.decode(bytes, now: now + MediaFrame.day + 1) }
-        box[10] ^= 1
-        #expect(throws: (any Error).self) { try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: box), using: channel.mediaReceive) }
+        #expect(decoded.forwardingTargets(from: row, members: [other]).isEmpty)
+        #expect(!decoded.matches(row, inbound: true))
+        #expect(throws: (any Error).self) { try PeerDriveMedia.decode(wire.dropLast(), now: now) }
+        #expect(throws: (any Error).self) { try PeerDriveMedia.decode(wire, now: now + PeerDriveMedia.dayMS + 1) }
     }
 
     @Test("Incoming media notices use the confirmed group and original sender")
@@ -765,7 +974,7 @@ struct ProximityPairingTests {
         #expect(try GroupSignal.decode(signal.encode(), now: now / 1000) == signal)
     }
 
-    @Test("Paired group frames match Android, including Unicode names and the relay size limit")
+    @Test("Paired group frames match Android, including Unicode names and the push box size limit")
     func groupWireFormat() throws {
         let id = try #require(UUID(uuidString: "12345678-abcd-4000-8000-000000000002"))
         let notice = try #require(UUID(uuidString: "cafebabe-0000-4000-8000-000000000001"))

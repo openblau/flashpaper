@@ -63,23 +63,18 @@ service firebase.storage {
     }
 
     // -------------------------------------------------------------------------
-    // Group Icon / Share Thumbnail Assets (owner writes, group members read)
+    // Legacy Group Icon / Share Thumbnail Assets (icons live in user's Drive appDataFolder)
+    // Writes disabled; owner may still delete legacy blobs during cleanup.
     // -------------------------------------------------------------------------
     match /groups/{groupId}/icon.png {
       allow read: if isGroupOwner(groupId) || isAcceptedMember(groupId);
-      allow write: if isGroupOwner(groupId)
-        && request.resource != null
-        && request.resource.size <= 512 * 1024
-        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+      allow create, update: if false;
       allow delete: if isGroupOwner(groupId);
     }
 
     match /groups/{groupId}/icon/{fileName} {
       allow read: if isGroupOwner(groupId) || isAcceptedMember(groupId);
-      allow write: if isGroupOwner(groupId)
-        && request.resource != null
-        && request.resource.size <= 512 * 1024
-        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+      allow create, update: if false;
       allow delete: if isGroupOwner(groupId);
     }
 
@@ -120,7 +115,7 @@ service firebase.storage {
     }
 
     // -------------------------------------------------------------------------
-    // Legacy Encrypted Message Ciphertexts (new uploads use Drive or live relay)
+    // Legacy Encrypted Message Ciphertexts (new uploads use user's own Google Drive)
     // -------------------------------------------------------------------------
     match /groups/public/messages/{messageId}/{assetName} {
       allow read: if isPublicMessageParty(messageId);
@@ -144,7 +139,7 @@ service firebase.storage {
     }
 
     // -------------------------------------------------------------------------
-    // Legacy VideoEnvelope Ciphertexts (new uploads use Drive or live relay)
+    // Legacy VideoEnvelope Ciphertexts (new uploads use user's own Google Drive)
     // -------------------------------------------------------------------------
     match /groups/{groupId}/videoEnvelopes/{envelopeFile} {
       allow read: if isGroupOwner(groupId) || isAcceptedMember(groupId);

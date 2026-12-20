@@ -138,8 +138,3 @@ apple/Flashpaper/SupportingFiles/GoogleService-Info.plist
 *.mobileprovision
 play-service-account*.json
 *-firebase-adminsdk-*.json
-
-relay/node_modules/
-relay/.cloudflare/
-relay/.env*
-relay/dist/

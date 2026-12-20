@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { digest, MAX_PUSHES_PER_MINUTE, parseBody, parseRedeem, peerMessage, redeemTicket, streamSession, transition } from "../dist/peer.js";
+import { digest, MAX_PUSHES_PER_MINUTE, parseBody, peerMessage, transition } from "../dist/peer.js";
 
 const route = digest("recipient");
 const owner = digest("private");
@@ -12,8 +12,13 @@ const now = 180000;
 test("requests accept only bounded routing fields and ciphertext", () => {
   assert.deepEqual(parseBody(registration), registration);
   assert.deepEqual(parseBody(notify), notify);
+  const maxDriveBox = { action: "notify", route, box: "a".repeat(512) };
+  assert.deepEqual(parseBody(maxDriveBox), maxDriveBox);
+  assert.ok(Buffer.byteLength(JSON.stringify(peerMessage(maxDriveBox, token, now))) < 4096);
   for (const bad of [null, {}, { ...notify, token }, { ...notify, route: "x" },
-    { ...notify, box: "a".repeat(257) }, { ...notify, title: "hello" },
+    { ...notify, box: "a".repeat(513) }, { ...notify, title: "hello" },
+    { action: "stream", route, peer: digest("other"), owner },
+    { action: "redeem", ticket: digest("ticket") },
     { ...registration, owner: route }, { ...registration, token: "short" }]) {
     assert.throws(() => parseBody(bad), { status: 400 });
   }
@@ -76,7 +81,7 @@ test("group updates use the same private route, validation and quota with a fixe
   const group = { ...notify, action: "group" };
   assert.deepEqual(parseBody(group), group);
   assert.throws(() => parseBody({ ...group, title: "Custom" }), { status: 400 });
-  assert.throws(() => parseBody({ ...group, box: "a".repeat(257) }), { status: 400 });
+  assert.throws(() => parseBody({ ...group, box: "a".repeat(513) }), { status: 400 });
   const record = transition(registration, undefined, now);
   assert.deepEqual(transition(group, record, now), transition(notify, record, now));
   assert.throws(() => transition(group, undefined, now), { status: 404 });
@@ -88,33 +93,4 @@ test("group updates use the same private route, validation and quota with a fixe
   assert.equal(m.notification, undefined);
   assert.deepEqual(m.data, peerMessage(notify, token, now).data);
   assert.ok(Buffer.byteLength(JSON.stringify(m)) < 4096);
-});
-
-test("live pairing requires two active routes and proof of each side's own registration", () => {
-  const peer = digest("other peer");
-  const other = digest("other credential");
-  const a = transition(registration, undefined, now);
-  const b = transition({ ...registration, route: peer, owner: other }, undefined, now);
-  const input = { action: "stream", route, peer, owner };
-  const left = streamSession(input, a, b, now);
-  const right = streamSession({ action: "stream", route: peer, peer: route, owner: other }, b, a, now);
-  assert.equal(left.room, right.room);
-  assert.notEqual(left.side, right.side);
-  assert.throws(() => streamSession(input, b, a, now), { status: 403 });
-  assert.throws(() => streamSession(input, a, undefined, now), { status: 403 });
-  assert.throws(() => streamSession(input, a, b, b.expiresAt.getTime()), { status: 403 });
-  assert.throws(() => streamSession({ ...input, peer: route }, a, b, now), { status: 400 });
-});
-
-test("stream ticket redemption enforces format, expiry, and room validity", () => {
-  const ticket = digest("ticket-secret");
-  assert.equal(parseRedeem({ action: "redeem", ticket }), ticket);
-  for (const bad of [null, {}, { action: "redeem", ticket: "short" }, { action: "redeem", ticket, extra: 1 }]) {
-    assert.throws(() => parseRedeem(bad), { status: 400 });
-  }
-  const room = digest("room");
-  assert.deepEqual(redeemTicket({ room, side: "a", expiresAt: new Date(now + 1000) }, now), { room, side: "a" });
-  assert.throws(() => redeemTicket(undefined, now), { status: 403 });
-  assert.throws(() => redeemTicket({ room, side: "a", expiresAt: new Date(now) }, now), { status: 403 });
-  assert.throws(() => redeemTicket({ room: "bad", side: "a", expiresAt: new Date(now + 1000) }, now), { status: 403 });
 });

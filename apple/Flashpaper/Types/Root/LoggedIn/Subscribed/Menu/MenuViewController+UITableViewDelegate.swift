@@ -47,6 +47,8 @@ extension MenuViewController: UITableViewDelegate {
             presentFlushMessagesSheet(sourceView: tableView.cellForRow(at: indexPath))
         case IndexPath(row: 1, section: 4):
             presentAutoFlushPolicySheet(sourceView: tableView.cellForRow(at: indexPath))
+        case Self.googleDrivePath:
+            presentGoogleDriveAction(sourceView: tableView.cellForRow(at: indexPath))
         case IndexPath(row: 0, section: 5):
             let alert = ResetKeysAlertFactory.makeAlert()
             present(alert, animated: true)

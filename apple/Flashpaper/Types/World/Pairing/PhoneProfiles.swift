@@ -5,25 +5,6 @@ import CryptoKit
 import ImageIO
 import UIKit
 
-// FPP1 is an unmatched ACK on older clients. Only a peer that replies with a
-// profile can receive a roster. Neither packet is staged, forwarded or notified.
-nonisolated extension MediaFrame {
-    static let profileID = UUID(uuidString: "46505031-0000-0000-0000-000000000000")!
-    static let profile: UInt8 = 6
-    static let roster: UInt8 = 7
-
-    static func profileRequest(for row: PhoneMembership, now: Int64 = now) -> Self {
-        Self(type: 5, group: row.group, generation: row.generation, toOwner: !row.owned,
-             id: profileID, sent: now, size: 1)
-    }
-
-    // A second reserved ACK lets an already subscribed member refresh a stale
-    // list without reconnecting or interrupting a transfer. Older owners ignore it.
-    var isRosterRequest: Bool {
-        type == 5 && id == Self.profileID && size == 2 && offset == 0 && toOwner
-    }
-}
-
 nonisolated struct PhoneProfile: Codable, Equatable, Sendable {
     let name: String?
     let jpeg: Data?
@@ -100,15 +81,59 @@ struct PhoneProfileCache {
         } catch { return false }
     }
 
+    func roster(_ row: PhoneMembership, local: Data) -> PhoneRoster? {
+        guard !row.owned, row.state == .member,
+              let data = try? Data(contentsOf: url(row, local: local).appendingPathExtension("roster")) else { return nil }
+        return try? PropertyListDecoder().decode(PhoneRoster.self, from: data)
+    }
+
+    func update(_ next: PhoneRoster, row: PhoneMembership, local: Data) -> Bool {
+        guard !row.owned, row.state == .member else { return false }
+        let old = roster(row, local: local)
+        guard next.sent > (old?.sent ?? 0) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try PropertyListEncoder().encode(next).write(to: url(row, local: local).appendingPathExtension("roster"),
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return next.showMembers != old?.showMembers || next.people != old?.people
+        } catch { return false }
+    }
+
+    func migrate(_ row: PhoneMembership, local: Data, to updated: PhoneMembership, newLocal: Data) {
+        guard url(row, local: local) != url(updated, local: newLocal) else { return }
+        if let profile = read(row, local: local) {
+            _ = update(profile, row: updated, local: newLocal)
+        }
+        if let snapshot = roster(row, local: local) {
+            _ = update(snapshot, row: updated, local: newLocal)
+        }
+        remove(row, local: local)
+    }
+
     func remove(_ row: PhoneMembership, local: Data) {
         try? FileManager.default.removeItem(at: url(row, local: local))
+        try? FileManager.default.removeItem(at: url(row, local: local).appendingPathExtension("roster"))
     }
 }
 
 extension PeerPush {
     func profile(for row: PhoneMembership) -> PhoneProfile? {
         guard let local = localKey(for: row.peer)?.publicKey.rawRepresentation else { return nil }
-        return profiles.read(row, local: local)
+        let direct = profiles.read(row, local: local)
+        guard !row.owned, direct?.jpeg == nil || direct?.name == nil,
+              let owner = profiles.roster(row, local: local)?.people.first else { return direct }
+        return PhoneProfile(name: direct?.name ?? owner.name, jpeg: direct?.jpeg ?? owner.jpeg)
+    }
+
+    func roster(for row: PhoneMembership) -> PhoneRoster? {
+        guard let local = localKey(for: row.peer)?.publicKey.rawRepresentation else { return nil }
+        return profiles.roster(row, local: local)
+    }
+
+    func remember(_ roster: PhoneRoster, for row: PhoneMembership, local: Data) {
+        guard local == localKey(for: row.peer)?.publicKey.rawRepresentation, memberships().contains(row),
+              profiles.update(roster, row: row, local: local) else { return }
+        groupChanges.send()
     }
 
     func remember(_ profile: PhoneProfile, for row: PhoneMembership, local: Data) {
@@ -118,10 +143,10 @@ extension PeerPush {
     }
 
     func phonePortraits(for group: CKRecord, excluding recipient: Data? = nil) -> [GroupMemberGrid.Portrait] {
-        guard group.isOwnedByCurrentUser, let local = identity()?.publicKey.rawRepresentation else { return [] }
+        guard group.isOwnedByCurrentUser else { return [] }
         let rows = GroupMemberGrid.phoneMembers(in: memberships(), group: group.recordID.recordName, excluding: recipient)
         return rows.map { row in
-            let profile = profiles.read(row, local: local)
+            let profile = self.profile(for: row)
             // Local nicknames belong to this viewer only.
             let name = recipient == nil ? customLabel(row.peer) ?? profile?.name : profile?.name
             return .init(name: name, photo: profile?.portrait.photo)
@@ -129,8 +154,61 @@ extension PeerPush {
     }
 }
 
-nonisolated enum PhoneRoster {
+nonisolated struct PhoneRoster: Codable, Sendable, Equatable {
+    static let maxPayloadBytes = 131_072
     typealias Portrait = GroupMemberGrid.Portrait
+    let showMembers: Bool
+    let people: [PhoneProfile]
+    let sent: Int64
+
+    @concurrent static func decode(_ payload: Data, sent: Int64) async -> Self? {
+        Self(payload: payload, sent: sent)
+    }
+
+    init?(payload: Data, sent: Int64) {
+        guard payload.count <= Self.maxPayloadBytes else { return nil }
+        var bytes = payload[...]
+        guard let flag = bytes.popFirst(), flag <= 1,
+              let high = bytes.popFirst(), let low = bytes.popFirst() else { return nil }
+        let count = Int(high) << 8 | Int(low)
+        guard (1...1024).contains(count) else { return nil }
+        var people = [PhoneProfile]()
+        for _ in 0..<count {
+            guard !Task.isCancelled, let length = bytes.popFirst().map(Int.init),
+                  length <= 109, length <= bytes.count,
+                  let name = String(data: bytes.prefix(length), encoding: .utf8) else { return nil }
+            bytes.removeFirst(length)
+            guard let upper = bytes.popFirst(), let lower = bytes.popFirst() else { return nil }
+            let size = Int(upper) << 8 | Int(lower)
+            guard size <= 32_768, size <= bytes.count else { return nil }
+            people.append(PhoneProfile(name: name, jpeg: bytes.prefix(size)))
+            bytes.removeFirst(size)
+        }
+        guard bytes.isEmpty else { return nil }
+        self.showMembers = flag == 1
+        self.people = people
+        self.sent = sent
+    }
+
+    // CloudKit's temporary asset URL can disappear after saving or restoring the alias.
+    // Only use the local copy for the same public profile and signed-in account.
+    static func publishedPortrait(_ alias: CKRecord, defaults: UserDefaults = .standard) -> Portrait {
+        let person = Portrait(alias: alias)
+        guard person.photo == nil, alias[UserAliasKey.avatar] is CKAsset,
+              let creator = alias[UserAliasKey.creator] as? CKRecord.Reference,
+              creator.recordID.recordName == defaults.string(forKey: Constant.currentUserRecordName),
+              let data = defaults.data(forKey: Constant.userAccount),
+              let cached = try? CKRecord.unarchive(data: data), cached.recordID == alias.recordID,
+              (cached[UserAliasKey.creator] as? CKRecord.Reference)?.recordID == creator.recordID,
+              let avatar = defaults.data(forKey: Constant.currentUserAvatar) else { return person }
+        return Portrait(name: person.name, photo: UIImage(data: avatar))
+    }
+
+    @concurrent static func profilePayload(_ alias: CKRecord) async -> Data {
+        let person = publishedPortrait(alias)
+        let name = Data(FlashPreview(sender: person.name, type: 1).sender.utf8)
+        return Data([UInt8(name.count)]) + name + thumbnail(person.photo)
+    }
 
     // The first portrait is the owner. Only share display fields, never record
     // IDs, peer keys, contact labels, asset URLs, or the recipient's own row.
@@ -144,12 +222,27 @@ nonisolated enum PhoneRoster {
               !Task.isCancelled else { return nil }
         // Another phone's profile may have arrived during the CloudKit lookup.
         let phones = PeerPush.shared.phonePortraits(for: group, excluding: row.peer)
-        return await encode(group: group, people: [Portrait(alias: owner)] + cloud + phones)
+        return await encode(group: group, owner: owner, people: cloud + phones)
     }
 
-    @concurrent private static func encode(group: CKRecord, people: [Portrait]) async -> Data? {
+    @concurrent private static func encode(group: CKRecord, owner: CKRecord, people: [Portrait]) async -> Data? {
         let icon = (group[GroupKey.avatar] as? CKAsset)?.fileURL.flatMap { try? Data(contentsOf: $0) }
-        return encode(people, showMembers: icon.flatMap { GroupIcon.read(from: $0) }?.mark == .members)
+        return encode([publishedPortrait(owner)] + people, showMembers: icon.flatMap { GroupIcon.read(from: $0) }?.mark == .members)
+    }
+
+    private static func thumbnail(_ image: UIImage?, budget: Int = 32_768) -> Data {
+        guard budget > 0, let image, image.size.width > 0, image.size.height > 0 else { return Data() }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let side: CGFloat = 96
+        let scale = side / min(image.size.width, image.size.height)
+        let width = image.size.width * scale, height = image.size.height * scale
+        let jpeg = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
+            .jpegData(withCompressionQuality: 0.72) { _ in
+                image.draw(in: CGRect(x: (side - width) / 2, y: (side - height) / 2, width: width, height: height))
+            }
+        return jpeg.count <= min(budget, 32_768) ? jpeg : Data()
     }
 
     // One bounded snapshot. Reserve space for every name before adding JPEGs.
@@ -157,25 +250,12 @@ nonisolated enum PhoneRoster {
         guard (1...1024).contains(people.count) else { return nil }
         var data = Data([showMembers ? 1 : 0, UInt8(people.count >> 8), UInt8(truncatingIfNeeded: people.count)])
         let names = people.map { Data(FlashPreview(sender: ProfileName.sender($0.name), type: 1).sender.utf8) }
-        var remaining = MediaFrame.chunk - data.count - names.reduce(0) { $0 + 3 + $1.count }
+        var remaining = Self.maxPayloadBytes - data.count - names.reduce(0) { $0 + 3 + $1.count }
         for (person, name) in zip(people, names) {
             if Task.isCancelled { return nil }
             data.append(UInt8(name.count))
             data.append(name)
-            var photo = Data()
-            if remaining > 0, let image = person.photo, image.size.width > 0, image.size.height > 0 {
-                let format = UIGraphicsImageRendererFormat()
-                format.scale = 1
-                format.opaque = true
-                let side: CGFloat = 96
-                let scale = side / min(image.size.width, image.size.height)
-                let width = image.size.width * scale, height = image.size.height * scale
-                let jpeg = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
-                    .jpegData(withCompressionQuality: 0.72) { _ in
-                        image.draw(in: CGRect(x: (side - width) / 2, y: (side - height) / 2, width: width, height: height))
-                    }
-                if jpeg.count <= min(remaining, 32_768) { photo = jpeg }
-            }
+            let photo = thumbnail(person.photo, budget: remaining)
             data.append(UInt8(photo.count >> 8))
             data.append(UInt8(truncatingIfNeeded: photo.count))
             data.append(photo)

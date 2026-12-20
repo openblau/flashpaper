@@ -60,7 +60,7 @@ extension MenuViewController: UITableViewDataSource {
             cell.configure(menuItem: MenuItem(
                 systemName: item.systemName,
                 titleText: count == 0 ? "Reset App Badge" : item.titleText,
-                subtitleText: count == 0 ? "Clear a stuck notification count" : "\(count) pending on this iPhone"
+                subtitleText: count == 0 ? "Clear a stuck notification count" : "Dismiss download alerts on this iPhone"
             ))
             cell.accessibilityTraits = .button
             return cell
@@ -104,6 +104,30 @@ extension MenuViewController: UITableViewDataSource {
             (cell as? MenuCellTableViewCell)?.configure(menuItem: dynamicItem)
             cell.accessoryView = nil
             cell.accessoryType = .disclosureIndicator
+            return cell
+        case Self.googleDrivePath:
+            let cell = tableView.dequeueReusableCell(withIdentifier: MenuCellTableViewCell.id, for: indexPath)
+            let baseItem = menuSections[indexPath.section].menuItems[indexPath.row]
+            let subtitle: String
+            if let email = GoogleDriveClient.shared.connectedEmail {
+                subtitle = "Connected · \(email)"
+            } else {
+                subtitle = "Not connected · For Android groups"
+            }
+            (cell as? MenuCellTableViewCell)?.configure(menuItem: MenuItem(
+                systemName: baseItem.systemName,
+                titleText: baseItem.titleText,
+                subtitleText: subtitle
+            ))
+            if isConnectingDrive {
+                let spinner = UIActivityIndicatorView(style: .medium)
+                spinner.startAnimating()
+                cell.accessoryView = spinner
+                cell.accessoryType = .none
+            } else {
+                cell.accessoryView = nil
+                cell.accessoryType = .disclosureIndicator
+            }
             return cell
         default:
             let cell = tableView.dequeueReusableCell(withIdentifier: MenuCellTableViewCell.id, for: indexPath)

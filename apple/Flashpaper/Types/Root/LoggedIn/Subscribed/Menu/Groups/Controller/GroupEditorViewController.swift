@@ -44,7 +44,9 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     private let previewName = UILabel()
     private let nameField = UITextField()
     private let inviteButton = UIButton()
-    var loadInviteURL: (CKRecord) async throws -> URL = { try await PeerPush.shared.createLink(for: $0) }
+    private let phoneLinkButton = UIButton()
+    var loadInviteURL: (CKRecord) async throws -> URL = { try await CKContainer.flashpaper.createOrReuseInvitationURL(for: $0) }
+    var loadCrossPlatformInviteURL: (CKRecord) async throws -> URL = { try await PeerPush.shared.createLink(for: $0) }
     private let emojiField = GroupEmojiField()
     private let emojiButton = UIButton()
     private let photoButton = UIButton()
@@ -163,17 +165,26 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
 
         if let group, group.recordType == .group, group.isOwnedByCurrentUser {
             var config = UIButton.Configuration.glass()
-            config.title = "Invite Link"
-            config.subtitle = "One person on iPhone or Android per link."
-            config.image = UIImage(systemName: "link.badge.plus")
+            config.title = "Invite iPhone (iCloud)"
+            config.subtitle = "Native iCloud sharing. No Google account needed."
+            config.image = UIImage(systemName: "person.icloud")
             config.imagePadding = 12
             config.cornerStyle = .large
             config.contentInsets = .init(top: 10, leading: 14, bottom: 10, trailing: 14)
             inviteButton.configuration = config
             inviteButton.accessibilityLabel = config.title
             inviteButton.accessibilityHint = config.subtitle
-            inviteButton.addAction(UIAction { [weak self] _ in self?.invite(to: group) }, for: .touchUpInside)
+            inviteButton.addAction(UIAction { [weak self] _ in self?.invite(to: group, crossPlatform: false) }, for: .touchUpInside)
             stack.addArrangedSubview(inviteButton)
+
+            config.title = "Invite Android"
+            config.subtitle = "One person per link. Uses your Google Drive."
+            config.image = UIImage(systemName: "link.badge.plus")
+            phoneLinkButton.configuration = config
+            phoneLinkButton.accessibilityLabel = config.title
+            phoneLinkButton.accessibilityHint = config.subtitle
+            phoneLinkButton.addAction(UIAction { [weak self] _ in self?.invite(to: group, crossPlatform: true) }, for: .touchUpInside)
+            stack.addArrangedSubview(phoneLinkButton)
         }
 
         emojiButton.accessibilityLabel = "Choose group emoji"
@@ -265,24 +276,38 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         saveButton.isEnabled = inviteButton.isEnabled && !name.isEmpty && (name != originalName || icon != originalIcon || changedPhoto)
     }
 
-    private func invite(to group: CKRecord) {
-        guard inviteButton.isEnabled else { return }
+    private func invite(to group: CKRecord, crossPlatform: Bool) {
+        guard inviteButton.isEnabled, phoneLinkButton.isEnabled else { return }
         view.endEditing(true)
         Haptics.play(.tap)
+        let source = crossPlatform ? phoneLinkButton : inviteButton
         inviteButton.isEnabled = false
-        inviteButton.configuration?.showsActivityIndicator = true
+        phoneLinkButton.isEnabled = false
+        source.configuration?.showsActivityIndicator = true
         updateName()
-        Task { [weak self, loadInviteURL] in
+        Task { [weak self, loadInviteURL, loadCrossPlatformInviteURL] in
             defer {
                 self?.inviteButton.isEnabled = true
-                self?.inviteButton.configuration?.showsActivityIndicator = false
+                self?.phoneLinkButton.isEnabled = true
+                source.configuration?.showsActivityIndicator = false
                 self?.updateName()
             }
             do {
-                let url = try await loadInviteURL(group)
+                let url = try await (crossPlatform ? loadCrossPlatformInviteURL(group) : loadInviteURL(group))
                 guard let self, canPresentGroupShare else { return }
-                let detail = "This link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person."
-                let options = UIAlertController(title: "Invite Link", message: detail, preferredStyle: .actionSheet)
+                let detail: String
+                if crossPlatform {
+                    detail = GoogleDriveClient.shared.isConnected
+                        ? "This link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person."
+                        : "This link works once on iPhone or Android and expires in 24 hours. Connect Google Drive in Menu → Cloud Storage to share media with Android."
+                } else {
+                    detail = "Anyone on iPhone with this link can join directly through your iCloud share."
+                }
+                let options = UIAlertController(
+                    title: crossPlatform ? "Android / Cross-Platform Link" : "iCloud Invite Link",
+                    message: detail,
+                    preferredStyle: .actionSheet
+                )
                 options.addAction(UIAlertAction(title: "Copy Link", style: .default) { _ in
                     UIPasteboard.general.setItems(
                         [[UTType.url.identifier: url, UTType.utf8PlainText.identifier: url.absoluteString]],
@@ -294,15 +319,17 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
                     guard let self else { return }
                     let invitation = GroupInvitation(group: (GroupInvitation.name(of: group), url))
                     let sheet = UIActivityViewController(activityItems: [invitation.message], applicationActivities: nil)
-                    sheet.popoverPresentationController?.sourceView = inviteButton
+                    sheet.popoverPresentationController?.sourceView = source
                     present(sheet, animated: true)
                 })
                 options.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
-                options.popoverPresentationController?.sourceView = inviteButton
+                options.popoverPresentationController?.sourceView = source
                 present(options, animated: true)
             } catch {
                 guard let self, canPresentGroupShare else { return }
-                showError("Couldn’t create the link. Check your connection and notification settings, then try again.")
+                showError(crossPlatform
+                          ? "Couldn’t create the link. Check your connection and notification settings, then try again."
+                          : error.localizedDescription)
             }
         }
     }

@@ -438,10 +438,18 @@ extension CKContainer {
     func sendMessages(_ batch: OutgoingMessageBatch) async -> SendUploadResult {
         if let payload = batch.phonePayload {
             do { try await PhoneMedia.shared.enqueue(payload) }
-            catch {
+            catch let error as PeerDriveError {
                 Current.outboxRecordsSubject.send(nil)
                 cleanUpAssetFiles(for: batch.records)
-                return .failed("Couldn’t queue media for this group. Check membership and device storage.")
+                return .failed(error.localizedDescription)
+            } catch let error as GoogleDriveError {
+                Current.outboxRecordsSubject.send(nil)
+                cleanUpAssetFiles(for: batch.records)
+                return .failed(error.localizedDescription)
+            } catch {
+                Current.outboxRecordsSubject.send(nil)
+                cleanUpAssetFiles(for: batch.records)
+                return .failed("Couldn’t upload media to your Google Drive. Check your Drive connection and try again.")
             }
         }
         let phoneCount = batch.phonePayload?.targets.count ?? 0
@@ -499,7 +507,7 @@ extension CKContainer {
     @discardableResult
     func fetchUnreadMessages(silent: Bool = false, triggeredByPush: Bool = false) async -> UIBackgroundFetchResult {
         await Self.inboxRefresh.request(triggeredByPush: triggeredByPush) {
-            if !silent { Current.inboxURLsSubject.send(.fetching) }
+            if !silent || triggeredByPush { Current.inboxURLsSubject.send(.fetching) }
             let result = await self.syncInbox()
             await self.loadInbox().value
             return result

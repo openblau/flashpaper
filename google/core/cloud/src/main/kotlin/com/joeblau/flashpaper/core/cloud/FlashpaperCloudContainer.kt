@@ -107,6 +107,7 @@ class FlashpaperCloudContainer(
         onNotificationsChanged = { uid, alertNewArrival ->
             messageRepositoryRef?.reconcileInboxNotifications(alertNewArrival = alertNewArrival, uid = uid)
         },
+        driveTransport = GoogleDrivePeerTransport { authRepository.driveAccess },
     ) {
         if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
             com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid

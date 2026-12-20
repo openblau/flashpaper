@@ -28,7 +28,7 @@ export function parseBody(input: unknown): RequestBody {
   const fields = Object.keys(input).length;
   if (!key(route)) throw new Rejected(400);
   if ((action === "notify" || action === "group" || action === "silent") && fields === 3 && typeof box === "string"
-      && /^[A-Za-z0-9_-]{64,256}$/.test(box) && Buffer.from(box, "base64url").toString("base64url") === box) {
+      && /^[A-Za-z0-9_-]{64,512}$/.test(box) && Buffer.from(box, "base64url").toString("base64url") === box) {
     return { action, route, box };
   }
   if (!key(owner) || owner === route) throw new Rejected(400);
@@ -37,36 +37,6 @@ export function parseBody(input: unknown): RequestBody {
     return { action, route, owner, token };
   }
   throw new Rejected(400);
-}
-
-export interface StreamTicket {
-  room: string;
-  side: "a" | "b";
-  expiresAt: Date;
-}
-
-export const STREAM_TICKET_TTL_MS = 60_000;
-
-export function streamSession(input: unknown, incoming: Route | undefined, outgoing: Route | undefined, now: number) {
-  const { action, route, owner, peer } = input as Record<string, unknown>;
-  if (action !== "stream" || Object.keys(input as object).length !== 4 ||
-      !key(route) || !key(peer) || peer === route || !key(owner)) throw new Rejected(400);
-  if (!incoming || !outgoing || incoming.expiresAt.getTime() <= now || outgoing.expiresAt.getTime() <= now ||
-      incoming.ownerHash !== digest(owner)) throw new Rejected(403);
-  return { room: digest("live/v1/" + [route, peer].sort().join("/")), side: (route < peer ? "a" : "b") as "a" | "b" };
-}
-
-export function parseRedeem(input: unknown): string {
-  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Rejected(400);
-  const { action, ticket } = input as Record<string, unknown>;
-  if (action !== "redeem" || Object.keys(input).length !== 2 || !key(ticket)) throw new Rejected(400);
-  return ticket;
-}
-
-export function redeemTicket(record: StreamTicket | undefined, now: number): { room: string; side: "a" | "b" } {
-  if (!record || record.expiresAt.getTime() <= now || !key(record.room) ||
-      (record.side !== "a" && record.side !== "b")) throw new Rejected(403);
-  return { room: record.room, side: record.side };
 }
 
 export interface Route {
