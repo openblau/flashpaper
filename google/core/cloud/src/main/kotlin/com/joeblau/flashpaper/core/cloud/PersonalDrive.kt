@@ -282,8 +282,10 @@ internal open class PersonalDrive(
         transferId: String,
         kind: String,
         nowMs: Long = System.currentTimeMillis(),
+        ownerEmail: String? = null,
     ): String {
         require(addresses.isNotEmpty() && addresses.all { it.isNotBlank() && '@' in it })
+        val normalizedOwner = normalizeDriveEmail(ownerEmail)
         val id = create(uid, buildJsonObject {
             put("name", "Flashpaper encrypted $kind")
             putJsonObject("appProperties") {
@@ -296,6 +298,9 @@ internal open class PersonalDrive(
         }, ciphertext)
         try {
             for (address in addresses) {
+                if (normalizedOwner != null && address.equals(normalizedOwner, ignoreCase = true)) {
+                    continue
+                }
                 val grant = buildJsonObject {
                     put("type", "user")
                     put("role", "reader")

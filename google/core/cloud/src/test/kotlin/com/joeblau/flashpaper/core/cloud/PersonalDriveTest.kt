@@ -168,4 +168,36 @@ class PersonalDriveTest {
         assertEquals(keys.updatedAtEpochMs, restored.updatedAtEpochMs)
         assertTrue(runCatching { PrivateKeyBackup.decode("owner", backup.copyOf(71)) }.isFailure)
     }
+
+    @Test fun deliverPeerSkipsSelfReaderGrantWhenOwnerMatchesRecipient() = withDrive { drive, server ->
+        server.enqueue(MockResponse().setBody("""{"id":"self-only"}"""))
+        val selfId = drive.deliverPeer(
+            uid = "owner",
+            addresses = setOf("same@example.com"),
+            ciphertext = byteArrayOf(1, 2, 3),
+            transferId = "t-self",
+            kind = "photo",
+            ownerEmail = "SAME@example.com",
+        )
+        assertEquals("self-only", selfId)
+        assertEquals(1, server.requestCount)
+        assertEquals("/upload/drive/v3/files", server.takeRequest().requestUrl!!.encodedPath)
+
+        server.enqueue(MockResponse().setBody("""{"id":"mixed-id"}"""))
+        server.enqueue(MockResponse().setBody("{}"))
+        val mixedId = drive.deliverPeer(
+            uid = "owner",
+            addresses = setOf("same@example.com", "friend@example.com"),
+            ciphertext = byteArrayOf(4, 5, 6),
+            transferId = "t-mixed",
+            kind = "photo",
+            ownerEmail = "same@example.com",
+        )
+        assertEquals("mixed-id", mixedId)
+        assertEquals(3, server.requestCount)
+        assertEquals("/upload/drive/v3/files", server.takeRequest().requestUrl!!.encodedPath)
+        val grant = server.takeRequest()
+        assertEquals("/drive/v3/files/mixed-id/permissions", grant.requestUrl!!.encodedPath)
+        assertEquals("""{"type":"user","role":"reader","emailAddress":"friend@example.com"}""", grant.body.readUtf8())
+    }
 }

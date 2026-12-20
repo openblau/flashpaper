@@ -402,6 +402,12 @@ internal object DeliveredMediaCleanup {
     }
 }
 
+internal fun FlashGroup.isReceivedPhoneGroup(): Boolean =
+    !isOwned && (id.startsWith("phone.") || ownerUid.startsWith("phone."))
+
+internal fun FlashGroup.hasCloudGroupDocument(): Boolean =
+    !isReceivedPhoneGroup() && !(isOwned && shareUrl == null && members.none { it.uid != ownerUid })
+
 /**
  * Personal Drive ciphertext with Firestore delivery records and read-only legacy downloads.
  */
@@ -419,6 +425,7 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
     }
 
     override suspend fun refreshRecipientUids(group: FlashGroup, senderUid: String): Set<String> {
+        if (!group.hasCloudGroupDocument()) return emptySet()
         val (_, participants) = activeRoster(group.id)
         if (senderUid !in participants) throw CloudSyncError.PermissionDenied("You are no longer a member of this group.")
         return participants - senderUid
@@ -609,9 +616,7 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
     override suspend fun scanInbox(groups: List<FlashGroup>, recipientUid: String): RemoteInboxScanResult =
         coroutineScope {
             val budget = InboxDownloadBudget()
-            val eligibleGroups = groups.filterNot {
-                it.isOwned && it.shareUrl == null && it.members.none { m -> m.uid != it.ownerUid }
-            }
+            val eligibleGroups = groups.filter { it.hasCloudGroupDocument() }
             val groupScans = eligibleGroups.map { group ->
                 async {
                     val scope = if (group.isOwned) CloudDatabaseScope.PRIVATE else CloudDatabaseScope.SHARED
@@ -825,9 +830,7 @@ class FirestoreMessageStoreBackend(private val auth: GoogleAuthRepository) : Rem
         groups: List<FlashGroup>,
         currentUserUid: String,
     ): List<FlushableServerRecord> = coroutineScope {
-        val eligibleGroups = groups.filterNot {
-            it.isOwned && it.shareUrl == null && it.members.none { m -> m.uid != it.ownerUid }
-        }
+        val eligibleGroups = groups.filter { it.hasCloudGroupDocument() }
         val groupDeferreds = eligibleGroups.map { group ->
             async {
                 val scope = if (group.isOwned) CloudDatabaseScope.PRIVATE else CloudDatabaseScope.SHARED
@@ -1110,7 +1113,11 @@ class CloudMessageRepository(
         try {
             runCatching {
                 val backend = activeBackend()
-                val recipientUids = backend.refreshRecipientUids(group, user.uid)
+                val recipientUids = if (group.hasCloudGroupDocument()) {
+                    backend.refreshRecipientUids(group, user.uid)
+                } else {
+                    emptySet()
+                }
                 val groupName = group.name.trim().ifEmpty { "Group" }
                 val phones = peerPush?.memberships().orEmpty().filter {
                     it.state == com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER &&

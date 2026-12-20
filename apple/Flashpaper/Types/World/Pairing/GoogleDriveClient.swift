@@ -84,6 +84,7 @@ nonisolated struct GoogleDriveAuthorization: Sendable {
         }
         let items = parts.queryItems ?? []
         parts.query = nil
+        parts.fragment = nil
         let codes = items.filter { $0.name == "code" }
         guard parts.string == redirectURI,
               items.filter({ $0.name == "state" }).map(\.value) == [state],
@@ -175,6 +176,10 @@ final class GoogleDriveClient {
     private struct AboutResponse: Decodable {
         struct User: Decodable { let emailAddress: String? }
         let user: User?
+    }
+
+    private struct UserInfoResponse: Decodable {
+        let email: String?
     }
 
     private struct FileIDResponse: Decodable {
@@ -364,7 +369,7 @@ final class GoogleDriveClient {
         }
 
         do {
-            for email in validEmails.sorted() {
+            for email in validEmails.sorted() where email != connectedEmail {
                 try await grantReader(fileID: created.id, email: email)
             }
             return created.id
@@ -451,11 +456,26 @@ final class GoogleDriveClient {
         request.httpMethod = "GET"
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 200,
+           let about = try? JSONDecoder().decode(AboutResponse.self, from: data),
+           let email = GoogleDriveAuthorization.normalizedEmail(about.user?.emailAddress) {
+            return email
+        }
+        log.error("Google Drive about lookup failed (HTTP \(status)); falling back to OpenID userinfo")
+        guard apiRoot.host == "www.googleapis.com",
+              let userInfoURL = URL(string: "https://openidconnect.googleapis.com/v1/userinfo") else {
             throw GoogleDriveError.signIn
         }
-        let about = try JSONDecoder().decode(AboutResponse.self, from: data)
-        guard let email = GoogleDriveAuthorization.normalizedEmail(about.user?.emailAddress) else {
+        var userInfoRequest = URLRequest(url: userInfoURL)
+        userInfoRequest.httpMethod = "GET"
+        userInfoRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        let (infoData, infoResponse) = try await session.data(for: userInfoRequest)
+        let infoStatus = (infoResponse as? HTTPURLResponse)?.statusCode ?? 0
+        guard infoStatus == 200,
+              let info = try? JSONDecoder().decode(UserInfoResponse.self, from: infoData),
+              let email = GoogleDriveAuthorization.normalizedEmail(info.email) else {
+            log.error("Google OpenID userinfo lookup failed (HTTP \(infoStatus))")
             throw GoogleDriveError.signIn
         }
         return email
@@ -475,6 +495,7 @@ final class GoogleDriveClient {
         guard self.generation == generation else { throw CancellationError() }
         let status = (response as? HTTPURLResponse)?.statusCode
         guard status == 200 else {
+            log.error("Google Drive token exchange failed (HTTP \(status ?? 0))")
             if fields["grant_type"] == "refresh_token" {
                 let err = try? JSONDecoder().decode([String: String].self, from: data)
                 if status == 400, err?["error"] == "invalid_grant" {

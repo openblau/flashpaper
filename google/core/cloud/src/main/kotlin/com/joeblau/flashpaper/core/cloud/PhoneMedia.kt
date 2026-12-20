@@ -560,6 +560,7 @@ internal class GoogleDrivePeerTransport(
         ciphertext = ciphertext,
         transferId = transferId,
         kind = kind,
+        ownerEmail = readerEmail(uid),
     )
 
     override suspend fun download(uid: String, fileId: String, limit: Long): ByteArray =

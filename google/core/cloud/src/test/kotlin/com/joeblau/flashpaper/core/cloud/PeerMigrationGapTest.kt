@@ -5,10 +5,13 @@ import com.joeblau.flashpaper.core.crypto.InMemorySecretKeyStore
 import com.joeblau.flashpaper.core.crypto.KeyStoreAliases
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.model.AuthState
+import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.GroupMember
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
+import com.joeblau.flashpaper.core.model.PlaybackMetadata
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -508,5 +511,209 @@ class PeerMigrationGapTest {
         for (index in 0 until 4_100) assertTrue(h.push.recordReplayId("id-$index", "received.burst", now))
         assertFalse("an early ID must stay rejected inside the window", h.push.recordReplayId("id-0", "received.burst", now + 1))
         assertTrue(h.push.recordReplayId("id-0", "received.burst", now + 2 * 86_400_000L + 1))
+    }
+
+    @Test fun repeatDriveInfoNudgeRepliesAfterCooldownEvenWhenEmailAlreadyKnown() = runBlocking {
+        val local = PublicKeyCryptography.generateAgreementKeyPair()
+        val peer = PublicKeyCryptography.generateAgreementKeyPair()
+        var nowMs = 1_800_000_000_000L
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(local)
+            storeKey("pairing.owner", local.publicKey)
+        }
+        val requests = Collections.synchronizedList(mutableListOf<Map<String, String>>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val drive = object : PeerDriveTransport {
+                override fun readerEmail(uid: String): String = "android@example.com"
+                override suspend fun upload(
+                    uid: String,
+                    recipients: Set<String>,
+                    ciphertext: ByteArray,
+                    transferId: String,
+                    kind: String,
+                ): String = "file-1"
+
+                override suspend fun download(uid: String, fileId: String, limit: Long): ByteArray = ByteArray(0)
+                override suspend fun delete(uid: String, fileId: String) = Unit
+                override suspend fun pruneExpired(uid: String, maxAgeMs: Long) = Unit
+            }
+            val push = PeerPush(
+                authState = MutableStateFlow(AuthState.SignedOut),
+                context = app,
+                keyStore = keys,
+                notifications = NotificationHelper(app, isAppInForeground = { true }),
+                scope = scope,
+                ownedGroup = { null },
+                onInbox = {},
+                driveTransport = drive,
+                postForResponseOverride = { _, fields -> requests += fields; 204 to "" },
+                uid = { "owner" },
+                clockMs = { nowMs },
+            )
+            pair(local, peer.publicKey)
+            val peerId = peer.publicKey.web64()
+            val ownerId = local.publicKey.web64()
+            val channelFromPeer = PeerChannel(peer, local.publicKey)
+
+            // First FPD0 from peer records their email and replies with ours.
+            val firstBox = channelFromPeer.sealBytes(
+                PeerDriveInfo(email = "iphone@example.com", sentAt = System.currentTimeMillis() / 1000).encode(),
+            )
+            val first = push.receive(mapOf("route" to channelFromPeer.destination, "box" to firstBox))
+            assertTrue(first.handled)
+            assertEquals("iphone@example.com", push.driveEmail("owner", peerId))
+            assertEquals(1, first.followUps.size)
+            first.followUps.forEach { it() }
+            assertEquals(1, requests.count { it["action"] == "silent" })
+
+            // Immediate repeat within cooldown does NOT ping-pong.
+            assertFalse(push.shouldReplyDriveInfo(ownerId, peerId, nowMs + 10_000L, hadEmail = true))
+
+            // Repeat FPD0 nudge after cooldown (>30s) DOES reply even though peer's email is already stored.
+            nowMs += PeerPush.DRIVE_INFO_REPLY_COOLDOWN_MS + 1_000L
+            assertTrue(push.shouldReplyDriveInfo(ownerId, peerId, nowMs, hadEmail = true))
+            val nudgeBox = channelFromPeer.sealBytes(
+                PeerDriveInfo(email = "iphone@example.com", sentAt = System.currentTimeMillis() / 1000).encode(),
+            )
+            val nudge = push.receive(mapOf("route" to channelFromPeer.destination, "box" to nudgeBox))
+            assertTrue(nudge.handled)
+            assertEquals(1, nudge.followUps.size)
+            nudge.followUps.forEach { it() }
+            assertEquals(2, requests.count { it["action"] == "silent" })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test fun sendMediaSkipsFirestoreRosterLookupForPhoneOnlyAndUnpublishedPrivateGroups() = runBlocking {
+        val peer = PublicKeyCryptography.generateAgreementKeyPair()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val root = File(app.cacheDir, "phone-send-test-${UUID.randomUUID()}").apply { mkdirs() }
+        try {
+            val dataStore = PreferenceDataStoreFactory.create(
+                scope = scope,
+                produceFile = { File(root, "prefs.preferences_pb") },
+            )
+            val auth = GoogleAuthRepository(dataStore = dataStore, ioDispatcher = Dispatchers.IO, scope = scope)
+            val user = auth.signInWithGoogle("tok", "Doodle", "android@example.com", null).getOrThrow()
+            val keys = InMemorySecretKeyStore()
+            val pki = CloudPkiRepository(keys, { user.uid }, remoteBackendOverride = InMemoryRemotePkiStoreBackend())
+            pki.ensureKeysBootstrapped().getOrThrow()
+            val local = requireNotNull(keys.readAgreementKeyPair())
+            keys.storeKey("pairing.${user.uid}", local.publicKey)
+
+            val uploads = Collections.synchronizedList(mutableListOf<Set<String>>())
+            val pushRequests = Collections.synchronizedList(mutableListOf<Map<String, String>>())
+            val drive = object : PeerDriveTransport {
+                override fun readerEmail(uid: String): String = "android@example.com"
+                override suspend fun upload(
+                    uid: String,
+                    recipients: Set<String>,
+                    ciphertext: ByteArray,
+                    transferId: String,
+                    kind: String,
+                ): String {
+                    uploads += recipients
+                    return "drive_file_${uploads.size}"
+                }
+
+                override suspend fun download(uid: String, fileId: String, limit: Long): ByteArray = ByteArray(0)
+                override suspend fun delete(uid: String, fileId: String) = Unit
+                override suspend fun pruneExpired(uid: String, maxAgeMs: Long) = Unit
+            }
+
+            val peerId = peer.publicKey.web64()
+            val receivedGroupUuid = UUID.randomUUID().toString()
+            val ownedGroupUuid = UUID.randomUUID().toString()
+            val ownedGroup = FlashGroup(
+                id = ownedGroupUuid,
+                name = "Private Crew",
+                ownerUid = user.uid,
+                isOwned = true,
+                shareUrl = null,
+                members = listOf(GroupMember(uid = user.uid, displayName = "Doodle", isOwner = true, isAccepted = true)),
+            )
+            val push = PeerPush(
+                authState = auth.authState,
+                context = app,
+                keyStore = keys,
+                notifications = NotificationHelper(app, isAppInForeground = { true }),
+                scope = scope,
+                ownedGroup = { id -> if (id.equals(ownedGroupUuid, true)) ownedGroup else null },
+                onInbox = {},
+                driveTransport = drive,
+                postForResponseOverride = { _, fields -> pushRequests += fields; 204 to "" },
+                uid = { user.uid },
+            )
+            pair(local, peer.publicKey)
+            push.rememberDriveEmail("iphone@example.com", peerId, local)
+            val nowMs = System.currentTimeMillis()
+            val receivedMembership = PhoneMembership(
+                group = receivedGroupUuid,
+                title = "Googl",
+                peer = peerId,
+                owned = false,
+                generation = nowMs,
+                state = State.MEMBER,
+            )
+            val ownedMembership = PhoneMembership(
+                group = ownedGroupUuid,
+                title = "Private Crew",
+                peer = peerId,
+                owned = true,
+                generation = nowMs,
+                state = State.MEMBER,
+            )
+            prefs.edit().putString(
+                "groups." + local.publicKey.web64(),
+                phoneMembershipJson.encodeToString(listOf(receivedMembership, ownedMembership)),
+            ).commit()
+
+            val receivedGroup = FlashGroup(
+                id = receivedMembership.cameraId,
+                name = "Googl",
+                ownerUid = "phone.$peerId",
+                isOwned = false,
+            )
+            assertFalse(receivedGroup.hasCloudGroupDocument())
+            assertFalse(ownedGroup.hasCloudGroupDocument())
+            assertTrue(ownedGroup.copy(shareUrl = "https://flashpaper.app/join/abc").hasCloudGroupDocument())
+            assertTrue(
+                ownedGroup.copy(
+                    members = ownedGroup.members + GroupMember("other-android", "Friend", isOwner = false, isAccepted = true),
+                ).hasCloudGroupDocument(),
+            )
+            assertTrue(
+                FlashGroup(id = "shared-firestore-id", name = "Shared", ownerUid = "other-android", isOwned = false)
+                    .hasCloudGroupDocument(),
+            )
+
+            // Fails if CloudMessageRepository touches Firestore for phone-only or unpublished private groups.
+            val forbiddenFirestore = object : RemoteMessageStoreBackend by InMemoryMessageStoreBackend() {
+                override suspend fun refreshRecipientUids(group: FlashGroup, senderUid: String): Set<String> {
+                    throw CloudSyncError.PermissionDenied("PERMISSION_DENIED: Missing or insufficient permissions.")
+                }
+            }
+            val messages = CloudMessageRepository(
+                dataStore = dataStore,
+                rootDir = root,
+                authRepository = auth,
+                pkiRepository = pki,
+                groupsProvider = { listOf(ownedGroup) },
+                peerPush = push,
+                remoteBackendOverride = forbiddenFirestore,
+                scope = scope,
+            )
+            val photo = File(root, "photo.jpg").apply { writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())) }
+
+            messages.sendMedia(photo, CaptureMediaType.PHOTO, receivedGroup, PlaybackMetadata()).getOrThrow()
+            messages.sendMedia(photo, CaptureMediaType.PHOTO, ownedGroup, PlaybackMetadata()).getOrThrow()
+            assertEquals(listOf(setOf("iphone@example.com"), setOf("iphone@example.com")), uploads.toList())
+            assertEquals(2, pushRequests.count { it["action"] == "notify" })
+        } finally {
+            scope.cancel()
+            root.deleteRecursively()
+        }
     }
 }

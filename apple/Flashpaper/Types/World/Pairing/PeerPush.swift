@@ -482,9 +482,26 @@ final class PeerPush: NSObject, MessagingDelegate {
         }
     }
 
+    private static let driveInfoReplyCooldownSeconds: TimeInterval = 30
+
+    private func lastDriveAnnouncedTimestamp(owner: Data, peer: Data) -> Double {
+        guard let stamp = defaults.string(forKey: driveAnnouncedKey(owner: owner, peer: peer)),
+              let sent = Double(stamp.split(separator: "|").last ?? "") else { return 0 }
+        return sent
+    }
+
+    func shouldReplyDriveInfo(owner: Data, peer: Data, now: TimeInterval, hadEmail: Bool) -> Bool {
+        if !hadEmail { return true }
+        return WallClock.isDue(
+            lastDriveAnnouncedTimestamp(owner: owner, peer: peer),
+            now: now,
+            interval: Self.driveInfoReplyCooldownSeconds
+        )
+    }
+
     /// Announces our connected Google Drive email and display name silently (`FPD0`) to all
     /// confirmed cross-platform peers so they can grant named Drive reader permissions.
-    func announceDriveInfoToPeers(force: Bool = false) async {
+    func announceDriveInfoToPeers(force: Bool = false, onlyPeer: Data? = nil) async {
         guard let email = GoogleDriveClient.shared.connectedEmail else { return }
         let name = ProfileName.cachedSender() ?? ""
         let fingerprint = email + "|" + name
@@ -492,11 +509,12 @@ final class PeerPush: NSObject, MessagingDelegate {
         for key in activeIdentities() {
             let owner = key.publicKey.rawRepresentation
             for peer in deliveryPeers(key) {
+                if let onlyPeer, peer != onlyPeer { continue }
                 let stampKey = driveAnnouncedKey(owner: owner, peer: peer)
                 let stamp = defaults.string(forKey: stampKey)
                 if !force, let stamp, stamp.hasPrefix(fingerprint + "|"),
                    let sent = Double(stamp.split(separator: "|").last ?? ""),
-                   now - sent < 12 * 3600 {
+                   !WallClock.isDue(sent, now: now, interval: 12 * 3600) {
                     continue
                 }
                 guard let info = try? PeerDriveInfo(email: email, displayName: name),
@@ -1289,8 +1307,13 @@ final class PeerPush: NSObject, MessagingDelegate {
                             remember(PhoneProfile(name: info.displayName, sent: Int64(now) * 1000), for: row, local: key.publicKey.rawRepresentation)
                         }
                     }
-                    if !hadEmail {
-                        Task { await self.announceDriveInfoToPeers(force: true) }
+                    if shouldReplyDriveInfo(
+                        owner: key.publicKey.rawRepresentation,
+                        peer: peer,
+                        now: TimeInterval(now),
+                        hadEmail: hadEmail
+                    ) {
+                        Task { await self.announceDriveInfoToPeers(force: true, onlyPeer: peer) }
                     }
                     PhoneMedia.shared.refresh()
                     log.info("Received authenticated peer Drive info")
