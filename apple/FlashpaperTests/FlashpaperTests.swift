@@ -811,10 +811,14 @@ struct CloudKitIdentityTransitionTests {
         Current.cloudKitFriendsSubject.send([FriendContact(recordName: "_sender", displayName: "Jo Chen")])
         Current.cloudKitSelectedGroupSubject.send(group)
         Current.outboxRecordsSubject.send([CKRecord(recordType: .message)])
-        Current.inboxURLsSubject.send(.completedFetching([]))
         Current.loadingInitialGroups.send(false)
         Current.identityConflictSubject.send(true)
         let clip = URL.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mov")
+        // Account A's inbox snapshot names a file no other test can publish, so the checks below can
+        // tell it apart from inbox loads that suites running alongside this one publish. The file is
+        // never created, so a playback deck elsewhere that sees this snapshot skips it.
+        let accountAInbox = URL.temporaryDirectory.appendingPathComponent("account-a-inbox-\(UUID().uuidString).mov")
+        Current.inboxURLsSubject.send(.completedFetching([accountAInbox]))
         try Data([0]).write(to: clip)
         defer { try? FileManager.default.removeItem(at: clip) }
         MovieSender.attach("_sender", to: clip)
@@ -828,17 +832,29 @@ struct CloudKitIdentityTransitionTests {
         let notifications = InboxNotificationReconciler(defaults: defaults, bridge: bridge, account: "_A")
         notifications.recordPendingPeerMedia("account-a-media")
 
+        // The inbox subject is process-wide, and other suites' inbox loads may publish to it while the
+        // reset awaits. Record what is published during the switch instead of reading only the end state.
+        var inboxStates = [InboxRequestState]()
+        let inboxObserver = Current.inboxURLsSubject.dropFirst().sink { inboxStates.append($0) }
         await CKContainer.prepareAccountScope(
             for: CKRecord.ID(recordName: "_B"), establishedAccount: "_A", defaults: defaults, migrate: { _ in },
             resetServices: { await CKContainer.resetAccountServices(account: $0, notifications: notifications) }
         )
+        inboxObserver.cancel()
 
         #expect(Current.cloudKitUserSubject.value == nil)
         #expect(Current.cloudKitGroupsSubject.value == nil)
         #expect(Current.cloudKitFriendsSubject.value == nil)
         #expect(Current.cloudKitSelectedGroupSubject.value == nil)
         #expect(Current.outboxRecordsSubject.value == nil)
-        if case .idle = Current.inboxURLsSubject.value {} else { Issue.record("Inbox kept account A's snapshot") }
+        func isAccountASnapshot(_ state: InboxRequestState) -> Bool {
+            if case let .completedFetching(urls) = state { urls?.contains(accountAInbox) == true } else { false }
+        }
+        // Each of the two service resets (no account, then B) clears the inbox to idle...
+        #expect(inboxStates.count(where: { $0 == .idle }) >= 2, "The account reset did not clear the inbox")
+        // ...and account A's snapshot is never republished or left behind.
+        #expect(!inboxStates.contains(where: isAccountASnapshot), "Inbox republished account A's snapshot")
+        #expect(!isAccountASnapshot(Current.inboxURLsSubject.value), "Inbox kept account A's snapshot")
         #expect(Current.loadingInitialGroups.value)
         #expect(!Current.identityConflictSubject.value)
         #expect(MovieSender.name(for: clip, account: "_A") == nil)
@@ -2770,20 +2786,50 @@ func makeSolidImage(size: CGSize, color: UIColor) -> UIImage {
     }
 }
 
-private actor SyntheticMovieCache {
+/// Encodes each metadata-free synthetic movie once per process and hands out copies.
+///
+/// Actor methods are reentrant across `await`, so a cache that only stored finished URLs let every
+/// concurrent caller start its own encode into the same file. Those writers deleted and reopened each
+/// other's output and AVFoundation failed with -11823 "Cannot Save". Callers now share one in-flight
+/// encode per orientation.
+actor SyntheticMovieCache {
     static let shared = SyntheticMovieCache()
-    private var templates: [Bool: URL] = [:]
+
+    private let directory: URL
+    private var templates: [Bool: Task<URL, Error>] = [:]
+    /// How many encodes each orientation started. Tests use it to check that callers shared one.
+    private(set) var encodes: [Bool: Int] = [:]
+
+    init(directory: URL = FileManager.default.temporaryDirectory) {
+        self.directory = directory
+    }
 
     func template(portrait: Bool) async throws -> URL {
-        if let existing = templates[portrait], FileManager.default.fileExists(atPath: existing.path) {
-            return existing
+        while true {
+            if let task = templates[portrait] {
+                let url: URL
+                do {
+                    url = try await task.value
+                } catch {
+                    // Let the next caller retry, unless another caller already replaced the task.
+                    if templates[portrait] == task { templates[portrait] = nil }
+                    throw error
+                }
+                if FileManager.default.fileExists(atPath: url.path) { return url }
+                // The template was removed from disk. Encode it again.
+                if templates[portrait] == task { templates[portrait] = nil }
+                continue
+            }
+            let target = directory.appendingPathComponent(
+                "flashpaper-synthetic-\(portrait ? "portrait" : "landscape")-\(ProcessInfo.processInfo.processIdentifier).mov"
+            )
+            encodes[portrait, default: 0] += 1
+            templates[portrait] = Task {
+                try? FileManager.default.removeItem(at: target)
+                try await encodeSyntheticMovie(to: target, metadata: [], portrait: portrait)
+                return target
+            }
         }
-        let cached = FileManager.default.temporaryDirectory
-            .appendingPathComponent("flashpaper-synthetic-\(portrait ? "portrait" : "landscape")-\(ProcessInfo.processInfo.processIdentifier).mov")
-        try? FileManager.default.removeItem(at: cached)
-        try await encodeSyntheticMovie(to: cached, metadata: [], portrait: portrait)
-        templates[portrait] = cached
-        return cached
     }
 }
 
@@ -2880,6 +2926,64 @@ private func encodeSyntheticMovie(to url: URL, metadata: [AVMetadataItem], portr
     await writer.finishWriting()
     if let error = writer.error {
         throw error
+    }
+}
+
+@Suite("Synthetic movie fixtures", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+struct SyntheticMovieFixtureTests {
+    @Test func `concurrent callers share one in-flight encode per orientation`() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SyntheticMovieCache(directory: directory)
+
+        let templates = try await withThrowingTaskGroup(of: (Bool, URL).self) { group in
+            for index in 0 ..< 16 {
+                let portrait = index.isMultiple(of: 2)
+                group.addTask { (portrait, try await cache.template(portrait: portrait)) }
+            }
+            var templates = [(Bool, URL)]()
+            for try await template in group { templates.append(template) }
+            return templates
+        }
+        #expect(templates.count == 16)
+        #expect(await cache.encodes == [true: 1, false: 1])
+        for portrait in [true, false] {
+            let urls = Set(templates.filter { $0.0 == portrait }.map(\.1))
+            #expect(urls.count == 1)
+            let url = try #require(urls.first)
+            let track = try #require(try await AVURLAsset(url: url).loadTracks(withMediaType: .video).first)
+            #expect(try await track.load(.naturalSize) == CGSize(width: 320, height: 180))
+            #expect(try await track.load(.preferredTransform).isIdentity != portrait)
+        }
+
+        // A template removed from disk is encoded again once, not handed out as a missing file.
+        let portrait = try #require(templates.first { $0.0 }?.1)
+        try FileManager.default.removeItem(at: portrait)
+        async let first = cache.template(portrait: true)
+        async let second = cache.template(portrait: true)
+        let reencoded = try await [first, second]
+        #expect(reencoded == [portrait, portrait])
+        #expect(FileManager.default.fileExists(atPath: portrait.path))
+        #expect(await cache.encodes == [true: 2, false: 1])
+    }
+
+    @Test func `concurrent copies of the shared template are all readable movies`() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = (0 ..< 12).map { directory.appendingPathComponent("movie-\($0).mov") }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for (index, file) in files.enumerated() {
+                group.addTask { try await writeSyntheticPortraitMovie(to: file, metadata: [], portrait: index.isMultiple(of: 3)) }
+            }
+            try await group.waitForAll()
+        }
+        for file in files {
+            let duration = try await AVURLAsset(url: file).load(.duration)
+            #expect(duration.seconds > 0)
+        }
     }
 }
 

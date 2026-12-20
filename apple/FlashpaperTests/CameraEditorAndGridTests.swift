@@ -1271,20 +1271,29 @@ struct CameraFlipAnimationTests {
             Current.presentViewContollersSubject.send(previous)
         }
         window.layoutIfNeeded()
+        // Each wait gets its own deadline. Under full-suite load one presentation plus its dismissal
+        // can take most of a shared budget, which left the second step no time at all.
+        func wait(until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
         let item = try #require(camera.navigationItem.leftBarButtonItem)
         let action = try #require(item.action)
         for _ in 0..<2 {
             UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
-            let deadline = ContinuousClock.now + .seconds(5)
-            while camera.presentedViewController == nil, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(10))
+            // `presentedViewController` is set as soon as the animated presentation starts. A dismissal
+            // requested before it finishes is deferred by UIKit until the presentation completes, so wait
+            // for the transition to end before dismissing.
+            try await wait {
+                camera.presentedViewController?.isBeingPresented == false && camera.transitionCoordinator == nil
             }
             let menu = try #require(camera.presentedViewController as? UINavigationController)
             #expect(menu.topViewController is MenuViewController)
+            #expect(camera.transitionCoordinator == nil)
             camera.dismiss(animated: false)
-            while camera.presentedViewController != nil, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(10))
-            }
+            try await wait { camera.presentedViewController == nil && camera.transitionCoordinator == nil }
             #expect(camera.presentedViewController == nil)
         }
     }
