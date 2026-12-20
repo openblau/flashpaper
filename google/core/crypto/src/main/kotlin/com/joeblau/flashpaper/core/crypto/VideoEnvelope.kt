@@ -823,6 +823,10 @@ class VideoEnvelopeCodec(
         fun receiptHash(receiptId: String): ByteArray =
             PublicKeyCryptography.sha256(receiptId.toByteArray(Charsets.UTF_8))
 
+        // C0224 (accepted): v1 manifests are binary plist on both platforms; Apple has always written
+        // binary plist at version 1. decodeManifest keeps the JSON branch only as a read fallback for
+        // envelopes sealed by earlier Android builds. Older Android builds that read JSON only cannot open
+        // new envelopes; this is intentionally unsupported (users update). No capability flag or version bump.
         fun encodeManifest(manifest: VideoEnvelopeManifest): ByteArray {
             val packets = LinkedHashMap<String, Any?>(manifest.packets.size)
             for ((uid, packet) in manifest.packets.toSortedMap()) {
@@ -848,6 +852,7 @@ class VideoEnvelopeCodec(
         }
 
         fun decodeManifest(manifestBytes: ByteArray): VideoEnvelopeManifest {
+            // Read-only fallback for legacy Android JSON manifests (C0224); the encoder never writes JSON.
             if (!BinaryPropertyList.isBinary(manifestBytes)) {
                 return manifestJson.decodeFromString(
                     VideoEnvelopeManifest.serializer(),
