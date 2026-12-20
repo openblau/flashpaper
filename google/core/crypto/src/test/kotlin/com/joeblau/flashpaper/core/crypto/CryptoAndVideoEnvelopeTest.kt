@@ -925,7 +925,8 @@ class CryptoAndVideoEnvelopeTest {
 
     /**
      * C0224 (accepted decision): new manifests are binary plist only, a JSON-only legacy reader cannot
-     * parse them, and a fully signed legacy JSON-manifest envelope still verifies and opens.
+     * parse them, a fully signed legacy JSON-manifest envelope still verifies and opens, and wrapped key
+     * material is likewise written as binary plist while legacy JSON key material still decodes.
      */
     @Test
     fun newManifestsAreBinaryPlistOnlyAndSignedLegacyJsonEnvelopesStillOpen() {
@@ -975,6 +976,18 @@ class CryptoAndVideoEnvelopeTest {
         )
         val opened = VideoEnvelopeCodec.open(legacyEnvelope, "alice", alice.privateKey, sender.publicKey)
         assertArrayEquals(movie, opened.videoBytes)
+
+        // Wrapped key material follows the same rule: binary plist out, legacy JSON still read.
+        val material = VideoKeyMaterial(
+            key = ByteArray(32) { 0x7A },
+            receiptId = "receipt-123E4567-E89B-12D3-A456-426614174000",
+        )
+        assertTrue(BinaryPropertyList.isBinary(encodeKeyMaterial(material)))
+        val legacyMaterial = decodeKeyMaterial(
+            Json.encodeToString(VideoKeyMaterial.serializer(), material).toByteArray(Charsets.UTF_8),
+        )
+        assertArrayEquals(material.key, legacyMaterial.key)
+        assertEquals(material.receiptId, legacyMaterial.receiptId)
     }
 
     @Test
