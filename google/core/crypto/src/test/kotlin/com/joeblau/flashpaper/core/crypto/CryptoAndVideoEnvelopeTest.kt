@@ -923,6 +923,60 @@ class CryptoAndVideoEnvelopeTest {
         assertEquals(1L, (decoded["nested"] as Map<*, *>)["version"])
     }
 
+    /**
+     * C0224 (accepted decision): new manifests are binary plist only, a JSON-only legacy reader cannot
+     * parse them, and a fully signed legacy JSON-manifest envelope still verifies and opens.
+     */
+    @Test
+    fun newManifestsAreBinaryPlistOnlyAndSignedLegacyJsonEnvelopesStillOpen() {
+        val sender = pki.generateSigningKeyPair()
+        val alice = pki.generateAgreementKeyPair()
+        val movie = "synthetic legacy-reader movie".toByteArray(Charsets.UTF_8)
+        val envelope = VideoEnvelopeCodec.seal(
+            videoBytes = movie,
+            recipients = mapOf("alice" to alice.publicKey),
+            senderSigningPrivateKey = sender.privateKey,
+            groupId = "group-synthetic",
+            notification = "Synthetic notification",
+        )
+
+        assertArrayEquals(
+            "bplist00".toByteArray(Charsets.US_ASCII),
+            envelope.manifestBytes.copyOfRange(0, 8),
+        )
+        assertArrayEquals(envelope.manifestBytes, VideoEnvelopeCodec.encodeManifest(envelope.manifest))
+        val legacyReader = Json { encodeDefaults = true; ignoreUnknownKeys = false }
+        val legacyParse = runCatching {
+            legacyReader.decodeFromString(
+                VideoEnvelopeManifest.serializer(),
+                envelope.manifestBytes.toString(Charsets.UTF_8),
+            )
+        }
+        assertTrue("JSON-only legacy readers are intentionally unsupported", legacyParse.isFailure)
+
+        val legacyManifestBytes = legacyReader
+            .encodeToString(VideoEnvelopeManifest.serializer(), envelope.manifest)
+            .toByteArray(Charsets.UTF_8)
+        assertFalse(BinaryPropertyList.isBinary(legacyManifestBytes))
+        val legacyEnvelope = envelope.copy(
+            envelopeId = VideoEnvelopeCodec.envelopeIdFor(legacyManifestBytes),
+            manifestBytes = legacyManifestBytes,
+            manifestSignature = PublicKeyCryptography.sign(
+                PublicKeyCryptography.concat(
+                    VideoEnvelopeCodec.MANIFEST_DOMAIN.toByteArray(Charsets.UTF_8),
+                    legacyManifestBytes,
+                ),
+                sender.privateKey,
+            ),
+        )
+        assertEquals(
+            envelope.manifest,
+            VideoEnvelopeCodec.verifyHeader(legacyEnvelope.toHeader(), sender.publicKey),
+        )
+        val opened = VideoEnvelopeCodec.open(legacyEnvelope, "alice", alice.privateKey, sender.publicKey)
+        assertArrayEquals(movie, opened.videoBytes)
+    }
+
     @Test
     fun storedAgreementPairsStayConsistentDuringConcurrentReplacementAndReads() {
         val store = InMemorySecretKeyStore()

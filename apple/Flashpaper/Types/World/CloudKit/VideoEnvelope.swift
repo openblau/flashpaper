@@ -67,6 +67,10 @@ nonisolated struct VideoEnvelope: Sendable {
         let ciphertext = try (aad.isEmpty
             ? ChaChaPoly.seal(movie, using: key).combined
             : ChaChaPoly.seal(movie, using: key, authenticating: aad).combined)
+        // C0224 (accepted): v1 manifests and key material are binary plist on both platforms; Apple has
+        // always written binary plist. Android keeps a JSON decode only as a read fallback for envelopes
+        // sealed by its earlier builds. Older Android builds that read JSON only cannot open new envelopes;
+        // that is intentionally unsupported (users update), with no capability flag or version bump.
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         let packets = try recipients.mapValues { recipient in
