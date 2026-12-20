@@ -886,10 +886,10 @@ struct PhoneMembershipClockTests {
         let push = PeerPush(defaults: defaults, identity: { key }, legacyIdentity: { nil })
         push.membershipClock = { Date(timeIntervalSince1970: TimeInterval(now) / 1000) }
         let group = UUID()
-        let future = start + 2 * day
+        let future = start + day
 
         // Clock +1 day on the sender: the generation is a day ahead of this phone.
-        let first = try push.receiveOffer(invite(group, generation: future, now: now), peer: peer)
+        let first = try push.receiveOffer(invite(group, generation: future, now: future), peer: peer)
         #expect(first.generation == future)
         #expect(try stored(defaults, key).first?.firstSeen == start)
         now = start + window

@@ -84,6 +84,8 @@ class PhoneMembershipClockTest {
         assertTrue(lapsed.lapsed)
         assertTrue(lapsed.expired(start - 2 * day))
         assertFalse(row(generation = start, state = State.MEMBER).settled(start + 10 * day).expired(start + 10 * day))
+        // The latch survives a later state change at the same generation, as on iOS.
+        assertTrue(lapsed.copy(state = State.MEMBER).settled(start + 3 * day).lapsed)
     }
 
     @Test fun oldPersistedRowsDecodeAndCompareWithoutBookkeeping() {
@@ -104,10 +106,10 @@ class PhoneMembershipClockTest {
         var now = start
         val push = push(local) { now }
         val group = UUID.randomUUID().toString()
-        val future = start + 2 * day
+        val future = start + day
 
         // Clock +1 day on the sender: the generation is a day ahead of this phone.
-        val first = push.receiveOffer(invite(group, future, now), peer)
+        val first = push.receiveOffer(invite(group, future, future), peer)
         assertEquals(future, first.generation)
         assertEquals(start, stored(local).single().firstSeen)
         now = start + PENDING_WINDOW_MS

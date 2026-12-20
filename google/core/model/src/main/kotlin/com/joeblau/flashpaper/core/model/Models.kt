@@ -44,7 +44,7 @@ data class PhoneMembership(
         state != State.MEMBER && (lapsed || maxOf(0L, now - seen(now)) > PENDING_WINDOW_MS)
 
     /** The row as storage persists it at [now]: first-seen filled in and clamped, expiry latched. */
-    fun settled(now: Long): PhoneMembership = copy(firstSeen = seen(now), lapsed = expired(now))
+    fun settled(now: Long): PhoneMembership = copy(firstSeen = seen(now), lapsed = lapsed || expired(now))
 
     fun sameClock(other: PhoneMembership) = firstSeen == other.firstSeen && lapsed == other.lapsed
 
