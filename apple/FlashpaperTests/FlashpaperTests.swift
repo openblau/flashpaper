@@ -1523,7 +1523,7 @@ struct InboxNotificationReconcilerTests {
             )
         }
         await reconciler.reconcile(unreadURLs: [file])
-        #expect(center.badgeHistory.last == 3)
+        #expect(center.badgeHistory.last == 2)
         #expect(center.delivered.count == 5)
 
         // On cold start, the in-memory tap set is gone but iOS still has its card.
@@ -1544,7 +1544,7 @@ struct InboxNotificationReconcilerTests {
         #expect(restarted.totalBadgeCount(unreadInboxCount: 0) == 0)
         restarted.recordPendingPeerMedia("next")
         #expect(restarted.pendingMediaCount == 2)
-        #expect(restarted.totalBadgeCount(unreadInboxCount: 0) == 1)
+        #expect(restarted.totalBadgeCount(unreadInboxCount: 0) == 0)
     }
 
     @Test func `clearing pending media preserves new alerts and playable media across relaunch`() async {
@@ -1572,7 +1572,7 @@ struct InboxNotificationReconcilerTests {
         #expect(inbox.pendingMediaCount == 1)
         #expect(inbox.pendingPeerMediaIDs() == ["new"])
         #expect(center.delivered.map(\.identifier) == ["flashpaper-peer-media-new", "tap"])
-        #expect(center.badgeHistory.last == 3)
+        #expect(center.badgeHistory.last == 2)
         let restarted = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge())
         #expect(restarted.pendingPeerMediaIDs() == ["new"])
         await restarted.clearPendingPeerMedia(["new"], unreadURLs: unread)
@@ -1592,12 +1592,59 @@ struct InboxNotificationReconcilerTests {
             isMedia: true, replacingRemoteRoute: nil, replacingRemoteBox: nil,
             unreadInboxCount: 0, silent: false
         )
-        #expect(center.badgeHistory.last == 1)
+        #expect(center.badgeHistory.last == 0)
+        #expect(inbox.isDownloadingMedia)
         time += InboxNotificationReconciler.pendingTTL + 1
         #expect(inbox.pendingPeerMediaIDs().isEmpty)
+        #expect(!inbox.isDownloadingMedia && center.delivered.isEmpty)
         await inbox.clearPendingPeerMedia([], unreadURLs: [])
         #expect(center.badgeHistory.last == 0)
         #expect(center.delivered.isEmpty)
+    }
+
+    @Test func `a stalled download expires without a refresh and its late file still counts`() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge(), inactivityLimit: 0.08)
+        inbox.recordPendingPeerMedia("stalled")
+        await inbox.postPeerNotification(
+            id: "stalled", title: "Group", body: "Flash", threadIdentifier: nil,
+            isMedia: true, replacingRemoteRoute: nil, replacingRemoteBox: nil,
+            unreadInboxCount: 0, silent: false
+        )
+        #expect(inbox.isDownloadingMedia && center.delivered.count == 1)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while inbox.isDownloadingMedia && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!inbox.isDownloadingMedia && inbox.pendingMediaCount == 0)
+        #expect(center.delivered.isEmpty && center.badgeHistory.last == 0)
+        #expect(!inbox.markPendingPeerMediaResolved("stalled"))
+        await inbox.reconcile(unreadURLs: [URL(filePath: "/tmp/inbox/late.mov")])
+        #expect(center.badgeHistory.last == 1)
+    }
+
+    @Test func `video progress extends only the active transfer and failed alerts stay dismissed`() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var time: TimeInterval = 100
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge(), now: { time })
+        inbox.recordPendingPeerMedia("failed")
+        inbox.recordPendingPeerMedia("video")
+        time += 10
+        inbox.recordPeerMediaProgress("video")
+        time += 6
+        #expect(inbox.pendingPeerMediaIDs() == ["video"])
+        #expect(inbox.isDownloadingMedia)
+        inbox.dismissPeerMediaAlerts(["video"])
+        #expect(!inbox.isDownloadingMedia)
+        #expect(InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge()).pendingMediaCount == 0)
+        inbox.recordPeerMediaProgress("no-push")
+        #expect(inbox.isDownloadingMedia)
+        #expect(!inbox.markPendingPeerMediaResolved("no-push"))
+        #expect(!inbox.isDownloadingMedia)
     }
 
     @Test func `a notification finishing after Clear cannot put the badge back`() async {
@@ -1610,7 +1657,8 @@ struct InboxNotificationReconcilerTests {
         bridge.add = { request in
             await onAdd?()
             try await add(request)
-            center.badgeHistory.append(request.content.badge?.intValue ?? 0)
+            // Simulate an older notification already in the system queue.
+            center.badgeHistory.append(1)
         }
         let inbox = InboxNotificationReconciler(defaults: defaults, bridge: bridge)
         inbox.recordPendingPeerMedia("late")
@@ -1642,11 +1690,11 @@ struct InboxNotificationReconcilerTests {
         for i in 1...7 { inbox.recordPendingPeerMedia("pending-\(i)", foreground: true) }
         let pending = menu.tableView(menu.tableView, cellForRowAt: path)
         #expect(pending.textLabel?.text == "Clear Pending Media")
-        #expect(pending.detailTextLabel?.text == "7 pending on this iPhone")
+        #expect(pending.detailTextLabel?.text == "Dismiss download alerts on this iPhone")
         #expect(pending.isUserInteractionEnabled)
         #expect(pending.imageView?.image != nil)
         let alert = menu.clearPendingMediaAlert()
-        #expect(alert.message?.contains("7 pending alerts") == true)
+        #expect(alert.message?.contains("7 pending") == false)
         #expect(alert.message?.contains("app badge") == true)
         #expect(alert.actions.map(\.style) == [.cancel, .destructive])
         #expect(inbox.pendingMediaCount == 7)
@@ -1692,7 +1740,7 @@ struct InboxNotificationReconcilerTests {
             silent: true
         )
 
-        // Generic APNs placeholder removed; silent decrypted card carries threadIdentifier and cumulative badge 3 (2 local + 1 pending).
+        // Generic APNs placeholder removed; silent decrypted card carries threadIdentifier and counts only the two local files.
         #expect(center.removedIdentifierBatches.first == ["apns-remote-uuid-1"])
         let upgraded = center.addedRequests.last
         #expect(upgraded?.identifier == InboxNotificationReconciler.peerMediaNotificationIdentifier(for: mediaID))
@@ -1701,10 +1749,10 @@ struct InboxNotificationReconcilerTests {
         #expect(upgraded?.content.threadIdentifier == "group-cross-1")
         #expect(upgraded?.content.sound == nil)
         #expect(upgraded?.content.interruptionLevel == .passive)
-        #expect(upgraded?.content.badge == 3)
-        #expect(center.badgeHistory.last == 3)
+        #expect(upgraded?.content.badge == 2)
+        #expect(center.badgeHistory.last == 2)
 
-        // Once PhoneMedia commits the file to inbox/ (now 3 local files), resolving the pending ID must keep badge at 3 (no double count).
+        // Once PhoneMedia commits the file to inbox/ (now 3 local files), the new file adds one to the badge.
         #expect(reconciler.markPendingPeerMediaResolved(mediaID) == true)
         let localThree = (1 ... 3).map { URL(fileURLWithPath: "/tmp/inbox/file-\($0).jpg") }
         await reconciler.reconcile(unreadURLs: localThree)

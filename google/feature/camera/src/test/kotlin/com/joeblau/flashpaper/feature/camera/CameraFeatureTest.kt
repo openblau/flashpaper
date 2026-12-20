@@ -598,6 +598,9 @@ class CameraFeatureTest {
         assertEquals(TopLeftNavMode.MENU, env.viewModel.uiState.value.topLeftNavMode)
 
         // Unread inbox badge reflects inboxTaps and offline reachability.
+        env.messages.isDownloadingMedia.value = true
+        advanceUntilIdle()
+        assertTrue(env.viewModel.uiState.value.isDownloadingMedia)
         env.messages.setInbox(
             listOf(
                 InboxTap(id = "t1", filePath = "/tmp/1.jpg", mediaType = CaptureMediaType.PHOTO),
@@ -605,6 +608,10 @@ class CameraFeatureTest {
             ),
         )
         advanceUntilIdle()
+        assertEquals(2, env.viewModel.uiState.value.unreadCount)
+        env.messages.isDownloadingMedia.value = false
+        advanceUntilIdle()
+        assertFalse(env.viewModel.uiState.value.isDownloadingMedia)
         assertEquals(2, env.viewModel.uiState.value.unreadCount)
         assertTrue(env.viewModel.uiState.value.isOnline)
 
@@ -807,6 +814,7 @@ class CameraFeatureTest {
 
         private val _syncing = MutableStateFlow(false)
         override val isSyncing: StateFlow<Boolean> = _syncing.asStateFlow()
+        override val isDownloadingMedia = MutableStateFlow(false)
 
         val sentCalls = mutableListOf<SentMediaCall>()
 

@@ -155,6 +155,7 @@ struct PlaybackCardTests {
         #expect(current.view.descendant(UIButton.self, label: "Remove from Saved Taps") != nil)
         #expect(current.view.descendant(UIButton.self, label: "Save to Photos") != nil)
         #expect(current.view.descendant(PlaybackCardStack.self) == nil)
+        #expect(current.view.descendant(UIButton.self, label: "Next tap") == nil)
         #expect(pager.pageViewController(pager, viewControllerAfter: current) == nil)
         let previous = try #require(pager.pageViewController(pager, viewControllerBefore: current) as? PlaybackViewController)
         #expect(previous.messageURL == items[0])
@@ -191,6 +192,48 @@ struct PlaybackCardTests {
             deck.enqueue(files)
         }
         #expect(!deck.advance())
+    }
+
+    @Test("Next advances a photo and movie once each and returns to the camera after the last tap")
+    @MainActor
+    func nextButton() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let deck = PlaybackNavigationController()
+        deck.isNavigationBarHidden = true
+        let previous = Current.presentViewContollersSubject.value
+        Current.presentViewContollersSubject.send(.none)
+        let photo = URL.randomURL.appendingPathExtension("jpg")
+        let movie = URL.randomURL.appendingPathExtension("mov")
+        defer {
+            window.isHidden = true
+            Current.presentViewContollersSubject.send(previous)
+            for url in [photo, movie] { try? FileManager.default.removeItem(at: url) }
+        }
+        try #require(makeSolidImage(size: size, color: .red).jpegData(compressionQuality: 1)).write(to: photo)
+        try await writeSyntheticPortraitMovie(to: movie, metadata: [])
+        deck.enqueue([movie, photo])
+        window.rootViewController = deck
+        window.isHidden = false
+        for url in [photo, movie] {
+            let active = try #require(deck.topViewController as? PlaybackViewController)
+            try #require(active.messageURL == url)
+            window.layoutIfNeeded()
+            let card = try #require(active.view)
+            let safe = card.safeAreaLayoutGuide.layoutFrame
+            let point = CGPoint(x: safe.maxX - 44, y: safe.minY + 28)
+            let next = try #require(card.hitTest(point, with: nil) as? UIButton)
+            try #require(next.accessibilityLabel == "Next tap")
+            next.sendActions(for: .touchUpInside)
+            next.sendActions(for: .touchUpInside)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while FileManager.default.fileExists(atPath: url.path), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+            if url == photo { #expect(FileManager.default.fileExists(atPath: movie.path)) }
+        }
+        #expect(Current.presentViewContollersSubject.value == .camera)
     }
 
     @Test("Back dissolves the whole stack once, silences playback, and leaves queued taps unread")
@@ -492,7 +535,7 @@ struct PlaybackCardTests {
         let sender = try #require(map.annotations.compactMap { $0 as? MKPointAnnotation }.first)
         let marker = try #require(controller.mapView(map, viewFor: sender))
         #expect(controller.mapView(map, viewFor: map.userLocation) == nil)
-        #expect(controller.view.descendant(UIButton.self, label: "Next tap") == nil)
+        #expect(controller.view.descendant(UIButton.self, label: "Next tap")?.configuration?.image == UIImage(systemName: "chevron.right"))
         if hasPortrait {
             let pin = try #require(marker as? SenderPhotoPin)
             let image = try #require(pin.image)
@@ -556,7 +599,8 @@ struct PlaybackCardTests {
             return control.convert(control.bounds, to: root)
         }
         let close = try frame("Back to camera")
-        #expect(root.descendant(UIButton.self, label: "Next tap") == nil)
+        let next = try frame("Next tap")
+        #expect(next.size == close.size && next.midY == close.midY)
         let dismiss = try #require(root.descendant(UIButton.self, label: "Back to camera"))
         #expect(dismiss.configuration?.image == UIImage(systemName: "flame.fill"))
         #expect(dismiss.accessibilityCustomActions?.contains { $0.name == "Next tap" } == true)
@@ -580,6 +624,7 @@ struct PlaybackCardTests {
         let both = try frame("Show both locations")
         #expect(layer.midX == close.midX && dimension.midX == close.midX)
         #expect(heart.midX == CGFloat(width) - close.midX)
+        #expect(next.midX == heart.midX)
         #expect(plus.midX == heart.midX && minus.midX == heart.midX && both.midX == heart.midX)
         #expect(layer.midY == both.midY && dimension.midY == plus.midY)
         #expect(both.maxY < plus.minY && plus.maxY == minus.minY)

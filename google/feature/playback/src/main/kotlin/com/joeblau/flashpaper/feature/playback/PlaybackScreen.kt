@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
@@ -285,6 +286,7 @@ private fun InboxPlaybackContent(
                 haptics = haptics,
                 sharedExoPlayer = sharedExoPlayer,
                 onBack = { viewModel.onBackPressed() },
+                onNext = cardStackController::advance,
                 onExport = { viewModel.onExportTap() },
                 onToggleHeart = { viewModel.onToggleHeart() },
                 onToggleVideoPaused = { viewModel.onToggleVideoPaused() },
@@ -381,7 +383,7 @@ private fun GalleryPlaybackContent(
 
 /**
  * Single playback card hosting media (`66%` Inbox / `100%` Gallery), map/mosaic surface,
- * top bar (Back, floating Sender · Group label, Map toggle), media action row
+ * top bar (Back, floating Sender · Group label, Next or Map), media action row
  * (Export, CurrentSongBanner, Heart), and bottom ContextualGlassFooter.
  *
  * All controls live ON the card so they tilt, rotate, and fly atomically with the card in 3D.
@@ -414,6 +416,7 @@ private fun PlaybackCardSurface(
     onMapZoomIn: () -> Unit,
     onMapZoomOut: () -> Unit,
     onMapCameraObserved: (Float, Float) -> Unit,
+    onNext: (() -> Unit)? = null,
 ) {
     Box(
         modifier = Modifier
@@ -563,7 +566,6 @@ private fun PlaybackCardSurface(
             }
         }
 
-        // Top Bar: Back button, floating "Author · Group" heading, and Map overlay toggle
         PlaybackTopBar(
             source = source,
             headerTitle = card.headerTitle,
@@ -571,6 +573,7 @@ private fun PlaybackCardSurface(
             isMapVisible = isMapVisible,
             haptics = haptics,
             onBack = onBack,
+            onNext = onNext,
             onToggleMapVisibility = onToggleMapVisibility,
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -696,6 +699,7 @@ private fun PlaybackTopBar(
     isMapVisible: Boolean,
     haptics: HapticsEngine?,
     onBack: () -> Unit,
+    onNext: (() -> Unit)?,
     onToggleMapVisibility: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -726,7 +730,14 @@ private fun PlaybackTopBar(
 
         Spacer(Modifier.width(12.dp))
 
-        if (source != PlaybackSource.INBOX && hasSharedLocation) {
+        if (source == PlaybackSource.INBOX) {
+            PlaybackGlassCircleButton(
+                icon = Icons.Rounded.ChevronRight,
+                contentDescription = "Next tap",
+                enabled = onNext != null,
+                onClick = { onNext?.invoke() },
+            )
+        } else if (hasSharedLocation) {
             PlaybackGlassCircleButton(
                 icon = Icons.Rounded.Map,
                 contentDescription = if (isMapVisible) "Hide map overlay" else "Show map overlay",

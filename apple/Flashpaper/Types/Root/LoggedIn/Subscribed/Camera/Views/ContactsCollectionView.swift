@@ -47,6 +47,8 @@ final class ContactsCollectionView: UICollectionView {
         var snapshot = NSDiffableDataSourceSnapshot<Int, GroupValue>()
         snapshot.appendSections([0])
         snapshot.appendItems(groups.map { GroupValue(record: $0) })
+        // A phone group's membership can change without a CloudKit change tag.
+        snapshot.reconfigureItems(snapshot.itemIdentifiers.filter { $0.record?.recordType == "PhoneGroup" })
         let revealing = backgroundView != nil
         setLoading(false)
         groupsDataSource.apply(snapshot, animatingDifferences: !revealing && window != nil)

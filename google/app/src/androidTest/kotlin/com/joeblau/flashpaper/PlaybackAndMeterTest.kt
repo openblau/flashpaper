@@ -10,22 +10,83 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewModelScope
 import com.joeblau.flashpaper.core.camera.RecordingMeterBar
+import com.joeblau.flashpaper.core.model.CaptureMediaType
+import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.InboxTap
+import com.joeblau.flashpaper.core.model.MessageRepository
+import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.feature.playback.PlaybackMapControlState
 import com.joeblau.flashpaper.feature.playback.PlaybackMapSurface
+import com.joeblau.flashpaper.feature.playback.PlaybackScreen
+import com.joeblau.flashpaper.feature.playback.PlaybackViewModel
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Base64
 
 class PlaybackAndMeterTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test
+    fun nextButtonAdvancesTheInboxAndExitsAtTheEnd() {
+        val consumed = mutableListOf<String>()
+        val inbox = object : MessageRepository {
+            override val inboxTaps = MutableStateFlow(listOf("second", "first").map {
+                InboxTap(it, "/test/$it.jpg", CaptureMediaType.PHOTO)
+            })
+            override val isUploading = MutableStateFlow(false)
+            override val isSyncing = MutableStateFlow(false)
+            override suspend fun syncInbox() = Result.success(inboxTaps.value)
+            override suspend fun sendMedia(file: File, mediaType: CaptureMediaType, group: FlashGroup,
+                                           metadata: PlaybackMetadata): Result<Unit> = error("Unexpected send")
+            override suspend fun flushUndownloadedMessages(manual: Boolean) = Result.success(0)
+            override suspend fun consumeLocalTap(tapId: String): Result<Unit> {
+                consumed.add(tapId)
+                inboxTaps.value = inboxTaps.value.filterNot { it.id == tapId }
+                return Result.success(Unit)
+            }
+        }
+        val model = PlaybackViewModel(messageRepository = inbox, fileExistsChecker = { true }, metadataReader = { _, _ -> null })
+        var exited = false
+        try {
+            compose.setContent {
+                PlaybackScreen(viewModel = model, onReturnToCamera = { exited = true }, isOnline = false)
+            }
+            compose.waitUntil(5_000) { model.uiState.value.activeCard?.id == "first" }
+            val next = compose.onNodeWithContentDescription("Next tap")
+            val back = compose.onNodeWithContentDescription("Back to camera").fetchSemanticsNode().boundsInRoot
+            val frame = next.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertTrue(frame.left > back.right && frame.center.y == back.center.y)
+            next.performClick()
+            compose.waitUntil(5_000) { model.uiState.value.activeCard?.id == "second" }
+            compose.runOnIdle {
+                assertEquals(listOf("first"), consumed)
+                assertTrue(!exited)
+            }
+            next.performClick()
+            compose.waitUntil(5_000) { model.uiState.value.shouldExitSession }
+            compose.runOnIdle {
+                assertTrue(exited)
+                assertEquals(listOf("first", "second"), consumed)
+            }
+        } finally {
+            model.viewModelScope.cancel()
+        }
+    }
 
     @Test
     fun offlinePinShowsEmbeddedPortraitAndDropsItOnCardChange() {

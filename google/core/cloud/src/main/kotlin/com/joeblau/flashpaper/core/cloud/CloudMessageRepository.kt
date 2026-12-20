@@ -45,7 +45,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -771,6 +773,11 @@ class CloudMessageRepository(
     private val _isSyncing = MutableStateFlow(false)
     override val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
+    private val downloadingCloudMedia = MutableStateFlow(false)
+    override val isDownloadingMedia = combine(
+        downloadingCloudMedia, peerPush?.media?.isReceiving ?: flowOf(false),
+    ) { cloud, peer -> cloud || peer }
+
     private val _autoFlushPolicy = MutableStateFlow(AutoFlushPolicy.OFF)
     val autoFlushPolicy: StateFlow<AutoFlushPolicy> = _autoFlushPolicy.asStateFlow()
 
@@ -998,6 +1005,7 @@ class CloudMessageRepository(
         var failure: Throwable? = null
         val outcome = refreshCoordinator.request(triggeredByPush = triggeredByPush) {
             if (!silent) _isSyncing.value = true
+            if (triggeredByPush) downloadingCloudMedia.value = true
             var passOutcome = InboxSyncOutcome.FAILED
             try {
                 passOutcome = performSyncPass(uid)
@@ -1006,6 +1014,7 @@ class CloudMessageRepository(
                 failure = t
                 InboxSyncOutcome.FAILED
             } finally {
+                downloadingCloudMedia.value = false
                 // performSyncPass() already called loadLocalInbox(uid) on NEW_DATA; skip redundant
                 // disk rescans on NO_DATA once this account's inbox has been loaded.
                 if (passOutcome != InboxSyncOutcome.NEW_DATA &&
@@ -1358,6 +1367,7 @@ class CloudMessageRepository(
             if (env.senderUid !in allowedSenders) continue
             val senderKey = authoritativeSenders[env.senderUid] ?: continue
             runCatching {
+                downloadingCloudMedia.value = true
                 val ciphertext = backend.downloadVideoEnvelopeCiphertext(env.groupId, env.envelopeId)
                     ?: return@runCatching
                 val manifest = videoEnvelopeCodec.verifyHeader(
@@ -1431,6 +1441,7 @@ class CloudMessageRepository(
             }
 
             runCatching {
+                downloadingCloudMedia.value = true
                 val sealed = SealedPayload(
                     ephemeralPublicKey = msg.ephemeralPublicKey,
                     ciphertext = msg.ciphertext,

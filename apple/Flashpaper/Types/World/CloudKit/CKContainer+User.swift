@@ -250,7 +250,14 @@ extension CKContainer {
             aliases[userID] = record
         }
 
-        let missing = userIDs.subtracting(aliases.keys)
+        // A deterministic alias can be an empty setup record, or its temporary
+        // asset may already be gone. Ask CloudKit for the creator's public aliases
+        // again in those cases, retaining the first result if the query fails.
+        let missing = userIDs.filter { id in
+            guard let record = aliases[id] else { return true }
+            if record[UserAliasKey.avatar] != nil { return !Self.hasAvatarFile(record) }
+            return ProfileName.sender(record[UserAliasKey.name] as? String) == nil
+        }
         for chunk in Array(missing).chunked(into: 100) {
             guard !Task.isCancelled else { break }
             let refs = chunk.map { CKRecord.Reference(recordID: $0, action: .none) }
@@ -260,10 +267,32 @@ extension CKContainer {
                 guard let creator = record[UserAliasKey.creator] as? CKRecord.Reference,
                       missing.contains(creator.recordID),
                       record.isCreatedBy(creator.recordID, currentUserID: currentUserID) else { continue }
-                aliases[creator.recordID] = record
+                aliases[creator.recordID] = Self.preferredAlias(record, over: aliases[creator.recordID])
             }
         }
         return aliases
+    }
+
+    nonisolated private static func hasAvatarFile(_ record: CKRecord) -> Bool {
+        guard let url = (record[UserAliasKey.avatar] as? CKAsset)?.fileURL else { return false }
+        return FileManager.default.isReadableFile(atPath: url.path)
+    }
+
+    // Both candidates must already have passed the creator and reference checks.
+    // Query results have no defined order. Never let a blank duplicate replace
+    // a public profile, and prefer the latest published edit otherwise.
+    nonisolated static func preferredAlias(_ candidate: CKRecord, over current: CKRecord?) -> CKRecord {
+        guard let current else { return candidate }
+        let newPhoto = hasAvatarFile(candidate)
+        let oldPhoto = hasAvatarFile(current)
+        let newProfile = newPhoto || ProfileName.sender(candidate[UserAliasKey.name] as? String) != nil
+        let oldProfile = oldPhoto || ProfileName.sender(current[UserAliasKey.name] as? String) != nil
+        if newProfile != oldProfile { return newProfile ? candidate : current }
+        let newDate = candidate.modificationDate ?? .distantPast
+        let oldDate = current.modificationDate ?? .distantPast
+        if newDate != oldDate { return newDate > oldDate ? candidate : current }
+        if newPhoto != oldPhoto { return newPhoto ? candidate : current }
+        return candidate.recordID.recordName < current.recordID.recordName ? candidate : current
     }
 
     func fetchUser(with recordID: CKRecord.ID) async -> (username: String, avatar: UIImage?)? {

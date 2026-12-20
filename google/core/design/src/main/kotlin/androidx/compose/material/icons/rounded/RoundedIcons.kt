@@ -252,6 +252,27 @@ val Icons.Rounded.ChevronLeft: ImageVector
 
 private var _chevronLeft: ImageVector? = null
 
+val Icons.Rounded.ChevronRight: ImageVector
+    get() = chevronRight
+
+private val chevronRight by lazy {
+    materialIcon(name = "Rounded.ChevronRight") {
+        materialPath {
+            moveTo(9.29f, 6.71f)
+            curveToRelative(0.39f, -0.39f, 1.02f, -0.39f, 1.41f, 0f)
+            lineTo(15.29f, 11.3f)
+            curveToRelative(0.39f, 0.39f, 0.39f, 1.02f, 0f, 1.41f)
+            lineToRelative(-4.59f, 4.59f)
+            curveToRelative(-0.39f, 0.39f, -1.02f, 0.39f, -1.41f, 0f)
+            curveToRelative(-0.39f, -0.39f, -0.39f, -1.02f, 0f, -1.41f)
+            lineTo(13.17f, 12f)
+            lineToRelative(-3.88f, -3.88f)
+            curveToRelative(-0.39f, -0.39f, -0.38f, -1.03f, 0f, -1.41f)
+            close()
+        }
+    }
+}
+
 val Icons.Rounded.CleaningServices: ImageVector
     get() {
         if (_cleaningServices != null) return _cleaningServices!!
@@ -834,6 +855,46 @@ val Icons.Rounded.FilterDrama: ImageVector
     }
 
 private var _filterDrama: ImageVector? = null
+
+val Icons.Rounded.FlipCameraIos: ImageVector
+    get() = flipCameraIos
+
+private val flipCameraIos by lazy {
+    materialIcon(name = "Rounded.FlipCameraIos") {
+        materialPath(pathFillType = PathFillType.EvenOdd) {
+            moveTo(4f, 5f)
+            horizontalLineTo(7f)
+            lineTo(9f, 2.5f)
+            horizontalLineTo(15f)
+            lineTo(17f, 5f)
+            horizontalLineTo(20f)
+            curveTo(21.1f, 5f, 22f, 5.9f, 22f, 7f)
+            verticalLineTo(19f)
+            curveTo(22f, 20.1f, 21.1f, 21f, 20f, 21f)
+            horizontalLineTo(4f)
+            curveTo(2.9f, 21f, 2f, 20.1f, 2f, 19f)
+            verticalLineTo(7f)
+            curveTo(2f, 5.9f, 2.9f, 5f, 4f, 5f)
+            close()
+            moveTo(6f, 13f)
+            curveTo(6f, 7.6f, 12.5f, 5.1f, 16.3f, 8.8f)
+            lineTo(18f, 7.1f)
+            verticalLineTo(12f)
+            horizontalLineTo(13.1f)
+            lineTo(14.9f, 10.2f)
+            curveTo(12.3f, 7.7f, 8f, 9.5f, 8f, 13f)
+            close()
+            moveTo(18f, 13f)
+            curveTo(18f, 18.4f, 11.5f, 20.9f, 7.7f, 17.2f)
+            lineTo(6f, 18.9f)
+            verticalLineTo(14f)
+            horizontalLineTo(10.9f)
+            lineTo(9.1f, 15.8f)
+            curveTo(11.7f, 18.3f, 16f, 16.5f, 16f, 13f)
+            close()
+        }
+    }
+}
 
 val Icons.Rounded.Flight: ImageVector
     get() {

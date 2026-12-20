@@ -33,6 +33,15 @@ final class CameraOverlayView: UIView {
         return button
     }
 
+    private lazy var flipButton: UIButton = {
+        let button = UIButton(type: .custom)
+        button.floatButton()
+        button.setImage(UIImage(systemName: "arrow.trianglehead.2.clockwise.rotate.90.camera"), for: .normal)
+        button.accessibilityLabel = "Flip camera"
+        button.addTarget(self, action: #selector(flipCameraAction), for: .touchUpInside)
+        return button
+    }()
+
     let sensors = GroupSensorControls()
     var onChooseAudioFile: (() -> Void)?
     var soundtrack: SoundtrackSelection? {
@@ -116,13 +125,12 @@ final class CameraOverlayView: UIView {
     private var measuredKeyboard: CGSize?
 
     private lazy var settingsStack = controlStack([sensors.sensorsButton])
-    private lazy var editorStack = controlStack(editorButtons)
+    private lazy var editorStack = controlStack(editorButtons + [flipButton])
 
     private func controlStack(_ buttons: [UIButton]) -> UIStackView {
         let stack = UIStackView(arrangedSubviews: buttons)
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.axis = .horizontal
-        stack.spacing = 16
         stack.heightAnchor.constraint(equalToConstant: kButtonSize).isActive = true
         for button in buttons {
             button.widthAnchor.constraint(equalToConstant: kButtonSize).isActive = true
@@ -148,6 +156,10 @@ final class CameraOverlayView: UIView {
         super.layoutSubviews()
         guard bounds.width > 0, bounds.width != lastLayoutWidth else { return }
         lastLayoutWidth = bounds.width
+        // Keep all five hit targets full size, even at 320 points.
+        let available = bounds.width - 2 * kButtonPadding - kButtonSize
+        let step = available / CGFloat(editorStack.arrangedSubviews.count)
+        editorStack.spacing = min(16, max(0, step - kButtonSize))
         updateAnnotationTextSize()
     }
 

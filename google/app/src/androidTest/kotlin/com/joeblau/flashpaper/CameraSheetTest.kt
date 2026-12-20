@@ -79,6 +79,7 @@ class CameraSheetTest {
             FlashGroup("b", "Book Club", "owner", isOwned = true),
         )
         val weather = mutableStateOf(setOf<String>())
+        var flips = 0
         compose.setContent {
             FlashpaperTheme {
                 GroupSensorControlsOverlay(
@@ -94,18 +95,21 @@ class CameraSheetTest {
                         weather.value = if (group.id in current) current - group.id else current + group.id
                     },
                     onOpenTool = { error("Unexpected editor") },
+                    onFlipCamera = { flips++ },
                 )
             }
         }
         compose.onNodeWithContentDescription("Keep edits between sends").assertDoesNotExist()
         compose.onNodeWithContentDescription("Include local weather").assertDoesNotExist()
-        val frames = listOf("Sensors", "Draw", "Music Sync", "Text").map {
+        val frames = listOf("Sensors", "Draw", "Music Sync", "Text", "Flip camera").map {
             compose.onNodeWithContentDescription(it).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         }
         frames.zipWithNext { left, right ->
             assertTrue(left.right < right.left)
             assertTrue(left.center.y == right.center.y)
         }
+        compose.onNodeWithContentDescription("Flip camera").performClick()
+        compose.runOnIdle { assertTrue(flips == 1) }
         compose.onNodeWithContentDescription("Sensors").assertIsDisplayed().performClick()
         compose.onNodeWithText("Runners").performClick()
         compose.onNodeWithText("Motion Activity").assertIsOff()
@@ -160,6 +164,7 @@ class CameraSheetTest {
     @Test
     fun inboxOnlyShowsAnActionWhenThereAreUnreadTaps() {
         val count = mutableStateOf(0)
+        val downloading = mutableStateOf(false)
         var opened = false
         compose.setContent {
             CameraTopBar(
@@ -167,6 +172,7 @@ class CameraSheetTest {
                 recordingStartedAtMs = null,
                 cancelSendWindow = null,
                 unreadCount = count.value,
+                isDownloadingMedia = downloading.value,
                 isOnline = true,
                 reduceMotion = true,
                 onMenuClick = {},
@@ -176,15 +182,26 @@ class CameraSheetTest {
             )
         }
         val badge = compose.onNodeWithContentDescription("Unread taps")
+        val spinner = compose.onNodeWithContentDescription("Downloading messages")
         badge.assertDoesNotExist()
         compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)).assertDoesNotExist()
+        compose.runOnIdle { downloading.value = true }
+        val loading = spinner.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        badge.assertDoesNotExist()
+        val menu = compose.onNodeWithContentDescription("Menu").fetchSemanticsNode().boundsInRoot
+        assertTrue(loading.left > menu.right)
         compose.runOnIdle { count.value = 2 }
+        val ready = badge.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue((ready.center - loading.center).getDistance() <= 1f)
+        spinner.assertDoesNotExist()
         badge.assertIsDisplayed().performClick()
         compose.runOnIdle {
             assertTrue(opened)
             count.value = 0
+            downloading.value = false
         }
         badge.assertDoesNotExist()
+        spinner.assertDoesNotExist()
     }
 
     @Test

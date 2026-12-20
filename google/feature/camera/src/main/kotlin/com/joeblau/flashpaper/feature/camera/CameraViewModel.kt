@@ -730,6 +730,7 @@ data class CameraUiState(
     val pendingSends: List<PendingSend> = emptyList(),
     val activeFlight: CaptureFlightEvent? = null,
     val unreadCount: Int = 0,
+    val isDownloadingMedia: Boolean = false,
     val isOnline: Boolean = true,
     val isRecordingVideo: Boolean = false,
     val recordingGroupId: String? = null,
@@ -1727,12 +1728,12 @@ class CameraViewModel(
     private fun observeInboxAndReachability() {
         val onlineFlow: StateFlow<Boolean> = reachabilityMonitor?.isOnline ?: MutableStateFlow(true)
         viewModelScope.launch {
-            combine(messageRepository.inboxTaps, onlineFlow) { taps, online ->
-                taps.size to online
+            combine(messageRepository.inboxTaps, onlineFlow, messageRepository.isDownloadingMedia) { taps, online, downloading ->
+                Triple(taps.size, online, downloading)
             }
                 .distinctUntilChanged()
-                .collectLatest { (count, online) ->
-                    _uiState.update { it.copy(unreadCount = count, isOnline = online) }
+                .collectLatest { (count, online, downloading) ->
+                    _uiState.update { it.copy(unreadCount = count, isOnline = online, isDownloadingMedia = downloading) }
                 }
         }
     }

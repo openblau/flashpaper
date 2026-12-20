@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -19,6 +20,7 @@ import androidx.compose.material.icons.automirrored.rounded.DirectionsRun
 import androidx.compose.material.icons.automirrored.rounded.DirectionsWalk
 import androidx.compose.material.icons.outlined.WbCloudy
 import androidx.compose.material.icons.rounded.Draw
+import androidx.compose.material.icons.rounded.FlipCameraIos
 import androidx.compose.material.icons.rounded.LocationOff
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Lock
@@ -295,6 +297,7 @@ fun CameraOverlayScaffold(
             editState = editState,
             onOpenSensors = onOpenSensors,
             onOpenTool = onOpenTool,
+            onFlipCamera = onFlipCamera,
             haptics = haptics,
             musicLabel = musicLabel,
         )
@@ -306,16 +309,19 @@ fun CameraFloatingControls(
     editState: CameraEditState,
     onOpenSensors: () -> Unit,
     onOpenTool: (CameraEditorTool) -> Unit,
+    onFlipCamera: () -> Unit,
     modifier: Modifier = Modifier,
     haptics: HapticsEngine? = null,
     musicLabel: String = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
 ) {
     if (editState.isEditing) return
     val edgePadding = CameraEditorPanelMetrics.FLOATING_BUTTON_EDGE_PADDING_DP.dp
-    val stackSpacing = CameraEditorPanelMetrics.FLOATING_BUTTON_SPACING_DP.dp
+    val target = CameraEditorPanelMetrics.FLOATING_BUTTON_TAP_TARGET_DP.dp
     val overlayTools = remember(musicLabel) { CameraEditorToolOrdering.barTools(musicLabel) }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val step = (maxWidth - edgePadding * 2 - target) / (overlayTools.size + 1)
+        val stackSpacing = (step - target).coerceIn(0.dp, CameraEditorPanelMetrics.FLOATING_BUTTON_SPACING_DP.dp)
         FloatingGlassControlButton(
             icon = Icons.Rounded.Sensors,
             contentDescription = "Sensors",
@@ -348,6 +354,13 @@ fun CameraFloatingControls(
                     },
                 )
             }
+            FloatingGlassControlButton(
+                icon = Icons.Rounded.FlipCameraIos,
+                contentDescription = "Flip camera",
+                isActive = false,
+                activeColor = Color.White,
+                onClick = onFlipCamera,
+            )
         }
     }
 }

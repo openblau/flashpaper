@@ -20,7 +20,8 @@ nonisolated enum GroupMemberGrid {
         init(alias: CKRecord?, fallback: String? = nil) {
             name = ProfileName.sender(alias?[UserAliasKey.name] as? String) ?? ProfileName.sender(fallback)
             let url = (alias?[UserAliasKey.avatar] as? CKAsset)?.fileURL
-            photo = url.flatMap { UIImage(contentsOfFile: $0.path) }
+            // Keep image bytes independent of CloudKit's temporary asset file.
+            photo = url.flatMap { try? Data(contentsOf: $0) }.flatMap { UIImage(data: $0) }
         }
     }
 
@@ -60,6 +61,13 @@ nonisolated enum GroupMemberGrid {
         }.sorted { $0.peer.lexicographicallyPrecedes($1.peer) }
     }
 
+    static func participantID(_ identity: CKRecord.ID?, isOwner: Bool, zone: CKRecordZone.ID) -> CKRecord.ID? {
+        if let identity, identity.recordName != CKCurrentUserDefaultName { return identity }
+        // A shared zone identifies its owner even when CKShare omits the owner's user ID.
+        guard isOwner, !zone.ownerName.isEmpty, zone.ownerName != CKCurrentUserDefaultName else { return identity }
+        return CKRecord.ID(recordName: zone.ownerName)
+    }
+
     @concurrent
     static func portraits(for group: CKRecord, limit: Int = capacity, includeAppleIDFallback: Bool = true) async -> [Portrait]? {
         guard let shareID = group.share?.recordID else { return [] }
@@ -74,7 +82,9 @@ nonisolated enum GroupMemberGrid {
                   !(group.isOwnedByCurrentUser && participant.role == .owner) else { return nil }
             let identity = participant.userIdentity
             let name = includeAppleIDFallback ? identity.nameComponents?.formatted() : nil
-            return Member(id: identity.userRecordID, isOwner: participant.role == .owner,
+            let isOwner = participant.role == .owner
+            let id = participantID(identity.userRecordID, isOwner: isOwner, zone: group.recordID.zoneID)
+            return Member(id: id, isOwner: isOwner,
                           accepted: participant.acceptanceStatus == .accepted, name: name)
         }
         let people = roster(participants, excluding: viewer, limit: limit)
@@ -284,6 +294,20 @@ final class GroupAvatarView: UIImageView {
         reset()
         contentMode = .center
         image = UIImage(systemName: "person.2.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: fallbackSize))
+        if record.recordType == "PhoneGroup" {
+            let push = PeerPush.shared
+            guard let row = push.memberships().first(where: {
+                !$0.owned && $0.state == .member && $0.cameraID == record.recordID.recordName
+            }), let roster = push.roster(for: row), roster.showMembers else { return }
+            avatarTask = Task { [weak self, isThumbnail] in
+                let people = roster.people.prefix(GroupMemberGrid.capacity).map(\.portrait)
+                let images = await GroupMemberImage.Images.render(people)
+                guard !Task.isCancelled, let self else { return }
+                self.contentMode = .scaleAspectFill
+                self.display(isThumbnail ? images.thumbnail : images.tile)
+            }
+            return
+        }
         guard let asset = record[GroupKey.avatar] as? CKAsset else { return }
         avatarTask = Task { [weak self, isThumbnail] in
             guard let avatar = await Self.readAvatar(asset, thumbnail: isThumbnail),

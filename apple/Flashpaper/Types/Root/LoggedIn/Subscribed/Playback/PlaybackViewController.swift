@@ -538,6 +538,17 @@ extension PlaybackViewController: ViewBootstrappable {
         for control in [backButton, senderLabel, saveButton, currentSongView, heartButton, locationView] {
             card.addSubview(control)
         }
+        if source == .inbox {
+            let nextButton = PlaybackControls.button(symbol: "chevron.right", label: "Next tap")
+            nextButton.addAction(UIAction { [weak self] _ in
+                self?.cardStack.advance()
+            }, for: .touchUpInside)
+            card.addSubview(nextButton)
+            NSLayoutConstraint.activate([
+                nextButton.centerYAnchor.constraint(equalTo: backButton.centerYAnchor),
+                nextButton.centerXAnchor.constraint(equalTo: heartButton.centerXAnchor),
+            ])
+        }
         let safe = card.safeAreaLayoutGuide
         let gap: CGFloat = 12
         let videoBottom = source == .inbox ? playerView.bottomAnchor : locationView.topAnchor

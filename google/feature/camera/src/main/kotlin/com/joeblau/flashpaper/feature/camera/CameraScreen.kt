@@ -50,6 +50,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import com.joeblau.flashpaper.core.design.GlassCircleSurface
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -249,6 +250,15 @@ fun CameraScreen(
                     },
             ) {
                 val isEditing = uiState.editState.isEditing
+                val flipCamera: () -> Unit = {
+                    if (!isEditing) {
+                        previewState.animateCameraFlip(reduceMotion = reduceMotion) {
+                            val before = cameraController.state.value.facing
+                            val actual = cameraController.toggleCamera(playHaptic = false)
+                            if (actual == before) haptics?.play(HapticCue.WARNING)
+                        }
+                    }
+                }
                 CameraPreviewSurface(
                     controller = cameraController,
                     previewState = previewState,
@@ -261,17 +271,7 @@ fun CameraScreen(
                             viewModel.dismissEditor(playHaptic = true)
                         }
                     },
-                    onFlipCamera = {
-                        if (!isEditing) {
-                            previewState.animateCameraFlip(reduceMotion = reduceMotion) {
-                                val before = cameraController.state.value.facing
-                                val actual = cameraController.toggleCamera(playHaptic = false)
-                                if (actual == before) {
-                                    haptics?.play(HapticCue.WARNING)
-                                }
-                            }
-                        }
-                    },
+                    onFlipCamera = flipCamera,
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     // Layer 3A: Isolated watermark canvas (drawing + text ONLY, never UI buttons or bars)
@@ -304,6 +304,7 @@ fun CameraScreen(
                         locationControl = uiState.locationControl,
                         onToggleSensorGroup = viewModel::onSensorControlTapped,
                         onOpenTool = viewModel::openEditorTool,
+                        onFlipCamera = flipCamera,
                         haptics = haptics,
                         musicLabel = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
                     )
@@ -412,6 +413,7 @@ fun CameraScreen(
                     .takeIf { isCameraRecording && !uiState.editState.isEditing },
                 cancelSendWindow = uiState.cancelSendWindow,
                 unreadCount = uiState.unreadCount,
+                isDownloadingMedia = uiState.isDownloadingMedia,
                 isOnline = uiState.isOnline,
                 reduceMotion = reduceMotion,
                 onMenuClick = {
@@ -539,6 +541,7 @@ fun CameraTopBar(
     onCancelSendClick: () -> Unit,
     onUnreadTapsClick: () -> Unit,
     modifier: Modifier = Modifier,
+    isDownloadingMedia: Boolean = false,
 ) {
     // Only the controls consume status bar insets. Both fills use their full measured bounds,
     // including the space above the buttons and the bottom padding below them.
@@ -611,6 +614,17 @@ fun CameraTopBar(
                     onClick = onUnreadTapsClick,
                     modifier = Modifier.align(Alignment.CenterEnd),
                 )
+            } else if (isOnline && isDownloadingMedia) {
+                Box(
+                    modifier = Modifier.align(Alignment.CenterEnd).size(44.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp).semantics { contentDescription = "Downloading messages" },
+                        color = FlashpaperColors.RecordCrimson,
+                        strokeWidth = 2.dp,
+                    )
+                }
             }
         }
     }

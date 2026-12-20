@@ -58,11 +58,8 @@ struct NotificationCenterBridge {
 
 /// Centralized, state-derived Notification Center stacking and badge reconciler for iOS.
 ///
-/// Combines unread decrypted inbox files on disk with undownloaded cross-platform `peer_sync_v1`
-/// media hints and ephemeral peer taps so:
-/// - 10 rapid incoming messages always stack cleanly per group (`threadIdentifier`) with a `10` badge.
-/// - Consuming taps immediately removes their delivered Notification Center cards and decrements the badge.
-/// - Downloading a pending cross-platform media item deduplicates it against the newly committed inbox file.
+/// Only delivered media and taps count toward the badge. Peer media alerts have a
+/// short download window, extended while authenticated video chunks are arriving.
 final class InboxNotificationReconciler {
     static let shared = InboxNotificationReconciler()
 
@@ -70,12 +67,17 @@ final class InboxNotificationReconciler {
     static let peerMediaIdentifierPrefix = "flashpaper-peer-media-"
     static let defaultThreadIdentifier = "flashpaper-inbox"
     static let maxBatchNotifications = 15
-    static let pendingTTL: TimeInterval = 86_400
+    static let pendingTTL: TimeInterval = 15
 
     private static let pendingMediaKey = "inbox.pending.peer.media.v1"
 
     private static let acknowledgedMediaKey = "inbox.acknowledged.peer.media.v1"
     @Published private(set) var pendingMediaCount = 0
+    @Published private(set) var isDownloadingMedia = false
+
+    private let inactivityLimit: TimeInterval
+    private var lastActivity = [String: TimeInterval]()
+    private var expiryTask: Task<Void, Never>?
 
     private let defaults: UserDefaults
     private let bridge: NotificationCenterBridge
@@ -86,12 +88,52 @@ final class InboxNotificationReconciler {
     init(
         defaults: UserDefaults = .standard,
         bridge: NotificationCenterBridge = .live,
+        inactivityLimit: TimeInterval = InboxNotificationReconciler.pendingTTL,
         now: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 }
     ) {
         self.defaults = defaults
         self.bridge = bridge
         self.now = now
-        pendingMediaCount = prunedPendingPeerMedia().count
+        self.inactivityLimit = inactivityLimit
+        lastActivity = storedAlerts()
+        pendingMediaCount = lastActivity.count
+        expireStalledTransfers()
+    }
+
+    deinit { expiryTask?.cancel() }
+
+    /// A transfer can start without a push. Never turn a data chunk into a second notification.
+    func recordPeerMediaProgress(_ id: String) {
+        lastActivity[id] = now()
+        scheduleExpiry()
+    }
+
+    private func scheduleExpiry() {
+        let active = !lastActivity.isEmpty
+        if isDownloadingMedia != active { isDownloadingMedia = active }
+        guard active else {
+            expiryTask?.cancel()
+            expiryTask = nil
+            return
+        }
+        guard expiryTask == nil, let oldest = lastActivity.values.min() else { return }
+        let delay = max(0, oldest + inactivityLimit - now())
+        expiryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self else { return }
+            self.expiryTask = nil
+            self.expireStalledTransfers()
+        }
+    }
+
+    private func expireStalledTransfers() {
+        let timestamp = now()
+        let expired = lastActivity.filter { timestamp - $0.value >= inactivityLimit || $0.value > timestamp }
+        if expired.isEmpty {
+            scheduleExpiry()
+        } else {
+            dismissPeerMediaAlerts(Set(expired.keys))
+        }
     }
 
     static func tapNotificationIdentifier(for tapID: String) -> String {
@@ -103,31 +145,39 @@ final class InboxNotificationReconciler {
     }
 
     func recordPendingPeerMedia(_ mediaID: String, foreground: Bool = false) {
-        var active = prunedPendingPeerMedia()
-        active[mediaID] = now()
-        savePendingPeerMedia(active)
+        recordPeerMediaProgress(mediaID)
+        var alerts = storedAlerts()
+        alerts[mediaID] = now()
+        savePendingPeerMedia(alerts)
         if foreground { acknowledgePeerAlerts() }
     }
 
     @discardableResult
     func markPendingPeerMediaResolved(_ mediaID: String) -> Bool {
-        var active = prunedPendingPeerMedia()
-        guard active.removeValue(forKey: mediaID) != nil else { return false }
-        savePendingPeerMedia(active)
-        return true
+        let wasAnnounced = storedAlerts()[mediaID] != nil
+        dismissPeerMediaAlerts([mediaID])
+        return wasAnnounced
+    }
+
+    /// Finishing a failed attempt dismisses only the alert. A late file can still be committed.
+    func dismissPeerMediaAlerts(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        for id in ids { lastActivity.removeValue(forKey: id) }
+        let alerts = storedAlerts()
+        if !ids.isDisjoint(with: alerts.keys) {
+            savePendingPeerMedia(alerts.filter { !ids.contains($0.key) })
+            bridge.removeDelivered(ids.map { Self.peerMediaNotificationIdentifier(for: $0) })
+        }
+        scheduleExpiry()
     }
 
     func pendingPeerMediaIDs() -> Set<String> {
-        Set(prunedPendingPeerMedia().keys)
+        expireStalledTransfers()
+        return Set(storedAlerts().keys)
     }
 
-    /// Clear only the alerts shown at confirmation time. A late file must still be accepted.
     func clearPendingPeerMedia(_ ids: Set<String>, unreadURLs: [URL]) async {
-        let pending = prunedPendingPeerMedia()
-        if !ids.isDisjoint(with: pending.keys) {
-            savePendingPeerMedia(pending.filter { !ids.contains($0.key) })
-        }
-        // The system badge and old notification cards can outlive the last pending alert.
+        dismissPeerMediaAlerts(ids)
         await reconcile(unreadURLs: unreadURLs)
     }
 
@@ -135,7 +185,7 @@ final class InboxNotificationReconciler {
         ephemeralPeerTapIDs.insert(tapID)
     }
 
-    /// Opening the app acknowledges alerts while keeping the pending list visible.
+    /// Opening the app acknowledges alerts without interrupting a download.
     func acknowledgePeerAlerts() {
         ephemeralPeerTapIDs.removeAll()
         let active = pendingPeerMediaIDs()
@@ -149,8 +199,7 @@ final class InboxNotificationReconciler {
     }
 
     func totalBadgeCount(unreadInboxCount: Int) -> Int {
-        let pendingMedia = unacknowledgedMediaIDs().count
-        return max(0, unreadInboxCount) + pendingMedia + ephemeralPeerTapIDs.count
+        max(0, unreadInboxCount) + ephemeralPeerTapIDs.count
     }
 
     private var currentBadgeCount: Int {
@@ -263,7 +312,7 @@ final class InboxNotificationReconciler {
     }
 
     /// Reconciles Notification Center delivered cards and the app icon badge from the authoritative
-    /// unread inbox file list on disk plus any unresolved cross-platform peer media hints.
+    /// unread inbox file list on disk and active alerts.
     func reconcile(unreadURLs: [URL]) async {
         let unreadFileNames = Set(unreadURLs.map(\.lastPathComponent))
         latestUnreadInboxCount = unreadURLs.count
@@ -312,14 +361,8 @@ final class InboxNotificationReconciler {
         }
     }
 
-    private func prunedPendingPeerMedia() -> [String: TimeInterval] {
-        let stored = defaults.dictionary(forKey: Self.pendingMediaKey) as? [String: TimeInterval] ?? [:]
-        let cutoff = now() - Self.pendingTTL
-        let active = stored.filter { $0.value >= cutoff }
-        if active.count != stored.count {
-            savePendingPeerMedia(active)
-        }
-        return active
+    private func storedAlerts() -> [String: TimeInterval] {
+        defaults.dictionary(forKey: Self.pendingMediaKey) as? [String: TimeInterval] ?? [:]
     }
 
     private func savePendingPeerMedia(_ map: [String: TimeInterval]) {

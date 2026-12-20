@@ -2,6 +2,7 @@ package com.joeblau.flashpaper.core.model
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
 import java.io.File
 
 /**
@@ -59,6 +60,8 @@ interface MessageRepository {
     val inboxTaps: StateFlow<List<InboxTap>>
     val isUploading: StateFlow<Boolean>
     val isSyncing: StateFlow<Boolean>
+    /** Active incoming transfers, excluding routine checks for new messages. */
+    val isDownloadingMedia: Flow<Boolean> get() = flowOf(false)
     suspend fun syncInbox(): Result<List<InboxTap>>
     suspend fun sendMedia(
         file: File,

@@ -133,6 +133,9 @@ final class UnreadTapsButton: UIButton {
     static func makeLoadingIndicator() -> UIActivityIndicatorView {
         let indicator = UIActivityIndicatorView(style: .medium)
         indicator.color = notificationColor
+        indicator.isAccessibilityElement = true
+        indicator.accessibilityLabel = "Downloading messages"
+        indicator.isUserInteractionEnabled = false
         indicator.startAnimating()
         return indicator
     }
@@ -294,13 +297,12 @@ final class CameraViewController: UIViewController {
 
     // Top right
     private let unreadButton = UnreadTapsButton(frame: .zero)
-    private lazy var pendingTransfersItem = UIBarButtonItem(
-        title: nil, style: .plain, target: self, action: #selector(showPendingTransfers)
-    )
+    private let downloadIndicator = UnreadTapsButton.makeLoadingIndicator()
     private lazy var notificationButtonItem: UIBarButtonItem = {
         unreadButton.addTarget(self, action: #selector(showPlaybackAction), for: .touchUpInside)
-        // Keep the 44-point hit area as the count grows inside the navigation bar.
-        let slot = UIStackView(arrangedSubviews: [unreadButton])
+        // The spinner and the badge share one position as downloads finish.
+        let slot = UIStackView(arrangedSubviews: [unreadButton, downloadIndicator])
+        slot.alignment = .center
         slot.translatesAutoresizingMaskIntoConstraints = false
         slot.heightAnchor.constraint(equalToConstant: 44).isActive = true
         slot.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
@@ -483,38 +485,22 @@ final class CameraViewController: UIViewController {
         Haptics.play(.selection)
     }
 
-    @objc private func showPendingTransfers() {
-        PhoneMedia.shared.refresh()
-        let alert = UIAlertController(
-            title: "Waiting for media",
-            message: "Keep Flashpaper open on both phones. Photos and videos will appear here as they arrive.",
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: "OK", style: .default))
-        present(alert, animated: true)
-    }
-
-    func updateInbox(_ state: InboxRequestState, pendingCount: Int = 0) {
-        switch state {
-        case .idle:
-            break
-        case .fetching:
-            guard navigationItem.rightBarButtonItem !== notificationButtonItem else { return }
-            navigationItem.rightBarButtonItem = UIBarButtonItem(customView: UnreadTapsButton.makeLoadingIndicator())
-        case let .completedFetching(urls):
+    func updateInbox(_ state: InboxRequestState, downloading: Bool = false) {
+        if case let .completedFetching(urls) = state {
             inboxMessageURLs = urls ?? []
-            if inboxMessageURLs.isEmpty {
-                pendingTransfersItem.title = "\(pendingCount) pending"
-                pendingTransfersItem.accessibilityHint = "Shows how to receive pending photos and videos."
-                navigationItem.rightBarButtonItem = pendingCount > 0 ? pendingTransfersItem : nil
-            } else {
-                if navigationItem.rightBarButtonItem !== notificationButtonItem {
-                    navigationItem.rightBarButtonItem = notificationButtonItem
-                }
-                playbackViewController?.enqueue(inboxMessageURLs)
-            }
+            if !inboxMessageURLs.isEmpty { playbackViewController?.enqueue(inboxMessageURLs) }
             unreadButton.update(count: inboxMessageURLs.count)
         }
+
+        let showSpinner = inboxMessageURLs.isEmpty && (state == .fetching || downloading)
+        unreadButton.isHidden = inboxMessageURLs.isEmpty
+        if showSpinner {
+            downloadIndicator.startAnimating()
+        } else {
+            downloadIndicator.stopAnimating()
+        }
+        let item = showSpinner || !inboxMessageURLs.isEmpty ? notificationButtonItem : nil
+        if navigationItem.rightBarButtonItem !== item { navigationItem.rightBarButtonItem = item }
     }
 
     private func startForegroundInboxSync() {
@@ -917,15 +903,12 @@ extension CameraViewController: ViewBootstrappable {
 
         Current.topLeftNavBarSubject
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] leftNavBarItem in
+            .sink { [weak self] item in
                 guard let self else { return }
-                switch leftNavBarItem {
-                case .none:
-                    self.navigationItem.leftBarButtonItem = nil
-                case .menu:
-                    self.navigationItem.leftBarButtonItem = self.menuButton
-                case .clear:
-                    self.navigationItem.leftBarButtonItem = self.clearButton
+                self.navigationItem.leftBarButtonItem = switch item {
+                case .none: nil
+                case .menu: self.menuButton
+                case .clear: self.clearButton
                 }
             }
             .store(in: &cancellables)
@@ -1101,9 +1084,9 @@ extension CameraViewController: ViewBootstrappable {
 
         Current.inboxURLsSubject
             .removeDuplicates()
-            .combineLatest(InboxNotificationReconciler.shared.$pendingMediaCount)
+            .combineLatest(InboxNotificationReconciler.shared.$isDownloadingMedia)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] state, count in self?.updateInbox(state, pendingCount: count) }
+            .sink { [weak self] state, downloading in self?.updateInbox(state, downloading: downloading) }
             .store(in: &cancellables)
 
         Current.reachability
@@ -1112,7 +1095,7 @@ extension CameraViewController: ViewBootstrappable {
             .sink { [weak self] status in
                 switch status {
                 case .offline:
-                    self?.navigationItem.rightBarButtonItem = nil
+                    self?.updateInbox(.idle)
                 case .online, .unknown:
                     CKContainer.flashpaper.loadInbox()
                 }

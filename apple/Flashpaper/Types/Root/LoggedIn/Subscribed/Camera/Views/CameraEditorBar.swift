@@ -10,7 +10,7 @@ nonisolated enum EditState: Equatable, Sendable {
     case music
 }
 
-/// The camera shows these tools bottom to top. The editor shows them left to right.
+/// The camera shortcuts and the editor use the same left-to-right tool order.
 struct CameraEditorTool {
     let mode: EditState
     let symbol: String
