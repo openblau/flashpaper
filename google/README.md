@@ -267,6 +267,8 @@ firebase deploy --project <YOUR_FIREBASE_PROJECT_ID>
 
 You can also deploy individual targets (`--only firestore,storage`, `--only functions`, or `--only hosting`).
 
+Only the backend is per-environment. The apps are production-only, with client endpoints hard-coded on purpose. See [Environments](docs/paired-notifications.md#environments) for where they live and how to test staging.
+
 ### 2. Android App Links Verification (`assetlinks.json`)
 
 Update `google/cloud/public/.well-known/assetlinks.json` with your Google Play App Signing SHA-256 certificate fingerprint (plus local debug/release upload certificate fingerprints when testing staging) and deploy via `firebase deploy --only hosting` so `https://flashpaper.app/.well-known/assetlinks.json` serves:
