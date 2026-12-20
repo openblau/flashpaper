@@ -77,7 +77,7 @@ class PeerMigrationGapTest {
             storeKey("pairing.$uid", current.publicKey)
             configure()
         }
-        val requests = Collections.synchronizedList(mutableListOf<Map<String, String>>())
+        val requests = java.util.concurrent.CopyOnWriteArrayList<Map<String, String>>()
         val scope = if (live) CoroutineScope(SupervisorJob() + Dispatchers.IO)
             else CoroutineScope(SupervisorJob()).apply { cancel() }
         val push = PeerPush(
@@ -513,7 +513,7 @@ class PeerMigrationGapTest {
         assertTrue(h.push.recordReplayId("id-0", "received.burst", now + 2 * 86_400_000L + 1))
     }
 
-    @Test fun repeatDriveInfoNudgeRepliesAfterCooldownEvenWhenEmailAlreadyKnown() = runBlocking {
+    @Test fun legacyDriveAnnouncementsDoNotExchangeEmail() = runBlocking {
         val local = PublicKeyCryptography.generateAgreementKeyPair()
         val peer = PublicKeyCryptography.generateAgreementKeyPair()
         var nowMs = 1_800_000_000_000L
@@ -521,11 +521,10 @@ class PeerMigrationGapTest {
             storeAgreementKeyPair(local)
             storeKey("pairing.owner", local.publicKey)
         }
-        val requests = Collections.synchronizedList(mutableListOf<Map<String, String>>())
+        val requests = java.util.concurrent.CopyOnWriteArrayList<Map<String, String>>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val drive = object : PeerDriveTransport {
-                override fun readerEmail(uid: String): String = "android@example.com"
                 override suspend fun upload(
                     uid: String,
                     recipients: Set<String>,
@@ -553,34 +552,25 @@ class PeerMigrationGapTest {
             )
             pair(local, peer.publicKey)
             val peerId = peer.publicKey.web64()
-            val ownerId = local.publicKey.web64()
             val channelFromPeer = PeerChannel(peer, local.publicKey)
 
-            // First FPD0 from peer records their email and replies with ours.
             val firstBox = channelFromPeer.sealBytes(
                 PeerDriveInfo(email = "iphone@example.com", sentAt = System.currentTimeMillis() / 1000).encode(),
             )
             val first = push.receive(mapOf("route" to channelFromPeer.destination, "box" to firstBox))
             assertTrue(first.handled)
-            assertEquals("iphone@example.com", push.driveEmail("owner", peerId))
-            assertEquals(1, first.followUps.size)
-            first.followUps.forEach { it() }
-            assertEquals(1, requests.count { it["action"] == "silent" })
-
-            // Immediate repeat within cooldown does NOT ping-pong.
-            assertFalse(push.shouldReplyDriveInfo(ownerId, peerId, nowMs + 10_000L, hadEmail = true))
-
-            // Repeat FPD0 nudge after cooldown (>30s) DOES reply even though peer's email is already stored.
-            nowMs += PeerPush.DRIVE_INFO_REPLY_COOLDOWN_MS + 1_000L
-            assertTrue(push.shouldReplyDriveInfo(ownerId, peerId, nowMs, hadEmail = true))
+            assertNull(push.driveEmail("owner", peerId))
+            assertTrue(first.followUps.isEmpty())
+            assertEquals(0, requests.count { it["action"] == "silent" })
+            nowMs += 31_000L
             val nudgeBox = channelFromPeer.sealBytes(
                 PeerDriveInfo(email = "iphone@example.com", sentAt = System.currentTimeMillis() / 1000).encode(),
             )
             val nudge = push.receive(mapOf("route" to channelFromPeer.destination, "box" to nudgeBox))
             assertTrue(nudge.handled)
-            assertEquals(1, nudge.followUps.size)
+            assertEquals(0, nudge.followUps.size)
             nudge.followUps.forEach { it() }
-            assertEquals(2, requests.count { it["action"] == "silent" })
+            assertEquals(0, requests.count { it["action"] == "silent" })
         } finally {
             scope.cancel()
         }
@@ -604,9 +594,8 @@ class PeerMigrationGapTest {
             keys.storeKey("pairing.${user.uid}", local.publicKey)
 
             val uploads = Collections.synchronizedList(mutableListOf<Set<String>>())
-            val pushRequests = Collections.synchronizedList(mutableListOf<Map<String, String>>())
+            val pushRequests = java.util.concurrent.CopyOnWriteArrayList<Map<String, String>>()
             val drive = object : PeerDriveTransport {
-                override fun readerEmail(uid: String): String = "android@example.com"
                 override suspend fun upload(
                     uid: String,
                     recipients: Set<String>,
@@ -647,7 +636,6 @@ class PeerMigrationGapTest {
                 uid = { user.uid },
             )
             pair(local, peer.publicKey)
-            push.rememberDriveEmail("iphone@example.com", peerId, local)
             val nowMs = System.currentTimeMillis()
             val receivedMembership = PhoneMembership(
                 group = receivedGroupUuid,
@@ -709,7 +697,7 @@ class PeerMigrationGapTest {
 
             messages.sendMedia(photo, CaptureMediaType.PHOTO, receivedGroup, PlaybackMetadata()).getOrThrow()
             messages.sendMedia(photo, CaptureMediaType.PHOTO, ownedGroup, PlaybackMetadata()).getOrThrow()
-            assertEquals(listOf(setOf("iphone@example.com"), setOf("iphone@example.com")), uploads.toList())
+            assertEquals(listOf(emptySet<String>(), emptySet<String>()), uploads.toList())
             assertEquals(2, pushRequests.count { it["action"] == "notify" })
         } finally {
             scope.cancel()

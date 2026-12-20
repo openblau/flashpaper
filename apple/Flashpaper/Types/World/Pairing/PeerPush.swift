@@ -212,7 +212,6 @@ final class PeerPush: NSObject, MessagingDelegate {
     private(set) var token: String?
     var hasAPNSToken = false
     private(set) var registration: Task<Void, Never>?
-    private var driveObservation: AnyCancellable?
     private var departureRetry: Task<Void, Never>?
     /// Revocation of the previous account's routes; registration waits for it so it never races a re-register.
     private(set) var accountRetirement: Task<Void, Never>?
@@ -289,17 +288,6 @@ final class PeerPush: NSObject, MessagingDelegate {
             FirebaseApp.configure()
         }
         Messaging.messaging().delegate = self
-        if driveObservation == nil {
-            driveObservation = GoogleDriveClient.shared.connectionChanged
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] in
-                    guard let self else { return }
-                    Task {
-                        await self.announceDriveInfoToPeers(force: true)
-                        PhoneMedia.shared.refresh()
-                    }
-                }
-        }
     }
 
     func registerAPNS(_ data: Data) {
@@ -448,7 +436,7 @@ final class PeerPush: NSObject, MessagingDelegate {
         try await postSilent(route: channel.destination, box: try channel.sealBytes(payload))
     }
 
-    /// Sends an authenticated encrypted Google Drive media pointer (`FPD1`) via alert-priority push.
+    /// Sends an authenticated encrypted media pointer (`FPD1`) via alert-priority push.
     func sendMediaPointer(to peer: Data, pointer: PeerDriveMedia) async throws {
         guard let key = localKey(for: peer), deliveryPeers(key).contains(peer) else {
             throw PushError.unavailable
@@ -464,71 +452,6 @@ final class PeerPush: NSObject, MessagingDelegate {
 
     private func driveAnnouncedKey(owner: Data, peer: Data) -> String {
         "peer.drive.announced." + owner.pushBase64 + "." + peer.pushBase64
-    }
-
-    func driveEmail(for peer: Data) -> String? {
-        guard let key = localKey(for: peer) else { return nil }
-        return GoogleDriveAuthorization.normalizedEmail(
-            defaults.string(forKey: driveEmailKey(owner: key.publicKey.rawRepresentation, peer: peer))
-        )
-    }
-
-    func rememberDriveEmail(_ email: String, for peer: Data, under key: Curve25519.KeyAgreement.PrivateKey) {
-        guard let normalized = GoogleDriveAuthorization.normalizedEmail(email) else { return }
-        let storageKey = driveEmailKey(owner: key.publicKey.rawRepresentation, peer: peer)
-        if defaults.string(forKey: storageKey) != normalized {
-            defaults.set(normalized, forKey: storageKey)
-            groupChanges.send()
-        }
-    }
-
-    private static let driveInfoReplyCooldownSeconds: TimeInterval = 30
-
-    private func lastDriveAnnouncedTimestamp(owner: Data, peer: Data) -> Double {
-        guard let stamp = defaults.string(forKey: driveAnnouncedKey(owner: owner, peer: peer)),
-              let sent = Double(stamp.split(separator: "|").last ?? "") else { return 0 }
-        return sent
-    }
-
-    func shouldReplyDriveInfo(owner: Data, peer: Data, now: TimeInterval, hadEmail: Bool) -> Bool {
-        if !hadEmail { return true }
-        return WallClock.isDue(
-            lastDriveAnnouncedTimestamp(owner: owner, peer: peer),
-            now: now,
-            interval: Self.driveInfoReplyCooldownSeconds
-        )
-    }
-
-    /// Announces our connected Google Drive email and display name silently (`FPD0`) to all
-    /// confirmed cross-platform peers so they can grant named Drive reader permissions.
-    func announceDriveInfoToPeers(force: Bool = false, onlyPeer: Data? = nil) async {
-        guard let email = GoogleDriveClient.shared.connectedEmail else { return }
-        let name = ProfileName.cachedSender() ?? ""
-        let fingerprint = email + "|" + name
-        let now = Date().timeIntervalSince1970
-        for key in activeIdentities() {
-            let owner = key.publicKey.rawRepresentation
-            for peer in deliveryPeers(key) {
-                if let onlyPeer, peer != onlyPeer { continue }
-                let stampKey = driveAnnouncedKey(owner: owner, peer: peer)
-                let stamp = defaults.string(forKey: stampKey)
-                if !force, let stamp, stamp.hasPrefix(fingerprint + "|"),
-                   let sent = Double(stamp.split(separator: "|").last ?? ""),
-                   !WallClock.isDue(sent, now: now, interval: 12 * 3600) {
-                    continue
-                }
-                guard let info = try? PeerDriveInfo(email: email, displayName: name),
-                      let payload = try? info.encode(),
-                      let channel = try? PeerChannel(local: key, peer: peer),
-                      let box = try? channel.sealBytes(payload) else { continue }
-                do {
-                    try await postSilent(route: channel.destination, box: box)
-                    defaults.set("\(fingerprint)|\(Int64(now))", forKey: stampKey)
-                } catch {
-                    log.error("Drive identity announcement deferred")
-                }
-            }
-        }
     }
 
     func revokeRouteIfUnused(for peer: Data, key: Curve25519.KeyAgreement.PrivateKey) {
@@ -1154,7 +1077,6 @@ final class PeerPush: NSObject, MessagingDelegate {
                 catch PushError.rejected(429) { return pauseForRateLimit() }
                 catch { log.error("Peer push registration deferred") }
             }
-            await self.announceDriveInfoToPeers()
 
             // 2. Gracefully keep legacy-key peers reachable while proposing in-band FPK1 rotation.
             if let legacy {
@@ -1300,20 +1222,10 @@ final class PeerPush: NSObject, MessagingDelegate {
                     guard let info = try? PeerDriveInfo.decode(bytes, now: Int64(now)) else { return .noData }
                     let history = "peer.received." + Data(SHA256.hash(data: Data(route.utf8))).pushBase64
                     guard recordReplayID("driveinfo:" + info.id.uuidString, historyKey: history, now: Int64(now)) else { return .noData }
-                    let hadEmail = driveEmail(for: peer) != nil
-                    rememberDriveEmail(info.email, for: peer, under: key)
                     if !info.displayName.isEmpty {
                         for row in memberships() where row.peer == peer && row.state == .member {
                             remember(PhoneProfile(name: info.displayName, sent: Int64(now) * 1000), for: row, local: key.publicKey.rawRepresentation)
                         }
-                    }
-                    if shouldReplyDriveInfo(
-                        owner: key.publicKey.rawRepresentation,
-                        peer: peer,
-                        now: TimeInterval(now),
-                        hadEmail: hadEmail
-                    ) {
-                        Task { await self.announceDriveInfoToPeers(force: true, onlyPeer: peer) }
                     }
                     PhoneMedia.shared.refresh()
                     log.info("Received authenticated peer Drive info")

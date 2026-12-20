@@ -29,7 +29,7 @@ Use **Share Group** and **Join Group** in **My Groups → Tap to Pair**. Verify 
 Flashpaper uses a zero-media-relay architecture where users store encrypted photos and videos in their own personal cloud storage and recipients pull directly from the sender's storage:
 
 - **iPhone ↔ iPhone**: Native Apple CloudKit (`CKShare`) in **My Groups → Share via iCloud** or **Edit Group → Invite iPhone (iCloud)**. No Google account is required.
-- **Android & Mixed iPhone ↔ Android**: Open a group you own in **My Groups** or tap its pencil and choose **Invite Link** / **Invite Android**. Each single-use link works once on iPhone or Android and expires after 24 hours. Connect Google Drive in **Menu → Cloud Storage** (or in the group's **Members** screen) on iPhone to exchange encrypted flashes with Android members.
+- **Android & Mixed iPhone ↔ Android**: Open a group you own in **My Groups** or tap its pencil and choose **Invite Link** / **Invite Android**. Each single-use link works once on iPhone or Android and expires after 24 hours. iPhone users do not need a Google account.
 
 The recipient opens the link on their phone, taps **Open in Flashpaper** if shown, checks the group name and taps **Join Group**. Both phones need the updated app. Open Flashpaper on the owner’s phone to finish confirming the new member. Check **My Groups** for the result.
 
@@ -37,7 +37,7 @@ In **My Groups**, open a group you own and choose nearby sharing. The other pers
 
 Repeat for each phone or group. Joining keeps all existing memberships. An owner can use the menu next to a paired member or pending invitation to remove that person or cancel the invitation. Members can open the group and choose **Leave Group**. These changes only affect that group. For iCloud participants on iPhone, use **Share via iCloud** / **Manage iCloud Members** in the group. A group tap travels through the owner’s phone to the confirmed phones in that group. Each hop uses a separate encrypted packet.
 
-Once confirmed, the group appears in the camera grid. Tap for a photo or hold for a video. For cross-platform groups, the sender uploads one ChaCha20-Poly1305 encrypted file to their own Google Drive (`drive.file` scope with named per-recipient reader grants — never link sharing) and sends a tiny encrypted push pointer (`FPD1`) via Firebase `peerPush`. Recipients pull directly from the sender's Google Drive and return a silent delivery receipt (`FPD2`) so the sender deletes the file. Group owners forward incoming member files to other confirmed paired members. No photo or video bytes ever transit Flashpaper servers. Queued files expire after 24 hours and each file is limited to 64 MiB. See [paired group setup and verification](google/docs/paired-notifications.md).
+Once confirmed, the group appears in the camera grid. Tap for a photo or hold for a video. In paired groups, iPhone sends encrypted assets through CloudKit and Android sends them through Google Drive. Anyone with the storage link can download ciphertext. The app sends the key inside an encrypted peer message. Files are limited to 64 MiB. The sender attempts deletion after all receipts arrive or when it next checks for expired files after 24 hours. See [paired group setup and verification](google/docs/paired-notifications.md).
 
 ## Flashpaper in Messages
 

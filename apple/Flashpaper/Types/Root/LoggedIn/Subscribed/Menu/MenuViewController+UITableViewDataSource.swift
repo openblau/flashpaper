@@ -105,30 +105,6 @@ extension MenuViewController: UITableViewDataSource {
             cell.accessoryView = nil
             cell.accessoryType = .disclosureIndicator
             return cell
-        case .googleDrive:
-            let cell = tableView.dequeueReusableCell(withIdentifier: MenuCellTableViewCell.id, for: indexPath)
-            let subtitle: String
-            if let email = GoogleDriveClient.shared.connectedEmail {
-                subtitle = "Connected · \(email)"
-            } else {
-                subtitle = "Not connected · For Android groups"
-            }
-            (cell as? MenuCellTableViewCell)?.configure(menuItem: MenuItem(
-                action: menuItem.action,
-                systemName: menuItem.systemName,
-                titleText: menuItem.titleText,
-                subtitleText: subtitle
-            ))
-            if isConnectingDrive {
-                let spinner = UIActivityIndicatorView(style: .medium)
-                spinner.startAnimating()
-                cell.accessoryView = spinner
-                cell.accessoryType = .none
-            } else {
-                cell.accessoryView = nil
-                cell.accessoryType = .disclosureIndicator
-            }
-            return cell
         case .savedTaps, .myGroups, .pairNearby, .sensors, .settings, .resetKeys:
             let cell = tableView.dequeueReusableCell(withIdentifier: MenuCellTableViewCell.id, for: indexPath)
             (cell as? MenuCellTableViewCell)?.configure(menuItem: menuItem)

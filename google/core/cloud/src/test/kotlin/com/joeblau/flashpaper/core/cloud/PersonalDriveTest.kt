@@ -169,6 +169,16 @@ class PersonalDriveTest {
         assertTrue(runCatching { PrivateKeyBackup.decode("owner", backup.copyOf(71)) }.isFailure)
     }
 
+    @Test fun peerLinkGrantsOnlyUnlistedReadAccess() = withDrive { drive, server ->
+        server.enqueue(MockResponse().setBody("""{"id":"delivery"}"""))
+        server.enqueue(MockResponse().setBody("{}"))
+        drive.deliverPeer("owner", emptySet(), ByteArray(32), "transfer", "photo", linkReader = true)
+        server.takeRequest()
+        val grant = server.takeRequest()
+        assertEquals("/drive/v3/files/delivery/permissions", grant.path)
+        assertEquals("""{"type":"anyone","role":"reader","allowFileDiscovery":false}""", grant.body.readUtf8())
+    }
+
     @Test fun deliverPeerSkipsSelfReaderGrantWhenOwnerMatchesRecipient() = withDrive { drive, server ->
         server.enqueue(MockResponse().setBody("""{"id":"self-only"}"""))
         val selfId = drive.deliverPeer(

@@ -18,7 +18,7 @@ struct SectionItem {
 enum MenuAction: Hashable {
     case profile, savedTaps, myGroups, pairNearby
     case autoSave, visualizer, music, sensors, clearPendingMedia
-    case settings, weatherSources, flushMessages, autoFlushPolicy, googleDrive, resetKeys
+    case settings, weatherSources, flushMessages, autoFlushPolicy, resetKeys
 }
 
 struct MenuItem {

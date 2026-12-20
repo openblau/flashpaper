@@ -272,8 +272,7 @@ internal open class PersonalDrive(
 
     /**
      * Uploads one encrypted peer delivery blob to the sender's own Google Drive and grants
-     * reader access strictly to each named peer email (`type: "user", role: "reader"`).
-     * Never uses link sharing. Deletes the uploaded blob if any permission grant fails.
+     * named access or an unlisted reader link for sealed cross-platform deliveries only.
      */
     suspend fun deliverPeer(
         uid: String,
@@ -283,8 +282,9 @@ internal open class PersonalDrive(
         kind: String,
         nowMs: Long = System.currentTimeMillis(),
         ownerEmail: String? = null,
+        linkReader: Boolean = false,
     ): String {
-        require(addresses.isNotEmpty() && addresses.all { it.isNotBlank() && '@' in it })
+        require(if (linkReader) addresses.isEmpty() && ciphertext.size > 28 else addresses.isNotEmpty() && addresses.all { it.isNotBlank() && '@' in it })
         val normalizedOwner = normalizeDriveEmail(ownerEmail)
         val id = create(uid, buildJsonObject {
             put("name", "Flashpaper encrypted $kind")
@@ -297,6 +297,14 @@ internal open class PersonalDrive(
             }
         }, ciphertext)
         try {
+            if (linkReader) {
+                val grant = buildJsonObject {
+                    put("type", "anyone")
+                    put("role", "reader")
+                    put("allowFileDiscovery", false)
+                }
+                call(uid, file(id) + "/permissions", "POST", grant.toString().toRequestBody(jsonType))
+            }
             for (address in addresses) {
                 if (normalizedOwner != null && address.equals(normalizedOwner, ignoreCase = true)) {
                     continue

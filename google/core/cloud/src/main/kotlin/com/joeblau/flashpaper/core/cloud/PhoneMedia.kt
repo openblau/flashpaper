@@ -55,16 +55,6 @@ internal fun clampUtf8(value: String, limit: Int): String {
     return bytes.decodeToString(startIndex = 0, endIndex = end).trim()
 }
 
-internal class PeerDriveMissingEmailException(
-    val missingCount: Int,
-) : CloudSyncError(
-    if (missingCount == 1) {
-        "Waiting for a cross-platform member to connect Google Drive. Ask them to open Flashpaper and try again."
-    } else {
-        "Waiting for $missingCount cross-platform members to connect Google Drive. Ask them to open Flashpaper and try again."
-    },
-)
-
 /**
  * Shared wire format with iOS `PhoneMedia.swift` (`FPD0`).
  * Announces the sender's verified Google Drive reader email and optional display name
@@ -123,8 +113,8 @@ internal data class PeerDriveInfo(
 
 /**
  * Shared wire format with iOS `PhoneMedia.swift` (`FPD1`).
- * Carries the Google Drive file ID and fresh 32-byte ChaCha20-Poly1305 content key for an
- * encrypted photo/video stored in the sender's own Google Drive. Zero media transits Flashpaper servers.
+ * Carries the storage ID and fresh 32-byte ChaCha20-Poly1305 content key for an
+ * encrypted photo/video stored in iCloud or Google Drive. Zero media transits Flashpaper servers.
  */
 internal data class PeerDriveMedia(
     val type: Int,
@@ -525,7 +515,6 @@ internal data class PeerDriveSnapshot(
  * Defaults to [DriveAccess] in production and can be faked directly in JVM tests.
  */
 internal interface PeerDriveTransport {
-    fun readerEmail(uid: String): String?
 
     suspend fun upload(
         uid: String,
@@ -545,9 +534,6 @@ internal interface PeerDriveTransport {
 internal class GoogleDrivePeerTransport(
     private val driveAccess: () -> DriveAccess,
 ) : PeerDriveTransport {
-    override fun readerEmail(uid: String): String? =
-        normalizeDriveEmail(driveAccess().readerEmailOrNull(uid))
-
     override suspend fun upload(
         uid: String,
         recipients: Set<String>,
@@ -560,11 +546,12 @@ internal class GoogleDrivePeerTransport(
         ciphertext = ciphertext,
         transferId = transferId,
         kind = kind,
-        ownerEmail = readerEmail(uid),
+        linkReader = true,
     )
 
     override suspend fun download(uid: String, fileId: String, limit: Long): ByteArray =
-        driveAccess().files.download(uid, fileId, limit)
+        if (fileId.startsWith("ck1_")) CloudKitDelivery.download(fileId, limit)
+        else driveAccess().files.download(uid, fileId, limit)
 
     override suspend fun delete(uid: String, fileId: String) {
         driveAccess().files.delete(uid, fileId)
@@ -675,8 +662,8 @@ private data class TrackedDriveUpload(
 )
 
 /**
- * User-owned Google Drive delivery engine for cross-platform (iPhone ↔ Android) paired groups.
- * Senders upload encrypted blobs ONCE to their own Google Drive with named reader permissions,
+ * Encrypted delivery engine for cross-platform (iPhone ↔ Android) paired groups.
+ * Senders upload one sealed blob per group to their native cloud,
  * notify peers via encrypted `peerPush` pointers (`FPD1`/`FPD3`), and delete blobs once all
  * recipients return silent `FPD2` delivery receipts (or after 24 hours).
  */
@@ -884,8 +871,7 @@ internal class PhoneMedia(
     }
 
     /**
-     * Uploads one encrypted blob per group to the sender's own Google Drive, grants named reader
-     * access to every target peer's verified Google Drive email, and delivers `FPD1` pointers over `peerPush`.
+     * One unlisted ciphertext per group. Only the encrypted peer pointer contains its key.
      */
     suspend fun enqueue(
         bytes: ByteArray,
@@ -902,23 +888,9 @@ internal class PhoneMedia(
         require(targets.all { it.state == MEMBER && it in current })
 
         val byGroup = targets.groupBy { it.group.lowercase(Locale.ROOT) }
-        for ((_, groupTargets) in byGroup) {
+        for ((index, groupTargets) in byGroup.values.withIndex()) {
+            val id = if (index == 0) id else UUID.randomUUID()
             val groupId = groupTargets.first().group
-            val recipientEmails = LinkedHashSet<String>(groupTargets.size)
-            var missingDriveCount = 0
-            for (row in groupTargets) {
-                val email = push.driveEmail(user, row.peer)
-                if (email != null) {
-                    recipientEmails.add(email)
-                } else {
-                    missingDriveCount++
-                }
-            }
-            if (missingDriveCount > 0) {
-                scope.launch(Dispatchers.IO) { runCatching { push.announceDriveInfoToPeers(force = true) } }
-                throw PeerDriveMissingEmailException(missingDriveCount)
-            }
-
             val (ciphertext, contentKey) = PeerDriveMedia.seal(
                 plaintext = bytes,
                 group = groupId,
@@ -927,7 +899,7 @@ internal class PhoneMedia(
             )
             val fileId = transport.upload(
                 uid = user,
-                recipients = recipientEmails,
+                recipients = emptySet(),
                 ciphertext = ciphertext,
                 transferId = id.toString(),
                 kind = if (type >= 3) "video" else "photo",
@@ -1196,7 +1168,6 @@ internal class PhoneMedia(
 
         for (row in push.memberships()) {
             if (row.state != MEMBER || user != uid()) continue
-            val email = push.driveEmail(user, row.peer) ?: continue
             val key = "${row.group}:${row.peer}:${row.owned}:${row.generation}"
             if (lastProfileDigest[key] != digest) {
                 if (uploadAndSendSnapshot(
@@ -1206,7 +1177,6 @@ internal class PhoneMedia(
                         kind = PeerDriveSnapshot.PROFILE_KIND,
                         row = row,
                         toOwner = !row.owned,
-                        recipientEmail = email,
                     )
                 ) {
                     lastProfileDigest[key] = digest
@@ -1221,7 +1191,6 @@ internal class PhoneMedia(
     private suspend fun publishRoster(user: String, row: PhoneMembership, force: Boolean) {
         if (!row.owned || row.state != MEMBER || user != uid()) return
         val transport = drive ?: return
-        val email = push.driveEmail(user, row.peer) ?: return
         val snapshot = buildOwnerRosterPayload(user, row) ?: return
         val digest = sha256Hex(snapshot)
         val key = "${row.group}:${row.peer}:${row.generation}"
@@ -1233,7 +1202,6 @@ internal class PhoneMedia(
                 kind = PeerDriveSnapshot.ROSTER_KIND,
                 row = row,
                 toOwner = false,
-                recipientEmail = email,
             )
         ) {
             lastRosterDigest[key] = digest
@@ -1294,7 +1262,6 @@ internal class PhoneMedia(
         kind: Int,
         row: PhoneMembership,
         toOwner: Boolean,
-        recipientEmail: String,
     ): Boolean {
         val id = UUID.randomUUID()
         val now = System.currentTimeMillis()
@@ -1308,7 +1275,7 @@ internal class PhoneMedia(
             )
             val fileId = transport.upload(
                 uid = user,
-                recipients = setOf(recipientEmail),
+                recipients = emptySet(),
                 ciphertext = ciphertext,
                 transferId = id.toString(),
                 kind = if (kind == PeerDriveSnapshot.ROSTER_KIND) "roster" else "profile",

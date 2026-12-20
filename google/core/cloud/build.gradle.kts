@@ -13,6 +13,19 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    buildFeatures { buildConfig = true }
+    buildTypes {
+        for (env in listOf("development", "production")) {
+            val config = layout.projectDirectory.file(System.getProperty("user.home") + "/.config/flashpaper/cloudkit-" + env)
+            val token = providers.environmentVariable("CLOUDKIT_" + env.uppercase())
+                .orElse(providers.fileContents(config).asText).orNull?.trim().orEmpty()
+            require(token.isEmpty() || token.matches(Regex("[a-zA-Z0-9_-]{64}")))
+            getByName(if (env == "development") "debug" else "release") {
+                buildConfigField("String", "CLOUDKIT_TOKEN", "\"$token\"")
+            }
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

@@ -48,14 +48,6 @@
 				<string>com.joeblau.flashpaper.spotify</string>
 			</array>
 		</dict>
-		<dict>
-			<key>CFBundleURLName</key>
-			<string>com.joeblau.flashpaper.googledrive</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>com.googleusercontent.apps.31889313846-2di0lver0vko76k30jlos9q45kepnv4f</string>
-			</array>
-		</dict>
 	</array>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>

@@ -72,7 +72,6 @@ struct PhoneGroupsView: View {
     @State private var ending: PhoneMembership?
     @State private var confirmingDeleteGroup = false
     @State private var deleteConfirmationText = ""
-    @State private var driveEmail = GoogleDriveClient.shared.connectedEmail
     private let push = PeerPush.shared
 
     private var title: String {
@@ -145,14 +144,10 @@ struct PhoneGroupsView: View {
                 Text(DeleteGroupAlertFactory.confirmationMessage(for: title))
             }
             .onAppear {
-                driveEmail = GoogleDriveClient.shared.connectedEmail
                 reload()
                 push.refresh()
             }
             .onReceive(push.groupChanges) { reload() }
-            .onReceive(GoogleDriveClient.shared.connectionChanged) {
-                driveEmail = GoogleDriveClient.shared.connectedEmail
-            }
             .task {
                 guard case let .owned(id) = selection else {
                     if case let .received(row) = selection { await PhoneMedia.shared.requestRoster(row) }
@@ -267,10 +262,9 @@ struct PhoneGroupsView: View {
             } header: {
                 Text("Android & Cross-Platform")
             } footer: {
-                Text("Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. Cross-platform flashes are stored encrypted in the sender’s Google Drive and pulled directly by members.")
+                Text("Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. Cross-platform flashes are encrypted before upload to iCloud or Google Drive. Anyone with the storage link can download ciphertext. Only members receive the key.")
             }
 
-            googleDriveSection
         }
 
         Section {
@@ -283,29 +277,6 @@ struct PhoneGroupsView: View {
             }
         } footer: {
             Text("Deleting this group permanently removes everybody from it.")
-        }
-    }
-
-    @ViewBuilder private var googleDriveSection: some View {
-        Section {
-            if let driveEmail {
-                LabeledContent {
-                    Text(driveEmail).foregroundStyle(.secondary)
-                } label: {
-                    Label("Connected", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green, .primary)
-                }
-            } else {
-                Button { connectGoogleDrive() } label: {
-                    Label("Connect Google Drive", systemImage: "externaldrive.badge.plus")
-                }
-            }
-        } header: {
-            Text("Google Drive (Android Sharing)")
-        } footer: {
-            Text(driveEmail == nil
-                 ? "Connect your Google Drive to send or pull encrypted photos and videos with Android members. Media never passes through Flashpaper servers."
-                 : "Encrypted cross-platform flashes are stored in your Google Drive until members pull them. Manage or disconnect in Menu → Cloud Storage.")
         }
     }
 
@@ -343,7 +314,6 @@ struct PhoneGroupsView: View {
             }
             Button(endLabel(row), role: .destructive) { ending = row }
         }
-        googleDriveSection
     }
 
     private func phoneName(_ row: PhoneMembership) -> String {
@@ -416,33 +386,6 @@ struct PhoneGroupsView: View {
 
     private func tap(_ row: PhoneMembership) {
         run("Group tap sent.") { try await push.tapGroup(row) }
-    }
-
-    private func connectGoogleDrive() {
-        guard !busy else { return }
-        let window = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)
-        guard let window else {
-            status = "Couldn’t open Google sign-in right now."
-            return
-        }
-        busy = true
-        status = ""
-        Task {
-            do {
-                try await GoogleDriveClient.shared.connect(from: window)
-                driveEmail = GoogleDriveClient.shared.connectedEmail
-                status = "Google Drive connected."
-            } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
-                status = ""
-            } catch {
-                status = error.localizedDescription
-            }
-            busy = false
-            reload()
-        }
     }
 
     private func run(_ success: String, failure: String = "Couldn’t reach every phone. Open Flashpaper on both phones and retry.",

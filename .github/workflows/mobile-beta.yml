@@ -60,11 +60,14 @@ jobs:
         run: ./apple/scripts/testflight.test.sh
       - name: Restore iOS Firebase client configuration
         env:
+          DRIVE_DOWNLOAD_KEY: ${{ secrets.IOS_DRIVE_DOWNLOAD_KEY }}
           FIREBASE_PLIST: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
         run: |
           : "${FIREBASE_PLIST:?Missing IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64}"
           file=apple/Flashpaper/SupportingFiles/GoogleService-Info.plist
           printf '%s' "$FIREBASE_PLIST" | base64 -D > "$file"
+          : "${DRIVE_DOWNLOAD_KEY:?Missing IOS_DRIVE_DOWNLOAD_KEY}"
+          plutil -replace DRIVE_DOWNLOAD_KEY -string "$DRIVE_DOWNLOAD_KEY" "$file"
           test "$(plutil -extract BUNDLE_ID raw "$file")" = com.joeblau.flashpaper
       - name: Select iPhone Simulator
         id: sim
@@ -103,11 +106,14 @@ jobs:
           persist-credentials: false
       - name: Restore iOS Firebase client configuration
         env:
+          DRIVE_DOWNLOAD_KEY: ${{ secrets.IOS_DRIVE_DOWNLOAD_KEY }}
           FIREBASE_PLIST: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
         run: |
           : "${FIREBASE_PLIST:?Missing IOS_GOOGLE_SERVICE_INFO_PLIST_BASE64}"
           file=apple/Flashpaper/SupportingFiles/GoogleService-Info.plist
           printf '%s' "$FIREBASE_PLIST" | base64 -D > "$file"
+          : "${DRIVE_DOWNLOAD_KEY:?Missing IOS_DRIVE_DOWNLOAD_KEY}"
+          plutil -replace DRIVE_DOWNLOAD_KEY -string "$DRIVE_DOWNLOAD_KEY" "$file"
           test "$(plutil -extract BUNDLE_ID raw "$file")" = com.joeblau.flashpaper
       - name: Verify release app and Messages extension
         run: ./apple/scripts/testflight.sh verify "$GITHUB_REF_NAME"
@@ -172,10 +178,14 @@ jobs:
           node --test scripts/*.test.mjs
       - name: Run Android unit tests and verify release bundle
         env:
+          CLOUDKIT_PRODUCTION: ${{ secrets.CLOUDKIT_PRODUCTION }}
+          CLOUDKIT_DEVELOPMENT: ${{ secrets.CLOUDKIT_DEVELOPMENT }}
           MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
           WEATHER_API_KEY: ${{ secrets.WEATHER_API_KEY }}
           GOOGLE_WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
         run: |
+          : "${CLOUDKIT_PRODUCTION:?Missing CLOUDKIT_PRODUCTION}"
+          : "${CLOUDKIT_DEVELOPMENT:?Missing CLOUDKIT_DEVELOPMENT}"
           : "${MAPS_API_KEY:?Missing MAPS_API_KEY}"
           : "${WEATHER_API_KEY:?Missing WEATHER_API_KEY}"
           : "${GOOGLE_WEB_CLIENT_ID:?Missing GOOGLE_WEB_CLIENT_ID}"

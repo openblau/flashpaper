@@ -201,7 +201,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
             stack.addArrangedSubview(inviteButton)
 
             config.title = "Invite Android"
-            config.subtitle = "One person per link. Uses your Google Drive."
+            config.subtitle = "One person per link. Uses iCloud."
             config.image = UIImage(systemName: "link.badge.plus")
             phoneLinkButton.configuration = config
             phoneLinkButton.accessibilityLabel = config.title
@@ -369,9 +369,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
                 guard let self, canPresentGroupShare else { return }
                 let detail: String
                 if crossPlatform {
-                    detail = GoogleDriveClient.shared.isConnected
-                        ? "This link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person."
-                        : "This link works once on iPhone or Android and expires in 24 hours. Connect Google Drive in Menu → Cloud Storage to share media with Android."
+                    detail = "This link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person."
                 } else {
                     detail = "Anyone on iPhone with this link can join directly through your iCloud share."
                 }

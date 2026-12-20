@@ -10,20 +10,12 @@ import os
 import UIKit
 
 nonisolated enum PeerDriveError: LocalizedError, Equatable {
-    case missingOwnDrive
-    case missingPeerDrive(count: Int)
     case deliveryFailed
 
     var errorDescription: String? {
         switch self {
-        case .missingOwnDrive:
-            "Connect Google Drive in Menu or Group Members to send flashes to Android members."
-        case .missingPeerDrive(let count):
-            count == 1
-                ? "Waiting for a cross-platform member to connect Google Drive. Ask them to open Flashpaper and try again."
-                : "Waiting for \(count) cross-platform members to connect Google Drive. Ask them to open Flashpaper and try again."
         case .deliveryFailed:
-            "Couldn’t upload this flash to your Google Drive. Check your connection and try again."
+            "Couldn’t upload this flash to iCloud. Check your connection and try again."
         }
     }
 }
@@ -39,7 +31,7 @@ nonisolated struct PeerDriveInfo: Equatable, Sendable {
     let displayName: String
 
     init(email: String, displayName: String = "", sentAt: Int64 = Int64(Date().timeIntervalSince1970), id: UUID = UUID()) throws {
-        guard let normalized = GoogleDriveAuthorization.normalizedEmail(email) else { throw PushError.invalid }
+        guard let normalized = PeerStorage.normalizedEmail(email) else { throw PushError.invalid }
         self.sentAt = sentAt
         self.id = id
         self.email = normalized
@@ -68,7 +60,7 @@ nonisolated struct PeerDriveInfo: Equatable, Sendable {
         let emailLen = Int(data[28])
         guard (3...128).contains(emailLen), data.count >= 30 + emailLen else { throw PushError.invalid }
         guard let rawEmail = String(data: data[29..<(29 + emailLen)], encoding: .utf8),
-              let email = GoogleDriveAuthorization.normalizedEmail(rawEmail),
+              let email = PeerStorage.normalizedEmail(rawEmail),
               email == rawEmail else { throw PushError.invalid }
         let nameOffset = 29 + emailLen
         let nameLen = Int(data[nameOffset])
@@ -87,8 +79,8 @@ nonisolated struct PeerDriveInfo: Equatable, Sendable {
 }
 
 /// Shared wire format with Android `PhoneMedia.kt` (`FPD1`).
-/// Carries the Google Drive file ID and fresh 32-byte ChaCha20-Poly1305 content key for an
-/// encrypted photo/video stored in the sender's own Google Drive. Zero media transits Flashpaper servers.
+/// Carries the storage ID and fresh 32-byte ChaCha20-Poly1305 content key for an
+/// encrypted photo/video stored in iCloud or Google Drive. Zero media transits Flashpaper servers.
 nonisolated struct PeerDriveMedia: Codable, Equatable, Sendable {
     static let magic = Data("FPD1".utf8)
     static let maximum = 64 * 1024 * 1024
@@ -138,7 +130,7 @@ nonisolated struct PeerDriveMedia: Codable, Equatable, Sendable {
         let senderBytes = Data(cleanSender.utf8)
         guard (1...4).contains(type), (1...Self.maximum).contains(size),
               contentKey.count == 32,
-              (1...128).contains(fileBytes.count), GoogleDriveAuthorization.isValidFileID(fileID),
+              (1...128).contains(fileBytes.count), PeerStorage.isValidFileID(fileID),
               senderBytes.count <= 64 else { throw PushError.invalid }
         var data = Self.magic
         data.append(type)
@@ -173,7 +165,7 @@ nonisolated struct PeerDriveMedia: Codable, Equatable, Sendable {
         let fileIDLen = Int(data[90])
         guard (1...128).contains(fileIDLen), data.count >= 92 + fileIDLen else { throw PushError.invalid }
         guard let fileID = String(data: data[91..<(91 + fileIDLen)], encoding: .utf8),
-              GoogleDriveAuthorization.isValidFileID(fileID) else { throw PushError.invalid }
+              PeerStorage.isValidFileID(fileID) else { throw PushError.invalid }
         let senderOffset = 91 + fileIDLen
         let senderLen = Int(data[senderOffset])
         guard senderLen <= 64, data.count == senderOffset + 1 + senderLen else { throw PushError.invalid }
@@ -297,7 +289,7 @@ nonisolated struct PeerDriveSnapshot: Codable, Equatable, Sendable {
         guard kind == Self.profileKind || (kind == Self.rosterKind && !toOwner),
               (1...PhoneRoster.maxPayloadBytes).contains(size),
               contentKey.count == 32,
-              (1...128).contains(fileBytes.count), GoogleDriveAuthorization.isValidFileID(fileID) else {
+              (1...128).contains(fileBytes.count), PeerStorage.isValidFileID(fileID) else {
             throw PushError.invalid
         }
         var data = Self.magic
@@ -332,7 +324,7 @@ nonisolated struct PeerDriveSnapshot: Codable, Equatable, Sendable {
         let fileIDLen = Int(data[90])
         guard (1...128).contains(fileIDLen), data.count == 91 + fileIDLen else { throw PushError.invalid }
         guard let fileID = String(data: data[91..<(91 + fileIDLen)], encoding: .utf8),
-              GoogleDriveAuthorization.isValidFileID(fileID) else { throw PushError.invalid }
+              PeerStorage.isValidFileID(fileID) else { throw PushError.invalid }
         return Self(
             kind: kind,
             group: group,
@@ -418,8 +410,8 @@ private nonisolated struct TrackedDriveUpload: Codable, Equatable, Sendable {
     let createdAtMS: Int64
 }
 
-/// User-owned Google Drive delivery engine for cross-platform (iPhone ↔ Android) paired groups.
-/// Senders upload encrypted blobs ONCE to their own Google Drive with named reader permissions,
+/// Encrypted delivery engine for cross-platform (iPhone ↔ Android) paired groups.
+/// Senders upload one sealed blob per group to their native cloud,
 /// notify peers via encrypted `peerPush` pointers (`FPD1`/`FPD3`), and delete blobs once all
 /// recipients send back silent `FPD2` delivery receipts (or after 24 hours).
 @MainActor
@@ -433,10 +425,10 @@ final class PhoneMedia {
 
     private let pushOverride: PeerPush?
     private var push: PeerPush { pushOverride ?? .shared }
-    private let drive = GoogleDriveClient.shared
+    private let storage = PeerStorage()
     private let log = Logger(subsystem: "com.joeblau.flashpaper", category: "PhoneMedia")
     private var syncTask: Task<Void, Never>?
-    private var lastPrune: Date = .distantPast
+
     private var activeDownloads = Set<UUID>()
     private var lastProfileDigest = [PhoneMembership.ID: Data]()
     private var lastRosterDigest = [PhoneMembership.ID: Data]()
@@ -487,10 +479,6 @@ final class PhoneMedia {
             defer { self.syncTask = nil }
             await self.syncPendingDownloads()
             await self.publishPendingProfilesAndRosters()
-            if Date().timeIntervalSince(self.lastPrune) >= 6 * 3600 {
-                self.lastPrune = Date()
-                await self.drive.pruneExpiredDeliveries()
-            }
         }
     }
 
@@ -508,56 +496,27 @@ final class PhoneMedia {
         try? await push.sendSilentControl(to: row.peer, payload: ack.encode())
     }
 
-    /// Uploads one encrypted blob to the sender's own Google Drive, grants reader access to every
-    /// target peer's verified Drive email, and delivers encrypted `FPD1` pointers over `peerPush`.
     func enqueue(_ payload: PhonePayload, id: UUID = UUID(), sent: Int64 = PeerDriveMedia.nowMS) async throws {
         guard push.identity() != nil, (1...PeerDriveMedia.maximum).contains(payload.bytes.count),
               (1...4).contains(payload.type), !payload.targets.isEmpty else { throw PushError.unavailable }
-        guard drive.isConnected else { throw PeerDriveError.missingOwnDrive }
 
         let members = push.memberships()
         for row in payload.targets {
             guard row.state == .member, members.contains(row) else { throw PushError.invalid }
         }
 
-        // Group targets by group UUID so each group send uploads one shared encrypted Drive blob.
+        // Group targets by group UUID so each group send uploads one shared encrypted CloudKit asset.
         let byGroup = Dictionary(grouping: payload.targets, by: \.group)
-        for (groupID, groupTargets) in byGroup {
-            var recipientEmails = Set<String>()
-            var missingDriveCount = 0
-            for row in groupTargets {
-                if let email = push.driveEmail(for: row.peer) {
-                    recipientEmails.insert(email)
-                } else {
-                    missingDriveCount += 1
-                }
-            }
-            if missingDriveCount > 0 {
-                // Proactively nudge our own Drive info so peers exchange emails promptly.
-                Task { await self.push.announceDriveInfoToPeers() }
-                throw PeerDriveError.missingPeerDrive(count: missingDriveCount)
-            }
-
+        for (index, entry) in byGroup.enumerated() {
+            let (groupID, groupTargets) = entry
+            let id = index == 0 ? id : UUID()
             let sealed = try PeerDriveMedia.seal(
                 plaintext: payload.bytes,
                 group: groupID,
                 type: payload.type,
                 id: id
             )
-            let fileID: String
-            do {
-                fileID = try await drive.uploadEncryptedDelivery(
-                    ciphertext: sealed.ciphertext,
-                    recipients: recipientEmails,
-                    transferID: id.uuidString,
-                    kind: payload.type >= 3 ? "video" : "photo"
-                )
-            } catch let driveError as GoogleDriveError {
-                throw driveError
-            } catch {
-                throw PeerDriveError.deliveryFailed
-            }
-
+            let fileID = try await storage.upload(sealed.ciphertext)
             let peerKeys = Set(groupTargets.map { $0.peer.pushBase64 })
             recordTrackedUpload(TrackedDriveUpload(
                 transferID: id,
@@ -589,8 +548,7 @@ final class PhoneMedia {
             }
 
             if sentCount == 0 {
-                removeTrackedUpload(transferID: id)
-                try? await drive.delete(fileID: fileID)
+                await deleteDelivery(fileID)
                 throw PeerDriveError.deliveryFailed
             }
         }
@@ -652,9 +610,7 @@ final class PhoneMedia {
         }
         let item = PendingDriveSnapshotItem(peer: peer, pointer: pointer)
         enqueuePendingSnapshot(item)
-        if drive.isConnected {
-            await downloadSnapshotItem(item)
-        }
+        await downloadSnapshotItem(item)
         return .newData
     }
 
@@ -677,20 +633,15 @@ final class PhoneMedia {
         let peerKey = peer.pushBase64
         var uploads = loadTrackedUploads()
         guard let index = uploads.firstIndex(where: { $0.transferID == ack.id }) else { return .noData }
-        uploads[index].pendingPeers.remove(peerKey)
+        guard uploads[index].pendingPeers.remove(peerKey) != nil else { return .noData }
+        saveTrackedUploads(uploads)
         if uploads[index].pendingPeers.isEmpty {
-            let fileID = uploads[index].fileID
-            uploads.remove(at: index)
-            saveTrackedUploads(uploads)
-            try? await drive.delete(fileID: fileID)
-        } else {
-            saveTrackedUploads(uploads)
+            await deleteDelivery(uploads[index].fileID)
         }
         return .newData
     }
 
     func syncPendingDownloads() async {
-        guard drive.isConnected else { return }
         for item in loadPendingMedia() {
             guard !Task.isCancelled else { return }
             await downloadMediaItem(item)
@@ -704,7 +655,6 @@ final class PhoneMedia {
     // MARK: - Private Download & Forwarding
 
     private func pullMediaInBackground(expectedID: UUID) async {
-        guard drive.isConnected else { return }
         let app = UIApplication.shared
         var bgTaskID: UIBackgroundTaskIdentifier = .invalid
         let task = Task { [weak self] in
@@ -743,14 +693,13 @@ final class PhoneMedia {
             await sendAck(kind: .media, group: pointer.group, generation: pointer.generation, toOwner: !pointer.toOwner, id: pointer.id, peer: item.peer)
             return
         }
-        guard drive.isConnected else { return }
 
         activeDownloads.insert(pointer.id)
         defer { activeDownloads.remove(pointer.id) }
         InboxNotificationReconciler.shared.recordPeerMediaProgress(pointer.id.uuidString)
 
         do {
-            let ciphertext = try await drive.download(fileID: pointer.fileID, limit: pointer.size + 28)
+            let ciphertext = try await storage.download(fileID: pointer.fileID, limit: pointer.size + 28)
             let plaintext = try pointer.open(ciphertext: ciphertext)
 
             guard !Task.isCancelled, let account = AccountScope.current()?.recordName,
@@ -811,7 +760,7 @@ final class PhoneMedia {
                 id: pointer.id,
                 peer: item.peer
             )
-        } catch GoogleDriveError.notFound {
+        } catch PeerStorage.Failure.notFound {
             // File already expired or removed from sender's Drive.
             removePendingMedia(id: pointer.id)
         } catch {
@@ -827,13 +776,12 @@ final class PhoneMedia {
             removePendingSnapshot(id: pointer.id)
             return
         }
-        guard drive.isConnected else { return }
 
         activeDownloads.insert(pointer.id)
         defer { activeDownloads.remove(pointer.id) }
 
         do {
-            let ciphertext = try await drive.download(fileID: pointer.fileID, limit: pointer.size + 28)
+            let ciphertext = try await storage.download(fileID: pointer.fileID, limit: pointer.size + 28)
             let plaintext = try pointer.open(ciphertext: ciphertext)
             if pointer.kind == PeerDriveSnapshot.rosterKind {
                 if !row.owned, let roster = await PhoneRoster.decode(plaintext, sent: pointer.sent) {
@@ -854,7 +802,7 @@ final class PhoneMedia {
                 id: pointer.id,
                 peer: item.peer
             )
-        } catch GoogleDriveError.notFound {
+        } catch PeerStorage.Failure.notFound {
             removePendingSnapshot(id: pointer.id)
         } catch {
             log.error("Drive snapshot download deferred")
@@ -862,18 +810,17 @@ final class PhoneMedia {
     }
 
     private func publishPendingProfilesAndRosters() async {
-        guard drive.isConnected, let alias = Current.cloudKitUserSubject.value else { return }
+        guard let alias = Current.cloudKitUserSubject.value else { return }
         let payload = await PhoneRoster.profilePayload(alias)
         let profileDigest = Data(SHA256.hash(data: payload))
         for row in push.memberships() where row.state == .member {
-            guard !Task.isCancelled, let email = push.driveEmail(for: row.peer) else { continue }
+            guard !Task.isCancelled else { continue }
             if lastProfileDigest[row.id] != profileDigest {
                 if await uploadAndSendSnapshot(
                     plaintext: payload,
                     kind: PeerDriveSnapshot.profileKind,
                     row: row,
-                    toOwner: !row.owned,
-                    recipientEmail: email
+                    toOwner: !row.owned
                 ) {
                     lastProfileDigest[row.id] = profileDigest
                 }
@@ -885,8 +832,7 @@ final class PhoneMedia {
     }
 
     private func publishRoster(for row: PhoneMembership, force: Bool) async {
-        guard row.owned, row.state == .member, drive.isConnected,
-              let email = push.driveEmail(for: row.peer),
+        guard row.owned, row.state == .member,
               let snapshot = await PhoneRoster.snapshot(for: row) else { return }
         let digest = Data(SHA256.hash(data: snapshot))
         guard force || lastRosterDigest[row.id] != digest else { return }
@@ -894,8 +840,7 @@ final class PhoneMedia {
             plaintext: snapshot,
             kind: PeerDriveSnapshot.rosterKind,
             row: row,
-            toOwner: false,
-            recipientEmail: email
+            toOwner: false
         ) {
             lastRosterDigest[row.id] = digest
         }
@@ -905,20 +850,14 @@ final class PhoneMedia {
         plaintext: Data,
         kind: UInt8,
         row: PhoneMembership,
-        toOwner: Bool,
-        recipientEmail: String
+        toOwner: Bool
     ) async -> Bool {
         let id = UUID()
         let now = PeerDriveMedia.nowMS
         var uploadedFileID: String?
         do {
             let sealed = try PeerDriveSnapshot.seal(plaintext: plaintext, group: row.group, kind: kind, id: id)
-            let fileID = try await drive.uploadEncryptedDelivery(
-                ciphertext: sealed.ciphertext,
-                recipients: [recipientEmail],
-                transferID: id.uuidString,
-                kind: kind == PeerDriveSnapshot.rosterKind ? "roster" : "profile"
-            )
+            let fileID = try await storage.upload(sealed.ciphertext)
             uploadedFileID = fileID
             recordTrackedUpload(TrackedDriveUpload(
                 transferID: id,
@@ -941,8 +880,7 @@ final class PhoneMedia {
             return true
         } catch {
             if let uploadedFileID {
-                removeTrackedUpload(transferID: id)
-                try? await drive.delete(fileID: uploadedFileID)
+                await deleteDelivery(uploadedFileID)
             }
             return false
         }
@@ -1043,7 +981,7 @@ final class PhoneMedia {
     private func saveTrackedUploads(_ uploads: [TrackedDriveUpload]) {
         if uploads.isEmpty {
             push.defaults.removeObject(forKey: trackedUploadsKey)
-        } else if let data = try? JSONEncoder().encode(Array(uploads.suffix(256))) {
+        } else if let data = try? JSONEncoder().encode(uploads) {
             push.defaults.set(data, forKey: trackedUploadsKey)
         }
     }
@@ -1054,8 +992,18 @@ final class PhoneMedia {
         saveTrackedUploads(list)
     }
 
-    private func removeTrackedUpload(transferID: UUID) {
-        saveTrackedUploads(loadTrackedUploads().filter { $0.transferID != transferID })
+    // Keep a failed deletion durable so the next refresh retries it.
+    private func deleteDelivery(_ fileID: String) async {
+        do {
+            try await storage.delete(fileID: fileID)
+            saveTrackedUploads(loadTrackedUploads().filter { $0.fileID != fileID })
+        } catch {
+            var uploads = loadTrackedUploads()
+            if let index = uploads.firstIndex(where: { $0.fileID == fileID }) {
+                uploads[index].pendingPeers.removeAll()
+                saveTrackedUploads(uploads)
+            }
+        }
     }
 
     private func pruneExpiredLocalState() {
@@ -1070,15 +1018,8 @@ final class PhoneMedia {
             if validSnapshots.isEmpty { push.defaults.removeObject(forKey: pendingSnapshotsKey) }
             else { push.defaults.set(data, forKey: pendingSnapshotsKey) }
         }
-        let uploads = loadTrackedUploads()
-        let (expired, active) = uploads.reduce(into: ([TrackedDriveUpload](), [TrackedDriveUpload]())) { acc, item in
-            if item.createdAtMS < cutoff { acc.0.append(item) } else { acc.1.append(item) }
-        }
-        if !expired.isEmpty {
-            saveTrackedUploads(active)
-            for item in expired {
-                Task { try? await self.drive.delete(fileID: item.fileID) }
-            }
+        for item in loadTrackedUploads() where item.createdAtMS < cutoff || item.pendingPeers.isEmpty {
+            Task { await self.deleteDelivery(item.fileID) }
         }
     }
 }

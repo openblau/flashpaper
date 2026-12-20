@@ -12,10 +12,8 @@ import WeatherKit
 
 final class MenuViewController: UIViewController {
     var isFlushingMessages = false
-    var isConnectingDrive = false
     var inboxNotifications = InboxNotificationReconciler.shared
     private var pendingMediaObservation: AnyCancellable?
-    private var driveObservation: AnyCancellable?
 
     static let sections: [SectionItem] = [
         SectionItem(header: L10n.titleProfile, menuItems: [
@@ -47,9 +45,6 @@ final class MenuViewController: UIViewController {
                         MenuItem(action: .autoFlushPolicy, systemName: "clock.arrow.circlepath",
                                  titleText: "Auto-Flush Server Messages",
                                  subtitleText: AutoFlushPolicy.current().subtitle),
-                        MenuItem(action: .googleDrive, systemName: "externaldrive.connected.to.line.below",
-                                 titleText: "Google Drive",
-                                 subtitleText: "Connect for Android groups"),
                     ]),
         SectionItem(header: "Security",
                     menuItems: [
@@ -123,16 +118,11 @@ final class MenuViewController: UIViewController {
             .sink { [weak self] _ in
                 self?.reloadRows(for: [.clearPendingMedia])
             }
-        driveObservation = GoogleDriveClient.shared.connectionChanged
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.reloadRows(for: [.googleDrive])
-            }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        reloadRows(for: [.profile, .music, .autoFlushPolicy, .googleDrive])
+        reloadRows(for: [.profile, .music, .autoFlushPolicy])
     }
 
     // MARK: - Actions
@@ -220,7 +210,7 @@ final class MenuViewController: UIViewController {
     private func chooseInviteChannel(for group: CKRecord) {
         let sheet = UIAlertController(
             title: "Invite to \(GroupInvitation.name(of: group))",
-            message: "iPhone members use iCloud directly. Android members pull encrypted flashes from your Google Drive.",
+            message: "Your phone sends encrypted flashes through iCloud.",
             preferredStyle: .actionSheet
         )
         sheet.addAction(UIAlertAction(title: "iPhone (iCloud)", style: .default) { [weak self] _ in
@@ -362,57 +352,6 @@ final class MenuViewController: UIViewController {
             popover.sourceRect = (sourceView ?? view).bounds
         }
         present(sheet, animated: true)
-    }
-
-    func presentGoogleDriveAction(sourceView: UIView?) {
-        guard !isConnectingDrive else { return }
-        if let email = GoogleDriveClient.shared.connectedEmail {
-            let sheet = UIAlertController(
-                title: "Google Drive",
-                message: "Connected as \(email). Used only to store and pull encrypted flashes shared with Android members. iPhone-to-iPhone groups stay on iCloud.",
-                preferredStyle: .actionSheet
-            )
-            sheet.addAction(UIAlertAction(title: "Disconnect Google Drive", style: .destructive) { [weak self] _ in
-                Haptics.play(.warning)
-                try? GoogleDriveClient.shared.disconnect()
-                self?.reloadRows(for: [.googleDrive], with: .automatic)
-            })
-            sheet.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel) { _ in
-                Haptics.play(.cancel)
-            })
-            if let popover = sheet.popoverPresentationController {
-                popover.sourceView = sourceView ?? view
-                popover.sourceRect = (sourceView ?? view).bounds
-            }
-            present(sheet, animated: true)
-            return
-        }
-
-        guard let window = view.window else { return }
-        isConnectingDrive = true
-        reloadRows(for: [.googleDrive])
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                self.isConnectingDrive = false
-                self.reloadRows(for: [.googleDrive])
-            }
-            do {
-                try await GoogleDriveClient.shared.connect(from: window)
-                Haptics.play(.success)
-            } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
-                Haptics.play(.cancel)
-            } catch {
-                Haptics.play(.error)
-                let alert = UIAlertController(
-                    title: "Google Drive",
-                    message: error.localizedDescription,
-                    preferredStyle: .alert
-                )
-                alert.addAction(UIAlertAction(title: L10n.titleDone, style: .default))
-                self.present(alert, animated: true)
-            }
-        }
     }
 
     func performServerMessageFlush(olderThan window: MessageFlushWindow) {

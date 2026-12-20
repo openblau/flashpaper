@@ -455,10 +455,6 @@ class PeerPush internal constructor(
         return normalizeDriveEmail(prefs.getString("drive.email.${key.publicKey.web64()}.$peerId", null))
     }
 
-    internal fun rememberDriveEmail(email: String, peerId: String, key: AgreementKeyPair) {
-        val normalized = normalizeDriveEmail(email) ?: return
-        prefs.edit().putString("drive.email.${key.publicKey.web64()}.$peerId", normalized).commit()
-    }
 
     internal fun storePeerProfileSnapshot(user: String, row: PhoneMembership, payload: ByteArray) {
         if (user != uid() || payload.isEmpty()) return
@@ -489,52 +485,6 @@ class PeerPush internal constructor(
         post(user, mapOf("action" to "notify", "route" to ch.destination, "box" to ch.sealBytes(pointer.encode())))
     }
 
-    internal fun shouldReplyDriveInfo(ownerId: String, peerId: String, now: Long, hadEmail: Boolean): Boolean {
-        if (!hadEmail) return true
-        return WallClock.isDue(prefs.getLong("drive.announced.$ownerId.$peerId", 0L), now, DRIVE_INFO_REPLY_COOLDOWN_MS)
-    }
-
-    internal suspend fun announceDriveInfoToPeers(
-        force: Boolean = false,
-        onlyPeerId: String? = null,
-    ) = withContext(Dispatchers.IO) {
-        val user = uid() ?: return@withContext
-        val email = driveTransport?.readerEmail(user) ?: return@withContext
-        val displayName = (authState.value as? AuthState.SignedIn)
-            ?.takeIf { !it.needsProfileSetup && it.user.uid == user }
-            ?.user?.displayName.orEmpty()
-        val cleanName = clampUtf8(FlashPreview.from(displayName, 1).sender, 64)
-        val payload = runCatching { PeerDriveInfo(email = email, displayName = cleanName).encode() }.getOrNull()
-            ?: return@withContext
-        val now = clockMs()
-        val digest = "$email|$cleanName"
-        for (key in activeIdentities(user)) {
-            val ownerId = key.publicKey.web64()
-            for (peer in deliveryPeers(key)) {
-                if (user != uid()) return@withContext
-                val peerId = peer.web64()
-                if (onlyPeerId != null && peerId != onlyPeerId) continue
-                val sentKey = "drive.announced.$ownerId.$peerId"
-                val digestKey = "drive.announced.digest.$ownerId.$peerId"
-                if (!force &&
-                    prefs.getString(digestKey, null) == digest &&
-                    !WallClock.isDue(prefs.getLong(sentKey, 0L), now, 43_200_000L)
-                ) continue
-                try {
-                    val ch = PeerChannel(key, peer)
-                    postSilent(user, ch.destination, ch.sealBytes(payload))
-                    prefs.edit()
-                        .putLong(sentKey, now)
-                        .putString(digestKey, digest)
-                        .apply()
-                } catch (cancel: kotlinx.coroutines.CancellationException) {
-                    throw cancel
-                } catch (_: Exception) {
-                    FirebaseRuntime.safeLogWarn("PeerPush", "Drive info announce deferred")
-                }
-            }
-        }
-    }
 
     private data class CachedMembershipsSnapshot(
         val uid: String,
@@ -1325,9 +1275,7 @@ class PeerPush internal constructor(
         // started earlier may still be publishing a snapshot read before the revalidation, so the
         // cache is dropped under the same lock loadMemberships holds.
         invalidateMemberships()
-        if (!rateLimited) {
-            announceDriveInfoToPeers(force = false)
-        }
+
         media.syncInBackground(peerId = null)
         Unit
     }
@@ -1904,7 +1852,6 @@ class PeerPush internal constructor(
         val followUp: PeerPushFollowUp = {
             runCatching { refresh() }
             runCatching { transmit(key, effect.entry, GroupSignal.Action.CONFIRM) }
-            runCatching { announceDriveInfoToPeers(force = true) }
             runCatching { post(user, mapOf("action" to "revoke", "route" to route, "owner" to stored.substringAfter(' '))) }
         }
         if (followUps != null) followUps.add(followUp) else scope.launch { followUp() }
@@ -2321,8 +2268,6 @@ class PeerPush internal constructor(
                         ?: return result()
                     if (uid() != user) return result()
                     if (!recordReplayId("driveinfo:${info.id}", history, now)) return result()
-                    val hadEmail = driveEmail(user, peerId) != null
-                    rememberDriveEmail(info.email, peerId, key)
                     if (info.displayName.isNotEmpty()) {
                         val profileKey = "profile.name.${key.publicKey.web64()}.$peerId"
                         if (prefs.getString(profileKey, null) != info.displayName) {
@@ -2330,9 +2275,7 @@ class PeerPush internal constructor(
                             groupChanges.update { it + 1 }
                         }
                     }
-                    if (shouldReplyDriveInfo(key.publicKey.web64(), peerId, clockMs(), hadEmail)) {
-                        followUps.add { runCatching { announceDriveInfoToPeers(force = true, onlyPeerId = peerId) } }
-                    }
+
                     media.refresh()
                     FirebaseRuntime.safeLogInfo("PeerPush", "Received authenticated peer Drive info")
                     return result(handled = true)
@@ -2427,8 +2370,6 @@ class PeerPush internal constructor(
                         now = now,
                         allowPreemptiveRemove = isPaired,
                     ) ?: return result()
-                    val becameMember = effect.entry.state == State.MEMBER &&
-                        previousRows.none { it.group == effect.entry.group && it.peer == effect.entry.peer && it.owned == effect.entry.owned && it.state == State.MEMBER }
                     if (effect.entry !in previousRows) put(key, effect.entry)
                     if (effect.entry.state == State.CLOSED) {
                         revokeRouteIfUnused(user, key, effect.entry.peer, followUps)
@@ -2437,9 +2378,7 @@ class PeerPush internal constructor(
                         runCatching { transmit(key, target, action) }
                             .onFailure { FirebaseRuntime.safeLogWarn("PeerPush", "Group reply unavailable") }
                     }
-                    if (becameMember) {
-                        followUps.add { runCatching { announceDriveInfoToPeers(force = true, onlyPeerId = peerId) } }
-                    }
+
                     effect
                 } else null
 
@@ -2497,7 +2436,6 @@ class PeerPush internal constructor(
     companion object {
         private const val ROUTE_REGISTRATION_INTERVAL_MS = 86_400_000L
         private const val KEY_ROTATION_RESEND_INTERVAL_MS = 21_600_000L
-        internal const val DRIVE_INFO_REPLY_COOLDOWN_MS = 30_000L
         private const val REPLAY_WINDOW_MS = 2 * 86_400_000L
         private const val MAX_CLOSED_PER_PEER = 32
         private const val MAX_PENDING_PEER_MEDIA = 128

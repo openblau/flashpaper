@@ -23,35 +23,6 @@ import Testing
 import UIKit
 @testable import Flashpaper
 
-private nonisolated final class DriveFixtureProtocol: URLProtocol, @unchecked Sendable {
-    static let requests = Mutex<[(method: String, path: String, body: String)]>([])
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
-
-    override func startLoading() {
-        guard let url = request.url else { return }
-        var bytes = request.httpBody ?? Data()
-        if let stream = request.httpBodyStream {
-            stream.open()
-            defer { stream.close() }
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let count = stream.read(&buffer, maxLength: buffer.count)
-                if count <= 0 { break }
-                bytes.append(buffer, count: count)
-            }
-        }
-        let bodyText = String(data: bytes, encoding: .utf8) ?? ""
-        Self.requests.withLock { $0.append((request.httpMethod ?? "", url.path, bodyText)) }
-        let responseBody = url.path == "/upload/drive/v3/files" ? #"{"id":"driveFile123"}"# : "{}"
-        let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(responseBody.utf8))
-        client?.urlProtocolDidFinishLoading(self)
-    }
-}
-
 private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked Sendable {
     static let commands = Mutex<[String]>([])
     static let privateSession = Mutex(false)
@@ -1143,93 +1114,14 @@ struct ProximityPairingTests {
         #expect(PhoneProfile(name: "Flashpaper User", jpeg: Data([1, 2, 3])).jpeg == nil)
     }
 
-    @Test("Google Drive OAuth PKCE, email/fileID validation, and multipart body formatting")
-    func googleDriveAuthorizationValidation() throws {
-        let auth = GoogleDriveAuthorization(
-            clientID: "123.apps.googleusercontent.com",
-            reversedClientID: "com.googleusercontent.apps.123",
-            state: "fixed-state",
-            verifier: "fixed-verifier-value"
-        )
-        #expect(auth.redirectURI == "com.googleusercontent.apps.123:/oauth2redirect/google")
-        let query = try #require(URLComponents(url: auth.url, resolvingAgainstBaseURL: false)?.queryItems)
-        #expect(query.first { $0.name == "scope" }?.value == "openid email https://www.googleapis.com/auth/drive.file")
-        #expect(query.first { $0.name == "code_challenge_method" }?.value == "S256")
-        #expect(query.first { $0.name == "access_type" }?.value == "offline")
-        let callback = try #require(URL(string: "com.googleusercontent.apps.123:/oauth2redirect/google?state=fixed-state&code=abc123"))
-        #expect(try auth.code(from: callback) == "abc123")
-        let callbackWithFragment = try #require(URL(string: "com.googleusercontent.apps.123:/oauth2redirect/google?state=fixed-state&code=abc123#done"))
-        #expect(try auth.code(from: callbackWithFragment) == "abc123")
-        let wrongState = try #require(URL(string: "com.googleusercontent.apps.123:/oauth2redirect/google?state=wrong&code=abc123"))
-        #expect(throws: GoogleDriveError.self) { try auth.code(from: wrongState) }
-        #expect(GoogleDriveAuthorization.normalizedEmail("  User@Gmail.com \n") == "user@gmail.com")
-        #expect(GoogleDriveAuthorization.normalizedEmail("bad email@gmail.com") == nil)
-        #expect(GoogleDriveAuthorization.isValidFileID("1AbC_dEf-0123456789"))
-        #expect(!GoogleDriveAuthorization.isValidFileID("../etc/passwd"))
-        #expect(!GoogleDriveAuthorization.isValidFileID(""))
-        let body = GoogleDriveAuthorization.multipartBody(
-            metadataJSON: Data("{\"name\":\"x\"}".utf8),
-            binary: Data([0xde, 0xad, 0xbe, 0xef]),
-            boundary: "b1"
-        )
-        let prefix = try #require(String(data: body.prefix(70), encoding: .utf8))
-        #expect(prefix.hasPrefix("--b1\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"x\"}"))
-    }
-
-    @MainActor @Test("Google Drive peer uploads skip self-reader grants and keep named peer grants")
-    func googleDriveUploadSkipsSelfReaderGrant() async throws {
-        DriveFixtureProtocol.requests.withLock { $0.removeAll() }
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [DriveFixtureProtocol.self]
-        let drive = GoogleDriveClient(
-            clientID: "123.apps.googleusercontent.com",
-            reversedClientID: "com.googleusercontent.apps.123",
-            apiRoot: URL(string: "https://drive.test.local")!,
-            configuration: config,
-            loadFromKeychain: false
-        )
-        drive.seedForTesting(accessToken: "test-token", email: "same@example.com")
-
-        let selfFileID = try await drive.uploadEncryptedDelivery(
-            ciphertext: Data([1, 2, 3, 4]),
-            recipients: ["SAME@example.com"],
-            transferID: "tx-self",
-            kind: "photo"
-        )
-        #expect(selfFileID == "driveFile123")
-        let afterSelf = DriveFixtureProtocol.requests.withLock { $0 }
-        #expect(afterSelf.map(\.path) == ["/upload/drive/v3/files"])
-
-        DriveFixtureProtocol.requests.withLock { $0.removeAll() }
-        let mixedFileID = try await drive.uploadEncryptedDelivery(
-            ciphertext: Data([5, 6, 7, 8]),
-            recipients: ["same@example.com", "friend@example.com"],
-            transferID: "tx-mixed",
-            kind: "photo"
-        )
-        #expect(mixedFileID == "driveFile123")
-        let afterMixed = DriveFixtureProtocol.requests.withLock { $0 }
-        #expect(afterMixed.map(\.path) == ["/upload/drive/v3/files", "/drive/v3/files/driveFile123/permissions"])
-        #expect(afterMixed[1].body.contains("friend@example.com"))
-        #expect(!afterMixed[1].body.contains("same@example.com"))
-    }
-
-    @MainActor @Test("PeerPush replies to repeated FPD0 nudges after cooldown without ping-ponging")
-    func driveInfoNudgeRepliesAfterCooldown() throws {
-        let suite = UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let local = Curve25519.KeyAgreement.PrivateKey()
-        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
-        let push = PeerPush(defaults: defaults, identity: { local })
-        let owner = local.publicKey.rawRepresentation
-        let stampKey = "peer.drive.announced." + owner.pushBase64 + "." + peer.pushBase64
-        let baseNow: TimeInterval = 1_800_000_000
-
-        #expect(push.shouldReplyDriveInfo(owner: owner, peer: peer, now: baseNow, hadEmail: false))
-        defaults.set("me@example.com|Me|\(Int64(baseNow))", forKey: stampKey)
-        #expect(!push.shouldReplyDriveInfo(owner: owner, peer: peer, now: baseNow + 10, hadEmail: true))
-        #expect(push.shouldReplyDriveInfo(owner: owner, peer: peer, now: baseNow + 31, hadEmail: true))
+    @Test("Anonymous Drive downloads stay on the fixed API endpoint and require a valid file ID")
+    func downloadRequest() throws {
+        let request = try PeerStorage.request(id: "abc_123-A", key: "fixture")
+        #expect(request.url?.absoluteString == "https://www.googleapis.com/drive/v3/files/abc_123-A?alt=media")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(request.value(forHTTPHeaderField: "X-Goog-Api-Key") == "fixture")
+        #expect(throws: (any Error).self) { try PeerStorage.request(id: "../bad", key: "fixture") }
+        #expect(throws: (any Error).self) { try PeerStorage.request(id: "abc", key: "") }
     }
 
     @MainActor @Test("Drive profile and roster snapshots round-trip encrypted payloads and stay scoped to the exact membership")
