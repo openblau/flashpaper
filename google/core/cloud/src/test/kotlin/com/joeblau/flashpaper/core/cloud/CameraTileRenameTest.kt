@@ -124,8 +124,10 @@ class CameraTileRenameTest {
     @Test fun remotePeerRotationMovesSensorChoicesAndGroupOrderToTheNewTileId() = runBlocking {
         val f = fixture()
         try {
-            val oldPeer = PublicKeyCryptography.generateAgreementKeyPair().publicKey
-            val newPeer = PublicKeyCryptography.generateAgreementKeyPair().publicKey
+            val oldPair = PublicKeyCryptography.generateAgreementKeyPair()
+            val newPair = PublicKeyCryptography.generateAgreementKeyPair()
+            val oldPeer = oldPair.publicKey
+            val newPeer = newPair.publicKey
             val crew = member(UUID.randomUUID().toString(), oldPeer, "Crew")
             val club = member(UUID.randomUUID().toString(), oldPeer, "Club")
             pairAndStore(f.local, oldPeer, crew, club)
@@ -139,8 +141,12 @@ class CameraTileRenameTest {
             f.sensors.setEnabled(f.uid, newClub, SensorSetting.WEATHER, true)
             f.groups.saveGroupOrder(listOf("owned-a", oldCrew, "owned-b", oldClub, newClub))
 
-            f.push.migrateRemotePeer(oldPeer, newPeer, f.local)
-            f.push.applyPendingCameraTileRenames()
+            // The remote peer announces its rotation over FPK1; the receive path and its follow-ups move the state.
+            val sender = PeerChannel(oldPair, f.local.publicKey)
+            val box = sender.sealBytes(PeerKeyRotate.create(oldPair, newPair, f.local.publicKey, id = UUID.randomUUID()))
+            val received = f.push.receive(mapOf("route" to sender.destination, "box" to box))
+            assertTrue(received.handled)
+            received.followUps.forEach { it() }
 
             val newCrew = requireNotNull(f.phoneTile(crew.group)).id
             assertNotEquals(oldCrew, newCrew)
