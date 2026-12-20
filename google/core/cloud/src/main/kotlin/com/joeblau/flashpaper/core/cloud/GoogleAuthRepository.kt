@@ -382,8 +382,10 @@ class GoogleAuthRepository(
             val prefs = safeReadPreferences()
             val cachedUid = prefs[KEY_UID]
             val isDemo = prefs[KEY_IS_DEMO] ?: false
+            val staleLocalFallback = cachedUid != null &&
+                isStaleLocalGoogleFallback(cachedUid, isDemo, firebaseAvailable = isFirebaseAvailable)
 
-            if (isFirebaseAvailable && !isDemo) {
+            if (isFirebaseAvailable && (!isDemo || staleLocalFallback)) {
                 val firebaseUser = firebase.currentIdentity()
                 if (firebaseUser == null) {
                     clearLocalSessionLocked()
@@ -729,9 +731,9 @@ class GoogleAuthRepository(
             return AuthState.SignedOut
         }
         val isDemo = prefs[KEY_IS_DEMO] ?: !isFirebaseAvailable
-        if (isFirebaseAvailable && !isDemo) {
+        if (isFirebaseAvailable && (!isDemo || isStaleLocalGoogleFallback(uid, isDemo, firebaseAvailable = true))) {
             val firebaseUid = firebase.currentIdentity()?.uid
-            if (!shouldRestorePersistedIdentity(uid, firebaseUid, isDemo = false, firebaseAvailable = true)) {
+            if (!shouldRestorePersistedIdentity(uid, firebaseUid, isDemo = isDemo, firebaseAvailable = true)) {
                 clearLocalSessionLocked()
                 return AuthState.SignedOut
             }
@@ -802,14 +804,29 @@ class GoogleAuthRepository(
 
     companion object {
         const val DEFAULT_DEMO_UID: String = "demo-local-user"
+        private const val LOCAL_FALLBACK_UID_PREFIX: String = "local-"
         private const val RECENT_LOGIN_WINDOW_MS: Long = 4L * 60L * 1000L
+
+        /**
+         * A Google Sign-In completed on a build missing `google-services.json` persists a `local-*`
+         * fallback UID with `isDemo = true`. Once Firebase is configured, never stay trapped in that
+         * offline fallback where cloud push and phone pairing silently fail.
+         */
+        internal fun isStaleLocalGoogleFallback(
+            cachedUid: String,
+            isDemo: Boolean,
+            firebaseAvailable: Boolean,
+        ): Boolean = firebaseAvailable && isDemo && cachedUid.startsWith(LOCAL_FALLBACK_UID_PREFIX)
 
         internal fun shouldRestorePersistedIdentity(
             cachedUid: String,
             firebaseUid: String?,
             isDemo: Boolean,
             firebaseAvailable: Boolean,
-        ): Boolean = isDemo || !firebaseAvailable || cachedUid == firebaseUid
+        ): Boolean {
+            if (isStaleLocalGoogleFallback(cachedUid, isDemo, firebaseAvailable)) return false
+            return isDemo || !firebaseAvailable || cachedUid == firebaseUid
+        }
 
         internal fun shouldReauthenticateBeforeDeletion(lastSignInMs: Long?, nowMs: Long): Boolean =
             lastSignInMs == null || nowMs - lastSignInMs > RECENT_LOGIN_WINDOW_MS

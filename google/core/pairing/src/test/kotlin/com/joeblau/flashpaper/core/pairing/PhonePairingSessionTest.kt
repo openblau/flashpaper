@@ -230,6 +230,66 @@ class PhonePairingSessionTest {
         assertEquals(listOf(hostMembership), fixture.withdrawnOffers)
     }
 
+    @Test
+    fun joinerSurvivesHostDisconnectWhileAwaitingFinalReceiptDelivery() = runTest {
+        val fixture = Fixture(this, StandardTestDispatcher(testScheduler), discover = true)
+        fixture.connect()
+        fixture.session.onPayload("endpoint", PhonePairingWire.identity(peerKey))
+        runCurrent()
+        fixture.session.onPayload(
+            "endpoint",
+            PhonePairingWire.receipt(ownKey) + ByteArray(54) { 7 },
+        )
+        runCurrent()
+
+        // Host finishes and closes the link immediately upon receiving the receipt,
+        // before Play Services delivers PayloadTransferUpdate.Status.SUCCESS here.
+        val finalReceipt = fixture.operations.sentPayloads.last()
+        fixture.session.onDisconnected("endpoint")
+        runCurrent()
+        assertFalse(fixture.states.last() is PhonePairingState.Failed)
+        assertEquals(1, fixture.records.entries.size)
+
+        fixture.session.onPayloadDelivered(finalReceipt.payloadId)
+        runCurrent()
+        assertTrue(fixture.states.last() is PhonePairingState.Paired)
+        assertEquals(1, fixture.records.entries.size)
+    }
+
+    @Test
+    fun offerAndReceiveOfferFailuresSurfaceActionableReasons() = runTest {
+        val host = Fixture(
+            this,
+            StandardTestDispatcher(testScheduler),
+            discover = false,
+            offerFailure = IllegalStateException("missing owner"),
+        )
+        host.connect()
+        host.session.onPayload("endpoint", PhonePairingWire.identity(peerKey))
+        runCurrent()
+        val hostFailed = host.states.last() as PhonePairingState.Failed
+        assertTrue(hostFailed.reason.contains("Couldn’t share this group"))
+        assertTrue(host.records.entries.isEmpty())
+
+        val joiner = Fixture(
+            this,
+            StandardTestDispatcher(testScheduler),
+            discover = true,
+            receiveFailure = IllegalStateException("no uid"),
+        )
+        joiner.connect()
+        joiner.session.onPayload("endpoint", PhonePairingWire.identity(peerKey))
+        runCurrent()
+        joiner.session.onPayload(
+            "endpoint",
+            PhonePairingWire.receipt(ownKey) + ByteArray(54) { 7 },
+        )
+        runCurrent()
+        val joinerFailed = joiner.states.last() as PhonePairingState.Failed
+        assertTrue(joinerFailed.reason.contains("Couldn’t read the invitation"))
+        assertTrue(joiner.records.entries.isEmpty())
+    }
+
     private inner class Fixture(
         scope: CoroutineScope,
         dispatcher: CoroutineDispatcher,
@@ -237,6 +297,8 @@ class PhonePairingSessionTest {
         discover: Boolean,
         val records: FakePairingRecords = FakePairingRecords(),
         private val offerGate: CompletableDeferred<Unit>? = null,
+        private val offerFailure: Throwable? = null,
+        private val receiveFailure: Throwable? = null,
     ) {
         val operations = FakePairingOperations()
         val states = mutableListOf<PhonePairingState>()
@@ -253,10 +315,12 @@ class PhonePairingSessionTest {
             offer = {
                 offerCount += 1
                 offerGate?.await()
+                offerFailure?.let { throw it }
                 NearbyPairingOffer(ByteArray(54) { 7 }, hostMembership)
             },
             receiveOffer = { _, _ ->
                 receiveOfferCount += 1
+                receiveFailure?.let { throw it }
                 joinerMembership
             },
             withdrawOffer = { withdrawnOffers.add(it) },

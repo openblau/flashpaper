@@ -518,10 +518,16 @@ extension PeerPush {
         let signal = try GroupSignal.decode(data, now: nowMS / 1000)
         guard signal.action == .invite, let key = identity(), peers(key).contains(peer) else { throw PushError.invalid }
         _ = applyGroup(signal, peer: peer, key: key)
-        guard let row = memberships().first(where: {
+        let active = memberships()
+        if let row = active.first(where: {
             !$0.owned && $0.peer == peer && $0.group == signal.group && $0.generation == signal.generation
+        }) {
+            return row
+        }
+        guard let existing = active.first(where: {
+            !$0.owned && $0.peer == peer && $0.group == signal.group && $0.state == .member
         }) else { throw PushError.invalid }
-        return row
+        return existing
     }
 
     func joinGroup(_ row: PhoneMembership) async throws {

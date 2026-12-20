@@ -205,6 +205,7 @@ class PhonePairingSession internal constructor(
     private var receiptReceived = false
     private var invitation: ByteArray? = null
     private var completing = false
+    private var awaitingFinalReceiptDelivery = false
     var membership: PhoneMembership? = null
         private set
     private var known: Boolean? = null
@@ -262,7 +263,7 @@ class PhonePairingSession internal constructor(
         val code = PhonePairingWire.verificationCode(rawToken)
         if (code == null) {
             operations.rejectConnection(id)
-            return fail()
+            return fail(stage = "verificationCode")
         }
         endpoint = id
         update(PhonePairingState.Verify(code))
@@ -271,13 +272,18 @@ class PhonePairingSession internal constructor(
 
     internal fun onConnectionResult(id: String, successful: Boolean) {
         if (finished || id != endpoint) return
-        if (!confirmed || !successful) return fail()
+        if (!confirmed || !successful) return fail(stage = "connectionResult")
         connected = true
         send(id, PhonePairingWire.identity(ownKey))
     }
 
     internal fun onDisconnected(id: String) {
-        if (!finished && id == endpoint) fail()
+        if (finished || id != endpoint) return
+        // Match iOS PhonePairingSession: the host can finish and close the link as soon as it
+        // receives the final receipt, before Play Services reports PayloadTransferUpdate.SUCCESS.
+        // Let the payload transfer callback (or timeout) decide the outcome instead.
+        if (awaitingFinalReceiptDelivery) return
+        fail(stage = "disconnected")
     }
 
     internal fun onEndpointFound(id: String, serviceId: String, endpointName: String) {
@@ -287,24 +293,28 @@ class PhonePairingSession internal constructor(
         requested = id
         beginTimeout()
         try {
-            operations.requestConnection(id, lifecycle).addOnFailureListener { fail() }
-        } catch (_: SecurityException) {
-            fail()
+            operations.requestConnection(id, lifecycle).addOnFailureListener {
+                fail(stage = "requestConnection", cause = it)
+            }
+        } catch (error: SecurityException) {
+            fail(stage = "requestConnection", cause = error)
         }
     }
 
     internal fun onPayload(id: String, bytes: ByteArray?) {
         if (finished || id != endpoint || !connected || !confirmed) return
-        if (bytes == null) return fail()
+        if (bytes == null) return fail(stage = "payloadNull")
         if (bytes.size >= 36 && bytes.copyOfRange(0, 36).contentEquals(PhonePairingWire.receipt(ownKey))) {
-            if (receiptReceived || (if (discover) bytes.size !in 90..199 else bytes.size != 36)) return fail()
+            if (receiptReceived || (if (discover) bytes.size !in 90..199 else bytes.size != 36)) {
+                return fail(stage = "receiptFormat")
+            }
             invitation = bytes.copyOfRange(36, bytes.size)
             receiptReceived = true
             completeIfReady()
             return
         }
-        val key = PhonePairingWire.readIdentity(bytes, ownKey) ?: return fail()
-        if (peerKey != null) return fail()
+        val key = PhonePairingWire.readIdentity(bytes, ownKey) ?: return fail(stage = "peerIdentity")
+        if (peerKey != null) return fail(stage = "duplicateIdentity")
         peerKey = key
         scope.launch {
             try {
@@ -335,14 +345,21 @@ class PhonePairingSession internal constructor(
         val extra = if (discover) {
             byteArrayOf()
         } else {
-            val nearbyOffer = withContext(NonCancellable) {
-                runCatching { offer(key) }.getOrNull()?.also { created ->
+            val offerResult = withContext(NonCancellable) {
+                runCatching { offer(key) }.onSuccess { created ->
                     // Track it before resuming so a cancelled resume can still withdraw it.
                     pendingHostOffer = created.membership.takeIf {
                         it.owned && it.state == PhoneMembership.State.INVITED
                     }
                 }
-            } ?: return fail()
+            }
+            val nearbyOffer = offerResult.getOrElse { error ->
+                return fail(
+                    reason = SHARE_FAILURE_REASON,
+                    stage = "offer",
+                    cause = error,
+                )
+            }
             if (finished) {
                 rollbackPendingPair()
                 withdrawPendingHostOffer()
@@ -355,7 +372,7 @@ class PhonePairingSession internal constructor(
             withdrawPendingHostOffer()
             return
         }
-        known = alreadyPaired ?: return fail()
+        known = alreadyPaired ?: return fail(stage = "persistPair")
         if (!discover) send(id, PhonePairingWire.receipt(key) + extra)
         completeIfReady()
     }
@@ -373,12 +390,16 @@ class PhonePairingSession internal constructor(
         beginTimeout()
         try {
             if (discover) {
-                operations.startDiscovery(discovery).addOnFailureListener { fail() }
+                operations.startDiscovery(discovery).addOnFailureListener {
+                    fail(stage = "startDiscovery", cause = it)
+                }
                 return
             }
-            operations.startAdvertising(lifecycle).addOnFailureListener { fail() }
-        } catch (_: SecurityException) {
-            fail()
+            operations.startAdvertising(lifecycle).addOnFailureListener {
+                fail(stage = "startAdvertising", cause = it)
+            }
+        } catch (error: SecurityException) {
+            fail(stage = "startRadio", cause = error)
         }
     }
 
@@ -387,14 +408,16 @@ class PhonePairingSession internal constructor(
         if (finished || confirmed) return
         confirmed = true
         update(PhonePairingState.Exchanging)
-        operations.acceptConnection(id, payloads).addOnFailureListener { fail() }
+        operations.acceptConnection(id, payloads).addOnFailureListener {
+            fail(stage = "acceptConnection", cause = it)
+        }
     }
 
     private fun send(id: String, bytes: ByteArray, onDelivered: (() -> Unit)? = null) {
         val outgoing = try {
             operations.sendPayload(id, bytes)
         } catch (t: Throwable) {
-            fail()
+            fail(stage = "sendPayload", cause = t)
             return
         }
         payloadEndpoints[outgoing.payloadId] = id
@@ -402,7 +425,7 @@ class PhonePairingSession internal constructor(
         outgoing.completion.addOnFailureListener {
             payloadEndpoints.remove(outgoing.payloadId)
             deliveredCallbacks.remove(outgoing.payloadId)
-            fail()
+            fail(stage = "sendCompletion", cause = it)
         }
     }
 
@@ -415,7 +438,7 @@ class PhonePairingSession internal constructor(
     internal fun onPayloadDeliveryFailed(payloadId: Long) {
         payloadEndpoints.remove(payloadId) ?: return
         deliveredCallbacks.remove(payloadId)
-        fail()
+        fail(stage = "payloadDeliveryFailed")
     }
 
     private fun completeIfReady() {
@@ -426,13 +449,21 @@ class PhonePairingSession internal constructor(
             return
         }
         scope.launch {
-            membership = withContext(NonCancellable) {
-                runCatching { receiveOffer(requireNotNull(invitation), requireNotNull(peerKey)) }.getOrNull()
-            } ?: return@launch fail()
+            val offerResult = withContext(NonCancellable) {
+                runCatching { receiveOffer(requireNotNull(invitation), requireNotNull(peerKey)) }
+            }
+            membership = offerResult.getOrElse { error ->
+                return@launch fail(
+                    reason = RECEIVE_FAILURE_REASON,
+                    stage = "receiveOffer",
+                    cause = error,
+                )
+            }
             if (finished) {
                 rollbackPendingPair()
                 return@launch
             }
+            awaitingFinalReceiptDelivery = true
             send(requireNotNull(endpoint), PhonePairingWire.receipt(requireNotNull(peerKey))) {
                 finishSuccessfully()
             }
@@ -441,6 +472,7 @@ class PhonePairingSession internal constructor(
 
     private fun finishSuccessfully() {
         if (finished) return
+        awaitingFinalReceiptDelivery = false
         pendingHostOffer = null
         newlyPersistedEntry = null
         timeout?.cancel()
@@ -466,18 +498,27 @@ class PhonePairingSession internal constructor(
         timeout?.cancel()
         timeout = scope.launch {
             delay(connectionTimeoutMs)
-            fail()
+            fail(stage = "timeout")
         }
     }
 
-    private fun fail() {
+    private fun fail(
+        reason: String = DEFAULT_FAILURE_REASON,
+        stage: String? = null,
+        cause: Throwable? = null,
+    ) {
         if (finished) return
+        runCatching {
+            val suffix = stage?.let { " ($it)" }.orEmpty()
+            android.util.Log.w("PhonePairingSession", "Pairing failed$suffix", cause)
+        }
         stop()
-        update(PhonePairingState.Failed("Check Bluetooth and Wi-Fi on both phones and try again."))
+        update(PhonePairingState.Failed(reason))
     }
 
     override fun stop() {
         finished = true
+        awaitingFinalReceiptDelivery = false
         if (stopped) return
         stopped = true
         rollbackPendingPair()
@@ -492,5 +533,11 @@ class PhonePairingSession internal constructor(
             if (confirmed) operations.disconnectFromEndpoint(it) else operations.rejectConnection(it)
         }
         endpoint = null
+    }
+
+    private companion object {
+        const val DEFAULT_FAILURE_REASON = "Check Bluetooth and Wi-Fi on both phones and try again."
+        const val SHARE_FAILURE_REASON = "Couldn’t share this group. Check that you own it and try again."
+        const val RECEIVE_FAILURE_REASON = "Couldn’t read the invitation. Check both apps are up to date and try again."
     }
 }

@@ -598,6 +598,19 @@ internal suspend fun preparePhonePairing(
         )
     }
 
+    val pairingIdentityReady = try {
+        peerNotifications.hasPairingIdentity()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    }
+    if (!pairingIdentityReady) {
+        throw PhonePairingPreparationException(
+            "Sign in with your Google account to pair phones, then try again.",
+        )
+    }
+
     val shareUrl = if (sharedGroup == null) {
         null
     } else {

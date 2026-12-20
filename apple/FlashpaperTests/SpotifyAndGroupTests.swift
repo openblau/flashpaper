@@ -1528,6 +1528,35 @@ struct ProximityPairingTests {
         #expect(link.offer.generation == second)
     }
 
+    @MainActor @Test("Re-pairing an already-joined group returns the existing membership while closed tombstones stay rejected")
+    func receiveOfferPreservesActiveMemberAndRejectsClosed() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let now: Int64 = 1_800_000_000_000
+        defaults.set(true, forKey: "pairedPhones." + local.publicKey.rawRepresentation.base64EncodedString()
+            + "." + peer.base64EncodedString())
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { local })
+        push.membershipClock = { Date(timeIntervalSince1970: TimeInterval(now) / 1000) }
+
+        let group = UUID()
+        let existing = PhoneMembership(group: group, title: "Friends", peer: peer, owned: false,
+                                       generation: now - 5_000, state: .member)
+        _ = push.put(existing, key: local)
+        let offer = try GroupSignal(action: .invite, group: group, generation: now, title: "Friends", sentAt: now / 1000).encode()
+        let received = try push.receiveOffer(offer, peer: peer)
+        #expect(received == existing)
+
+        let closedGroup = UUID()
+        let tombstone = PhoneMembership(group: closedGroup, title: "Closed", peer: peer, owned: false,
+                                        generation: now, state: .closed)
+        _ = push.put(tombstone, key: local)
+        let closedOffer = try GroupSignal(action: .invite, group: closedGroup, generation: now, title: "Closed", sentAt: now / 1000).encode()
+        #expect(throws: PushError.self) { _ = try push.receiveOffer(closedOffer, peer: peer) }
+    }
+
     #if FLASHPAPER_NEARBY_TESTS
     // Use a signed iPhone with an Android peer in the complementary Join Group or Share Group mode.
     // Stop at verification. The test never accepts a code or records a new peer.

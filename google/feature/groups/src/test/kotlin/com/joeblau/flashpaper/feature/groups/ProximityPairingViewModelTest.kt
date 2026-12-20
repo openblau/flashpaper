@@ -308,6 +308,8 @@ class ProximityPairingViewModelTest {
             .contains("try again"))
         assertTrue(failure(FakePeerNotifications(), null).contains("Unlock your account"))
         assertTrue(failure(FakePeerNotifications(), ByteArray(32)).contains("Unlock your account"))
+        assertTrue(failure(FakePeerNotifications().apply { pairingIdentityReady = false }, valid)
+            .contains("Sign in with your Google account"))
         assertTrue(failure(FakePeerNotifications().apply { createFailure = IllegalStateException() }, valid)
             .contains("try again"))
         assertTrue(failure(FakePeerNotifications().apply { created = "https://evil.example/#token" }, valid)
@@ -443,6 +445,7 @@ class ProximityPairingViewModelTest {
             "group", "Weekend", "owner", false, 7, PhoneMembership.State.JOINING, viaLink = true,
         )
         var refreshFailure: Exception? = null
+        var pairingIdentityReady: Boolean = true
         var createFailure: Exception? = null
         var created: String = LINK
         var linkFailure: Exception? = null
@@ -451,6 +454,7 @@ class ProximityPairingViewModelTest {
         val joins = mutableListOf<PhoneMembership>()
 
         override val groupChanges: StateFlow<Long> = MutableStateFlow(0L)
+        override suspend fun hasPairingIdentity(): Boolean = pairingIdentityReady
         val joinedLinks get() = linkJoins
         var cancelledJoins = 0
         var joinGate: CompletableDeferred<Unit>? = null

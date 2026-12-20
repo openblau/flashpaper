@@ -95,6 +95,7 @@ class NearbyPairingOffer(
 
 interface PeerNotifications {
     val groupChanges: StateFlow<Long>
+    suspend fun hasPairingIdentity(): Boolean = true
     suspend fun memberships(): List<PhoneMembership>
     suspend fun phoneRoster(row: PhoneMembership): PhoneRoster? = null
     fun requestPhoneRoster(row: PhoneMembership) {}

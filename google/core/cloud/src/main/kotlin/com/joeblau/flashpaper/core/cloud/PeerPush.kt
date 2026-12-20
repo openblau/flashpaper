@@ -1325,6 +1325,10 @@ class PeerPush internal constructor(
 
     override val groupChanges = MutableStateFlow(0L)
 
+    override suspend fun hasPairingIdentity(): Boolean = withContext(Dispatchers.IO) {
+        uid()?.let(::local) != null
+    }
+
     private fun rows(key: AgreementKeyPair): List<PhoneMembership> {
         val slot = "groups." + key.publicKey.web64()
         val text = prefs.getString(slot, null) ?: return emptyList()
@@ -1921,10 +1925,15 @@ class PeerPush internal constructor(
         require(signal.action == GroupSignal.Action.INVITE)
         synchronized(this@PeerPush) {
             require(peers(key).any { it.contentEquals(peer) })
-            applyGroupSignal(rows(key), peer.web64(), signal, now)?.let { put(key, it.entry) }
-            rows(key).single {
-                !it.owned && it.peer == peer.web64() && it.group == signal.group &&
+            val peerId = peer.web64()
+            applyGroupSignal(rows(key), peerId, signal, now)?.let { put(key, it.entry) }
+            val current = rows(key)
+            current.singleOrNull {
+                !it.owned && it.peer == peerId && it.group == signal.group &&
                     it.generation == signal.generation && it.state != State.CLOSED
+            } ?: current.single {
+                !it.owned && it.peer == peerId && it.group == signal.group &&
+                    it.state == State.MEMBER
             }
         }
     }

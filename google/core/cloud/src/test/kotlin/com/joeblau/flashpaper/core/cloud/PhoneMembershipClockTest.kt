@@ -152,4 +152,35 @@ class PhoneMembershipClockTest {
         assertTrue(push.memberships().isEmpty())
         assertTrue(stored(local).single().lapsed)
     }
+
+    @Test fun receiveOfferReturnsExistingActiveMemberAndStillRejectsClosedTombstone() = runBlocking {
+        val local = PublicKeyCryptography.generateAgreementKeyPair()
+        val peer = PublicKeyCryptography.generateAgreementKeyPair().publicKey
+        pair(local, peer)
+        val push = push(local) { start }
+        assertTrue(push.hasPairingIdentity())
+
+        val group = UUID.randomUUID().toString()
+        val existing = PhoneMembership(group, "Friends", peer.web64(), owned = false, generation = start - 5_000L, state = State.MEMBER)
+        prefs.edit().putString("groups." + local.publicKey.web64(), phoneMembershipJson.encodeToString(listOf(existing))).commit()
+
+        // Re-pairing an already-joined group with a newer generation returns the existing membership instead of failing.
+        val received = push.receiveOffer(invite(group, start, start), peer)
+        assertEquals(existing, received)
+
+        // A closed tombstone at >= offer generation still blocks replayed invitations.
+        val closedGroup = UUID.randomUUID().toString()
+        val tombstone = PhoneMembership(closedGroup, "Closed", peer.web64(), owned = false, generation = start, state = State.CLOSED)
+        prefs.edit().putString("groups." + local.publicKey.web64(), phoneMembershipJson.encodeToString(listOf(tombstone))).commit()
+        assertTrue(runCatching { push.receiveOffer(invite(closedGroup, start, start), peer) }.isFailure)
+
+        // A session without an active cloud UID reports hasPairingIdentity = false.
+        val signedOut = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, InMemorySecretKeyStore(),
+            NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() },
+            ownedGroup = { null }, onInbox = {}, uid = { null },
+        )
+        assertFalse(signedOut.hasPairingIdentity())
+    }
 }

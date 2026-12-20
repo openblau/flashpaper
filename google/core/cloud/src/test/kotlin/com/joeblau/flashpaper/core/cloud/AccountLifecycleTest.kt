@@ -373,6 +373,9 @@ class AccountLifecycleTest {
             assertFalse(GoogleAuthRepository.shouldRestorePersistedIdentity("a", "b", false, true))
             assertFalse(GoogleAuthRepository.shouldRestorePersistedIdentity("a", null, false, true))
             assertTrue(GoogleAuthRepository.shouldRestorePersistedIdentity("a", null, true, true))
+            assertTrue(GoogleAuthRepository.shouldRestorePersistedIdentity(GoogleAuthRepository.DEFAULT_DEMO_UID, null, true, true))
+            assertFalse(GoogleAuthRepository.shouldRestorePersistedIdentity("local-alice_example.com", null, true, true))
+            assertTrue(GoogleAuthRepository.shouldRestorePersistedIdentity("local-alice_example.com", null, true, false))
             assertTrue(GoogleAuthRepository.shouldRestorePersistedIdentity("a", null, false, false))
             assertFalse(GoogleAuthRepository.shouldReauthenticateBeforeDeletion(900L, 1_000L))
             assertFalse(GoogleAuthRepository.shouldReauthenticateBeforeDeletion(760_000L, 1_000_000L))
@@ -495,6 +498,41 @@ class AccountLifecycleTest {
             assertEquals(AuthState.SignedOut, container.authRepository.authState.value)
         } finally {
             container.close()
+        }
+    }
+
+    @Test
+    fun staleLocalFallbackSessionClearsWhenFirebaseBecomesAvailable() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = createDataStore(scope)
+            // First simulate signing in with Google on a build missing google-services.json.
+            val unconfigured = GoogleAuthRepository(store, scope = scope)
+            val fallback = unconfigured.signInWithGoogle("id-token", "Joe", "joe@example.com", null).getOrThrow()
+            assertTrue(fallback.uid.startsWith("local-"))
+            assertTrue(unconfigured.isDemoSession())
+
+            // Reopen the same DataStore once Firebase is configured with no FirebaseAuth user yet.
+            val fakeBackend = object : FirebaseIdentityBackend {
+                override fun currentIdentity(): FirebaseIdentity? = null
+                override suspend fun signInWithGoogleIdToken(idToken: String): FirebaseIdentity = error("unused")
+                override suspend fun reauthenticateWithGoogleIdToken(idToken: String) = error("unused")
+                override fun signOut() = Unit
+                override suspend fun authoritativeRecentSignInMs(): Long? = null
+                override suspend fun deleteCurrentUser() = error("unused")
+                override suspend fun fetchUserProfile(uid: String): Map<String, Any?>? = null
+                override suspend fun mergeUserProfile(uid: String, fields: Map<String, Any?>) = Unit
+                override fun addIdentityListener(onChange: () -> Unit): () -> Unit = {}
+            }
+            val configured = GoogleAuthRepository(store, scope = scope, firebaseIdentityBackend = fakeBackend)
+            try {
+                assertEquals(AuthState.SignedOut, configured.awaitSessionRestored())
+                assertEquals(AuthState.SignedOut, configured.refreshSession())
+            } finally {
+                configured.close()
+            }
+        } finally {
+            scope.cancel()
         }
     }
 }
