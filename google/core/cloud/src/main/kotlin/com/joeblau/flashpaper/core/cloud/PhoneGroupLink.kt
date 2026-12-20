@@ -14,10 +14,10 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
     init {
         require(owner.size == 32 && offer.action == GroupSignal.Action.INVITE)
         require(offer.generation / 1000 == offer.sentAt)
-        require(offer.title == FlashPreview.from(offer.title, 1).sender)
+        require(offer.title == normalizeGroupTitle(offer.title))
     }
 
-    private val bytes = owner + offer.encode()
+    internal val bytes = owner + offer.encode()
     val url = WEB + bytes.web64()
     val route = MessageDigest.getInstance("SHA-256").digest(bytes).web64()
 
@@ -54,6 +54,9 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
 
     fun claimant(box: String, key: AgreementKeyPair, now: Long): ByteArray {
         require(key.publicKey.contentEquals(owner) && offer.generation > now - 86_400_000)
+        // The JOIN echoes this owner-minted offer's sentAt; judge it against the owner's own
+        // generation clock so a wall-clock rollback cannot strand an outstanding link (#85 C0136).
+        val joinClock = maxOf(now, offer.generation) / 1000
         // Rolling-upgrade compatibility: accept legacy 151-char v1 boxes from un-updated clients
         // while always emitting the 215-char ephemeral + HMAC possession-proof box on send.
         if (box.length == 151) {
@@ -62,7 +65,7 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
             val peer = raw.copyOfRange(0, 32)
             require(!peer.contentEquals(owner) && peer.any { it != 0.toByte() })
             val bytes = PeerChannel(key, peer).decrypt(raw.copyOfRange(32, raw.size).web64())
-            val join = GroupSignal.decode(bytes, now / 1000)
+            val join = GroupSignal.decode(bytes, joinClock)
             require(join == offer.copy(action = GroupSignal.Action.JOIN, title = ""))
             return peer
         }
@@ -82,7 +85,7 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
             require(plain.size == 101)
             val peer = plain.copyOfRange(0, 32)
             require(!peer.contentEquals(owner) && peer.any { it != 0.toByte() })
-            val join = GroupSignal.decode(plain.copyOfRange(32, 85), now / 1000)
+            val join = GroupSignal.decode(plain.copyOfRange(32, 85), joinClock)
             require(join == offer.copy(action = GroupSignal.Action.JOIN, title = ""))
             val channel = PeerChannel(key, peer)
             val expectedProof = PublicKeyCryptography.hmacSha256(
@@ -119,13 +122,24 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
             return WEB + token
         }
 
-        fun parse(text: String, now: Long = System.currentTimeMillis()): PhoneGroupLink {
+        /**
+         * [ownerMinted] is only for links this phone created and stored itself. Their generation came
+         * from this phone's monotonic counter, so a wall clock rolled back by more than the allowed skew
+         * must not make them look like future-dated forgeries (#85 C0136). Expiry still uses [now].
+         */
+        fun parse(text: String, now: Long = System.currentTimeMillis(), ownerMinted: Boolean = false): PhoneGroupLink {
             val token = requireNotNull(canonicalUrl(text)).removePrefix(WEB)
             val raw = Base64.getUrlDecoder().decode(token)
             require(raw.size > 85 && raw.web64() == token)
-            val signal = GroupSignal.decode(raw.copyOfRange(32, raw.size), now / 1000)
+            val body = raw.copyOfRange(32, raw.size)
+            val clock = if (ownerMinted) maxOf(now / 1000, java.nio.ByteBuffer.wrap(body, 5, 8).long) else now / 1000
+            val signal = GroupSignal.decode(body, clock)
             require(signal.generation > now - 86_400_000)
-            return PhoneGroupLink(raw.copyOfRange(0, 32), signal)
+            val link = PhoneGroupLink(raw.copyOfRange(0, 32), signal)
+            // The route is a digest of the exact bytes. A pre-#85 title that only decodes after
+            // normalization would route elsewhere, so such a link is rejected explicitly (#85 C0140).
+            require(link.bytes.contentEquals(raw))
+            return link
         }
     }
 }

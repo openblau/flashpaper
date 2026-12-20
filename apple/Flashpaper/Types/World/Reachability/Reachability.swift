@@ -21,7 +21,7 @@ final class Reachability {
     private let monitorQueue = DispatchQueue(label: "app.flashpaper.reachability")
     let reachabilitySubject = CurrentValueSubject<ReachabilityStatus, Never>(.unknown)
 
-    init() {
+    init(startMonitoring: Bool = true) {
         monitor.pathUpdateHandler = { [weak self] path in
             let status: ReachabilityStatus
             if path.status == .satisfied {
@@ -34,12 +34,16 @@ final class Reachability {
                 status = .offline
             }
 
-            Task { @MainActor [weak self] in
-                guard let self, self.reachabilitySubject.value != status else { return }
-                self.reachabilitySubject.send(status)
-            }
+            self?.publish(status)
         }
-        monitor.start(queue: monitorQueue)
+        if startMonitoring { monitor.start(queue: monitorQueue) }
+    }
+
+    nonisolated func publish(_ status: ReachabilityStatus) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.reachabilitySubject.value != status else { return }
+            self.reachabilitySubject.send(status)
+        }
     }
 
     deinit {

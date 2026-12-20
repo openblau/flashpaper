@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.joeblau.flashpaper.core.design.visualizePopupTouches
 import com.joeblau.flashpaper.core.model.PairedContacts
 import com.joeblau.flashpaper.core.model.PeerNotifications
 import java.util.Base64
@@ -121,7 +122,11 @@ internal fun PairedPhonesSheet(notifications: PeerNotifications, close: () -> Un
                             IconButton(onClick = { options = true }, enabled = !busy) {
                                 Icon(Icons.Filled.MoreVert, "Phone options")
                             }
-                            DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
+                            DropdownMenu(
+                                expanded = options,
+                                onDismissRequest = { options = false },
+                                modifier = Modifier.visualizePopupTouches(),
+                            ) {
                                 DropdownMenuItem(text = { Text("Rename") }, onClick = {
                                     options = false
                                     renamePhone = id

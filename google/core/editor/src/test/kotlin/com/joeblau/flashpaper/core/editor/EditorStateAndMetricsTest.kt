@@ -16,7 +16,6 @@ class EditorStateAndMetricsTest {
     private fun sampleStroke(
         colorArgb: Long = EditorSwatchColors.RED,
         widthDp: Float = 12f,
-        tool: InkBrushTool = InkBrushTool.PEN,
     ): InkStroke = InkStroke(
         points = listOf(
             NormalizedPoint(0.1f, 0.2f, pressure = 1f, timestampMs = 0L),
@@ -24,7 +23,6 @@ class EditorStateAndMetricsTest {
         ),
         colorArgb = colorArgb,
         widthDp = widthDp,
-        tool = tool,
     )
 
     private fun sampleGroup(id: String, name: String): FlashGroup = FlashGroup(
@@ -34,20 +32,17 @@ class EditorStateAndMetricsTest {
         isOwned = true,
     )
 
-    // --- DrawingState undo / redo / clear invariants ---
+    // --- DrawingState add / clear invariants ---
 
     @Test
     fun drawingStateDefaultsMatchAppleDrawingToolsView() {
         val state = DrawingState()
         assertTrue(state.isEmpty)
-        assertFalse(state.canUndo)
-        assertFalse(state.canRedo)
-        assertEquals(InkBrushTool.PEN, state.selectedTool)
         assertEquals(EditorSwatchColors.WHITE, state.selectedColorArgb)
         assertEquals(12f, state.strokeWidthDp, 0.001f)
         assertEquals(listOf(1f, 6f, 12f, 18f, 25f), DrawingState.STROKE_WIDTHS_DP)
         assertEquals(12f, DrawingState.STROKE_WIDTHS_DP[DrawingState.DEFAULT_STROKE_WIDTH_INDEX], 0.001f)
-        assertEquals(0.80f, InkBrushTool.PEN.defaultAlpha, 0.001f)
+        assertEquals(0.80f, DrawingState.PEN_ALPHA, 0.001f)
         assertEquals(
             listOf(4f, 6f, 12f, 18f, 25f),
             DrawingState.STROKE_WIDTHS_DP.map { DrawingState.dotDiameterDp(it) },
@@ -55,44 +50,22 @@ class EditorStateAndMetricsTest {
     }
 
     @Test
-    fun drawingStateUndoRedoAndNewStrokeClearsRedoStack() {
+    fun drawingStateAppendsStrokesInOrder() {
         val s1 = sampleStroke(colorArgb = EditorSwatchColors.RED)
         val s2 = sampleStroke(colorArgb = EditorSwatchColors.BLUE)
-        val s3 = sampleStroke(colorArgb = EditorSwatchColors.GREEN)
 
-        var state = DrawingState()
-        assertEquals(state, state.undo())
-        assertEquals(state, state.redo())
-
-        state = state.addStroke(s1).addStroke(s2)
+        val state = DrawingState().addStroke(s1).addStroke(s2)
         assertEquals(listOf(s1, s2), state.strokes)
-        assertTrue(state.canUndo)
-        assertFalse(state.canRedo)
-
-        state = state.undo()
-        assertEquals(listOf(s1), state.strokes)
-        assertEquals(listOf(s2), state.redoStack)
-        assertTrue(state.canRedo)
-
-        state = state.redo()
-        assertEquals(listOf(s1, s2), state.strokes)
-        assertFalse(state.canRedo)
-
-        // Undo then draw a new stroke -> redo stack must be cleared
-        state = state.undo().addStroke(s3)
-        assertEquals(listOf(s1, s3), state.strokes)
-        assertTrue(state.redoStack.isEmpty())
-        assertFalse(state.canRedo)
+        assertFalse(state.isEmpty)
     }
 
     @Test
-    fun drawingStateIgnoresInvalidStrokesAndPreservesToolSettingsOnClear() {
+    fun drawingStateIgnoresInvalidStrokesAndPreservesPenSettingsOnClear() {
         val emptyPointsStroke = InkStroke(emptyList(), EditorSwatchColors.WHITE, 12f)
         val zeroWidthStroke = InkStroke(listOf(NormalizedPoint(0.5f, 0.5f)), EditorSwatchColors.WHITE, 0f)
         val nanWidthStroke = InkStroke(listOf(NormalizedPoint(0.5f, 0.5f)), EditorSwatchColors.WHITE, Float.NaN)
 
         var state = DrawingState()
-            .selectTool(InkBrushTool.HIGHLIGHTER)
             .selectColor(EditorSwatchColors.PURPLE)
             .selectWidth(25f)
             .addStroke(emptyPointsStroke)
@@ -101,32 +74,30 @@ class EditorStateAndMetricsTest {
 
         assertTrue(state.isEmpty)
 
-        state = state.addStroke(sampleStroke()).undo()
-        assertTrue(state.canRedo)
+        state = state.addStroke(sampleStroke())
+        assertFalse(state.isEmpty)
 
         val cleared = state.clear()
         assertTrue(cleared.isEmpty)
-        assertTrue(cleared.redoStack.isEmpty())
-        assertEquals(InkBrushTool.HIGHLIGHTER, cleared.selectedTool)
+        assertTrue(cleared.strokes.isEmpty())
         assertEquals(EditorSwatchColors.PURPLE, cleared.selectedColorArgb)
         assertEquals(25f, cleared.strokeWidthDp, 0.001f)
     }
 
     @Test
-    fun selectingColorWhileErasingSwitchesBackToPenAndWidthClamps() {
+    fun selectWidthAcceptsOnlyTheFiveApplePenWidths() {
         val state = DrawingState()
-            .selectTool(InkBrushTool.ERASER)
             .selectColor(EditorSwatchColors.ORANGE)
-            .selectWidth(500f)
-        assertEquals(InkBrushTool.PEN, state.selectedTool)
+            .selectWidth(18f)
         assertEquals(EditorSwatchColors.ORANGE, state.selectedColorArgb)
-        assertEquals(DrawingState.MAX_STROKE_WIDTH_DP, state.strokeWidthDp, 0.001f)
+        assertEquals(18f, state.strokeWidthDp, 0.001f)
 
-        val minClamped = state.selectWidth(-10f)
-        assertEquals(DrawingState.MIN_STROKE_WIDTH_DP, minClamped.strokeWidthDp, 0.001f)
-
-        val nanIgnored = minClamped.selectWidth(Float.NaN)
-        assertEquals(DrawingState.MIN_STROKE_WIDTH_DP, nanIgnored.strokeWidthDp, 0.001f)
+        for (rejected in listOf(500f, 36f, 24f, -10f, 0f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertEquals(18f, state.selectWidth(rejected).strokeWidthDp, 0.001f)
+        }
+        for (width in DrawingState.STROKE_WIDTHS_DP) {
+            assertEquals(width, state.selectWidth(width).strokeWidthDp, 0.001f)
+        }
     }
 
     // --- TextOverlayState transform clamping & auto-sizing ---
@@ -517,7 +488,6 @@ class EditorStateAndMetricsTest {
             points = listOf(NormalizedPoint(0.5f, 0.5f, pressure = 1f, timestampMs = 0L)),
             colorArgb = EditorSwatchColors.WHITE,
             widthDp = 12f,
-            tool = InkBrushTool.PEN,
         )
         // 780px / 390dp = 2px/dp -> 12dp * 2 = 24px exact
         assertEquals(24f, computeEffectiveStrokeWidthPx(basePen, canvasWidthPx = 780f, referenceWidthDp = 390f), 0.01f)
@@ -529,14 +499,6 @@ class EditorStateAndMetricsTest {
         val lightWidth = computeEffectiveStrokeWidthPx(lightTouchPen, canvasWidthPx = 780f, referenceWidthDp = 390f)
         assertTrue("Expected lighter pressure ($lightWidth) < full pressure (24f)", lightWidth < 24f)
         assertTrue("Expected lighter pressure ($lightWidth) >= 15.6f", lightWidth >= 15.5f)
-
-        // Highlighter applies its wider brush multiplier
-        val highlighter = basePen.copy(tool = InkBrushTool.HIGHLIGHTER)
-        assertEquals(
-            24f * InkBrushTool.HIGHLIGHTER.widthMultiplier,
-            computeEffectiveStrokeWidthPx(highlighter, canvasWidthPx = 780f, referenceWidthDp = 390f),
-            0.01f,
-        )
     }
 
     @Test
@@ -593,5 +555,245 @@ class EditorStateAndMetricsTest {
         buffer.recordLocalEdit("a")
         assertNull(buffer.reconcileExternal("a", currentLocalText = "a"))
         assertEquals("", buffer.reconcileExternal("", currentLocalText = "a"))
+    }
+
+    @Test
+    fun bitmapDimensionValidationRejectsOversizedLayersBeforeAllocation() {
+        assertTrue(areEditorBitmapDimensionsValid(1080, 1920))
+        assertTrue(areEditorBitmapDimensionsValid(4096, 4096))
+        assertFalse(areEditorBitmapDimensionsValid(0, 1920))
+        assertFalse(areEditorBitmapDimensionsValid(4097, 1920))
+        assertFalse(areEditorBitmapDimensionsValid(1920, 4097))
+        assertFalse(areEditorBitmapDimensionsValid(Int.MAX_VALUE, Int.MAX_VALUE))
+
+        assertNull(renderDrawingToBitmap(DrawingState().addStroke(sampleStroke()), 4097, 1920))
+        assertNull(renderTextToBitmap(TextOverlayState(text = "Hello"), 1920, 4097))
+        assertNull(
+            renderWatermarkToBitmap(
+                CameraEditState(text = TextOverlayState(text = "Hello")),
+                Int.MAX_VALUE,
+                Int.MAX_VALUE,
+            ),
+        )
+    }
+
+    @Test
+    fun completedStrokeTraceUsesTheSameMidpointSegmentsAndFinalLineAsLivePreview() {
+        val commands = mutableListOf<String>()
+        traceSmoothStroke(
+            points = listOf(
+                NormalizedPoint(0f, 0f),
+                NormalizedPoint(0.25f, 0.25f),
+                NormalizedPoint(0.5f, 0.5f),
+            ),
+            widthPx = 100f,
+            heightPx = 200f,
+            moveTo = { x, y -> commands += "M $x $y" },
+            quadraticTo = { cx, cy, x, y -> commands += "Q $cx $cy $x $y" },
+            lineTo = { x, y -> commands += "L $x $y" },
+        )
+
+        assertEquals(
+            listOf(
+                "M 0.0 0.0",
+                "Q 0.0 0.0 12.5 25.0",
+                "Q 25.0 50.0 37.5 75.0",
+                "L 50.0 100.0",
+            ),
+            commands,
+        )
+    }
+
+    @Test
+    fun strokeValidationRejectsInvalidOpacityAndGeometryWithoutVisibleWatermarkFlags() {
+        val valid = sampleStroke()
+        val invalidStrokes = listOf(
+            valid.copy(alpha = 0f),
+            valid.copy(alpha = Float.NaN),
+            valid.copy(alpha = 1.01f),
+            valid.copy(points = listOf(NormalizedPoint(Float.NaN, 0.5f))),
+            valid.copy(points = listOf(NormalizedPoint(0.5f, Float.POSITIVE_INFINITY))),
+            valid.copy(points = listOf(NormalizedPoint(1.06f, 0.5f))),
+            valid.copy(points = listOf(NormalizedPoint(0.5f, -0.06f))),
+            valid.copy(points = listOf(NormalizedPoint(0.5f, 0.5f, pressure = 0f))),
+            valid.copy(points = listOf(NormalizedPoint(0.5f, 0.5f, pressure = Float.NaN))),
+        )
+
+        for (invalid in invalidStrokes) {
+            assertFalse(invalid.isValid)
+            val state = DrawingState()
+            assertEquals(state, state.addStroke(invalid))
+            assertTrue(DrawingState(strokes = listOf(invalid)).isEmpty)
+            assertFalse(CameraEditState(drawing = DrawingState(strokes = listOf(invalid))).hasWatermark)
+        }
+
+        val edgeStroke = valid.copy(
+            points = listOf(
+                NormalizedPoint(InkStroke.MIN_NORMALIZED_COORDINATE, InkStroke.MAX_NORMALIZED_COORDINATE),
+            ),
+        )
+        assertTrue(edgeStroke.isValid)
+        assertFalse(DrawingState().addStroke(edgeStroke).isEmpty)
+    }
+
+    @Test
+    fun liveStrokeBufferCommitsOnlyCompletedGestures() {
+        val buffer = LiveStrokeBuffer()
+        buffer.begin(
+            snapshotState = DrawingState(),
+            xPx = 10f,
+            yPx = 20f,
+            widthPx = 100f,
+            heightPx = 200f,
+            pressure = 1f,
+            timeMs = 0L,
+        )
+        buffer.append(30f, 40f, 100f, 200f, 1f, 16L)
+
+        assertNull(buffer.finishAndReset(completed = false))
+        assertFalse(buffer.isActive)
+        assertTrue(buffer.points.isEmpty())
+
+        buffer.begin(DrawingState(), 10f, 20f, 100f, 200f, 1f, 0L)
+        buffer.append(30f, 40f, 100f, 200f, 1f, 16L)
+        val completed = buffer.finishAndReset(completed = true)
+        assertNotNull(completed)
+        assertTrue(completed!!.isValid)
+        assertFalse(buffer.isActive)
+    }
+
+    @Test
+    fun captionResetRevisionDistinguishesRealClearFromDelayedEchoes() {
+        val buffer = CaptionTextSyncBuffer(initialText = "", initialResetRevision = 0)
+        buffer.recordLocalEdit("draft")
+
+        assertNull(buffer.reconcileExternal("", currentLocalText = "draft", externalResetRevision = 0))
+        assertEquals("", buffer.reconcileExternal("", currentLocalText = "draft", externalResetRevision = 1))
+
+        buffer.recordLocalEdit("fresh")
+        assertNull(buffer.reconcileExternal("", currentLocalText = "fresh", externalResetRevision = 1))
+        assertNull(buffer.reconcileExternal("fresh", currentLocalText = "fresh", externalResetRevision = 1))
+
+        val reset = CameraEditState(
+            text = TextOverlayState(text = "", scale = 2f),
+            captionResetRevision = 7,
+        ).clearEdits()
+        assertEquals(8, reset.captionResetRevision)
+        assertEquals(1f, reset.text.scale, 0.0001f)
+        assertEquals(8, reset.updateText { it.withText("local edit") }.captionResetRevision)
+    }
+
+    @Test
+    fun captionLineLimitUsesRenderedLinesAndPreservesTrailingNewlineMeasurement() {
+        assertTrue(isCaptionWithinLineLimit("Four rendered lines", maxLines = 4, renderedLineCount = 4))
+        assertFalse(isCaptionWithinLineLimit("Five rendered lines", maxLines = 4, renderedLineCount = 5))
+        assertFalse(isCaptionWithinLineLimit("Invalid measurement", maxLines = 4, renderedLineCount = 0))
+        assertFalse(
+            isCaptionWithinLineLimit(
+                text = "1\n2\n3\n4\n5",
+                maxLines = 4,
+                renderedLineCount = 4,
+            ),
+        )
+        assertTrue(isCaptionWithinLineLimit("Unlimited", Int.MAX_VALUE, Int.MAX_VALUE))
+        assertEquals("line\n ", captionLineProbe("line\n"))
+        assertEquals("line", captionLineProbe("line"))
+    }
+
+    @Test
+    fun panelHeightInvalidatesKeyboardMeasurementWhenViewportHeightChanges() {
+        assertEquals(
+            368f,
+            CameraEditorPanelMetrics.panelHeightDp(
+                viewportWidthDp = 420f,
+                viewportHeightDp = 912f,
+                measuredImeHeightDp = 368f,
+                measuredImeWidthDp = 420f,
+                measuredImeViewportHeightDp = 912f,
+            ),
+            0.001f,
+        )
+        assertEquals(
+            300f,
+            CameraEditorPanelMetrics.panelHeightDp(
+                viewportWidthDp = 420f,
+                viewportHeightDp = 600f,
+                measuredImeHeightDp = 368f,
+                measuredImeWidthDp = 420f,
+                measuredImeViewportHeightDp = 912f,
+            ),
+            0.001f,
+        )
+    }
+
+    @Test
+    fun keyboardDockingUsesUsableWidthAfterApplyingImeInsets() {
+        val fullWidth = CameraEditorPanelMetrics.usableKeyboardWidthDp(412f, 0f, 0f)
+        assertEquals(412f, fullWidth!!, 0.001f)
+        assertTrue(
+            CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
+                viewportWidthDp = 412f,
+                imeWidthDp = fullWidth,
+                imeHeightDp = 310f,
+                bottomInsetDp = 24f,
+            ),
+        )
+
+        val floatingWidth = CameraEditorPanelMetrics.usableKeyboardWidthDp(412f, 60f, 52f)
+        assertEquals(300f, floatingWidth!!, 0.001f)
+        assertFalse(
+            CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
+                viewportWidthDp = 412f,
+                imeWidthDp = floatingWidth,
+                imeHeightDp = 310f,
+                bottomInsetDp = 24f,
+            ),
+        )
+        assertNull(CameraEditorPanelMetrics.usableKeyboardWidthDp(412f, Float.NaN, 0f))
+    }
+
+    @Test
+    fun captionExportWidthCountsContentPaddingOnlyOnce() {
+        val (minWidth, maxWidth) = captionTextWidthBoundsPx(widthPx = 780, referenceWidthDp = 390f)
+        assertEquals(208, minWidth)
+        assertEquals(684, maxWidth)
+        assertEquals(208, fitCaptionTextWidthPx(20f, minWidth, maxWidth))
+        assertEquals(400, fitCaptionTextWidthPx(400f, minWidth, maxWidth))
+        assertEquals(684, fitCaptionTextWidthPx(1_000f, minWidth, maxWidth))
+    }
+
+    @Test
+    fun songBadgeGeometryMatchesPreviewMarginsAndOppositeEdgePlacement() {
+        assertEquals(266f, SongBadgeMetrics.maxTextWidthDp(402f), 0.001f)
+        assertEquals(1f, SongBadgeMetrics.maxTextWidthDp(100f), 0.001f)
+        assertEquals(
+            18f,
+            SongBadgeMetrics.topYPx(1_000f, 40f, 18f, atBottom = false),
+            0.001f,
+        )
+        assertEquals(
+            942f,
+            SongBadgeMetrics.topYPx(1_000f, 40f, 18f, atBottom = true),
+            0.001f,
+        )
+    }
+
+    @Test
+    fun editorTransitionsRetainDockAndDrawingConfigurationUntilExplicitReset() {
+        val initial = CameraEditState(
+            drawing = DrawingState()
+                .selectColor(EditorSwatchColors.BLUE)
+                .selectWidth(18f),
+            captionResetRevision = 4,
+        )
+        val transitioned = initial
+            .openTool(CameraEditorTool.TEXT)
+            .finishEditing()
+            .openTool(CameraEditorTool.DRAW)
+
+        assertEquals(4, transitioned.captionResetRevision)
+        assertEquals(EditorSwatchColors.BLUE, transitioned.drawing.selectedColorArgb)
+        assertEquals(18f, transitioned.drawing.strokeWidthDp, 0.001f)
+        assertEquals(5, transitioned.clearEdits().captionResetRevision)
     }
 }

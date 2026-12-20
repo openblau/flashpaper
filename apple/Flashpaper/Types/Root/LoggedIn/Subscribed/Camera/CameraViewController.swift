@@ -104,6 +104,43 @@ nonisolated struct PendingSendStateMachine<Payload> {
     }
 }
 
+struct CameraPresentationQueue {
+    private(set) var pending: ShowViewController?
+
+    mutating func request(_ request: ShowViewController) {
+        switch request {
+        case .menu, .search, .playback: pending = request
+        case .none, .camera: pending = nil
+        }
+    }
+
+    /// A repeated request for the controller already on screen is dropped, so
+    /// it cannot replay after the user dismisses that controller.
+    mutating func consume(ready: Bool, onScreen: ShowViewController? = nil) -> ShowViewController? {
+        guard let pending else { return nil }
+        guard pending != onScreen else {
+            self.pending = nil
+            return nil
+        }
+        guard ready else { return nil }
+        self.pending = nil
+        return pending
+    }
+}
+
+/// Programmatic dismissals never reach `presentationControllerDidDismiss`.
+/// Report every dismissal so a request queued meanwhile can be presented.
+final class CameraSheetNavigationController: UINavigationController {
+    var presentation: ShowViewController = .none
+    var onDismiss: (() -> Void)?
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        guard isBeingDismissed || presentingViewController == nil else { return }
+        onDismiss?()
+    }
+}
+
 /// Keep the native glass stable while SwiftUI transitions the changing digits.
 final class UnreadTapsButton: UIButton {
     private static let notificationColor = UIColor.systemRed
@@ -220,10 +257,12 @@ final class CameraViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
 
     var photoCaptures = [Int64: PhotoCapture]()
+    var captureSendSteps = CaptureSendSteps.live
     private var recording: (sendID: UUID, syncMusic: Bool, monitorPlayer: AVAudioPlayer?)?
     private let cancelProgressView = CancelSendProgressView(frame: .zero)
     private let sendProgressView = IndeterminateProgressView()
     private var sendStateMachine = PendingSendStateMachine<OutgoingMessageBatch>()
+    private var presentationQueue = CameraPresentationQueue()
     private var inboxSyncTask: Task<Void, Never>?
     private var previewCheck: Task<Void, Never>?
     private var retriedMediaServicesReset = false
@@ -311,7 +350,7 @@ final class CameraViewController: UIViewController {
         return item
     }()
 
-    private lazy var statusToastLabel: UILabel = {
+    private(set) lazy var statusToastLabel: UILabel = {
         let l = UILabel()
         l.translatesAutoresizingMaskIntoConstraints = false
         l.font = UIFont.preferredFont(forTextStyle: .footnote)
@@ -353,13 +392,18 @@ final class CameraViewController: UIViewController {
         return cv
     }()
 
-    private lazy var menuViewController: UINavigationController = {
-        UINavigationController(rootViewController: MenuViewController())
-    }()
+    private lazy var menuViewController: UINavigationController = cameraSheet(MenuViewController(), as: .menu)
 
-    private lazy var searchViewController: UINavigationController = {
-        UINavigationController(rootViewController: SearchContactsViewController())
-    }()
+    private lazy var searchViewController: UINavigationController = cameraSheet(SearchContactsViewController(), as: .search)
+
+    private func cameraSheet(_ root: UIViewController, as presentation: ShowViewController) -> UINavigationController {
+        let sheet = CameraSheetNavigationController(rootViewController: root)
+        sheet.presentation = presentation
+        sheet.onDismiss = { [weak self] in
+            DispatchQueue.main.async { self?.drainPendingPresentation() }
+        }
+        return sheet
+    }
 
     private weak var playbackViewController: PlaybackNavigationController?
 
@@ -392,7 +436,7 @@ final class CameraViewController: UIViewController {
 
         cameraSession.attachPreviewLayer(previewView.previewLayer)
         previewView.sensorControls.sensorsButton.addAction(UIAction { [weak self] _ in
-            guard let self, presentedViewController == nil else { return }
+            guard let self, self.canDisplayCameraPresentation else { return }
             Haptics.play(.tap)
             let groups = GroupSensorsViewController(controls: previewView.sensorControls)
             let sheet = UINavigationController(rootViewController: groups)
@@ -400,6 +444,7 @@ final class CameraViewController: UIViewController {
             sheet.sheetPresentationController?.detents = [.medium(), .large()]
             sheet.sheetPresentationController?.prefersGrabberVisible = true
             present(sheet, animated: true)
+            sheet.presentationController?.delegate = self
         }, for: .touchUpInside)
         previewView.onWindowChange = { [weak self] in
             self?.cameraSession.refreshOrientation()
@@ -414,6 +459,7 @@ final class CameraViewController: UIViewController {
         super.viewDidAppear(animated)
         previewView.setSensorsActive(true)
         cameraSession.refreshOrientation()
+        drainPendingPresentation()
         resumeCamera()
     }
 
@@ -446,6 +492,56 @@ final class CameraViewController: UIViewController {
               let layer = previewView.previewLayer, !layer.isPreviewing else { return false }
         if case .primeVideo = Current.mediaActionSubject.value { return false }
         return true
+    }
+
+    private var canDisplayCameraPresentation: Bool {
+        guard viewIfLoaded?.window != nil, presentedViewController == nil, !isBeingDismissed,
+              transitionCoordinator == nil else { return false }
+        guard let navigationController else { return true }
+        return navigationController.visibleViewController === self && navigationController.presentedViewController == nil &&
+            !navigationController.isBeingDismissed && navigationController.transitionCoordinator == nil
+    }
+
+    private var cameraPresentationOnScreen: ShowViewController? {
+        if playbackViewController != nil { return .playback }
+        guard let sheet = presentedViewController as? CameraSheetNavigationController, !sheet.isBeingDismissed else {
+            return nil
+        }
+        return sheet.presentation
+    }
+
+    private func drainPendingPresentation() {
+        guard let request = presentationQueue.consume(ready: canDisplayCameraPresentation,
+                                                      onScreen: cameraPresentationOnScreen) else { return }
+        switch request {
+        case .menu:
+            present(menuViewController, animated: true)
+            menuViewController.presentationController?.delegate = self
+        case .search:
+            present(searchViewController, animated: true)
+            searchViewController.presentationController?.delegate = self
+        case .playback:
+            let deck = PlaybackNavigationController(navigationBarClass: PassthroughNavigationBar.self, toolbarClass: nil)
+            deck.modalPresentationStyle = .overCurrentContext
+            deck.modalTransitionStyle = .crossDissolve
+            deck.view.backgroundColor = .clear
+            deck.isNavigationBarHidden = true
+            deck.isToolbarHidden = true
+            deck.interactivePopGestureRecognizer?.isEnabled = false
+            deck.interactiveContentPopGestureRecognizer?.isEnabled = false
+            deck.enqueue(inboxMessageURLs)
+            guard deck.topViewController != nil else {
+                Current.presentViewContollersSubject.send(.none)
+                CKContainer.flashpaper.loadInbox()
+                return
+            }
+            playbackViewController = deck
+            cameraSession.detachMicrophoneForPlayback()
+            present(deck, animated: true)
+            deck.presentationController?.delegate = self
+        case .none, .camera:
+            break
+        }
     }
 
     private func interruptCapture() {
@@ -637,7 +733,10 @@ final class CameraViewController: UIViewController {
         switch await CKContainer.flashpaper.sendMessages(batch) {
         case let .sent(count, _):
             guard count > 0 else { return }
-            Haptics.play(count == batch.records.count + (batch.phonePayload?.targets.count ?? 0) ? .success : .warning)
+            Haptics.play(.success)
+        case let .partial(deliveredCount, expectedCount, _, message):
+            Haptics.play(.warning)
+            showSendError("Delivered to \(deliveredCount) of \(expectedCount) recipients. \(message)", feedback: .warning)
         case let .failed(message):
             showSendError("Upload failed: \(message)")
         }
@@ -650,7 +749,9 @@ final class CameraViewController: UIViewController {
         if Current.editingSubject.value != .none {
             Current.editingSubject.send(.none)
         }
+        presentationQueue.request(.playback)
         Current.presentViewContollersSubject.value = .playback
+        drainPendingPresentation()
     }
 
     @objc private func showMenuAction() {
@@ -658,8 +759,9 @@ final class CameraViewController: UIViewController {
         if Current.editingSubject.value != .none {
             Current.editingSubject.send(.none)
         }
+        presentationQueue.request(.menu)
         Current.presentViewContollersSubject.value = .menu
-        present(menuViewController, animated: true)
+        drainPendingPresentation()
     }
 
     @objc private func clearEditingAction() {
@@ -669,7 +771,9 @@ final class CameraViewController: UIViewController {
 
     @objc private func searchContactsAction() {
         Haptics.play(.tap)
-        present(searchViewController, animated: true)
+        presentationQueue.request(.search)
+        Current.presentViewContollersSubject.value = .search
+        drainPendingPresentation()
     }
 
     @objc private func zoomCameraAction(_ recognizer: UIPanGestureRecognizer) {
@@ -715,6 +819,14 @@ final class CameraViewController: UIViewController {
         } catch {
             AppLogger.fileManager.error("Failed cleaning temporary file: \(error.localizedDescription, privacy: .public)")
         }
+    }
+}
+
+// MARK: - UIAdaptivePresentationControllerDelegate
+
+extension CameraViewController: UIAdaptivePresentationControllerDelegate {
+    func presentationControllerDidDismiss(_: UIPresentationController) {
+        drainPendingPresentation()
     }
 }
 
@@ -823,6 +935,7 @@ extension CameraViewController: ViewBootstrappable {
                 guard let self else { return }
                 if let scene = notification.object as? UIScene, scene !== self.viewIfLoaded?.window?.windowScene { return }
                 self.retriedMediaServicesReset = false
+                self.updateSendProgress()
                 self.resumeCamera()
             }
             .store(in: &cancellables)
@@ -866,6 +979,7 @@ extension CameraViewController: ViewBootstrappable {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] present in
                 guard let self else { return }
+                self.presentationQueue.request(present)
                 switch present {
                 case .camera:
                     // Back already dissolved the stack. A final swipe still uses UIKit's transition.
@@ -876,27 +990,13 @@ extension CameraViewController: ViewBootstrappable {
                         CKContainer.flashpaper.loadInbox()
                         self.cameraSession.restoreMicrophone()
                         self.resumeCamera()
+                        // A request made while the deck was leaving waits for this point.
+                        self.drainPendingPresentation()
                     }
-                case .playback:
-                    let deck = PlaybackNavigationController(navigationBarClass: PassthroughNavigationBar.self, toolbarClass: nil)
-                    deck.modalPresentationStyle = .overCurrentContext
-                    deck.modalTransitionStyle = .crossDissolve
-                    deck.view.backgroundColor = .clear
-                    deck.isNavigationBarHidden = true
-                    deck.isToolbarHidden = true
-                    deck.interactivePopGestureRecognizer?.isEnabled = false
-                    deck.interactiveContentPopGestureRecognizer?.isEnabled = false
-                    deck.enqueue(self.inboxMessageURLs)
-                    guard deck.topViewController != nil else {
-                        Current.presentViewContollersSubject.send(.none)
-                        CKContainer.flashpaper.loadInbox()
-                        return
-                    }
-                    self.playbackViewController = deck
-                    self.cameraSession.detachMicrophoneForPlayback()
-                    self.present(deck, animated: true)
-                case .none, .menu, .search:
+                case .none:
                     break
+                case .menu, .search, .playback:
+                    self.drainPendingPresentation()
                 }
             }
             .store(in: &cancellables)
@@ -940,9 +1040,9 @@ extension CameraViewController: ViewBootstrappable {
                     self.contactsCollectionView.isScrollEnabled = true
                 case .capturePhoto:
                     self.cameraSession.discardPrimedRecording()
-                    guard self.cameraSession.photoOutput.connection(with: .video) != nil else {
+                    guard self.cameraSession.hasActivePhotoConnection else {
                         Haptics.play(.error)
-                        AppLogger.avFoundation.notice("No video camera connection available for photo capture")
+                        AppLogger.avFoundation.notice("No active video camera connection available for photo capture")
                         return
                     }
                     let sendID = UUID()
@@ -951,8 +1051,7 @@ extension CameraViewController: ViewBootstrappable {
                     let group = Current.cloudKitSelectedGroupSubject.value
                     let capture = self.previewView.prepareCapture(for: group)
                     self.photoCaptures[settings.uniqueID] = PhotoCapture(
-                        sendID: sendID, group: group, fileType: settings.processedFileType,
-                        watermark: capture.watermark, sensors: capture.sensors
+                        sendID: sendID, group: group, watermark: capture.watermark, sensors: capture.sensors
                     )
                     self.previewView.clearEdits()
                     self.cameraSession.photoOutput.capturePhoto(with: settings, delegate: self)

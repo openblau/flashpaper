@@ -10,6 +10,7 @@ import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -132,8 +133,21 @@ data class FlashEditorDraftState(
         return copy(editState = editState.openTool(tool))
     }
 
-    fun updateCaption(proposed: String): FlashEditorDraftState {
-        if (proposed.count { it == '\n' } >= MAX_CAPTION_LINES) return this
+    fun updateCaption(
+        proposed: String,
+        renderedLineCount: Int = proposed.count { it == '\n' } + 1,
+    ): FlashEditorDraftState {
+        val withinLimit = proposed.count { it == '\n' } < MAX_CAPTION_LINES &&
+            renderedLineCount in 1..MAX_CAPTION_LINES
+        // A caption that already renders past the limit (viewport narrowed, font scale grew) can
+        // still be shortened; the caption canvas only reports such deletions when they add no lines.
+        val current = editState.text.text
+        val shortensOverflowingCaption = renderedLineCount >= 1 &&
+            proposed.length < current.length &&
+            proposed.count { it == '\n' } <= current.count { it == '\n' }
+        if (!withinLimit && !shortensOverflowingCaption) {
+            return this
+        }
         return copy(
             editState = editState.updateText { current ->
                 current.withText(proposed).copy(fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP)
@@ -161,8 +175,8 @@ data class FlashEditorDraftState(
         editState = editState.updateDrawing { it.addStroke(stroke) },
     )
 
-    fun updateDrawing(drawing: DrawingState): FlashEditorDraftState = copy(
-        editState = editState.copy(drawing = drawing),
+    fun updateDrawing(transform: (DrawingState) -> DrawingState): FlashEditorDraftState = copy(
+        editState = editState.updateDrawing(transform),
     )
 
     fun selectSong(song: String?): FlashEditorDraftState {
@@ -248,6 +262,11 @@ data class MessagesCompanionUiState(
     val viewer: FlashViewerUiState? = null,
     val alert: FlashAlertState? = null,
     val pickerFilter: PickerMediaFilter = PickerMediaFilter.ALL,
+    /**
+     * Current camera session generation. Observable so the preview rebinds on every restart,
+     * even when the rest of the state is unchanged (#104 C0436).
+     */
+    val cameraGeneration: UUID? = null,
 ) {
     val isExpanded: Boolean
         get() = presentationStyle == FlashPresentationStyle.EXPANDED
@@ -280,6 +299,17 @@ data class MessagesCompanionUiState(
         get() = if (isRecording) "Release to finish" else "Tap for photo · Hold for video"
 }
 
+data class MessagesCameraCapabilities(
+    val hasCameraHardware: Boolean = true,
+    val hasCameraPermission: Boolean = true,
+    val cameraPermissionDeniedPermanently: Boolean = false,
+)
+
+data class MessagesCaptureSession(
+    val cameraGeneration: UUID,
+    val requestId: UUID,
+)
+
 /**
  * Delivery callback triggered when a finalized flash is ready for the host messaging app.
  */
@@ -299,6 +329,7 @@ class MessagesCompanionCoordinator(
     private val haptics: HapticsEngine? = null,
     initialStyle: FlashPresentationStyle = FlashPresentationStyle.COMPACT,
     initialPickerFilter: PickerMediaFilter = PickerMediaFilter.ALL,
+    private val cameraCapabilities: () -> MessagesCameraCapabilities = { MessagesCameraCapabilities() },
     private val onRequestPresentationStyle: ((FlashPresentationStyle) -> Unit)? = null,
     private val onDismissHost: (() -> Unit)? = null,
 ) {
@@ -329,6 +360,43 @@ class MessagesCompanionCoordinator(
     val hasStagedVideo: Boolean
         get() = stagedVideo != null
 
+    fun currentCaptureSession(): MessagesCaptureSession? = cameraGeneration?.let { generation ->
+        MessagesCaptureSession(cameraGeneration = generation, requestId = requestId)
+    }
+
+    fun isCaptureSessionActive(session: MessagesCaptureSession): Boolean {
+        val state = _uiState.value
+        return state.thread != null &&
+            state.cameraSessionActive &&
+            cameraGeneration == session.cameraGeneration &&
+            requestId == session.requestId
+    }
+
+    fun updatePickerFilter(filter: PickerMediaFilter) {
+        _uiState.update { it.copy(pickerFilter = filter) }
+    }
+
+    /**
+     * Applies a freshly resolved incoming route (initial launch or `onNewIntent`): replaces the
+     * picker MIME filter, activates [thread], and surfaces any routing error. Received-flash
+     * media opening stays with the host, which owns the intent and its URI grants.
+     */
+    fun applyIncomingRoute(route: FlashIncomingRoute, thread: FlashThread) {
+        updatePickerFilter(
+            when (route) {
+                is FlashIncomingRoute.AttachmentPicker -> route.filter
+                else -> PickerMediaFilter.ALL
+            },
+        )
+        willBecomeActive(
+            thread = thread,
+            presentationStyle = FlashPresentationStyle.COMPACT,
+        )
+        if (route is FlashIncomingRoute.DirectCompose) {
+            route.initialErrorMessage?.let { report(it) }
+        }
+    }
+
     // MARK: - Conversation & Presentation Lifecycle (MessagesViewController.swift parity)
 
     fun willBecomeActive(
@@ -337,6 +405,7 @@ class MessagesCompanionCoordinator(
         selectedMessageLink: String? = null,
         selectedMediaUri: String? = null,
         selectedMediaType: CaptureMediaType? = null,
+        selectedShouldExpire: Boolean = FlashMessageLink.DEFAULT_SHOULD_EXPIRE,
         isPendingMessage: Boolean = false,
         isSelectedMediaReadable: Boolean = true,
     ) {
@@ -351,6 +420,7 @@ class MessagesCompanionCoordinator(
                 linkUrl = selectedMessageLink,
                 mediaUriString = selectedMediaUri,
                 mediaType = selectedMediaType,
+                shouldExpire = selectedShouldExpire,
                 isPending = false,
                 isMediaReadable = isSelectedMediaReadable,
             )
@@ -420,6 +490,7 @@ class MessagesCompanionCoordinator(
     }
 
     fun clearDraft() {
+        (_uiState.value.alert as? FlashAlertState.InsertFailed)?.pendingMedia?.draftFiles?.cleanup()
         expandCameraOnActivation = false
         requestId = UUID.randomUUID()
         selectedMessageId = null
@@ -436,10 +507,19 @@ class MessagesCompanionCoordinator(
         }
     }
 
+    fun newFlash() {
+        val capabilities = cameraCapabilities()
+        newFlash(
+            hasCameraHardware = capabilities.hasCameraHardware,
+            hasCameraPermission = capabilities.hasCameraPermission,
+            cameraPermissionDeniedPermanently = capabilities.cameraPermissionDeniedPermanently,
+        )
+    }
+
     fun newFlash(
-        hasCameraHardware: Boolean = true,
-        hasCameraPermission: Boolean = true,
-        cameraPermissionDeniedPermanently: Boolean = false,
+        hasCameraHardware: Boolean,
+        hasCameraPermission: Boolean,
+        cameraPermissionDeniedPermanently: Boolean,
     ) {
         clearDraft()
         if (_uiState.value.thread != null) {
@@ -463,6 +543,7 @@ class MessagesCompanionCoordinator(
         cameraGeneration = gen
         _uiState.update {
             it.copy(
+                cameraGeneration = gen,
                 cameraReady = false,
                 cameraSessionActive = false,
                 isShutterPressed = false,
@@ -496,6 +577,7 @@ class MessagesCompanionCoordinator(
         cameraGeneration = null
         _uiState.update { state ->
             state.copy(
+                cameraGeneration = null,
                 editor = state.editor.showTool(CameraEditorTool.NONE, expanded = state.isExpanded)
                     .setRecordingVideo(false),
                 cameraReady = false,
@@ -612,8 +694,11 @@ class MessagesCompanionCoordinator(
         }
     }
 
-    fun updateCaption(text: String) {
-        _uiState.update { it.copy(editor = it.editor.updateCaption(text)) }
+    fun updateCaption(
+        text: String,
+        renderedLineCount: Int = text.count { it == '\n' } + 1,
+    ) {
+        _uiState.update { it.copy(editor = it.editor.updateCaption(text, renderedLineCount)) }
     }
 
     fun updateCaptionTransform(
@@ -638,8 +723,12 @@ class MessagesCompanionCoordinator(
         _uiState.update { it.copy(editor = it.editor.addStroke(stroke)) }
     }
 
-    fun updateDrawingState(drawing: DrawingState) {
-        _uiState.update { it.copy(editor = it.editor.updateDrawing(drawing)) }
+    /**
+     * Applies a drawing toolbar action to the CURRENT drawing inside the state update, so two
+     * actions before the next recomposition (or an action racing a stroke commit) both land.
+     */
+    fun updateDrawing(transform: (DrawingState) -> DrawingState) {
+        _uiState.update { it.copy(editor = it.editor.updateDrawing(transform)) }
     }
 
     fun selectSong(song: String?) {
@@ -674,6 +763,7 @@ class MessagesCompanionCoordinator(
 
         val capturedRequestId = requestId
         val editorSnapshot = snapshot.editor
+        var preparedMedia: FlashMedia? = null
 
         _uiState.update {
             it.copy(
@@ -686,56 +776,64 @@ class MessagesCompanionCoordinator(
             )
         }
 
-        val preparedResult = prepareMedia(media, editorSnapshot)
-        if (requestId != capturedRequestId) {
-            // Draft was cleared or conversation changed while compositing.
-            if (preparedResult.isSuccess) {
-                val prepared = preparedResult.getOrNull()
-                if (prepared != null && prepared !== media) {
-                    prepared.draftFiles?.cleanup()
-                }
+        try {
+            val preparedResult = prepareMedia(media, editorSnapshot)
+            if (requestId != capturedRequestId) {
+                preparedResult.getOrNull()?.let { cleanupPreparedMedia(it, media) }
+                media.draftFiles?.cleanup()
+                return false
             }
-            return false
-        }
 
-        if (_uiState.value.thread != activeThread) {
-            newFlash()
-            report("The conversation changed. Create a new flash here.")
-            return false
-        }
+            if (_uiState.value.thread != activeThread) {
+                preparedResult.getOrNull()?.let { cleanupPreparedMedia(it, media) }
+                media.draftFiles?.cleanup()
+                newFlash()
+                report("The conversation changed. Create a new flash here.")
+                return false
+            }
 
-        val preparedMedia = preparedResult.getOrElse {
+            val prepared = preparedResult.getOrElse {
+                handleInsertFailure(capturedRequestId, media)
+                return false
+            }
+            preparedMedia = prepared
+
+            val messageId = UUID.randomUUID()
+            val payload = FlashMessageLink.makePayload(prepared, id = messageId)
+            val deliveryResult = deliveryHandler.deliver(payload)
+
+            if (requestId != capturedRequestId) {
+                return false
+            }
+
+            return deliveryResult.fold(
+                onSuccess = {
+                    if (prepared is FlashMedia.Video) {
+                        stagedVideo?.second?.cleanup()
+                        stagedVideo = messageId to prepared.files
+                    }
+                    cleanupOriginalAfterDelivery(prepared, media)
+                    clearDraft()
+                    haptics?.play(HapticCue.SUCCESS)
+                    onDismissHost?.invoke()
+                    true
+                },
+                onFailure = {
+                    cleanupPreparedMedia(prepared, media)
+                    handleInsertFailure(capturedRequestId, media)
+                    false
+                },
+            )
+        } catch (cancelled: CancellationException) {
+            preparedMedia?.let { cleanupPreparedMedia(it, media) }
+            media.draftFiles?.cleanup()
+            handleInsertCancellation(capturedRequestId)
+            throw cancelled
+        } catch (_: Exception) {
+            preparedMedia?.let { cleanupPreparedMedia(it, media) }
             handleInsertFailure(capturedRequestId, media)
             return false
         }
-
-        val messageId = UUID.randomUUID()
-        val payload = FlashMessageLink.makePayload(preparedMedia, id = messageId)
-        val deliveryResult = deliveryHandler.deliver(payload)
-
-        if (requestId != capturedRequestId) {
-            return false
-        }
-
-        return deliveryResult.fold(
-            onSuccess = {
-                if (preparedMedia is FlashMedia.Video) {
-                    stagedVideo?.second?.cleanup()
-                    stagedVideo = messageId to preparedMedia.files
-                }
-                clearDraft()
-                haptics?.play(HapticCue.SUCCESS)
-                onDismissHost?.invoke()
-                true
-            },
-            onFailure = {
-                if (preparedMedia !== media) {
-                    preparedMedia.draftFiles?.cleanup()
-                }
-                handleInsertFailure(capturedRequestId, media)
-                false
-            },
-        )
     }
 
     fun didStartSending(messageId: UUID?) {
@@ -753,7 +851,6 @@ class MessagesCompanionCoordinator(
     }
 
     fun discardFailedInsert() {
-        _uiState.update { it.copy(alert = null) }
         newFlash()
     }
 
@@ -772,6 +869,7 @@ class MessagesCompanionCoordinator(
         linkUrl: String?,
         mediaUriString: String?,
         mediaType: CaptureMediaType?,
+        shouldExpire: Boolean = FlashMessageLink.DEFAULT_SHOULD_EXPIRE,
         isPending: Boolean = false,
         isMediaReadable: Boolean = true,
     ) {
@@ -801,7 +899,7 @@ class MessagesCompanionCoordinator(
             messageId = key,
             mediaType = resolvedType,
             mediaUriString = mediaUriString!!,
-            shouldExpire = parsed?.shouldExpire ?: FlashMessageLink.DEFAULT_SHOULD_EXPIRE,
+            shouldExpire = shouldExpire,
             isPlaying = false,
             maxPlaybackDurationMs = Constants.MAX_VIDEO_DURATION_MS,
         )
@@ -842,10 +940,16 @@ class MessagesCompanionCoordinator(
         onDismissHost?.invoke()
     }
 
+    fun onViewerFlashBack() {
+        haptics?.play(HapticCue.TAP)
+        pauseViewer()
+        newFlash()
+    }
+
     fun onViewerFlashBack(
-        hasCameraHardware: Boolean = true,
-        hasCameraPermission: Boolean = true,
-        cameraPermissionDeniedPermanently: Boolean = false,
+        hasCameraHardware: Boolean,
+        hasCameraPermission: Boolean,
+        cameraPermissionDeniedPermanently: Boolean,
     ) {
         haptics?.play(HapticCue.TAP)
         pauseViewer()
@@ -873,6 +977,30 @@ class MessagesCompanionCoordinator(
     }
 
     // MARK: - Internal Helpers
+
+    private fun cleanupPreparedMedia(prepared: FlashMedia, original: FlashMedia) {
+        if (prepared !== original && prepared.draftFiles !== original.draftFiles) {
+            prepared.draftFiles?.cleanup()
+        }
+    }
+
+    private fun cleanupOriginalAfterDelivery(prepared: FlashMedia, original: FlashMedia) {
+        if (prepared === original) return
+        val originalFiles = original.draftFiles ?: return
+        if (originalFiles !== prepared.draftFiles) originalFiles.cleanup()
+    }
+
+    private fun handleInsertCancellation(capturedRequestId: UUID) {
+        if (requestId != capturedRequestId) return
+        stopCamera()
+        _uiState.update {
+            it.copy(
+                isInserting = false,
+                isBusy = false,
+                alert = null,
+            )
+        }
+    }
 
     private fun handleInsertFailure(capturedRequestId: UUID, originalMedia: FlashMedia) {
         if (requestId != capturedRequestId) return

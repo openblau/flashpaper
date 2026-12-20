@@ -89,7 +89,7 @@ flowchart TD
 | `:core:sensors` | `MotionSensor` (Activity Recognition + 3s dip hold), `LocationSensor` (`FusedLocationProviderClient` + `Geocoder`), `WeatherGridCell` (~11 km), `GoogleWeatherClient`, and `GroupCapturePreferencesStore`. |
 | `:core:music` | `YouTubeMusicController` (`FlashpaperMusicNotificationListenerService` + `MediaSessionManager`), `SpotifyAuthAndApiClient` (PKCE + Keystore AES-256-GCM + `SpotifyAppRemoteBridge` + Web API), and `MusicProviderCoordinator`. |
 | `:core:camera` | `FlashCameraController` (CameraX + Camera2 focal-length presets, 1080p 9:16 5 Mbps persistent video recording with mid-recording flip, 10s cap, zero LED flash, continuous AF/AE), `ZoomMath`, `RecordingMeterBar`, and `MediaOverlayCompositor`. |
-| `:core:editor` | Non-focusing `DrawingCanvasView` (Pen, Marker, Highlighter, Eraser, 10 light-mode swatches, undo/redo), `TextOverlayCanvas` (44sp / 36sp ExtraBold, drag/pinch/rotate, suppressed copy/paste toolbar), and `CameraEditorBar`. |
+| `:core:editor` | Non-focusing `DrawingCanvasView` (the iOS pen only: widths 1/6/12/18/25, 8 iOS swatches at 0.8 alpha, no eraser or undo; Clear erases everything), `TextOverlayCanvas` (44sp / 36sp ExtraBold, drag/pinch/rotate, suppressed copy/paste toolbar), and `CameraEditorBar`. |
 | `:core:pairing` | `ProximityPairingCoordinator` (Google Nearby Connections UKEY2 + Jetpack UWB ranging), `FlashpaperNfcHceService` (ISO 7816-4 AID `F0464C4153485041504552`), and ZXing QR fallback. |
 | `:core:cloud` | `FlashpaperCloudContainer`, `GoogleAuthRepository`, `CloudUserRepository`, `CloudPkiRepository`, `CloudGroupRepository`, `CloudMessageRepository`, `FlashpaperMessagingService`, `NotificationHelper`, and `NetworkReachabilityMonitor`. |
 | `:feature:auth` | `RootStateMachine`, `LoggedInBootstrapCoordinator`, `OnboardingScreen` + `OnboardingPhotoStack`, `LoggedOutScreen`, and `ProfileSetupSheet` (`AvatarCompressor` 256×256 ≤ 32 KiB). |
@@ -266,6 +266,8 @@ firebase deploy --project <YOUR_FIREBASE_PROJECT_ID>
 ```
 
 You can also deploy individual targets (`--only firestore,storage`, `--only functions`, or `--only hosting`).
+
+Only the backend is per-environment. The apps are production-only, with client endpoints hard-coded on purpose. See [Environments](docs/paired-notifications.md#environments) for where they live and how to test staging.
 
 ### 2. Android App Links Verification (`assetlinks.json`)
 

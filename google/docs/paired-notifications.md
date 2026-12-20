@@ -6,7 +6,7 @@ Flashpaper sends user-initiated taps through Firebase Cloud Messaging on Android
 
 - Each app stores the verified phone public keys, labels, selected lists, refresh timestamps and up to 256 recent notice IDs per route on the device. These are scoped to the local encryption identity. Private keys stay in the existing key store.
 - Phones derive directional addresses from the X25519 keys exchanged through nearby pairing or a group link. HKDF-SHA256 uses the intended recipient's public key as salt and separate labels for addressing and encryption. Each tap is encrypted separately with ChaCha20-Poly1305, a fresh nonce and an ID. The notice expires after 24 hours. Its schema contains a version, kind, ID and timestamp.
-- The HTTPS function stores the private FCM token, a hash of the update credential, an expiry and rate counters under a hashed route in Firestore. The same device token can appear on several routes. The separate quota collection uses a hash of a signed-in Google user ID or Apple App Check token. Firebase processes requests and delivery metadata. Neither collection stores a group roster, message history, media or a copy of the encrypted packet.
+- The HTTPS function stores the private FCM token, a hash of the update credential, an expiry and rate counters under a hashed route in Firestore. The same device token can appear on several routes. Separate quota collections use a hash of a signed-in Google user ID or Apple App Check token and a stable route digest. Firebase processes requests and delivery metadata. These collections do not store a group roster, message history, media or a copy of the encrypted packet.
 - The app refreshes registrations on token changes, after pairing and at most daily during ordinary use. An unpair removes the key locally and requests remote revocation. Offline revocations may leave an unused registration until expiration. The service refuses expired routes immediately. Firestore removes expired documents asynchronously.
 - Android continues to use its existing Android group services, including Firestore membership and delivery headers. iOS continues to receive CloudKit notifications. A saved notification list grants no access to camera groups, cloud accounts or media.
 
@@ -56,6 +56,21 @@ In [Firebase Cloud Messaging settings](https://console.firebase.google.com/proje
 
 The HTTPS function validates Apple App Check tokens against the registered iOS app ID and Google sign-in ID tokens against the Firebase project. Its public HTTPS invocation setting permits the mobile apps to reach this check. Firestore clients must have no access to `pushRoutes` or `pushLimits`. Keep the default deny in `firestore.rules`. The runtime service account needs Firestore data access and Firebase Messaging send permission.
 
+## Environments
+
+The backend can be deployed per environment: the functions take `FLASHPAPER_ENVIRONMENT` for their service accounts, and Terraform takes `project_id` and `environment`. The iOS and Android apps are production-only by design. They have no build flavors or Xcode configurations for staging, and every client endpoint is hard-coded to production:
+
+| Endpoint | Production value | Apple | Android |
+| --- | --- | --- | --- |
+| Push function | `https://us-central1-flashpaper-app.cloudfunctions.net/peerPush` | `PeerPush.swift` | `PeerPush.kt` |
+| Invite link landing | `https://flashpaper-app.web.app/join/` | `PhoneGroupLink.swift` | `PhoneGroupLink.kt` |
+| Invite and Flash link host | `flashpaper.app`, `flashpaper.joeblau.com` | `apple/FlashpaperMessages/FlashMessage.swift` | `Constants.kt` (`INVITE_HOST`, `ACCEPTED_INVITE_HOSTS`) |
+| App Link hosts | `flashpaper-app.web.app`, `flashpaper.app`, `flashpaper.joeblau.com` | | `google/app/src/main/AndroidManifest.xml`, `google/feature/messages/src/main/AndroidManifest.xml` |
+
+The other Swift files are in `apple/Flashpaper/Types/World/Pairing/`, the Kotlin `PeerPush.kt`, `PhoneMedia.kt` and `PhoneGroupLink.kt` are in `google/core/cloud/src/main/kotlin/com/joeblau/flashpaper/core/cloud/`, and `Constants.kt` is in `google/core/model/src/main/kotlin/com/joeblau/flashpaper/core/model/`. Change all of them together, on both platforms, only when production moves. Do not point a release build at staging.
+
+Staging is tested with the emulators or with the production clients, never with staging builds of the apps. `npm run test:rules` in `google/cloud/functions` runs the security rules against the Firebase Auth, Firestore and Storage emulators, and `firebase emulators:start` in `google/cloud` starts the same emulators for manual checks. `npm ci` then `npm test` in `google/cloud/functions` and `google/cloud/invites` cover the server logic offline.
+
 ## Deploy and verify
 
 In `google/cloud/functions`, run the following with access to the Firebase project.
@@ -67,7 +82,7 @@ cd ..
 firebase deploy --project flashpaper-app --only functions:peerPush
 ```
 
-The deployed function runs in `us-central1`. Use the Firestore TTL field `expiresAt` on both `pushRoutes` and `pushLimits`. The expiration windows are 30 days and one hour respectively. The function allows 90 authenticated requests per caller per minute and 12 sends per route per minute. Apple App Check identifies an app instance for a limited time, so a token refresh can reset the caller counter. Monitor function, Firestore and logging usage separately from FCM.
+The deployed function and the Firestore triggers run in `us-central1`. The receipt and group-deletion triggers also need Terraform's `roles/storage.objectUser` grant on the default Firebase bucket to remove legacy ciphertext. Their service account is `flashpaper-${FLASHPAPER_ENVIRONMENT}-push@${PROJECT_ID}.iam.gserviceaccount.com`, matching Terraform, and defaults to the `prod` environment. For another project or environment, set `FLASHPAPER_ENVIRONMENT` and a JSON string array named `ALLOWED_APP_CHECK_IDS` in the functions codebase's Firebase `.env.<project-id>` file; the default allowlist contains the two production app IDs. Use the Firestore TTL field `expiresAt` on `pushRoutes`, `pushLimits` and `pushRouteLimits`. Route registrations expire after 30 days and request counters after one hour. The function allows 90 authenticated requests per caller per minute, 90 route-management requests (register, revoke) per route and owner credential per minute, plus 60 sends per destination route per minute. The owner counter remains effective when an Apple App Check token refresh resets the caller counter, and sender traffic never counts against it. Clients space every request to at most 80 per rolling minute. After HTTP 429 they pause registration for a minute and resume where they stopped, and they send a paced tap, group change or media hint once more a minute later instead of dropping it. Each route is derived for one directional pair, so only that pair's sender spends its per-destination budget. Monitor function, Firestore and logging usage separately from FCM.
 
 1. Run the Android cloud, pairing and groups unit tests and the Swift `ProximityPairingTests`. Both suites use the same independent cryptographic fixture.
 2. Pair two authorized test phones. Check both route registrations, then send one tap from each phone using the bell. Repeat with the recipient in the background. Confirm the receiving phone actually decrypted the tap. HTTP 204 only means that the provider accepted it.

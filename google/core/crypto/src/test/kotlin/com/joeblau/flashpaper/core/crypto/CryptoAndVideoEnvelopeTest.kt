@@ -2,6 +2,7 @@ package com.joeblau.flashpaper.core.crypto
 
 import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.Constants
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,6 +16,11 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.util.Base64
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class CryptoAndVideoEnvelopeTest {
 
@@ -653,7 +659,15 @@ class CryptoAndVideoEnvelopeTest {
 
         // Bob (late offline reader) STILL sees the envelope queued for download.
         val bobAfterPartial = VideoEnvelopeCodec.planInbox(listOf(header), partialReceipts, "bob", emptySet())
-        assertEquals(listOf(envelope.envelopeId), bobAfterPartial.downloads)
+        assertEquals(listOf(VideoEnvelopeKey("group-sync", envelope.envelopeId)), bobAfterPartial.downloads)
+        // A copy of the same record ID stored under another group is never planned for this group.
+        val copiedPlan = VideoEnvelopeCodec.planInbox(
+            listOf(header, header.copy(groupId = "other-group")),
+            partialReceipts,
+            "bob",
+            emptySet(),
+        )
+        assertEquals(listOf(VideoEnvelopeKey("group-sync", envelope.envelopeId)), copiedPlan.downloads)
         assertTrue(bobAfterPartial.receiptRetries.isEmpty())
         assertTrue(bobAfterPartial.completed.isEmpty())
 
@@ -669,9 +683,14 @@ class CryptoAndVideoEnvelopeTest {
 
         val completeReceipts = partialReceipts + VideoReceiptHeader(bobOpened.receiptId, envelope.envelopeId, "group-sync")
         val donePlan = VideoEnvelopeCodec.planInbox(listOf(header), completeReceipts, "alice", emptySet())
-        assertEquals(listOf(envelope.envelopeId), donePlan.completed)
+        assertEquals(listOf(VideoEnvelopeKey("group-sync", envelope.envelopeId)), donePlan.completed)
         assertTrue(donePlan.downloads.isEmpty())
         assertTrue(donePlan.receiptRetries.isEmpty())
+
+        val unrelatedPlan = VideoEnvelopeCodec.planInbox(listOf(header), completeReceipts, "mallory", emptySet())
+        assertTrue(unrelatedPlan.downloads.isEmpty())
+        assertTrue(unrelatedPlan.receiptRetries.isEmpty())
+        assertTrue(unrelatedPlan.completed.isEmpty())
 
         // Receipt belonging to a different group does not count toward completion.
         val wrongGroupReceipts = partialReceipts + VideoReceiptHeader(bobOpened.receiptId, envelope.envelopeId, "other-group")
@@ -758,6 +777,298 @@ class CryptoAndVideoEnvelopeTest {
         assertTrue(legacyClientPlan is DeliveryPlan.LegacyPerRecipient)
     }
 
+    @Test
+    fun videoEnvelopeMaximumSizeDurableOpenKeepsHeapGrowthBounded() {
+        val sender = pki.generateSigningKeyPair()
+        val alice = pki.generateAgreementKeyPair()
+        var movie: ByteArray? = ByteArray(VideoEnvelopeCodec.MAX_VIDEO_BYTES) { (it * 31).toByte() }
+        val expectedDigest = java.security.MessageDigest.getInstance("SHA-256").digest(movie!!)
+        val envelope = VideoEnvelopeCodec.seal(movie!!, mapOf("alice" to alice.publicKey), sender.privateKey, "group-large")
+        movie = null
+        val destination = tempFolder.newFolder("large-inbox").resolve("movie.mp4")
+
+        // Sample the live heap after stop-the-world GCs throughout the call (#85 G1_099/C0139): this is
+        // the peak working set, so a transient full-plaintext buffer fails even if freed before return.
+        val runtime = Runtime.getRuntime()
+        fun live(): Long { System.gc(); return runtime.totalMemory() - runtime.freeMemory() }
+        repeat(3) { live() }
+        val baseline = live()
+        val peak = java.util.concurrent.atomic.AtomicLong(baseline)
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val sampler = Thread {
+            while (running.get()) {
+                peak.accumulateAndGet(live(), ::maxOf)
+                Thread.sleep(5)
+            }
+        }.apply { isDaemon = true; start() }
+        val opened = try {
+            VideoEnvelopeCodec.openToFile(envelope, "alice", alice.privateKey, destination, sender.publicKey)
+        } finally {
+            running.set(false)
+            sampler.join()
+        }
+        val growth = peak.get() - baseline
+        assertTrue("Durable open peaked $growth bytes above baseline", growth < 16L * 1024L * 1024L)
+        assertTrue(VideoEnvelopeCodec.isValidReceiptId(opened.receiptId))
+        assertEquals(VideoEnvelopeCodec.MAX_VIDEO_BYTES, destination.length().toInt())
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        destination.inputStream().use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        assertArrayEquals(expectedDigest, digest.digest())
+    }
+
+    @Test
+    fun videoCiphertextAboveTheSixtyFourMebibyteLimitIsRejectedBeforeDecryption() {
+        val sender = pki.generateSigningKeyPair()
+        val alice = pki.generateAgreementKeyPair()
+        val sealed = VideoEnvelopeCodec.seal(byteArrayOf(1, 2, 3), mapOf("alice" to alice.publicKey), sender.privateKey)
+        val limit = VideoEnvelopeCodec.MAX_VIDEO_BYTES + PublicKeyCryptography.SEALED_BOX_OVERHEAD_BYTES
+        val oversized = sealed.copy(ciphertext = ByteArray(limit + 1))
+        val destination = tempFolder.newFolder("oversized").resolve("movie.mp4")
+        for (attempt in listOf<() -> Unit>(
+            { VideoEnvelopeCodec.open(oversized, "alice", alice.privateKey, sender.publicKey) },
+            { VideoEnvelopeCodec.openToFile(oversized, "alice", alice.privateKey, destination, sender.publicKey) },
+        )) {
+            try {
+                attempt()
+                fail("Oversized ciphertext must be rejected")
+            } catch (error: DecryptionException.InvalidCiphertext) {
+                assertTrue(error.message.orEmpty().contains("64 MiB"))
+            }
+        }
+        assertFalse(destination.exists())
+        assertEquals(VideoEnvelopeCodec.MAX_VIDEO_BYTES + 28, limit)
+    }
+
+    @Test
+    fun videoReceiptIdentifiersRequireExactCanonicalUuidBoundary() {
+        val valid = "receipt-CAFEBABE-0000-4000-8000-000000000042"
+        assertTrue(VideoEnvelopeCodec.isValidReceiptId(valid))
+        assertTrue(VideoEnvelopeCodec.isValidReceiptId(valid.lowercase()))
+        for (invalid in listOf("receipt-", "receipt-not-a-uuid", valid + "0", "Receipt-" + valid.drop(8))) {
+            assertFalse(VideoEnvelopeCodec.isValidReceiptId(invalid))
+        }
+        val sender = pki.generateSigningKeyPair()
+        val alice = pki.generateAgreementKeyPair()
+        val sealed = VideoEnvelopeCodec.seal(byteArrayOf(1, 2, 3), mapOf("alice" to alice.publicKey), sender.privateKey)
+        val packet = sealed.manifest.packets.getValue("alice")
+        val malformed = sealed.manifest.copy(
+            packets = mapOf("alice" to packet.copy(receiptHash = VideoEnvelopeCodec.receiptHash("receipt-not-a-uuid"))),
+        )
+        assertFalse(VideoEnvelopeCodec.canCleanupEnvelope(malformed, listOf("receipt-not-a-uuid")))
+    }
+
+    @Test
+    fun appleBinaryPropertyListFixturesDecodeForLegacyEnvelopeReaders() {
+        val manifest = VideoEnvelopeCodec.decodeManifest(
+            Base64.getMimeDecoder().decode(APPLE_BINARY_MANIFEST),
+        )
+        assertEquals(1, manifest.version)
+        assertEquals("group-synthetic", manifest.groupId)
+        assertEquals("Synthetic fixture", manifest.notification)
+        assertArrayEquals(ByteArray(32) { 0x55 }, manifest.senderSigningKey)
+        assertArrayEquals(ByteArray(32) { 0x66 }, manifest.ciphertextHash)
+        assertNull(manifest.aadBound)
+        val packet = manifest.packets.getValue("alice")
+        assertArrayEquals(ByteArray(32) { 0x11 }, packet.ephemeralPublicKey)
+        assertArrayEquals(ByteArray(40) { 0x22 }, packet.ciphertext)
+        assertArrayEquals(ByteArray(64) { 0x33 }, packet.signature)
+        assertArrayEquals(ByteArray(32) { 0x44 }, packet.receiptHash)
+
+        val material = decodeKeyMaterial(Base64.getMimeDecoder().decode(APPLE_BINARY_KEY_MATERIAL))
+        assertArrayEquals(ByteArray(32) { 0x77 }, material.key)
+        assertEquals("receipt-123E4567-E89B-12D3-A456-426614174000", material.receiptId)
+    }
+
+    @Test
+    fun videoEnvelopeWritesAppleBinaryPlistAndReadsLegacyAndroidJson() {
+        val sender = pki.generateSigningKeyPair()
+        val alice = pki.generateAgreementKeyPair()
+        val movie = "synthetic cross-platform movie".toByteArray(Charsets.UTF_8)
+        val envelope = VideoEnvelopeCodec.seal(
+            videoBytes = movie,
+            recipients = mapOf("alice" to alice.publicKey),
+            senderSigningPrivateKey = sender.privateKey,
+            groupId = "group-東京",
+            notification = "Unicode notification 🌍",
+        )
+
+        assertTrue(BinaryPropertyList.isBinary(envelope.manifestBytes))
+        assertEquals(envelope.manifest, VideoEnvelopeCodec.decodeManifest(envelope.manifestBytes))
+        val opened = VideoEnvelopeCodec.open(envelope, "alice", alice.privateKey, sender.publicKey)
+        assertArrayEquals(movie, opened.videoBytes)
+
+        val legacyJson = Json { encodeDefaults = true }
+            .encodeToString(VideoEnvelopeManifest.serializer(), envelope.manifest)
+            .toByteArray(Charsets.UTF_8)
+        assertEquals(envelope.manifest, VideoEnvelopeCodec.decodeManifest(legacyJson))
+
+        val unicodePlist = BinaryPropertyList.encode(
+            linkedMapOf(
+                "long" to "São Paulo 🌍 — ".repeat(8),
+                "data" to ByteArray(40) { it.toByte() },
+                "nested" to linkedMapOf("enabled" to true, "version" to 1L),
+            ),
+        )
+        val decoded = BinaryPropertyList.decodeRootDictionary(unicodePlist)
+        assertEquals("São Paulo 🌍 — ".repeat(8), decoded["long"])
+        assertArrayEquals(ByteArray(40) { it.toByte() }, decoded["data"] as ByteArray)
+        assertEquals(true, (decoded["nested"] as Map<*, *>)["enabled"])
+        assertEquals(1L, (decoded["nested"] as Map<*, *>)["version"])
+    }
+
+    /**
+     * C0224 (accepted decision): new manifests are binary plist only, a JSON-only legacy reader cannot
+     * parse them, a fully signed legacy JSON-manifest envelope still verifies and opens, and wrapped key
+     * material is likewise written as binary plist while legacy JSON key material still decodes.
+     */
+    @Test
+    fun newManifestsAreBinaryPlistOnlyAndSignedLegacyJsonEnvelopesStillOpen() {
+        val sender = pki.generateSigningKeyPair()
+        val alice = pki.generateAgreementKeyPair()
+        val movie = "synthetic legacy-reader movie".toByteArray(Charsets.UTF_8)
+        val envelope = VideoEnvelopeCodec.seal(
+            videoBytes = movie,
+            recipients = mapOf("alice" to alice.publicKey),
+            senderSigningPrivateKey = sender.privateKey,
+            groupId = "group-synthetic",
+            notification = "Synthetic notification",
+        )
+
+        assertArrayEquals(
+            "bplist00".toByteArray(Charsets.US_ASCII),
+            envelope.manifestBytes.copyOfRange(0, 8),
+        )
+        assertArrayEquals(envelope.manifestBytes, VideoEnvelopeCodec.encodeManifest(envelope.manifest))
+        val legacyReader = Json { encodeDefaults = true; ignoreUnknownKeys = false }
+        val legacyParse = runCatching {
+            legacyReader.decodeFromString(
+                VideoEnvelopeManifest.serializer(),
+                envelope.manifestBytes.toString(Charsets.UTF_8),
+            )
+        }
+        assertTrue("JSON-only legacy readers are intentionally unsupported", legacyParse.isFailure)
+
+        val legacyManifestBytes = legacyReader
+            .encodeToString(VideoEnvelopeManifest.serializer(), envelope.manifest)
+            .toByteArray(Charsets.UTF_8)
+        assertFalse(BinaryPropertyList.isBinary(legacyManifestBytes))
+        val legacyEnvelope = envelope.copy(
+            envelopeId = VideoEnvelopeCodec.envelopeIdFor(legacyManifestBytes),
+            manifestBytes = legacyManifestBytes,
+            manifestSignature = PublicKeyCryptography.sign(
+                PublicKeyCryptography.concat(
+                    VideoEnvelopeCodec.MANIFEST_DOMAIN.toByteArray(Charsets.UTF_8),
+                    legacyManifestBytes,
+                ),
+                sender.privateKey,
+            ),
+        )
+        assertEquals(
+            envelope.manifest,
+            VideoEnvelopeCodec.verifyHeader(legacyEnvelope.toHeader(), sender.publicKey),
+        )
+        val opened = VideoEnvelopeCodec.open(legacyEnvelope, "alice", alice.privateKey, sender.publicKey)
+        assertArrayEquals(movie, opened.videoBytes)
+
+        // Wrapped key material follows the same rule: binary plist out, legacy JSON still read.
+        val material = VideoKeyMaterial(
+            key = ByteArray(32) { 0x7A },
+            receiptId = "receipt-123E4567-E89B-12D3-A456-426614174000",
+        )
+        assertTrue(BinaryPropertyList.isBinary(encodeKeyMaterial(material)))
+        val legacyMaterial = decodeKeyMaterial(
+            Json.encodeToString(VideoKeyMaterial.serializer(), material).toByteArray(Charsets.UTF_8),
+        )
+        assertArrayEquals(material.key, legacyMaterial.key)
+        assertEquals(material.receiptId, legacyMaterial.receiptId)
+    }
+
+    @Test
+    fun storedAgreementPairsStayConsistentDuringConcurrentReplacementAndReads() {
+        val store = InMemorySecretKeyStore()
+        val first = pki.generateAgreementKeyPair()
+        val second = pki.generateAgreementKeyPair()
+        store.storeAgreementKeyPair(first)
+        val start = CountDownLatch(1)
+        val failures = ConcurrentLinkedQueue<Throwable>()
+        val executor = Executors.newFixedThreadPool(5)
+        try {
+            repeat(4) {
+                executor.submit {
+                    start.await()
+                    repeat(2_000) {
+                        try {
+                            val pair = store.readAgreementKeyPair()
+                            if (pair == null || !pair.publicKey.contentEquals(
+                                    PublicKeyCryptography.deriveAgreementPublicKey(pair.privateKey)
+                                )
+                            ) {
+                                failures.add(AssertionError("Observed a partial agreement key pair"))
+                            }
+                        } catch (error: Throwable) {
+                            failures.add(error)
+                        }
+                    }
+                }
+            }
+            executor.submit {
+                start.await()
+                repeat(1_000) { index ->
+                    try {
+                        store.storeAgreementKeyPair(if (index % 2 == 0) second else first)
+                    } catch (error: Throwable) {
+                        failures.add(error)
+                    }
+                }
+            }
+            start.countDown()
+            executor.shutdown()
+            assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS))
+        } finally {
+            executor.shutdownNow()
+        }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test
+    fun failedSecondKeyWriteRestoresThePreviousCompletePair() {
+        val store = FailingPublicKeyStore()
+        val original = pki.generateAgreementKeyPair()
+        val replacement = pki.generateAgreementKeyPair()
+        store.storeAgreementKeyPair(original)
+        store.failPublicWrites = true
+
+        assertThrows<KeyStoreException> { store.storeAgreementKeyPair(replacement) }
+        assertEquals(original, store.readAgreementKeyPair())
+        assertArrayEquals(original.publicKey, store.readKey(KeyStoreAliases.PUBLIC_ENCRYPTION_KEY))
+    }
+
+    @Test
+    fun lowOrderPeerKeysAreRejectedByValidationAndDeliveryPlanning() {
+        val lowOrder = ByteArray(PublicKeyCryptography.KEY_SIZE_BYTES)
+        assertFalse(PublicKeyCryptography.isValidAgreementPublicKey(lowOrder))
+        val alice = pki.generateAgreementKeyPair()
+        assertTrue(PublicKeyCryptography.isValidAgreementPublicKey(alice.publicKey))
+
+        val plan = VideoEnvelopeCodec.planDelivery(
+            captureMediaType = CaptureMediaType.VIDEO,
+            isReadOnly = false,
+            recipientKeys = listOf(
+                RecipientPublicKey("alice", alice.publicKey, videoEnvelopeVersion = 1),
+                RecipientPublicKey("low-order", lowOrder, videoEnvelopeVersion = 1),
+            ),
+            expectedCount = 2,
+        )
+        assertEquals(DeliveryPlan.MissingRecipientKeys(expectedCount = 2, resolvedCount = 1), plan)
+    }
+
     // MARK: - Helpers
 
     private inline fun <reified T : Throwable> assertThrows(block: () -> Unit): T {
@@ -777,4 +1088,36 @@ class CryptoAndVideoEnvelopeTest {
             hex.substring(index * 2, index * 2 + 2).toInt(16).toByte()
         }
     }
+
+    private class FailingPublicKeyStore : SecretKeyStore {
+        private val delegate = InMemorySecretKeyStore()
+        var failPublicWrites: Boolean = false
+
+        override fun storeKey(alias: String, rawBytes: ByteArray) {
+            if (failPublicWrites && alias == KeyStoreAliases.PUBLIC_ENCRYPTION_KEY) {
+                throw KeyStoreException("Synthetic recoverable public-key write failure")
+            }
+            delegate.storeKey(alias, rawBytes)
+        }
+
+        override fun readKey(alias: String): ByteArray? = delegate.readKey(alias)
+        override fun deleteKey(alias: String) = delegate.deleteKey(alias)
+        override fun clearAll() = delegate.clearAll()
+        override fun keyByteCount(alias: String): Int = delegate.keyByteCount(alias)
+    }
 }
+
+private const val APPLE_BINARY_MANIFEST: String = """
+YnBsaXN0MDDWAQIDBAUGBwgJCgsMV3ZlcnNpb25VZ3JvdXBfEBBzZW5kZXJTaWduaW5nS2V5XG5vdGlmaWNhdGlvbl5jaXBoZXJ0
+ZXh0SGFzaFdwYWNrZXRzEAFfEA9ncm91cC1zeW50aGV0aWNPECBVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV8QEVN5
+bnRoZXRpYyBmaXh0dXJlTxAgZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmbRDQ5VYWxpY2XSDxARGFd3cmFwcGVkW3Jl
+Y2VpcHRIYXNo0xITFBUWF18QFmVwaGVtZXJhbFB1YmxpY0tleURhdGFeY2lwaGVydGV4dERhdGFdc2lnbmF0dXJlRGF0YU8QIBER
+ERERERERERERERERERERERERERERERERERERERERTxAoIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIk8Q
+QDMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzNPECBERERERERE
+RERERERERERERERERERERERERERERERERAAIABUAHQAjADYAQwBSAFoAXABuAJEApQDIAMsA0QDWAN4A6gDxAQoBGQEnAUoBdQG4
+AAAAAAAAAgEAAAAAAAAAGQAAAAAAAAAAAAAAAAAAAds=
+"""
+
+private const val APPLE_BINARY_KEY_MATERIAL: String = """
+YnBsaXN0MDDSAQIDBFNrZXlZcmVjZWlwdElETxAgd3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3dfECQxMjNFNDU2Ny1FODlCLTEyRDMtQTQ1Ni00MjY2MTQxNzQwMDAIDREbPgAAAAAAAAEBAAAAAAAAAAUAAAAAAAAAAAAAAAAAAABl
+"""

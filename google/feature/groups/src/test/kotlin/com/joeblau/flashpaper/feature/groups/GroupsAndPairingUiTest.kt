@@ -12,7 +12,11 @@ import com.joeblau.flashpaper.core.model.GroupMember
 import com.joeblau.flashpaper.core.model.GroupPages
 import com.joeblau.flashpaper.core.model.GroupRepository
 import com.joeblau.flashpaper.core.model.HapticCue
+import com.joeblau.flashpaper.core.model.NearbyPairingOffer
+import com.joeblau.flashpaper.core.model.PairedContacts
+import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.PkiRepository
 import com.joeblau.flashpaper.core.model.UserRepository
 import com.joeblau.flashpaper.core.pairing.PairedMemberEvent
 import com.joeblau.flashpaper.core.pairing.PairingJoinResult
@@ -21,8 +25,13 @@ import com.joeblau.flashpaper.core.pairing.PairingPeerSummary
 import com.joeblau.flashpaper.core.pairing.PairingState
 import com.joeblau.flashpaper.core.pairing.PairingUiSnapshot
 import com.joeblau.flashpaper.core.pairing.PhonePairingState
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +41,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -368,14 +378,14 @@ class GroupsAndPairingUiTest {
         )
         val vm = ContactSearchViewModel(
             userRepository = userRepo, groupRepository = groupRepo,
-            createInviteLink = { "https://flashpaper-app.web.app/join/#" + it.id },
+            createInviteLink = { "https://flashpaper.app/invite/group-" + it.id },
         )
         advanceUntilIdle()
 
         var invite: String? = null
         vm.prepareGroupInvite(group) { _, url -> invite = url }
         advanceUntilIdle()
-        assertEquals("https://flashpaper-app.web.app/join/#g1", invite)
+        assertEquals("https://flashpaper.app/invite/group-g1", invite)
 
         assertEquals(2, vm.uiState.value.filteredFriends.size)
         assertFalse(vm.uiState.value.isEmptyVisible)
@@ -395,6 +405,98 @@ class GroupsAndPairingUiTest {
         )
         assertEquals(1, vm.uiState.value.filteredDeviceContacts.size)
         assertFalse(vm.uiState.value.isEmptyVisible)
+    }
+
+    @Test
+    fun contactSearchValidatesPhoneInvitesButSharesTheLabelledLink() = runTest(testDispatcher) {
+        val group = sampleGroup(id = "g1", name = "Friends", isOwned = true)
+        val raw = "https://flashpaper-app.web.app/join/invite?group=Friends&admin=Sam#synthetic-token"
+        val canonical = "https://flashpaper-app.web.app/join/#synthetic-token"
+        val vm = ContactSearchViewModel(
+            userRepository = FakeUserRepository(currentUser = FlashUser(uid = "me", displayName = "Me")),
+            groupRepository = FakeGroupRepository(initialGroups = listOf(group)),
+            createInviteLink = { raw },
+            canonicalPhoneLink = { candidate ->
+                canonical.takeIf { candidate == raw || candidate == canonical }
+            },
+        )
+        advanceUntilIdle()
+
+        var invite: String? = null
+        vm.prepareGroupInvite(group) { _, url -> invite = url }
+        advanceUntilIdle()
+
+        assertEquals(raw, invite)
+
+        val rejecting = ContactSearchViewModel(
+            userRepository = FakeUserRepository(currentUser = FlashUser(uid = "me", displayName = "Me")),
+            groupRepository = FakeGroupRepository(initialGroups = listOf(group)),
+            createInviteLink = { "https://evil.example/join/invite?group=Friends#synthetic-token" },
+            canonicalPhoneLink = { null },
+        )
+        advanceUntilIdle()
+        var rejected: String? = null
+        rejecting.prepareGroupInvite(group) { _, url -> rejected = url }
+        advanceUntilIdle()
+        assertNull(rejected)
+        assertNotNull(rejecting.uiState.value.errorMessage)
+    }
+
+    @Test
+    fun contactSearchAppliesOnlyLatestFilterResults() = runTest(testDispatcher) {
+        val background = ManualDispatcher()
+        val oldFriends = (1..39).map { FlashUser(uid = "old$it", displayName = "Person $it") } +
+            FlashUser(uid = "old-match", displayName = "Needle Old")
+        val newFriends = (1..39).map { FlashUser(uid = "new$it", displayName = "Person $it") } +
+            FlashUser(uid = "new-match", displayName = "Needle New")
+        val userRepo = FakeUserRepository(
+            currentUser = FlashUser(uid = "me", displayName = "Me"),
+            friends = oldFriends,
+        )
+        val vm = ContactSearchViewModel(
+            userRepository = userRepo,
+            groupRepository = FakeGroupRepository(),
+            createInviteLink = { error("Not used") },
+            filterDispatcher = background,
+        )
+        runCurrent()
+        background.runOldest()
+        runCurrent()
+        assertEquals("old-match", vm.uiState.value.allFriends.single { it.displayName.startsWith("Needle") }.uid)
+
+        vm.updateQuery("Needle")
+        runCurrent()
+        userRepo.updateFriends(newFriends)
+        runCurrent()
+
+        background.runLatest()
+        runCurrent()
+        background.runLatest()
+        runCurrent()
+        background.runLatest()
+        runCurrent()
+
+        assertEquals(listOf("Needle New"), vm.uiState.value.filteredFriends.map { it.displayName })
+        assertEquals("new-match", vm.uiState.value.allFriends.single { it.displayName.startsWith("Needle") }.uid)
+    }
+
+    @Test
+    fun contactSearchFiltersSyntheticEntriesBeyondFiveHundred() {
+        val contacts = (1..750).map { index ->
+            DeviceContact(
+                id = "contact-$index",
+                displayName = if (index == 701) "Beyond Five Hundred" else "Contact $index",
+                detail = "555-${index.toString().padStart(4, '0')}",
+            )
+        }
+        assertEquals(
+            listOf("contact-701"),
+            ContactSearchFilter.filterDeviceContacts(contacts, "beyond").map { it.id },
+        )
+        assertEquals(
+            listOf("contact-750"),
+            ContactSearchFilter.filterDeviceContacts(contacts, "0750").map { it.id },
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -456,6 +558,34 @@ class GroupsAndPairingUiTest {
         assertEquals(HapticCue.SUCCESS, haptics.lastCue)
     }
 
+    @Test
+    fun groupEditorSaveUsesOneImmutableSnapshotForFieldsAndIcon() = runTest(testDispatcher) {
+        val iconDispatcher = StandardTestDispatcher()
+        val original = sampleGroup(id = "g1", name = "Before", isOwned = true)
+        val repo = FakeGroupRepository(initialGroups = listOf(original))
+        val vm = GroupEditorViewModel(
+            existingGroup = original,
+            groupRepository = repo,
+            workDispatcher = iconDispatcher,
+        )
+        vm.updateName("Snapshot Name")
+        assertTrue(vm.selectEmoji("🔥"))
+
+        vm.save { }
+        runCurrent()
+        vm.updateName("Later Mutation")
+        assertTrue(vm.selectEmoji("🎉"))
+        iconDispatcher.scheduler.runCurrent()
+        advanceUntilIdle()
+
+        assertEquals("Snapshot Name", repo.lastUpdateName)
+        assertEquals(GroupIconSpec(GroupIconMark.Emoji("🔥"), GroupIconTint.BLUE), repo.lastUpdateIconSpec)
+        assertEquals(
+            GroupIconSpec(GroupIconMark.Emoji("🔥"), GroupIconTint.BLUE),
+            GroupIconCodec.readGroupIconSpec(repo.lastUpdateIconPngBytes!!),
+        )
+    }
+
     // -------------------------------------------------------------------------
     // 6. ProximityPairingPresenter States & GroupShareLinkFormatter
     // -------------------------------------------------------------------------
@@ -490,6 +620,67 @@ class GroupsAndPairingUiTest {
         val prompt = ProximityPairingPresenter.phone(PhonePairingState.Verify("0Z-_7"))
         assertEquals("0Z-_7", prompt.title)
         assertEquals(PairingPrimaryAction.CONFIRM_PHONE, prompt.primaryAction)
+    }
+
+    @Test
+    fun pairedSessionJoinsAreSerializedAndCanRetryAfterCompletion() {
+        val gate = PairedSessionJoinGate()
+        val firstSession = Any()
+        val secondSession = Any()
+        assertTrue(gate.tryStart(firstSession))
+        assertFalse(gate.tryStart(firstSession))
+        assertTrue(gate.tryStart(secondSession))
+        gate.finish(secondSession)
+        gate.finish(firstSession)
+        assertTrue(gate.tryStart(firstSession))
+    }
+
+    @Test
+    fun membershipUpdatesPreserveJoinErrorsAndMissingInvitationsFailActionably() {
+        val row = PhoneMembership("group", "Weekend", "owner", false, 7, PhoneMembership.State.JOINING)
+        val failed = PhonePairingState.Paired(row, failed = true)
+        val updated = failed.withUpdatedMembership(row.copy(title = "Updated")) as PhonePairingState.Paired
+        assertTrue(updated.failed)
+        assertEquals("Updated", updated.membership?.title)
+
+        val missing = failed.withUpdatedMembership(null)
+        assertTrue(missing is PhonePairingState.Failed)
+        val presentation = ProximityPairingPresenter.phone(missing)
+        assertEquals(PairingPrimaryAction.RETRY, presentation.primaryAction)
+        assertTrue(presentation.subtitle.contains("new invitation"))
+    }
+
+    @Test
+    fun phonePairingPreparationInitializesNotificationsBeforeKeysAndShareLink() = runTest(testDispatcher) {
+        val events = mutableListOf<String>()
+        val rawUrl = "https://flashpaper-app.web.app/join/invite?group=Weekend&admin=Sam#synthetic-token"
+        val canonicalUrl = "https://flashpaper-app.web.app/join/#synthetic-token"
+        val phones = RecordingPeerNotifications(events, rawUrl, canonicalUrl)
+        val pki = RecordingPkiRepository(events)
+        val prepared = preparePhonePairing(
+            peerNotifications = phones,
+            pkiRepository = pki,
+            sharedGroup = sampleGroup(id = "g1", name = "Weekend", isOwned = true),
+        )
+
+        assertEquals(listOf("refresh", "key", "create"), events)
+        assertEquals(rawUrl, prepared.shareUrl)
+        assertEquals(32, prepared.publicKey.size)
+
+        val share = ProximityPairingPresenter.phone(
+            PhonePairingState.Searching,
+            hasShareQrFallback = prepared.shareUrl != null,
+        )
+        assertTrue(share.showShareQrAction)
+        val denied = ProximityPairingPresenter.present(
+            snapshot = PairingUiSnapshot(mode = PairingMode.SHARE, state = PairingState.IDLE),
+            selectedMode = PairingMode.SHARE,
+            hasAvailableGroups = true,
+            nearbyDenied = true,
+            hasPhoneShareQrFallback = prepared.shareUrl != null,
+        )
+        assertTrue(denied.showShareQrAction)
+        assertEquals(PairingPrimaryAction.OPEN_SETTINGS, denied.primaryAction)
     }
 
     @Test
@@ -660,9 +851,195 @@ class GroupsAndPairingUiTest {
         assertEquals(listOf("1", "4", "2", "3"), sorted.map { it.uid })
     }
 
+    @Test
+    fun groupSheetSelectionIsRetainedOnlyWhileGroupExists() {
+        val first = sampleGroup(id = "g1", name = "First", isOwned = true)
+        val second = sampleGroup(id = "g2", name = "Second", isOwned = false)
+
+        assertEquals("g1", retainedGroupSheetId("g1", listOf(first, second)))
+        assertNull(retainedGroupSheetId("g1", listOf(second)))
+        assertNull(retainedGroupSheetId(null, listOf(first, second)))
+    }
+
+    @Test
+    fun confirmedMembershipTerminationCompletesAfterSheetScopeCancellation() = runTest(testDispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        var completedOperations = 0
+        val operation = launch {
+            completeMembershipOperation {
+                gate.await()
+                completedOperations += 1
+            }
+        }
+        runCurrent()
+
+        operation.cancel()
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, completedOperations)
+    }
+
+    @Test
+    fun sheetLeaveAndDeleteCompleteAfterSheetScopeCancellation() = runTest(testDispatcher) {
+        val memberGroup = sampleGroup(id = "g1", name = "Member", isOwned = false)
+        val ownedGroup = sampleGroup(id = "g2", name = "Owned", isOwned = true)
+        val gate = CompletableDeferred<Unit>()
+        val repo = FakeGroupRepository(initialGroups = listOf(memberGroup, ownedGroup), terminationGate = gate)
+
+        // The sheet's rememberCoroutineScope is cancelled when the sheet leaves composition mid-operation.
+        val sheetScope = CoroutineScope(coroutineContext + Job())
+        sheetScope.launch { leaveGroupFromSheet(repo, "g1") }
+        sheetScope.launch { deleteGroupFromSheet(repo, "g2") }
+        runCurrent()
+        assertEquals(1, repo.leaveAttempts)
+        assertEquals(1, repo.deleteAttempts)
+
+        sheetScope.cancel()
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf("g1"), repo.leftGroupIds)
+        assertEquals(listOf("g2"), repo.deletedGroupIds)
+    }
+
+    @Test
+    fun leaveAndDeleteIgnoreRepeatSubmissionsWhileInFlight() = runTest(testDispatcher) {
+        val group = sampleGroup(id = "g1", name = "Crew", isOwned = true)
+        val deleteGate = CompletableDeferred<Unit>()
+        val deleteRepo = FakeGroupRepository(initialGroups = listOf(group), terminationGate = deleteGate)
+        val deleteVm = MyGroupsViewModel(deleteRepo)
+        advanceUntilIdle()
+
+        assertTrue(deleteVm.deleteGroup("g1", "CONFIRM"))
+        assertFalse(deleteVm.deleteGroup("g1", "CONFIRM"))
+        runCurrent()
+        assertEquals(1, deleteRepo.deleteAttempts)
+        assertEquals(setOf("g1"), deleteVm.uiState.value.terminatingGroupIds)
+        deleteGate.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(deleteVm.uiState.value.terminatingGroupIds.isEmpty())
+
+        val memberGroup = sampleGroup(id = "g2", name = "Member", isOwned = false)
+        val leaveGate = CompletableDeferred<Unit>()
+        val leaveRepo = FakeGroupRepository(initialGroups = listOf(memberGroup), terminationGate = leaveGate)
+        val leaveVm = MyGroupsViewModel(leaveRepo)
+        advanceUntilIdle()
+
+        leaveVm.leaveGroup("g2")
+        leaveVm.leaveGroup("g2")
+        runCurrent()
+        assertEquals(1, leaveRepo.leaveAttempts)
+        leaveGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf("g2"), leaveRepo.leftGroupIds)
+    }
+
+    @Test
+    fun rapidMoveOperationsSerializeAgainstLatestPersistedOrder() = runTest(testDispatcher) {
+        val groups = (1..3).map { sampleGroup(id = "g$it", name = "Group $it", isOwned = true) }
+        val saveGate = CompletableDeferred<Unit>()
+        val repo = FakeGroupRepository(initialGroups = groups, saveOrderGate = saveGate)
+        val vm = MyGroupsViewModel(repo)
+        advanceUntilIdle()
+
+        // Row 0 still shows g1 while the first save is in flight, so both taps target g1.
+        vm.moveGroupDown(0)
+        runCurrent()
+        assertEquals("g1", vm.uiState.value.orderedGroups[0].id)
+        vm.moveGroupDown(0)
+        runCurrent()
+        assertEquals(1, repo.saveOrderAttempts)
+
+        saveGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(2, repo.saveOrderAttempts)
+        assertEquals(listOf("g2", "g1", "g3"), repo.savedOrdersHistory[0])
+        assertEquals(listOf("g2", "g3", "g1"), repo.savedOrdersHistory[1])
+        assertEquals(listOf("g2", "g3", "g1"), vm.uiState.value.orderedGroups.map { it.id })
+    }
+
+    @Test
+    fun canonicalPhoneInvitesAreAcceptedByShareValidation() {
+        val raw = "https://flashpaper-app.web.app/join/invite?group=Weekend#synthetic-token"
+        val canonical = "https://flashpaper-app.web.app/join/#synthetic-token"
+        val canonicalizer: (String) -> String? = { candidate ->
+            canonical.takeIf { candidate == raw || candidate == canonical }
+        }
+        assertTrue(GroupShareLinkFormatter.isValidShareUrl(raw, canonicalizer))
+        assertEquals(canonical, canonicalGroupInviteUrl(raw, canonicalizer))
+        assertEquals(raw, validatedGroupInviteUrl(raw, canonicalizer))
+        assertNull(validatedGroupInviteUrl("https://evil.example/#synthetic-token", canonicalizer))
+        assertFalse(GroupShareLinkFormatter.isValidShareUrl("https://evil.example/#synthetic-token", canonicalizer))
+        assertTrue(GroupShareLinkFormatter.isValidShareUrl("https://flashpaper.app/invite/cloud-token", canonicalizer))
+    }
+
     // -------------------------------------------------------------------------
     // Test Doubles
     // -------------------------------------------------------------------------
+
+    private class ManualDispatcher : CoroutineDispatcher() {
+        private val tasks = ArrayDeque<Runnable>()
+
+        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+            tasks.addLast(block)
+        }
+
+        fun runOldest() {
+            tasks.removeFirst().run()
+        }
+
+        fun runLatest() {
+            tasks.removeLast().run()
+        }
+    }
+
+    private class RecordingPeerNotifications(
+        private val events: MutableList<String>,
+        private val rawUrl: String,
+        private val canonicalUrl: String,
+    ) : PeerNotifications {
+        override val groupChanges = MutableStateFlow(0L)
+
+        override suspend fun refresh() {
+            events += "refresh"
+        }
+
+        override suspend fun createPhoneLink(group: FlashGroup): String {
+            events += "create"
+            return rawUrl
+        }
+
+        override fun canonicalPhoneLink(text: String): String? =
+            canonicalUrl.takeIf { text == rawUrl || text == canonicalUrl }
+
+        override suspend fun memberships(): List<PhoneMembership> = emptyList()
+        override suspend fun contacts() = PairedContacts()
+        override suspend fun invitePhone(group: FlashGroup, peer: String) = Unit
+        override suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray): NearbyPairingOffer = error("Not used")
+        override suspend fun receiveOffer(bytes: ByteArray, peer: ByteArray): PhoneMembership = error("Not used")
+        override suspend fun joinGroup(membership: PhoneMembership) = Unit
+        override suspend fun endMembership(membership: PhoneMembership) = Unit
+        override suspend fun tapGroup(membership: PhoneMembership) = Unit
+        override suspend fun saveList(name: String, selection: Set<String>) = Unit
+        override suspend fun renamePhone(id: String, name: String) = Unit
+        override suspend fun unpair(id: String) = Unit
+        override suspend fun sendTap(peer: ByteArray) = Unit
+    }
+
+    private class RecordingPkiRepository(
+        private val events: MutableList<String>,
+    ) : PkiRepository {
+        override suspend fun pairingPublicKey(): ByteArray {
+            events += "key"
+            return ByteArray(32) { 7 }
+        }
+
+        override suspend fun ensureKeysBootstrapped(): Result<Unit> = Result.success(Unit)
+        override suspend fun resetKeys(): Result<Unit> = Result.success(Unit)
+        override suspend fun keyByteCount(): Int = 64
+    }
 
     private fun sampleGroup(
         id: String,
@@ -682,6 +1059,8 @@ class GroupsAndPairingUiTest {
         initialOrderIds: List<String> = emptyList(),
         private val failDelete: Boolean = false,
         private val fetchGate: CompletableDeferred<Unit>? = null,
+        private val terminationGate: CompletableDeferred<Unit>? = null,
+        private val saveOrderGate: CompletableDeferred<Unit>? = null,
     ) : GroupRepository {
         private val _groups = MutableStateFlow(initialGroups)
         override val groups: StateFlow<List<FlashGroup>> = _groups.asStateFlow()
@@ -696,6 +1075,12 @@ class GroupsAndPairingUiTest {
         val savedOrdersHistory = mutableListOf<List<String>>()
         val deletedGroupIds = mutableListOf<String>()
         val leftGroupIds = mutableListOf<String>()
+        var deleteAttempts = 0
+        var leaveAttempts = 0
+        var saveOrderAttempts = 0
+        var lastUpdateName: String? = null
+        var lastUpdateIconSpec: GroupIconSpec? = null
+        var lastUpdateIconPngBytes: ByteArray? = null
 
         override suspend fun fetchAllGroups(): Result<List<FlashGroup>> {
             fetchGate?.await()
@@ -724,6 +1109,9 @@ class GroupsAndPairingUiTest {
             iconSpec: GroupIconSpec,
             iconPngBytes: ByteArray?,
         ): Result<FlashGroup> {
+            lastUpdateName = name
+            lastUpdateIconSpec = iconSpec
+            lastUpdateIconPngBytes = iconPngBytes
             val existing = _groups.value.firstOrNull { it.id == groupId }
                 ?: return Result.failure(IllegalArgumentException("Group not found"))
             val updated = existing.copy(name = name, iconSpec = iconSpec)
@@ -732,6 +1120,8 @@ class GroupsAndPairingUiTest {
         }
 
         override suspend fun deleteGroup(groupId: String): Result<Unit> {
+            deleteAttempts += 1
+            terminationGate?.await()
             if (failDelete) return Result.failure(IllegalStateException("Delete failed"))
             deletedGroupIds.add(groupId)
             _groups.value = _groups.value.filterNot { it.id == groupId }
@@ -740,12 +1130,16 @@ class GroupsAndPairingUiTest {
 
         override suspend fun removeMember(groupId: String, memberUid: String): Result<Unit> = error("Unexpected removal")
         override suspend fun leaveGroup(groupId: String): Result<Unit> {
+            leaveAttempts += 1
+            terminationGate?.await()
             leftGroupIds.add(groupId)
             _groups.value = _groups.value.filterNot { it.id == groupId }
             return Result.success(Unit)
         }
 
         override suspend fun saveGroupOrder(orderIds: List<String>) {
+            saveOrderAttempts += 1
+            saveOrderGate?.await()
             savedOrdersHistory.add(orderIds)
             _groupOrderIds.value = orderIds
         }
@@ -770,6 +1164,10 @@ class GroupsAndPairingUiTest {
 
         private val _friends = MutableStateFlow(friends)
         override val friends: StateFlow<List<FlashUser>> = _friends.asStateFlow()
+
+        fun updateFriends(value: List<FlashUser>) {
+            _friends.value = value
+        }
 
         override suspend fun updateProfile(displayName: String, avatarBytes: ByteArray?): Result<FlashUser> =
             Result.failure(UnsupportedOperationException())

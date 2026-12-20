@@ -13,6 +13,12 @@ import kotlin.math.floor
 object MusicProviderMeta {
     const val YOUTUBE_MUSIC_PACKAGE = "com.google.android.apps.youtube.music"
     const val SPOTIFY_PACKAGE = "com.spotify.music"
+
+    /**
+     * Spotify Lite. Not used by the main app's Spotify integration, which targets only
+     * [SPOTIFY_PACKAGE]; listed so surfaces that must never read Spotify sessions can exclude both.
+     */
+    const val SPOTIFY_LITE_PACKAGE = "com.spotify.lite"
     const val REWIND_STEP_MS = 5_000L
     const val MAX_TIMELINE_DURATION_MS = 86_400_000L
     const val MAX_ARTWORK_BYTES = 4_000_000
@@ -149,16 +155,23 @@ data class SpotifyTrack(
 ) {
     fun toMusicTrack(
         positionMs: Long = 0L,
-    ): MusicTrack = MusicTrack(
-        title = title,
-        artist = artist.orEmpty(),
-        album = album,
-        artworkUrl = artworkUrl,
-        externalUrl = id.url,
-        provider = MusicProviderType.SPOTIFY,
-        durationMs = durationMs?.coerceAtLeast(0L) ?: 0L,
-        positionMs = positionMs.coerceAtLeast(0L),
-    )
+    ): MusicTrack {
+        val safeDurationMs = durationMs?.coerceAtLeast(0L) ?: 0L
+        return MusicTrack(
+            title = title,
+            artist = artist.orEmpty(),
+            album = album,
+            artworkUrl = artworkUrl?.takeIf(MusicUrlSecurity::isAllowedSpotifyArtworkUrl),
+            externalUrl = id.url,
+            provider = MusicProviderType.SPOTIFY,
+            durationMs = safeDurationMs,
+            positionMs = if (safeDurationMs > 0L) {
+                positionMs.coerceIn(0L, safeDurationMs)
+            } else {
+                positionMs.coerceAtLeast(0L)
+            },
+        )
+    }
 }
 
 /**
@@ -222,7 +235,11 @@ data class PlaybackSong(
             val cleanArtist = artist?.trim()?.takeIf { it.isNotEmpty() }
             val numericAppleId = cleanSongRef?.toLongOrNull()?.takeIf { it > 0L }
             val safeArtwork = artworkUrl?.trim()?.takeIf {
-                MusicUrlSecurity.isAllowedArtworkUrl(it)
+                if (parsedSpotify != null) {
+                    MusicUrlSecurity.isAllowedSpotifyArtworkUrl(it)
+                } else {
+                    MusicUrlSecurity.isAllowedYouTubeArtworkUrl(it)
+                }
             }
 
             return PlaybackSong(
@@ -291,14 +308,27 @@ object MusicUrlSecurity {
     fun isAllowedYouTubeArtworkUrl(url: String?): Boolean {
         val uri = parseStrictHttpsUri(url ?: return false) ?: return false
         val host = uri.host?.lowercase() ?: return false
-        return host in YOUTUBE_ARTWORK_HOSTS ||
-            host.endsWith(".ytimg.com") ||
-            host.endsWith(".googleusercontent.com") ||
-            host.endsWith(".ggpht.com")
+        return host in YOUTUBE_ARTWORK_HOSTS || NUMBERED_YOUTUBE_ARTWORK_HOST.matches(host)
     }
 
     fun isAllowedArtworkUrl(url: String?): Boolean =
         isAllowedSpotifyArtworkUrl(url) || isAllowedYouTubeArtworkUrl(url)
+
+    fun isAllowedYouTubeMusicDestinationUrl(url: String?): Boolean {
+        val uri = parseStrictHttpsUri(url ?: return false) ?: return false
+        if (!uri.host.equals("music.youtube.com", ignoreCase = true)) return false
+        return when (uri.rawPath.orEmpty()) {
+            "", "/" -> uri.rawQuery.isNullOrEmpty() && uri.rawFragment.isNullOrEmpty()
+            "/watch" -> YouTubeMusicTrackId.fromLink(url) != null
+            "/search" -> {
+                val queries = MusicUrlSecurity.parseRawQuery(uri.rawQuery)
+                    .filter { it.first == "q" }
+                    .map { it.second }
+                queries.size == 1 && queries.first().isNotBlank()
+            }
+            else -> false
+        }
+    }
 
     /**
      * RFC 3986 percent-encoding of query values (spaces become %20, '+' becomes %2B).
@@ -356,6 +386,10 @@ object MusicUrlSecurity {
             }
         }
     }
+
+    private val NUMBERED_YOUTUBE_ARTWORK_HOST = Regex(
+        "(?:i[0-9]*\\.ytimg\\.com|lh[0-9]+\\.googleusercontent\\.com|yt[0-9]+\\.ggpht\\.com)",
+    )
 
     private val HEX_DIGITS = charArrayOf(
         '0', '1', '2', '3', '4', '5', '6', '7',

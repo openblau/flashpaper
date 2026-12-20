@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 final class SoundtrackSelection {
     let file: ImportedAudioFile
     let player: AVAudioPlayer
+    let duration: TimeInterval
     var start: TimeInterval = 0
 
     init(pickerCopy: URL) async throws {
@@ -18,10 +19,12 @@ final class SoundtrackSelection {
               try await !asset.loadTracks(withMediaType: .audio).isEmpty else {
             throw OutgoingMovie.ValidationError.missingAudio
         }
-        player = try AVAudioPlayer(contentsOf: pickerCopy)
-        guard player.duration.isFinite, player.duration > 0 else {
+        let player = try AVAudioPlayer(contentsOf: pickerCopy)
+        guard let duration = MediaDuration.valid(player.duration) else {
             throw OutgoingMovie.ValidationError.missingAudio
         }
+        self.player = player
+        self.duration = duration
     }
 
     var clip: MusicClip {
@@ -87,8 +90,8 @@ final class SoundtrackView: MusicCardPanel, AVAudioPlayerDelegate {
         labels.accessibilityLabel = [title.text, artist.text].compactMap { $0 }.joined(separator: ", ")
         cover.image = UIImage(systemName: "waveform", withConfiguration: UIImage.SymbolConfiguration(pointSize: 36))
         cover.contentMode = .center
-        let length = selection.player.duration
-        duration.text = Duration.seconds(length.rounded(.down)).formatted(.time(pattern: .minuteSecond))
+        let length = selection.duration
+        duration.text = MediaDuration.label(length, rounded: .down)
         scrubber.maximumValue = Float(max(0, length - 0.001))
         scrubber.accessibilityLabel = "Audio start time"
         scrubber.addAction(UIAction { [weak self] _ in
@@ -109,9 +112,9 @@ final class SoundtrackView: MusicCardPanel, AVAudioPlayerDelegate {
     private func cue(_ time: TimeInterval) {
         selection.player.stop()
         setPlaying(false)
-        selection.start = max(0, min(time, selection.player.duration - 0.001))
+        selection.start = max(0, min(time, selection.duration - 0.001))
         scrubber.value = Float(selection.start)
-        elapsed.text = Duration.seconds(selection.start.rounded(.down)).formatted(.time(pattern: .minuteSecond))
+        elapsed.text = MediaDuration.label(selection.start, rounded: .down) ?? "0:00"
         scrubber.accessibilityValue = elapsed.text
     }
 

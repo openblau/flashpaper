@@ -368,18 +368,43 @@ final class FlashpaperCardDissolve {
     private weak var stack: UIView?
     private var start: CFTimeInterval = 0
     private var completion: (() -> Void)?
+    private var suspendedAt: CFTimeInterval?
+
+    var isRenderingSuspended: Bool { suspendedAt != nil }
+    var isDisplayLinkPaused: Bool? { link?.isPaused }
+    var hasPreparedRenderer: Bool { renderer != nil }
 
     private var allowsFire: Bool {
         !UIAccessibility.isReduceMotionEnabled && !MADimFlashingLightsEnabled()
     }
 
     init() {
+        NotificationCenter.default.addObserver(self, selector: #selector(suspendForBackground),
+                                               name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(suspendForBackground),
+                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(resumeFromBackground),
+                                               name: UIApplication.didBecomeActiveNotification, object: nil)
         // Warm up once per viewing session. An immediate Back never waits for the GPU.
         guard allowsFire else { return }
         Task { [weak self] in
             let renderer = try? await FlashpaperRenderer.prepare(paper: nil)
             self?.renderer = renderer
         }
+    }
+
+    @objc func suspendForBackground() {
+        guard suspendedAt == nil else { return }
+        suspendedAt = CACurrentMediaTime()
+        link?.isPaused = true
+    }
+
+    @objc func resumeFromBackground() {
+        guard let suspendedAt else { return }
+        self.suspendedAt = nil
+        guard let link else { return }
+        start += CACurrentMediaTime() - suspendedAt
+        link.isPaused = false
     }
 
     func run(on stack: UIView, completion: @escaping () -> Void) {
@@ -409,10 +434,12 @@ final class FlashpaperCardDissolve {
         start = CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(draw(_:)))
         self.link = link
+        link.isPaused = suspendedAt != nil
         link.add(to: .main, forMode: .common)
     }
 
     @objc private func draw(_ link: CADisplayLink) {
+        guard suspendedAt == nil else { return }
         let progress = (link.targetTimestamp - start) / Self.duration
         guard progress < 1, let stack, stack.window != nil, let renderer else {
             finish()
@@ -436,6 +463,7 @@ final class FlashpaperCardDissolve {
     private func finish() {
         link?.invalidate()
         link = nil
+        suspendedAt = nil
         stack?.isHidden = true
         stack?.layer.mask = nil
         flames.removeFromSuperlayer()

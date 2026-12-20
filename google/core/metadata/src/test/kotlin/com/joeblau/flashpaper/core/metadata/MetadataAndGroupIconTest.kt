@@ -24,6 +24,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -71,7 +72,8 @@ class MetadataAndGroupIconTest {
         val decoded = FlashpaperMetadataCodec.decodeMetadataJson(encoded, includeMusic = true)
 
         assertNotNull(decoded)
-        assertEquals(original.copy(senderUid = null, groupId = null), decoded)
+        val normalizedWeather = WeatherAreaGrid.cellForCoordinates(weather.latitudeCell, weather.longitudeCell)!!.toWeatherArea()
+        assertEquals(original.copy(senderUid = null, groupId = null, weatherArea = normalizedWeather), decoded)
     }
 
     @Test
@@ -185,7 +187,9 @@ class MetadataAndGroupIconTest {
         val sfLon = -122.4194
         val cell = WeatherAreaGrid.cellForCoordinates(sfLat, sfLon)
         assertNotNull(cell)
-        assertTrue(cell!!.encoded.toByteArray(StandardCharsets.UTF_8).size <= WeatherAreaGrid.MAX_ENCODED_UTF8_BYTES)
+        assertEquals("v1/1277/455", cell!!.encoded)
+        assertEquals(cell.toWeatherArea(), WeatherArea.fromCoordinates(sfLat, sfLon))
+        assertTrue(cell.encoded.toByteArray(StandardCharsets.UTF_8).size <= WeatherAreaGrid.MAX_ENCODED_UTF8_BYTES)
         assertEquals(cell, WeatherAreaGrid.decodeV1Cell(cell.encoded))
 
         // Cell center is offset from exact GPS (> 100 m) yet within ~11 km cell (< 9000 m)
@@ -236,10 +240,69 @@ class MetadataAndGroupIconTest {
         mp4File.writeBytes(buildMinimalMp4())
         FlashpaperMetadataCodec.writeVideoMetadata(mp4File, weatherOnly)
         val fromMp4 = FlashpaperMetadataCodec.readVideoMetadata(mp4File)
-        assertEquals(weatherOnly.weatherArea, fromMp4.weatherArea)
+        val sourceWeather = requireNotNull(weatherOnly.weatherArea)
+        val normalizedWeather = WeatherAreaGrid.cellForCoordinates(
+            sourceWeather.latitudeCell,
+            sourceWeather.longitudeCell,
+        )!!.toWeatherArea()
+        assertEquals(normalizedWeather, fromMp4.weatherArea)
         assertNull(fromMp4.latitude)
         assertNull(fromMp4.longitude)
         assertFalse(fromMp4.hasExactLocation)
+    }
+
+    @Test
+    fun locationDependentFieldsAreRemovedWithoutDiscardingApprovedWeatherAndMotion() {
+        val portrait = Base64.getEncoder().encodeToString(createMinimalJpeg())
+        val privateCapture = PlaybackMetadata(
+            senderName = "Sender",
+            capturedAtEpochMs = 1_797_085_413_000L,
+            latitude = null,
+            longitude = null,
+            placeName = "Private exact address",
+            avatarData = portrait,
+            activity = CaptureActivity.WALKING,
+            weatherArea = WeatherAreaGrid.cellForCoordinates(37.7749, -122.4194)!!.toWeatherArea(),
+        )
+
+        val encoded = FlashpaperMetadataCodec.encodeMetadataJson(privateCapture)
+        val decoded = FlashpaperMetadataCodec.decodeMetadataJson(encoded)!!
+        assertNull(decoded.placeName)
+        assertNull(decoded.avatarData)
+        assertNull(decoded.latitude)
+        assertNull(decoded.longitude)
+        assertEquals(CaptureActivity.WALKING, decoded.activity)
+        assertEquals(privateCapture.weatherArea, decoded.weatherArea)
+
+        val jpegFile = tempFolder.newFile("location_disabled.jpg")
+        jpegFile.writeBytes(createMinimalJpeg())
+        FlashpaperMetadataCodec.writePhotoMetadata(jpegFile, privateCapture)
+        val photo = FlashpaperMetadataCodec.readPhotoMetadata(jpegFile)
+        assertNull(photo.placeName)
+        assertNull(photo.avatarData)
+        assertNull(photo.latitude)
+        assertNull(photo.longitude)
+        assertEquals(CaptureActivity.WALKING, photo.activity)
+        assertEquals(privateCapture.weatherArea, photo.weatherArea)
+        val comment = ExifInterface(jpegFile).getAttributeBytes(ExifInterface.TAG_USER_COMMENT)!!
+            .let(FlashpaperMetadataCodec::decodeExifUserCommentBytes)!!
+        val fields = Json.parseToJsonElement(String(Base64.getDecoder().decode(comment), StandardCharsets.UTF_8)) as JsonObject
+        assertFalse("address" in fields)
+        assertFalse("avatarData" in fields)
+        assertTrue("weatherArea" in fields)
+    }
+
+    @Test
+    fun metadataBoundaryNormalizesWeatherPrecisionToItsWireGridCell() {
+        val precise = WeatherArea(latitudeCell = 37.774909123, longitudeCell = -122.41941111)
+        val expectedCell = WeatherAreaGrid.cellForCoordinates(precise.latitudeCell, precise.longitudeCell)!!
+
+        val decoded = FlashpaperMetadataCodec.decodeMetadataJson(
+            FlashpaperMetadataCodec.encodeMetadataJson(PlaybackMetadata(weatherArea = precise)),
+        )
+
+        assertEquals(expectedCell.toWeatherArea(), decoded?.weatherArea)
+        assertEquals(expectedCell.encoded, WeatherAreaGrid.encodeV1(decoded!!.weatherArea!!))
     }
 
     // =========================================================================
@@ -291,6 +354,8 @@ class MetadataAndGroupIconTest {
         }
         assertNull(FlashpaperMetadataCodec.parseIso6709Location(""))
         assertNull(FlashpaperMetadataCodec.parseIso6709Location("invalid"))
+        assertNull(FlashpaperMetadataCodec.parseIso6709Location("+37.77490-122.41940+015.50"))
+        assertNull(FlashpaperMetadataCodec.parseIso6709Location("+37.77490-122.41940+015.50/trailing"))
     }
 
     // =========================================================================
@@ -304,6 +369,7 @@ class MetadataAndGroupIconTest {
 
         val captureMs = 1_797_085_413_250L
         val weather = WeatherArea.fromCoordinates(-33.8688, -151.2093)!!
+        val normalizedWeather = WeatherAreaGrid.cellForCoordinates(weather.latitudeCell, weather.longitudeCell)!!.toWeatherArea()
         val tagged = PlaybackMetadata(
             senderName = "Joe",
             senderUid = "uid_joe",
@@ -345,7 +411,7 @@ class MetadataAndGroupIconTest {
         assertEquals("Weekend Crew", parsed.groupName)
         assertEquals("Sydney, NSW", parsed.placeName)
         assertEquals(CaptureActivity.CYCLING, parsed.activity)
-        assertEquals(weather, parsed.weatherArea)
+        assertEquals(normalizedWeather, parsed.weatherArea)
         assertEquals(captureMs, parsed.capturedAtEpochMs)
         assertNotNull(parsed.latitude)
         assertNotNull(parsed.longitude)
@@ -373,7 +439,7 @@ class MetadataAndGroupIconTest {
         assertNull(redacted.avatarData)
         assertEquals("Weather Only Group", redacted.groupName)
         assertEquals(CaptureActivity.WALKING, redacted.activity)
-        assertEquals(weather, redacted.weatherArea)
+        assertEquals(normalizedWeather, redacted.weatherArea)
         assertNull(redacted.latitude)
         assertNull(redacted.longitude)
         assertFalse(redacted.hasExactLocation)
@@ -408,6 +474,51 @@ class MetadataAndGroupIconTest {
             appleBase64.toByteArray(StandardCharsets.UTF_8) +
             byteArrayOf(0x00)
         assertEquals(appleBase64, FlashpaperMetadataCodec.decodeExifUserCommentBytes(prefixed))
+    }
+
+    @Test
+    fun photoExifRoundTripPreservesInternationalCommentText() {
+        val jpegFile = tempFolder.newFile("international_photo.jpg")
+        jpegFile.writeBytes(createMinimalJpeg())
+        val original = PlaybackMetadata(
+            senderName = "Zoë 李 🌍",
+            groupName = "Famille 東京",
+            capturedAtEpochMs = 1_797_085_413_250L,
+            latitude = -23.5505,
+            longitude = -46.6333,
+            placeName = "São Paulo, Brasil 🇧🇷",
+            activity = CaptureActivity.WALKING,
+        )
+
+        FlashpaperMetadataCodec.writePhotoMetadata(jpegFile, original)
+        val parsed = FlashpaperMetadataCodec.readPhotoMetadata(jpegFile)
+        assertEquals(original.senderName, parsed.senderName)
+        assertEquals(original.groupName, parsed.groupName)
+        assertEquals(original.placeName, parsed.placeName)
+        assertEquals(original.capturedAtEpochMs, parsed.capturedAtEpochMs)
+
+        val comment = ExifInterface(jpegFile).getAttributeBytes(ExifInterface.TAG_USER_COMMENT)!!
+            .let(FlashpaperMetadataCodec::decodeExifUserCommentBytes)!!
+        val fields = Json.parseToJsonElement(String(Base64.getDecoder().decode(comment), StandardCharsets.UTF_8)) as JsonObject
+        assertEquals(original.senderName, (fields["author"] as JsonPrimitive).content)
+        assertEquals(original.groupName, (fields["group"] as JsonPrimitive).content)
+        assertEquals(original.placeName, (fields["address"] as JsonPrimitive).content)
+    }
+
+    @Test
+    fun unicodePhotoCommentsDecodeUtf16InBothByteOrders() {
+        val json = """{"author":"Zoë 🌍","group":"友達"}"""
+        val prefix = "UNICODE\u0000".toByteArray(StandardCharsets.US_ASCII)
+
+        val bigEndian = prefix + json.toByteArray(StandardCharsets.UTF_16BE)
+        val littleEndian = prefix + json.toByteArray(StandardCharsets.UTF_16LE)
+        val bomBigEndian = prefix + byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + json.toByteArray(StandardCharsets.UTF_16BE)
+        val bomLittleEndian = prefix + byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + json.toByteArray(StandardCharsets.UTF_16LE)
+
+        assertEquals(json, FlashpaperMetadataCodec.decodeExifUserCommentBytes(bigEndian))
+        assertEquals(json, FlashpaperMetadataCodec.decodeExifUserCommentBytes(littleEndian))
+        assertEquals(json, FlashpaperMetadataCodec.decodeExifUserCommentBytes(bomBigEndian))
+        assertEquals(json, FlashpaperMetadataCodec.decodeExifUserCommentBytes(bomLittleEndian))
     }
 
     @Test
@@ -457,6 +568,162 @@ class MetadataAndGroupIconTest {
         assertArrayEquals(strippedBytes, secondPass)
     }
 
+    @Test
+    fun pngExportRemovesLegacyMusicAndDeviceMetadataWithoutChangingFormat() {
+        val pngFile = tempFolder.newFile("legacy.png")
+        pngFile.writeBytes(GroupIconCodec.createMinimalSolidPng(4, 4, 0xFF123456.toInt()))
+        val legacyJson = """{"group":"Weekend","songTitle":"Title","musicArtist":"Artist"}"""
+        val legacyComment = Base64.getEncoder().encodeToString(legacyJson.toByteArray(StandardCharsets.UTF_8))
+        ExifInterface(pngFile).apply {
+            setAttribute(ExifInterface.TAG_USER_COMMENT, legacyComment)
+            setAttribute(ExifInterface.TAG_MAKE, "Google")
+            setAttribute(ExifInterface.TAG_MODEL, "Pixel 9 Pro")
+            saveAttributes()
+        }
+        val original = pngFile.readBytes()
+
+        fun commentObject(file: File): JsonObject {
+            val exif = ExifInterface(file)
+            val comment = exif.getAttributeBytes(ExifInterface.TAG_USER_COMMENT)
+                ?.let(FlashpaperMetadataCodec::decodeExifUserCommentBytes)
+                ?: exif.getAttribute(ExifInterface.TAG_USER_COMMENT)!!
+            return Json.parseToJsonElement(String(Base64.getDecoder().decode(comment), StandardCharsets.UTF_8)) as JsonObject
+        }
+
+        val musicCleaned = tempFolder.newFile("music_cleaned.png").apply {
+            writeBytes(FlashpaperMetadataCodec.stripLegacyPhotoMusic(original))
+        }
+        val musicObject = commentObject(musicCleaned)
+        assertFalse("songTitle" in musicObject)
+        assertFalse("musicArtist" in musicObject)
+        assertEquals("Weekend", (musicObject["group"] as JsonPrimitive).content)
+        assertEquals("Google", ExifInterface(musicCleaned).getAttribute(ExifInterface.TAG_MAKE))
+
+        val fullyCleaned = tempFolder.newFile("fully_cleaned.png").apply {
+            writeBytes(FlashpaperMetadataCodec.stripPhotoMetadataForExport(original))
+        }
+        val exportExif = ExifInterface(fullyCleaned)
+        assertNull(exportExif.getAttribute(ExifInterface.TAG_MAKE))
+        assertNull(exportExif.getAttribute(ExifInterface.TAG_MODEL))
+        assertFalse("songTitle" in commentObject(fullyCleaned))
+        assertTrue(GroupIconCodec.validatePngChunks(fullyCleaned.readBytes()))
+    }
+
+    @Test
+    fun jpegExportRemovesLegacyMusicAndDeviceMetadataWithoutRecompressingScanData() {
+        val jpegFile = tempFolder.newFile("device_tagged.jpg")
+        jpegFile.writeBytes(createMinimalJpeg())
+        val legacyJson = """{"group":"Weekend","author":"Jane","songTitle":"Title","songArtist":"Artist"}"""
+        ExifInterface(jpegFile).apply {
+            setAttribute(ExifInterface.TAG_MAKE, "Google")
+            setAttribute(ExifInterface.TAG_MODEL, "Pixel 9 Pro")
+            setAttribute(ExifInterface.TAG_SOFTWARE, "HDR+ 1.0.123")
+            setAttribute(ExifInterface.TAG_LENS_MAKE, "Google")
+            setAttribute(ExifInterface.TAG_LENS_MODEL, "Pixel 9 Pro back camera")
+            setAttribute(ExifInterface.TAG_BODY_SERIAL_NUMBER, "SN-123456")
+            setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, "2026:12:01 10:00:00")
+            setAttribute(ExifInterface.TAG_USER_COMMENT, legacyJson)
+            saveAttributes()
+        }
+        val original = jpegFile.readBytes()
+
+        val exported = FlashpaperMetadataCodec.stripPhotoMetadataForExport(original)
+        assertEquals(0xFF.toByte(), exported[0])
+        assertEquals(0xD8.toByte(), exported[1])
+        assertArrayEquals(extractJpegScanSection(original), extractJpegScanSection(exported))
+
+        val exportedFile = tempFolder.newFile("device_tagged_exported.jpg").apply { writeBytes(exported) }
+        val exif = ExifInterface(exportedFile)
+        for (tag in listOf(
+            ExifInterface.TAG_MAKE,
+            ExifInterface.TAG_MODEL,
+            ExifInterface.TAG_SOFTWARE,
+            ExifInterface.TAG_LENS_MAKE,
+            ExifInterface.TAG_LENS_MODEL,
+            ExifInterface.TAG_BODY_SERIAL_NUMBER,
+        )) {
+            assertNull(tag, exif.getAttribute(tag))
+        }
+        assertEquals("2026:12:01 10:00:00", exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
+        val comment = exif.getAttributeBytes(ExifInterface.TAG_USER_COMMENT)
+            ?.let(FlashpaperMetadataCodec::decodeExifUserCommentBytes)
+            ?: exif.getAttribute(ExifInterface.TAG_USER_COMMENT)!!
+        val obj = Json.parseToJsonElement(comment) as JsonObject
+        assertEquals("Weekend", (obj["group"] as JsonPrimitive).content)
+        assertEquals("Jane", (obj["author"] as JsonPrimitive).content)
+        assertFalse("songTitle" in obj)
+        assertFalse("songArtist" in obj)
+        for (secret in listOf("Pixel 9 Pro", "HDR+", "SN-123456", "songTitle")) {
+            assertFalse(secret, String(exported, Charsets.ISO_8859_1).contains(secret))
+        }
+
+        // Music-only stripping keeps device tags; export stripping is idempotent.
+        val musicOnlyFile = tempFolder.newFile("device_tagged_music_only.jpg").apply {
+            writeBytes(FlashpaperMetadataCodec.stripLegacyPhotoMusic(original))
+        }
+        assertEquals("Pixel 9 Pro", ExifInterface(musicOnlyFile).getAttribute(ExifInterface.TAG_MODEL))
+        assertArrayEquals(exported, FlashpaperMetadataCodec.stripPhotoMetadataForExport(exported))
+    }
+
+    @Test
+    fun heicExportRemovesLegacyMusicAndDeviceMetadataInPlace() {
+        val legacyJson = """{"group":"Weekend","author":"Joe","songTitle":"Title","musicArtist":"Artist"}"""
+        val original = buildMinimalHeic(
+            make = "Apple",
+            model = "iPhone 15 Pro",
+            lensModel = "iPhone 15 Pro back triple camera",
+            userComment = "ASCII\u0000\u0000\u0000$legacyJson".toByteArray(StandardCharsets.UTF_8),
+        )
+
+        // AndroidX ExifInterface cannot save HEIF, so this used to throw and fail the export.
+        val exported = FlashpaperMetadataCodec.stripPhotoMetadataForExport(original)
+        assertEquals(original.size, exported.size)
+        assertEquals("ftyp", String(exported, 4, 4, StandardCharsets.US_ASCII))
+        assertArrayEquals(HEIC_IMAGE_DATA, exported.copyOfRange(exported.size - HEIC_IMAGE_DATA.size, exported.size))
+        val exportedTiff = heicTiffTags(exported)
+        assertFalse(0x010F in exportedTiff) // Make
+        assertFalse(0x0110 in exportedTiff) // Model
+        assertFalse(0xA434 in exportedTiff) // LensModel
+        assertEquals("2026:12:01 10:00:00", exportedTiff[0x9003]?.trimEnd('\u0000'))
+        val exportedComment = Json.parseToJsonElement(
+            FlashpaperMetadataCodec.decodeExifUserCommentBytes(exportedTiff.getValue(0x9286).toByteArray(Charsets.ISO_8859_1))!!,
+        ) as JsonObject
+        assertEquals("Weekend", (exportedComment["group"] as JsonPrimitive).content)
+        assertEquals("Joe", (exportedComment["author"] as JsonPrimitive).content)
+        assertFalse("songTitle" in exportedComment)
+        assertFalse("musicArtist" in exportedComment)
+        for (secret in listOf("Apple", "iPhone", "songTitle", "Artist")) {
+            assertFalse(secret, String(exported, Charsets.ISO_8859_1).contains(secret))
+        }
+
+        // Music-only stripping keeps device tags; an already-clean file is returned unchanged.
+        val musicOnly = FlashpaperMetadataCodec.stripLegacyPhotoMusic(original)
+        val musicOnlyTiff = heicTiffTags(musicOnly)
+        assertEquals("Apple", musicOnlyTiff[0x010F]?.trimEnd('\u0000'))
+        assertFalse(musicOnlyTiff.getValue(0x9286).contains("songTitle"))
+        assertArrayEquals(exported, FlashpaperMetadataCodec.stripPhotoMetadataForExport(exported))
+
+        // Base64 and UTF-16 comments keep their encoding after cleaning.
+        val base64 = Base64.getEncoder().encodeToString(legacyJson.toByteArray(StandardCharsets.UTF_8))
+        val unicode = byteArrayOf(0x55, 0x4E, 0x49, 0x43, 0x4F, 0x44, 0x45, 0x00) +
+            byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + legacyJson.toByteArray(StandardCharsets.UTF_16BE)
+        for (comment in listOf("ASCII\u0000\u0000\u0000$base64".toByteArray(StandardCharsets.UTF_8), unicode)) {
+            val cleaned = FlashpaperMetadataCodec.stripLegacyPhotoMusic(buildMinimalHeic("Apple", "iPhone", "Lens", comment))
+            val decoded = FlashpaperMetadataCodec.decodeExifUserCommentBytes(
+                heicTiffTags(cleaned).getValue(0x9286).toByteArray(Charsets.ISO_8859_1),
+            )!!
+            val text = if (decoded.startsWith("{")) decoded else String(Base64.getDecoder().decode(decoded), StandardCharsets.UTF_8)
+            val obj = Json.parseToJsonElement(text) as JsonObject
+            assertEquals("Weekend", (obj["group"] as JsonPrimitive).content)
+            assertFalse("songTitle" in obj)
+        }
+
+        // A HEIF without an Exif item has nothing to strip and is returned as-is.
+        val noExif = buildIsoBox("ftyp", "heic".toByteArray() + ByteArray(4) + "mif1heic".toByteArray()) +
+            buildIsoBox("mdat", HEIC_IMAGE_DATA)
+        assertArrayEquals(noExif, FlashpaperMetadataCodec.stripPhotoMetadataForExport(noExif))
+    }
+
     // =========================================================================
     // 5. MP4 Container UUID Atom & QuickTime/ISO Atom Codec
     // =========================================================================
@@ -504,7 +771,14 @@ class MetadataAndGroupIconTest {
 
         val read1 = FlashpaperMetadataCodec.readVideoMetadata(mp4File)
         assertEquals(meta1.avatarData, read1.avatarData)
-        assertEquals(meta1.copy(senderUid = null, groupId = null), read1)
+        val sourceWeather = requireNotNull(meta1.weatherArea)
+        val normalizedWeather = WeatherAreaGrid.cellForCoordinates(
+            sourceWeather.latitudeCell,
+            sourceWeather.longitudeCell,
+        )!!.toWeatherArea()
+        assertEquals(meta1.copy(senderUid = null, groupId = null, weatherArea = normalizedWeather), read1)
+        assertEquals(read1, FlashpaperMetadataCodec.readEmbeddedVideoMetadataOrNull(mp4File))
+        assertNull(FlashpaperMetadataCodec.readEmbeddedVideoMetadataOrNull(tempFolder.newFile("bare.mp4").apply { writeBytes(baseMp4) }))
 
         // Updating metadata replaces trailing uuid cleanly and erases exact GPS when turned off
         val meta2 = meta1.copy(
@@ -516,7 +790,7 @@ class MetadataAndGroupIconTest {
         FlashpaperMetadataCodec.writeVideoMetadata(mp4File, meta2)
         val read2 = FlashpaperMetadataCodec.readVideoMetadata(mp4File)
         assertEquals("Private Crew", read2.groupName)
-        assertEquals(meta1.weatherArea, read2.weatherArea)
+        assertEquals(normalizedWeather, read2.weatherArea)
         assertNull(read2.latitude)
         assertNull(read2.longitude)
         assertFalse(read2.hasExactLocation)
@@ -597,6 +871,7 @@ class MetadataAndGroupIconTest {
         val parsedQt = FlashpaperMetadataCodec.readVideoMetadata(qtMp4)
         assertEquals("Sunset Drive", parsedQt.musicTitle)
         assertEquals("Maya", parsedQt.senderName)
+        assertNull(parsedQt.musicArtist)
         assertEquals("Beach Trip", parsedQt.groupName)
         assertEquals("Santa Cruz, CA", parsedQt.placeName)
         assertEquals(37.7749, parsedQt.latitude!!, 0.0001)
@@ -617,7 +892,7 @@ class MetadataAndGroupIconTest {
         )
         val parsedRedacted = FlashpaperMetadataCodec.readVideoMetadata(redactedBytes)
         assertEquals("No Pin Group", parsedRedacted.groupName)
-        assertEquals(WeatherArea(37.8, -122.4), parsedRedacted.weatherArea)
+        assertEquals(WeatherAreaGrid.cellForCoordinates(37.8, -122.4)!!.toWeatherArea(), parsedRedacted.weatherArea)
         assertNull(parsedRedacted.latitude)
         assertNull(parsedRedacted.longitude)
         assertFalse(parsedRedacted.hasExactLocation)
@@ -651,6 +926,192 @@ class MetadataAndGroupIconTest {
         assertEquals(MusicProviderType.SPOTIFY, parsedAppleMov.musicProvider)
     }
 
+    @Test
+    fun quickTimeSongArtistDoesNotBecomeSenderIdentity() {
+        fun itunesTextAtom(type: String, text: String): ByteArray {
+            val textBytes = text.toByteArray(StandardCharsets.UTF_8)
+            val body = ByteBuffer.allocate(8 + textBytes.size).order(ByteOrder.BIG_ENDIAN).apply {
+                putInt(1)
+                putInt(0)
+                put(textBytes)
+            }.array()
+            return buildIsoBox(type, buildIsoBox("data", body))
+        }
+        val items = itunesTextAtom("\u00A9nam", "Song by Another Artist") +
+            itunesTextAtom("\u00A9ART", "Actual Song Artist")
+        val meta = buildIsoBox("meta", ByteArray(4) + buildIsoBox("ilst", items))
+        val movie = buildIsoBox("ftyp", "qt  \u0000\u0000\u0000\u0000qt  ".toByteArray(StandardCharsets.ISO_8859_1)) +
+            buildIsoBox("moov", buildIsoBox("udta", meta))
+
+        val parsed = FlashpaperMetadataCodec.readVideoMetadata(movie)
+        assertEquals("Song by Another Artist", parsed.musicTitle)
+        assertEquals("Actual Song Artist", parsed.musicArtist)
+        assertNull(parsed.senderName)
+    }
+
+    @Test
+    fun photoMetadataRejectsQuotedNumericRepresentations() {
+        val jpegFile = tempFolder.newFile("quoted_numbers.jpg")
+        jpegFile.writeBytes(createMinimalJpeg())
+        val rawJson = """{"author":"Valid Name","timestamp":"1797085413.25","capturedAtEpochMs":"1797085413250","weatherLatitudeCell":"37.8","weatherLongitudeCell":"-122.4","weatherArea":42}"""
+        val encoded = Base64.getEncoder().encodeToString(rawJson.toByteArray(StandardCharsets.UTF_8))
+        ExifInterface(jpegFile).apply {
+            setAttribute(ExifInterface.TAG_USER_COMMENT, encoded)
+            saveAttributes()
+        }
+
+        val parsed = FlashpaperMetadataCodec.readPhotoMetadata(jpegFile)
+
+        assertEquals("Valid Name", parsed.senderName)
+        assertNull(parsed.weatherArea)
+        assertTrue(parsed.capturedAtEpochMs != 1_797_085_413_250L)
+    }
+
+    @Test
+    fun videoAppEnvelopeRejectsQuotedNumericRepresentations() {
+        val ftyp = buildIsoBox("ftyp", "isom\u0000\u0000\u0002\u0000isommp41".toByteArray(StandardCharsets.ISO_8859_1))
+        fun envelope(rawJson: String): ByteArray =
+            buildIsoBox("uuid", FlashpaperMetadataCodec.FLASHPAPER_META_UUID + rawJson.toByteArray(StandardCharsets.UTF_8))
+        val fallback = 123_456L
+        val quotedPayloads = listOf(
+            """{"senderName":"Quoted","capturedAtEpochMs":"1797085413250"}""",
+            """{"senderName":"Quoted","latitude":"37.7","longitude":"-122.4"}""",
+            """{"senderName":"Quoted","weatherArea":{"latitudeCell":"37.8","longitudeCell":"-122.4"}}""",
+        )
+        for (rawJson in quotedPayloads) {
+            assertNull(rawJson, FlashpaperMetadataCodec.decodeEmbeddedJson(rawJson))
+            val movie = ftyp + envelope(rawJson)
+            val parsed = FlashpaperMetadataCodec.readVideoMetadata(movie, fallbackCapturedAtEpochMs = fallback)
+            assertNull(rawJson, parsed.senderName)
+            assertEquals(rawJson, fallback, parsed.capturedAtEpochMs)
+            assertNull(rawJson, parsed.latitude)
+            assertNull(rawJson, parsed.longitude)
+            assertNull(rawJson, parsed.weatherArea)
+            val file = tempFolder.newFile("quoted_${quotedPayloads.indexOf(rawJson)}.mp4").apply { writeBytes(movie) }
+            assertNull(rawJson, FlashpaperMetadataCodec.readEmbeddedVideoMetadataOrNull(file))
+        }
+
+        val numeric = """{"senderName":"Numeric","capturedAtEpochMs":1797085413250,"latitude":37.7,"longitude":-122.4,"weatherArea":{"latitudeCell":37.8,"longitudeCell":-122.4}}"""
+        val parsed = FlashpaperMetadataCodec.readVideoMetadata(ftyp + envelope(numeric), fallbackCapturedAtEpochMs = fallback)
+        assertEquals("Numeric", parsed.senderName)
+        assertEquals(1_797_085_413_250L, parsed.capturedAtEpochMs)
+        assertEquals(37.7, parsed.latitude!!, 0.0001)
+        assertEquals(-122.4, parsed.longitude!!, 0.0001)
+    }
+
+    @Test
+    fun unicodePhotoCommentsWithByteOrderMarkRejectOddLengths() {
+        val prefix = "UNICODE\u0000".toByteArray(StandardCharsets.US_ASCII)
+        val body = """{"author":"A"}""".toByteArray(StandardCharsets.UTF_16BE)
+        val bomBigEndian = prefix + byteArrayOf(0xFE.toByte(), 0xFF.toByte()) + body + byteArrayOf(0x41)
+        val bomLittleEndian = prefix + byteArrayOf(0xFF.toByte(), 0xFE.toByte()) +
+            """{"author":"A"}""".toByteArray(StandardCharsets.UTF_16LE) + byteArrayOf(0x41)
+
+        assertNull(FlashpaperMetadataCodec.decodeExifUserCommentBytes(bomBigEndian))
+        assertNull(FlashpaperMetadataCodec.decodeExifUserCommentBytes(bomLittleEndian))
+    }
+
+    @Test
+    fun movieMetadataTraversalStopsAtSharedBoxBudget() {
+        val bytes = ByteArrayOutputStream()
+        repeat(FlashpaperMetadataCodec.MAX_SCANNED_BOXES_PER_READ) {
+            bytes.write(buildIsoBox("free", ByteArray(0)))
+        }
+        bytes.write(
+            FlashpaperMetadataCodec.buildFlashpaperUuidBox(
+                PlaybackMetadata(senderName = "Beyond budget", capturedAtEpochMs = 1_700_000_000_000L),
+            ),
+        )
+
+        val parsed = FlashpaperMetadataCodec.readVideoMetadata(
+            bytes.toByteArray(),
+            fallbackCapturedAtEpochMs = 123_456L,
+        )
+
+        assertNull(parsed.senderName)
+        assertEquals(123_456L, parsed.capturedAtEpochMs)
+    }
+
+    @Test
+    fun appEnvelopeAndQuickTimeContainerHaveDeterministicPrecedence() {
+        val udta = buildQuickTimeTextAtom("©nam", "Container Song") +
+            buildQuickTimeTextAtom("©ART", "Container Author") +
+            buildQuickTimeTextAtom("©alb", "Container Group") +
+            buildQuickTimeTextAtom("©day", "2026-12-12T14:23:33.000Z") +
+            buildQuickTimeTextAtom("©xyz", "+37.77490-122.41940+010.00/")
+        val movie = buildIsoBox("moov", buildIsoBox("udta", udta))
+        val mergedBytes = FlashpaperMetadataCodec.writeVideoMetadataToBytes(
+            movie,
+            PlaybackMetadata(capturedAtEpochMs = 0L),
+        )
+
+        val parsed = FlashpaperMetadataCodec.readVideoMetadata(mergedBytes, fallbackCapturedAtEpochMs = 42L)
+        assertEquals("Container Song", parsed.musicTitle)
+        assertEquals("Container Author", parsed.senderName)
+        assertEquals("Container Group", parsed.groupName)
+        assertTrue(parsed.capturedAtEpochMs > 1_700_000_000_000L)
+        assertNull(parsed.latitude)
+        assertNull(parsed.longitude)
+
+        // When both carry a value, the app envelope wins for every text field and the date.
+        val envelopeCapturedAt = 1_600_000_000_000L
+        val conflicting = FlashpaperMetadataCodec.writeVideoMetadataToBytes(
+            movie,
+            PlaybackMetadata(
+                senderName = "App Author",
+                groupName = "App Group",
+                musicTitle = "App Song",
+                musicArtist = "App Artist",
+                capturedAtEpochMs = envelopeCapturedAt,
+            ),
+        )
+        val appWins = FlashpaperMetadataCodec.readVideoMetadata(conflicting, fallbackCapturedAtEpochMs = 42L)
+        assertEquals("App Author", appWins.senderName)
+        assertEquals("App Group", appWins.groupName)
+        assertEquals("App Song", appWins.musicTitle)
+        assertEquals("App Artist", appWins.musicArtist)
+        assertEquals(envelopeCapturedAt, appWins.capturedAtEpochMs)
+        assertNull(appWins.latitude)
+    }
+
+    @Test
+    fun oversizedQuickTimeKeyEntriesAreRejectedWithoutLosingAppMetadata() {
+        // 0x7FFFFFF0 is positive as an Int, so `pos + keySize` used to overflow past the
+        // bounds check and String(...) threw, discarding the app envelope. 0xFFFFFFFF covers
+        // the unsigned case where a signed read goes negative.
+        for ((index, rawKeySize) in listOf(0x7FFFFFF0, 0x7FFFFFFF, -1).withIndex()) {
+            val keysBody = ByteArray(4) +
+                ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(1).array() +
+                ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(rawKeySize).array() +
+                "mdta".toByteArray(StandardCharsets.US_ASCII)
+            val malformedMeta = buildIsoBox(
+                "meta",
+                ByteArray(4) + buildIsoBox("keys", keysBody) + buildIsoBox("ilst", ByteArray(0)),
+            )
+            val movie = buildIsoBox("moov", malformedMeta) +
+                FlashpaperMetadataCodec.buildFlashpaperUuidBox(
+                    PlaybackMetadata(senderName = "Safe", capturedAtEpochMs = 1_797_085_413_000L),
+                )
+
+            assertEquals("Safe", FlashpaperMetadataCodec.readVideoMetadata(movie).senderName)
+            val file = tempFolder.newFile("oversized_key_$index.mov").apply { writeBytes(movie) }
+            assertEquals("Safe", FlashpaperMetadataCodec.readVideoMetadata(file).senderName)
+        }
+    }
+
+    @Test
+    fun nestedMediaScansShareOneTotalWorkBudget() {
+        val data = (1..8).fold(ByteArray(0)) { bytes, _ -> bytes + buildIsoBox("free", ByteArray(0)) }
+        val budget = FlashpaperMetadataCodec.MediaBoxScanBudget(maxBoxes = 3)
+
+        val firstContainer = FlashpaperMetadataCodec.scanBoxesInArray(data, 0, data.size, budget)
+        val nestedContainer = FlashpaperMetadataCodec.scanBoxesInArray(data, 0, data.size, budget)
+
+        assertEquals(3, firstContainer.size)
+        assertTrue(nestedContainer.isEmpty())
+        assertEquals(3, budget.scannedBoxes)
+    }
+
     // =========================================================================
     // 6. GroupIcon PNG tEXt Codec, CRC-32, All 10 Symbols, All 7 Tints & Emoji
     // =========================================================================
@@ -661,7 +1122,13 @@ class MetadataAndGroupIconTest {
         assertTrue(GroupIconCodec.validatePngChunks(basePng))
         assertNull(GroupIconCodec.readGroupIconSpec(basePng))
 
-        val allSymbols = GroupIconSpec.CURATED_SYMBOLS + "pawprint.fill"
+        val allSymbols = listOf(
+            "person.2.fill", "heart.fill", "house.fill", "star.fill", "flame.fill",
+            "bolt.fill", "pawprint.fill", "gamecontroller.fill", "music.note", "airplane",
+        )
+        assertEquals(allSymbols.toSet(), GroupIconSpec.CURATED_SYMBOLS.toSet())
+        assertEquals(allSymbols.toSet(), GroupIconCodec.ALLOWED_SYMBOLS)
+        assertFalse(GroupIconCodec.isValidSpec(GroupIconSpec(GroupIconMark.Symbol("cup.and.saucer.fill"))))
         assertEquals(10, GroupIconSpec.CURATED_SYMBOLS.size)
         assertEquals(7, GroupIconTint.entries.size)
 
@@ -713,9 +1180,11 @@ class MetadataAndGroupIconTest {
         val basePng = GroupIconCodec.createMinimalSolidPng(width = 8, height = 8, argb = 0xFF000000.toInt())
 
         // Exact Apple GroupIconTests emoji suite: skin tone, flag, rainbow ZWJ, astronaut ZWJ, keycap, heart, Unicode 14 mirror ball
-        val validEmojis = listOf("👍🏽", "🇮🇹", "🏳️‍🌈", "👩🏾‍🚀", "1️⃣", "❤️", "🪩")
-        for ((emoji, tint) in validEmojis.zip(GroupIconTint.entries)) {
+        val validEmojis = listOf("👍🏽", "🇮🇹", "🇮", "🏳️‍🌈", "👩🏾‍🚀", "👨‍👩‍👧‍👦", "1️⃣", "❤️", "🪩")
+        validEmojis.forEach { emoji ->
             assertTrue("Expected valid emoji: '$emoji'", GroupIconCodec.isValidEmoji(emoji))
+        }
+        for ((emoji, tint) in validEmojis.zip(GroupIconTint.entries)) {
             val spec = GroupIconSpec(mark = GroupIconMark.Emoji(emoji), tint = tint)
             val png = GroupIconCodec.encodeGroupIconMetadataIntoPng(basePng, spec)
             assertTrue(GroupIconCodec.validatePngChunks(png))
@@ -764,6 +1233,19 @@ class MetadataAndGroupIconTest {
     }
 
     @Test
+    fun pngChunkLengthsAreCheckedBeforeAnyOffsetAdvance() {
+        val base = GroupIconCodec.createMinimalSolidPng(2, 2, 0xFF000000.toInt())
+        val malformed = base.copyOfRange(0, 8) +
+            byteArrayOf(0x7F, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte()) +
+            "tEXt".toByteArray(StandardCharsets.US_ASCII) + ByteArray(4)
+
+        assertFalse(GroupIconCodec.validatePngChunks(malformed))
+        assertNull(GroupIconCodec.extractPngTextChunk(malformed, "Description"))
+        assertArrayEquals(malformed, GroupIconCodec.removePngTextChunk(malformed, "Description"))
+        assertTrue(runCatching { GroupIconCodec.injectPngTextChunk(malformed, "Description", "value") }.isFailure)
+    }
+
+    @Test
     fun groupMemberGridLayoutMatchesAppleColumnsRosterAndInitials() {
         val expectedColumns = listOf(
             0 to 1, 1 to 1, 2 to 2, 3 to 2, 4 to 2, 5 to 3, 6 to 3, 9 to 3, 10 to 4, 16 to 4, 25 to 4,
@@ -793,6 +1275,13 @@ class MetadataAndGroupIconTest {
         assertEquals("JB", GroupMemberGridLayout.initials("Joe Blau"))
         assertEquals("AS", GroupMemberGridLayout.initials("  Alice Marie   Smith "))
         assertEquals("A", GroupMemberGridLayout.initials("Ada"))
+        assertEquals("🌍J", GroupMemberGridLayout.initials("🌍 Joe"))
+        assertEquals("ÉM", GroupMemberGridLayout.initials("Émilie 🌍 Moon"))
+        // Whole grapheme clusters, matching Swift `Character` in GroupMemberGrid.swift.
+        assertEquals("\uD83C\uDDFA\uD83C\uDDF8S", GroupMemberGridLayout.initials("\uD83C\uDDFA\uD83C\uDDF8 Sam"))
+        assertEquals("\uD83D\uDC69\u200D\uD83D\uDCBB", GroupMemberGridLayout.initials("\uD83D\uDC69\u200D\uD83D\uDCBB"))
+        assertEquals("\uD83D\uDC4D\uD83C\uDFFDA", GroupMemberGridLayout.initials("\uD83D\uDC4D\uD83C\uDFFD Ana"))
+        assertEquals("E\u0301B", GroupMemberGridLayout.initials("e\u0301mile Blau"))
         assertEquals("", GroupMemberGridLayout.initials("   "))
         assertEquals("", GroupMemberGridLayout.initials(null))
     }
@@ -860,6 +1349,82 @@ class MetadataAndGroupIconTest {
             }
         }
         error("SOS marker not found in JPEG")
+    }
+
+    private val HEIC_IMAGE_DATA = "HEVC-IMAGE-DATA-UNCHANGED".toByteArray(StandardCharsets.US_ASCII)
+
+    /** Minimal HEIC: ftyp + meta(hdlr, iinf, iloc) + mdat holding a big-endian EXIF item. */
+    private fun buildMinimalHeic(make: String, model: String, lensModel: String, userComment: ByteArray): ByteArray {
+        fun ascii(value: String) = (value + "\u0000").toByteArray(StandardCharsets.UTF_8)
+        val dateTime = ascii("2026:12:01 10:00:00")
+        val makeBytes = ascii(make)
+        val modelBytes = ascii(model)
+        val lensBytes = ascii(lensModel)
+        val ifd0 = 8
+        val exifIfd = ifd0 + 2 + 3 * 12 + 4
+        var dataPos = exifIfd + 2 + 3 * 12 + 4
+        val tiff = ByteBuffer.allocate(dataPos + makeBytes.size + modelBytes.size + dateTime.size + userComment.size + lensBytes.size)
+            .order(ByteOrder.BIG_ENDIAN)
+        tiff.put("MM".toByteArray()).putShort(42).putInt(ifd0)
+        fun entry(at: Int, tag: Int, type: Int, count: Int, value: Int) {
+            tiff.putShort(at, tag.toShort()).putShort(at + 2, type.toShort()).putInt(at + 4, count).putInt(at + 8, value)
+        }
+        fun data(bytes: ByteArray): Int {
+            val offset = dataPos
+            bytes.forEachIndexed { i, b -> tiff.put(offset + i, b) }
+            dataPos += bytes.size
+            return offset
+        }
+        tiff.putShort(ifd0, 3)
+        entry(ifd0 + 2, 0x010F, 2, makeBytes.size, data(makeBytes))
+        entry(ifd0 + 14, 0x0110, 2, modelBytes.size, data(modelBytes))
+        entry(ifd0 + 26, 0x8769, 4, 1, exifIfd)
+        tiff.putInt(ifd0 + 38, 0)
+        tiff.putShort(exifIfd, 3)
+        entry(exifIfd + 2, 0x9003, 2, dateTime.size, data(dateTime))
+        entry(exifIfd + 14, 0x9286, 7, userComment.size, data(userComment))
+        entry(exifIfd + 26, 0xA434, 2, lensBytes.size, data(lensBytes))
+        tiff.putInt(exifIfd + 38, 0)
+        val exifItem = ByteBuffer.allocate(4).putInt(6).array() + "Exif\u0000\u0000".toByteArray() + tiff.array()
+
+        fun u16(v: Int) = ByteBuffer.allocate(2).putShort(v.toShort()).array()
+        fun u32(v: Int) = ByteBuffer.allocate(4).putInt(v).array()
+        fun infe(id: Int, type: String) = buildIsoBox("infe", byteArrayOf(2, 0, 0, 0) + u16(id) + u16(0) + type.toByteArray() + byteArrayOf(0))
+        fun meta(exifOffset: Int, imageOffset: Int): ByteArray {
+            val hdlr = buildIsoBox("hdlr", ByteArray(8) + "pict".toByteArray() + ByteArray(13))
+            val iinf = buildIsoBox("iinf", ByteArray(4) + u16(2) + infe(1, "hvc1") + infe(2, "Exif"))
+            val iloc = buildIsoBox(
+                "iloc",
+                ByteArray(4) + byteArrayOf(0x44, 0x00) + u16(2) +
+                    u16(1) + u16(0) + u16(1) + u32(imageOffset) + u32(HEIC_IMAGE_DATA.size) +
+                    u16(2) + u16(0) + u16(1) + u32(exifOffset) + u32(exifItem.size),
+            )
+            return buildIsoBox("meta", ByteArray(4) + hdlr + iinf + iloc)
+        }
+        val ftyp = buildIsoBox("ftyp", "heic".toByteArray() + ByteArray(4) + "mif1heic".toByteArray())
+        val mdatStart = ftyp.size + meta(0, 0).size + 8
+        return ftyp + meta(mdatStart, mdatStart + exifItem.size) + buildIsoBox("mdat", exifItem + HEIC_IMAGE_DATA)
+    }
+
+    /** Tag -> raw value (ISO-8859-1) for IFD0 and the Exif IFD of a big-endian HEIC fixture. */
+    private fun heicTiffTags(heic: ByteArray): Map<Int, String> {
+        val range = requireNotNull(HeifExifEditor.locateExifTiff(heic))
+        val tiff = ByteBuffer.wrap(heic, range.first, range.last + 1 - range.first).slice().order(ByteOrder.BIG_ENDIAN)
+        val tags = LinkedHashMap<Int, String>()
+        fun readIfd(ifd: Int): Int? {
+            var exif: Int? = null
+            repeat(tiff.getShort(ifd).toInt()) { i ->
+                val at = ifd + 2 + 12 * i
+                val tag = tiff.getShort(at).toInt() and 0xffff
+                val count = tiff.getInt(at + 4)
+                if (tag == 0x8769) exif = tiff.getInt(at + 8)
+                val offset = if (count <= 4) at + 8 else tiff.getInt(at + 8)
+                tags[tag] = String(ByteArray(count) { tiff.get(offset + it) }, Charsets.ISO_8859_1)
+            }
+            return exif
+        }
+        readIfd(tiff.getInt(4))?.let { readIfd(it) }
+        return tags
     }
 
     private fun buildIsoBox(type: String, payload: ByteArray): ByteArray {

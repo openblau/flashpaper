@@ -1,5 +1,5 @@
 // MyGroupsViewController.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import CloudKit
 import Combine
@@ -10,6 +10,8 @@ import UIKit
 final class MyGroupsViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
     var sharingTask: Task<Void, Never>?
+    var refreshGroups: () async -> Void = { await CKContainer.flashpaper.fetchAllGroups() }
+    var memberships: () -> [PhoneMembership] = { PeerPush.shared.memberships() }
 
     private lazy var activityIndicatorView: UIActivityIndicatorView = {
         let v = UIActivityIndicatorView(style: .large)
@@ -18,7 +20,7 @@ final class MyGroupsViewController: UIViewController {
         return v
     }()
 
-    private lazy var emptyLabel: UILabel = {
+    private(set) lazy var emptyLabel: UILabel = {
         let l = UILabel()
         l.translatesAutoresizingMaskIntoConstraints = false
         l.textColor = .secondaryLabel
@@ -65,7 +67,7 @@ final class MyGroupsViewController: UIViewController {
         }
     }
 
-    private lazy var myGroupsCollectionView: MyGroupsCollectionView = {
+    private(set) lazy var myGroupsCollectionView: MyGroupsCollectionView = {
         let v = MyGroupsCollectionView()
         v.delegate = self
         v.refreshControl?.addTarget(self, action: #selector(refreshGroupsAction), for: .valueChanged)
@@ -122,8 +124,9 @@ final class MyGroupsViewController: UIViewController {
     }
 
     @objc func refreshGroupsAction() {
+        let refresh = refreshGroups
         Task { [weak self] in
-            await CKContainer.flashpaper.fetchAllGroups()
+            await refresh()
             // Account and network errors can finish without publishing a snapshot.
             guard let self else { return }
             activityIndicatorView.stopAnimating()
@@ -161,12 +164,13 @@ extension MyGroupsViewController: ViewBootstrappable {
     }
 
     func configureStreams() {
-        Current.cameraGroupsByPage
+        Current.cameraGroupsByPage(memberships: { [weak self] in self?.memberships() ?? [] })
             .sink { [weak self] snapshot in
                 guard let self else { return }
-                let pending = PeerPush.shared.memberships().filter { !$0.owned && $0.state != .member }
-                guard snapshot.groups != nil || !pending.isEmpty else { return }
-                let groups = snapshot.groups ?? []
+                let pending = memberships().filter { !$0.owned && $0.state != .member }
+                // Show phone invitations once a load finishes without an iCloud snapshot.
+                guard let groups = snapshot.groups ?? (Current.loadingInitialGroups.value || pending.isEmpty ? nil : [])
+                else { return }
                 self.activityIndicatorView.stopAnimating()
                 let list = self.myGroupsCollectionView
                 list.refreshControl?.endRefreshing()

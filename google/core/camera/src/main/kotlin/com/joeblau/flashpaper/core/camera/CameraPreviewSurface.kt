@@ -29,7 +29,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clipToBounds
@@ -57,7 +56,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -86,6 +85,10 @@ class CameraPreviewState internal constructor(
     private var activeFlipJob: Job? = null
     private var flipGeneration by mutableLongStateOf(0L)
     private var reduceMotionActive by mutableStateOf(false)
+
+    internal var flipSnapshotProvider: (() -> Bitmap?)? = null
+    internal var flipSnapshot by mutableStateOf<Bitmap?>(null)
+        private set
 
     val flashAlpha: Float
         get() = flashAnimatable.value
@@ -127,12 +130,22 @@ class CameraPreviewState internal constructor(
         performSwitch: suspend () -> Unit,
     ) {
         activeFlipJob?.cancel()
+        flipSnapshot = null
         val generation = ++flipGeneration
         reduceMotionActive = reduceMotion
         haptics?.play(HapticCue.CAMERA_FLIP)
 
         activeFlipJob = scope.launch {
             try {
+                if (!reduceMotion) {
+                    val raw = runCatching { flipSnapshotProvider?.invoke() }.getOrNull()
+                    if (raw != null) {
+                        flipSnapshot = withContext(Dispatchers.Default) {
+                            downscaleFlipSnapshot(raw, FLIP_SNAPSHOT_MAX_DIMENSION_PX)
+                        }
+                    }
+                }
+                if (flipGeneration != generation) return@launch
                 if (reduceMotion) {
                     flipBlurAnimatable.snapTo(1f)
                 } else {
@@ -161,7 +174,11 @@ class CameraPreviewState internal constructor(
                 throw cancelled
             } finally {
                 if (flipGeneration == generation) {
-                    activeFlipJob = null
+                    withContext(NonCancellable) {
+                        flipBlurAnimatable.snapTo(0f)
+                        flipSnapshot = null
+                        activeFlipJob = null
+                    }
                 }
             }
         }
@@ -180,6 +197,36 @@ fun rememberCameraPreviewState(
     val scope = rememberCoroutineScope()
     return remember(scope, haptics) {
         CameraPreviewState(scope = scope, haptics = haptics)
+    }
+}
+
+/**
+ * Binds the camera once [owner] and [target] exist, and unbinds then binds again whenever
+ * [controller] or [sessionKey] changes, so a restarted capture session always gets a fresh
+ * preview binding.
+ */
+@Composable
+internal fun <O : Any, V : Any> CameraSessionBindingEffect(
+    controller: Any,
+    owner: O?,
+    target: V?,
+    sessionKey: Any?,
+    bind: suspend (owner: O, target: V) -> Unit,
+    unbind: () -> Unit,
+) {
+    val latestBind by rememberUpdatedState(bind)
+    val latestUnbind by rememberUpdatedState(unbind)
+
+    LaunchedEffect(controller, owner, target, sessionKey) {
+        val resolvedOwner = owner ?: return@LaunchedEffect
+        val resolvedTarget = target ?: return@LaunchedEffect
+        latestBind(resolvedOwner, resolvedTarget)
+    }
+
+    DisposableEffect(controller, sessionKey) {
+        onDispose {
+            latestUnbind()
+        }
     }
 }
 
@@ -204,6 +251,7 @@ fun CameraPreviewSurface(
     previewState: CameraPreviewState = rememberCameraPreviewState(),
     initialFacing: CameraFacing = CameraFacing.BACK,
     lifecycleOwner: LifecycleOwner? = null,
+    sessionKey: Any? = null,
     gesturesEnabled: Boolean = true,
     verticalDragZoomEnabled: Boolean = true,
     reduceMotion: Boolean = false,
@@ -239,21 +287,20 @@ fun CameraPreviewSurface(
         }
     }
 
-    LaunchedEffect(controller, resolvedLifecycleOwner, previewViewRef) {
-        val owner = resolvedLifecycleOwner ?: return@LaunchedEffect
-        val targetView = previewViewRef ?: return@LaunchedEffect
-        controller.bind(
-            lifecycleOwner = owner,
-            previewView = targetView,
-            initialFacing = initialFacing,
-        )
-    }
-
-    DisposableEffect(controller) {
-        onDispose {
-            controller.unbind()
-        }
-    }
+    CameraSessionBindingEffect(
+        controller = controller,
+        owner = resolvedLifecycleOwner,
+        target = previewViewRef,
+        sessionKey = sessionKey,
+        bind = { owner, targetView ->
+            controller.bind(
+                lifecycleOwner = owner,
+                previewView = targetView,
+                initialFacing = initialFacing,
+            )
+        },
+        unbind = { controller.unbind() },
+    )
 
     Box(
         modifier = modifier
@@ -350,13 +397,18 @@ fun CameraPreviewSurface(
             },
         )
 
+        DisposableEffect(previewState, previewViewRef) {
+            val targetView = previewViewRef
+            previewState.flipSnapshotProvider = { targetView?.bitmap }
+            onDispose {
+                previewState.flipSnapshotProvider = null
+            }
+        }
+
         // Layer 2: Isolated downscaled-snapshot crossfade + frosted dark scrim during lens flip.
         // Reads flipBlurProgress strictly in graphicsLayer/drawBehind so CameraPreviewSurface and
         // overlayContent() never recompose during camera flips.
-        CameraFlipBlurOverlay(
-            previewState = previewState,
-            previewViewProvider = { previewViewRef },
-        )
+        CameraFlipBlurOverlay(previewState = previewState)
 
         // Layer 3: Caller overlay slot (drawing canvas, captions, sensor controls, recording meter).
         overlayContent()
@@ -369,30 +421,8 @@ fun CameraPreviewSurface(
 private const val FLIP_SNAPSHOT_MAX_DIMENSION_PX: Int = 180
 
 @Composable
-private fun CameraFlipBlurOverlay(
-    previewState: CameraPreviewState,
-    previewViewProvider: () -> PreviewView?,
-) {
-    val latestPreviewViewProvider by rememberUpdatedState(previewViewProvider)
-    var snapshotBitmap by remember { mutableStateOf<Bitmap?>(null) }
-
-    LaunchedEffect(previewState.currentFlipGeneration) {
-        if (previewState.currentFlipGeneration == 0L) return@LaunchedEffect
-        if (!previewState.isReducedMotionFlip) {
-            val raw = runCatching { latestPreviewViewProvider()?.bitmap }.getOrNull()
-            if (raw != null) {
-                snapshotBitmap = withContext(Dispatchers.Default) {
-                    downscaleFlipSnapshot(raw, FLIP_SNAPSHOT_MAX_DIMENSION_PX)
-                }
-            }
-        }
-        // Wait until the flip animation fully settles back to 0 before clearing the snapshot.
-        snapshotFlow { previewState.isFlipBlurVisible }.first { visible -> visible }
-        snapshotFlow { previewState.isFlipBlurVisible }.first { visible -> !visible }
-        snapshotBitmap = null
-    }
-
-    val currentSnapshot = snapshotBitmap
+private fun CameraFlipBlurOverlay(previewState: CameraPreviewState) {
+    val currentSnapshot = previewState.flipSnapshot
     val snapshotImage = remember(currentSnapshot) {
         if (currentSnapshot != null && !currentSnapshot.isRecycled) {
             currentSnapshot.asImageBitmap()

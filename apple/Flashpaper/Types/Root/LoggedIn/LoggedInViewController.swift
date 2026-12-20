@@ -30,7 +30,7 @@ final class LoggedInViewController: UIViewController {
 
         Task {
             // Ensure keys are synced/created first so incoming messages can be decrypted immediately.
-            await CKContainer.flashpaper.bootstrapKeys()
+            await PeerPush.shared.refreshAfterKeyBootstrap { await CKContainer.flashpaper.bootstrapKeys() }
             async let groups: Void = CKContainer.flashpaper.fetchAllGroups()
             async let subscription: Void = CKContainer.flashpaper.subscribeToInbox()
             _ = await (groups, subscription)

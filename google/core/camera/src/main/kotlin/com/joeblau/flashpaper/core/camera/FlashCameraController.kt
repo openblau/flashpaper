@@ -91,6 +91,15 @@ enum class CameraFacing(val lensFacing: Int) {
         CameraSelector.Builder().requireLensFacing(lensFacing).build()
 }
 
+internal fun resolveAvailableCameraFacing(
+    preferred: CameraFacing,
+    hasCamera: (CameraFacing) -> Boolean,
+): CameraFacing = when {
+    hasCamera(preferred) -> preferred
+    hasCamera(preferred.opposite) -> preferred.opposite
+    else -> preferred
+}
+
 /**
  * Observable camera session, zoom, and recording state consumed by Compose UI layers.
  */
@@ -106,6 +115,34 @@ data class CameraState(
     val currentDisplayZoom: Float = 1f,
     val recordingStartedAtMs: Long? = null,
     val errorMessage: String? = null,
+)
+
+/** Prepares and starts a CameraX recording into [outputOptions]. */
+internal fun interface RecordingLauncher {
+    fun launch(
+        videoCapture: VideoCapture<Recorder>,
+        outputOptions: FileOutputOptions,
+        withAudio: Boolean,
+        executor: Executor,
+        listener: androidx.core.util.Consumer<VideoRecordEvent>,
+    ): Recording
+}
+
+/** Camera availability and binding behind [FlashCameraController.setCamera]. */
+internal interface CameraSwitchBackend {
+    /** Whether [facing] exists, or null when the camera provider is unavailable. */
+    suspend fun hasCamera(facing: CameraFacing): Boolean?
+
+    /** Binds every use case to [facing]; throws when binding fails. */
+    suspend fun bind(owner: LifecycleOwner, view: PreviewView, facing: CameraFacing, reuseVideoCapture: Boolean)
+}
+
+internal fun CameraState.resetForUnbind(facing: CameraFacing): CameraState = CameraState(facing = facing)
+
+internal fun CameraState.resetAfterRecordingStartFailure(message: String): CameraState = copy(
+    isRecording = false,
+    recordingStartedAtMs = null,
+    errorMessage = message,
 )
 
 /**
@@ -132,11 +169,31 @@ data class VideoRecordingResult(
  * - 10-second hard video duration cap with `HapticCue.RECORDING_ENDING` ticks at 7s, 8s, and 9s.
  * - Music Sync–safe microphone detach/restore lifecycle without stealing playback audio focus.
  */
+interface VideoCaptureController {
+    val state: StateFlow<CameraState>
+
+    fun handleZoomCommand(command: CameraZoomCommand)
+
+    fun primeRecording(touchDownRealtimeMs: Long = SystemClock.elapsedRealtime())
+
+    fun discardPrimedRecording()
+
+    fun startRecording(
+        outputFile: File,
+        withAudio: Boolean = true,
+        resetZoomOnStopAnimated: Boolean = true,
+        onWarningTick: ((thresholdMs: Long) -> Unit)? = null,
+        onFinalized: (Result<VideoRecordingResult>) -> Unit,
+    ): Boolean
+
+    fun stopRecording()
+}
+
 class FlashCameraController(
     context: Context,
     private val haptics: HapticsEngine? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
-) {
+) : VideoCaptureController {
     private val appContext: Context = context.applicationContext
     private val mainExecutor: Executor = ContextCompat.getMainExecutor(appContext)
     private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -144,7 +201,7 @@ class FlashCameraController(
     }
 
     private val _state = MutableStateFlow(CameraState())
-    val state: StateFlow<CameraState> = _state.asStateFlow()
+    override val state: StateFlow<CameraState> = _state.asStateFlow()
 
     private val sessionMutex = Mutex()
     private val zoomCoalescer = ZoomDeltaCoalescer()
@@ -159,6 +216,28 @@ class FlashCameraController(
     private var videoCaptureUseCase: VideoCapture<Recorder>? = null
 
     private var activeRecording: Recording? = null
+
+    /** Prepares and starts a CameraX recording; tests substitute a launcher that fails. */
+    @SuppressLint("MissingPermission")
+    @OptIn(ExperimentalPersistentRecording::class)
+    internal var recordingLauncher: RecordingLauncher = RecordingLauncher { videoCapture, outputOptions, withAudio, executor, listener ->
+        var pending = videoCapture.output.prepareRecording(appContext, outputOptions)
+        if (withAudio) pending = pending.withAudioEnabled()
+        pending.asPersistentRecording().start(executor, listener)
+    }
+
+    /** Camera availability and binding used by [setCamera]; tests substitute a fake. */
+    internal var switchBackend: CameraSwitchBackend = object : CameraSwitchBackend {
+        override suspend fun hasCamera(facing: CameraFacing): Boolean? =
+            runCatching { ensureCameraProvider() }.getOrNull()?.let { hasCamera(it, facing) }
+
+        override suspend fun bind(owner: LifecycleOwner, view: PreviewView, facing: CameraFacing, reuseVideoCapture: Boolean) {
+            val provider = ensureCameraProvider()
+            withContext(Dispatchers.Main.immediate) {
+                bindInternal(provider, owner, view, facing, reuseVideoCapture)
+            }
+        }
+    }
     private var recordingCountdownJob: Job? = null
     private var zoomRampJob: Job? = null
     private var isSuspended: Boolean = false
@@ -211,13 +290,16 @@ class FlashCameraController(
      * Unbinds all CameraX use cases cleanly without destroying the controller.
      */
     fun unbind() {
+        stopRecording()
         zoomRampJob?.cancel()
         zoomRampJob = null
         zoomCoalescer.clear()
-        mainExecutor.execute {
-            cameraProvider?.unbindAll()
-            boundCamera = null
-            _state.update { it.copy(isBound = false, isFlipping = false) }
+        scope.launch {
+            sessionMutex.withLock {
+                withContext(Dispatchers.Main.immediate) {
+                    unbindInternal()
+                }
+            }
         }
     }
 
@@ -248,31 +330,36 @@ class FlashCameraController(
 
         val switchedFacing = sessionMutex.withLock {
             val desired = requestedFacing.get()
-            if (_state.value.facing == desired && boundCamera != null) {
+            val actual = _state.value.facing
+            if (actual == desired && boundCamera != null) {
                 return@withLock desired
             }
-            val provider = runCatching { ensureCameraProvider() }.getOrNull()
-                ?: return@withLock _state.value.facing
-            if (!hasCamera(provider, desired)) {
-                haptics?.play(HapticCue.WARNING)
-                return@withLock _state.value.facing
+            val available = switchBackend.hasCamera(desired)
+            if (available != true) {
+                if (available == false) haptics?.play(HapticCue.WARNING)
+                // Keep the request in step with the lens actually in use, so the next toggle
+                // targets the opposite of what is on screen. A newer request wins.
+                requestedFacing.compareAndSet(desired, actual)
+                return@withLock actual
             }
 
             _state.update { it.copy(isFlipping = true) }
             val recordingActive = activeRecording != null
 
             try {
-                withContext(Dispatchers.Main.immediate) {
-                    bindInternal(
-                        provider = provider,
-                        owner = owner,
-                        view = view,
-                        facing = desired,
-                        reuseVideoCapture = recordingActive,
-                    )
-                }
+                switchBackend.bind(owner, view, desired, reuseVideoCapture = recordingActive)
             } catch (error: Throwable) {
                 haptics?.play(HapticCue.WARNING)
+                requestedFacing.compareAndSet(desired, actual)
+                // The failed bind may already have unbound the old session. Rebind the previous
+                // lens; if that fails too, publish an unbound state instead of a stale bound one.
+                val restored = boundCamera != null && runCatching {
+                    switchBackend.bind(owner, view, actual, reuseVideoCapture = recordingActive)
+                }.isSuccess
+                if (!restored) {
+                    stopRecording()
+                    withContext(Dispatchers.Main.immediate) { unbindInternal() }
+                }
                 _state.update {
                     it.copy(
                         isFlipping = false,
@@ -296,7 +383,7 @@ class FlashCameraController(
      * Dispatches any zoom command (vertical drag, pinch, optical preset cycle, ramp, or reset).
      * Mirrors `CameraSessionController.handleZoomCommand` in `AVCaptureSession+Extensions.swift`.
      */
-    fun handleZoomCommand(command: CameraZoomCommand) {
+    override fun handleZoomCommand(command: CameraZoomCommand) {
         when (command) {
             is CameraZoomCommand.VerticalDrag -> {
                 if (zoomCoalescer.enqueueVerticalDrag(command.deltaYDp)) {
@@ -339,12 +426,12 @@ class FlashCameraController(
     /**
      * Records touch-down timestamp while gesture recognizer disambiguates tap vs hold-to-record.
      */
-    fun primeRecording(touchDownRealtimeMs: Long = SystemClock.elapsedRealtime()) {
+    override fun primeRecording(touchDownRealtimeMs: Long) {
         primedAtMs = touchDownRealtimeMs
     }
 
     /** Discards primed touch-down timestamp when a tap resolves to photo capture or cancellation. */
-    fun discardPrimedRecording() {
+    override fun discardPrimedRecording() {
         primedAtMs = null
     }
 
@@ -395,12 +482,16 @@ class FlashCameraController(
                         }
                         if (continuation.isActive) {
                             continuation.resume(Result.success(outputFile))
+                        } else {
+                            outputFile.delete()
                         }
                     }
 
                     override fun onError(exception: ImageCaptureException) {
                         if (continuation.isActive) {
                             continuation.resume(Result.failure(exception))
+                        } else {
+                            outputFile.delete()
                         }
                     }
                 },
@@ -419,11 +510,11 @@ class FlashCameraController(
      */
     @SuppressLint("MissingPermission")
     @OptIn(ExperimentalPersistentRecording::class)
-    fun startRecording(
+    override fun startRecording(
         outputFile: File,
-        withAudio: Boolean = true,
-        resetZoomOnStopAnimated: Boolean = true,
-        onWarningTick: ((thresholdMs: Long) -> Unit)? = null,
+        withAudio: Boolean,
+        resetZoomOnStopAnimated: Boolean,
+        onWarningTick: ((thresholdMs: Long) -> Unit)?,
         onFinalized: (Result<VideoRecordingResult>) -> Unit,
     ): Boolean {
         val videoCapture = videoCaptureUseCase
@@ -432,7 +523,8 @@ class FlashCameraController(
             return false
         }
 
-        if (withAudio && _state.value.microphoneDetached) {
+        val microphoneWasDetached = _state.value.microphoneDetached
+        if (withAudio && microphoneWasDetached) {
             restoreMicrophone()
         } else if (withAudio) {
             configureMusicSyncSafeAudioRoute()
@@ -441,83 +533,94 @@ class FlashCameraController(
         val startMs = SystemClock.elapsedRealtime()
         primedAtMs = null
 
-        val outputOptions = FileOutputOptions.Builder(outputFile)
-            .setDurationLimitMillis(Constants.MAX_VIDEO_DURATION_MS)
-            .build()
+        try {
+            val outputOptions = FileOutputOptions.Builder(outputFile)
+                .setDurationLimitMillis(Constants.MAX_VIDEO_DURATION_MS)
+                .build()
 
-        var pending = videoCapture.output.prepareRecording(appContext, outputOptions)
-        val hasRecordAudioPermission = ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.RECORD_AUDIO,
-        ) == PackageManager.PERMISSION_GRANTED
+            val hasRecordAudioPermission = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
 
-        if (withAudio && hasRecordAudioPermission) {
-            pending = pending.withAudioEnabled()
-        }
-        pending = pending.asPersistentRecording()
+            val countdownTracker = RecordingCountdownTracker(startedAtMs = startMs)
 
-        val countdownTracker = RecordingCountdownTracker(startedAtMs = startMs)
+            _state.update {
+                it.copy(
+                    isRecording = true,
+                    recordingStartedAtMs = startMs,
+                    errorMessage = null,
+                )
+            }
 
-        _state.update {
-            it.copy(
-                isRecording = true,
-                recordingStartedAtMs = startMs,
-                errorMessage = null,
-            )
-        }
-
-        val recording = pending.start(mainExecutor) { event ->
-            when (event) {
-                is VideoRecordEvent.Start -> {
-                    startCountdownLoop(countdownTracker, onWarningTick)
-                }
-                // CameraX reports encoded duration in batches. The meter uses the same
-                // monotonic start time as the warning cues and recording cutoff.
-                is VideoRecordEvent.Status -> Unit
-                is VideoRecordEvent.Finalize -> {
-                    recordingCountdownJob?.cancel()
-                    recordingCountdownJob = null
-                    activeRecording = null
-
-                    _state.update {
-                        it.copy(
-                            isRecording = false,
-                            recordingStartedAtMs = null,
-                        )
+            val recording = recordingLauncher.launch(
+                videoCapture = videoCapture,
+                outputOptions = outputOptions,
+                withAudio = withAudio && hasRecordAudioPermission,
+                executor = mainExecutor,
+            ) { event ->
+                when (event) {
+                    is VideoRecordEvent.Start -> {
+                        startCountdownLoop(countdownTracker, onWarningTick)
                     }
-                    resetZoomToDefault(animated = resetZoomOnStopAnimated)
+                    // CameraX reports encoded duration in batches. The meter uses the same
+                    // monotonic start time as the warning cues and recording cutoff.
+                    is VideoRecordEvent.Status -> Unit
+                    is VideoRecordEvent.Finalize -> {
+                        recordingCountdownJob?.cancel()
+                        recordingCountdownJob = null
+                        activeRecording = null
 
-                    val reachedCap = event.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
-                    val isSuccess = !event.hasError() || reachedCap
-                    if (isSuccess && outputFile.exists() && outputFile.length() > 0L) {
-                        scope.launch {
-                            val durationMs = withContext(Dispatchers.IO) {
-                                runCatching { movieDurationMs(outputFile) }.getOrNull()?.takeIf { it > 0 }
-                                    ?: (event.recordingStats.recordedDurationNanos / 1_000_000L)
-                            }.coerceIn(0L, Constants.MAX_VIDEO_DURATION_MS)
-                            val movie = VideoRecordingResult(
-                                file = outputFile,
-                                durationMs = durationMs,
-                                segments = continuousRecordingSegments(durationMs * 1_000L),
-                                reachedDurationCap = reachedCap,
+                        _state.update {
+                            it.copy(
+                                isRecording = false,
+                                recordingStartedAtMs = null,
                             )
-                            onFinalized(Result.success(movie))
                         }
-                    } else {
-                        val cause = event.cause
-                            ?: IllegalStateException("Video recording failed with code ${event.error}")
-                        onFinalized(Result.failure(cause))
+                        resetZoomToDefault(animated = resetZoomOnStopAnimated)
+
+                        val reachedCap = event.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
+                        val isSuccess = !event.hasError() || reachedCap
+                        if (isSuccess && outputFile.exists() && outputFile.length() > 0L) {
+                            scope.launch {
+                                val durationMs = withContext(Dispatchers.IO) {
+                                    runCatching { movieDurationMs(outputFile) }.getOrNull()?.takeIf { it > 0 }
+                                        ?: (event.recordingStats.recordedDurationNanos / 1_000_000L)
+                                }.coerceIn(0L, Constants.MAX_VIDEO_DURATION_MS)
+                                val movie = VideoRecordingResult(
+                                    file = outputFile,
+                                    durationMs = durationMs,
+                                    segments = continuousRecordingSegments(durationMs * 1_000L),
+                                    reachedDurationCap = reachedCap,
+                                )
+                                onFinalized(Result.success(movie))
+                            }
+                        } else {
+                            val cause = event.cause
+                                ?: IllegalStateException("Video recording failed with code ${event.error}")
+                            onFinalized(Result.failure(cause))
+                        }
                     }
                 }
             }
-        }
 
-        activeRecording = recording
-        return true
+            activeRecording = recording
+            return true
+        } catch (error: Throwable) {
+            recordingCountdownJob?.cancel()
+            recordingCountdownJob = null
+            activeRecording = null
+            _state.update {
+                it.resetAfterRecordingStartFailure(error.message ?: "Failed to start recording")
+                    .copy(microphoneDetached = microphoneWasDetached)
+            }
+            onFinalized(Result.failure(error))
+            return false
+        }
     }
 
     /** Stops the currently active video recording cleanly. */
-    fun stopRecording() {
+    override fun stopRecording() {
         recordingCountdownJob?.cancel()
         recordingCountdownJob = null
         activeRecording?.stop()
@@ -529,17 +632,31 @@ class FlashCameraController(
         zoomRampJob?.cancel()
         zoomRampJob = null
         zoomCoalescer.clear()
-        mainExecutor.execute {
-            cameraProvider?.unbindAll()
-            boundCamera = null
-            previewUseCase = null
-            imageCaptureUseCase = null
-            videoCaptureUseCase = null
-            lifecycleOwner = null
-            previewView = null
+        scope.launch {
+            sessionMutex.withLock {
+                withContext(Dispatchers.Main.immediate) {
+                    unbindInternal()
+                    lifecycleOwner = null
+                    previewView = null
+                    cameraProvider = null
+                }
+            }
+            captureExecutor.shutdown()
+            scope.cancel()
         }
-        scope.cancel()
-        captureExecutor.shutdown()
+    }
+
+    private fun unbindInternal() {
+        cameraProvider?.unbindAll()
+        boundCamera = null
+        previewUseCase = null
+        imageCaptureUseCase = null
+        videoCaptureUseCase = null
+        activeRecording = null
+        recordingCountdownJob?.cancel()
+        recordingCountdownJob = null
+        primedAtMs = null
+        _state.value = _state.value.resetForUnbind(requestedFacing.get())
     }
 
     // MARK: - Internal Binding & Camera2 Interop
@@ -714,18 +831,17 @@ class FlashCameraController(
             val logicalChars = cameraManager.getCameraCharacteristics(logicalId)
             val physicalIds = logicalChars.physicalCameraIds
             if (physicalIds.isNotEmpty()) {
-                for (physicalId in physicalIds) {
-                    val physChars = runCatching {
-                        cameraManager.getCameraCharacteristics(physicalId)
-                    }.getOrNull() ?: continue
-                    val focals = physChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    if (focals != null && focals.isNotEmpty()) {
-                        discovered.add(focals[0])
-                    }
+                // Each physical lens has its own sensor, so compare field of view (35 mm
+                // equivalents), never raw focal lengths.
+                val lenses = physicalIds.mapNotNull { physicalId ->
+                    runCatching { cameraManager.getCameraCharacteristics(physicalId) }.getOrNull()
+                        ?.let(::physicalLensCharacteristics)
                 }
+                discovered.addAll(equivalentFocalLengthsMm(lenses))
             }
         }
         if (discovered.isEmpty()) {
+            // A single logical camera's focal lengths share one sensor, so their ratios are zoom ratios.
             val logicalFocals = camera2Info.getCameraCharacteristic(
                 CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
             )
@@ -735,6 +851,28 @@ class FlashCameraController(
         }
         discovered
     }.getOrDefault(emptyList())
+
+    private fun physicalLensCharacteristics(chars: CameraCharacteristics): PhysicalLensCharacteristics? {
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val physical = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        val pixels = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+        val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val widthFraction = if (pixels != null && active != null && pixels.width > 0) {
+            (active.width().toFloat() / pixels.width).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+        val heightFraction = if (pixels != null && active != null && pixels.height > 0) {
+            (active.height().toFloat() / pixels.height).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+        return PhysicalLensCharacteristics(
+            focalLengthMm = focal,
+            activeSensorWidthMm = physical.width * widthFraction,
+            activeSensorHeightMm = physical.height * heightFraction,
+        )
+    }
 
     // MARK: - Smooth Multi-Lens Zoom Application
 
@@ -890,11 +1028,7 @@ class FlashCameraController(
     private fun resolveAvailableFacing(
         provider: ProcessCameraProvider,
         preferred: CameraFacing,
-    ): CameraFacing = when {
-        hasCamera(provider, preferred) -> preferred
-        hasCamera(provider, preferred.opposite) -> preferred.opposite
-        else -> preferred
-    }
+    ): CameraFacing = resolveAvailableCameraFacing(preferred) { hasCamera(provider, it) }
 
     private fun hasCamera(provider: ProcessCameraProvider, facing: CameraFacing): Boolean =
         runCatching { provider.hasCamera(facing.toCameraSelector()) }.getOrDefault(false)

@@ -12,16 +12,22 @@ import UserNotifications
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
+    var locationSnapshots = LocationSnapshotTracker()
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         // Local media directories
+        URL.ensureDirectoryExists(URL.inboxURL)
         do {
-            try FileManager.default.createDirectory(at: URL.inboxURL, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: URL.outboxURL, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: URL.encryptedOutboxURL, withIntermediateDirectories: true)
         } catch {
             AppLogger.fileManager.error("Failed creating media directories: \(error.localizedDescription, privacy: .public)")
         }
+        // No upload survives a relaunch. Sealed assets left by a crash or kill mid-upload are orphans.
+        CKContainer.flashpaper.cleanUpEncryptedOutbox()
+        // Files from this launch are newer than the cutoff, so the sweep can run concurrently.
+        let launch = Date()
+        DispatchQueue.global(qos: .utility).async { URL.removeCaptureLeftovers(createdBefore: launch) }
 
         // Global appearance
         UIView.appearance().overrideUserInterfaceStyle = .dark
@@ -40,7 +46,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
         // Restore cached user account
         if let data = UserDefaults.standard.data(forKey: Constant.userAccount),
-           let record = try? CKRecord.unarchive(data: data) {
+           let record = try? CKRecord.unarchive(data: data),
+           let owner = record[UserAliasKey.creator] as? CKRecord.Reference,
+           owner.recordID.recordName == UserDefaults.standard.string(forKey: Constant.currentUserRecordName) {
             Current.cloudKitUserSubject.send(record)
         }
 
@@ -80,22 +88,19 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             return await PeerPush.shared.receive(userInfo, systemAlert: hasAlert)
         }
         let container = CKContainer.flashpaper
-        // On cold start, hydrate groups before scanning so authorized sender verification never
-        // rejects incoming CloudKit records against an empty group list.
-        if Current.cloudKitGroupsSubject.value == nil {
+        return await Self.handleCloudKitPush(refreshGroups: {
             await container.fetchAllGroups(afterChange: true)
-            return await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
-        }
-        let beforeIDs = Set((Current.cloudKitGroupsSubject.value ?? []).map(\.recordID))
-        async let groups: Void = container.fetchAllGroups(afterChange: true)
-        let firstResult = await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
-        await groups
-        let afterIDs = Set((Current.cloudKitGroupsSubject.value ?? []).map(\.recordID))
-        if afterIDs != beforeIDs {
-            let followUp = await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
-            return followUp == .newData ? .newData : firstResult
-        }
-        return firstResult
+        }, fetchInbox: {
+            await container.fetchUnreadMessages(silent: true, triggeredByPush: true)
+        })
+    }
+
+    /// Membership and write access can change without changing the group IDs, so group access is
+    /// always refreshed to completion before the inbox is read.
+    static func handleCloudKitPush(refreshGroups: () async -> Void,
+                                   fetchInbox: () async -> UIBackgroundFetchResult) async -> UIBackgroundFetchResult {
+        await refreshGroups()
+        return await fetchInbox()
     }
 
     func application(_: UIApplication,
@@ -112,13 +117,22 @@ nonisolated extension ProcessInfo {
 
 extension AppDelegate: ViewBootstrappable {
     func configureStreams() {
+        NotificationCenter.default.publisher(for: .CKAccountChanged)
+            .sink { _ in
+                Task { await CKContainer.flashpaper.handleAccountChange() }
+            }
+            .store(in: &cancellables)
+
         Current.cloudKitUserSubject
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
-            .sink { _ in
-                GroupInvitationInbox.shared.resumeAfterSignIn()
-                PeerPush.shared.refresh()
-            }
+            .sink { _ in GroupInvitationInbox.shared.resumeAfterSignIn() }
+            .store(in: &cancellables)
+        PeerPush.shared.refreshOnSignIn(Current.cloudKitUserSubject)
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+            .sink { _ in GroupInvitationInbox.shared.resumeAfterSignIn() }
             .store(in: &cancellables)
 
         Current.inboxURLsSubject
@@ -138,6 +152,7 @@ extension AppDelegate: ViewBootstrappable {
             .sink { status in
                 guard case .offline = status else {
                     GroupInvitationInbox.shared.resumeAfterSignIn()
+                    PeerPush.shared.refresh()
                     return
                 }
                 UNUserNotificationCenter.current().add(UNNotificationRequest.noConnectivity)

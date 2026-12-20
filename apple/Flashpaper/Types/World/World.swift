@@ -1,5 +1,5 @@
 // World.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import AVFoundation
 import CloudKit
@@ -49,6 +49,8 @@ nonisolated enum MediaCapture: Sendable {
 nonisolated enum FileExtension: String, Sendable {
     case mov
     case heic
+    case jpg
+    case png
     case dat
 }
 
@@ -61,6 +63,15 @@ nonisolated enum InboxRequestState: Equatable, Sendable {
 nonisolated struct FriendContact: Hashable, Sendable {
     let recordName: String
     let displayName: String
+}
+
+nonisolated enum CameraGroupSnapshot {
+    // A nil iCloud snapshot during a load keeps the current list. Once a load
+    // finishes without one (offline, signed out), phone groups still appear.
+    static func combining(native: [CKRecord]?, joined: [CKRecord], loading: Bool = true) -> [CKRecord]? {
+        guard let native else { return loading || joined.isEmpty ? nil : joined }
+        return native + joined
+    }
 }
 
 struct World {
@@ -93,6 +104,7 @@ struct World {
 
     let currentLocationSubject = CurrentValueSubject<CLLocation?, Never>(nil)
     let currentAddressSubject = CurrentValueSubject<String?, Never>(nil)
+    let currentLocationSnapshotSubject = CurrentValueSubject<LocationSnapshot?, Never>(nil)
 
     let musicSyncSubject = CurrentValueSubject<Bool, Never>(false)
     let inboxURLsSubject = CurrentValueSubject<InboxRequestState, Never>(.idle)
@@ -110,12 +122,19 @@ struct World {
     let groupPages = GroupPages()
 
     @MainActor var cameraGroupsByPage: AnyPublisher<(groups: [CKRecord]?, account: String?), Never> {
-        groupsByPage.combineLatest(PeerPush.shared.groupChanges.prepend(()))
+        cameraGroupsByPage(memberships: { PeerPush.shared.memberships() })
+    }
+
+    @MainActor func cameraGroupsByPage(memberships: @escaping () -> [PhoneMembership])
+        -> AnyPublisher<(groups: [CKRecord]?, account: String?), Never>
+    {
+        groupsByPage.combineLatest(PeerPush.shared.groupChanges.prepend(()), loadingInitialGroups.removeDuplicates())
             .receive(on: DispatchQueue.main)
-            .map { snapshot, _ in
-                let joined = PeerPush.shared.memberships().filter { !$0.owned && $0.state == .member }
-                let native = snapshot.groups
-                let combined = joined.isEmpty ? native : (native ?? []) + joined.map { $0.displayRecord }
+            .map { snapshot, _, loading in
+                let joined = memberships().filter { !$0.owned && $0.state == .member }
+                let combined = CameraGroupSnapshot.combining(native: snapshot.groups,
+                                                             joined: joined.map { $0.displayRecord },
+                                                             loading: loading)
                 return (groups: combined, account: snapshot.account)
             }
             .eraseToAnyPublisher()
@@ -124,8 +143,10 @@ struct World {
     var groupsByPage: AnyPublisher<(groups: [CKRecord]?, account: String?), Never> {
         cloudKitGroupsSubject.combineLatest(cloudKitUserSubject, groupPages.changes)
             .map { [groupPages] records, user, _ in
-                let account = user?.recordID.recordName
-                return (groups: records.map { groupPages.ordered($0, account: account) }, account: account)
+                let account = user?.stableAccountIdentifier
+                return (groups: records.map {
+                    groupPages.ordered($0, account: account, legacyAccount: user?.recordID.recordName)
+                }, account: account)
             }
             // An unchanged iCloud snapshot should not interrupt a camera gesture or
             // an in-progress reorder. Keep nil (loading) distinct from an empty page.
@@ -137,6 +158,8 @@ struct World {
     }
 
     let cloudKitFriendsSubject = CurrentValueSubject<[FriendContact]?, Never>(nil)
+    /// True while another device holds this account's published identity and this one can't send.
+    let identityConflictSubject = CurrentValueSubject<Bool, Never>(false)
     let cloudKitSelectedGroupSubject = CurrentValueSubject<CKRecord?, Never>(nil)
 }
 

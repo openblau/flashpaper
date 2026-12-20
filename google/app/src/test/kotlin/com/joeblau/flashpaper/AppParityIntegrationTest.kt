@@ -4,6 +4,7 @@ import com.joeblau.flashpaper.core.cloud.CloudPkiRepository
 import com.joeblau.flashpaper.core.cloud.CloudSchema
 import com.joeblau.flashpaper.core.cloud.FlashpaperCloudContainer
 import com.joeblau.flashpaper.core.cloud.InMemoryRemotePkiStoreBackend
+import com.joeblau.flashpaper.core.cloud.InviteLinkParser
 import com.joeblau.flashpaper.core.cloud.MediaStoragePaths
 import com.joeblau.flashpaper.core.crypto.DecryptionException
 import com.joeblau.flashpaper.core.crypto.DeliveryPlan
@@ -133,6 +134,60 @@ class AppParityIntegrationTest {
         assertEquals(32 * 1024, Constants.AVATAR_MAX_BYTES)
         assertEquals("CONFIRM", Constants.CONFIRM_DELETE_GROUP_KEYWORD)
         assertEquals("RESET KEYS", Constants.CONFIRM_RESET_KEYS_KEYWORD)
+    }
+
+    @Test
+    fun defaultGeneratedInviteAndFlashDomainsAreAssociatedAndVerified() {
+        val googleRoot = listOf(File("."), File(".."), File("google"))
+            .firstOrNull { File(it, "cloud/firebase.json").exists() }
+        assertNotNull("Could not locate the Google project from ${File(".").absolutePath}", googleRoot)
+        val root = requireNotNull(googleRoot)
+        val generatedInvite = InviteLinkParser.buildInviteUrl("Default123")
+        assertTrue(generatedInvite.startsWith("https://flashpaper.app/invite/"))
+
+        val association = File(root, "cloud/hosting/public/.well-known/assetlinks.json").readText()
+        assertTrue(association.contains("delegate_permission/common.handle_all_urls"))
+        assertTrue(association.contains(Constants.APP_PACKAGE))
+
+        // DOM-parsed per filter (#89 C0230): a regex could span from one verified filter into the next.
+        fun hasVerifiedFilter(manifest: String, host: String, pathPrefix: String): Boolean =
+            SourceManifests.hasVerifiedFilter(File(root, manifest), host, pathPrefix)
+        val appManifest = "app/src/main/AndroidManifest.xml"
+        assertTrue(hasVerifiedFilter(appManifest, "flashpaper.app", "/invite/"))
+        val messagesManifest = "feature/messages/src/main/AndroidManifest.xml"
+        // #104 C0502 narrows the verified Flash filter to the canonical v1 route
+        // (`https://flashpaper.app/flash/v1/<uuid>`); it must stay auto-verified (#89 C0230).
+        assertTrue(hasVerifiedFilter(messagesManifest, "flashpaper.app", "/flash/v1/"))
+    }
+
+    @Test
+    fun backupRulesExcludeAllAccountSpecificStorage() {
+        val exclusions = listOf(
+            "file:SavedTaps",
+            "file:inbox",
+            "file:outbox",
+            "file:encrypted-outbox",
+            "file:PendingGroupInvites.enc",
+            "file:avatars",
+            "file:group-icons",
+            "file:datastore/flashpaper_cloud_prefs.preferences_pb",
+            "file:datastore/flashpaper_group_sensors.preferences_pb",
+            "sharedpref:com.joeblau.flashpaper.secret_keystore.xml",
+            "sharedpref:flashpaper_spotify_secure_tokens.xml",
+            "sharedpref:peer_push_v1.xml",
+            "sharedpref:paired_phones.xml",
+            "sharedpref:peer_media_receipts.xml",
+        )
+        for (ruleFile in listOf("backup_rules.xml", "data_extraction_rules.xml")) {
+            val content = File("src/main/res/xml/$ruleFile").readText()
+            for (exclusion in exclusions) {
+                val (domain, path) = exclusion.split(':', limit = 2)
+                assertTrue(
+                    "$ruleFile must exclude $domain/$path",
+                    content.contains("<exclude domain=\"$domain\" path=\"$path\""),
+                )
+            }
+        }
     }
 
     // =========================================================================

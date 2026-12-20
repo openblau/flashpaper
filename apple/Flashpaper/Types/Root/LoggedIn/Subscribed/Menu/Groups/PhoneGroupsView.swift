@@ -58,10 +58,10 @@ struct PhoneGroupsView: View {
     @State private var contacts = PeerPush.Contacts()
     @State private var portraits = [PhoneMembership.ID: GroupMemberGrid.Portrait]()
     @State private var rows = [PhoneMembership]()
+    @State private var roster: PhoneRoster?
     @State private var group: CKRecord?
     @State private var awaitingSnapshot = true
     @State private var cloudMembers = [GroupMemberGrid.Portrait]()
-    @State private var otherMembers = [GroupMemberGrid.Portrait]()
     @State private var cloudRevision = 0
     @State private var loadingCloud = false
     @State private var cloudFailed = false
@@ -82,9 +82,7 @@ struct PhoneGroupsView: View {
     private func reload() {
         contacts = push.contacts()
         rows = selection.memberships(in: push.memberships())
-        if case .received = selection {
-            otherMembers = rows.first.flatMap { push.roster(for: $0) }?.people.dropFirst().map(\.portrait) ?? []
-        }
+        roster = rows.first.flatMap { push.roster(for: $0) }
         portraits = Dictionary(uniqueKeysWithValues: rows.map { row in
             let person = push.profile(for: row)?.portrait
             return (row.id, GroupMemberGrid.Portrait(name: push.customLabel(row.peer) ?? person?.name, photo: person?.photo))
@@ -282,13 +280,16 @@ struct PhoneGroupsView: View {
         Section(row.state == .member ? "Members" : "Invitation") {
             LabeledContent { Text("Owner") } label: { phoneLabel(row) }
             if row.state == .member {
-                ForEach(otherMembers.indices, id: \.self) { index in
-                    let person = otherMembers[index]
-                    LabeledContent { Text("Member") } label: {
-                        memberLabel(person.name ?? "Member", photo: person.photo)
+                LabeledContent("You", value: "Member")
+                if let roster {
+                    ForEach(Array(roster.people.enumerated()), id: \.offset) { index, person in
+                        if index > 0 {
+                            LabeledContent { Text("Member") } label: {
+                                memberLabel(person.name ?? "Member", photo: person.portrait.photo)
+                            }
+                        }
                     }
                 }
-                LabeledContent("You", value: "Member")
             } else if row.state == .joining {
                 Text("Waiting for confirmation").foregroundStyle(.secondary)
             }

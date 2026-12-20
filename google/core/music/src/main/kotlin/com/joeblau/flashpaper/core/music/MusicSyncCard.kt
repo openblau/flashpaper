@@ -94,6 +94,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.design.visualizePopupTouches
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.MusicProviderType
@@ -366,6 +367,7 @@ fun MusicSyncCard(
             } else if (!artworkUrl.isNullOrBlank()) {
                 AsyncImage(
                     model = artworkUrl,
+                    imageLoader = rememberMusicArtworkImageLoader(),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = blurModifier,
@@ -446,6 +448,7 @@ fun MusicSyncCard(
                     DropdownMenu(
                         expanded = optionsMenuExpanded,
                         onDismissRequest = { optionsMenuExpanded = false },
+                        modifier = Modifier.visualizePopupTouches(),
                     ) {
                         if (onChooseAudioFile != null) {
                             DropdownMenuItem(
@@ -555,6 +558,7 @@ fun MusicSyncCard(
                     } else if (!artworkUrl.isNullOrBlank()) {
                         AsyncImage(
                             model = artworkUrl,
+                            imageLoader = rememberMusicArtworkImageLoader(),
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),

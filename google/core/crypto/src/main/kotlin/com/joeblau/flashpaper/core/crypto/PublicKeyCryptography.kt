@@ -506,7 +506,19 @@ class PublicKeyCryptography(
 
         fun isValidAgreementPublicKey(bytes: ByteArray): Boolean {
             if (bytes.size != KEY_SIZE_BYTES) return false
-            return runCatching { X25519PublicKeyParameters(bytes) }.isSuccess
+            var secret: ByteArray? = null
+            return try {
+                val agreement = X25519Agreement()
+                agreement.init(X25519PrivateKeyParameters(ByteArray(KEY_SIZE_BYTES) { 1 }))
+                val output = ByteArray(agreement.agreementSize)
+                secret = output
+                agreement.calculateAgreement(X25519PublicKeyParameters(bytes), output, 0)
+                output.any { it != 0.toByte() }
+            } catch (_: RuntimeException) {
+                false
+            } finally {
+                secret?.fill(0)
+            }
         }
 
         fun isValidSigningPublicKey(bytes: ByteArray): Boolean {
@@ -629,6 +641,51 @@ class PublicKeyCryptography(
             } catch (e: InvalidCipherTextException) {
                 output.fill(0)
                 throw DecryptionException.AuthenticationError("ChaCha20-Poly1305 authentication failed.", e)
+            }
+        }
+
+        @Throws(DecryptionException::class, IOException::class)
+        internal fun openSymmetricToFile(
+            combined: ByteArray,
+            symmetricKey: ByteArray,
+            additionalData: ByteArray? = null,
+            destinationFile: File,
+        ) {
+            require(symmetricKey.size == KEY_SIZE_BYTES)
+            if (combined.size < SEALED_BOX_OVERHEAD_BYTES) throw DecryptionException.InvalidCiphertext()
+            val parent = destinationFile.parentFile ?: throw IOException("Target file has no parent directory")
+            if (!parent.isDirectory) throw IOException("Parent directory does not exist: ${parent.path}")
+            val temp = File(parent, ".${destinationFile.name}.${UUID.randomUUID()}.tmp")
+            val nonce = combined.copyOfRange(0, NONCE_SIZE_BYTES)
+            val cipher = ChaCha20Poly1305()
+            cipher.init(false, AEADParameters(KeyParameter(symmetricKey), TAG_SIZE_BYTES * 8, nonce,
+                additionalData?.takeIf { it.isNotEmpty() }))
+            val buffer = ByteArray(128 * 1024 + 32)
+            try {
+                FileOutputStream(temp).use { output ->
+                    var offset = NONCE_SIZE_BYTES
+                    while (offset < combined.size) {
+                        val length = minOf(buffer.size - 32, combined.size - offset)
+                        val written = cipher.processBytes(combined, offset, length, buffer, 0)
+                        if (written > 0) output.write(buffer, 0, written)
+                        offset += length
+                    }
+                    val final = cipher.doFinal(buffer, 0)
+                    if (final > 0) output.write(buffer, 0, final)
+                    output.flush()
+                    try { output.fd.sync() } catch (_: IOException) {}
+                }
+                try {
+                    Files.move(temp.toPath(), destinationFile.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                    Files.move(temp.toPath(), destinationFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+            } catch (error: InvalidCipherTextException) {
+                throw DecryptionException.AuthenticationError("ChaCha20-Poly1305 authentication failed.", error)
+            } finally {
+                buffer.fill(0)
+                temp.delete()
             }
         }
 

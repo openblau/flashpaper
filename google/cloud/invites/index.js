@@ -1,8 +1,40 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { onRequest } from "firebase-functions/v2/https";
+import { defineString, expr, projectID } from "firebase-functions/params";
 
 const template = readFileSync(new URL("index.html", import.meta.url), "utf8");
-const base = "https://flashpaper-app.web.app/join/";
+// The page's script, icon, fonts and artwork ship inside this function, next to the template,
+// and are served under /join/assets/<fingerprint>/. Hosting keeps only one release, so serving
+// them from there could pair a page with another release's files. Here every fingerprint that
+// resolves names exactly the bytes deployed with this template.
+const art = new URL("art/", import.meta.url);
+const manifest = JSON.parse(readFileSync(new URL("assets.json", art), "utf8"));
+const types = { js: "text/javascript; charset=utf-8", png: "image/png", jpg: "image/jpeg",
+  woff2: "font/woff2", txt: "text/plain; charset=utf-8" };
+const pageAssets = new Map(manifest.files.map(name =>
+  [name, { body: readFileSync(new URL(name.replace(/^art\//, ""), art)), type: types[name.split(".").pop()] }]));
+const digest = createHash("sha256");
+for (const [name, { body, type }] of pageAssets) {
+  if (!type) throw new Error("Unexpected invitation asset " + name);
+  digest.update(name + "\0").update(body).update("\0");
+}
+const assets = digest.digest("hex").slice(0, 16);
+if (assets !== manifest.version || !pageAssets.has("open.js")) {
+  throw new Error("Invitation assets do not match their fingerprint");
+}
+const ASSET_PATH = /^\/join\/assets\/([^/]+)\/(.+)$/;
+const environment = defineString("FLASHPAPER_ENVIRONMENT", { default: "prod" });
+const configuredBase = defineString("INVITE_BASE_URL", { default: "" });
+
+function baseURL() {
+  const base = new URL(configuredBase.value().trim() ||
+    `https://${projectID.value() || "flashpaper-app"}.web.app/join/`);
+  base.search = "";
+  base.hash = "";
+  if (!base.pathname.endsWith("/")) base.pathname += "/";
+  return base.href;
+}
 
 function label(params, key) {
   const value = (params.get(key) ?? "").replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, "").trim();
@@ -23,13 +55,13 @@ function previewQuery(group, admin) {
   return params.size ? "?" + params.toString().replaceAll("+", "%20") : "";
 }
 
-function page(group, admin) {
+function page(group, admin, base) {
   const query = previewQuery(group, admin);
   const title = "Join " + (group || "a group") + " on Flashpaper";
   const byline = admin ? "Invited by " + admin + ". " : "";
   const file = "card.jpg" + query;
   const fields = {
-    group, admin, title,
+    group, admin, title, assets,
     description: byline + "Open the invitation on your phone to review the group before joining.",
     alt: (title + ". " + byline).trim(),
     url: query ? base + "invite" + query : base,
@@ -39,11 +71,12 @@ function page(group, admin) {
   return template.replace(/{{(\w+)}}/g, (_, field) => escapeHTML(fields[field]));
 }
 
-export const invitePreview = onRequest({
-  region: "us-central1", invoker: "public", maxInstances: 3, concurrency: 4,
-  memory: "512MiB", timeoutSeconds: 15,
-  serviceAccount: "flashpaper-prod-invites@flashpaper-app.iam.gserviceaccount.com",
-}, async (req, res) => {
+async function renderCard(group, admin) {
+  const { render } = await import("./render.js");
+  return render(group, admin);
+}
+
+export async function handleInvitePreview(req, res, render = renderCard) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.set("Allow", "GET, HEAD").sendStatus(405);
     return;
@@ -52,22 +85,44 @@ export const invitePreview = onRequest({
     res.sendStatus(414);
     return;
   }
-  const { pathname, searchParams } = new URL(req.originalUrl, base);
+  const base = baseURL();
+  const { pathname, search, searchParams } = new URL(req.originalUrl, base);
   const group = label(searchParams, "group");
   const admin = label(searchParams, "admin");
   res.set("X-Content-Type-Options", "nosniff");
-  if (pathname === "/join/card.jpg") {
-    // Retire the old preview URLs without breaking cards already shared in messages.
-    if (searchParams.has("v")) {
-      res.redirect(301, "/join/card.jpg" + previewQuery(group, admin));
+  const assetPath = pathname.match(ASSET_PATH);
+  if (assetPath) {
+    const asset = assetPath[1] === assets ? pageAssets.get(assetPath[2]) : undefined;
+    if (!asset) {
+      // A page from another release. Fail without caching rather than pair it with these files.
+      res.set("Cache-Control", "no-store").sendStatus(404);
       return;
     }
-    const { render } = await import("./render.js");
+    res.set("Cache-Control", "public, max-age=31536000, immutable").set("Content-Type", asset.type);
+    if (req.method === "HEAD") res.status(200).end();
+    else res.send(asset.body);
+  } else if (pathname === "/join/card.jpg") {
+    const query = previewQuery(group, admin);
+    if (search !== query) {
+      res.redirect(301, "/join/card.jpg" + query);
+      return;
+    }
+    res.set("Cache-Control", "public, max-age=3600, s-maxage=86400").type("jpg");
+    if (req.method === "HEAD") {
+      res.status(200).end();
+      return;
+    }
     const jpeg = await render(group || "A GROUP", admin);
-    res.set("Cache-Control", "public, max-age=3600, s-maxage=86400").type("jpg").send(jpeg);
+    res.send(jpeg);
   } else if (["/join", "/join/", "/join/invite"].includes(pathname)) {
-    res.set("Cache-Control", "public, max-age=60, s-maxage=300").type("html").send(page(group, admin));
+    res.set("Cache-Control", "public, max-age=60, s-maxage=300").type("html").send(page(group, admin, base));
   } else {
     res.sendStatus(404);
   }
-});
+}
+
+export const invitePreview = onRequest({
+  region: "us-central1", invoker: "public", maxInstances: 3, concurrency: 4,
+  memory: "512MiB", timeoutSeconds: 15,
+  serviceAccount: expr`flashpaper-${environment}-invites@${projectID}.iam.gserviceaccount.com`,
+}, handleInvitePreview);

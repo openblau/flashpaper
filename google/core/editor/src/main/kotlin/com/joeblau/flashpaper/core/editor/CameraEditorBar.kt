@@ -25,7 +25,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Draw
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.Icon
@@ -42,10 +41,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -72,7 +71,7 @@ private val EditorBarSegmentShape = RoundedCornerShape(19.dp)
  *
  * - Displays tools left-to-right in canonical order: Draw, Music, Text.
  * - Keeps segmented tool icons permanently white regardless of selection state.
- * - Tap the selected Draw tab for brush options and undo controls.
+ * - Tapping the selected tool does nothing, like a `UISegmentedControl`.
  * - Prominent capsule "Done" button returns to capture mode (`CameraEditorTool.NONE`).
  */
 @Composable
@@ -82,8 +81,6 @@ fun CameraEditorBar(
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
     musicLabel: String = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
-    onToggleBrushOptions: () -> Unit,
-    brushOptionsVisible: Boolean,
     haptics: HapticsEngine? = null,
 ) {
     if (activeTool == CameraEditorTool.NONE) return
@@ -117,7 +114,6 @@ fun CameraEditorBar(
             ) {
                 tools.forEach { spec ->
                     val isSelected = spec.tool == activeTool
-                    val showOptions = isSelected && spec.tool == CameraEditorTool.DRAW
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -130,16 +126,8 @@ fun CameraEditorBar(
                                 contentDescription = spec.label
                                 selected = isSelected
                             }
-                            .clickable(
-                                role = Role.Tab,
-                                onClickLabel = if (showOptions) {
-                                    if (brushOptionsVisible) "Hide brush options" else "Show brush options"
-                                } else null,
-                            ) {
-                                if (showOptions) {
-                                    haptics?.play(HapticCue.SELECTION)
-                                    onToggleBrushOptions()
-                                } else if (!isSelected) {
+                            .clickable(role = Role.Tab) {
+                                if (!isSelected) {
                                     haptics?.play(HapticCue.SELECTION)
                                     onSelectTool(spec.tool)
                                 }
@@ -152,15 +140,6 @@ fun CameraEditorBar(
                             tint = Color.White,
                             modifier = Modifier.size(20.dp),
                         )
-                        if (showOptions) {
-                            Icon(
-                                imageVector = Icons.Rounded.ExpandMore,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 6.dp)
-                                    .size(16.dp).rotate(if (brushOptionsVisible) 180f else 0f),
-                            )
-                        }
                     }
                 }
             }
@@ -203,9 +182,11 @@ fun CameraEditorBar(
  * Unified single-host docked editor container matching Apple's `CameraViewController` +
  * `CameraOverlayView` keyboard-height panel switching engine:
  *
- * - Measures the user's real IME height when Text editing is open and reuses that exact height
- *   for Draw and Music panels (falling back to Apple's `347dp`/`328dp` 50%-capped formula if Draw
- *   or Music is opened directly before the IME appears).
+ * - Measures a docked IME's usable bounds when Text editing is open and reuses that height for
+ *   Draw and Music panels while the viewport is unchanged (falling back to Apple's `347dp`/`328dp`
+ *   50%-capped formula if Draw or Music is opened directly before the IME appears).
+ * - Sends drawing toolbar actions through [onDrawingAction] as `(DrawingState) -> DrawingState`
+ *   transforms. Hosts must apply them to their CURRENT drawing inside one state update.
  * - Invokes [onLeaveMusicPanel] before leaving [CameraEditorTool.MUSIC] so any active song preview
  *   pauses cleanly.
  * - Keeps [CameraEditorBar] anchored `10dp` above the active IME or docked input panel with zero
@@ -216,7 +197,7 @@ fun CameraEditorDock(
     editState: CameraEditState,
     onSelectTool: (CameraEditorTool) -> Unit,
     onDone: () -> Unit,
-    onDrawingStateChange: (DrawingState) -> Unit,
+    onDrawingAction: (transform: (DrawingState) -> DrawingState) -> Unit,
     musicPanelContent: @Composable (panelHeightDp: Float) -> Unit,
     modifier: Modifier = Modifier,
     musicLabel: String = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
@@ -229,8 +210,8 @@ fun CameraEditorDock(
 
     var measuredImeHeightDp by remember { mutableStateOf<Float?>(null) }
     var measuredImeWidthDp by remember { mutableStateOf<Float?>(null) }
+    var measuredImeViewportHeightDp by remember { mutableStateOf<Float?>(null) }
     var previousTool by remember { mutableStateOf(editState.activeTool) }
-    var brushOptionsVisible by remember(editState.activeTool) { mutableStateOf(false) }
 
     LaunchedEffect(editState.activeTool) {
         if (previousTool == CameraEditorTool.MUSIC && editState.activeTool != CameraEditorTool.MUSIC) {
@@ -245,28 +226,20 @@ fun CameraEditorDock(
     if (!editState.isEditing) return
 
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val imeInsets = WindowInsets.ime
     val navBarInsets = WindowInsets.navigationBars
 
-    val latestDrawing by rememberUpdatedState(editState.drawing)
-    val latestOnDrawingStateChange by rememberUpdatedState(onDrawingStateChange)
-    val onSelectBrushTool = remember {
-        { tool: InkBrushTool -> latestOnDrawingStateChange(latestDrawing.selectTool(tool)) }
-    }
+    // Toolbar actions are dispatched as transforms the host applies inside its own state update,
+    // never as a whole DrawingState computed from the last composed snapshot. Two actions before
+    // the next recomposition (a color and a width tap, or a pick racing a stroke commit) then
+    // compose instead of the second overwriting the first.
+    val latestOnDrawingAction by rememberUpdatedState(onDrawingAction)
     val onSelectBrushColor = remember {
-        { argb: Long -> latestOnDrawingStateChange(latestDrawing.selectColor(argb)) }
+        { argb: Long -> latestOnDrawingAction { it.selectColor(argb) } }
     }
     val onSelectBrushWidth = remember {
-        { width: Float -> latestOnDrawingStateChange(latestDrawing.selectWidth(width)) }
-    }
-    val onUndoDrawing = remember {
-        { latestOnDrawingStateChange(latestDrawing.undo()) }
-    }
-    val onRedoDrawing = remember {
-        { latestOnDrawingStateChange(latestDrawing.redo()) }
-    }
-    val onClearDrawing = remember {
-        { latestOnDrawingStateChange(latestDrawing.clear()) }
+        { width: Float -> latestOnDrawingAction { it.selectWidth(width) } }
     }
 
     BoxWithConstraints(
@@ -278,26 +251,36 @@ fun CameraEditorDock(
 
         // Observe settled IME height via snapshotFlow off composition so keyboard animations
         // never recompose CameraEditorDock per frame.
-        LaunchedEffect(editState.activeTool, viewportWidthDp, density) {
+        LaunchedEffect(editState.activeTool, viewportWidthDp, viewportHeightDp, density, layoutDirection) {
             if (editState.activeTool != CameraEditorTool.TEXT) return@LaunchedEffect
             snapshotFlow {
                 with(density) {
-                    imeInsets.getBottom(this).toDp().value to
-                        navBarInsets.getBottom(this).toDp().value
+                    val imeLeftDp = imeInsets.getLeft(this, layoutDirection).toDp().value
+                    val imeRightDp = imeInsets.getRight(this, layoutDirection).toDp().value
+                    Triple(
+                        CameraEditorPanelMetrics.usableKeyboardWidthDp(
+                            viewportWidthDp = viewportWidthDp,
+                            imeLeftDp = imeLeftDp,
+                            imeRightDp = imeRightDp,
+                        ),
+                        imeInsets.getBottom(this).toDp().value,
+                        navBarInsets.getBottom(this).toDp().value,
+                    )
                 }
             }
                 .distinctUntilChanged()
-                .collectLatest { (imeDp, navDp) ->
-                    if (CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
+                .collectLatest { (imeWidthDp, imeHeightDp, navDp) ->
+                    if (imeWidthDp != null && CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
                             viewportWidthDp = viewportWidthDp,
-                            imeWidthDp = viewportWidthDp,
-                            imeHeightDp = imeDp,
+                            imeWidthDp = imeWidthDp,
+                            imeHeightDp = imeHeightDp,
                             bottomInsetDp = navDp,
                         )
                     ) {
                         delay(80L)
-                        measuredImeHeightDp = imeDp
-                        measuredImeWidthDp = viewportWidthDp
+                        measuredImeHeightDp = imeHeightDp
+                        measuredImeWidthDp = imeWidthDp
+                        measuredImeViewportHeightDp = viewportHeightDp
                     }
                 }
         }
@@ -307,6 +290,7 @@ fun CameraEditorDock(
             viewportHeightDp = viewportHeightDp,
             measuredImeHeightDp = measuredImeHeightDp,
             measuredImeWidthDp = measuredImeWidthDp,
+            measuredImeViewportHeightDp = measuredImeViewportHeightDp,
         )
 
         Column(
@@ -318,8 +302,6 @@ fun CameraEditorDock(
                 onSelectTool = onSelectTool,
                 onDone = onDone,
                 musicLabel = musicLabel,
-                onToggleBrushOptions = { brushOptionsVisible = !brushOptionsVisible },
-                brushOptionsVisible = brushOptionsVisible,
                 haptics = haptics,
             )
 
@@ -329,14 +311,9 @@ fun CameraEditorDock(
                 CameraEditorTool.DRAW -> {
                     DrawingToolsPanel(
                         state = editState.drawing,
-                        showBrushOptions = brushOptionsVisible,
                         panelHeightDp = resolvedPanelHeightDp,
-                        onSelectTool = onSelectBrushTool,
                         onSelectColor = onSelectBrushColor,
                         onSelectWidth = onSelectBrushWidth,
-                        onUndo = onUndoDrawing,
-                        onRedo = onRedoDrawing,
-                        onClear = onClearDrawing,
                         haptics = haptics,
                         swatches = swatches,
                     )

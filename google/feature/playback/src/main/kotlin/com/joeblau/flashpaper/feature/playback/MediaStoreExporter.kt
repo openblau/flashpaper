@@ -62,7 +62,7 @@ interface PlaybackMediaExporter {
  * Scoped-storage Android `MediaStore` exporter mirroring `PhotoLibraryAsset.swift` and
  * `PlaybackViewController.saveToPhotos`:
  * - Writes photos into `Pictures/Flashpaper` using `IS_PENDING = 1 -> 0` and ALWAYS runs
- *   [FlashpaperMetadataCodec.stripLegacyPhotoMusic] losslessly before saving (no pixel recompression).
+ *   [FlashpaperMetadataCodec.stripPhotoMetadataForExport] losslessly before saving (no pixel recompression).
  * - Writes videos into `Movies/Flashpaper` using `IS_PENDING = 1 -> 0` from a temporary hard-link
  *   snapshot (falling back to a temp copy across filesystems) so swiping away and deleting the
  *   ephemeral inbox file mid-export never truncates or aborts the save.
@@ -102,8 +102,7 @@ class MediaStoreExporter(
         if (rawBytes.isEmpty()) {
             return ExportResult.Failure("Photo file was empty.")
         }
-        // Exact Apple parity: strip legacy photo music keys losslessly without recompressing pixels.
-        val cleanedBytes = FlashpaperMetadataCodec.stripLegacyPhotoMusic(rawBytes)
+        val cleanedBytes = FlashpaperMetadataCodec.stripPhotoMetadataForExport(rawBytes)
 
         val resolver = appContext.contentResolver
         val collection: Uri = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -127,7 +126,10 @@ class MediaStoreExporter(
             val completeValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
-            resolver.update(itemUri, completeValues, null, null)
+            val publishedRows = resolver.update(itemUri, completeValues, null, null)
+            if (!isPublicationConfirmed(publishedRows)) {
+                throw IOException("MediaStore did not confirm photo publication.")
+            }
             ExportResult.Success(itemUri.toString())
         } catch (t: Throwable) {
             runCatching { resolver.delete(itemUri, null, null) }
@@ -176,7 +178,10 @@ class MediaStoreExporter(
                 val completeValues = ContentValues().apply {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
-                resolver.update(itemUri, completeValues, null, null)
+                val publishedRows = resolver.update(itemUri, completeValues, null, null)
+                if (!isPublicationConfirmed(publishedRows)) {
+                    throw IOException("MediaStore did not confirm video publication.")
+                }
                 ExportResult.Success(itemUri.toString())
             } catch (t: Throwable) {
                 runCatching { resolver.delete(itemUri, null, null) }
@@ -198,19 +203,15 @@ class MediaStoreExporter(
     private fun createSafeTempSnapshot(source: File, extension: String): File {
         val tempDir = File(appContext.cacheDir, "export_snapshots").apply { mkdirs() }
         val target = File(tempDir, "${UUID.randomUUID()}.$extension")
-        return try {
-            Files.createLink(target.toPath(), source.toPath())
-            target
-        } catch (_: Throwable) {
-            source.copyTo(target, overwrite = true)
-            target
-        }
+        return materializeMovieExportSnapshot(source, target)
     }
 
     companion object {
         const val PHOTO_RELATIVE_PATH: String = "Pictures/Flashpaper"
         const val VIDEO_RELATIVE_PATH: String = "Movies/Flashpaper"
         private const val STREAM_BUFFER_BYTES: Int = 64 * 1024
+
+        internal fun isPublicationConfirmed(updatedRows: Int): Boolean = updatedRows == 1
 
         /**
          * Pure scoped-storage spec builder used by [MediaStoreExporter] and JVM unit tests.
@@ -259,5 +260,24 @@ class MediaStoreExporter(
             }
             return formatter.format(Date(epochMs))
         }
+    }
+}
+
+internal fun materializeMovieExportSnapshot(
+    source: File,
+    target: File,
+    link: (File, File) -> Unit = { src, dst -> Files.createLink(dst.toPath(), src.toPath()).let { } },
+    copy: (File, File) -> Unit = { src, dst -> src.copyTo(dst, overwrite = true).let { } },
+): File {
+    try {
+        try {
+            link(source, target)
+        } catch (_: Throwable) {
+            copy(source, target)
+        }
+        return target
+    } catch (error: Throwable) {
+        runCatching { target.delete() }
+        throw error
     }
 }

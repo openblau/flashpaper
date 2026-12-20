@@ -8,7 +8,8 @@
     "node": "22"
   },
   "scripts": {
-    "build": "node ../hosting/prepare-invite.mjs --server",
+    "build": "node ../hosting/prepare-invite.mjs",
+    "deploy": "node ../hosting/deploy-invites.mjs",
     "test": "npm run build && node --test test/*.test.mjs"
   },
   "dependencies": {

@@ -3,6 +3,7 @@
 
 import AVFoundation
 import CloudKit
+import Combine
 import Contacts
 import ContactsUI
 import CoreHaptics
@@ -14,11 +15,16 @@ import ImageIO
 import MapKit
 import MediaPlayer
 import Metal
+import NearbyConnections
 import PencilKit
 import Synchronization
 import Testing
 import UIKit
 @testable import Flashpaper
+
+private final class RejectingInvitationPresenter: UIViewController {
+    override func present(_: UIViewController, animated _: Bool, completion _: (() -> Void)? = nil) {}
+}
 
 @Suite("Inviting to Flashpaper", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 @MainActor
@@ -31,11 +37,90 @@ struct GroupInvitationTests {
         let owner = Curve25519.KeyAgreement.PrivateKey()
         let offer = GroupSignal(action: .invite, group: UUID(), generation: now, title: "CONTENT", sentAt: now / 1000)
         let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: offer)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let credentials = PeerCredentialStore(directory: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
         let incoming = try #require(URL(string: PhoneGroupLink.app + link.bytes.pushBase64))
-        #expect(SceneDelegate.queuePhoneLink([incoming], defaults: defaults))
-        #expect(!SceneDelegate.queuePhoneLink([URL(string: "com.joeblau.flashpaper.spotify://callback")!], defaults: defaults))
-        let queued = try #require(UserDefaults(suiteName: suite)?.string(forKey: SceneDelegate.pendingLink))
+        #expect(SceneDelegate.queuePhoneLink([incoming], defaults: defaults, credentials: credentials))
+        #expect(!SceneDelegate.queuePhoneLink([URL(string: "com.joeblau.flashpaper.spotify://callback")!], defaults: defaults, credentials: credentials))
+        let stored = try #require(credentials.read(SceneDelegate.pendingLink))
+        let queued = try #require(stored.first)
         #expect(try PhoneGroupLink(queued, now: now + 60_000).url == link.url)
+        #expect(SceneDelegate.scopedPhoneLink(stored, account: "account-a") == [queued, "account-a"])
+        #expect(SceneDelegate.scopedPhoneLink([queued, "account-a"], account: "account-b") == nil)
+        #expect(defaults.stringArray(forKey: SceneDelegate.pendingLink) == nil)
+        #expect(defaults.object(forKey: SceneDelegate.pendingLink) as? Bool == true)
+    }
+
+    @Test("A queued phone invitation survives a profile alias update")
+    func phoneLinkSurvivesAliasUpdate() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let credentials = PeerCredentialStore(directory: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let creator = CKRecord.ID(recordName: "_stable-\(UUID().uuidString)")
+        func alias(_ recordName: String) -> CKRecord {
+            let record = CKRecord(recordType: .userAlias, recordID: .init(recordName: recordName))
+            record[UserAliasKey.creator] = CKRecord.Reference(recordID: creator, action: .none)
+            return record
+        }
+        let original = alias("legacy-alias-\(UUID().uuidString)")
+        let updated = alias("flashpaper-user-\(creator.recordName)")
+        let previousProfile = Current.cloudKitUserSubject.value
+        defer { Current.cloudKitUserSubject.send(previousProfile) }
+        Current.cloudKitUserSubject.send(original)
+        let incoming = try #require(URL(string: PhoneGroupLink.app + "fixture"))
+        #expect(SceneDelegate.queuePhoneLink([incoming], defaults: defaults, credentials: credentials))
+        let stored = try #require(credentials.read(SceneDelegate.pendingLink))
+        #expect(stored.last == creator.recordName)
+        #expect(SceneDelegate.scopedPhoneLink(stored, for: updated) == [incoming.absoluteString, creator.recordName])
+        // Links queued before stable scoping still belong to the current alias.
+        #expect(SceneDelegate.scopedPhoneLink([incoming.absoluteString, original.recordID.recordName], for: original) != nil)
+        let other = CKRecord(recordType: .userAlias, recordID: .init(recordName: "other-alias"))
+        #expect(SceneDelegate.scopedPhoneLink(stored, for: other) == nil)
+    }
+
+    @Test("A rejected phone invitation presentation clears its in-flight state for retry")
+    func rejectedPhoneLinkPresentation() async throws {
+        let defaults = UserDefaults.standard
+        let credentials = PeerCredentialStore.shared
+        let previousLink = defaults.object(forKey: SceneDelegate.pendingLink)
+        let previousStored = credentials.read(SceneDelegate.pendingLink)
+        let previousProfile = Current.cloudKitUserSubject.value
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        defer {
+            if let previousLink { defaults.set(previousLink, forKey: SceneDelegate.pendingLink) }
+            else { defaults.removeObject(forKey: SceneDelegate.pendingLink) }
+            if let previousStored { try? credentials.write(previousStored, for: SceneDelegate.pendingLink) }
+            else { credentials.remove(SceneDelegate.pendingLink) }
+            Current.cloudKitUserSubject.send(previousProfile)
+            Current.cloudKitGroupsSubject.send(previousGroups)
+        }
+        let profile = CKRecord(recordType: .userAlias)
+        // Pending links are account-scoped and live in the protected credential store (#82).
+        try credentials.write(["synthetic-invite", profile.recordID.recordName], for: SceneDelegate.pendingLink)
+        defaults.set(true, forKey: SceneDelegate.pendingLink)
+        Current.cloudKitUserSubject.send(profile)
+        Current.cloudKitGroupsSubject.send([])
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let presenter = RejectingInvitationPresenter()
+        window.rootViewController = presenter
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        let delegate = SceneDelegate()
+        delegate.window = window
+        delegate.showPhoneLink()
+        #expect(delegate.presentingLink)
+        for _ in 0 ..< 20 where delegate.presentingLink {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!delegate.presentingLink)
+        #expect(credentials.read(SceneDelegate.pendingLink) == ["synthetic-invite", profile.recordID.recordName])
     }
 
     @Test func phoneLinkUsesTheSameWireFormatAsAndroid() throws {
@@ -47,9 +132,9 @@ struct GroupInvitationTests {
         let androidBoxV1 = "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlTHVSOlRBpXUbu9YnTrWR_nyIojkUPBDCUJCqS1-GVmpmceMq3ErJJ800NJJ0ZkFKcaL-liRPoSwR_MKJu-t6sIJ98-bg3Zo8P0NUkPf8mG5rA"
         // Hardened 215-char v2 ephemeral + HMAC possession-proof box (hides joiner's static pubkey).
         let v2Box = "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8BAgMEBQYHCAkKCwyfUhQHTv8lsrv7JFuIJNd7mqVZZu6qOd0piDm26uZ6dyzAmw94oJTr0CAjbY9eEwUiNcgkZcS2H6dH6eb0Le5NQEvMniZfBuY4C8UnywZwa_7c3mLQvCpbEgI5nA-Hm3Pt3yFCDfYS4prGBkHcRZRzDEHBGzQ"
-        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0..<32))
-        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
-        let c = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(64..<96))
+        let a = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(0 ..< 32))
+        let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32 ..< 64))
+        let c = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(64 ..< 96))
         let fixture = try PhoneGroupLink(owner: a.publicKey.rawRepresentation, offer: example.offer)
         #expect(try fixture.claimant(androidBoxV1, key: a, now: now) == b.publicKey.rawRepresentation)
         #expect(try fixture.claimant(v2Box, key: a, now: now) == b.publicKey.rawRepresentation)
@@ -99,12 +184,48 @@ struct GroupInvitationTests {
         #expect(confirmed.entry.state == .member && confirmed.entry.viaLink == true)
     }
 
+    @Test func handoffAcknowledgesBeforeRevocationAndStopsAfterFailure() async throws {
+        enum SyntheticFailure: Error { case step }
+        var events = [String]()
+        try await PeerHandoff.run(
+            registerRoute: { events.append("register") },
+            sendAcknowledgement: { events.append("acknowledge") },
+            revokeOldRoute: { events.append("revoke") }
+        )
+        #expect(events == ["register", "acknowledge", "revoke"])
+
+        for failedStep in 1...2 {
+            events.removeAll()
+            var failed = false
+            do {
+                try await PeerHandoff.run(
+                    registerRoute: {
+                        events.append("register")
+                        if failedStep == 1 { throw SyntheticFailure.step }
+                    },
+                    sendAcknowledgement: {
+                        events.append("acknowledge")
+                        if failedStep == 2 { throw SyntheticFailure.step }
+                    },
+                    revokeOldRoute: { events.append("revoke") }
+                )
+            } catch {
+                failed = true
+            }
+            #expect(failed)
+            #expect(events == (failedStep == 1 ? ["register"] : ["register", "acknowledge"]))
+        }
+    }
+
     @Test("Each phone link admits one new member independently, even when issued together")
     func independentPhoneLinks() throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let push = PeerPush(defaults: defaults)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let credentials = PeerCredentialStore(directory: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let push = PeerPush(defaults: defaults, credentials: credentials)
         let owner = Curve25519.KeyAgreement.PrivateKey()
         let first = Curve25519.KeyAgreement.PrivateKey()
         let second = Curve25519.KeyAgreement.PrivateKey()
@@ -115,7 +236,7 @@ struct GroupInvitationTests {
         func issue(_ time: Int64) throws -> PhoneGroupLink {
             let offer = GroupSignal(action: .invite, group: group, generation: time, title: "Weekend", sentAt: time / 1000)
             let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: offer)
-            push.saveLink(link, credential: offer.id.uuidString, now: time)
+            try push.saveLink(link, credential: offer.id.uuidString, now: time)
             return link
         }
         func joined(_ link: PhoneGroupLink, _ box: String, at time: Int64) -> Bool {
@@ -129,13 +250,17 @@ struct GroupInvitationTests {
         let a = try issue(now)
         let b = try issue(now)
         #expect(a.url != b.url)
+        let credentialSlot = "peer.invite." + owner.publicKey.rawRepresentation.pushBase64 + "." + a.route
+        #expect(credentials.read(credentialSlot) == [a.url.absoluteString, a.offer.id.uuidString])
+        #expect(defaults.stringArray(forKey: credentialSlot) == nil)
+        #expect(defaults.object(forKey: credentialSlot) as? Bool == true)
         let firstBox = try a.request(using: first)
         let secondBox = try b.request(using: second)
         #expect(!joined(a, secondBox, at: now))
         _ = push.acceptLink(route: a.route, box: firstBox, key: owner, groups: nil, now: now)
         _ = push.acceptLink(route: b.route, box: secondBox, key: owner, groups: nil, now: now)
         #expect(push.rows(owner).isEmpty)
-        let pending = PeerPush(defaults: defaults).pendingLinkRequests(for: owner.publicKey.rawRepresentation)
+        let pending = PeerPush(defaults: defaults, credentials: credentials).pendingLinkRequests(for: owner.publicKey.rawRepresentation)
         #expect(pending == [a.route: firstBox, b.route: secondBox])
         #expect(try joined(b, #require(pending[b.route]), at: now))
         #expect(push.pendingLinkRequests(for: owner.publicKey.rawRepresentation) == [a.route: firstBox])
@@ -143,7 +268,7 @@ struct GroupInvitationTests {
         #expect(try !joined(b, b.request(using: third), at: now))
         #expect(try !joined(a, a.request(using: second), at: now))
         let c = try issue(now + 1)
-        #expect(joined(a, firstBox, at: now + 60_000))
+        #expect(joined(a, firstBox, at: now + 60000))
         #expect(push.pendingLinkRequests(for: owner.publicKey.rawRepresentation).isEmpty)
         #expect(try joined(c, c.request(using: third), at: now + 120_000))
         #expect(Set(push.rows(owner).map(\.peer)) == Set([first, second, third].map { $0.publicKey.rawRepresentation }))
@@ -194,11 +319,10 @@ struct GroupInvitationTests {
         let androidButton = try #require(editor.view.descendant(UIButton.self, label: "Invite Android"))
         #expect(iCloudRequests.isEmpty && crossRequests.isEmpty && iCloudButton.isEnabled && androidButton.isEnabled)
         #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
-
         iCloudButton.sendActions(for: .touchUpInside)
         #expect(!iCloudButton.isEnabled && !androidButton.isEnabled)
         let deadline1 = ContinuousClock.now + .seconds(5)
-        while editor.presentedViewController == nil && ContinuousClock.now < deadline1 {
+        while editor.presentedViewController == nil, ContinuousClock.now < deadline1 {
             try await Task.sleep(for: .milliseconds(20))
         }
         let iCloudSheet = try #require(editor.presentedViewController as? UIAlertController)
@@ -234,6 +358,102 @@ struct GroupInvitationTests {
         }
     }
 
+    @Test("Deferred weather sources and flush results do not present once the menu is hidden or covered")
+    func deferredMenuPresentations() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let menu = MenuViewController()
+        window.rootViewController = UINavigationController(rootViewController: menu)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        func dismissPresented() async throws {
+            menu.presentedViewController?.dismiss(animated: false)
+            try await waitFor { menu.presentedViewController == nil }
+        }
+        var weather: CheckedContinuation<URL?, Never>?
+        menu.weatherSourcesURL = { await withCheckedContinuation { weather = $0 } }
+        var flush: CheckedContinuation<MessageFlushReport, Error>?
+        menu.flushServerMessages = { _ in try await withCheckedThrowingContinuation { flush = $0 } }
+        let report = MessageFlushReport(scannedCount: 0, matchedCount: 0, deletedCount: 0, failedCount: 0)
+
+        // A visible menu presents the result.
+        menu.showWeatherSources()
+        try await waitFor { weather != nil }
+        weather?.resume(returning: nil)
+        weather = nil
+        try await waitFor { menu.presentedViewController is UIAlertController }
+        #expect(menu.presentedViewController is UIAlertController)
+        try await dismissPresented()
+
+        // The menu's window was hidden while the request ran.
+        menu.showWeatherSources()
+        try await waitFor { weather != nil }
+        window.isHidden = true
+        weather?.resume(returning: nil)
+        weather = nil
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(menu.presentedViewController == nil)
+        window.isHidden = false
+
+        menu.performServerMessageFlush(olderThan: .oneWeek)
+        try await waitFor { flush != nil }
+        window.isHidden = true
+        flush?.resume(returning: report)
+        flush = nil
+        try await waitFor { !menu.isFlushingMessages }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(menu.presentedViewController == nil)
+        window.isHidden = false
+
+        // Another sheet covered the menu while the flush ran.
+        menu.performServerMessageFlush(olderThan: .oneWeek)
+        try await waitFor { flush != nil }
+        let sheet = UIViewController()
+        menu.present(sheet, animated: false)
+        try await waitFor { menu.presentedViewController === sheet }
+        flush?.resume(throwing: CKError(.networkFailure))
+        flush = nil
+        try await waitFor { !menu.isFlushingMessages }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(menu.presentedViewController === sheet)
+        try await dismissPresented()
+    }
+
+    @Test("Menu rows render the action their section declares after the sections are reordered")
+    func menuRowsFollowDefinitions() {
+        let menu = MenuViewController()
+        menu.menuSections = MenuViewController.sections.reversed().map {
+            SectionItem(header: $0.header, footer: $0.footer, menuItems: $0.menuItems.reversed())
+        }
+        menu.loadViewIfNeeded()
+        for (section, definition) in menu.menuSections.enumerated() {
+            for (row, item) in definition.menuItems.enumerated() {
+                let path = IndexPath(row: row, section: section)
+                #expect(menu.menuIndexPath(for: item.action) == path)
+                let cell = menu.tableView(menu.tableView, cellForRowAt: path)
+                switch item.action {
+                case .profile:
+                    #expect(cell is AvatarNameTableViewCell)
+                case .autoSave, .visualizer:
+                    #expect(cell is ToggleTableViewCell && cell.textLabel?.text == item.titleText)
+                case .music:
+                    #expect((cell.contentConfiguration as? UIListContentConfiguration)?.text == item.titleText)
+                case .clearPendingMedia:
+                    #expect(["Reset App Badge", item.titleText].contains(cell.textLabel?.text))
+                default:
+                    #expect(cell is MenuCellTableViewCell && cell.textLabel?.text == item.titleText, "\(item.action)")
+                }
+            }
+        }
+    }
+
     @Test("A late share response cannot present over another screen or a closed menu")
     func sharePresentation() async throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -253,14 +473,14 @@ struct GroupInvitationTests {
         sheet.modalPresentationStyle = .pageSheet
         menu.present(sheet, animated: false)
         let presentDeadline = ContinuousClock.now + .seconds(5)
-        while menu.presentedViewController !== sheet && ContinuousClock.now < presentDeadline {
+        while menu.presentedViewController !== sheet, ContinuousClock.now < presentDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(menu.presentedViewController === sheet)
         #expect(!menu.canPresentGroupShare)
         sheet.dismiss(animated: false)
         let dismissDeadline = ContinuousClock.now + .seconds(5)
-        while menu.presentedViewController != nil && ContinuousClock.now < dismissDeadline {
+        while menu.presentedViewController != nil, ContinuousClock.now < dismissDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(menu.presentedViewController == nil)
@@ -278,7 +498,7 @@ struct GroupInvitationTests {
         var published = [Int]()
         let foreground = refresh.request {
             reads += 1
-            for change in 1...100 {
+            for change in 1 ... 100 {
                 _ = refresh.request(afterChange: true) {
                     reads += 1
                     published.append(change)
@@ -312,6 +532,45 @@ struct GroupInvitationTests {
         #expect(CKContainer.mergedGroups([], previous: refreshed, failedZones: []).isEmpty)
     }
 
+    @Test("Only owned groups removed from a successful snapshot reconcile paired memberships")
+    func removedOwnedGroups() {
+        let ownedZone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+        let otherZone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: "other")
+        let deleted = CKRecord(recordType: .group, recordID: .init(recordName: "deleted", zoneID: ownedZone))
+        let retained = CKRecord(recordType: .group, recordID: .init(recordName: "retained", zoneID: ownedZone))
+        let joined = CKRecord(recordType: .group, recordID: .init(recordName: "joined", zoneID: otherZone))
+        let removed = CKContainer.removedOwnedGroups(previous: [deleted, retained, joined], current: [retained])
+        #expect(removed.map(\.recordID) == [deleted.recordID])
+        let accountA = CKRecord.ID(recordName: "account-a")
+        let accountB = CKRecord.ID(recordName: "account-b")
+        #expect(CKContainer.previousGroups([deleted], for: accountA, loadedAccount: accountA) == [deleted])
+        #expect(CKContainer.previousGroups([deleted], for: accountB, loadedAccount: accountA).isEmpty)
+    }
+
+    @Test("Partial group deletion leaves the parent for a complete retry")
+    func groupDeletionRetry() async {
+        let ids = (0..<120).map { CKRecord.ID(recordName: "child-\($0)") }
+        var events = [Int]()
+        do {
+            try await CKContainer.deleteGroupAfterChildren(fetchChildIDs: { ids }, deleteChildren: {
+                events.append($0.count)
+                throw NSError(domain: "test", code: 1)
+            }, deleteGroup: { events.append(-1) })
+            Issue.record("The child failure should stop group deletion")
+        } catch { }
+        #expect(events == [50])
+
+        events.removeAll()
+        do {
+            try await CKContainer.deleteGroupAfterChildren(fetchChildIDs: { ids }, deleteChildren: {
+                events.append($0.count)
+            }, deleteGroup: { events.append(-1) })
+        } catch {
+            Issue.record("The complete retry should succeed: \(error)")
+        }
+        #expect(events == [50, 50, 20, -1])
+    }
+
     @Test("Menu offers Invite and only the sender’s own groups can be included")
     func menu() {
         let menu = MenuViewController()
@@ -322,6 +581,14 @@ struct GroupInvitationTests {
         let other = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "g", zoneID: theirs))
         #expect(GroupInvitation.ownedGroups([other, mine]).map(\.recordID) == [mine.recordID])
         #expect(GroupInvitation.ownedGroups([other]).isEmpty)
+        let actions = menu.menuSections.flatMap(\.menuItems).map(\.action)
+        #expect(Set(actions).count == actions.count)
+        for (section, definition) in menu.menuSections.enumerated() {
+            for (row, item) in definition.menuItems.enumerated() {
+                #expect(MenuViewController.indexPath(for: item.action) == IndexPath(row: row, section: section))
+            }
+        }
+        #expect(MenuViewController.clearPendingMediaPath == MenuViewController.indexPath(for: .clearPendingMedia))
     }
 
     @Test("My Groups has only new group and nearby pairing in its toolbar")
@@ -406,6 +673,50 @@ struct GroupInvitationTests {
         #expect(GroupInvitationInbox.shouldRetry(CKError(.networkUnavailable)))
         #expect(!GroupInvitationInbox.shouldRetry(CKError(.unknownItem)))
         #expect(!GroupInvitationInbox.shouldRetry(CKError(.permissionFailure)))
+        let nested = CKError(.partialFailure, userInfo: [
+            CKPartialErrorsByItemIDKey: ["share": CKError(.networkUnavailable)],
+        ])
+        #expect(GroupInvitationInbox.shouldRetry(nested))
+        let mixed = CKError(.partialFailure, userInfo: [
+            CKPartialErrorsByItemIDKey: ["share": CKError(.networkUnavailable), "other": CKError(.permissionFailure)],
+        ])
+        #expect(!GroupInvitationInbox.shouldRetry(mixed))
+        let underlying = NSError(domain: "test", code: 1, userInfo: [NSUnderlyingErrorKey: CKError(.networkFailure)])
+        #expect(GroupInvitationInbox.shouldRetry(underlying))
+    }
+
+    @Test("Group names share cloud limits and deletion keeps only dependent media")
+    func groupNameAndDeletionPlan() {
+        let longest = String(repeating: "a", count: 120)
+        #expect(GroupName.usable(longest) == longest)
+        #expect(GroupName.usable(longest + "x") == nil)
+        #expect(GroupName.usable(String(repeating: "🌍", count: 60)) != nil)
+        #expect(GroupName.usable(String(repeating: "🌍", count: 61)) == nil)
+        #expect(GroupName.usable(" \n") == nil)
+
+        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+        let group = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "group", zoneID: zone))
+        let otherGroup = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "other", zoneID: zone))
+        let envelope = CKRecord(recordType: .videoEnvelope, recordID: CKRecord.ID(recordName: "video", zoneID: zone))
+        envelope.setParent(group)
+        let movie = CKRecord(recordType: .message, recordID: CKRecord.ID(
+            recordName: MessageRoutingHelper.legacyMoviePrefix + "legacy", zoneID: zone
+        ))
+        movie.setParent(group)
+        let receipt = CKRecord(recordType: .videoReceipt, recordID: CKRecord.ID(recordName: "receipt", zoneID: zone))
+        receipt.setParent(envelope)
+        receipt[MessageKey.videoReference] = CKRecord.Reference(recordID: envelope.recordID, action: .deleteSelf)
+        let unrelatedMovie = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "unrelated", zoneID: zone))
+        unrelatedMovie.setParent(otherGroup)
+        let orphan = CKRecord(recordType: .videoReceipt, recordID: CKRecord.ID(recordName: "orphan", zoneID: zone))
+        orphan[MessageKey.videoReference] = CKRecord.Reference(recordID: CKRecord.ID(recordName: "missing", zoneID: zone), action: .deleteSelf)
+
+        let plan = CKContainer.groupChildDeletionPlan(
+            records: [unrelatedMovie, orphan, movie, envelope, receipt], groupID: group.recordID
+        )
+        #expect(plan == [receipt.recordID, envelope.recordID, movie.recordID])
+        #expect(!plan.contains(orphan.recordID))
+        #expect(!plan.contains(unrelatedMovie.recordID))
     }
 }
 
@@ -414,7 +725,7 @@ struct GroupInvitationTests {
 struct CameraGroupGridTests {
     @Test("My Groups uses the same eight slots as each camera page")
     func groupSections() {
-        let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
+        let groups = (0 ..< 17).map { _ in CKRecord(recordType: .group) }
         for (count, sizes) in [(0, []), (1, [1]), (8, [8]), (9, [8, 1]), (16, [8, 8]), (17, [8, 8, 1])] {
             let snapshot = GroupPages.snapshot(Array(groups.prefix(count)))
             #expect(snapshot.sectionIdentifiers.map { snapshot.numberOfItems(inSection: $0) } == sizes)
@@ -422,17 +733,152 @@ struct CameraGroupGridTests {
         }
     }
 
+    @Test("Camera pages deduplicate records without creating invalid visible items")
+    func uniqueVisibleGroups() throws {
+        let original = CKRecord(recordType: .group)
+        let refreshed = CKRecord(recordType: .group, recordID: original.recordID)
+        refreshed[GroupKey.name] = "Current name"
+        let snapshot = GroupPages.snapshot([original, refreshed])
+        #expect(snapshot.numberOfItems == 1)
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 375, height: 187.5)
+        #expect(grid.showGroups([original, refreshed]) == 1)
+        grid.layoutIfNeeded()
+        #expect(grid.numberOfItems(inSection: 0) == 1)
+        #expect(grid.visibleCell(for: original.recordID) != nil)
+    }
+
+    @Test("Removing the final group applies an empty list snapshot")
+    func removeFinalGroup() {
+        let list = MyGroupsCollectionView()
+        let group = CKRecord(recordType: .group)
+        list.groupsDataSource.apply(GroupPages.snapshot([group]), animatingDifferences: false)
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 1)
+        list.groupsDataSource.apply(GroupPages.snapshot([]), animatingDifferences: false)
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 0)
+        #expect(list.groupsDataSource.snapshot().sectionIdentifiers.isEmpty)
+    }
+
+    @Test("My Groups shows the empty state when the final group disappears from iCloud")
+    func myGroupsRemovesFinalGroup() async throws {
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        let previousLoading = Current.loadingInitialGroups.value
+        defer {
+            Current.cloudKitGroupsSubject.send(previousGroups)
+            Current.loadingInitialGroups.send(previousLoading)
+        }
+        Current.loadingInitialGroups.send(false)
+        let group = CKRecord(recordType: .group, recordID: .init(recordName: UUID().uuidString))
+        group[GroupKey.name] = "Friends"
+        Current.cloudKitGroupsSubject.send([group])
+        let controller = MyGroupsViewController()
+        controller.refreshGroups = {}
+        controller.memberships = { [] }
+        controller.loadViewIfNeeded()
+        let list = controller.myGroupsCollectionView
+        try await waitFor { list.groupsDataSource.snapshot().numberOfItems == 1 }
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 1)
+        #expect(controller.emptyLabel.isHidden)
+
+        Current.cloudKitGroupsSubject.send([])
+        try await waitFor { list.groupsDataSource.snapshot().numberOfItems == 0 }
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 0)
+        #expect(!controller.emptyLabel.isHidden)
+    }
+
+    @Test("Phone groups and invitations stay visible when a load ends without an iCloud snapshot")
+    func phoneGroupsWithoutCloudSnapshot() async throws {
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        let previousLoading = Current.loadingInitialGroups.value
+        defer {
+            Current.cloudKitGroupsSubject.send(previousGroups)
+            Current.loadingInitialGroups.send(previousLoading)
+        }
+        Current.loadingInitialGroups.send(true)
+        Current.cloudKitGroupsSubject.send(nil)
+        let joined = PhoneMembership(group: UUID(), title: "Joined", peer: Data([1]), owned: false, generation: 1, state: .member)
+        let invited = PhoneMembership(group: UUID(), title: "Invited", peer: Data([2]), owned: false, generation: 1, state: .invited)
+        let controller = MyGroupsViewController()
+        controller.refreshGroups = {}
+        controller.memberships = { [joined, invited] }
+        controller.loadViewIfNeeded()
+        let list = controller.myGroupsCollectionView
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 0)
+
+        // The load finished without a snapshot (offline, account unavailable).
+        Current.loadingInitialGroups.send(false)
+        try await waitFor { list.groupsDataSource.snapshot().numberOfItems == 2 }
+        let shown = Set(list.groupsDataSource.snapshot().itemIdentifiers.compactMap(\.recordID))
+        #expect(shown == [joined.displayRecord.recordID, invited.displayRecord.recordID])
+        #expect(controller.emptyLabel.isHidden)
+
+        // A later reload keeps the phone groups instead of clearing them.
+        Current.loadingInitialGroups.send(true)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(list.groupsDataSource.snapshot().numberOfItems == 2)
+
+        var cameraGroups: [[CKRecord]?] = []
+        let camera = Current.cameraGroupsByPage(memberships: { [joined] }).sink { cameraGroups.append($0.groups) }
+        defer { camera.cancel() }
+        try await waitFor { !cameraGroups.isEmpty }
+        #expect(cameraGroups.last.map { $0 == nil } == true)
+        Current.loadingInitialGroups.send(false)
+        try await waitFor { cameraGroups.last??.count == 1 }
+        #expect(cameraGroups.last??.map(\.recordID) == [joined.displayRecord.recordID])
+    }
+
+    private func waitFor(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @Test("Phone memberships do not turn a loading cloud snapshot into replacement groups")
+    func loadingSnapshotPreservesGroups() {
+        let phone = CKRecord(recordType: "PhoneGroup")
+        #expect(CameraGroupSnapshot.combining(native: nil, joined: [phone]) == nil)
+        #expect(CameraGroupSnapshot.combining(native: nil, joined: [phone], loading: false)?.map(\.recordID) == [phone.recordID])
+        #expect(CameraGroupSnapshot.combining(native: nil, joined: [], loading: false) == nil)
+        let combined = CameraGroupSnapshot.combining(native: [], joined: [phone])
+        #expect(combined?.map(\.recordID) == [phone.recordID])
+        let cloud = CKRecord(recordType: .group)
+        #expect(CameraGroupSnapshot.combining(native: [cloud], joined: [phone])?.map(\.recordID) == [cloud.recordID, phone.recordID])
+    }
+
+    @Test("Camera tiles reconfigure when a replacement record has the same diffable identity")
+    func refreshIdenticalTileIdentity() throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 375, height: 187.5)
+        let original = CKRecord(recordType: "PhoneGroup", recordID: .init(recordName: "phone.fixture"))
+        original[GroupKey.name] = "Friends"
+        #expect(grid.showGroups([original]) == 1)
+        grid.layoutIfNeeded()
+        let path = IndexPath(item: 0, section: 0)
+        let cell = try #require(grid.cellForItem(at: path) as? ContactCollectionViewCell)
+        #expect(cell.record === original)
+        let replacement = CKRecord(recordType: "PhoneGroup", recordID: original.recordID)
+        replacement[GroupKey.name] = "Friends"
+        #expect(GroupValue(record: original) == GroupValue(record: replacement))
+        #expect(grid.showGroups([replacement]) == 1)
+        grid.layoutIfNeeded()
+        let refreshed = try #require(grid.cellForItem(at: path) as? ContactCollectionViewCell)
+        #expect(refreshed.record === replacement)
+    }
+
     @Test("Dragging a group keeps it on its destination page and repacks the other rows")
-    func moveAcrossPages() {
+    func moveAcrossPages() throws {
         let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
         let initial = GroupPages.snapshot(groups)
         let items = initial.itemIdentifiers
         for (source, before, expected) in [(0, 8, 8), (7, 8, 8), (1, 12, 12), (2, 16, 16),
-                                            (16, 1, 1), (10, 7, 7), (7, 1, 1), (0, 6, 5)] {
+                                           (16, 1, 1), (10, 7, 7), (7, 1, 1), (0, 6, 5)]
+        {
             var final = initial
             final.deleteItems([items[source]])
             final.insertItems([items[source]], beforeItem: items[before])
-            let result = GroupPages.reordered(from: initial, to: final)
+            let result = try #require(GroupPages.reordered(from: initial, to: final))
             var expectedIDs = groups.map(\.recordID)
             let moved = expectedIDs.remove(at: source)
             expectedIDs.insert(moved, at: expected)
@@ -441,8 +887,36 @@ struct CameraGroupGridTests {
         var last = initial
         last.deleteItems([items[16]])
         last.appendItems([items[16]], toSection: 0)
-        let moved = GroupPages.reordered(from: initial, to: last)
+        let moved = try #require(GroupPages.reordered(from: initial, to: last))
         #expect(moved[7].recordID == groups[16].recordID)
+    }
+
+    @Test("Reordering rejects missing, foreign, nil, and duplicate group identifiers")
+    func validateReorderedGroups() {
+        let groups = (0..<3).map { _ in CKRecord(recordType: .group) }
+        let initial = GroupPages.snapshot(groups)
+        let items = initial.itemIdentifiers
+
+        var missing = initial
+        missing.deleteItems([items[1]])
+        #expect(GroupPages.reordered(from: initial, to: missing) == nil)
+
+        var foreign = initial
+        foreign.deleteItems([items[1]])
+        foreign.insertItems([GroupValue(record: CKRecord(recordType: .group))], beforeItem: items[2])
+        #expect(GroupPages.reordered(from: initial, to: foreign) == nil)
+
+        var duplicate = initial
+        let refreshed = CKRecord(recordType: .group, recordID: groups[0].recordID)
+        refreshed[GroupKey.name] = "Refreshed"
+        duplicate.deleteItems([items[1]])
+        duplicate.insertItems([GroupValue(record: refreshed)], beforeItem: items[2])
+        #expect(GroupPages.reordered(from: initial, to: duplicate) == nil)
+
+        var nilRecord = initial
+        nilRecord.deleteItems([items[1]])
+        nilRecord.insertItems([GroupValue(record: nil)], beforeItem: items[2])
+        #expect(GroupPages.reordered(from: initial, to: nilRecord) == nil)
     }
 
     @Test("Group order survives refresh and renaming, isolates accounts and appends new groups")
@@ -464,6 +938,13 @@ struct CameraGroupGridTests {
         let ordered = pages.ordered(refresh, account: "A")
         #expect(ordered.map(\.recordID) == [joined.recordID, owned.recordID, added.recordID])
         #expect(ordered.first === updated)
+        let migrated = pages.ordered(refresh, account: "_stable-account", legacyAccount: "A")
+        #expect(migrated.map(\.recordID) == ordered.map(\.recordID))
+        #expect(defaults.array(forKey: "camera.groupOrder._stable-account") != nil)
+        #expect(defaults.array(forKey: "camera.groupOrder.A") == nil)
+        pages.save(refresh, account: "_stable-account", legacyAccount: "A")
+        #expect(defaults.array(forKey: "camera.groupOrder.A") == nil)
+        #expect(pages.ordered(refresh, account: "_stable-account").map(\.recordID) == refresh.map(\.recordID))
         let list = MyGroupsCollectionView()
         list.frame = CGRect(x: 0, y: 0, width: 375, height: 648)
         list.groupsDataSource.apply(GroupPages.snapshot(ordered), animatingDifferences: false)
@@ -481,6 +962,47 @@ struct CameraGroupGridTests {
         grid.layoutIfNeeded()
         let tile = try #require(grid.cellForItem(at: IndexPath(item: 0, section: 0)))
         #expect(tile.descendant(UILabel.self)?.text == "Renamed")
+    }
+
+    @Test("Identical camera group values do not reapply a diffable snapshot")
+    func redundantSnapshots() throws {
+        let grid = ContactsCollectionView()
+        grid.frame = CGRect(x: 0, y: 0, width: 375, height: 187.5)
+        let group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Team"
+        let original = grid.snapshotApplier
+        var applications = 0
+        grid.snapshotApplier = { snapshot, animated in
+            applications += 1
+            original(snapshot, animated)
+        }
+        #expect(grid.showGroups([group]) == 1)
+        #expect(grid.showGroups([group]) == 1)
+        #expect(applications == 1)
+        let renamed = CKRecord(recordType: .group, recordID: group.recordID)
+        renamed[GroupKey.name] = "Renamed"
+        #expect(grid.showGroups([renamed]) == 1)
+        #expect(applications == 2)
+
+        // Phone groups are rebuilt as new record objects on every membership change. Equal values
+        // must not reapply the snapshot, yet visible tiles still receive the newest objects.
+        let phone = PhoneMembership(group: UUID(), title: "Phone", peer: Data(repeating: 7, count: 32),
+                                    owned: false, generation: 1, state: .member)
+        #expect(grid.showGroups([renamed, phone.displayRecord]) == 1)
+        #expect(applications == 3)
+        grid.layoutIfNeeded()
+        var latest = (renamed, phone.displayRecord)
+        for _ in 0 ..< 3 {
+            let fresh = CKRecord(recordType: .group, recordID: group.recordID)
+            fresh[GroupKey.name] = "Renamed"
+            latest = (fresh, phone.displayRecord)
+            #expect(grid.showGroups([latest.0, latest.1]) == 1)
+        }
+        #expect(applications == 3)
+        let cloudTile = try #require(grid.cellForItem(at: IndexPath(item: 0, section: 0)) as? ContactCollectionViewCell)
+        let phoneTile = try #require(grid.cellForItem(at: IndexPath(item: 1, section: 0)) as? ContactCollectionViewCell)
+        #expect(cloudTile.record === latest.0)
+        #expect(phoneTile.record === latest.1)
     }
 
     @Test("Loading never adds capture targets or covers existing groups")
@@ -575,9 +1097,9 @@ struct CameraGroupGridTests {
         grid.layoutIfNeeded()
         let loading = try #require(grid.backgroundView?.layer.sublayers?.compactMap { ($0 as? CAShapeLayer)?.frame })
         try #require(loading.count == 8)
-        _ = grid.showGroups((0..<8).map { _ in CKRecord(recordType: .group) })
+        _ = grid.showGroups((0 ..< 8).map { _ in CKRecord(recordType: .group) })
         grid.layoutIfNeeded()
-        let frames = try (0..<8).map { index in
+        let frames = try (0 ..< 8).map { index in
             try #require(grid.layoutAttributesForItem(at: IndexPath(item: index, section: 0))).frame
         }
         // A 375-point screen gives the grid a half-pixel bottom edge at 3x.
@@ -587,7 +1109,7 @@ struct CameraGroupGridTests {
             let last = try #require(tiles.last)
             #expect(abs(last.maxX - grid.bounds.width) <= edgeTolerance)
             #expect(abs(last.maxY - grid.bounds.height) <= edgeTolerance)
-            for index in 0..<8 {
+            for index in 0 ..< 8 {
                 if index % 4 != 0 { #expect(abs(tiles[index].minX - tiles[index - 1].maxX - 1) < 0.001) }
                 if index >= 4 { #expect(abs(tiles[index].minY - tiles[index - 4].maxY - 1) < 0.001) }
             }
@@ -603,7 +1125,7 @@ struct CameraGroupGridTests {
     @Test("Empty slots stay on the final page without creating capture targets")
     func emptyGroupSlots() throws {
         let grid = ContactsCollectionView()
-        let groups = (0..<17).map { _ in CKRecord(recordType: .group) }
+        let groups = (0 ..< 17).map { _ in CKRecord(recordType: .group) }
         for (count, page, occupied) in [(0, 0, 0), (1, 0, 1), (8, 0, 8), (9, 1, 1), (17, 2, 1), (6, 0, 6)] {
             _ = grid.showGroups(Array(groups.prefix(count)))
             for width in [CGFloat(390), 420] {
@@ -616,7 +1138,7 @@ struct CameraGroupGridTests {
                 #expect(slots.frame == grid.bounds)
                 #expect(slots.animationKeys()?.isEmpty ?? true)
                 #expect(grid.numberOfItems(inSection: 0) == count)
-                for index in 0..<8 {
+                for index in 0 ..< 8 {
                     let center = CGPoint(x: (CGFloat(index % 4) + 0.5) * width / 4,
                                          y: (CGFloat(index / 4) + 0.5) * width / 4)
                     #expect(path.contains(center) == (index >= occupied))
@@ -663,7 +1185,7 @@ struct CameraGroupGridTests {
         let grid = ContactsCollectionView()
         grid.frame = CGRect(x: 0, y: 605, width: 390, height: 195)
         grid.contentInsetAdjustmentBehavior = .never
-        let groups = (0..<16).map { _ in CKRecord(recordType: .group) }
+        let groups = (0 ..< 16).map { _ in CKRecord(recordType: .group) }
         groups.forEach { $0[GroupKey.name] = "Team" }
         _ = grid.showGroups(groups)
         host.addSubview(grid)
@@ -717,7 +1239,7 @@ struct CameraGroupGridTests {
     func paging(width: Int) throws {
         let grid = ContactsCollectionView()
         grid.frame = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(width) / 2)
-        let records = (0..<17).map { _ in CKRecord(recordType: .group) }
+        let records = (0 ..< 17).map { _ in CKRecord(recordType: .group) }
         for (count, pages) in [(8, 1), (9, 2), (16, 2), (17, 3), (1, 1)] {
             #expect(grid.showGroups(Array(records.prefix(count))) == pages)
             grid.layoutIfNeeded()
@@ -733,6 +1255,131 @@ struct CameraGroupGridTests {
 
 @Suite("Camera editing and switching", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct CameraFlipAnimationTests {
+    @Test("Pending camera presentations wait for visibility and are consumed once")
+    func presentationQueue() {
+        var queue = CameraPresentationQueue()
+        queue.request(.playback)
+        let blocked = queue.consume(ready: false)
+        #expect(blocked == nil)
+        #expect(queue.pending == .playback)
+        queue.request(.menu)
+        let presented = queue.consume(ready: true)
+        #expect(presented == .menu)
+        let duplicate = queue.consume(ready: true)
+        #expect(duplicate == nil && queue.pending == nil)
+        queue.request(.playback)
+        queue.request(.camera)
+        let dismissed = queue.consume(ready: true)
+        #expect(queue.pending == nil && dismissed == nil)
+        queue.request(.search)
+        queue.request(.none)
+        #expect(queue.pending == nil)
+    }
+
+    @MainActor @Test("The camera menu can reopen without overlapping its previous presentation")
+    func reopenCameraMenu() async throws {
+        let previous = Current.presentViewContollersSubject.value
+        Current.presentViewContollersSubject.send(.none)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = CameraViewController()
+        window.rootViewController = UINavigationController(rootViewController: camera)
+        window.isHidden = false
+        defer {
+            camera.dismiss(animated: false)
+            window.isHidden = true
+            Current.presentViewContollersSubject.send(previous)
+        }
+        window.layoutIfNeeded()
+        // Each wait gets its own deadline. Under full-suite load one presentation plus its dismissal
+        // can take most of a shared budget, which left the second step no time at all.
+        func wait(until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        let item = try #require(camera.navigationItem.leftBarButtonItem)
+        let action = try #require(item.action)
+        for _ in 0..<2 {
+            UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+            // `presentedViewController` is set as soon as the animated presentation starts. A dismissal
+            // requested before it finishes is deferred by UIKit until the presentation completes, so wait
+            // for the transition to end before dismissing.
+            try await wait {
+                camera.presentedViewController?.isBeingPresented == false && camera.transitionCoordinator == nil
+            }
+            let menu = try #require(camera.presentedViewController as? UINavigationController)
+            #expect(menu.topViewController is MenuViewController)
+            #expect(camera.transitionCoordinator == nil)
+            camera.dismiss(animated: false)
+            try await wait { camera.presentedViewController == nil && camera.transitionCoordinator == nil }
+            #expect(camera.presentedViewController == nil)
+        }
+    }
+
+    @Test("A repeated request for the controller on screen is dropped instead of replayed")
+    func repeatedPresentationIsDropped() {
+        var queue = CameraPresentationQueue()
+        queue.request(.menu)
+        #expect(queue.consume(ready: false, onScreen: .menu) == nil)
+        #expect(queue.pending == nil)
+        queue.request(.search)
+        #expect(queue.consume(ready: false, onScreen: .menu) == nil)
+        #expect(queue.pending == .search)
+        #expect(queue.consume(ready: true, onScreen: nil) == .search)
+        queue.request(.playback)
+        #expect(queue.consume(ready: true, onScreen: .playback) == nil && queue.pending == nil)
+    }
+
+    @MainActor @Test("A request made during a programmatic dismissal is presented once it finishes, and a repeat is not replayed")
+    func presentationAfterProgrammaticDismissal() async throws {
+        let previous = Current.presentViewContollersSubject.value
+        Current.presentViewContollersSubject.send(.none)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let camera = CameraViewController()
+        window.rootViewController = UINavigationController(rootViewController: camera)
+        window.isHidden = false
+        defer {
+            camera.dismiss(animated: false)
+            window.isHidden = true
+            Current.presentViewContollersSubject.send(previous)
+        }
+        window.layoutIfNeeded()
+        func wait(until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        func topOfSheet() -> UIViewController? {
+            (camera.presentedViewController as? UINavigationController)?.topViewController
+        }
+
+        let item = try #require(camera.navigationItem.leftBarButtonItem)
+        let action = try #require(item.action)
+        UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+        try await wait { topOfSheet() is MenuViewController && camera.transitionCoordinator == nil }
+        let menu = try #require(topOfSheet() as? MenuViewController)
+
+        // The menu's Close button dismisses programmatically. Ask for search while it leaves.
+        menu.closeMenuAction()
+        #expect(camera.presentedViewController?.isBeingDismissed == true)
+        Current.presentViewContollersSubject.send(.search)
+        try await wait { topOfSheet() is SearchContactsViewController && camera.transitionCoordinator == nil }
+        #expect(topOfSheet() is SearchContactsViewController)
+
+        // Asking again while search is up must not reopen it after it closes.
+        Current.presentViewContollersSubject.send(.none)
+        Current.presentViewContollersSubject.send(.search)
+        try await Task.sleep(for: .milliseconds(50))
+        camera.dismiss(animated: true)
+        try await wait { camera.presentedViewController == nil }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(camera.presentedViewController == nil)
+    }
+
     @Test("A stalled preview gets one automatic repair and a retry only if it is still blank")
     @MainActor
     func previewRecovery() async {
@@ -791,7 +1438,7 @@ struct CameraFlipAnimationTests {
         Current.mediaActionSubject.send(.primeVideo(at: .zero))
         NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: UIApplication.shared)
         #expect(Current.mediaActionSubject.value == .none)
-        for _ in 0..<5 {
+        for _ in 0 ..< 5 {
             Current.mediaActionSubject.send(.primeVideo(at: .zero))
             NotificationCenter.default.post(name: AVCaptureSession.wasInterruptedNotification, object: session)
             NotificationCenter.default.post(name: AVCaptureSession.interruptionEndedNotification, object: session)
@@ -1146,25 +1793,212 @@ struct CameraFlipAnimationTests {
     }
 
     #if !targetEnvironment(simulator)
-    @Test("Music Sync stays open across playback ticks and item changes",
-          .enabled(if: MPMediaLibrary.authorizationStatus() == .authorized))
+        @Test("Music Sync stays open across playback ticks and item changes",
+              .enabled(if: MPMediaLibrary.authorizationStatus() == .authorized))
+        @MainActor
+        func musicRefresh() async throws {
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            let panel = MusicPlaybackView(keyboardHeight: 347)
+            panel.frame.size.width = 420
+            let player = MPMusicPlayerController.systemMusicPlayer
+            for _ in 0 ..< 2 {
+                window.addSubview(panel)
+                try await Task.sleep(for: .milliseconds(1150))
+                NotificationCenter.default.post(name: .MPMusicPlayerControllerNowPlayingItemDidChange, object: player)
+                try await Task.sleep(for: .milliseconds(100))
+                #expect(panel.descendant(UISwitch.self)?.isEnabled == true)
+                panel.removeFromSuperview()
+            }
+        }
+    #endif
+
+    @Test("Music progress and notification generation stop when the panel leaves its window")
     @MainActor
-    func musicRefresh() async throws {
+    func musicTimerStopsOnViewChanges() async throws {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        let panel = MusicPlaybackView(keyboardHeight: 347)
-        panel.frame.size.width = 420
-        let player = MPMusicPlayerController.systemMusicPlayer
-        for _ in 0 ..< 2 {
-            window.addSubview(panel)
-            try await Task.sleep(for: .milliseconds(1150))
-            NotificationCenter.default.post(name: .MPMusicPlayerControllerNowPlayingItemDidChange, object: player)
-            try await Task.sleep(for: .milliseconds(100))
-            #expect(panel.descendant(UISwitch.self)?.isEnabled == true)
-            panel.removeFromSuperview()
-        }
+        defer { window.isHidden = true }
+        let player = PreviewPlayer()
+        let panel = MusicPlaybackView(keyboardHeight: 347, player: player)
+        window.addSubview(panel)
+        #expect(player.notificationStartCount == 1)
+        panel.removeFromSuperview()
+        #expect(player.notificationEndCount == 1)
+        let reads = player.playbackTimeReads
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(player.playbackTimeReads == reads)
+        window.addSubview(panel)
+        panel.removeFromSuperview()
+        #expect(player.notificationStartCount == 2)
+        #expect(player.notificationEndCount == 2)
     }
-    #endif
+
+    @Test("Finishing a photo capture recovers a missing processing callback independently")
+    @MainActor
+    func photoCaptureFinishesWithoutProcessing() {
+        let controller = CameraViewController()
+        let sensors = CaptureSensors(location: nil, address: nil, activity: nil, weatherArea: nil)
+        controller.photoCaptures[41] = .init(sendID: UUID(), group: nil, watermark: nil, sensors: sensors)
+        controller.photoCaptures[42] = .init(sendID: UUID(), group: nil, watermark: nil, sensors: sensors)
+        controller.failPhoto(41)
+        #expect(controller.photoCaptures[41] == nil)
+        #expect(controller.photoCaptures[42] != nil)
+        controller.failPhoto(41)
+        #expect(controller.photoCaptures.count == 1)
+    }
+
+    @Test("Cancelling a photo send while it is being prepared stops before the file write and upload preparation")
+    @MainActor
+    func photoSendCancelledDuringPreparation() async throws {
+        let harness = try SendCancellationHarness()
+        let gate = AsyncGate()
+        harness.steps.preparePhoto = { _, _, _, _ in
+            await gate.wait()
+            return PreparedPhoto(data: Data([1, 2, 3]), uniformTypeIdentifier: "public.jpeg")
+        }
+        harness.install()
+        let sendID = harness.beginSend(photoID: 51)
+        let send = Task { await harness.camera.sendCapturedPhoto(harness.photo, id: 51) }
+        try await gate.waitUntilEntered()
+        harness.cancelSend()
+        #expect(!harness.camera.isSendPending(sendID))
+        gate.open()
+        await send.value
+        #expect(harness.events == [])
+        #expect(!FileManager.default.fileExists(atPath: harness.output.path))
+    }
+
+    @Test("Cancelling a photo send while recipients resolve skips upload preparation and removes the outbox file")
+    @MainActor
+    func photoSendCancelledDuringRecipientLookup() async throws {
+        let harness = try SendCancellationHarness()
+        let gate = AsyncGate()
+        harness.steps.resolveRecipients = { [harness] _ in
+            harness.record(FileManager.default.fileExists(atPath: harness.output.path) ? "resolve:written" : "resolve")
+            await gate.wait()
+            return .failure(CancellationError())
+        }
+        harness.install()
+        harness.beginSend(photoID: 52)
+        let send = Task { await harness.camera.sendCapturedPhoto(harness.photo, id: 52) }
+        try await gate.waitUntilEntered()
+        harness.cancelSend()
+        gate.open()
+        await send.value
+        #expect(harness.events == ["output", "resolve:written"])
+        #expect(!FileManager.default.fileExists(atPath: harness.output.path))
+    }
+
+    @Test("Cancelling a video send during watermark export skips upload preparation and deletes both movies")
+    @MainActor
+    func videoSendCancelledDuringExport() async throws {
+        let harness = try SendCancellationHarness()
+        let gate = AsyncGate()
+        let recorded = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).mov")
+        let exported = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).mov")
+        defer {
+            try? FileManager.default.removeItem(at: recorded)
+            try? FileManager.default.removeItem(at: exported)
+        }
+        try Data([0]).write(to: recorded)
+        harness.steps.prepareMovie = { _, _, _, _ in
+            await gate.wait()
+            try Data([1]).write(to: exported)
+            return exported
+        }
+        harness.install()
+        let sendID = harness.beginSend()
+        let movie = RecordedMovie(url: recorded, segments: [], audioMode: .videoOnly)
+        let send = Task {
+            await harness.camera.finishRecording(movie, metadata: .capture(group: "Friends"), watermark: nil,
+                                                 group: harness.group, sendID: sendID)
+        }
+        try await gate.waitUntilEntered()
+        harness.cancelSend()
+        gate.open()
+        await send.value
+        #expect(!harness.events.contains("prepareMessages"))
+        #expect(!FileManager.default.fileExists(atPath: recorded.path))
+        #expect(!FileManager.default.fileExists(atPath: exported.path))
+    }
+
+    @Test("A failed video preparation deletes the recorded movie")
+    @MainActor
+    func failedVideoPreparationDeletesRecording() async throws {
+        let harness = try SendCancellationHarness()
+        let recorded = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).mov")
+        defer { try? FileManager.default.removeItem(at: recorded) }
+        try Data([0]).write(to: recorded)
+        harness.steps.prepareMovie = { _, _, _, _ in throw CocoaError(.fileReadCorruptFile) }
+        harness.install()
+        let sendID = harness.beginSend()
+        await harness.camera.finishRecording(RecordedMovie(url: recorded, segments: [], audioMode: .videoOnly),
+                                             metadata: .capture(group: "Friends"), watermark: nil,
+                                             group: harness.group, sendID: sendID)
+        #expect(!harness.events.contains("prepareMessages"))
+        #expect(!FileManager.default.fileExists(atPath: recorded.path))
+        #expect(!harness.camera.isSendPending(sendID))
+    }
+
+    @Test("Launch removes capture files left by a previous process and keeps this launch's files")
+    func launchSweepsCaptureLeftovers() throws {
+        let directory = URL.temporaryDirectory.appending(path: "outbox-sweep-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stale = directory.appending(path: "stale.mov")
+        let current = directory.appending(path: "current.jpg")
+        try Data([0]).write(to: stale)
+        try Data([1]).write(to: current)
+        let launch = Date()
+        try FileManager.default.setAttributes([.creationDate: launch.addingTimeInterval(-60)], ofItemAtPath: stale.path)
+        try FileManager.default.setAttributes([.creationDate: launch.addingTimeInterval(1)], ofItemAtPath: current.path)
+        URL.removeCaptureLeftovers(createdBefore: launch, in: [directory])
+        #expect(!FileManager.default.fileExists(atPath: stale.path))
+        #expect(FileManager.default.fileExists(atPath: current.path))
+    }
+
+    @Test("A finished photo capture without processing fails its pending send")
+    @MainActor
+    func photoCaptureFinishFailsUnprocessedSend() async throws {
+        let controller = CameraViewController()
+        let sensors = CaptureSensors(location: nil, address: nil, activity: nil, weatherArea: nil)
+        let sendID = UUID()
+        controller.startCancelCountdown(for: sendID)
+        controller.photoCaptures[51] = .init(sendID: sendID, group: nil, watermark: nil, sensors: sensors)
+        controller.photoCaptureFinished(51)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while controller.isSendPending(sendID), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!controller.isSendPending(sendID))
+        #expect(controller.photoCaptures.isEmpty)
+        #expect(controller.statusToastLabel.text?.contains("Couldn’t capture photo.") == true)
+    }
+
+    @Test("Processing that arrives before the finish callback owns the capture")
+    @MainActor
+    func photoProcessingPrecedesFinishFailure() async throws {
+        let controller = CameraViewController()
+        let sensors = CaptureSensors(location: nil, address: nil, activity: nil, weatherArea: nil)
+        let sendID = UUID()
+        controller.startCancelCountdown(for: sendID)
+        // Without a group, processing fails with its own message. A finish callback that
+        // ran first would remove the capture and report a capture failure instead.
+        controller.photoCaptures[52] = .init(sendID: sendID, group: nil, watermark: nil, sensors: sensors)
+        let photo = makeSolidImage(size: CGSize(width: 64, height: 64), color: .systemRed)
+        controller.photoProcessed(52, data: try #require(photo.jpegData(compressionQuality: 0.8)))
+        controller.photoCaptureFinished(52)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while controller.isSendPending(sendID), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!controller.isSendPending(sendID))
+        #expect(controller.photoCaptures.isEmpty)
+        let message = controller.statusToastLabel.text ?? ""
+        #expect(message.contains("No group selected."))
+        #expect(!message.contains("Couldn’t capture photo."))
+    }
 
     @Test("Both the artwork and native switch toggle music sync exactly once")
     @MainActor
@@ -1293,7 +2127,7 @@ struct CameraFlipAnimationTests {
         Current.musicSyncSubject.send(true)
         Current.editingSubject.send(.none)
         var deadline = ContinuousClock.now + .seconds(10)
-        while (!caption.isSelected || !music.isSelected), ContinuousClock.now < deadline {
+        while !caption.isSelected || !music.isSelected, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         #expect(caption.tintColor == CameraEditorTool.text.color)
@@ -1347,7 +2181,9 @@ struct CameraFlipAnimationTests {
             switched = true
         }
         let deadline = ContinuousClock.now + .seconds(10)
-        while !switched, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        while !switched, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         #expect(switched)
     }
 
@@ -1595,7 +2431,7 @@ struct CameraFlipAnimationTests {
             overlay.leadingAnchor.constraint(equalTo: host.leadingAnchor),
             overlay.trailingAnchor.constraint(equalTo: host.trailingAnchor),
             overlay.topAnchor.constraint(equalTo: host.topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+            overlay.bottomAnchor.constraint(equalTo: host.bottomAnchor),
         ])
         host.layoutIfNeeded()
         #expect(overlay.bounds.width == CGFloat(width))
@@ -1679,7 +2515,7 @@ struct CameraFlipAnimationTests {
         #expect(dots.backgroundStyle == .automatic)
         #expect(item.hidesSharedBackground)
 
-        Current.cloudKitGroupsSubject.send((0..<17).map { _ in CKRecord(recordType: .group) })
+        Current.cloudKitGroupsSubject.send((0 ..< 17).map { _ in CKRecord(recordType: .group) })
         await flushCameraUpdates()
         grid.layoutIfNeeded()
         #expect(dots.numberOfPages == 3)
@@ -1715,7 +2551,7 @@ struct CameraFlipAnimationTests {
             overlay.widthAnchor.constraint(equalTo: host.widthAnchor),
             overlay.heightAnchor.constraint(equalTo: host.heightAnchor),
             overlay.centerXAnchor.constraint(equalTo: host.centerXAnchor),
-            overlay.centerYAnchor.constraint(equalTo: host.centerYAnchor)
+            overlay.centerYAnchor.constraint(equalTo: host.centerYAnchor),
         ])
         host.layoutIfNeeded()
         let buttons = try ["Sensors", "Draw", "Music Sync", "Text", "Flip camera"].map { label in
@@ -1774,5 +2610,1379 @@ struct CameraFlipAnimationTests {
         let preview = try #require(overlay.descendant(UIView.self, label: "Camera preview"))
         #expect(preview.accessibilityCustomActions?.contains { $0.name == "Cycle camera zoom" } == true)
         #expect(overlay.captureWatermarkImage() == nil)
+    }
+}
+
+@Suite("Paired media and membership reliability", .serialized, .timeLimit(.minutes(3)))
+@MainActor
+struct PairedReliabilityTests {
+    private func isolatedDefaults() throws -> (UserDefaults, String) {
+        let suite = "Flashpaper.issue84.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        return (defaults, suite)
+    }
+
+    private func credentials() -> (PeerCredentialStore, URL) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        return (PeerCredentialStore(directory: url), url)
+    }
+
+    private func member(
+        _ key: Curve25519.KeyAgreement.PrivateKey,
+        peer: Data,
+        group: UUID = UUID(),
+        owned: Bool = true,
+        generation: Int64 = 1,
+        state: PhoneMembership.State = .member
+    ) -> PhoneMembership {
+        PhoneMembership(group: group, title: "Synthetic", peer: peer, owned: owned,
+                        generation: generation, state: state)
+    }
+
+    private func pair(_ defaults: UserDefaults, local: Curve25519.KeyAgreement.PrivateKey, peer: Data) {
+        let entry = "pairedPhones." + local.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString()
+        defaults.set(true, forKey: entry)
+    }
+
+    @Test("FCM can arrive before APNs and registration resumes after identity readiness")
+    func registrationReadiness() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var requests = [[String: String]]()
+        var current: Curve25519.KeyAgreement.PrivateKey?
+        let push = PeerPush(defaults: defaults, transport: { requests.append($0) }, identity: { current })
+        push.registered("synthetic-fcm")
+        #expect(push.token == "synthetic-fcm")
+        #expect(push.registration == nil)
+        push.hasAPNSToken = true
+        push.refresh()
+        #expect(requests.isEmpty)
+        current = local
+        push.refresh()
+        await push.registration?.value
+        #expect(requests.contains { $0["action"] == "register" })
+    }
+
+    @Test("An uncertain link response leaves a retryable join under the same identity")
+    func uncertainJoin() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = credentials()
+        defer { try? FileManager.default.removeItem(at: store.1) }
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: UUID(), generation: now, title: "Synthetic", sentAt: now / 1000
+        ))
+        var requests = [[String: String]]()
+        let fail = Mutex(true)
+        let push = PeerPush(
+            defaults: defaults,
+            credentials: store.0,
+            transport: {
+                requests.append($0)
+                if fail.withLock({ $0 }) && $0["action"] == "group" { throw PushError.rejected(503) }
+            },
+            identity: { local },
+            token: "synthetic-fcm"
+        )
+        await #expect(throws: PushError.self) {
+            try await push.joinLink(link.url.absoluteString)
+        }
+        let waiting = try #require(push.rows(local).first)
+        #expect(waiting.state == .joining && waiting.viaLink == true)
+        #expect(requests.count == 3)
+        fail.withLock { $0 = false }
+        try await push.joinGroup(waiting)
+        #expect(push.rows(local) == [waiting])
+        #expect(requests.count == 4)
+    }
+
+    @Test("Departure retries reuse the signal and release the final nearby pair only after success")
+    func departureRetry() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let remote = Curve25519.KeyAgreement.PrivateKey()
+        let peer = remote.publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        let row = member(local, peer: peer)
+        var requests = [[String: String]]()
+        let fail = Mutex(true)
+        let push = PeerPush(defaults: defaults, transport: {
+            requests.append($0)
+            if fail.withLock({ $0 }) { throw PushError.rejected(503) }
+        }, identity: { local })
+        _ = push.put(row, key: local)
+        await #expect(throws: PushError.self) { try await push.endMembership(row) }
+        #expect(push.pendingDepartures(local).count == 1)
+        #expect(push.peers(local) == [peer])
+        fail.withLock { $0 = false }
+        await push.retryDepartures()
+        #expect(push.pendingDepartures(local).isEmpty)
+        #expect(push.peers(local).isEmpty)
+        let departures = requests.filter { $0["action"] == "group" }
+        #expect(departures.count == 2)
+        let receiver = try PeerChannel(local: remote, peer: local.publicKey.rawRepresentation)
+        let signals = try departures.map {
+            try GroupSignal.decode(receiver.decrypt($0["box"] ?? ""), now: Int64(Date().timeIntervalSince1970))
+        }
+        #expect(signals.map(\.id).count == 2)
+        #expect(signals.first?.id == signals.last?.id)
+        #expect(signals.first?.action == .remove)
+    }
+
+    @Test("Other active memberships retain the nearby pair and saved lists contain only available phones")
+    func nearbyPairAndContacts() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = Curve25519.KeyAgreement.PrivateKey()
+        let legacy = Curve25519.KeyAgreement.PrivateKey()
+        let first = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let second = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: current, peer: first)
+        pair(defaults, local: legacy, peer: second)
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { current }, legacyIdentity: { legacy })
+        let firstGroup = member(current, peer: first)
+        let secondGroup = member(current, peer: first)
+        _ = push.put(firstGroup, key: current)
+        _ = push.put(secondGroup, key: current)
+        try await push.endMembership(firstGroup)
+        #expect(push.peers(current) == [first])
+        #expect(push.pendingDepartures(current).isEmpty)
+        push.saveList("Team", selection: [first, second])
+        #expect(Set(push.contacts().lists["Team"] ?? []) == Set([first, second]))
+        push.unpair(second)
+        #expect(push.contacts().phones == [first])
+        #expect(push.contacts().lists["Team"] == [first])
+    }
+
+    @Test("Every membership and migrated row resolves against its own local identity generation")
+    func identityGenerationAndMigration() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = Curve25519.KeyAgreement.PrivateKey()
+        let legacy = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: current, peer: peer)
+        pair(defaults, local: legacy, peer: peer)
+        let currentRow = member(current, peer: peer)
+        let legacyRow = member(legacy, peer: peer)
+        let push = PeerPush(defaults: defaults, identity: { current }, legacyIdentity: { legacy })
+        _ = push.put(currentRow, key: current)
+        _ = push.put(legacyRow, key: legacy)
+        #expect(push.localKey(for: currentRow)?.publicKey.rawRepresentation == current.publicKey.rawRepresentation)
+        #expect(push.localKey(for: legacyRow)?.publicKey.rawRepresentation == legacy.publicKey.rawRepresentation)
+        #expect(push.supportsMediaSession(peer: peer, local: legacy.publicKey.rawRepresentation))
+
+        let oldPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let newPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let group = UUID()
+        let stale = member(current, peer: oldPeer, group: group, generation: 10, state: .member)
+        let existing = member(current, peer: newPeer, group: group, generation: 20, state: .invited)
+        push.replaceRows([stale, existing], key: current)
+        push.migrateRemotePeer(from: oldPeer, to: newPeer, under: current)
+        #expect(push.rows(current) == [existing])
+    }
+
+    @Test("A phone tile's id is the identifier its sensor choices are keyed by (#85 C0123)")
+    func phoneTileIDIsTheSensorPreferenceIdentifier() {
+        let row = PhoneMembership(group: UUID(), title: "Crew", peer: Data(repeating: 7, count: 32), owned: false,
+                                  generation: 1, state: .member)
+        let tile = row.displayRecord.recordID
+        #expect(tile.recordName == row.cameraID)
+        // GroupSensorControls keys each target by the tile's record id; the rename hook keys by cameraID.
+        #expect(GroupCapturePreferences.key(account: "A", group: tile)
+            == GroupCapturePreferences.phoneTileKey(account: "A", cameraID: row.cameraID))
+        #expect(GroupCapturePreferences.phoneTileKey(account: "A", cameraID: row.cameraID).hasPrefix("camera.phoneGroup."))
+    }
+
+    @Test("A remote key rotation moves sensor choices and tile order to the new phone tile id (#85 C0123)")
+    func remoteRotationMovesSavedTileState() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let oldPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let newPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: oldPeer)
+        let pages = GroupPages(defaults: defaults)
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { local })
+        push.onCameraTilesRenamed { PeerPush.renameTiles($0, account: "A", defaults: defaults, pages: pages) }
+        let crew = member(local, peer: oldPeer, owned: false)
+        let club = member(local, peer: oldPeer, owned: false)
+        push.replaceRows([crew, club], key: local)
+        let newCrew = "phone.\(newPeer.pushBase64).\(crew.group.uuidString)"
+        let newClub = "phone.\(newPeer.pushBase64).\(club.group.uuidString)"
+        let key = { (tile: String) in GroupCapturePreferences.phoneTileKey(account: "A", cameraID: tile) }
+        let motion = GroupCapturePreferences.Setting.motion.rawValue
+        let weather = GroupCapturePreferences.Setting.weather.rawValue
+        defaults.set(motion, forKey: key(crew.cameraID))
+        defaults.set(GroupCapturePreferences.Setting.location.rawValue, forKey: key(club.cameraID))
+        defaults.set(weather, forKey: key(newClub))
+        // Another account's choices for the same tile are not this account's to move.
+        let otherAccount = GroupCapturePreferences.phoneTileKey(account: "B", cameraID: crew.cameraID)
+        defaults.set(motion, forKey: otherAccount)
+        let native = ["__defaultOwner__", "_defaultZone", "Team", "private"]
+        defaults.set([native, ["__defaultOwner__", "_defaultZone", crew.cameraID],
+                      ["__defaultOwner__", "_defaultZone", club.cameraID],
+                      ["__defaultOwner__", "_defaultZone", newClub]],
+                     forKey: "camera.groupOrder.A")
+
+        push.migrateRemotePeer(from: oldPeer, to: newPeer, under: local)
+
+        #expect(Set(push.rows(local).map(\.cameraID)) == [newCrew, newClub])
+        #expect(defaults.integer(forKey: key(newCrew)) == motion)
+        #expect(defaults.integer(forKey: key(newClub)) == weather, "an existing new-id choice wins")
+        #expect(defaults.object(forKey: key(crew.cameraID)) == nil)
+        #expect(defaults.object(forKey: key(club.cameraID)) == nil)
+        #expect(defaults.integer(forKey: otherAccount) == motion)
+        let expectedOrder = [native, ["__defaultOwner__", "_defaultZone", newCrew],
+                             ["__defaultOwner__", "_defaultZone", newClub]]
+        #expect(defaults.array(forKey: "camera.groupOrder.A") as? [[String]] == expectedOrder)
+
+        // Idempotent: replaying the rename changes nothing.
+        PeerPush.renameTiles([crew.cameraID: newCrew, club.cameraID: newClub], account: "A",
+                             defaults: defaults, pages: pages)
+        #expect(defaults.integer(forKey: key(newCrew)) == motion)
+        #expect(defaults.integer(forKey: key(newClub)) == weather)
+        #expect(defaults.array(forKey: "camera.groupOrder.A") as? [[String]] == expectedOrder)
+    }
+
+    @Test("Join and Retry revalidate the current membership before sending")
+    func joinRevalidatesMembership() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, transport: { requests.append($0) }, identity: { local })
+        let row = member(local, peer: peer, owned: false, state: .invited)
+        _ = push.put(row, key: local)
+        push.replaceRows([], key: local)
+        await #expect(throws: PushError.self) { try await push.joinGroup(row) }
+        #expect(requests.isEmpty)
+    }
+
+    @Test("A sync event is complete only after processing and forwarding finishes")
+    func syncCompletionAfterProcessing() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let remote = Curve25519.KeyAgreement.PrivateKey()
+        let peer = remote.publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, transport: { requests.append($0) }, identity: { local })
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let invite = member(local, peer: peer, generation: now, state: .invited)
+        let signal = invite.signal(.join)
+        let sender = try PeerChannel(local: remote, peer: local.publicKey.rawRepresentation)
+        let box = try sender.sealBytes(signal.encode())
+        let data: [AnyHashable: Any] = ["route": sender.destination, "box": box]
+        #expect(await push.receive(data) == .noData)
+        _ = push.put(invite, key: local)
+        #expect(await push.receive(data) == .newData)
+        #expect(push.rows(local).first?.state == .member)
+        #expect(requests.contains { $0["action"] == "group" })
+        #expect(await push.receive(data) == .noData)
+    }
+
+    @Test("Replay evidence outlives the old FIFO limit and expires only after the supported lifetime")
+    func replayLifetime() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let push = PeerPush(defaults: defaults)
+        let now: Int64 = 1_800_000_000
+        for index in 0..<4_100 {
+            push.markMediaSeen("media-\(index)", route: "synthetic-route", now: now)
+        }
+        #expect(push.hasSeenMedia("media-0", route: "synthetic-route", now: now + 100))
+        #expect(push.hasSeenMedia("media-4099", route: "synthetic-route", now: now + 100))
+        // Retention covers the one-day freshness window plus the allowed future clock skew (#85 C0134).
+        #expect(push.hasSeenMedia("media-0", route: "synthetic-route", now: now + 86_401))
+        #expect(push.hasSeenMedia("media-0", route: "synthetic-route", now: now + PeerPush.replayRetentionSeconds))
+        #expect(!push.hasSeenMedia("media-0", route: "synthetic-route", now: now + PeerPush.replayRetentionSeconds + 1))
+    }
+
+    @Test("New explicit profiles clear fields while legacy partial metadata preserves them")
+    func profileClearsFieldsAndNormalizesNames() throws {
+        let jpeg = try #require(makeSolidImage(size: CGSize(width: 32, height: 32), color: .orange)
+            .jpegData(compressionQuality: 0.8))
+        let old = PhoneProfile(name: "Old", jpeg: jpeg, sent: 10)
+        let cleared = try #require(PhoneProfile(name: nil, jpeg: nil, sent: 11).merging(old))
+        #expect(cleared.name == nil && cleared.jpeg == nil)
+        #expect(PhoneProfile(name: nil, jpeg: nil, sent: 0).merging(old) == nil)
+        #expect(PhoneProfile(name: "New", jpeg: nil, sent: 0).merging(old) == nil)
+        let legacyOld = PhoneProfile(name: nil, jpeg: jpeg, sent: 0)
+        let partial = try #require(PhoneProfile(name: "New", jpeg: nil, sent: 0).merging(legacyOld))
+        #expect(partial.name == "New" && partial.jpeg != nil)
+        for name in ["-", "flashpaper", "FLASHPAPER USER", "Flashpaper Member", "iPad", "iPhone", "Android"] {
+            #expect(PhoneProfile(name: name).name == nil)
+        }
+        #expect(PhoneProfile(name: "  Zoë  ").name == "Zoë")
+        #expect(FlashPreview(sender: "A\u{202e}B", type: 1).sender == "AB")
+    }
+
+    @Test("Delayed notifications include only files that remain unread")
+    func delayedNotificationRecheck() {
+        let keep = DeliveredTapNotification(tapID: "keep.jpg", title: "Photo", groupID: nil, groupName: nil)
+        let consumed = DeliveredTapNotification(tapID: "consumed.jpg", title: "Photo", groupID: nil, groupName: nil)
+        let unread = [URL(fileURLWithPath: "/tmp/inbox/keep.jpg")]
+        #expect(MessageRoutingHelper.unreadTaps([keep, consumed], unreadURLs: unread) == [keep])
+        #expect(MessageRoutingHelper.unreadTaps([keep], unreadURLs: []).isEmpty)
+    }
+
+    @Test("Final pairing completion waits for receipt delivery and cancellation rolls back provisional state")
+    func pairingReceiptAndCancellation() throws {
+        var receipt: (@MainActor () -> Void)?
+        var completed = false
+        PhonePairingSession.finishAfterReceipt { receipt = $0 } completion: { completed = true }
+        #expect(!completed)
+        receipt?()
+        #expect(completed)
+
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let entry = "pairedPhones.synthetic"
+        defaults.set(true, forKey: entry)
+        let session = PhonePairingSession(defaults: defaults) { _ in }
+        session.pendingEntry = entry
+        session.stop()
+        #expect(defaults.object(forKey: entry) == nil)
+        #expect(session.pendingEntry == nil)
+    }
+
+    // OptionSet.intersection drops these bits, so mask the raw protection class explicitly.
+    private func protectionClass(_ options: Data.WritingOptions) -> Data.WritingOptions {
+        Data.WritingOptions(rawValue: options.rawValue & Data.WritingOptions.fileProtectionMask.rawValue)
+    }
+
+    @Test("Peer credential store writes with background-readable data protection")
+    func credentialProtection() throws {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        #expect(PeerDataProtection.writingOption == .completeFileProtectionUntilFirstUserAuthentication)
+        #expect(PeerDataProtection.fileProtection == .completeUntilFirstUserAuthentication)
+        let credentialEvents = Mutex([PeerDataProtection.Event]())
+        let directory = scratch.appendingPathComponent("credentials")
+        let store = PeerCredentialStore(directory: directory, audit: { event in credentialEvents.withLock { $0.append(event) } })
+        try store.write(["synthetic"], for: "slot")
+        let recorded = credentialEvents.withLock { $0 }
+        #expect(recorded.contains(.protect(directory, .completeUntilFirstUserAuthentication)))
+        #expect(recorded.contains {
+            if case let .write(_, options) = $0 {
+                protectionClass(options) == .completeFileProtectionUntilFirstUserAuthentication
+            } else { false }
+        })
+    }
+
+    @Test("A joined row that exists only under the legacy identity keeps its roster when the peer is also paired under the current one")
+    func legacyRowRoster() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = Curve25519.KeyAgreement.PrivateKey()
+        let legacy = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: current, peer: peer)
+        pair(defaults, local: legacy, peer: peer)
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { current }, legacyIdentity: { legacy })
+        let row = member(legacy, peer: peer, owned: false)
+        _ = push.put(row, key: legacy)
+        defer { push.profiles.remove(row, local: legacy.publicKey.rawRepresentation) }
+        #expect(push.localKey(for: peer)?.publicKey.rawRepresentation == current.publicKey.rawRepresentation)
+        #expect(push.localKey(for: row)?.publicKey.rawRepresentation == legacy.publicKey.rawRepresentation)
+        let roster = Data([1, 0, 1, 1, 0x41, 0, 0])
+        #expect(PhoneRoster(payload: roster, sent: 10) != nil)
+        push.storeRoster(roster, sent: 10, for: row, local: current.publicKey.rawRepresentation)
+        #expect(push.roster(for: row) == nil)
+        push.storeRoster(roster, sent: 10, for: row, local: legacy.publicKey.rawRepresentation)
+        #expect(push.roster(for: row)?.people.first?.name == "A")
+    }
+
+    @Test("Finishing key bootstrap or signing in registers routes once the identity is ready")
+    func refreshAfterBootstrapAndSignIn() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var requests = [[String: String]]()
+        var current: Curve25519.KeyAgreement.PrivateKey?
+        let push = PeerPush(defaults: defaults, transport: { requests.append($0) }, identity: { current }, token: "synthetic-fcm")
+        await push.refreshAfterKeyBootstrap { current = local }
+        await push.registration?.value
+        #expect(requests.contains { $0["action"] == "register" })
+
+        let (signedIn, signedInSuite) = try isolatedDefaults()
+        defer { signedIn.removePersistentDomain(forName: signedInSuite) }
+        pair(signedIn, local: local, peer: peer)
+        var signInRequests = [[String: String]]()
+        let signInPush = PeerPush(defaults: signedIn, transport: { signInRequests.append($0) },
+                                  identity: { local }, token: "synthetic-fcm")
+        let users = PassthroughSubject<CKRecord?, Never>()
+        let subscription = signInPush.refreshOnSignIn(users)
+        defer { subscription.cancel() }
+        users.send(nil)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(signInPush.registration == nil)
+        users.send(CKRecord(recordType: "Users"))
+        for _ in 0 ..< 100 where signInPush.registration == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await signInPush.registration?.value
+        #expect(signInRequests.contains { $0["action"] == "register" })
+    }
+
+    private func deliverOffer(to session: PhonePairingSession, own: Data, peer: Data) throws -> ConnectionManager {
+        let manager = ConnectionManager(serviceID: "com.joeblau.flashpaper.test", strategy: .pointToPoint)
+        session.attach(endpoint: "endpoint", ownKey: own)
+        session.connectionManager(manager, didReceive: "1234", from: "endpoint", verificationHandler: { _ in })
+        session.confirm()
+        session.connectionManager(manager, didChangeTo: .connected, for: "endpoint")
+        session.connectionManager(manager, didReceive: PhonePairingWire.identity(peer), withID: 1, from: "endpoint")
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let offer = GroupSignal(action: .invite, group: UUID(), generation: now, title: "Synthetic", sentAt: now / 1000)
+        session.connectionManager(manager, didReceive: PhonePairingWire.receipt(own) + (try offer.encode()), withID: 2, from: "endpoint")
+        return manager
+    }
+
+    @Test("The discoverer stays paired when the advertiser disconnects before the receipt send completes")
+    func pairingSurvivesEarlyDisconnect() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let own = local.publicKey.rawRepresentation
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { local })
+        var sent = [(Data, @Sendable (Error?) -> Void)]()
+        var states = [PhonePairingSession.State]()
+        let session = PhonePairingSession(defaults: defaults, push: push, link: .init(
+            send: { data, _, done in sent.append((data, done)) }, disconnect: { _ in }
+        )) { states.append($0) }
+        let entry = "pairedPhones." + own.base64EncodedString() + "." + peer.base64EncodedString()
+        let manager = try deliverOffer(to: session, own: own, peer: peer)
+        #expect(sent.count == 2)
+        #expect(sent.last?.0 == PhonePairingWire.receipt(peer))
+        #expect(session.pendingEntry == entry)
+        #expect(!states.contains(.paired(known: false)))
+        session.connectionManager(manager, didChangeTo: .disconnected, for: "endpoint")
+        #expect(!states.contains { if case .failed = $0 { true } else { false } })
+        #expect(defaults.bool(forKey: entry))
+        sent[1].1(nil)
+        for _ in 0 ..< 100 where states.last != .paired(known: false) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(states.last == .paired(known: false))
+        #expect(defaults.bool(forKey: entry))
+        #expect(session.pendingEntry == nil)
+        #expect(push.rows(local).count == 1)
+    }
+
+    @Test("Cancelling while the receipt is in flight removes the provisional pairing and its invitation")
+    func pairingCancellationRollsBackOffer() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let own = local.publicKey.rawRepresentation
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { local })
+        var sent = 0
+        let session = PhonePairingSession(defaults: defaults, push: push, link: .init(
+            send: { _, _, _ in sent += 1 }, disconnect: { _ in }
+        )) { _ in }
+        let entry = "pairedPhones." + own.base64EncodedString() + "." + peer.base64EncodedString()
+        _ = try deliverOffer(to: session, own: own, peer: peer)
+        #expect(sent == 2)
+        #expect(session.pendingEntry == entry && defaults.bool(forKey: entry))
+        #expect(push.rows(local).count == 1)
+        session.stop()
+        #expect(defaults.object(forKey: entry) == nil)
+        #expect(session.pendingEntry == nil)
+        #expect(push.rows(local).isEmpty)
+    }
+
+    @Test("An uncertain link response keeps the join when an older row for the same group exists")
+    func uncertainJoinOverOlderRow() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = credentials()
+        defer { try? FileManager.default.removeItem(at: store.1) }
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let group = UUID()
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: group, generation: now, title: "Synthetic", sentAt: now / 1000
+        ))
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, credentials: store.0, transport: {
+            requests.append($0)
+            if $0["action"] == "group" { throw PushError.rejected(503) }
+        }, identity: { local }, token: "synthetic-fcm")
+        for state in [PhoneMembership.State.closed, .invited] {
+            let older = PhoneMembership(group: group, title: "Synthetic", peer: owner.publicKey.rawRepresentation,
+                                        owned: false, generation: now - 60_000, state: state, viaLink: true)
+            push.replaceRows([older], key: local)
+            requests.removeAll()
+            await #expect(throws: PushError.self) {
+                try await push.joinLink(link.url.absoluteString)
+            }
+            let waiting = try #require(push.rows(local).first { $0.group == group })
+            #expect(waiting.state == .joining && waiting.generation == now && waiting.viaLink == true)
+            #expect(requests.filter { $0["action"] == "group" }.count == 2)
+        }
+    }
+
+    @Test("Authenticated remote cards are removed after processed, replayed and no-op group signals")
+    func remoteCardsReconcile() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let remote = Curve25519.KeyAgreement.PrivateKey()
+        let peer = remote.publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var removed = [String]()
+        let state = Mutex(UIApplication.State.active)
+        let push = PeerPush(defaults: defaults, transport: { _ in }, identity: { local },
+                            applicationState: { state.withLock { $0 } }, removeDelivered: { removed += $0 })
+        let invite = member(local, peer: peer, generation: Int64(Date().timeIntervalSince1970 * 1000), state: .invited)
+        _ = push.put(invite, key: local)
+        let sender = try PeerChannel(local: remote, peer: local.publicKey.rawRepresentation)
+        func payload(_ action: GroupSignal.Action) throws -> [AnyHashable: Any] {
+            ["route": sender.destination, "box": try sender.sealBytes(invite.signal(action).encode())]
+        }
+        let join = try payload(.join)
+        #expect(await push.receive(join, systemAlert: true, deliveredIdentifier: "join") == .newData)
+        #expect(await push.receive(join, systemAlert: true, deliveredIdentifier: "replay") == .noData)
+        #expect(await push.receive(try payload(.leave), systemAlert: true, deliveredIdentifier: "leave") == .newData)
+        #expect(push.rows(local).first?.state == .closed)
+        // A later leave for the closed group changes nothing, but its card is still stale.
+        #expect(await push.receive(try payload(.leave), systemAlert: true, deliveredIdentifier: "closed") == .noData)
+        #expect(removed == ["join", "replay", "leave", "closed"])
+        state.withLock { $0 = .background }
+        #expect(await push.receive(try payload(.leave), systemAlert: true, deliveredIdentifier: "background") == .noData)
+        #expect(removed.count == 4)
+    }
+
+    @Test("Sender names follow the vector shared with the Android unit tests")
+    func senderNamesMatchSharedVector() throws {
+        struct Vector: Decodable {
+            struct Case: Decodable {
+                let input: String?
+                let expected: String
+            }
+            let cases: [Case]
+        }
+        let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let data = try Data(contentsOf: repository.appendingPathComponent("fixtures/sender-names.json"))
+        let vector = try JSONDecoder().decode(Vector.self, from: data)
+        #expect(vector.cases.count > 20)
+        for item in vector.cases {
+            let sender = FlashPreview(sender: item.input, type: 1).sender
+            #expect(Array(sender.unicodeScalars) == Array(item.expected.unicodeScalars), "\(String(describing: item.input))")
+        }
+    }
+
+    @Test("Photos rejects a damaged movie and accepts a synthetic playable container")
+    func photoVideoValidation() async throws {
+        let invalid = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        let valid = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer {
+            try? FileManager.default.removeItem(at: invalid)
+            try? FileManager.default.removeItem(at: valid)
+        }
+        try Data("not a movie".utf8).write(to: invalid)
+        await #expect(throws: PhotoLibraryAssetError.self) {
+            try await PhotoLibraryAsset.video(invalid).save()
+        }
+        try await writeSyntheticPortraitMovie(to: valid, metadata: [])
+        try await PhotoLibraryAsset.validateVideo(at: valid)
+    }
+}
+
+@Suite("Paired route lifecycle", .serialized, .timeLimit(.minutes(2)))
+@MainActor
+struct PairedRouteLifecycleTests {
+    private typealias Key = Curve25519.KeyAgreement.PrivateKey
+
+    private func isolatedDefaults() throws -> (UserDefaults, String) {
+        let suite = "Flashpaper.issue80.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        return (defaults, suite)
+    }
+
+    private func pair(_ defaults: UserDefaults, local: Key, peer: Data) {
+        defaults.set(true, forKey: "pairedPhones." + local.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString())
+    }
+
+    private func stamps(_ defaults: UserDefaults) -> [String] {
+        defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("peer.registration.") }
+    }
+
+    @Test("A rotation acknowledgement is persisted, survives an account change and completes from refresh in order")
+    func persistedRotationHandoff() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        let oldPeer = Key()
+        let newPeer = Key()
+        let localPub = local.publicKey.rawRepresentation
+        pair(defaults, local: local, peer: oldPeer.publicKey.rawRepresentation)
+        let id = UUID()
+        let sender = try PeerChannel(local: oldPeer, peer: localPub)
+        let box = try sender.sealBytes(PeerKeyRotate.create(oldKey: oldPeer, newKey: newPeer, peer: localPub, id: id))
+
+        // Offline when FPK1 arrives: the acknowledgement must be persisted rather than fire-and-forget.
+        let offline = PeerPush(defaults: defaults, transport: { _ in throw PushError.rejected(503) }, identity: { local })
+        #expect(await offline.receive(["route": sender.destination, "box": box]) == .newData)
+        let slot = "peer.rotate.ack." + localPub.pushBase64 + "." + oldPeer.publicKey.rawRepresentation.pushBase64
+        #expect(defaults.array(forKey: slot) != nil)
+        offline.resetForAccountChange()
+        await offline.accountRetirement?.value
+        #expect(defaults.array(forKey: slot) != nil)
+
+        var requests = [[String: String]]()
+        let online = PeerPush(defaults: defaults, transport: { requests.append($0) }, identity: { local }, token: "synthetic-fcm")
+        online.refresh()
+        await online.registration?.value
+        let next = try PeerChannel(local: local, peer: newPeer.publicKey.rawRepresentation)
+        let old = try PeerChannel(local: local, peer: oldPeer.publicKey.rawRepresentation)
+        let register = try #require(requests.firstIndex { $0["action"] == "register" && $0["route"] == next.incoming })
+        let ack = try #require(requests.firstIndex { $0["action"] == "silent" && $0["route"] == next.destination })
+        let revoke = try #require(requests.firstIndex { $0["action"] == "revoke" && $0["route"] == old.incoming })
+        #expect(register < ack && ack < revoke)
+        #expect(!requests.contains { $0["action"] == "notify" })
+        let receiver = try PeerChannel(local: newPeer, peer: localPub)
+        let bytes = try receiver.decrypt(try #require(requests[ack]["box"]))
+        let now = Int64(Date().timeIntervalSince1970)
+        #expect(try PeerKeyRotate.decodeAck(bytes, expectedOldPublicKey: oldPeer.publicKey.rawRepresentation, now: now) == id)
+        #expect(defaults.object(forKey: slot) == nil)
+    }
+
+    @Test("An account change revokes the previous account's peer and link routes, then the same account re-registers")
+    func accountChangeRetiresRoutes() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = Key()
+        let peer = Key().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, credentials: PeerCredentialStore(directory: directory),
+                            transport: { requests.append($0) }, identity: { local }, token: "synthetic-fcm")
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let link = try PhoneGroupLink(owner: local.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: UUID(), generation: now, title: "Synthetic", sentAt: now / 1000
+        ))
+        try push.saveLink(link, credential: "link-credential", now: now)
+        let channel = try PeerChannel(local: local, peer: peer)
+        func registered(_ route: String) -> Bool {
+            requests.contains { $0["action"] == "register" && $0["route"] == route }
+        }
+        push.refresh()
+        await push.registration?.value
+        #expect(registered(channel.incoming) && registered(link.route))
+        #expect(stamps(defaults).count == 2)
+
+        requests.removeAll()
+        push.resetForAccountChange()
+        #expect(stamps(defaults).isEmpty)
+        await push.accountRetirement?.value
+        #expect(requests.contains {
+            $0["action"] == "revoke" && $0["route"] == channel.incoming && $0["owner"] == channel.owner
+        })
+        #expect(requests.contains {
+            $0["action"] == "revoke" && $0["route"] == link.route && $0["owner"] == "link-credential"
+        })
+        #expect(push.peers(local) == [peer])
+        #expect(push.storedCredential(for: "peer.invite." + local.publicKey.rawRepresentation.pushBase64 + "." + link.route) != nil)
+
+        requests.removeAll()
+        push.refresh()
+        await push.registration?.value
+        #expect(registered(channel.incoming) && registered(link.route))
+    }
+
+    @Test("A failed registration leaves no stamp and is retried by the next refresh")
+    func failedRegistrationRetries() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        pair(defaults, local: local, peer: Key().publicKey.rawRepresentation)
+        var registers = 0
+        var fail = true
+        let push = PeerPush(defaults: defaults, transport: { body in
+            guard body["action"] == "register" else { return }
+            registers += 1
+            if fail { throw PushError.rejected(503) }
+        }, identity: { local }, token: "synthetic-fcm")
+        push.refresh()
+        await push.registration?.value
+        #expect(registers == 1 && stamps(defaults).isEmpty)
+        fail = false
+        push.refresh()
+        await push.registration?.value
+        #expect(registers == 2 && stamps(defaults).count == 1)
+        push.refresh()
+        await push.registration?.value
+        #expect(registers == 2)
+    }
+
+    @Test("HTTP 429 pauses a registration burst and resumes it without repeating successes")
+    func rateLimitedRegistrationResumes() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        let peers = (0..<4).map { _ in Key().publicKey.rawRepresentation }
+        for peer in peers { pair(defaults, local: local, peer: peer) }
+        var outcomes = [(route: String, status: Int)]()
+        let push = PeerPush(defaults: defaults, transport: { body in
+            guard body["action"] == "register", let route = body["route"] else { return }
+            let status = outcomes.count == 1 ? 429 : 204
+            outcomes.append((route, status))
+            if status != 204 { throw PushError.rejected(status) }
+        }, identity: { local }, token: "synthetic-fcm")
+        push.rateLimitPause = .milliseconds(100)
+        push.refresh()
+        await push.registration?.value
+        #expect(outcomes.map(\.status) == [204, 429])
+
+        for _ in 0..<250 where outcomes.filter({ $0.status == 204 }).count < peers.count {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await push.registration?.value
+        let succeeded = outcomes.filter { $0.status == 204 }.map(\.route)
+        let expected = try peers.map { try PeerChannel(local: local, peer: $0).incoming }
+        #expect(succeeded.count == peers.count)
+        #expect(Set(succeeded) == Set(expected))
+        #expect(stamps(defaults).count == peers.count)
+    }
+
+    @Test("An identity change during registration revokes the new route with its owner and leaves no stamp")
+    func identityChangeDuringRegistrationRevokes() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = Key()
+        let peer = Key().publicKey.rawRepresentation
+        pair(defaults, local: local, peer: peer)
+        let channel = try PeerChannel(local: local, peer: peer)
+        var identity: Key? = local
+        var requests = [[String: String]]()
+        let push = PeerPush(defaults: defaults, credentials: PeerCredentialStore(directory: directory), transport: { body in
+            requests.append(body)
+            if body["action"] == "register" { identity = Key() }
+        }, identity: { identity }, token: "synthetic-fcm")
+        push.refresh()
+        await push.registration?.value
+        #expect(requests.map { $0["action"] } == ["register", "revoke"])
+        #expect(requests.last?["route"] == channel.incoming && requests.last?["owner"] == channel.owner)
+        #expect(stamps(defaults).isEmpty)
+    }
+
+    @Test("Group tap fan-out is paced under the budget and a paced send is retried instead of dropped")
+    func groupTapFanOutIsPaced() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let local = Key()
+        let peers = (0..<3).map { _ in Key().publicKey.rawRepresentation }
+        for peer in peers { pair(defaults, local: local, peer: peer) }
+        let group = UUID()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let rows = peers.map { PhoneMembership(group: group, title: "Crew", peer: $0, owned: true, generation: now, state: .member) }
+        defaults.set(try JSONEncoder().encode(rows), forKey: "peer.groups." + local.publicKey.rawRepresentation.pushBase64)
+        let limited = try PeerChannel(local: local, peer: peers[1]).destination
+        var throttled = false
+        var sends = [(at: ContinuousClock.Instant, body: [String: String], status: Int)]()
+        let push = PeerPush(defaults: defaults, transport: { body in
+            let status = body["route"] == limited && !throttled ? 429 : 204
+            if status == 429 { throttled = true }
+            sends.append((ContinuousClock.now, body, status))
+            if status != 204 { throw PushError.rejected(status) }
+        }, identity: { local })
+        push.rateLimitPause = .milliseconds(300)
+        push.requestBudget = 2
+        push.requestWindow = .milliseconds(600)
+
+        try await push.tapGroup(rows[0])
+
+        let notifies = sends.filter { $0.body["action"] == "notify" }
+        let expected = try Set(peers.map { try PeerChannel(local: local, peer: $0).destination })
+        #expect(Set(notifies.filter { $0.status == 204 }.compactMap { $0.body["route"] }) == expected)
+        #expect(notifies.filter { $0.status == 204 }.count == 3)
+        let toLimited = notifies.filter { $0.body["route"] == limited }
+        #expect(toLimited.map(\.status) == [429, 204])
+        #expect(toLimited.first?.body["box"] == toLimited.last?.body["box"])
+        let times = sends.map(\.at).sorted()
+        for index in times.indices.dropFirst(2) {
+            #expect(times[index] - times[index - 2] >= .milliseconds(590))
+        }
+    }
+
+    @Test("A rotation probe rejected by an older backend never falls back to a visible notify")
+    func silentRotationNeverNotifies() async throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let current = Key()
+        let legacy = Key()
+        let peer = Key().publicKey.rawRepresentation
+        pair(defaults, local: legacy, peer: peer)
+        for status in [400, 404, 503] {
+            var requests = [[String: String]]()
+            let push = PeerPush(defaults: defaults, transport: { body in
+                requests.append(body)
+                if body["action"] == "silent" { throw PushError.rejected(status) }
+            }, identity: { current }, legacyIdentity: { legacy }, token: "synthetic-fcm")
+            push.refresh()
+            await push.registration?.value
+            let probes = requests.filter { $0["action"] == "silent" }
+            #expect(probes.count == 1)
+            #expect(probes.first?["route"] == (try PeerChannel(local: legacy, peer: peer)).destination)
+            #expect(!requests.contains { $0["action"] == "notify" }, "HTTP \(status)")
+            #expect(defaults.object(forKey: "peer.rotate.sent." + peer.pushBase64) == nil)
+        }
+    }
+}
+
+@Suite("Peer migration, retirement and title compatibility (#85)", .serialized, .timeLimit(.minutes(3)))
+@MainActor
+struct PeerMigrationGapTests {
+    private struct Harness {
+        let push: PeerPush
+        let defaults: UserDefaults
+        let cleanup: () -> Void
+    }
+
+    private final class Recorder {
+        var requests = [[String: String]]()
+        var fails: ([String: String]) -> Bool = { _ in false }
+    }
+
+    private func harness(
+        identity: Curve25519.KeyAgreement.PrivateKey,
+        legacy: Curve25519.KeyAgreement.PrivateKey? = nil,
+        recorder: Recorder = Recorder(),
+        token: String? = nil
+    ) throws -> Harness {
+        let suite = "Flashpaper.issue85.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let push = PeerPush(
+            defaults: defaults,
+            credentials: PeerCredentialStore(directory: base.appendingPathComponent("credentials")),
+            transport: { body in
+                recorder.requests.append(body)
+                if recorder.fails(body) { throw PushError.unavailable }
+            },
+            identity: { identity },
+            legacyIdentity: { legacy },
+            token: token
+        )
+        return Harness(push: push, defaults: defaults) {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: base)
+        }
+    }
+
+    private func pair(_ defaults: UserDefaults, local: Curve25519.KeyAgreement.PrivateKey, peer: Data) {
+        defaults.set(true, forKey: "pairedPhones." + local.publicKey.rawRepresentation.base64EncodedString()
+            + "." + peer.base64EncodedString())
+    }
+
+    private func scope(_ key: Curve25519.KeyAgreement.PrivateKey) -> String {
+        "peerPush." + key.publicKey.rawRepresentation.pushBase64 + "."
+    }
+
+    private func row(_ peer: Data, owned: Bool = false, state: PhoneMembership.State = .member,
+                     generation: Int64 = PeerDriveMedia.nowMS) -> PhoneMembership {
+        PhoneMembership(group: UUID(), title: "Crew", peer: peer, owned: owned, generation: generation, state: state)
+    }
+
+    @Test("A remote FPK1 rotation moves replay history, labels and lists to the new route")
+    func remotePeerRotation() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let oldPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let newPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try harness(identity: local)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: oldPeer)
+        h.defaults.set("Kitchen", forKey: scope(local) + oldPeer.pushBase64)
+        h.defaults.set(["Family": [oldPeer]], forKey: scope(local) + "lists")
+        let membership = row(oldPeer)
+        h.push.replaceRows([membership], key: local)
+        let oldChannel = try PeerChannel(local: local, peer: oldPeer)
+        let newChannel = try PeerChannel(local: local, peer: newPeer)
+        h.push.markMediaSeen("seen", route: oldChannel.incoming)
+
+        h.push.migrateRemotePeer(from: oldPeer, to: newPeer, under: local)
+        await h.push.mediaMaintenance?.value
+
+        #expect(h.push.hasSeenMedia("seen", route: newChannel.incoming))
+        #expect(!h.push.hasSeenMedia("seen", route: oldChannel.incoming))
+        let contacts = h.push.contacts()
+        #expect(contacts.names[newPeer] == "Kitchen")
+        #expect(contacts.lists["Family"] == [newPeer])
+        #expect(h.push.rows(local).map(\.peer) == [newPeer])
+    }
+
+    @Test("A local FPK2 identity migration moves replay history, labels and lists to the current key")
+    func localIdentityMigration() async throws {
+        let current = Curve25519.KeyAgreement.PrivateKey()
+        let legacy = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let other = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try harness(identity: current, legacy: legacy)
+        defer { h.cleanup() }
+        pair(h.defaults, local: legacy, peer: peer)
+        pair(h.defaults, local: legacy, peer: other)
+        h.defaults.set("Den", forKey: scope(legacy) + peer.pushBase64)
+        h.defaults.set(["Family": [peer, other], "Solo": [peer]], forKey: scope(legacy) + "lists")
+        let membership = row(peer, owned: true)
+        h.push.replaceRows([membership], key: legacy)
+        let oldChannel = try PeerChannel(local: legacy, peer: peer)
+        let newChannel = try PeerChannel(local: current, peer: peer)
+        h.push.markMediaSeen("seen", route: oldChannel.incoming)
+
+        h.push.migrateLocalIdentity(for: peer, from: legacy, to: current)
+        await h.push.mediaMaintenance?.value
+
+        #expect(h.push.hasSeenMedia("seen", route: newChannel.incoming))
+        #expect(!h.push.hasSeenMedia("seen", route: oldChannel.incoming))
+        #expect(h.defaults.string(forKey: scope(current) + peer.pushBase64) == "Den")
+        #expect(h.defaults.string(forKey: scope(legacy) + peer.pushBase64) == nil)
+        let newLists = h.defaults.dictionary(forKey: scope(current) + "lists") as? [String: [Data]]
+        let oldLists = h.defaults.dictionary(forKey: scope(legacy) + "lists") as? [String: [Data]]
+        #expect(newLists?["Family"] == [peer] && newLists?["Solo"] == [peer])
+        #expect(oldLists?["Family"] == [other] && oldLists?["Solo"] == nil)
+        #expect(h.push.rows(current) == [membership])
+        #expect(h.push.rows(legacy).isEmpty)
+    }
+
+    @Test("Unpairing retires replay history and retries a failed revoke")
+    func unpairRetiresAndRetriesRevoke() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let recorder = Recorder()
+        recorder.fails = { _ in true }
+        let h = try harness(identity: local, recorder: recorder)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: peer)
+        let channel = try PeerChannel(local: local, peer: peer)
+        h.push.markMediaSeen("seen", route: channel.incoming)
+
+        await h.push.unpair(peer)?.value
+
+        #expect(!h.push.hasSeenMedia("seen", route: channel.incoming))
+        let slot = PeerPush.pendingRevokePrefix + channel.incoming
+        #expect(h.push.storedCredential(for: slot)?.first == channel.owner)
+        recorder.requests.removeAll()
+        recorder.fails = { _ in false }
+        await h.push.retryPendingRevocations()
+        #expect(recorder.requests == [["action": "revoke", "route": channel.incoming, "owner": channel.owner]])
+        #expect(h.push.storedCredential(for: slot) == nil)
+
+        // A route that is wanted again is never revoked by a stale retry.
+        try h.push.saveCredential([channel.owner, "1"], for: slot)
+        pair(h.defaults, local: local, peer: peer)
+        recorder.requests.removeAll()
+        await h.push.retryPendingRevocations()
+        #expect(recorder.requests.isEmpty)
+        #expect(h.push.storedCredential(for: slot) == nil)
+    }
+
+    @Test("Pending FPK2 acknowledgements stop retrying after the replay window")
+    func acknowledgementRetryBound() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let oldPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let newPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let recorder = Recorder()
+        recorder.fails = { $0["action"] != "revoke" }
+        let h = try harness(identity: local, recorder: recorder)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: newPeer)
+        let slot = "peer.rotate.ack." + local.publicKey.rawRepresentation.pushBase64 + "." + oldPeer.pushBase64
+        h.defaults.set([newPeer.pushBase64, UUID().uuidString], forKey: slot)
+        let start: Int64 = 1_800_000_000
+        await h.push.completePendingHandoffs(token: "token", now: start)
+        #expect((h.defaults.stringArray(forKey: slot) ?? []).count == 3)
+        #expect(recorder.requests.contains { $0["action"] == "register" })
+        await h.push.completePendingHandoffs(token: "token", now: start + PeerPush.ackRetryWindowSeconds)
+        #expect(h.defaults.object(forKey: slot) != nil)
+        recorder.requests.removeAll()
+        await h.push.completePendingHandoffs(token: "token", now: start + PeerPush.ackRetryWindowSeconds + 1)
+        #expect(h.defaults.object(forKey: slot) == nil)
+        #expect(!recorder.requests.contains { $0["action"] == "register" || $0["action"] == "silent" })
+        let oldChannel = try PeerChannel(local: local, peer: oldPeer)
+        #expect(recorder.requests.contains { $0["action"] == "revoke" && $0["route"] == oldChannel.incoming })
+
+        let orphan = "peer.rotate.ack.orphan.peer"
+        h.defaults.set(["x", "y"], forKey: orphan)
+        h.push.pruneRouteMetadata(now: start)
+        #expect(h.defaults.stringArray(forKey: orphan)?.last == String(start))
+        h.push.pruneRouteMetadata(now: start + 2 * PeerPush.ackRetryWindowSeconds + 1)
+        #expect(h.defaults.object(forKey: orphan) == nil)
+    }
+
+    @Test("A key reset leaves another identity's contacts and replay history intact")
+    func scopedKeyReset() async throws {
+        let mine = Curve25519.KeyAgreement.PrivateKey()
+        let theirs = Curve25519.KeyAgreement.PrivateKey()
+        let myPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let theirPeer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try harness(identity: mine, token: "token")
+        defer { h.cleanup() }
+        pair(h.defaults, local: mine, peer: myPeer)
+        pair(h.defaults, local: theirs, peer: theirPeer)
+        h.defaults.set("Mine", forKey: scope(mine) + myPeer.pushBase64)
+        h.defaults.set("Theirs", forKey: scope(theirs) + theirPeer.pushBase64)
+        let theirRow = row(theirPeer)
+        h.push.replaceRows([theirRow], key: theirs)
+        let myChannel = try PeerChannel(local: mine, peer: myPeer)
+        let theirChannel = try PeerChannel(local: theirs, peer: theirPeer)
+        h.push.markMediaSeen("a", route: myChannel.incoming)
+        h.push.markMediaSeen("b", route: theirChannel.incoming)
+        func received(_ channel: PeerChannel) -> String {
+            "peer.received." + Data(SHA256.hash(data: Data(channel.incoming.utf8))).pushBase64
+        }
+        h.defaults.set(["x": Int64(1)], forKey: received(myChannel))
+        h.defaults.set(["y": Int64(1)], forKey: received(theirChannel))
+        h.defaults.set(1.0, forKey: "peer.rotate.sent." + myPeer.pushBase64)
+        h.defaults.set(1.0, forKey: "peer.rotate.sent." + theirPeer.pushBase64)
+
+        await h.push.revokeAllForKeyReset(using: [mine])
+
+        #expect(h.defaults.string(forKey: scope(mine) + myPeer.pushBase64) == nil)
+        #expect(!h.push.hasSeenMedia("a", route: myChannel.incoming))
+        #expect(h.defaults.object(forKey: received(myChannel)) == nil)
+        #expect(h.defaults.object(forKey: "peer.rotate.sent." + myPeer.pushBase64) == nil)
+        #expect(h.push.peers(mine).isEmpty)
+
+        #expect(h.defaults.string(forKey: scope(theirs) + theirPeer.pushBase64) == "Theirs")
+        #expect(h.push.hasSeenMedia("b", route: theirChannel.incoming))
+        #expect(h.defaults.object(forKey: received(theirChannel)) != nil)
+        #expect(h.defaults.object(forKey: "peer.rotate.sent." + theirPeer.pushBase64) != nil)
+        #expect(h.push.peers(theirs) == [theirPeer])
+        #expect(h.push.rows(theirs) == [theirRow])
+    }
+
+    @Test("Route metadata expires on its own schedule and expired invitations are revoked")
+    func routeMetadataPruning() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let recorder = Recorder()
+        let h = try harness(identity: local, recorder: recorder)
+        defer { h.cleanup() }
+        let now = Int64(Date().timeIntervalSince1970)
+        h.defaults.set(["old": now - PeerPush.replayRetentionSeconds - 1], forKey: "peer.received.stale")
+        h.defaults.set(["new": now], forKey: "peer.received.fresh")
+        h.defaults.set(Double(now - 32 * 86_400), forKey: "peer.registration.stale")
+        h.defaults.set(Double(now - 3_600), forKey: "peer.registration.fresh")
+        h.defaults.set(Double(now) - CKContainer.legacyKeyMaxGraceSeconds - 1, forKey: "peer.rotate.sent.stale")
+        try h.push.saveCredential(["cred", String(now - 32 * 86_400)], for: PeerPush.pendingRevokePrefix + "stale")
+        let old = (now - 2 * 86_400) * 1000
+        let link = try PhoneGroupLink(owner: local.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: UUID(), generation: old, title: "Crew", sentAt: old / 1000))
+        let inviteSlot = "peer.invite." + local.publicKey.rawRepresentation.pushBase64 + "." + link.route
+        try h.push.saveCredential([link.url.absoluteString, "invite-cred"], for: inviteSlot)
+
+        h.push.pruneRouteMetadata(now: now)
+
+        #expect(h.defaults.object(forKey: "peer.received.stale") == nil)
+        #expect(h.defaults.object(forKey: "peer.received.fresh") != nil)
+        #expect(h.defaults.object(forKey: "peer.registration.stale") == nil)
+        #expect(h.defaults.object(forKey: "peer.registration.fresh") != nil)
+        #expect(h.defaults.object(forKey: "peer.rotate.sent.stale") == nil)
+        #expect(h.push.storedCredential(for: PeerPush.pendingRevokePrefix + "stale") == nil)
+        #expect(h.push.storedCredential(for: inviteSlot) == nil)
+        for _ in 0..<100 where recorder.requests.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(recorder.requests == [["action": "revoke", "route": link.route, "owner": "invite-cred"]])
+    }
+
+    @Test("Owner-minted links survive a wall-clock rollback past the allowed skew")
+    func linkClockRollback() async throws {
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let joiner = Curve25519.KeyAgreement.PrivateKey()
+        let h = try harness(identity: owner)
+        defer { h.cleanup() }
+        let real: Int64 = 1_800_000_000_000
+        let rolledBack = real - 3 * 86_400_000
+        let group = UUID()
+        h.defaults.set(real, forKey: "peer.invite.generation." + owner.publicKey.rawRepresentation.pushBase64 + "." + group.uuidString)
+        let generation = h.push.nextInvitationGeneration(for: group, key: owner, now: rolledBack)
+        #expect(generation > real)
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: group, generation: generation, title: "Crew", sentAt: generation / 1000))
+        try h.push.saveLink(link, credential: "cred", now: rolledBack)
+
+        #expect(try PhoneGroupLink(link.url.absoluteString, now: rolledBack, ownerMinted: true).route == link.route)
+        h.push.pruneRouteMetadata(now: rolledBack / 1000)
+        let slot = "peer.invite." + owner.publicKey.rawRepresentation.pushBase64 + "." + link.route
+        #expect(h.push.storedCredential(for: slot)?.first == link.url.absoluteString)
+        #expect(try link.claimant(link.request(using: joiner), key: owner, now: rolledBack)
+            == joiner.publicKey.rawRepresentation)
+        #expect(throws: (any Error).self) { try PhoneGroupLink(link.url.absoluteString, now: rolledBack) }
+        #expect(throws: (any Error).self) {
+            try PhoneGroupLink(link.url.absoluteString, now: generation + 86_400_001, ownerMinted: true)
+        }
+    }
+
+    @Test("Refresh re-registers owner-minted links after the wall clock rolled back past the allowed skew")
+    func linkClockRollbackRefresh() async throws {
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let recorder = Recorder()
+        let h = try harness(identity: owner, recorder: recorder, token: "synthetic-fcm")
+        defer { h.cleanup() }
+        // Minted before the clock moved back three days, so its generation is ahead of the current clock.
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let generation = now + 3 * 86_400_000
+        let link = try PhoneGroupLink(owner: owner.publicKey.rawRepresentation, offer: GroupSignal(
+            action: .invite, group: UUID(), generation: generation, title: "Crew", sentAt: generation / 1000))
+        try h.push.saveLink(link, credential: "cred", now: now)
+
+        h.push.refresh()
+        await h.push.registration?.value
+        #expect(recorder.requests.contains { $0["action"] == "register" && $0["route"] == link.route && $0["owner"] == "cred" })
+
+        // After an account-change retirement clears the stamps, the next refresh registers it again.
+        h.push.resetForAccountChange()
+        await h.push.accountRetirement?.value
+        #expect(recorder.requests.contains { $0["action"] == "revoke" && $0["route"] == link.route })
+        recorder.requests.removeAll()
+        h.push.refresh()
+        await h.push.registration?.value
+        #expect(recorder.requests.contains { $0["action"] == "register" && $0["route"] == link.route && $0["owner"] == "cred" })
+    }
+
+    @Test("Pre-upgrade invite titles are normalized on receive while legacy links are rejected")
+    func legacyInviteTitles() throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        func legacyInvite(_ title: String, action: UInt8 = 1) -> Data {
+            var data = Data("FPG1".utf8)
+            data.append(action)
+            withUnsafeBytes(of: (now / 1000).bigEndian) { data.append(contentsOf: $0) }
+            data.append(Data(repeating: 1, count: 16))
+            withUnsafeBytes(of: UUID().uuid) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: now.bigEndian) { data.append(contentsOf: $0) }
+            data.append(contentsOf: title.utf8)
+            return data
+        }
+        let cases = [
+            "Team\u{07} \u{202E}one": "Team one",
+            String(repeating: "a", count: 109) + " ": String(repeating: "a", count: 109),
+            " Crew\u{2066}": "Crew",
+        ]
+        for (raw, expected) in cases {
+            #expect(try GroupSignal.decode(legacyInvite(raw), now: now / 1000).title == expected)
+            #expect(try GroupSignal.decode(legacyInvite(raw, action: 10), now: now / 1000).title == expected)
+            let owner = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let url = PhoneGroupLink.web + (owner + legacyInvite(raw)).pushBase64
+            #expect(throws: (any Error).self) { try PhoneGroupLink(url, now: now) }
+        }
+    }
+
+    @Test("Title and sender normalization fixtures are byte-identical to Android")
+    func sharedNormalizationFixtures() {
+        // Same table as PeerMigrationGapTest.sharedTitleAndSenderNormalizationFixturesMatchIos.
+        let titles: [(String, String)] = [
+            ("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Crew", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} Crew"),
+            ("\u{202E}evilTitle\u{2066}x\u{2069}", "evilTitlex"),
+            ("a\u{0}b\u{7}c\u{85}d", "abcd"),
+            ("Zero\u{200B}Width\u{AD}Soft\u{FEFF}End", "Zero\u{200B}Width\u{AD}Soft\u{FEFF}End"),
+            (String(repeating: "a", count: 109) + " b", String(repeating: "a", count: 109)),
+            (String(repeating: "a", count: 108) + "\u{1F30E}", String(repeating: "a", count: 108)),
+            (" \t ", "Group"),
+            ("  Team \u{9}", "Team"),
+        ]
+        for (input, expected) in titles {
+            #expect(Array(normalizeGroupTitle(input).utf8) == Array(expected.utf8), "\(input)")
+        }
+        let senders: [(String, String)] = [
+            ("iPhone", ""), ("FLASHPAPER user", ""), ("Android", ""), ("-", ""), ("flashpaper Member", ""),
+            ("Ada\u{200D}\u{202E}", "Ada\u{200D}"),
+            (String(repeating: "b", count: 130), String(repeating: "b", count: 109)),
+            (String(repeating: "\u{E9}", count: 60), String(repeating: "\u{E9}", count: 54)),
+        ]
+        for (input, expected) in senders {
+            #expect(Array(FlashPreview(sender: input, type: 1).sender.utf8) == Array(expected.utf8), "\(input)")
+        }
+    }
+
+    @Test("Membership history merges by generation exactly like Android")
+    func sharedMembershipMergeFixture() throws {
+        // Same sequences as PeerMigrationGapTest.membershipHistoryMergeMatchesIosFixture.
+        let group = try #require(UUID(uuidString: "12345678-ABCD-4000-8000-000000000001"))
+        let peer = Data(repeating: 7, count: 32)
+        func row(_ generation: Int64, _ state: PhoneMembership.State, _ title: String = "t") -> PhoneMembership {
+            PhoneMembership(group: group, title: title, peer: peer, owned: false, generation: generation, state: state)
+        }
+        let cases: [([PhoneMembership], PhoneMembership)] = [
+            ([row(10, .member), row(20, .invited)], row(20, .invited)),
+            ([row(20, .invited), row(10, .member)], row(20, .invited)),
+            ([row(10, .member), row(10, .closed)], row(10, .closed)),
+            ([row(10, .closed), row(10, .member)], row(10, .closed)),
+            ([row(10, .invited), row(10, .joining)], row(10, .joining)),
+            ([row(10, .joining), row(10, .invited)], row(10, .joining)),
+            ([row(10, .invited, "a"), row(10, .invited, "b")], row(10, .invited, "b")),
+            ([row(10, .member, "a"), row(10, .member, "b")], row(10, .member, "b")),
+        ]
+        for (input, expected) in cases { #expect(mergeMembershipHistory(input) == [expected]) }
+    }
+
+    @Test("Renames reach members and pending invitations, and duplicate records never trap")
+    func groupTitleSync() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let invitee = Curve25519.KeyAgreement.PrivateKey()
+        let linked = Curve25519.KeyAgreement.PrivateKey()
+        let recorder = Recorder()
+        let h = try harness(identity: local, recorder: recorder)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: invitee.publicKey.rawRepresentation)
+        let group = UUID()
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        var member = PhoneMembership(group: group, title: "Old", peer: linked.publicKey.rawRepresentation, owned: true,
+                                     generation: now, state: .member)
+        member.viaLink = true
+        let pending = PhoneMembership(group: group, title: "Old", peer: invitee.publicKey.rawRepresentation, owned: true,
+                                      generation: now, state: .invited)
+        h.push.replaceRows([member, pending], key: local)
+        let zone = CKRecordZone.ID(zoneName: "Groups", ownerName: CKCurrentUserDefaultName)
+        let record = CKRecord(recordType: "Group", recordID: .init(recordName: group.uuidString, zoneID: zone))
+        record[GroupKey.name] = "  New\u{202E} name "
+        let duplicate = CKRecord(recordType: "Group", recordID: .init(recordName: group.uuidString, zoneID: zone))
+        duplicate[GroupKey.name] = "Other"
+
+        h.push.syncGroupTitles([record, duplicate])
+
+        #expect(h.push.rows(local).map(\.title) == ["New name", "New name"])
+        for _ in 0..<200 where recorder.requests.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let updates = try recorder.requests.filter { $0["action"] == "group" }.map { request in
+            let receiver = try [linked, invitee].compactMap { key -> PeerChannel? in
+                let channel = try PeerChannel(local: key, peer: local.publicKey.rawRepresentation)
+                return channel.incoming == request["route"] ? channel : nil
+            }.first
+            return try GroupSignal.decode(try #require(receiver).decrypt(request["box"] ?? ""), now: now / 1000)
+        }
+        #expect(updates.count == 2)
+        #expect(updates.allSatisfy { $0.action == .update && $0.title == "New name" })
+        let signal = try #require(updates.first)
+        let sender = Data(repeating: 3, count: 32)
+        for state in [PhoneMembership.State.invited, .joining, .member] {
+            let received = PhoneMembership(group: group, title: "Old", peer: sender, owned: false,
+                                           generation: now, state: state)
+            #expect(GroupEffect.apply(signal, from: sender, rows: [received], now: now)?.entry.title == "New name")
+        }
+    }
+
+    @Test("A member stores only member-row rosters and never an older snapshot")
+    func rosterCacheOrdering() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = PhoneProfileCache(directory: directory)
+        let local = Data(repeating: 1, count: 32)
+        let member = row(Data(repeating: 2, count: 32))
+        let firstBytes = try #require(PhoneRoster.encode([.init(name: "Ada"), .init(name: "Bo")], showMembers: true))
+        let secondBytes = try #require(PhoneRoster.encode([.init(name: "Ada")], showMembers: false))
+        let first = try #require(PhoneRoster(payload: firstBytes, sent: 10))
+        let older = try #require(PhoneRoster(payload: secondBytes, sent: 9))
+        let newer = try #require(PhoneRoster(payload: secondBytes, sent: 11))
+        #expect(cache.update(first, row: member, local: local))
+        #expect(!cache.update(older, row: member, local: local))
+        #expect(cache.roster(member, local: local) == first)
+        #expect(cache.update(newer, row: member, local: local))
+        #expect(cache.roster(member, local: local)?.people.count == 1)
+        let owned = PhoneMembership(group: member.group, title: member.title, peer: member.peer, owned: true,
+                                    generation: member.generation, state: .member)
+        #expect(!cache.update(first, row: owned, local: local))
+        #expect(!cache.update(first, row: row(member.peer, state: .invited), local: local))
+        #expect(PhoneRoster(payload: Data([9]), sent: 12) == nil)
+    }
+}
+
+/// Suspends one asynchronous send step until the test has cancelled the send.
+@MainActor
+private final class AsyncGate {
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var isOpen = false
+    private(set) var entered = false
+
+    func wait() async {
+        entered = true
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiter = $0 }
+    }
+
+    func waitUntilEntered() async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !entered, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(entered)
+    }
+
+    func open() {
+        isOpen = true
+        waiter?.resume()
+        waiter = nil
+    }
+}
+
+/// A camera whose asynchronous send steps record what ran after a cancellation.
+@MainActor
+private final class SendCancellationHarness {
+    let camera = CameraViewController()
+    let group: CKRecord
+    let output = URL.temporaryDirectory.appending(path: "\(UUID().uuidString).jpg")
+    let photo: Data
+    var steps = CaptureSendSteps.live
+    private(set) var events = [String]()
+
+    init() throws {
+        camera.loadViewIfNeeded()
+        group = CKRecord(recordType: .group)
+        group[GroupKey.name] = "Friends"
+        photo = try #require(makeSolidImage(size: CGSize(width: 64, height: 64), color: .red).jpegData(compressionQuality: 0.8))
+        steps.preparePhoto = { _, _, _, _ in PreparedPhoto(data: Data([1, 2, 3]), uniformTypeIdentifier: "public.jpeg") }
+        steps.prepareMovie = { _, _, _, _ in throw CocoaError(.fileReadCorruptFile) }
+        steps.outputURL = { [unowned self] _ in
+            record("output")
+            return output
+        }
+        steps.resolveRecipients = { [unowned self] _ in
+            record("resolve")
+            return .failure(CancellationError())
+        }
+        steps.prepareMessages = { [unowned self] _, _ in
+            record("prepareMessages")
+            return .failed("Test")
+        }
+    }
+
+    func record(_ event: String) { events.append(event) }
+
+    func install() { camera.captureSendSteps = steps }
+
+    @discardableResult
+    func beginSend(photoID: Int64? = nil) -> UUID {
+        let sendID = UUID()
+        camera.startCancelCountdown(for: sendID)
+        if let photoID {
+            camera.photoCaptures[photoID] = .init(sendID: sendID, group: group, watermark: nil, sensors: CaptureSensors())
+        }
+        return sendID
+    }
+
+    func cancelSend() {
+        camera.perform(NSSelectorFromString("cancelSendAction"))
     }
 }

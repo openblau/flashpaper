@@ -12,10 +12,13 @@ import com.joeblau.flashpaper.core.model.PkiRepository
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.sensors.SensorAccess
 import com.joeblau.flashpaper.core.sensors.SensorSharingPrompt
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -208,6 +211,23 @@ class AuthAndOnboardingTest {
     }
 
     @Test
+    fun `LoggedInBootstrapCoordinator force refresh rechecks services after READY`() = runTest {
+        val events = mutableListOf<String>()
+        val coordinator = LoggedInBootstrapCoordinator(
+            pkiRepository = FakePkiRepository(events),
+            groupRepository = FakeGroupRepository(events, pendingInvitesProcessed = 1),
+            messageRepository = FakeMessageRepository(events, flushedCount = 1),
+        )
+
+        coordinator.bootstrapForUser("uid-123").getOrThrow()
+        val initialEvents = events.toList()
+        coordinator.bootstrapForUser("uid-123", forceRefresh = true).getOrThrow()
+
+        assertEquals(initialEvents + initialEvents, events)
+        assertEquals(LoggedInBootstrapStage.READY, coordinator.state.value.stage)
+    }
+
+    @Test
     fun `LoggedInBootstrapCoordinator aborts pipeline when key bootstrap fails`() = runTest {
         val events = mutableListOf<String>()
         val coordinator = LoggedInBootstrapCoordinator(
@@ -219,6 +239,74 @@ class AuthAndOnboardingTest {
         val result = coordinator.bootstrapForUser("uid-fail")
         assertTrue(result.isFailure)
         assertEquals(LoggedInBootstrapStage.FAILED, coordinator.state.value.stage)
+        assertEquals(listOf("pki.bootstrap"), events)
+    }
+
+    @Test
+    fun `LoggedInBootstrapCoordinator rolls back cancellation and permits a clean retry`() = runTest {
+        val events = mutableListOf<String>()
+        val pki = FakePkiRepository(events, bootstrapGate = CompletableDeferred())
+        val coordinator = LoggedInBootstrapCoordinator(
+            pkiRepository = pki,
+            groupRepository = FakeGroupRepository(events),
+            messageRepository = FakeMessageRepository(events),
+        )
+
+        val cancelled = launch { coordinator.bootstrapForUser("uid-cancelled") }
+        pki.bootstrapStarted.await()
+        assertEquals(LoggedInBootstrapStage.BOOTSTRAPPING_KEYS, coordinator.state.value.stage)
+        cancelled.cancel()
+        cancelled.join()
+
+        assertEquals(LoggedInBootstrapState(), coordinator.state.value)
+        pki.bootstrapGate = null
+        val retry = coordinator.bootstrapForUser("uid-retry")
+        assertTrue(retry.isSuccess)
+        assertEquals(LoggedInBootstrapStage.READY, coordinator.state.value.stage)
+        assertEquals("uid-retry", coordinator.state.value.bootstrappedUid)
+    }
+
+    @Test
+    fun `LoggedInBootstrapCoordinator reset cancels unfinished work without a stale ready write`() = runTest {
+        val events = mutableListOf<String>()
+        val pki = FakePkiRepository(events, bootstrapGate = CompletableDeferred())
+        val coordinator = LoggedInBootstrapCoordinator(
+            pkiRepository = pki,
+            groupRepository = FakeGroupRepository(events),
+            messageRepository = FakeMessageRepository(events),
+        )
+
+        val inFlight = launch { coordinator.bootstrapForUser("uid-old") }
+        pki.bootstrapStarted.await()
+        coordinator.reset()
+        inFlight.join()
+        pki.bootstrapGate?.complete(Unit)
+
+        assertTrue(inFlight.isCancelled)
+        assertEquals(LoggedInBootstrapState(), coordinator.state.value)
+        assertEquals(listOf("pki.bootstrap"), events)
+    }
+
+    @Test
+    fun `LoggedInBootstrapCoordinator reset also rejects work queued before reset`() = runTest {
+        val events = mutableListOf<String>()
+        val pki = FakePkiRepository(events, bootstrapGate = CompletableDeferred())
+        val coordinator = LoggedInBootstrapCoordinator(
+            pkiRepository = pki,
+            groupRepository = FakeGroupRepository(events),
+            messageRepository = FakeMessageRepository(events),
+        )
+
+        val active = launch(start = CoroutineStart.UNDISPATCHED) { coordinator.bootstrapForUser("uid-active") }
+        pki.bootstrapStarted.await()
+        val queued = launch(start = CoroutineStart.UNDISPATCHED) { coordinator.bootstrapForUser("uid-queued") }
+        coordinator.reset()
+        active.join()
+        queued.join()
+
+        assertTrue(active.isCancelled)
+        assertTrue(queued.isCancelled)
+        assertEquals(LoggedInBootstrapState(), coordinator.state.value)
         assertEquals(listOf("pki.bootstrap"), events)
     }
 
@@ -448,6 +536,8 @@ class AuthAndOnboardingTest {
             ByteArray(AvatarCompressor.MAX_BYTES + 1)
         }
         assertNull(impossible)
+        assertNull(AvatarCompressor.selectEncodedBytesWithinBudget { null })
+        assertNull(AvatarCompressor.selectEncodedBytesWithinBudget { ByteArray(0) })
     }
 
     // -------------------------------------------------------------------------
@@ -536,9 +626,15 @@ class AuthAndOnboardingTest {
     private class FakePkiRepository(
         private val events: MutableList<String>,
         private val shouldFail: Boolean = false,
+        bootstrapGate: CompletableDeferred<Unit>? = null,
     ) : PkiRepository {
+        var bootstrapGate: CompletableDeferred<Unit>? = bootstrapGate
+        val bootstrapStarted = CompletableDeferred<Unit>()
+
         override suspend fun ensureKeysBootstrapped(): Result<Unit> {
             events.add("pki.bootstrap")
+            bootstrapStarted.complete(Unit)
+            bootstrapGate?.await()
             return if (shouldFail) Result.failure(IllegalStateException("key error")) else Result.success(Unit)
         }
 

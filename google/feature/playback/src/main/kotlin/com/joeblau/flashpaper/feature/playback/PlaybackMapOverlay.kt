@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -98,6 +99,8 @@ import coil3.imageLoader
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.toBitmap
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.maps.CameraUpdateFactory
 import com.google.android.gms.maps.model.CameraPosition
 import com.google.android.gms.maps.model.LatLng
@@ -409,7 +412,130 @@ object PrivacyMosaicGenerator {
 }
 
 @Volatile
-private var cachedGoogleMapsRuntimeReady: Boolean? = null
+private var cachedGoogleMapsApiKeyValid: Boolean? = null
+
+internal fun isGooglePlayServicesStatusUsable(status: Int): Boolean = status == ConnectionResult.SUCCESS
+
+/**
+ * `newLatLngBounds(bounds, paddingPx)` is applied inside the viewport left after the GoogleMap
+ * `contentPadding`, so both paddings must fit or the Maps SDK throws `IllegalStateException`.
+ */
+internal fun hasSufficientMapLayoutForBounds(
+    widthPx: Int,
+    heightPx: Int,
+    paddingPx: Int,
+    contentPaddingHorizontalPx: Int = 0,
+    contentPaddingVerticalPx: Int = 0,
+): Boolean {
+    if (paddingPx < 0 || contentPaddingHorizontalPx < 0 || contentPaddingVerticalPx < 0) return false
+    val usableWidth = widthPx.toLong() - contentPaddingHorizontalPx.toLong()
+    val usableHeight = heightPx.toLong() - contentPaddingVerticalPx.toLong()
+    return usableWidth > paddingPx.toLong() * 2L && usableHeight > paddingPx.toLong() * 2L
+}
+
+internal const val PLAYBACK_MAP_BOUNDS_PADDING_PX: Int = 72
+private val PlaybackMapContentBottomPadding = 64.dp
+
+/** Camera command the live playback map applies for its current inputs. */
+internal sealed interface PlaybackCameraPlan {
+    /** The camera already sits at the pose committed by the tilt drag. */
+    data object AlreadyPositioned : PlaybackCameraPlan
+
+    /** The viewport is too small for bounds fitting; wait for the next layout pass. */
+    data object AwaitLayout : PlaybackCameraPlan
+
+    data class FitBounds(
+        val senderLat: Double,
+        val senderLon: Double,
+        val viewerLat: Double,
+        val viewerLon: Double,
+        val paddingPx: Int,
+    ) : PlaybackCameraPlan
+
+    data class FocusSender(
+        val lat: Double,
+        val lon: Double,
+        val zoom: Float,
+        val tilt: Float,
+        val bearing: Float,
+    ) : PlaybackCameraPlan
+}
+
+/** Observed live camera pose, used to decide whether a committed tilt drag already matches. */
+internal data class ObservedPlaybackCamera(
+    val lat: Double,
+    val lon: Double,
+    val zoom: Float,
+    val bearing: Float,
+)
+
+internal fun planPlaybackCamera(
+    senderLat: Double,
+    senderLon: Double,
+    viewerLat: Double?,
+    viewerLon: Double?,
+    controlState: PlaybackMapControlState,
+    committedDragTilt: Float?,
+    camera: ObservedPlaybackCamera,
+    mapWidthPx: Int,
+    mapHeightPx: Int,
+    contentPaddingHorizontalPx: Int,
+    contentPaddingVerticalPx: Int,
+): PlaybackCameraPlan {
+    if (committedDragTilt != null &&
+        controlState.framing == MapCameraFraming.SENDER_ONLY &&
+        abs(committedDragTilt - controlState.effectivePitchDegrees) < 0.25f &&
+        abs(camera.zoom - controlState.zoom.googleZoom) < 0.25f &&
+        abs(camera.bearing - controlState.effectiveBearingDegrees) < 0.5f &&
+        // Sender coordinates may have changed during the drag; only skip when still on target.
+        abs(camera.lat - senderLat) < 1e-6 &&
+        abs(camera.lon - senderLon) < 1e-6
+    ) {
+        return PlaybackCameraPlan.AlreadyPositioned
+    }
+    val shouldFitBothLocations = controlState.framing == MapCameraFraming.BOTH_LOCATIONS &&
+        viewerLat != null &&
+        viewerLon != null &&
+        Formatters.haversineMeters(senderLat, senderLon, viewerLat, viewerLon) >= 5.0
+    if (shouldFitBothLocations) {
+        if (!hasSufficientMapLayoutForBounds(
+                mapWidthPx,
+                mapHeightPx,
+                PLAYBACK_MAP_BOUNDS_PADDING_PX,
+                contentPaddingHorizontalPx,
+                contentPaddingVerticalPx,
+            )
+        ) {
+            return PlaybackCameraPlan.AwaitLayout
+        }
+        return PlaybackCameraPlan.FitBounds(
+            senderLat = senderLat,
+            senderLon = senderLon,
+            viewerLat = checkNotNull(viewerLat),
+            viewerLon = checkNotNull(viewerLon),
+            paddingPx = PLAYBACK_MAP_BOUNDS_PADDING_PX,
+        )
+    }
+    return PlaybackCameraPlan.FocusSender(
+        lat = senderLat,
+        lon = senderLon,
+        zoom = controlState.zoom.googleZoom,
+        tilt = controlState.effectivePitchDegrees,
+        bearing = controlState.effectiveBearingDegrees,
+    )
+}
+
+/**
+ * Live maps need a real API key and a usable Play Services install. The key never changes at
+ * runtime, but Play Services can be updating, disabled or re-enabled, so its status is asked
+ * every time instead of being cached for the life of the process.
+ */
+internal fun isGoogleMapsRuntimeReady(
+    hasValidApiKey: () -> Boolean,
+    playServicesStatus: () -> Int,
+): Boolean = runCatching {
+    hasValidApiKey() && isGooglePlayServicesStatusUsable(playServicesStatus())
+}.getOrDefault(false)
 
 private val SatelliteBackgroundBrush: Brush = Brush.verticalGradient(
     listOf(Color(0xFF10221C), Color(0xFF0A171C)),
@@ -421,14 +547,23 @@ private val MapGlassPillShape: RoundedCornerShape = RoundedCornerShape(24.dp)
 
 /**
  * Checks whether a real Google Maps API key is declared in `AndroidManifest.xml` AND Google Play
- * Services is installed, so missing-key or offline environments smoothly use the stylized dark
- * vector/satellite fallback map without crashing the Google Maps SDK.
+ * Services is available, so missing-key, unavailable-service, or offline environments smoothly use
+ * the stylized dark vector/satellite fallback map without crashing the Google Maps SDK.
  *
- * Cached process-wide so repeated card transitions never execute `PackageManager` IPCs.
+ * The manifest key lookup is cached process-wide; Play Services availability is re-checked on each
+ * call (once per map composition) so a transient `SERVICE_UPDATING` or a later disable is noticed.
  */
-fun isGoogleMapsRuntimeReady(context: Context): Boolean {
-    cachedGoogleMapsRuntimeReady?.let { return it }
-    val ready = runCatching {
+fun isGoogleMapsRuntimeReady(context: Context): Boolean = isGoogleMapsRuntimeReady(
+    hasValidApiKey = {
+        cachedGoogleMapsApiKeyValid ?: hasValidGoogleMapsApiKey(context).also {
+            cachedGoogleMapsApiKeyValid = it
+        }
+    },
+    playServicesStatus = { GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context) },
+)
+
+private fun hasValidGoogleMapsApiKey(context: Context): Boolean =
+    runCatching {
         val pm = context.packageManager
         val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getApplicationInfo(
@@ -445,19 +580,8 @@ fun isGoogleMapsRuntimeReady(context: Context): Boolean {
             !apiKey.contains("PLACEHOLDER", ignoreCase = true) &&
             !apiKey.equals("REPLACE_ME", ignoreCase = true) &&
             !apiKey.equals("DEBUG", ignoreCase = true)
-        if (!hasValidKey) return@runCatching false
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageInfo("com.google.android.gms", PackageManager.PackageInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo("com.google.android.gms", 0)
-        }
-        true
+        hasValidKey
     }.getOrDefault(false)
-    cachedGoogleMapsRuntimeReady = ready
-    return ready
-}
 
 /**
  * Nearest-neighbor enlarged privacy mosaic rendered in place of the map whenever a tap does
@@ -669,6 +793,8 @@ private fun LiveGooglePlaybackMap(
             .build()
     }
     var mapLoaded by remember { mutableStateOf(false) }
+    var mapSize by remember { mutableStateOf(IntSize.Zero) }
+    val contentPaddingVerticalPx = with(LocalDensity.current) { PlaybackMapContentBottomPadding.roundToPx() }
     var lastInteractiveMovedTilt by remember { mutableStateOf<Float?>(null) }
 
     // Interactive tilt slider drag: stream live tilt directly via synchronous camera move()
@@ -700,6 +826,7 @@ private fun LiveGooglePlaybackMap(
     // Discrete camera updates (zoom +/-, 2D/3D toggle, framing toggle, new card coordinates).
     LaunchedEffect(
         mapLoaded,
+        mapSize,
         senderLatLng,
         viewerLatLng,
         controlState.zoom,
@@ -709,46 +836,56 @@ private fun LiveGooglePlaybackMap(
         reduceMotion,
     ) {
         if (!mapLoaded || isDraggingTilt.value) return@LaunchedEffect
-        val committedFromDrag = lastInteractiveMovedTilt
-        if (committedFromDrag != null &&
-            controlState.framing == MapCameraFraming.SENDER_ONLY &&
-            abs(committedFromDrag - controlState.effectivePitchDegrees) < 0.25f &&
-            abs(cameraPositionState.position.zoom - controlState.zoom.googleZoom) < 0.25f &&
-            abs(cameraPositionState.position.bearing - controlState.effectiveBearingDegrees) < 0.5f
-        ) {
-            // Camera is already positioned at the final dragged tilt; skip redundant 280ms animate().
-            lastInteractiveMovedTilt = null
-            return@LaunchedEffect
-        }
+        val livePosition = cameraPositionState.position
+        val plan = planPlaybackCamera(
+            senderLat = senderLat,
+            senderLon = senderLon,
+            viewerLat = viewerLatLng?.latitude,
+            viewerLon = viewerLatLng?.longitude,
+            controlState = controlState,
+            committedDragTilt = lastInteractiveMovedTilt,
+            camera = ObservedPlaybackCamera(
+                lat = livePosition.target.latitude,
+                lon = livePosition.target.longitude,
+                zoom = livePosition.zoom,
+                bearing = livePosition.bearing,
+            ),
+            mapWidthPx = mapSize.width,
+            mapHeightPx = mapSize.height,
+            contentPaddingHorizontalPx = 0,
+            contentPaddingVerticalPx = contentPaddingVerticalPx,
+        )
         lastInteractiveMovedTilt = null
-
-        val update = if (
-            controlState.framing == MapCameraFraming.BOTH_LOCATIONS &&
-            viewerLatLng != null &&
-            viewerLat != null &&
-            viewerLon != null &&
-            Formatters.haversineMeters(senderLat, senderLon, viewerLat, viewerLon) >= 5.0
-        ) {
-            val bounds = LatLngBounds.Builder()
-                .include(senderLatLng)
-                .include(viewerLatLng)
-                .build()
-            CameraUpdateFactory.newLatLngBounds(bounds, 72)
-        } else {
-            val cameraPos = CameraPosition.Builder()
-                .target(senderLatLng)
-                .zoom(controlState.zoom.googleZoom)
-                .tilt(controlState.effectivePitchDegrees)
-                .bearing(controlState.effectiveBearingDegrees)
-                .build()
-            CameraUpdateFactory.newCameraPosition(cameraPos)
+        val update = when (plan) {
+            // Camera is already at the final dragged tilt (skip a redundant 280ms animate()), or
+            // the viewport is too small to fit bounds yet (the mapSize key re-runs this effect).
+            PlaybackCameraPlan.AlreadyPositioned, PlaybackCameraPlan.AwaitLayout -> return@LaunchedEffect
+            is PlaybackCameraPlan.FitBounds -> {
+                val bounds = LatLngBounds.Builder()
+                    .include(LatLng(plan.senderLat, plan.senderLon))
+                    .include(LatLng(plan.viewerLat, plan.viewerLon))
+                    .build()
+                CameraUpdateFactory.newLatLngBounds(bounds, plan.paddingPx)
+            }
+            is PlaybackCameraPlan.FocusSender -> {
+                val cameraPos = CameraPosition.Builder()
+                    .target(LatLng(plan.lat, plan.lon))
+                    .zoom(plan.zoom)
+                    .tilt(plan.tilt)
+                    .bearing(plan.bearing)
+                    .build()
+                CameraUpdateFactory.newCameraPosition(cameraPos)
+            }
         }
 
+        // The Maps SDK can still reject a bounds update (for example if the view shrinks between
+        // the layout check and the move); skip this pass rather than crash the playback screen.
+        val moveSafely = { runCatching { cameraPositionState.move(update) } }
         if (reduceMotion) {
-            cameraPositionState.move(update)
+            moveSafely()
         } else {
             runCatching { cameraPositionState.animate(update, durationMs = 280) }
-                .onFailure { cameraPositionState.move(update) }
+                .onFailure { moveSafely() }
         }
     }
 
@@ -787,12 +924,14 @@ private fun LiveGooglePlaybackMap(
     val pinLabel = senderName?.trim()?.takeIf { it.isNotEmpty() && it != "-" } ?: "Sender"
 
     GoogleMap(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { mapSize = it },
         cameraPositionState = cameraPositionState,
         properties = mapProperties,
         uiSettings = mapUiSettings,
         mapColorScheme = ComposeMapColorScheme.DARK,
-        contentPadding = PaddingValues(bottom = 64.dp),
+        contentPadding = PaddingValues(bottom = PlaybackMapContentBottomPadding),
         onMapLoaded = { mapLoaded = true },
     ) {
         if (polylinePoints != null) {

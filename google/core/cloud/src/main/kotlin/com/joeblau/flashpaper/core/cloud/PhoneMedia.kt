@@ -151,7 +151,7 @@ internal data class PeerDriveMedia(
         if (!sender.owned || !matches(sender, true)) return emptyList()
         return members.filter {
             it.owned && it.peer != sender.peer && it.group.equals(group, ignoreCase = true) &&
-                it.state == MEMBER && it.generation <= sent
+                it.state == MEMBER && it.generation <= sent + DAY_MS
         }
     }
 
@@ -688,6 +688,7 @@ internal class PhoneMedia(
     private val drive: PeerDriveTransport? = null,
 ) {
     private val files = context.filesDir
+    private val root = File(context.noBackupFilesDir, "peer-media")
     private val history = context.getSharedPreferences("peer_media_receipts", Context.MODE_PRIVATE)
     private val queueLock = Any()
     private val syncMutex = Mutex()
@@ -722,7 +723,41 @@ internal class PhoneMedia(
         }
     }
 
+    @Synchronized fun stop() {
+        syncJob?.cancel()
+        syncJob = null
+    }
+
+    @Synchronized
+    fun onAccountTransition() {
+        syncJob?.cancel()
+        syncJob = null
+        val waiters = backgroundWaiters.values.toList()
+        backgroundWaiters.clear()
+        waiters.forEach { it.cancel() }
+        lastProfileDigest.clear()
+        lastRosterDigest.clear()
+        lastRosterRequestMs.clear()
+    }
+
+    @Synchronized
+    fun deleteAccountTransferData(routes: Set<String>) {
+        onAccountTransition()
+        synchronized(queueLock) {
+            val editor = history.edit()
+            for (route in routes) {
+                val directory = File(root, route)
+                if (directory.exists() && !directory.deleteRecursively()) {
+                    throw IOException("Unable to delete account peer media.")
+                }
+                editor.remove("ids.$route").remove(route).remove("updated.$route")
+            }
+            check(editor.commit()) { "Unable to delete account peer transfer receipts." }
+        }
+    }
+
     fun refresh() {
+        pruneRouteMetadata(System.currentTimeMillis())
         val current = syncJob
         if (current?.isActive == true) return
         syncJob = scope.launch(Dispatchers.IO) {
@@ -761,8 +796,58 @@ internal class PhoneMedia(
             val trimmed = receipts.toList().takeLast(2048)
             history.edit()
                 .putString("ids.$route", trimmed.joinToString(","))
+                .putLong("updated.$route", System.currentTimeMillis())
                 .remove(route)
                 .commit()
+        }
+    }
+
+    internal fun retireRoute(route: String) {
+        synchronized(queueLock) {
+            history.edit().remove("ids.$route").remove(route).remove("updated.$route").commit()
+        }
+        runCatching { File(root, route).deleteRecursively() }
+    }
+
+    internal fun retireChannel(channel: PeerChannel) {
+        retireRoute(channel.incoming)
+        refresh()
+    }
+
+    internal fun migrateChannel(old: PeerChannel, new: PeerChannel) {
+        if (old.incoming == new.incoming) return
+        synchronized(queueLock) {
+            val migrated = LinkedHashSet<String>()
+            migrated.addAll(readOrderedReceipts(old.incoming))
+            migrated.addAll(readOrderedReceipts(new.incoming))
+            val change = history.edit()
+                .putString("ids.${new.incoming}", migrated.toList().takeLast(2048).joinToString(","))
+                .remove("ids.${old.incoming}").remove(old.incoming)
+            val updated = history.getLong("updated.${old.incoming}", 0L)
+            if (updated > history.getLong("updated.${new.incoming}", 0L)) {
+                change.putLong("updated.${new.incoming}", updated)
+            }
+            change.remove("updated.${old.incoming}").commit()
+        }
+        runCatching { File(root, old.incoming).deleteRecursively() }
+        refresh()
+    }
+
+    internal fun pruneRouteMetadata(now: Long) {
+        synchronized(queueLock) {
+            val changes = history.edit()
+            val all = history.all
+            for ((key, value) in all) {
+                if (key.startsWith("updated.") && value is Long && value < now - 2 * PeerDriveMedia.DAY_MS) {
+                    val route = key.removePrefix("updated.")
+                    changes.remove(key).remove("ids.$route").remove(route)
+                } else if (key.startsWith("ids.") || value is Set<*>) {
+                    // Histories written before route stamps existed start their retention now (#85 C0141).
+                    val route = if (key.startsWith("ids.")) key.removePrefix("ids.") else key
+                    if ("updated.$route" !in all) changes.putLong("updated.$route", now)
+                }
+            }
+            changes.apply()
         }
     }
 

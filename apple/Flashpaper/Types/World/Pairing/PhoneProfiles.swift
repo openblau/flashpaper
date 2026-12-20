@@ -39,6 +39,11 @@ nonisolated struct PhoneProfile: Codable, Equatable, Sendable {
         return clean as Data
     }
 
+    var payload: Data {
+        let name = Data((name ?? "").utf8)
+        return Data([UInt8(name.count)]) + name + (jpeg ?? Data())
+    }
+
     var portrait: GroupMemberGrid.Portrait {
         .init(name: name, photo: jpeg.flatMap { UIImage(data: $0) })
     }
@@ -46,11 +51,11 @@ nonisolated struct PhoneProfile: Codable, Equatable, Sendable {
     // Older phones can supply a name or photo on a direct flash. A delayed
     // flash must never replace a newer explicit profile.
     func merging(_ old: Self?) -> Self? {
-        guard name != nil || jpeg != nil else { return nil }
         guard let old else { return self }
         guard sent >= old.sent else { return nil }
-        let next = Self(name: sent == 0 ? old.name ?? name : name ?? old.name,
-                        jpeg: sent == 0 ? old.jpeg ?? jpeg : jpeg ?? old.jpeg, sent: sent)
+        if sent > 0 { return self == old ? nil : self }
+        guard name != nil || jpeg != nil else { return nil }
+        let next = Self(name: old.name ?? name, jpeg: old.jpeg ?? jpeg, sent: sent)
         return next == old ? nil : next
     }
 }
@@ -118,35 +123,46 @@ struct PhoneProfileCache {
 
 extension PeerPush {
     func profile(for row: PhoneMembership) -> PhoneProfile? {
-        guard let local = localKey(for: row.peer)?.publicKey.rawRepresentation else { return nil }
+        guard let local = localKey(for: row)?.publicKey.rawRepresentation else { return nil }
         let direct = profiles.read(row, local: local)
         guard !row.owned, direct?.jpeg == nil || direct?.name == nil,
               let owner = profiles.roster(row, local: local)?.people.first else { return direct }
         return PhoneProfile(name: direct?.name ?? owner.name, jpeg: direct?.jpeg ?? owner.jpeg)
     }
 
+    // Resolve by row, not peer: a peer paired under both identities can hold a row only under legacy.
     func roster(for row: PhoneMembership) -> PhoneRoster? {
-        guard let local = localKey(for: row.peer)?.publicKey.rawRepresentation else { return nil }
+        guard let local = localKey(for: row)?.publicKey.rawRepresentation else { return nil }
         return profiles.roster(row, local: local)
     }
 
     func remember(_ roster: PhoneRoster, for row: PhoneMembership, local: Data) {
-        guard local == localKey(for: row.peer)?.publicKey.rawRepresentation, memberships().contains(row),
+        guard local == localKey(for: row)?.publicKey.rawRepresentation, memberships().contains(row),
               profiles.update(roster, row: row, local: local) else { return }
         groupChanges.send()
     }
 
+    func storeRoster(_ payload: Data, sent: Int64, for row: PhoneMembership, local: Data) {
+        guard let roster = PhoneRoster(payload: payload, sent: sent) else { return }
+        remember(roster, for: row, local: local)
+    }
+
+    func requestPhoneRoster(_ row: PhoneMembership) {
+        guard !row.owned, row.state == .member, memberships().contains(row) else { return }
+        Task { await PhoneMedia.shared.requestRoster(row) }
+    }
+
     func remember(_ profile: PhoneProfile, for row: PhoneMembership, local: Data) {
-        guard local == localKey(for: row.peer)?.publicKey.rawRepresentation, memberships().contains(row),
+        guard local == localKey(for: row)?.publicKey.rawRepresentation, memberships().contains(row),
               profiles.update(profile, row: row, local: local) else { return }
         groupChanges.send()
     }
 
     func phonePortraits(for group: CKRecord, excluding recipient: Data? = nil) -> [GroupMemberGrid.Portrait] {
-        guard group.isOwnedByCurrentUser else { return [] }
+        guard group.isOwnedByCurrentUser, identity() != nil else { return [] }
         let rows = GroupMemberGrid.phoneMembers(in: memberships(), group: group.recordID.recordName, excluding: recipient)
         return rows.map { row in
-            let profile = self.profile(for: row)
+            let profile = profile(for: row)
             // Local nicknames belong to this viewer only.
             let name = recipient == nil ? customLabel(row.peer) ?? profile?.name : profile?.name
             return .init(name: name, photo: profile?.portrait.photo)

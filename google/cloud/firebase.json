@@ -20,6 +20,10 @@
     ],
     "rewrites": [
       {
+        "source": "/join/assets/**",
+        "function": { "functionId": "invitePreview", "region": "us-central1" }
+      },
+      {
         "source": "/join{,/,/invite,/card.jpg}",
         "function": { "functionId": "invitePreview", "region": "us-central1" }
       }
@@ -64,5 +68,11 @@
         "npm --prefix \"$RESOURCE_DIR\" run build"
       ]
     }
-  ]
+  ],
+  "emulators": {
+    "auth": { "port": 9099 },
+    "firestore": { "port": 8080 },
+    "storage": { "port": 9199 },
+    "ui": { "enabled": false }
+  }
 }

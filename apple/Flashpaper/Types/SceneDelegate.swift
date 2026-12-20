@@ -1,5 +1,5 @@
 // SceneDelegate.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import CloudKit
 import Combine
@@ -16,7 +16,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func scene(_ scene: UIScene,
                willConnectTo _: UISceneSession,
-               options connectionOptions: UIScene.ConnectionOptions) {
+               options connectionOptions: UIScene.ConnectionOptions)
+    {
         guard let windowScene = scene as? UIWindowScene else { return }
         if ProcessInfo.processInfo.isRunningUnitTests {
             let hostWindow = UIWindow(windowScene: windowScene)
@@ -53,9 +54,17 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         Current.cloudKitGroupsSubject
             .compactMap { $0 }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] groups in
+                PeerPush.shared.syncGroupTitles(groups)
                 self?.showPhoneLink()
                 Task { await PeerPush.shared.checkDeliveredGroups() }
+            }
+            .store(in: &cancellables)
+        Current.identityConflictSubject
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] conflict in
+                if conflict { self?.showIdentityConflict() }
             }
             .store(in: &cancellables)
         receivePhoneLink(connectionOptions.urlContexts)
@@ -81,6 +90,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         (window?.rootViewController as? RootViewController)?.restoreSessionIfNeeded()
     }
 
+    func sceneWillResignActive(_: UIScene) {
+        launchView?.finish()
+    }
+
     func sceneDidEnterBackground(_ scene: UIScene) {
         PhoneMedia.shared.stop()
         launchView?.finish()
@@ -94,7 +107,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         CATransaction.flush()
     }
 
-    func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
+    func scene(_: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
         receivePhoneLink(contexts)
         for context in contexts where SpotifyPhoneLogin.isCallback(context.url) {
             SpotifyClient.shared.phoneLogin.handle(context.url)
@@ -102,36 +115,72 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     static let pendingLink = "pending.phone.group.url"
-    private var presentingLink = false
+    private(set) var presentingLink = false
 
     private func receivePhoneLink(_ contexts: Set<UIOpenURLContext>) {
         if Self.queuePhoneLink(contexts.map(\.url)) { showPhoneLink() }
     }
 
     // Both cold starts and openURLContexts must survive onboarding and key setup.
-    static func queuePhoneLink(_ urls: [URL], defaults: UserDefaults = .standard) -> Bool {
+    static func queuePhoneLink(
+        _ urls: [URL],
+        defaults: UserDefaults = .standard,
+        credentials: PeerCredentialStore = .shared
+    ) -> Bool {
         guard let url = urls.first(where: { $0.absoluteString.hasPrefix(PhoneGroupLink.app) }) else { return false }
-        defaults.set(String(url.absoluteString.prefix(321)), forKey: Self.pendingLink)
-        return true
+        do {
+            try credentials.write([
+                String(url.absoluteString.prefix(321)),
+                Current.cloudKitUserSubject.value?.stableAccountIdentifier ?? "",
+            ], for: Self.pendingLink)
+            defaults.set(true, forKey: Self.pendingLink)
+            return true
+        } catch {
+            return false
+        }
     }
 
-    private func showPhoneLink() {
+    static func scopedPhoneLink(_ stored: [String]?, account: String, legacyAccount: String? = nil) -> [String]? {
+        guard let text = stored?.first, !text.isEmpty else { return nil }
+        let owner = stored?.count == 1 ? "" : stored?[1] ?? ""
+        guard owner.isEmpty || owner == account || owner == legacyAccount else { return nil }
+        return [text, account]
+    }
+
+    // Links are scoped to the stable creator account so an alias update keeps them.
+    static func scopedPhoneLink(_ stored: [String]?, for profile: CKRecord) -> [String]? {
+        scopedPhoneLink(stored, account: profile.stableAccountIdentifier, legacyAccount: profile.recordID.recordName)
+    }
+
+    func showPhoneLink() {
         guard !presentingLink, window?.windowScene?.activationState == .foregroundActive,
-              Current.cloudKitUserSubject.value != nil, Current.cloudKitGroupsSubject.value != nil,
-              let text = UserDefaults.standard.string(forKey: Self.pendingLink),
-              var presenter = window?.rootViewController else { return }
-        while let next = presenter.presentedViewController { presenter = next }
-        guard !(presenter is UIAlertController) else { return }
+              let profile = Current.cloudKitUserSubject.value,
+              Current.cloudKitGroupsSubject.value != nil else { return }
+        let stored = PeerCredentialStore.shared.read(Self.pendingLink)
+            ?? UserDefaults.standard.string(forKey: Self.pendingLink).map { [$0] }
+        guard let scoped = Self.scopedPhoneLink(stored, for: profile),
+              let text = scoped.first, var presenter = window?.rootViewController else { return }
+        if scoped != stored, (try? PeerCredentialStore.shared.write(scoped, for: Self.pendingLink)) != nil,
+           UserDefaults.standard.object(forKey: Self.pendingLink) is String {
+            UserDefaults.standard.removeObject(forKey: Self.pendingLink)
+        }
+        while let next = presenter.presentedViewController {
+            presenter = next
+        }
+        guard !(presenter is UIAlertController), presenter.canPresentGroupShare else { return }
         let link = try? PhoneGroupLink(text, now: Int64(Date().timeIntervalSince1970 * 1000))
         let alert = UIAlertController(title: link.map { "Join “\($0.offer.title)”?" } ?? "Invitation unavailable",
                                       message: link == nil ? "This link is invalid or expired. Ask for a new invitation."
-                                        : "Only join if you trust the sender. Keep both phones online to finish connecting.",
+                                          : "Only join if you trust the sender. Keep both phones online to finish connecting.",
                                       preferredStyle: .alert)
         presentingLink = true
         let finish = { [weak self] in
             guard let self else { return }
             presentingLink = false
-            if UserDefaults.standard.string(forKey: Self.pendingLink) == text {
+            let current = PeerCredentialStore.shared.read(Self.pendingLink)?.first
+                ?? UserDefaults.standard.string(forKey: Self.pendingLink)
+            if current == text {
+                PeerCredentialStore.shared.remove(Self.pendingLink)
                 UserDefaults.standard.removeObject(forKey: Self.pendingLink)
             }
         }
@@ -154,6 +203,33 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             })
         }
         presenter.present(alert, animated: true)
+        Task { @MainActor [weak self, weak presenter, alert] in
+            guard let self, self.presentingLink, presenter?.presentedViewController !== alert else { return }
+            self.presentingLink = false
+        }
+    }
+
+    /// Another device published this account's identity. Say why sending stopped and offer to use this device.
+    private func showIdentityConflict() {
+        guard var presenter = window?.rootViewController else { return }
+        while let next = presenter.presentedViewController {
+            presenter = next
+        }
+        guard !(presenter is UIAlertController) else { return }
+        let alert = UIAlertController(
+            title: "Flashpaper Is Active on Another Device",
+            message: "Your iCloud account set up Flashpaper on another iPhone or iPad, so this device can’t send taps. "
+                + "You can still open taps you already received. Using this device creates new keys and stops the other one from sending.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Not Now", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Use This Device", style: .destructive) { _ in
+            Task {
+                await CKContainer.flashpaper.removeAllSubscriptions()
+                await CKContainer.flashpaper.bootstrapKeys(reset: true)
+            }
+        })
+        presenter.present(alert, animated: true)
     }
 
     func sceneWillEnterForeground(_: UIScene) {
@@ -168,22 +244,24 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         // LoggedInViewController owns the initial sync, including cold starts from an invite.
         guard isReturn, UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete),
-              Current.cloudKitUserSubject.value != nil else {
+              Current.cloudKitUserSubject.value != nil
+        else {
             return
         }
         Task {
-            await CKContainer.flashpaper.bootstrapKeys()
+            _ = try? await CKContainer.flashpaper.ensureCurrentUser(refresh: true)
+            guard Current.cloudKitUserSubject.value != nil else { return }
+            await PeerPush.shared.refreshAfterKeyBootstrap { await CKContainer.flashpaper.bootstrapKeys() }
             await CKContainer.flashpaper.fetchAllGroups()
-            if !UserDefaults.standard.bool(forKey: Constant.databaseSubscriptionsCached) {
-                await CKContainer.flashpaper.subscribeToInbox()
-            }
+            await CKContainer.flashpaper.subscribeToInbox()
             await CKContainer.flashpaper.fetchUnreadMessages(silent: true)
             await CKContainer.flashpaper.autoFlushExpiredMessagesIfEnabled()
         }
     }
 
     func windowScene(_: UIWindowScene,
-                     userDidAcceptCloudKitShareWith cloudKitShareMetadata: CKShare.Metadata) {
+                     userDidAcceptCloudKitShareWith cloudKitShareMetadata: CKShare.Metadata)
+    {
         GroupInvitationInbox.shared.receive(cloudKitShareMetadata)
     }
 }

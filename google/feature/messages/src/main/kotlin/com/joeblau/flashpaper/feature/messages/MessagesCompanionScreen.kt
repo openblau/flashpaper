@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -70,6 +71,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -95,10 +97,13 @@ import com.joeblau.flashpaper.core.camera.FlashCameraController
 import com.joeblau.flashpaper.core.camera.RecordingMeterBar
 import com.joeblau.flashpaper.core.camera.rememberCameraPreviewState
 import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.editor.CameraEditState
 import com.joeblau.flashpaper.core.editor.CameraEditorDock
+import com.joeblau.flashpaper.core.editor.CameraEditorPanelMetrics
 import com.joeblau.flashpaper.core.editor.CameraEditorToolOrdering
 import com.joeblau.flashpaper.core.editor.DEFAULT_DRAWING_REFERENCE_WIDTH_DP
 import com.joeblau.flashpaper.core.editor.DrawingCanvasView
+import com.joeblau.flashpaper.core.editor.DrawingState
 import com.joeblau.flashpaper.core.editor.FloatingGlassControlButton
 import com.joeblau.flashpaper.core.editor.TextOverlayCanvas
 import com.joeblau.flashpaper.core.editor.renderWatermarkToBitmap
@@ -107,9 +112,13 @@ import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -147,6 +156,108 @@ fun renderMessagesWatermarkBitmap(
     )
 }
 
+/** Raw keyboard geometry sample: usable IME width, IME bottom inset and nav-bar inset, in dp. */
+internal data class KeyboardGeometrySample(
+    val imeWidthDp: Float?,
+    val imeHeightDp: Float,
+    val navBarDp: Float,
+)
+
+/**
+ * #104 (C0518): commits keyboard geometry only once it has stopped changing for [settleMs] and
+ * passes the docked full-width filter, so IME animation frames are never committed as the
+ * measured keyboard size.
+ */
+@OptIn(FlowPreview::class)
+internal suspend fun Flow<KeyboardGeometrySample>.collectSettledKeyboardMeasurements(
+    viewportWidthDp: Float,
+    settleMs: Long = FlashMediaGeometry.KEYBOARD_SETTLE_MS,
+    onCommit: (imeWidthDp: Float, imeHeightDp: Float) -> Unit,
+) {
+    distinctUntilChanged()
+        .debounce(settleMs)
+        .collect { sample ->
+            val imeWidthDp = sample.imeWidthDp ?: return@collect
+            if (CameraEditorPanelMetrics.shouldAcceptKeyboardMeasurement(
+                    viewportWidthDp = viewportWidthDp,
+                    imeWidthDp = imeWidthDp,
+                    imeHeightDp = sample.imeHeightDp,
+                    bottomInsetDp = sample.navBarDp,
+                )
+            ) {
+                onCommit(imeWidthDp, sample.imeHeightDp)
+            }
+        }
+}
+
+internal fun activateShutterAccessibility(
+    isRecording: Boolean,
+    onPressDown: () -> Boolean,
+    onTakePhoto: () -> Unit,
+    onStopRecording: () -> Unit,
+): Boolean {
+    if (isRecording) {
+        onStopRecording()
+        return true
+    }
+    if (!onPressDown()) return false
+    onTakePhoto()
+    return true
+}
+
+internal fun stopRecordingForPreviewLoss(
+    previewAvailable: Boolean,
+    isRecording: Boolean,
+    stopRecording: () -> Unit,
+) {
+    if (!previewAvailable && isRecording) stopRecording()
+}
+
+/**
+ * One shutter press: after [holdThresholdMs] it begins video through [onHoldBeginVideo], which
+ * may suspend while draft storage initializes. [release] decides between photo, cancel, and
+ * stopping video.
+ *
+ * #104 (C0520): a clean release that arrives while the hold start is still pending must not
+ * cancel it. It waits for the start to finish, then stops the recording that just started.
+ */
+internal class ShutterPressSession(
+    private val scope: CoroutineScope,
+    holdThresholdMs: Long,
+    onHoldBeginVideo: suspend () -> Boolean,
+) {
+    private var holdAttempted = false
+    private var startedVideo = false
+    private var holdJob: Job? = scope.launch {
+        delay(holdThresholdMs)
+        holdAttempted = true
+        startedVideo = onHoldBeginVideo()
+    }
+
+    fun release(
+        endedCleanly: Boolean,
+        onTapPhoto: () -> Unit,
+        onReleaseVideo: () -> Unit,
+        onCancelPress: () -> Unit,
+    ) {
+        val job = holdJob ?: return
+        holdJob = null
+        if (endedCleanly && holdAttempted && !job.isCompleted) {
+            scope.launch {
+                job.join()
+                if (startedVideo) onReleaseVideo()
+            }
+            return
+        }
+        job.cancel()
+        when {
+            !endedCleanly -> onCancelPress()
+            startedVideo -> onReleaseVideo()
+            !holdAttempted -> onTapPhoto()
+        }
+    }
+}
+
 /**
  * Complete standalone zero-auth Android Messaging Companion UI mirroring
  * `FlashCamera.swift` + `FlashEditor.swift` + `FlashMusicPanel.swift` + `FlashViewer.swift` 1:1.
@@ -181,6 +292,7 @@ fun MessagesCompanionScreen(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
@@ -192,6 +304,7 @@ fun MessagesCompanionScreen(
     val lastViewportWidthDp = remember { floatArrayOf(DEFAULT_DRAWING_REFERENCE_WIDTH_DP) }
     var measuredImeHeightDp by remember { mutableStateOf<Float?>(null) }
     var measuredImeWidthDp by remember { mutableStateOf<Float?>(null) }
+    var measuredImeViewportHeightDp by remember { mutableStateOf<Float?>(null) }
     var musicPanelState by remember {
         mutableStateOf(
             FlashMusicPanelUiState(
@@ -204,32 +317,25 @@ fun MessagesCompanionScreen(
     val latestHasAudioPermission by rememberUpdatedState(hasAudioPermission)
     val latestCreateDraftFiles by rememberUpdatedState(createDraftFiles)
 
-    // Observe IME height via snapshotFlow inside LaunchedEffect (never reading WindowInsets.ime in
-    // root composition) so keyboard open/close animations never recompose the camera tree per frame.
     val imeInsets = WindowInsets.ime
-    LaunchedEffect(uiState.editor.activeTool, imeInsets, density) {
-        if (uiState.editor.activeTool != CameraEditorTool.TEXT) return@LaunchedEffect
-        snapshotFlow {
-            with(density) { imeInsets.getBottom(this).toDp().value }
-        }
-            .distinctUntilChanged()
-            .collect { imeBottomDp ->
-                if (imeBottomDp > 100f) {
-                    measuredImeHeightDp = imeBottomDp
-                    measuredImeWidthDp = lastViewportWidthDp[0]
-                }
-            }
-    }
+    val navBarInsets = WindowInsets.navigationBars
 
     // Sync live CameraX binding availability into coordinator state machine
-    LaunchedEffect(cameraState.isBound, uiState.cameraSessionActive) {
-        coordinator.onPreviewAvailabilityChanged(
-            available = cameraState.isBound && uiState.cameraSessionActive,
+    LaunchedEffect(cameraState.isBound, uiState.cameraSessionActive, uiState.cameraGeneration) {
+        val previewAvailable = cameraState.isBound && uiState.cameraSessionActive
+        stopRecordingForPreviewLoss(
+            previewAvailable = previewAvailable,
+            isRecording = coordinator.uiState.value.isRecording,
+            stopRecording = {
+                coordinator.onRecordingStopped()
+                cameraController.stopRecording()
+            },
         )
+        coordinator.onPreviewAvailabilityChanged(available = previewAvailable)
     }
 
     // 3-second startup timeout -> "The camera hasn’t started yet." + "Try Camera Again"
-    LaunchedEffect(uiState.cameraSessionActive, uiState.cameraReady, coordinator.currentCameraGeneration) {
+    LaunchedEffect(uiState.cameraSessionActive, uiState.cameraReady, uiState.cameraGeneration) {
         val generation = coordinator.currentCameraGeneration
         if (uiState.cameraSessionActive && !uiState.cameraReady && generation != null) {
             delay(MessagesCompanionCoordinator.CAMERA_STARTUP_TIMEOUT_MS)
@@ -278,7 +384,8 @@ fun MessagesCompanionScreen(
             coordinator.report("Hold the shutter to record a video flash.")
             return
         }
-        if (!cameraState.isBound) {
+        val captureSession = coordinator.currentCaptureSession()
+        if (!cameraState.isBound || captureSession == null || !coordinator.isCaptureSessionActive(captureSession)) {
             coordinator.onPhotoCaptureFailed("The camera is temporarily unavailable.")
             return
         }
@@ -289,7 +396,13 @@ fun MessagesCompanionScreen(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
-                coordinator.onPhotoCaptureFailed("Free up some storage and try again.")
+                if (coordinator.isCaptureSessionActive(captureSession)) {
+                    coordinator.onPhotoCaptureFailed("Free up some storage and try again.")
+                }
+                return@launch
+            }
+            if (!coordinator.isCaptureSessionActive(captureSession) || !coordinator.uiState.value.cameraReady) {
+                withContext(Dispatchers.IO) { files.cleanup() }
                 return@launch
             }
             val rawResult = cameraController.takePhoto(
@@ -303,7 +416,11 @@ fun MessagesCompanionScreen(
                         destination = files.photoFile,
                     )
                     normalized.fold(
-                        onSuccess = { cleanFile ->
+                        onSuccess = normalizedSuccess@{ cleanFile ->
+                            if (!coordinator.isCaptureSessionActive(captureSession)) {
+                                withContext(Dispatchers.IO) { files.cleanup() }
+                                return@normalizedSuccess
+                            }
                             latestOnCaptureReady(
                                 FlashMedia.Photo(file = cleanFile, draftFiles = files),
                                 previewSizePx,
@@ -312,13 +429,17 @@ fun MessagesCompanionScreen(
                         },
                         onFailure = {
                             withContext(Dispatchers.IO) { files.cleanup() }
-                            coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                            if (coordinator.isCaptureSessionActive(captureSession)) {
+                                coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                            }
                         },
                     )
                 },
                 onFailure = {
                     withContext(Dispatchers.IO) { files.cleanup() }
-                    coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                    if (coordinator.isCaptureSessionActive(captureSession)) {
+                        coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                    }
                 },
             )
         }
@@ -336,6 +457,12 @@ fun MessagesCompanionScreen(
             onRequestAudioPermission()
             return false
         }
+        val captureSession = coordinator.currentCaptureSession()
+        if (captureSession == null || !coordinator.isCaptureSessionActive(captureSession)) {
+            coordinator.onShutterCancelled()
+            cameraController.discardPrimedRecording()
+            return false
+        }
         val files = try {
             withContext(Dispatchers.IO) { latestCreateDraftFiles() }
         } catch (cancelled: CancellationException) {
@@ -343,18 +470,23 @@ fun MessagesCompanionScreen(
             cameraController.discardPrimedRecording()
             throw cancelled
         } catch (_: Throwable) {
-            coordinator.onShutterCancelled()
-            coordinator.report("Free up some storage and try again.")
+            if (coordinator.isCaptureSessionActive(captureSession)) {
+                coordinator.onShutterCancelled()
+                coordinator.report("Free up some storage and try again.")
+            }
             return false
         }
-        val startedGeneration = coordinator.currentCameraGeneration
+        if (!coordinator.isCaptureSessionActive(captureSession) || !coordinator.uiState.value.cameraReady) {
+            withContext(Dispatchers.IO) { files.cleanup() }
+            return false
+        }
         coordinator.onRecordingStarted()
         val started = cameraController.startRecording(
             outputFile = files.recordingFile,
             withAudio = true,
             resetZoomOnStopAnimated = true,
         ) { result ->
-            if (coordinator.currentCameraGeneration != startedGeneration) {
+            if (!coordinator.isCaptureSessionActive(captureSession)) {
                 scope.launch(Dispatchers.IO) { files.cleanup() }
                 return@startRecording
             }
@@ -375,8 +507,10 @@ fun MessagesCompanionScreen(
         }
         if (!started) {
             scope.launch(Dispatchers.IO) { files.cleanup() }
-            coordinator.onRecordingStopped()
-            coordinator.report("Couldn’t record the video. Try again.")
+            if (coordinator.isCaptureSessionActive(captureSession) && coordinator.uiState.value.isRecording) {
+                coordinator.onRecordingStopped()
+                coordinator.report("Couldn’t record the video. Try again.")
+            }
         }
         return started
     }
@@ -423,12 +557,43 @@ fun MessagesCompanionScreen(
                     lastViewportWidthDp[0] = viewportWidthDp
                 }
 
+                LaunchedEffect(
+                    uiState.editor.activeTool,
+                    imeInsets,
+                    density,
+                    layoutDirection,
+                    viewportWidthDp,
+                    viewportHeightDp,
+                ) {
+                    if (uiState.editor.activeTool != CameraEditorTool.TEXT) return@LaunchedEffect
+                    snapshotFlow {
+                        with(density) {
+                            val imeLeftDp = imeInsets.getLeft(this, layoutDirection).toDp().value
+                            val imeRightDp = imeInsets.getRight(this, layoutDirection).toDp().value
+                            KeyboardGeometrySample(
+                                imeWidthDp = CameraEditorPanelMetrics.usableKeyboardWidthDp(
+                                    viewportWidthDp = viewportWidthDp,
+                                    imeLeftDp = imeLeftDp,
+                                    imeRightDp = imeRightDp,
+                                ),
+                                imeHeightDp = imeInsets.getBottom(this).toDp().value,
+                                navBarDp = navBarInsets.getBottom(this).toDp().value,
+                            )
+                        }
+                    }.collectSettledKeyboardMeasurements(viewportWidthDp) { imeWidthDp, imeHeightDp ->
+                        measuredImeHeightDp = imeHeightDp
+                        measuredImeWidthDp = imeWidthDp
+                        measuredImeViewportHeightDp = viewportHeightDp
+                    }
+                }
+
                 val previewHeightDp = if (uiState.isExpanded) {
                     FlashMediaGeometry.computeExpandedPreviewHeightDp(
                         totalHeightDp = viewportHeightDp,
                         viewportWidthDp = viewportWidthDp,
                         measuredImeHeightDp = measuredImeHeightDp,
                         measuredImeWidthDp = measuredImeWidthDp,
+                        measuredImeViewportHeightDp = measuredImeViewportHeightDp,
                     ).dp
                 } else {
                     maxHeight
@@ -503,6 +668,7 @@ fun MessagesCompanionScreen(
                                 CameraPreviewSurface(
                                     controller = cameraController,
                                     previewState = previewState,
+                                    sessionKey = uiState.cameraGeneration,
                                     gesturesEnabled = false,
                                     verticalDragZoomEnabled = false,
                                     modifier = Modifier.fillMaxSize(),
@@ -534,6 +700,7 @@ fun MessagesCompanionScreen(
                                 onTextChanged = coordinator::updateCaption,
                                 onTransformChanged = coordinator::updateCaptionTransform,
                                 maxLines = FlashEditorDraftState.MAX_CAPTION_LINES,
+                                captionResetRevision = uiState.editor.editState.captionResetRevision,
                                 modifier = Modifier.fillMaxSize(),
                             )
 
@@ -739,30 +906,26 @@ fun MessagesCompanionScreen(
                         }
 
                         // Layer 3: Docked CameraEditorBar + Draw / Music / Text IME Panel
-                        if (uiState.editor.isEditing) {
-                            CameraEditorDock(
-                                editState = uiState.editor.editState,
-                                onSelectTool = coordinator::showEditorTool,
-                                onDone = { coordinator.showEditorTool(CameraEditorTool.NONE) },
-                                onDrawingStateChange = coordinator::updateDrawingState,
-                                musicLabel = CameraEditorToolOrdering.MESSAGES_MUSIC_LABEL,
-                                haptics = haptics,
-                                musicPanelContent = { panelHeightDp ->
-                                    FlashMusicPanel(
-                                        state = musicPanelState,
-                                        panelHeightDp = panelHeightDp,
-                                        onSelectSong = { song ->
-                                            coordinator.selectSong(song)
-                                            musicPanelState = musicPanelState.copy(selectedSong = song)
-                                        },
-                                        onRequestMusicAccess = onOpenMusicAccessSettings,
-                                        onRefresh = { refreshNowPlayingAsync() },
-                                        haptics = haptics,
-                                    )
-                                },
-                                modifier = Modifier.align(Alignment.BottomCenter),
-                            )
-                        }
+                        MessagesEditorDock(
+                            editState = uiState.editor.editState,
+                            onSelectTool = coordinator::showEditorTool,
+                            onDrawingAction = coordinator::updateDrawing,
+                            haptics = haptics,
+                            musicPanelContent = { panelHeightDp ->
+                                FlashMusicPanel(
+                                    state = musicPanelState,
+                                    panelHeightDp = panelHeightDp,
+                                    onSelectSong = { song ->
+                                        coordinator.selectSong(song)
+                                        musicPanelState = musicPanelState.copy(selectedSong = song)
+                                    },
+                                    onRequestMusicAccess = onOpenMusicAccessSettings,
+                                    onRefresh = { refreshNowPlayingAsync() },
+                                    haptics = haptics,
+                                )
+                            },
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        )
                     }
                 }
             }
@@ -872,6 +1035,7 @@ private fun FlashShutterControl(
     val latestOnCancelPress by rememberUpdatedState(onCancelPress)
     val latestOnVerticalDragZoom by rememberUpdatedState(onVerticalDragZoom)
     val latestOnAccessibilityToggleVideo by rememberUpdatedState(onAccessibilityToggleVideo)
+    val latestRecording by rememberUpdatedState(recording)
 
     val cardColor = when {
         !expanded -> Color.Transparent
@@ -894,15 +1058,15 @@ private fun FlashShutterControl(
                 contentDescription = accessibilityLabel
                 stateDescription = accessibilityHint
                 onClick(label = accessibilityLabel) {
-                    if (latestOnPressDown()) {
-                        latestOnTapPhoto()
-                        true
-                    } else {
-                        false
-                    }
+                    activateShutterAccessibility(
+                        isRecording = latestRecording,
+                        onPressDown = { latestOnPressDown() },
+                        onTakePhoto = { latestOnTapPhoto() },
+                        onStopRecording = { latestOnReleaseVideo() },
+                    )
                 }
                 customActions = listOf(
-                    CustomAccessibilityAction(label = "Start or stop video") {
+                    CustomAccessibilityAction(label = if (recording) "Stop video" else "Start video") {
                         latestOnAccessibilityToggleVideo()
                         true
                     },
@@ -914,13 +1078,11 @@ private fun FlashShutterControl(
                     if (!latestOnPressDown()) return@awaitEachGesture
                     down.consume()
 
-                    var holdAttempted = false
-                    var startedVideo = false
-                    var holdJob: Job? = scope.launch {
-                        delay(MessagesCompanionCoordinator.HOLD_TO_RECORD_THRESHOLD_MS)
-                        holdAttempted = true
-                        startedVideo = latestOnHoldBeginVideo()
-                    }
+                    val press = ShutterPressSession(
+                        scope = scope,
+                        holdThresholdMs = MessagesCompanionCoordinator.HOLD_TO_RECORD_THRESHOLD_MS,
+                        onHoldBeginVideo = { latestOnHoldBeginVideo() },
+                    )
 
                     var lastY = down.position.y
                     var endedCleanly = false
@@ -942,15 +1104,12 @@ private fun FlashShutterControl(
                             }
                         }
                     } finally {
-                        holdJob?.cancel()
-                        holdJob = null
-                        if (!endedCleanly) {
-                            latestOnCancelPress()
-                        } else if (startedVideo) {
-                            latestOnReleaseVideo()
-                        } else if (!holdAttempted) {
-                            latestOnTapPhoto()
-                        }
+                        press.release(
+                            endedCleanly = endedCleanly,
+                            onTapPhoto = { latestOnTapPhoto() },
+                            onReleaseVideo = { latestOnReleaseVideo() },
+                            onCancelPress = { latestOnCancelPress() },
+                        )
                     }
                 }
             },
@@ -1152,4 +1311,30 @@ private fun CameraEditorTool.messagesOverlayIcon(): ImageVector = when (this) {
     CameraEditorTool.MUSIC -> Icons.Rounded.MusicNote
     CameraEditorTool.DRAW -> Icons.Rounded.Draw
     CameraEditorTool.NONE -> Icons.Rounded.Draw
+}
+
+/**
+ * Messages host for the shared [CameraEditorDock]. The dock is composed even while the editor is
+ * closed (it renders nothing then), so its measured keyboard height and previous-tool tracking
+ * survive Done -> reopen instead of resetting to the fallback panel height.
+ */
+@Composable
+internal fun MessagesEditorDock(
+    editState: CameraEditState,
+    onSelectTool: (CameraEditorTool) -> Unit,
+    onDrawingAction: (transform: (DrawingState) -> DrawingState) -> Unit,
+    musicPanelContent: @Composable (panelHeightDp: Float) -> Unit,
+    modifier: Modifier = Modifier,
+    haptics: HapticsEngine? = null,
+) {
+    CameraEditorDock(
+        editState = editState,
+        onSelectTool = onSelectTool,
+        onDone = { onSelectTool(CameraEditorTool.NONE) },
+        onDrawingAction = onDrawingAction,
+        musicLabel = CameraEditorToolOrdering.MESSAGES_MUSIC_LABEL,
+        haptics = haptics,
+        musicPanelContent = musicPanelContent,
+        modifier = modifier,
+    )
 }

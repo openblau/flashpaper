@@ -30,22 +30,30 @@ nonisolated struct PhoneGroupLink {
 
     init(owner: Data, offer: GroupSignal) throws {
         guard owner.count == 32, offer.action == .invite, offer.generation / 1000 == offer.sentAt,
-              offer.title == FlashPreview(sender: offer.title, type: 1).sender else { throw PushError.invalid }
+              offer.title == normalizeGroupTitle(offer.title) else { throw PushError.invalid }
         self.owner = owner
         self.offer = offer
         bytes = try owner + offer.encode()
     }
 
-    init(_ text: String, now: Int64) throws {
+    /// `ownerMinted` is only for links this phone created and stored. Their generation came from this phone's
+    /// monotonic counter, so a wall clock rolled back past the allowed skew must not make them look future-dated
+    /// and get pruned or revoked (#85 C0136). Expiry still uses `now`.
+    init(_ text: String, now: Int64, ownerMinted: Bool = false) throws {
         guard text.utf8.count <= 1024, let separator = text.firstIndex(of: "#") else { throw PushError.invalid }
         let path = text[..<separator].prefix { $0 != "?" }
         let token = text[text.index(after: separator)...]
         guard path == Self.landing || path == Self.landing + "invite" || text.hasPrefix(Self.app),
               (115...259).contains(token.utf8.count), let raw = Data(pushBase64: String(token)),
               raw.count > 85 else { throw PushError.invalid }
-        let signal = try GroupSignal.decode(Data(raw.dropFirst(32)), now: now / 1000)
+        let body = Data(raw.dropFirst(32))
+        let sent = body.withUnsafeBytes { Int64(bigEndian: $0.loadUnaligned(fromByteOffset: 5, as: Int64.self)) }
+        let signal = try GroupSignal.decode(body, now: ownerMinted ? max(now / 1000, sent) : now / 1000)
         guard signal.generation > now - 86_400_000 else { throw PushError.invalid }
         try self.init(owner: raw.prefix(32), offer: signal)
+        // The route digests the exact bytes. A pre-#85 title that only decodes after normalization would
+        // route elsewhere, so such a link is rejected explicitly (#85 C0140).
+        guard bytes == raw else { throw PushError.invalid }
     }
 
     private static let linkJoinInfo = Data("flashpaper/link-join/v1".utf8)
@@ -77,6 +85,8 @@ nonisolated struct PhoneGroupLink {
     func claimant(_ box: String, key: Curve25519.KeyAgreement.PrivateKey, now: Int64) throws -> Data {
         guard key.publicKey.rawRepresentation == owner,
               offer.generation > now - 86_400_000 else { throw PushError.invalid }
+        // The join echoes this owner-minted offer's sentAt; judge it by the owner's generation clock (#85 C0136).
+        let joinClock = max(now, offer.generation) / 1000
         // Rolling-upgrade compatibility: accept legacy 151-char v1 boxes from un-updated clients
         // while always emitting the 215-char ephemeral + HMAC possession-proof box on send.
         if box.utf8.count == 151 {
@@ -84,7 +94,7 @@ nonisolated struct PhoneGroupLink {
             let peer = Data(raw.prefix(32))
             guard peer != owner, peer.contains(where: { $0 != 0 }) else { throw PushError.invalid }
             let bytes = try PeerChannel(local: key, peer: peer).decrypt(Data(raw.dropFirst(32)).pushBase64)
-            let join = try GroupSignal.decode(bytes, now: now / 1000)
+            let join = try GroupSignal.decode(bytes, now: joinClock)
             guard join.action == .join, join.id == offer.id, join.sentAt == offer.sentAt,
                   join.generation == offer.generation, join.group == offer.group else { throw PushError.invalid }
             return peer
@@ -105,7 +115,7 @@ nonisolated struct PhoneGroupLink {
               plain.count == 101 else { throw PushError.invalid }
         let peer = Data(plain.prefix(32))
         guard peer != owner, peer.contains(where: { $0 != 0 }) else { throw PushError.invalid }
-        let join = try GroupSignal.decode(Data(plain.dropFirst(32).prefix(53)), now: now / 1000)
+        let join = try GroupSignal.decode(Data(plain.dropFirst(32).prefix(53)), now: joinClock)
         guard join.action == .join, join.id == offer.id, join.sentAt == offer.sentAt, join.generation == offer.generation,
               join.group == offer.group else { throw PushError.invalid }
         let channel = try PeerChannel(local: key, peer: peer)
@@ -123,6 +133,62 @@ nonisolated struct PhoneGroupLink {
     }
 }
 
+nonisolated enum PeerDataProtection {
+    static let writingOption: Data.WritingOptions = .completeFileProtectionUntilFirstUserAuthentication
+    static let fileProtection: FileProtectionType = .completeUntilFirstUserAuthentication
+
+    /// Every protected write reports what it applied. The simulator never reports a file's
+    /// protection class back, so tests audit these events instead of reading attributes.
+    enum Event: Equatable, @unchecked Sendable {
+        case write(URL, Data.WritingOptions)
+        case protect(URL, FileProtectionType)
+    }
+
+    typealias Audit = @Sendable (Event) -> Void
+}
+
+nonisolated struct PeerCredentialStore: Sendable {
+    static let shared = PeerCredentialStore()
+
+    let directory: URL
+    private let audit: PeerDataProtection.Audit?
+
+    init(directory: URL? = nil, audit: PeerDataProtection.Audit? = nil) {
+        self.directory = directory ?? URL.applicationSupportDirectory.appendingPathComponent("peer-credentials", isDirectory: true)
+        self.audit = audit
+    }
+
+    private func url(for account: String) -> URL {
+        directory.appendingPathComponent(Data(SHA256.hash(data: Data(account.utf8))).pushBase64)
+    }
+
+    func read(_ account: String) -> [String]? {
+        guard let data = try? Data(contentsOf: url(for: account)) else { return nil }
+        return try? JSONDecoder().decode([String].self, from: data)
+    }
+
+    func write(_ values: [String], for account: String) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var protectedDirectory = directory
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try? protectedDirectory.setResourceValues(flags)
+        if (try? FileManager.default.setAttributes(
+            [.protectionKey: PeerDataProtection.fileProtection],
+            ofItemAtPath: directory.path
+        )) != nil {
+            audit?(.protect(directory, PeerDataProtection.fileProtection))
+        }
+        let options: Data.WritingOptions = [.atomic, PeerDataProtection.writingOption]
+        try JSONEncoder().encode(values).write(to: url(for: account), options: options)
+        audit?(.write(url(for: account), options))
+    }
+
+    func remove(_ account: String) {
+        try? FileManager.default.removeItem(at: url(for: account))
+    }
+}
+
 extension PeerPush {
     private var linkTime: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
@@ -134,50 +200,72 @@ extension PeerPush {
 
     private func linkPrefix(_ owner: Data) -> String { "peer.invite." + owner.pushBase64 + "." }
 
+    func storedCredential(for slot: String) -> [String]? {
+        if let stored = credentials.read(slot) { return stored }
+        guard let legacy = defaults.stringArray(forKey: slot) else { return nil }
+        if let _ = try? credentials.write(legacy, for: slot) {
+            defaults.set(true, forKey: slot)
+        }
+        return legacy
+    }
+
+    func saveCredential(_ stored: [String], for slot: String) throws {
+        try credentials.write(stored, for: slot)
+        defaults.set(true, forKey: slot)
+    }
+
+    func removeCredential(for slot: String) {
+        credentials.remove(slot)
+        defaults.removeObject(forKey: slot)
+    }
+
     func createLink(for record: CKRecord) async throws -> URL {
         guard let key = identity(), let token, let group = UUID(uuidString: record.recordID.recordName),
               let saved = ownedRecord(group), saved.recordID == record.recordID else { throw PushError.unavailable }
         let owner = key.publicKey.rawRepresentation
-        let now = linkTime
-        let name = FlashPreview(sender: saved[GroupKey.name] as? String, type: 1).sender
-        let offer = GroupSignal(action: .invite, group: group, generation: now,
-                                title: name.isEmpty ? "Group" : name, sentAt: now / 1000)
+        let generation = nextInvitationGeneration(for: group, key: key, now: linkTime)
+        let name = normalizeGroupTitle(saved[GroupKey.name] as? String)
+        let offer = GroupSignal(action: .invite, group: group, generation: generation,
+                                title: name, sentAt: generation / 1000)
         let link = try PhoneGroupLink(owner: owner, offer: offer)
         let credential = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).pushBase64 }
         try await post(["action": "register", "token": token, "route": link.route, "owner": credential])
         guard identity()?.publicKey.rawRepresentation == owner, ownedRecord(group) != nil else { throw PushError.invalid }
-        saveLink(link, credential: credential, now: linkTime)
+        try saveLink(link, credential: credential, now: linkTime)
         let admin = ProfileName.sender(Current.cloudKitUserSubject.value?[UserAliasKey.name] as? String)
             ?? ProfileName.cachedSender()
         return link.sharingURL(admin: admin)
     }
 
-    func saveLink(_ link: PhoneGroupLink, credential: String, now: Int64) {
+    func saveLink(_ link: PhoneGroupLink, credential: String, now: Int64) throws {
         let prefix = linkPrefix(link.owner)
-        for (name, value) in defaults.dictionaryRepresentation() where name.hasPrefix(prefix) {
-            guard let stored = value as? [String], let text = stored.first,
-                  (try? PhoneGroupLink(text, now: now)) != nil else {
-                if let stored = value as? [String], stored.count >= 2 {
+        for (name, _) in defaults.dictionaryRepresentation() where name.hasPrefix(prefix) {
+            guard let stored = storedCredential(for: name), let text = stored.first,
+                  (try? PhoneGroupLink(text, now: now, ownerMinted: true)) != nil else {
+                if let stored = storedCredential(for: name), stored.count >= 2 {
                     let expiredRoute = String(name.dropFirst(prefix.count))
                     let expiredCred = stored[1]
                     Task { try? await self.post(["action": "revoke", "route": expiredRoute, "owner": expiredCred]) }
                 }
-                defaults.removeObject(forKey: name)
+                removeCredential(for: name)
                 continue
             }
         }
-        defaults.set([link.url.absoluteString, credential], forKey: prefix + link.route)
+        let generationSlot = "peer.invite.generation." + link.owner.pushBase64 + "." + link.offer.group.uuidString
+        let previous = Int64(defaults.double(forKey: generationSlot))
+        defaults.set(max(previous, link.offer.generation), forKey: generationSlot)
+        try saveCredential([link.url.absoluteString, credential], for: prefix + link.route)
     }
 
     func revokeLinks(for group: UUID, owner: Data) {
         let prefix = linkPrefix(owner)
         let now = linkTime
-        for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
-            guard let stored = value as? [String], stored.count >= 2 else { continue }
-            if let link = try? PhoneGroupLink(stored[0], now: now), link.offer.group != group { continue }
+        for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+            guard let stored = storedCredential(for: slot), stored.count >= 2 else { continue }
+            if let link = try? PhoneGroupLink(stored[0], now: now, ownerMinted: true), link.offer.group != group { continue }
             let route = String(slot.dropFirst(prefix.count))
             let credential = stored[1]
-            defaults.removeObject(forKey: slot)
+            removeCredential(for: slot)
             Task { try? await self.post(["action": "revoke", "route": route, "owner": credential]) }
         }
     }
@@ -197,12 +285,11 @@ extension PeerPush {
         do {
             try await post(["action": "group", "route": link.route, "box": box])
         } catch {
-            // The owner may already have consumed this link but its confirmation was lost.
-            if old == waiting { return try await joinGroup(waiting) }
-            if rows(key).contains(waiting) {
-                if let old { put(old, key: key) } else { removePendingLink(waiting, key: key) }
-            }
-            throw error
+            if error is CancellationError { throw error }
+            // A failed response cannot prove that the owner did not consume the link, even when an
+            // older invite or tombstone existed. Keep the joining row; the owner confirms this
+            // generation, and the direct owner route retries the join.
+            return try await joinGroup(waiting)
         }
     }
 
@@ -215,9 +302,9 @@ extension PeerPush {
     func acceptLink(route: String, box: String, key: Curve25519.KeyAgreement.PrivateKey,
                     groups: [CKRecord]?, now: Int64) -> LinkResult {
         let slot = linkPrefix(key.publicKey.rawRepresentation) + route
-        guard let stored = defaults.stringArray(forKey: slot), stored.count >= 2 else { return .unknown }
-        guard let link = try? PhoneGroupLink(stored[0], now: now), link.route == route else {
-            defaults.removeObject(forKey: slot)
+        guard let stored = storedCredential(for: slot), stored.count >= 2 else { return .unknown }
+        guard let link = try? PhoneGroupLink(stored[0], now: now, ownerMinted: true), link.route == route else {
+            removeCredential(for: slot)
             return .ignored
         }
         guard let peer = try? link.claimant(box, key: key, now: now) else { return .ignored }
@@ -227,7 +314,7 @@ extension PeerPush {
         // An alert can be opened before CloudKit loads and disappear from Notification Center.
         // Keep one authenticated request per link alongside its URL and revocation credential.
         guard let groups else {
-            if stored.count == 2 { defaults.set(stored + [box], forKey: slot) }
+            if stored.count == 2 { try? saveCredential(stored + [box], for: slot) }
             return .ignored
         }
         guard ownedRecord(entry.group, in: groups) != nil,
@@ -239,8 +326,8 @@ extension PeerPush {
     func pendingLinkRequests(for owner: Data) -> [String: String] {
         let prefix = linkPrefix(owner)
         var requests = [String: String]()
-        for (slot, value) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
-            guard let stored = value as? [String], stored.count == 3 else { continue }
+        for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+            guard let stored = storedCredential(for: slot), stored.count == 3 else { continue }
             requests[String(slot.dropFirst(prefix.count))] = stored[2]
         }
         return requests

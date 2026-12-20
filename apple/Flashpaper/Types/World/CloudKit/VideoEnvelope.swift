@@ -8,6 +8,7 @@ import Foundation
 /// One immutable video in the group's zone. Only the small key packets grow with the group.
 nonisolated struct VideoEnvelope: Sendable {
     static let version = 1
+    static let maximumMovieBytes = 64 * 1024 * 1024
     static let routingKeys = [MessageKey.videoManifest, .manifestSignature, .videoReference].map(\.rawValue)
     private static let domain = Data("Flashpaper/video-manifest/v1".utf8)
     private static let wrapper = PublicKeyCryptography(protocolSalt: Data("Flashpaper/video-key/v1".utf8))
@@ -37,6 +38,13 @@ nonisolated struct VideoEnvelope: Sendable {
     private let record: CKRecord
     private let signer: Curve25519.Signing.PublicKey
 
+    static func isValidReceiptName(_ name: String) -> Bool {
+        guard name.hasPrefix("receipt-"), name.utf8.count == 44 else { return false }
+        let value = String(name.dropFirst(8))
+        guard let id = UUID(uuidString: value) else { return false }
+        return id.uuidString.caseInsensitiveCompare(value) == .orderedSame
+    }
+
     private static func digest(_ data: Data) -> Data {
         Data(SHA256.hash(data: data))
     }
@@ -53,11 +61,16 @@ nonisolated struct VideoEnvelope: Sendable {
                      bindContext: Bool = true) throws -> CKRecord {
         guard !recipients.isEmpty else { throw CloudKitSyncError.noRecipientsInGroup }
         guard !movie.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        guard movie.count <= maximumMovieBytes else { throw CocoaError(.fileReadTooLarge) }
         let key = SymmetricKey(size: .bits256)
         let aad = bindContext ? (Self.domain + Data(group.recordID.recordName.utf8)) : Data()
         let ciphertext = try (aad.isEmpty
             ? ChaChaPoly.seal(movie, using: key).combined
             : ChaChaPoly.seal(movie, using: key, authenticating: aad).combined)
+        // C0224 (accepted): v1 manifests and key material are binary plist on both platforms; Apple has
+        // always written binary plist. Android keeps a JSON decode only as a read fallback for envelopes
+        // sealed by its earlier builds. Older Android builds that read JSON only cannot open new envelopes;
+        // that is intentionally unsupported (users update), with no capability flag or version bump.
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         let packets = try recipients.mapValues { recipient in
@@ -147,19 +160,30 @@ nonisolated struct VideoEnvelope: Sendable {
         }
         var writtenURL: URL?
         if !processed.contains(processedID(for: recipient)) {
-            guard let url = (record[MessageKey.ciphertext] as? CKAsset)?.fileURL else {
+            guard let url = (record[MessageKey.ciphertext] as? CKAsset)?.fileURL,
+                  let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  (28...Self.maximumMovieBytes + 28).contains(size) else {
                 throw PublicKeyCryptography.DecryptionErrors.invalidCiphertext
             }
-            let ciphertext = try Data(contentsOf: url, options: .mappedIfSafe)
+            let ciphertext = try CKContainer.readAssetData(at: url, maximumBytes: Self.maximumMovieBytes + 28)
             guard Self.digest(ciphertext) == manifest.ciphertextHash else {
                 throw PublicKeyCryptography.DecryptionErrors.authenticationError
             }
+            // Accepted asymmetry (C0139): CryptoKit has no streaming AEAD, so iOS opens the whole box in
+            // memory while Android streams to disk. Recordings are capped at 10 s (MovieRecording.maximumDuration,
+            // about 6 MB), and maximumMovieBytes (64 MiB) still bounds a malicious envelope. Streaming here
+            // would need a chunked v2 envelope format.
             let box = try ChaChaPoly.SealedBox(combined: ciphertext)
             let symKey = SymmetricKey(data: material.key)
             let movie = try (aad.isEmpty
                 ? ChaChaPoly.open(box, using: symKey)
                 : ChaChaPoly.open(box, using: symKey, authenticating: aad))
-            let output = destination ?? URL.randomInboxSaveURL(fileExtension: .mov, date: record.creationDate ?? Date())
+            guard movie.count <= Self.maximumMovieBytes else {
+                throw PublicKeyCryptography.DecryptionErrors.invalidCiphertext
+            }
+            let output = destination ?? URL.inboxSaveURL(
+                deduplicationID: processedID(for: recipient), fileExtension: .mov, date: record.creationDate ?? Date()
+            )
             try movie.write(to: output, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             MovieSender.attach(record.creatorUserRecordID?.recordName, to: output)
             writtenURL = output
@@ -189,7 +213,8 @@ nonisolated struct VideoEnvelope: Sendable {
         for receipt in headers where receipt.recordType == .videoReceipt {
             guard let video = receipt[MessageKey.videoReference] as? CKRecord.Reference,
                   video.action == .deleteSelf, receipt.parent?.recordID == video.recordID,
-                  receipt.recordID.zoneID == video.recordID.zoneID else { continue }
+                  receipt.recordID.zoneID == video.recordID.zoneID,
+                  isValidReceiptName(receipt.recordID.recordName) else { continue }
             proofs[video.recordID, default: []].insert(digest(Data(receipt.recordID.recordName.utf8)))
         }
         var plan = InboxPlan()

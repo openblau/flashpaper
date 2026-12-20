@@ -1,5 +1,5 @@
 // RootViewController.swift
-// Copyright (c) 2020 Flashpaper, LLC
+// Copyright (c) 2026 Flashpaper, LLC
 
 import AVFoundation
 import CloudKit
@@ -9,6 +9,43 @@ import os
 import UIKit
 import UserNotifications
 
+enum RootDestination: Equatable {
+    case loggedIn(account: String)
+    case loggedOut
+}
+
+struct RootNavigationState {
+    private(set) var requested: RootDestination?
+    private(set) var dismissalID: UUID?
+
+    mutating func request(_ destination: RootDestination) { requested = destination }
+    mutating func clearRequest() { requested = nil }
+    mutating func beginDismissal(_ id: UUID) { dismissalID = id }
+
+    mutating func finishDismissal(_ id: UUID) -> Bool {
+        guard dismissalID == id else { return false }
+        dismissalID = nil
+        return true
+    }
+}
+
+enum OnboardingMediaPermissionAction: Equatable {
+    case advance, request, settings
+}
+
+struct OnboardingPermissionRequests {
+    private var active: [OnboardingStep: UUID] = [:]
+
+    mutating func begin(for step: OnboardingStep) -> UUID {
+        let id = UUID()
+        active[step] = id
+        return id
+    }
+
+    mutating func cancel(for step: OnboardingStep) { active[step] = nil }
+    func contains(_ id: UUID, for step: OnboardingStep) -> Bool { active[step] == id }
+}
+
 final class RootViewController: UIViewController {
     private var cancellables = Set<AnyCancellable>()
     private var settingsReturn: AnyCancellable?
@@ -17,6 +54,22 @@ final class RootViewController: UIViewController {
     private var awaitingLocationFor: OnboardingStep?
     private var isTransitioningPresentation = false
     private var isRestoringAccount = false
+    private var navigationState = RootNavigationState()
+    private weak var rootController: UIViewController?
+    private var rootDestination: RootDestination?
+    private var permissionRequests = OnboardingPermissionRequests()
+
+    static func mediaPermissionAction(_ status: AVAuthorizationStatus,
+                                      deviceAvailable: Bool) -> OnboardingMediaPermissionAction
+    {
+        guard deviceAvailable else { return .advance }
+        return switch status {
+        case .authorized: .advance
+        case .notDetermined: .request
+        case .denied, .restricted: .settings
+        @unknown default: .advance
+        }
+    }
 
     lazy var onboarding: UINavigationController = {
         let navigation = UINavigationController(rootViewController: onboardingICloud)
@@ -29,193 +82,188 @@ final class RootViewController: UIViewController {
 
     // MARK: - Onboarding
 
-    lazy var onboardingICloud: OnboardingViewController = {
-        OnboardingViewController(
-            step: .iCloud,
-            title: L10n.onboardingIcloud,
-            image: UIImage(systemName: "icloud.fill"),
-            description: L10n.onboardingIcloudBody,
-            buttonText: L10n.onboardingContinue,
-            valueAction: { [weak self] controller in
-                guard let self else { return }
-                controller.show(error: nil)
-                controller.setLoading(true)
-                Task { @MainActor [self] in
-                    defer { controller.setLoading(false) }
-                    do {
-                        let profile = try await CKContainer.flashpaper.signIn()
-                        sharing.account = profile.recordID.recordName
-                        if ProfileSetupViewController.shouldPresent(for: profile, duringOnboarding: true) {
-                            let setup = ProfileSetupViewController(profile: profile) { [weak self] in
-                                Task { await self?.advance(after: .iCloud) }
-                            }
-                            controller.present(setup, animated: true)
-                        } else {
-                            await self.advance(after: .iCloud)
+    lazy var onboardingICloud: OnboardingViewController = .init(
+        step: .iCloud,
+        title: L10n.onboardingIcloud,
+        image: UIImage(systemName: "icloud.fill"),
+        description: L10n.onboardingIcloudBody,
+        buttonText: L10n.onboardingContinue,
+        valueAction: { [weak self] controller in
+            guard let self else { return }
+            controller.show(error: nil)
+            controller.setLoading(true)
+            Task { @MainActor [self] in
+                defer { controller.setLoading(false) }
+                do {
+                    let profile = try await CKContainer.flashpaper.signIn()
+                    sharing.account = profile.stableAccountIdentifier
+                    if ProfileSetupViewController.shouldPresent(for: profile, duringOnboarding: true) {
+                        let setup = ProfileSetupViewController(profile: profile) { [weak self] in
+                            Task { await self?.advance(after: .iCloud) }
                         }
-                    } catch {
-                        AppLogger.cloudKit.error("iCloud onboarding failed: \(error.localizedDescription, privacy: .private)")
-                        controller.show(error: CKContainer.signInMessage(for: error))
+                        controller.present(setup, animated: true)
+                    } else {
+                        await self.advance(after: .iCloud)
                     }
+                } catch {
+                    AppLogger.cloudKit.error("iCloud onboarding failed: \(error.localizedDescription, privacy: .private)")
+                    controller.show(error: CKContainer.signInMessage(for: error))
                 }
             }
-        )
-    }()
+        }
+    )
 
-    lazy var onboardingCamera: OnboardingViewController = {
-        OnboardingViewController(
-            step: .camera,
-            title: L10n.onboardingCamera,
-            image: UIImage(systemName: "camera.fill"),
-            description: L10n.bodyCameraUse,
-            buttonText: L10n.onboardingAllowCamera,
-            valueAction: { [weak self] controller in
-                guard let self else { return }
-                controller.show(error: nil)
-                // On Simulator without camera hardware, continue onboarding cleanly.
-                guard AVCaptureDevice.default(for: .video) != nil else {
-                    Task { @MainActor in await self.advance(after: .camera) }
-                    return
-                }
-                switch AVCaptureDevice.authorizationStatus(for: .video) {
-                case .authorized:
-                    Task { @MainActor in await self.advance(after: .camera) }
-                case .denied, .restricted:
-                    controller.show(error: "Camera access is disabled. Enable Camera for Flashpaper in Settings, then return here.")
-                    controller.setButtonTitle(L10n.onboardingSettings)
-                    self.openAppSettings(for: .camera)
-                case .notDetermined:
-                    controller.setLoading(true)
-                    Task { @MainActor in
-                        defer { controller.setLoading(false) }
-                        let granted = await AVCaptureDevice.requestAccess(for: .video)
-                        if granted {
-                            await self.advance(after: .camera)
-                        } else {
-                            controller.show(error: "Camera access is required to capture taps. Tap below to enable it in Settings.")
-                            controller.setButtonTitle(L10n.onboardingSettings)
-                        }
-                    }
-                @unknown default:
-                    Task { @MainActor in await self.advance(after: .camera) }
-                }
-            }
-        )
-    }()
-
-    lazy var onboardingMicrophone: OnboardingViewController = {
-        OnboardingViewController(
-            step: .microphone,
-            title: L10n.onboardingMicrophone,
-            image: UIImage(systemName: "mic.fill"),
-            description: L10n.bodyMicrophoneUse,
-            buttonText: L10n.onboardingAllowMicrophone,
-            valueAction: { [weak self] controller in
-                guard let self else { return }
-                controller.show(error: nil)
-                guard AVCaptureDevice.default(for: .audio) != nil else {
-                    Task { @MainActor in await self.advance(after: .microphone) }
-                    return
-                }
-                switch AVCaptureDevice.authorizationStatus(for: .audio) {
-                case .authorized:
-                    Task { @MainActor in await self.advance(after: .microphone) }
-                case .denied, .restricted:
-                    controller.show(error: "Microphone access is disabled. Enable Microphone for Flashpaper in Settings, then return here.")
-                    controller.setButtonTitle(L10n.onboardingSettings)
-                    self.openAppSettings(for: .microphone)
-                case .notDetermined:
-                    controller.setLoading(true)
-                    Task { @MainActor in
-                        defer { controller.setLoading(false) }
-                        let granted = await AVCaptureDevice.requestAccess(for: .audio)
-                        if granted {
-                            await self.advance(after: .microphone)
-                        } else {
-                            controller.show(error: "Microphone access is required to record audio with video taps. Tap below to enable it in Settings.")
-                            controller.setButtonTitle(L10n.onboardingSettings)
-                        }
-                    }
-                @unknown default:
-                    Task { @MainActor in await self.advance(after: .microphone) }
-                }
-            }
-        )
-    }()
-
-    lazy var onboardingNotifications: OnboardingViewController = {
-        OnboardingViewController(
-            step: .notifications,
-            title: L10n.onboardingNotifications,
-            image: UIImage(systemName: "bell.fill"),
-            description: L10n.bodyNotificationsUse,
-            buttonText: L10n.onboardingAllowNotifications,
-            secondaryButtonText: L10n.onboardingNotNow,
-            valueAction: { [weak self] controller in
-                guard let self else { return }
+    lazy var onboardingCamera: OnboardingViewController = .init(
+        step: .camera,
+        title: L10n.onboardingCamera,
+        image: UIImage(systemName: "camera.fill"),
+        description: L10n.bodyCameraUse,
+        buttonText: L10n.onboardingAllowCamera,
+        valueAction: { [weak self] controller in
+            guard let self else { return }
+            controller.show(error: nil)
+            let action = Self.mediaPermissionAction(
+                AVCaptureDevice.authorizationStatus(for: .video),
+                deviceAvailable: AVCaptureDevice.default(for: .video) != nil
+            )
+            switch action {
+            case .advance:
+                Task { @MainActor in await self.advance(after: .camera) }
+            case .settings:
+                controller.show(error: "Camera access is disabled. Enable Camera for Flashpaper in Settings, then return here.")
+                controller.setButtonTitle(L10n.onboardingSettings)
+                self.openAppSettings(for: .camera)
+            case .request:
+                let request = self.beginPermissionRequest(for: .camera)
                 controller.setLoading(true)
                 Task { @MainActor in
                     defer { controller.setLoading(false) }
-                    do {
-                        _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
-                    } catch {
-                        AppLogger.userNotification.error("Notification permission failed: \(error.localizedDescription, privacy: .public)")
+                    let granted = await AVCaptureDevice.requestAccess(for: .video)
+                    guard self.finishPermissionRequest(request, for: .camera, controller: controller) else { return }
+                    if granted {
+                        await self.advance(after: .camera)
+                    } else {
+                        controller.show(error: "Camera access is required to capture taps. Tap below to enable it in Settings.")
+                        controller.setButtonTitle(L10n.onboardingSettings)
                     }
-                    await self.advance(after: .notifications)
-                }
-            },
-            secondaryAction: { [weak self] _ in
-                guard let self else { return }
-                Task { @MainActor in
-                    await self.advance(after: .notifications)
                 }
             }
-        )
-    }()
+        }
+    )
 
-    lazy var onboardingMotion: OnboardingViewController = {
-        OnboardingViewController(
-            step: .motion,
-            title: L10n.onboardingMotion,
-            image: UIImage(systemName: "figure.walk.motion"),
-            description: L10n.bodyMotionUse,
-            buttonText: L10n.onboardingAllowMotion,
-            secondaryButtonText: L10n.onboardingNotNow,
-            valueAction: { [weak self] controller in
+    lazy var onboardingMicrophone: OnboardingViewController = .init(
+        step: .microphone,
+        title: L10n.onboardingMicrophone,
+        image: UIImage(systemName: "mic.fill"),
+        description: L10n.bodyMicrophoneUse,
+        buttonText: L10n.onboardingAllowMicrophone,
+        valueAction: { [weak self] controller in
+            guard let self else { return }
+            controller.show(error: nil)
+            let action = Self.mediaPermissionAction(
+                AVCaptureDevice.authorizationStatus(for: .audio),
+                deviceAvailable: AVCaptureDevice.default(for: .audio) != nil
+            )
+            switch action {
+            case .advance:
+                Task { @MainActor in await self.advance(after: .microphone) }
+            case .settings:
+                controller.show(error: "Microphone access is disabled. Enable Microphone for Flashpaper in Settings, then return here.")
+                controller.setButtonTitle(L10n.onboardingSettings)
+                self.openAppSettings(for: .microphone)
+            case .request:
+                let request = self.beginPermissionRequest(for: .microphone)
                 controller.setLoading(true)
-                Task {
-                    let approved = await MotionSensor.requestAccess()
-                    self?.sharing.recordOnboardingDecision(for: .motion, approved: approved)
-                    controller.setLoading(false)
-                    await self?.advance(after: .motion)
+                Task { @MainActor in
+                    defer { controller.setLoading(false) }
+                    let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                    guard self.finishPermissionRequest(request, for: .microphone, controller: controller) else { return }
+                    if granted {
+                        await self.advance(after: .microphone)
+                    } else {
+                        controller.show(error: "Microphone access is required to record audio with video taps. Tap below to enable it in Settings.")
+                        controller.setButtonTitle(L10n.onboardingSettings)
+                    }
                 }
-            },
-            secondaryAction: { [weak self] _ in
-                self?.sharing.recordOnboardingDecision(for: .motion, approved: false)
-                Task { await self?.advance(after: .motion) }
             }
-        )
-    }()
+        }
+    )
 
-    lazy var onboardingWeather: OnboardingViewController = {
-        OnboardingViewController(
-            step: .weather,
-            title: L10n.onboardingWeather,
-            image: UIImage(systemName: "cloud.sun"),
-            description: L10n.bodyWeatherUse,
-            buttonText: L10n.onboardingWeatherReady,
-            secondaryButtonText: L10n.onboardingNotNow,
-            valueAction: { [weak self] page in
-                guard let self, page.presentedViewController == nil else { return }
-                let alert = SensorSharingPrompt.weather.alert { [weak self] approved in
-                    if approved { self?.requestWeatherAccess() }
-                    else { self?.finishWeather(false) }
+    lazy var onboardingNotifications: OnboardingViewController = .init(
+        step: .notifications,
+        title: L10n.onboardingNotifications,
+        image: UIImage(systemName: "bell.fill"),
+        description: L10n.bodyNotificationsUse,
+        buttonText: L10n.onboardingAllowNotifications,
+        secondaryButtonText: L10n.onboardingNotNow,
+        valueAction: { [weak self] controller in
+            guard let self else { return }
+            let request = self.beginPermissionRequest(for: .notifications)
+            controller.setLoading(true)
+            Task { @MainActor in
+                defer { controller.setLoading(false) }
+                do {
+                    _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+                } catch {
+                    AppLogger.userNotification.error("Notification permission failed: \(error.localizedDescription, privacy: .public)")
                 }
-                page.present(alert, animated: true)
-            },
-            secondaryAction: { [weak self] _ in self?.finishWeather(false) }
-        )
-    }()
+                guard self.finishPermissionRequest(request, for: .notifications, controller: controller) else { return }
+                await self.advance(after: .notifications)
+            }
+        },
+        secondaryAction: { [weak self] _ in
+            guard let self else { return }
+            self.cancelPermissionRequest(for: .notifications)
+            Task { @MainActor in
+                await self.advance(after: .notifications)
+            }
+        }
+    )
+
+    lazy var onboardingMotion: OnboardingViewController = .init(
+        step: .motion,
+        title: L10n.onboardingMotion,
+        image: UIImage(systemName: "figure.walk.motion"),
+        description: L10n.bodyMotionUse,
+        buttonText: L10n.onboardingAllowMotion,
+        secondaryButtonText: L10n.onboardingNotNow,
+        valueAction: { [weak self] controller in
+            guard let self else { return }
+            let request = beginPermissionRequest(for: .motion)
+            controller.setLoading(true)
+            Task {
+                let approved = await MotionSensor.requestAccess()
+                controller.setLoading(false)
+                guard self.finishPermissionRequest(request, for: .motion, controller: controller) else { return }
+                self.sharing.recordOnboardingDecision(for: .motion, approved: approved)
+                await self.advance(after: .motion)
+            }
+        },
+        secondaryAction: { [weak self] _ in
+            guard let self else { return }
+            self.cancelPermissionRequest(for: .motion)
+            self.sharing.recordOnboardingDecision(for: .motion, approved: false)
+            Task { await self.advance(after: .motion) }
+        }
+    )
+
+    lazy var onboardingWeather: OnboardingViewController = .init(
+        step: .weather,
+        title: L10n.onboardingWeather,
+        image: UIImage(systemName: "cloud.sun"),
+        description: L10n.bodyWeatherUse,
+        buttonText: L10n.onboardingWeatherReady,
+        secondaryButtonText: L10n.onboardingNotNow,
+        valueAction: { [weak self] page in
+            guard let self, page.presentedViewController == nil else { return }
+            let alert = SensorSharingPrompt.weather.alert { [weak self] approved in
+                if approved { self?.requestWeatherAccess() }
+                else { self?.finishWeather(false) }
+            }
+            page.present(alert, animated: true)
+        },
+        secondaryAction: { [weak self] _ in self?.finishWeather(false) }
+    )
 
     private func requestWeatherAccess() {
         // Weather uses the same iOS location grant as the map. Consent to
@@ -248,31 +296,48 @@ final class RootViewController: UIViewController {
         Task { await advance(after: .location) }
     }
 
-    lazy var onboardingLocation: OnboardingViewController = {
-        OnboardingViewController(
-            step: .location,
-            title: L10n.onboardingLocation,
-            image: UIImage(systemName: "mappin.and.ellipse"),
-            description: L10n.bodyLocationUse,
-            buttonText: L10n.onboardingAllowLocation,
-            secondaryButtonText: L10n.onboardingNotNow,
-            valueAction: { [weak self] controller in
-                guard let self else { return }
-                let status = Current.locationManager.authorizationStatus
-                if status == .notDetermined {
-                    awaitingLocationFor = .location
-                    controller.setLoading(true)
-                    Current.locationManager.requestWhenInUseAuthorization()
-                } else {
-                    finishMapLocation(status)
-                }
-            },
-            secondaryAction: { [weak self] _ in
-                self?.sharing.recordOnboardingDecision(for: .location, approved: false)
-                Task { await self?.advance(after: .location) }
+    lazy var onboardingLocation: OnboardingViewController = .init(
+        step: .location,
+        title: L10n.onboardingLocation,
+        image: UIImage(systemName: "mappin.and.ellipse"),
+        description: L10n.bodyLocationUse,
+        buttonText: L10n.onboardingAllowLocation,
+        secondaryButtonText: L10n.onboardingNotNow,
+        valueAction: { [weak self] controller in
+            guard let self else { return }
+            let status = Current.locationManager.authorizationStatus
+            if status == .notDetermined {
+                awaitingLocationFor = .location
+                controller.setLoading(true)
+                Current.locationManager.requestWhenInUseAuthorization()
+            } else {
+                finishMapLocation(status)
             }
-        )
-    }()
+        },
+        secondaryAction: { [weak self] _ in
+            self?.awaitingLocationFor = nil
+            self?.sharing.recordOnboardingDecision(for: .location, approved: false)
+            Task { await self?.advance(after: .location) }
+        }
+    )
+
+    func beginPermissionRequest(for step: OnboardingStep) -> UUID {
+        permissionRequests.begin(for: step)
+    }
+
+    func cancelPermissionRequest(for step: OnboardingStep) {
+        permissionRequests.cancel(for: step)
+        if step == .location { awaitingLocationFor = nil }
+    }
+
+    func finishPermissionRequest(_ id: UUID, for step: OnboardingStep,
+                                 controller: OnboardingViewController) -> Bool
+    {
+        guard permissionRequests.contains(id, for: step) else { return false }
+        permissionRequests.cancel(for: step)
+        guard onboarding.topViewController === controller else { return false }
+        return true
+    }
 
     // MARK: - Lifecycle
 
@@ -292,6 +357,8 @@ final class RootViewController: UIViewController {
     func restoreSessionIfNeeded() {
         guard !ProcessInfo.processInfo.isRunningUnitTests, !isTransitioningPresentation,
               UIApplication.shared.isProtectedDataAvailable else { return }
+        reconcileRoot()
+        guard !isTransitioningPresentation else { return }
         if let signedIn = presentedViewController as? LoggedInViewController {
             signedIn.showCameraIfNeeded()
             return
@@ -340,11 +407,15 @@ final class RootViewController: UIViewController {
         case .iCloud:
             return true
         case .camera:
-            guard AVCaptureDevice.default(for: .video) != nil else { return false }
-            return AVCaptureDevice.authorizationStatus(for: .video) != .authorized
+            return Self.mediaPermissionAction(
+                AVCaptureDevice.authorizationStatus(for: .video),
+                deviceAvailable: AVCaptureDevice.default(for: .video) != nil
+            ) != .advance
         case .microphone:
-            guard AVCaptureDevice.default(for: .audio) != nil else { return false }
-            return AVCaptureDevice.authorizationStatus(for: .audio) != .authorized
+            return Self.mediaPermissionAction(
+                AVCaptureDevice.authorizationStatus(for: .audio),
+                deviceAvailable: AVCaptureDevice.default(for: .audio) != nil
+            ) != .advance
         case .notifications:
             let settings = await UNUserNotificationCenter.current().notificationSettings()
             return settings.authorizationStatus == .notDetermined
@@ -378,67 +449,112 @@ final class RootViewController: UIViewController {
     }
 
     private func completeOnboarding() {
-        guard !isTransitioningPresentation else { return }
         settingsReturn = nil
         (onboarding.topViewController as? OnboardingViewController)?.setLoading(false)
         UserDefaults.standard.set(true, forKey: Constant.isOnboardingComplete)
-        if presentedViewController === onboarding {
-            Haptics.play(.success)
-            isTransitioningPresentation = true
-            onboarding.dismiss(animated: true) { [weak self] in
-                guard let self else { return }
-                self.isTransitioningPresentation = false
-                self.login()
-            }
-        } else {
-            login()
-        }
+        if presentedViewController === onboarding { Haptics.play(.success) }
+        login()
     }
 
     private func login() {
-        guard !isTransitioningPresentation else { return }
-        switch presentedViewController {
-        case is LoggedInViewController:
-            break
-        case let .some(presented):
-            isTransitioningPresentation = true
-            presented.dismiss(animated: true) { [weak self] in
-                guard let self else { return }
-                self.isTransitioningPresentation = false
-                self.showLogin()
-            }
-        case .none:
-            showLogin()
+        guard let profile = Current.cloudKitUserSubject.value else {
+            requestRoot(.loggedOut)
+            return
         }
+        requestRoot(.loggedIn(account: profile.stableAccountIdentifier))
     }
 
     private func logout() {
-        guard !isTransitioningPresentation else { return }
-        switch presentedViewController {
-        case is LoggedOutViewController:
-            break
-        case let .some(presented):
-            isTransitioningPresentation = true
-            presented.dismiss(animated: true) { [weak self] in
-                guard let self else { return }
-                self.isTransitioningPresentation = false
-                self.showLogout()
+        requestRoot(.loggedOut)
+    }
+
+    func requestRoot(_ destination: RootDestination) {
+        navigationState.request(destination)
+        reconcileRoot()
+    }
+
+    var isSettlingRoot: Bool { isTransitioningPresentation || navigationState.requested != nil }
+
+    private func reconcileRoot() {
+        guard !isTransitioningPresentation, let destination = navigationState.requested else { return }
+        if rootMatches(destination) {
+            navigationState.clearRequest()
+            return
+        }
+        guard let presented = presentedViewController else {
+            // Keep the request until the presented root matches it, so a refused presentation retries.
+            showRoot(destination)
+            return
+        }
+
+        // A screen showing its own sheet dismisses the sheet first, so watch the sheet.
+        let dismissing = presented.presentedViewController ?? presented
+        let dismissal = beginRootTransition()
+        presented.dismiss(animated: true) { [weak self] in
+            self?.finishRootTransition(dismissal)
+        }
+        watchRootTransition(dismissal, controller: dismissing)
+    }
+
+    // A presentation or dismissal UIKit refuses (for example once the root view has
+    // left the window) never calls its completion. Release the lock and retry instead.
+    private func beginRootTransition() -> UUID {
+        isTransitioningPresentation = true
+        let id = UUID()
+        navigationState.beginDismissal(id)
+        return id
+    }
+
+    // Call after present or dismiss, once UIKit has created the transition.
+    private func watchRootTransition(_ id: UUID, controller: UIViewController) {
+        controller.transitionCoordinator?.animate(alongsideTransition: nil) { [weak self] context in
+            guard context.isCancelled else { return }
+            self?.finishRootTransition(id)
+        }
+        checkRootTransition(id, controller: controller)
+    }
+
+    private func checkRootTransition(_ id: UUID, controller: UIViewController) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak controller] in
+            guard let self, navigationState.dismissalID == id else { return }
+            if let controller, controller.isBeingPresented || controller.isBeingDismissed {
+                checkRootTransition(id, controller: controller)
+                return
             }
-        case .none:
-            showLogout()
+            finishRootTransition(id)
         }
     }
 
-    private func showLogin() {
-        let loggedIn = LoggedInViewController()
-        loggedIn.modalPresentationStyle = .fullScreen
-        present(loggedIn, animated: false)
+    private func finishRootTransition(_ id: UUID) {
+        guard navigationState.finishDismissal(id) else { return }
+        isTransitioningPresentation = false
+        // Completions can run inside UIKit's transition bookkeeping.
+        DispatchQueue.main.async { [weak self] in self?.reconcileRoot() }
     }
 
-    private func showLogout() {
-        let loggedOut = LoggedOutViewController()
-        loggedOut.modalPresentationStyle = .fullScreen
-        present(loggedOut, animated: true)
+    private func rootMatches(_ destination: RootDestination) -> Bool {
+        guard let presented = presentedViewController else { return false }
+        return presented === rootController && rootDestination == destination
+    }
+
+    // Tests replace the signed-in camera, which would otherwise start CloudKit work.
+    var makeRootController: (RootDestination) -> UIViewController = { destination in
+        switch destination {
+        case .loggedIn: LoggedInViewController()
+        case .loggedOut: LoggedOutViewController()
+        }
+    }
+
+    private func showRoot(_ destination: RootDestination) {
+        let controller = makeRootController(destination)
+        controller.modalPresentationStyle = .fullScreen
+        rootController = controller
+        rootDestination = destination
+        let presentation = beginRootTransition()
+        present(controller, animated: destination == .loggedOut) { [weak self] in
+            self?.finishRootTransition(presentation)
+        }
+        watchRootTransition(presentation, controller: controller)
     }
 
     private func openAppSettings(for step: OnboardingStep) {
@@ -493,14 +609,15 @@ extension RootViewController: ViewBootstrappable {
             .store(in: &cancellables)
 
         Current.cloudKitUserSubject
+            .map { $0?.stableAccountIdentifier }
             .removeDuplicates()
             // The initial nil means the cached profile hasn't loaded yet.
             // Let restoreSessionIfNeeded finish before presenting sign-in.
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] record in
+            .sink { [weak self] account in
                 guard let self, UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete) else { return }
-                if record != nil {
+                if account != nil {
                     self.login()
                 } else {
                     self.logout()
@@ -514,7 +631,8 @@ extension RootViewController: UINavigationControllerDelegate {
     func navigationController(_: UINavigationController,
                               animationControllerFor operation: UINavigationController.Operation,
                               from _: UIViewController,
-                              to _: UIViewController) -> UIViewControllerAnimatedTransitioning? {
+                              to _: UIViewController) -> UIViewControllerAnimatedTransitioning?
+    {
         operation == .push ? OnboardingTransition() : nil
     }
 }

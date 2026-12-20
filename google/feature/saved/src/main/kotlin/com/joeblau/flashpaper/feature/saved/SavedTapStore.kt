@@ -64,6 +64,12 @@ class SavedTapStore(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val linkFile: (source: File, destination: File) -> Unit = DefaultFileLinker::linkOrCopy,
     private val deleteFile: (file: File) -> Unit = DefaultFileDeleter::delete,
+    private val readExtendedAttribute: (file: File, name: String) -> ByteArray? = { file, name ->
+        runCatching { Os.getxattr(file.absolutePath, name) }.getOrNull()
+    },
+    private val writeExtendedAttribute: (file: File, name: String, value: ByteArray) -> Unit = { file, name, value ->
+        Os.setxattr(file.absolutePath, name, value, 0)
+    },
 ) : SavedTapRepository {
 
     fun destinationFor(source: File): File {
@@ -90,12 +96,16 @@ class SavedTapStore(
             val destination = destinationFor(source)
             // Idempotent: if this tap is already archived, preserve it without error.
             if (destination.exists() && destination.isFile) {
+                copyMovieHint(source, destination, "sender")
+                copyMovieHint(source, destination, "group")
                 return@runCatching destination
             }
             linkFile(source, destination)
             if (!destination.exists() || !destination.isFile) {
                 throw IOException("Failed to materialize saved tap at ${destination.path}")
             }
+            copyMovieHint(source, destination, "sender")
+            copyMovieHint(source, destination, "group")
             destination
         }
     }
@@ -154,6 +164,12 @@ class SavedTapStore(
                 result
             }
         }
+    }
+
+    private fun copyMovieHint(source: File, destination: File, field: String) {
+        val attribute = "user.flashpaper.$field"
+        val value = readExtendedAttribute(source, attribute) ?: return
+        writeExtendedAttribute(destination, attribute, value)
     }
 
     private fun ensureDirectoryReady() {

@@ -39,7 +39,7 @@ variable "invite_host" {
 }
 
 variable "orphaned_envelope_retention_days" {
-  description = "Safety-net GCS lifecycle age (days) for orphaned encrypted blobs under stale messages/."
+  description = "Safety-net GCS lifecycle age (days) for orphaned encrypted .dat message blobs under groups/."
   type        = number
   default     = 365
 
@@ -53,4 +53,10 @@ variable "firestore_delete_protection" {
   description = "Enable deletion protection on the default Firestore Native database."
   type        = bool
   default     = true
+}
+
+variable "firebase_storage_bucket" {
+  description = "Default Firebase Storage bucket whose legacy objects the cleanup triggers delete. Defaults to <project_id>.firebasestorage.app."
+  type        = string
+  default     = ""
 }

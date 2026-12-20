@@ -1,9 +1,11 @@
 package com.joeblau.flashpaper
 
 import android.content.Context
+import com.joeblau.flashpaper.core.cloud.CloudPushBridge
 import com.joeblau.flashpaper.core.cloud.FlashpaperCloudContainer
 import com.joeblau.flashpaper.core.crypto.AndroidKeyStoreSecretKeyStore
 import com.joeblau.flashpaper.core.haptics.AndroidHapticsEngine
+import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.music.AppPreferencesMusicPreferenceStore
 import com.joeblau.flashpaper.core.music.KeystoreSpotifyTokenStore
 import com.joeblau.flashpaper.core.music.LocalMediaControllerSpotifyBridge
@@ -38,6 +40,8 @@ class FlashpaperAppContainer(context: Context) {
     private val containerScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val foregroundState = AtomicBoolean(false)
     private val savedTapStores = ConcurrentHashMap<String, SavedTapStore>()
+    private val sensorAccountLock = Any()
+    private var sensorAccountUid: String? = null
 
     val sharedHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         OkHttpClient.Builder()
@@ -49,23 +53,30 @@ class FlashpaperAppContainer(context: Context) {
 
     private val musicHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         sharedHttpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
             .callTimeout(18, TimeUnit.SECONDS)
             .build()
     }
 
-    val haptics: AndroidHapticsEngine = AndroidHapticsEngine(context = appContext)
+    val haptics: AndroidHapticsEngine = AndroidHapticsEngine(
+        context = appContext,
+        initiallyForegroundActive = foregroundState.get(),
+    )
 
     val secretKeyStore: AndroidKeyStoreSecretKeyStore = AndroidKeyStoreSecretKeyStore(context = appContext)
 
-    val sensorPreferencesStore: GroupCapturePreferencesStore = sharedSensorPreferencesStore(appContext)
+    val sensorPreferencesStore: GroupCapturePreferencesStore = GroupCapturePreferencesStore.create(appContext)
 
-    val motionSensor: MotionSensor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    private val motionSensorLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         MotionSensor(appContext)
     }
+    val motionSensor: MotionSensor by motionSensorLazy
 
-    val locationSensor: LocationSensor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    private val locationSensorLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         LocationSensor(appContext)
     }
+    val locationSensor: LocationSensor by locationSensorLazy
 
     private val sensorCoordinatorLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         CaptureSensorCoordinator(
@@ -85,6 +96,23 @@ class FlashpaperAppContainer(context: Context) {
         sharedHttpClientProvider = { sharedHttpClient },
     )
 
+    init {
+        containerScope.launch {
+            cloud.authRepository.authState.collect { state ->
+                val accountUid = (state as? AuthState.SignedIn)?.user?.uid
+                val changed = synchronized(sensorAccountLock) {
+                    if (sensorAccountUid == accountUid) {
+                        false
+                    } else {
+                        sensorAccountUid = accountUid
+                        true
+                    }
+                }
+                if (changed) resetSensorsForAccountChange()
+            }
+        }
+    }
+
     val weatherClient: GoogleWeatherClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         GoogleWeatherClient(
             apiKey = BuildConfig.WEATHER_API_KEY,
@@ -100,7 +128,7 @@ class FlashpaperAppContainer(context: Context) {
     }
     val youtubeMusicController: YouTubeMusicController by youtubeMusicControllerLazy
 
-    val spotifyClient: SpotifyAuthAndApiClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    private val spotifyClientLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         SpotifyAuthAndApiClient(
             clientId = BuildConfig.SPOTIFY_CLIENT_ID,
             tokenStore = KeystoreSpotifyTokenStore(appContext),
@@ -114,6 +142,7 @@ class FlashpaperAppContainer(context: Context) {
             scope = containerScope,
         )
     }
+    val spotifyClient: SpotifyAuthAndApiClient by spotifyClientLazy
 
     private val musicCoordinatorLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         MusicProviderCoordinator(
@@ -139,10 +168,41 @@ class FlashpaperAppContainer(context: Context) {
         )
     }
 
+    init {
+        containerScope.launch {
+            var initialized = false
+            var previousUid: String? = null
+            cloud.authRepository.authState.collect { state ->
+                val accountUid = (state as? AuthState.SignedIn)?.user?.uid
+                if (initialized && accountUid != previousUid) {
+                    if (musicCoordinatorLazy.isInitialized()) {
+                        musicCoordinator.resetForAccountTransition()
+                    } else {
+                        if (spotifyClientLazy.isInitialized()) spotifyClient.disconnect()
+                        if (youtubeMusicControllerLazy.isInitialized()) {
+                            youtubeMusicController.resetForAccountTransition()
+                        }
+                    }
+                }
+                previousUid = accountUid
+                initialized = true
+            }
+        }
+    }
+
     fun savedTapStoreForCurrentUser(): SavedTapStore {
         val uid = cloud.authRepository.currentUidOrNull() ?: SavedTapStore.DEFAULT_ACCOUNT_KEY
         return savedTapStores.computeIfAbsent(uid) { accountUid ->
             SavedTapStore.forAccount(context = appContext, accountUid = accountUid)
+        }
+    }
+
+    private fun resetSensorsForAccountChange() {
+        if (sensorCoordinatorLazy.isInitialized()) {
+            sensorCoordinator.resetForAccountChange()
+        } else {
+            if (motionSensorLazy.isInitialized()) motionSensor.stop()
+            if (locationSensorLazy.isInitialized()) locationSensor.clear()
         }
     }
 
@@ -153,15 +213,17 @@ class FlashpaperAppContainer(context: Context) {
             reauthenticate = reauthenticate,
             onLocalCleanup = { uid ->
                 savedTapStores.remove(uid)
-                runCatching {
-                    SavedTapStore.directoryForAccount(appContext.noBackupFilesDir, uid).deleteRecursively()
+                val savedDirectory = SavedTapStore.directoryForAccount(appContext.noBackupFilesDir, uid)
+                if (savedDirectory.exists() && !savedDirectory.deleteRecursively()) {
+                    throw java.io.IOException("Unable to delete saved taps for this account.")
                 }
-                runCatching {
-                    spotifyClient.disconnect()
-                }
-                runCatching {
-                    sensorPreferencesStore.clearAccount(uid)
-                }
+                spotifyClient.disconnect()
+                // #101 (G1_104): drop in-flight readings and cached place names for the deleted account.
+                resetSensorsForAccountChange()
+                sensorPreferencesStore.clearAccount(uid)
+                // #95 (G1_113): per-account app settings and auto-flush policy are removed too.
+                cloud.preferencesRepository.clearAccount(uid)
+                cloud.messageRepository.clearAutoFlushPolicy(uid)
             },
         ).onSuccess {
             bootstrapCoordinator.reset()
@@ -172,6 +234,7 @@ class FlashpaperAppContainer(context: Context) {
 
     fun onAppForegroundChanged(foreground: Boolean) {
         val wasForeground = foregroundState.getAndSet(foreground)
+        if (locationSensorLazy.isInitialized()) locationSensor.onPermissionStateChanged()
         haptics.setForegroundActive(foreground)
         if (!foreground) {
             if (sensorCoordinatorLazy.isInitialized()) {
@@ -186,10 +249,18 @@ class FlashpaperAppContainer(context: Context) {
             containerScope.launch {
                 // Android can retain cards across process death and app upgrades.
                 cloud.authRepository.awaitSessionRestored()
+                val refreshedState = runCatching { cloud.authRepository.refreshSession() }
+                val uid = (refreshedState.getOrNull() as? AuthState.SignedIn)?.user?.uid
                 if (isAppInForeground()) {
                     cloud.messageRepository.reconcileInboxNotifications(alertNewArrival = false)
                 }
                 runCatching { cloud.peerPush.refresh() }
+                if (uid != null && isAppInForeground()) {
+                    runCatching { bootstrapCoordinator.bootstrapForUser(uid, forceRefresh = true) }
+                    CloudPushBridge.fetchCurrentTokenIfConfigured(appContext)?.let { token ->
+                        runCatching { cloud.registerFcmDeviceToken(token) }
+                    }
+                }
             }
             containerScope.launch {
                 if (cloud.authRepository.currentUidOrNull() == null) return@launch
@@ -218,16 +289,4 @@ class FlashpaperAppContainer(context: Context) {
         containerScope.cancel()
     }
 
-    companion object {
-        private val sensorStores = ConcurrentHashMap<String, GroupCapturePreferencesStore>()
-
-        private fun sharedSensorPreferencesStore(context: Context): GroupCapturePreferencesStore {
-            val appContext = context.applicationContext ?: context
-            val key = runCatching { appContext.filesDir?.absolutePath }.getOrNull()
-                ?: appContext.packageName
-            return sensorStores.computeIfAbsent(key) {
-                GroupCapturePreferencesStore.create(context = appContext)
-            }
-        }
-    }
 }

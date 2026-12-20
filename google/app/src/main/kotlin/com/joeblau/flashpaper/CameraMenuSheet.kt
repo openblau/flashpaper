@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.design.FlashpaperTheme
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -69,7 +70,11 @@ internal fun CameraMenuSheet(
         BackHandler(onBack = close)
         // Size the content so Material can position the sheet against the full window.
         Box(Modifier.fillMaxHeight(0.92f).consumeWindowInsets(WindowInsets.statusBars)) {
-            content(close)
+            // The sheet is its own window, whose composition resets the configuration to the device's.
+            // Re-apply the forced-dark theme so sheets opened from the menu keep light bar icons.
+            FlashpaperTheme {
+                content(close)
+            }
         }
     }
 }

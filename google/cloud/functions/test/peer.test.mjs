@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { digest, MAX_PUSHES_PER_MINUTE, parseBody, peerMessage, transition } from "../dist/peer.js";
+import { digest, isInvalidTokenCode, MAX_PUSHES_PER_MINUTE, parseBody, peerMessage, transition } from "../dist/peer.js";
 
 const route = digest("recipient");
 const owner = digest("private");
@@ -93,4 +93,13 @@ test("group updates use the same private route, validation and quota with a fixe
   assert.equal(m.notification, undefined);
   assert.deepEqual(m.data, peerMessage(notify, token, now).data);
   assert.ok(Buffer.byteLength(JSON.stringify(m)) < 4096);
+});
+test("all delivery paths recognize the same permanent token failures", () => {
+  for (const code of ["UNREGISTERED", "INVALID_ARGUMENT", "messaging/registration-token-not-registered",
+    "messaging/invalid-registration-token"]) {
+    assert.equal(isInvalidTokenCode(code), true);
+  }
+  for (const code of [undefined, null, "messaging/internal-error", "messaging/third-party-auth-error"]) {
+    assert.equal(isInvalidTokenCode(code), false);
+  }
 });

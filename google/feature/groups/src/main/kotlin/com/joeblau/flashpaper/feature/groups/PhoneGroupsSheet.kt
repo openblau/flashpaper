@@ -14,13 +14,27 @@ import androidx.compose.ui.unit.dp
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.GroupMember
+import com.joeblau.flashpaper.core.model.GroupRepository
 import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneRoster
 import kotlinx.coroutines.flow.collectLatest
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal suspend fun <T> completeMembershipOperation(action: suspend () -> T): T =
+    withContext(NonCancellable) { action() }
+
+// The group sheet leaves composition as soon as the group disappears from state, which cancels its
+// scope while the repository call is still running. Confirmed leave/delete must still finish.
+internal suspend fun leaveGroupFromSheet(groupRepository: GroupRepository, groupId: String): Result<Unit> =
+    completeMembershipOperation { groupRepository.leaveGroup(groupId) }
+
+internal suspend fun deleteGroupFromSheet(groupRepository: GroupRepository, groupId: String): Result<Unit> =
+    completeMembershipOperation { groupRepository.deleteGroup(groupId) }
 
 // Keep the original membership, including its invitation generation, for each phone action.
 // A paired phone can be a member of several different groups.
@@ -110,7 +124,7 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
         status = ""
         scope.launch {
             try {
-                action()
+                completeMembershipOperation(action)
                 status = success
             } catch (cancelled: CancellationException) {
                 throw cancelled

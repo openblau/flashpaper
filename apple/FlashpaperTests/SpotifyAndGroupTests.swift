@@ -1,6 +1,7 @@
 // SpotifyAndGroupTests.swift
 // Copyright (c) 2026 Flashpaper, LLC
 
+import AuthenticationServices
 import AVFoundation
 import CloudKit
 import Contacts
@@ -9,6 +10,7 @@ import CoreHaptics
 import CoreImage
 import CoreLocation
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import MapKit
@@ -16,12 +18,14 @@ import MediaPlayer
 import Metal
 import PencilKit
 import Synchronization
+import SpotifyiOS
 import Testing
 import UIKit
 @testable import Flashpaper
 
 private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked Sendable {
     static let commands = Mutex<[String]>([])
+    static let privateSession = Mutex(false)
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -37,8 +41,9 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
             switch (request.httpMethod, url.path, url.query) {
             case ("GET", "/v1/me/player", nil):
                 status = 200
+                let hidden = Self.privateSession.withLock { $0 }
                 body = """
-                {"device":{"id":"phone","is_private_session":false,"is_restricted":false},"is_playing":true,"progress_ms":10000,
+                {"device":{"id":"phone","is_private_session":\(hidden),"is_restricted":false},"is_playing":true,"progress_ms":10000,
                 "item":{"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
                 "artists":[{"name":"Artist"}],"album":{"images":[]}}}
                 """
@@ -80,10 +85,318 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
     }
 }
 
+/// Records App Remote connections without reaching the Spotify app.
+private nonisolated final class FakeSpotifyRemote: SPTAppRemote, @unchecked Sendable {
+    private let counts = Mutex((connects: 0, disconnects: 0))
+    var connects: Int { counts.withLock { $0.connects } }
+    var disconnects: Int { counts.withLock { $0.disconnects } }
+
+    static func make() -> FakeSpotifyRemote {
+        let configuration = SPTConfiguration(clientID: "fixture", redirectURL: URL(string: SpotifyAuthorization.redirect)!)
+        return FakeSpotifyRemote(configuration: configuration, logLevel: .none)
+    }
+
+    override var isConnected: Bool { false }
+    override var playerAPI: (any SPTAppRemotePlayerAPI)? { nil }
+    override var imageAPI: (any SPTAppRemoteImageAPI)? { nil }
+    override func connect() { counts.withLock { $0.connects += 1 } }
+    override func disconnect() { counts.withLock { $0.disconnects += 1 } }
+}
+
+private nonisolated final class FakeSpotifyTrack: NSObject, SPTAppRemoteTrack, SPTAppRemoteArtist, SPTAppRemoteAlbum,
+    @unchecked Sendable {
+    let name: String
+    let uri: String
+    let duration: UInt = 180_000
+    var artist: any SPTAppRemoteArtist { self }
+    var album: any SPTAppRemoteAlbum { self }
+    let isSaved = false
+    let isEpisode = false
+    let isPodcast = false
+    let isAdvertisement = false
+    let imageIdentifier = ""
+
+    init(id: String, name: String) {
+        self.name = name
+        uri = "spotify:track:" + id
+    }
+}
+
+private nonisolated final class FakeSpotifyState: NSObject, SPTAppRemotePlayerState, SPTAppRemotePlaybackRestrictions,
+    SPTAppRemotePlaybackOptions, @unchecked Sendable {
+    let track: any SPTAppRemoteTrack
+    let playbackPosition = 1000
+    let playbackSpeed: Float = 1
+    let isPaused = false
+    var playbackRestrictions: any SPTAppRemotePlaybackRestrictions { self }
+    var playbackOptions: any SPTAppRemotePlaybackOptions { self }
+    let contextTitle = ""
+    let contextURI = URL(string: "spotify:fixture")!
+    let canSkipNext = false
+    let canSkipPrevious = false
+    let canRepeatTrack = false
+    let canRepeatContext = false
+    let canToggleShuffle = false
+    let canSeek = true
+    let isShuffling = false
+    let repeatMode = SPTAppRemotePlaybackOptionsRepeatMode.off
+
+    init(id: String, name: String) {
+        track = FakeSpotifyTrack(id: id, name: name)
+    }
+}
+
+/// A browser sign-in that never calls its completion handler.
+private final class SilentSpotifyWebLogin: SpotifyWebLogin {
+    var presentationContextProvider: (any ASWebAuthenticationPresentationContextProviding)?
+    private(set) var started = false
+    private(set) var cancelled = false
+    func start() -> Bool {
+        started = true
+        return true
+    }
+    func cancel() { cancelled = true }
+}
+
+private final class SpotifyBox<Value> {
+    var value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+private func spotifyEventually(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition(), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(condition())
+}
+
 @Suite("Spotify and music provider selection", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 @MainActor
 struct SpotifyTests {
     private let id = "11dFghVXANMlKmJXsNCbNl"
+
+    @Test func retryDelaysUseBoundedWholeSeconds() {
+        #expect(SpotifyRetryPolicy.delay(from: nil) == 30)
+        #expect(SpotifyRetryPolicy.delay(from: "0") == 0)
+        #expect(SpotifyRetryPolicy.delay(from: " 12 ") == 12)
+        #expect(SpotifyRetryPolicy.delay(from: "300") == 300)
+        #expect(SpotifyRetryPolicy.delay(from: "301") == 300)
+        #expect(SpotifyRetryPolicy.delay(from: String(repeating: "9", count: 400)) == 300)
+        for invalid in ["", "-1", "+1", "1.5", "1e3", "NaN", "Wed, 21 Oct 2015 07:28:00 GMT"] {
+            #expect(SpotifyRetryPolicy.delay(from: invalid) == 30)
+        }
+    }
+
+    @Test func loginAttemptFinishesOnlyOnce() async throws {
+        let expected = try #require(URL(string: "com.joeblau.flashpaper.spotify://callback?code=fixture"))
+        let callback = try await withCheckedThrowingContinuation { continuation in
+            let attempt = SpotifyLoginAttempt(continuation)
+            attempt.finish(.success(expected))
+            attempt.finish(.failure(SpotifyError.signIn))
+        }
+        #expect(callback == expected)
+    }
+
+    private func browserSignIn(cancel: (SpotifyClient, Task<Void, Error>) throws -> Void) async throws {
+        try #require(!MusicProvider.spotifyInstalled)
+        let client = SpotifyClient(clientID: UUID().uuidString.replacingOccurrences(of: "-", with: ""))
+        let session = SilentSpotifyWebLogin()
+        client.makeWebLogin = { _, _ in session }
+        let window = UIWindow()
+        let connect = Task { try await client.connect(from: window) }
+        try await spotifyEventually { session.started }
+        #expect(client.isConnecting)
+        try cancel(client, connect)
+        // Without a callback from the session, the attempt itself must resume the caller.
+        try await spotifyEventually { !client.isConnecting }
+        await #expect(throws: CancellationError.self) { try await connect.value }
+        #expect(session.cancelled)
+        #expect(!client.isConnected)
+    }
+
+    @Test func cancellingBrowserSignInFinishesWithoutASessionCallback() async throws {
+        try await browserSignIn { _, connect in connect.cancel() }
+    }
+
+    @Test func disconnectingFinishesAPendingBrowserSignIn() async throws {
+        try await browserSignIn { client, _ in try client.disconnect() }
+    }
+
+    @Test func phonePlayerDelegateCallbacksReachListenersOnTheMainThread() async {
+        let remote = FakeSpotifyRemote.make()
+        let player = SpotifyPhonePlayer(remote: remote)
+        let state = FakeSpotifyState(id: id, name: "Example")
+        let stateOnMain = await withCheckedContinuation { continuation in
+            var resumed = false
+            player.watchPreview {
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: Thread.isMainThread)
+            }
+            Task.detached { player.playerStateDidChange(state) }
+        }
+        #expect(stateOnMain)
+        let disconnectOnMain = await withCheckedContinuation { continuation in
+            var resumed = false
+            player.watchPreview {
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: Thread.isMainThread)
+            }
+            Task.detached { player.appRemote(remote, didDisconnectWithError: nil) }
+        }
+        #expect(disconnectOnMain)
+        #expect(remote.disconnects == 1)
+    }
+
+    @Test func phonePlayerIgnoresAConnectionThatCompletesAfterStop() async throws {
+        let remote = FakeSpotifyRemote.make()
+        let player = SpotifyPhonePlayer(remote: remote)
+        var events = 0
+        player.start { _ in events += 1 }
+        #expect(remote.connects == 1)
+        player.send(.start(try #require(SpotifyTrackID(id))))
+        player.stop()
+        #expect(remote.disconnects == 1)
+        Task.detached { player.appRemoteDidEstablishConnection(remote) }
+        try await Task.sleep(for: .milliseconds(200))
+        // A late connection must not subscribe, send the queued start or tear down again.
+        #expect(remote.disconnects == 1)
+        #expect(events == 0)
+    }
+
+    private func connectedSpotifyClient() throws -> (SpotifyClient, cleanup: () -> Void) {
+        let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        let store = GenericPasswordStore()
+        try store.storeKey(SymmetricKey(data: Data("fixture".utf8)), account: key)
+        let originalSync = Current.musicSyncSubject.value
+        let attachment = MusicProvider.attachedSpotify
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SpotifyFixtureProtocol.self]
+        let client = SpotifyClient(clientID: clientID, configuration: config)
+        return (client, {
+            try? store.deleteKey(account: key)
+            MusicProvider.clearAttachment()
+            if let attachment { MusicProvider.attach(attachment) }
+            Current.musicSyncSubject.send(originalSync)
+        })
+    }
+
+    @Test func phonePlayerArrivingAfterThePanelLeavesIsStoppedUnstarted() async throws {
+        let (client, cleanup) = try connectedSpotifyClient()
+        defer { cleanup() }
+        // A preview keeps the request alive after the panel leaves its window.
+        client.beginPreview(try #require(SpotifyTrackID(id)), device: nil)
+        defer { client.releasePreview() }
+        let pending = SpotifyBox<CheckedContinuation<SpotifyPhonePlayer?, Never>?>(nil)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client, phonePlayer: {
+            await withCheckedContinuation { pending.value = $0 }
+        })
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        window.addSubview(panel)
+        try await spotifyEventually { pending.value != nil }
+        panel.removeFromSuperview()
+        let remote = FakeSpotifyRemote.make()
+        pending.value?.resume(returning: SpotifyPhonePlayer(remote: remote))
+        try await spotifyEventually { remote.disconnects > 0 }
+        #expect(remote.connects == 0)
+    }
+
+    @Test func eventsFromAReplacedPhonePlayerAreIgnored() async throws {
+        let (client, cleanup) = try connectedSpotifyClient()
+        defer { cleanup() }
+        let remotes = [FakeSpotifyRemote.make(), FakeSpotifyRemote.make()]
+        let players = remotes.map(SpotifyPhonePlayer.init(remote:))
+        let queue = SpotifyBox(players)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client, phonePlayer: {
+            queue.value.isEmpty ? nil : queue.value.removeFirst()
+        })
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            panel.removeFromSuperview()
+            players.forEach { $0.stop() }
+            window.isHidden = true
+        }
+        window.addSubview(panel)
+        try await spotifyEventually { remotes[0].connects == 1 }
+        // The panel drops the first player and asks for a new one.
+        panel.receive(.unavailable)
+        panel.useNowPlaying()
+        try await spotifyEventually { remotes[1].connects == 1 }
+        players[0].playerStateDidChange(FakeSpotifyState(id: "4uLU6hMCjMI75M1A2tKUQC", name: "Stale"))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(panel.title.text != "Stale")
+        players[1].playerStateDidChange(FakeSpotifyState(id: id, name: "Fresh"))
+        try await spotifyEventually { panel.title.text == "Fresh" }
+    }
+
+    @Test func phonePlayerSongsAreNotSharedDuringPrivateSessions() async throws {
+        let (client, cleanup) = try connectedSpotifyClient()
+        defer {
+            SpotifyFixtureProtocol.privateSession.withLock { $0 = false }
+            cleanup()
+        }
+        SpotifyFixtureProtocol.privateSession.withLock { $0 = true }
+        let shared = "4uLU6hMCjMI75M1A2tKUQC"
+        MusicProvider.attach(SpotifyTrack(id: try #require(SpotifyTrackID(shared)), title: "Shared", artist: nil,
+                                          artworkURL: nil))
+        let remote = FakeSpotifyRemote.make()
+        let player = SpotifyPhonePlayer(remote: remote)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client, phonePlayer: { player })
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            panel.removeFromSuperview()
+            player.stop()
+            window.isHidden = true
+        }
+        window.addSubview(panel)
+        try await spotifyEventually { remote.connects == 1 }
+        player.playerStateDidChange(FakeSpotifyState(id: id, name: "Private song"))
+        // Catch the phone state as soon as it is shown, before the Web API answers.
+        for _ in 0 ..< 1000 where panel.title.text != "Private song" { await Task.yield() }
+        try #require(panel.title.text == "Private song")
+        // App Remote doesn't say whether the session is private, so nothing new is shared yet.
+        #expect(MusicProvider.attachedSpotify?.id.value == shared)
+        try await spotifyEventually { panel.title.text == "Not Playing" }
+        #expect(MusicProvider.attachedSpotify == nil)
+        #expect(!panel.toggle.isEnabled)
+
+        // Once the Web API reports a normal session, the phone song is shared again.
+        SpotifyFixtureProtocol.privateSession.withLock { $0 = false }
+        MusicProvider.attach(SpotifyTrack(id: try #require(SpotifyTrackID(shared)), title: "Shared", artist: nil,
+                                          artworkURL: nil))
+        let next = "0VjIjW4GlUZAMYd2vXMi3b"
+        player.playerStateDidChange(FakeSpotifyState(id: next, name: "Public song"))
+        try await spotifyEventually { MusicProvider.attachedSpotify?.id.value == next }
+        #expect(panel.title.text == "Public song")
+    }
+
+    @Test func playerUpdatesArriveOnTheMainActor() async {
+        let onMain = await withCheckedContinuation { continuation in
+            Task.detached {
+                SpotifyMainActor.deliver {
+                    continuation.resume(returning: Thread.isMainThread)
+                }
+            }
+        }
+        #expect(onMain)
+    }
+
+    @Test func onlyTheLatestPhonePlaybackRequestIsCurrent() {
+        var request = SpotifyPlaybackRequest()
+        let stale = request.begin()
+        let current = request.begin()
+        #expect(!request.isCurrent(stale))
+        #expect(request.isCurrent(current))
+        request.invalidate()
+        #expect(!request.isCurrent(current))
+    }
 
     @Test func providerSelectionRespectsOverridesAndPlayback() {
         func choose(_ selection: MusicProvider, apple: Bool, spotify: Bool, installed: Bool = true) -> MusicProvider {
@@ -338,6 +651,22 @@ struct SpotifyTests {
         #expect(client.previewID == nil)
     }
 
+    @Test func spotifyProgressStopsWhenThePanelLeavesItsWindow() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: SpotifyClient(clientID: ""))
+        window.addSubview(panel)
+        panel.receive(.state(SpotifyPlayback(device: .init(is_private_session: false, is_restricted: false),
+                                            item: .init(id: id, name: "Live", type: "track", duration_ms: 120000,
+                                                        artists: nil, album: nil),
+                                            progress_ms: 1000, is_playing: true), canSeek: true))
+        panel.removeFromSuperview()
+        let position = panel.scrubber.value
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(panel.scrubber.value == position)
+    }
+
     @Test func externalTrackChangesEndPreviewOwnershipAndCancelScrubs() throws {
         let client = SpotifyClient(clientID: "")
         let panel = SpotifyMusicView(keyboardHeight: 328, client: client)
@@ -575,9 +904,9 @@ struct GroupIconTests {
         }
     }
 
-    @Test func `the ten group symbols are available and editable after saving`() throws {
-        #expect(GroupIcon.symbols.count == 10)
-        #expect(Set(GroupIcon.symbols.map(\.0)).count == 10)
+    @Test func availableGroupSymbolsAreUniqueAndEditableAfterSaving() throws {
+        #expect(!GroupIcon.symbols.isEmpty)
+        #expect(Set(GroupIcon.symbols.map(\.0)).count == GroupIcon.symbols.count)
         for (symbol, _) in GroupIcon.symbols {
             #expect(UIImage(systemName: symbol) != nil)
             let icon = GroupIcon(mark: .symbol(symbol), tint: .teal)
@@ -607,9 +936,92 @@ struct GroupIconTests {
             #expect(GroupIcon.read(from: data) == nil)
         }
     }
+
+    @Test("Group photos preserve a bounded aspect ratio without upscaling")
+    @MainActor
+    func boundedGroupPhotos() throws {
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 1200, height: 400)) == CGSize(width: 512, height: 171))
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 400, height: 1200)) == CGSize(width: 171, height: 512))
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 40, height: 80)) == CGSize(width: 40, height: 80))
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 1700, height: 100)) == nil)
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 0, height: 100)) == nil)
+        #expect(UIImage.groupPhotoSize(for: CGSize(width: 100, height: CGFloat.infinity)) == nil)
+        let scaled = try #require(makeSolidImage(size: CGSize(width: 1200, height: 400), color: .orange).groupPhoto())
+        #expect(scaled.size == CGSize(width: 512, height: 171))
+    }
+
+    @Test("Symbol rows include every available icon in groups of five")
+    @MainActor
+    func derivedSymbolRows() throws {
+        let symbols = (0..<12).map { index in
+            (GroupIcon.symbols[index % GroupIcon.symbols.count].0, "Option \(index)")
+        }
+        let editor = GroupEditorViewController(symbols: symbols)
+        editor.loadViewIfNeeded()
+        for (_, label) in symbols {
+            #expect(editor.view.descendant(UIButton.self, label: label) != nil)
+        }
+        func stacks(in view: UIView) -> [UIStackView] {
+            let current = (view as? UIStackView).map { [$0] } ?? []
+            return current + view.subviews.flatMap { stacks(in: $0) }
+        }
+        let rows = stacks(in: editor.view).filter { stack in
+            !stack.arrangedSubviews.isEmpty && stack.arrangedSubviews.allSatisfy {
+                $0.accessibilityLabel?.hasPrefix("Option ") == true
+            }
+        }
+        #expect(rows.map { $0.arrangedSubviews.count } == [5, 5, 2])
+    }
+
+    @Test("Stale photo results are ignored and failures restore editing controls")
+    @MainActor
+    func photoSelectionRecovery() async throws {
+        let editor = GroupEditorViewController()
+        editor.loadViewIfNeeded()
+        let name = try #require(editor.view.descendant(UITextField.self, label: L10n.titleGroupName))
+        name.text = "Friends"
+        name.sendActions(for: .editingChanged)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == true)
+        let preview = try #require(editor.view.descendant(GroupAvatarView.self))
+        let photoButton = try #require(editor.view.descendant(UIButton.self, label: "Photo"))
+        var completions: [(UIImage?, Error?) -> Void] = []
+        editor.loadGroupPhoto = { _, completion in completions.append(completion) }
+
+        editor.loadPhoto(from: NSItemProvider())
+        editor.loadPhoto(from: NSItemProvider())
+        #expect(completions.count == 2)
+        #expect(!name.isEnabled && !photoButton.isEnabled)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+        completions[1](makeSolidImage(size: CGSize(width: 8, height: 8), color: .red), nil)
+        for _ in 0..<10 where preview.image?.size != CGSize(width: 8, height: 8) { await Task.yield() }
+        #expect(preview.image?.size == CGSize(width: 8, height: 8))
+        completions[0](makeSolidImage(size: CGSize(width: 12, height: 12), color: .blue), nil)
+        for _ in 0..<3 { await Task.yield() }
+        #expect(preview.image?.size == CGSize(width: 8, height: 8))
+
+        editor.loadPhoto(from: NSItemProvider())
+        #expect(completions.count == 3)
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == false)
+        completions[2](nil, NSError(domain: "SyntheticPhotoFixture", code: 1))
+        for _ in 0..<10 where editor.navigationItem.rightBarButtonItem?.isEnabled != true { await Task.yield() }
+        #expect(editor.navigationItem.rightBarButtonItem?.isEnabled == true)
+        #expect(name.isEnabled && photoButton.isEnabled)
+        #expect(photoButton.configuration?.showsActivityIndicator == false)
+        #expect(preview.image?.size == CGSize(width: 8, height: 8))
+    }
 }
 
-@Suite("Tap-to-Pair Proximity Pairing", .timeLimit(.minutes(2)))
+@MainActor
+private final class ProximitySessionFixture: ProximityPairingSession {
+    var offer: PhoneMembership?
+    private(set) var starts = 0
+    private(set) var stops = 0
+    func start() { starts += 1 }
+    func confirm() {}
+    func stop() { stops += 1 }
+}
+
+@Suite("Tap-to-Pair Proximity Pairing", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct ProximityPairingTests {
     @Test("Invite preview labels are public and never change the group opened by the app")
     func phoneInvitePreview() throws {
@@ -655,6 +1067,11 @@ struct ProximityPairingTests {
         #expect(req.encode().pushBase64 == "RlBEMgQSNFZ4q81AAIAAAAAAAAACAAABi8_laHsByv66vgAAQACAAAAAAAAACQAAAYvP5Wh7")
         #expect(req.matches(row, inbound: true) && !req.matches(row, inbound: false))
         #expect(req.matches(joined, inbound: false))
+        for placeholder in ["Flashpaper User", "flashpaper", "Flashpaper Member", "Android", "iPhone", "-"] {
+            #expect(FlashPreview(sender: placeholder, type: 1).sender.isEmpty)
+            #expect(PhoneProfile(name: placeholder).name == nil)
+        }
+        #expect(FlashPreview.groupTitle("Android") == "Android")
 
         // FPD3: Encrypted Drive snapshot pointer for roster & profile
         let jon = CKRecord.ID(recordName: "jon")
@@ -932,7 +1349,7 @@ struct ProximityPairingTests {
         let other = PhoneMembership(group: decoded.group, title: "Media", peer: Data(64..<96),
                                     owned: true, generation: now - 1, state: .member)
         let newer = PhoneMembership(group: decoded.group, title: "Media", peer: Data(96..<128),
-                                    owned: true, generation: now + 1, state: .member)
+                                    owned: true, generation: now + PeerDriveMedia.dayMS + 1, state: .member)
         let wrong = PhoneMembership(group: UUID(), title: "Media", peer: Data(128..<160),
                                     owned: true, generation: now, state: .member)
         #expect(decoded.forwardingTargets(from: row, members: [other, newer, row, wrong]) == [other])
@@ -941,6 +1358,23 @@ struct ProximityPairingTests {
         #expect(!decoded.matches(row, inbound: true))
         #expect(throws: (any Error).self) { try PeerDriveMedia.decode(wire.dropLast(), now: now) }
         #expect(throws: (any Error).self) { try PeerDriveMedia.decode(wire, now: now + PeerDriveMedia.dayMS + 1) }
+    }
+
+    @Test("Paired media commits are idempotent when a retry follows an interrupted receipt")
+    func interruptedMediaCommit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let inbox = root.appendingPathComponent("inbox", isDirectory: true)
+        let id = UUID()
+        let sent: Int64 = 1_700_000_000_123
+        let first = try PhoneMedia.commitToInbox(plaintext: Data([1, 2, 3, 4]), type: 1, id: id, sent: sent, inbox: inbox)
+        #expect(try Data(contentsOf: first) == Data([1, 2, 3, 4]))
+
+        let repeated = try PhoneMedia.commitToInbox(plaintext: Data([1, 2, 3, 4]), type: 1, id: id, sent: sent, inbox: inbox)
+        #expect(repeated == first)
+        #expect(try FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil).count == 1)
+        #expect(try inbox.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
     }
 
     @Test("Incoming media notices use the confirmed group and original sender")
@@ -991,10 +1425,10 @@ struct ProximityPairingTests {
         let b = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(32..<64))
         let sender = try PeerChannel(local: a, peer: b.publicKey.rawRepresentation)
         let receiver = try PeerChannel(local: b, peer: a.publicKey.rawRepresentation)
-        for code: UInt8 in 1...7 {
+        for code: UInt8 in 1...10 {
             let action = try #require(GroupSignal.Action(rawValue: code))
             let frame = GroupSignal(action: action, group: id, generation: signal.generation,
-                                    title: action == .invite ? String(repeating: "a", count: 110) : "",
+                                    title: action == .invite || action == .update ? String(repeating: "a", count: 110) : "",
                                     sentAt: signal.sentAt, id: notice)
             let box = try sender.sealBytes(frame.encode())
             #expect(box.count <= 256)
@@ -1048,6 +1482,50 @@ struct ProximityPairingTests {
         let remaining = [second, other, leave.entry]
         #expect(GroupEffect.apply(tap, from: android, rows: remaining, now: now) == nil)
         #expect(GroupEffect.apply(other.signal(.sendTap), from: android, rows: remaining, now: now) != nil)
+    }
+
+    @Test("Title updates, repeated history and clock skew preserve phone membership compatibility")
+    func titleClockAndHistory() throws {
+        let title = normalizeGroupTitle("  " + String(repeating: "🌎", count: 40))
+        #expect(title.utf8.count <= 110 && !title.contains("\u{FFFD}"))
+        #expect(normalizeGroupTitle(" Flashpaper ") == "Flashpaper")
+        let now: Int64 = 1_700_000_000_123
+        let row = PhoneMembership(group: UUID(), title: "Old", peer: Data(0..<32), owned: false,
+                                  generation: now, state: .member)
+        let update = GroupSignal(action: .update, group: row.group, generation: row.generation,
+                                 title: title, sentAt: now / 1000 + 600)
+        let decoded = try GroupSignal.decode(update.encode(), now: now / 1000)
+        #expect(GroupEffect.apply(decoded, from: row.peer, rows: [row], now: now)?.entry.title == title)
+        #expect(throws: (any Error).self) { try GroupSignal.decode(update.encode(), now: now / 1000 + 90_000) }
+        let rollback = GroupSignal(action: .update, group: row.group, generation: now + 200_000_000,
+                                   title: title, sentAt: now / 1000)
+        #expect(try GroupSignal.decode(rollback.encode(), now: now / 1000) == rollback)
+        let closed = PhoneMembership(group: row.group, title: title, peer: row.peer, owned: false,
+                                     generation: now - 1, state: .closed)
+        #expect(mergeMembershipHistory([closed, row]) == [row])
+        var sameGenerationClosed = row
+        sameGenerationClosed.state = .closed
+        let merged = mergeMembershipHistory([row, sameGenerationClosed])
+        #expect(merged.count == 1 && merged.first?.state == .closed)
+        let rejoin = GroupSignal(action: .invite, group: row.group, generation: now + 1, title: title,
+                                 sentAt: now / 1000)
+        #expect(GroupEffect.apply(rejoin, from: row.peer, rows: [closed], now: now) != nil)
+    }
+
+    @MainActor @Test("Invitation generations increase across wall clock rollback")
+    func invitationGenerationRollback() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let push = PeerPush(defaults: defaults)
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        let group = UUID()
+        let first = push.nextInvitationGeneration(for: group, key: key, now: 1_800_000_000_123)
+        let second = push.nextInvitationGeneration(for: group, key: key, now: 1_700_000_000_123)
+        #expect(second > first)
+        let link = try PhoneGroupLink(owner: key.publicKey.rawRepresentation,
+            offer: GroupSignal(action: .invite, group: group, generation: second, title: "Group", sentAt: second / 1000))
+        #expect(link.offer.generation == second)
     }
 
     #if FLASHPAPER_NEARBY_TESTS
@@ -1130,6 +1608,72 @@ struct ProximityPairingTests {
         #expect(PhonePairingWire.readIdentity(PhonePairingWire.receipt(peer), own: own) == nil)
     }
 
+    @Test("Proximity sessions stop on disappearance, backgrounding and deallocation")
+    @MainActor
+    func pairingSessionLifecycle() async throws {
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        Current.cloudKitGroupsSubject.send([])
+        let fixture = ProximitySessionFixture()
+        var controller: ProximityPairingViewController?
+        controller = ProximityPairingViewController()
+        controller?.refreshGroups = {}
+        controller?.makePairingSession = { _, _ in fixture }
+        controller?.loadViewIfNeeded()
+        controller?.viewWillAppear(false)
+        #expect(fixture.starts == 1)
+        controller?.viewDidDisappear(false)
+        #expect(fixture.stops == 1)
+        controller?.viewWillAppear(false)
+        #expect(fixture.starts == 2)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        #expect(fixture.stops == 2)
+        controller?.viewWillAppear(false)
+        #expect(fixture.starts == 3)
+        controller = nil
+        for _ in 0..<20 where fixture.stops < 3 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(fixture.stops == 3)
+        Current.cloudKitGroupsSubject.send(previousGroups)
+    }
+
+    @Test("Nearby sharing waits for the first group snapshot")
+    @MainActor
+    func pairingWaitsForGroups() async throws {
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        defer { Current.cloudKitGroupsSubject.send(previousGroups) }
+        Current.cloudKitGroupsSubject.send(nil)
+        let group = CKRecord(recordType: .group, recordID: .init(recordName: UUID().uuidString))
+        let fixture = ProximitySessionFixture()
+        var requestedGroups = [UUID?]()
+        let controller = ProximityPairingViewController(initialGroup: group)
+        controller.refreshGroups = {}
+        controller.makePairingSession = { id, _ in
+            requestedGroups.append(id)
+            return fixture
+        }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UINavigationController(rootViewController: controller)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        controller.loadViewIfNeeded()
+        controller.viewWillAppear(false)
+        #expect(requestedGroups.isEmpty)
+        #expect(controller.statusTitleLabel.text == "Loading Groups…")
+        #expect(controller.actionButton.isHidden)
+
+        Current.cloudKitGroupsSubject.send([group])
+        let deadline = ContinuousClock.now + .seconds(2)
+        while requestedGroups.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(requestedGroups == [UUID(uuidString: group.recordID.recordName)])
+        #expect(fixture.starts == 1)
+        controller.viewDidDisappear(false)
+        #expect(fixture.stops == 1)
+    }
+
     @Test("ProximityPairingViewController renders host, joiner, and joined states cleanly")
     @MainActor
     func pairingViewControllerStates() {
@@ -1143,6 +1687,22 @@ struct ProximityPairingTests {
         #expect(vc.actionButton.configuration?.title == "Codes Match")
         vc.renderPhone(.failed("Try again"))
         #expect(vc.actionButton.configuration?.title == "Try Again")
+    }
+
+    @Test("Pairing cleanup recognizes dismissal by a parent controller")
+    @MainActor
+    func parentDismissalStopsPairing() {
+        final class DismissingParent: UIViewController {
+            override var isBeingDismissed: Bool { true }
+        }
+        let parent = DismissingParent()
+        let child = ProximityPairingViewController()
+        parent.addChild(child)
+        #expect(ProximityPairingViewController.isDismissing(child))
+        let presenter = UIViewController()
+        let other = ProximityPairingViewController()
+        presenter.addChild(other)
+        #expect(!ProximityPairingViewController.isDismissing(other))
     }
 }
 
@@ -1243,6 +1803,32 @@ struct ServerMessageFlushTests {
         ))
     }
 
+    @Test("Legacy public cleanup is limited to the sender or addressed recipient")
+    func publicCleanupPermissions() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: now, recipientRecordName: "me", creatorRecordName: "other",
+            scope: .public, currentUserRecordName: "me", window: .all, now: now
+        ))
+        #expect(MessageRoutingHelper.shouldFlush(
+            creationDate: now, recipientRecordName: "other", creatorRecordName: "me",
+            scope: .public, currentUserRecordName: "me", window: .all, now: now
+        ))
+        #expect(!MessageRoutingHelper.shouldFlush(
+            creationDate: now, recipientRecordName: "other", creatorRecordName: "someone-else",
+            scope: .public, currentUserRecordName: "me", window: .all, now: now
+        ))
+    }
+
+    @Test("Persisted timers recover from backward wall-clock changes")
+    func wallClockRecovery() {
+        #expect(WallClock.isDue(nil, now: 1_000, interval: 10))
+        #expect(!WallClock.isDue(995, now: 1_000, interval: 10))
+        #expect(WallClock.isDue(990, now: 1_000, interval: 10))
+        #expect(WallClock.isDue(1_100, now: 1_000, interval: 10))
+        #expect(WallClock.elapsed(since: 1_100, now: 1_000) == 0)
+    }
+
     @Test("AutoFlushPolicy persists selected retention window cleanly")
     func autoFlushPolicyPersistence() throws {
         let suiteName = "app.flashpaper.tests.flush.\(UUID().uuidString)"
@@ -1256,5 +1842,89 @@ struct ServerMessageFlushTests {
             AutoFlushPolicy.setCurrent(policy, defaults: defaults)
             #expect(AutoFlushPolicy.current(defaults: defaults) == policy)
         }
+    }
+}
+
+/// Samples the process phys_footprint on a background thread and reports the peak above the value at
+/// creation. Unlike resident_size_max, it measures only the window around the call under test.
+nonisolated final class PeakFootprintSampler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = true
+    private var peak: UInt64
+    private let baseline: UInt64
+    private let finished = DispatchSemaphore(value: 0)
+
+    static func footprint() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return status == KERN_SUCCESS ? info.phys_footprint : 0
+    }
+
+    /// Memory-budget tests take turns so one test's large buffers never count against another's window.
+    static func measure(_ body: () async throws -> Void) async rethrows -> UInt64 {
+        await MemoryBudgetGate.shared.acquire()
+        let sampler = PeakFootprintSampler()
+        do {
+            try await body()
+        } catch {
+            _ = sampler.stop()
+            await MemoryBudgetGate.shared.release()
+            throw error
+        }
+        let peak = sampler.stop()
+        await MemoryBudgetGate.shared.release()
+        return peak
+    }
+
+    init() {
+        baseline = Self.footprint()
+        peak = baseline
+        let thread = Thread { [self] in
+            while self.sample() { usleep(500) }
+            self.finished.signal()
+        }
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    private func sample() -> Bool {
+        let value = Self.footprint()
+        lock.lock()
+        defer { lock.unlock() }
+        peak = max(peak, value)
+        return running
+    }
+
+    func stop() -> UInt64 {
+        _ = sample()
+        lock.lock()
+        running = false
+        lock.unlock()
+        finished.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        return peak > baseline ? peak - baseline : 0
+    }
+}
+
+actor MemoryBudgetGate {
+    static let shared = MemoryBudgetGate()
+    private var busy = false
+    private var waiters = [CheckedContinuation<Void, Never>]()
+
+    func acquire() async {
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        busy = true
+    }
+
+    func release() {
+        if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
     }
 }

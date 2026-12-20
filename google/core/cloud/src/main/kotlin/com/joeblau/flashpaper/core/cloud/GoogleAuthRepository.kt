@@ -5,6 +5,8 @@ import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -19,9 +21,11 @@ import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import com.joeblau.flashpaper.core.model.AuthRepository
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.FlashUser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +58,7 @@ class GoogleAuthRepository(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
     private val httpClientProvider: (() -> OkHttpClient)? = null,
+    private val firebaseIdentityBackend: FirebaseIdentityBackend? = null,
 ) : AuthRepository {
 
     constructor(
@@ -83,19 +88,41 @@ class GoogleAuthRepository(
     @Volatile
     internal var accountDeletionHandler: (suspend () -> Result<Unit>)? = null
 
+    @Volatile
+    internal var accountIdentityChangeHandler: (suspend () -> Unit)? = null
+
+    private suspend fun retirePreviousIdentity() {
+        if (currentUserOrNull() != null) runCatching { accountIdentityChangeHandler?.invoke() }
+    }
+
+    private val firebase: FirebaseIdentityBackend
+        get() = firebaseIdentityBackend ?: FirebaseSdkIdentityBackend
+
+    private var removeFirebaseIdentityListener: (() -> Unit)? = null
+
     init {
         scope.launch {
             restorePersistedSessionIfLoading()
+        }
+        if (isFirebaseAvailable) {
+            removeFirebaseIdentityListener = firebase.addIdentityListener {
+                scope.launch {
+                    reconcileFirebaseIdentity()
+                }
+            }
         }
     }
 
     val driveAccess: DriveAccess by lazy {
         DriveAccess(requireNotNull(context), httpClientProvider = httpClientProvider)
     }
-    internal val drive: PersonalDrive get() = driveAccess.files
+
+    @Volatile
+    internal var driveOverride: PersonalDrive? = null
+    internal val drive: PersonalDrive get() = driveOverride ?: driveAccess.files
 
     val isFirebaseAvailable: Boolean
-        get() = FirebaseRuntime.isConfigured(context)
+        get() = firebaseIdentityBackend != null || FirebaseRuntime.isConfigured(context)
 
     fun isDemoSession(): Boolean = demoSessionFlag || !isFirebaseAvailable
 
@@ -103,12 +130,44 @@ class GoogleAuthRepository(
 
     fun currentUidOrNull(): String? = currentUserOrNull()?.uid
 
+    /** Follows external Firebase sign-outs and user switches so the app never acts for a stale account. */
+    private suspend fun reconcileFirebaseIdentity() {
+        val current = _authState.value as? AuthState.SignedIn ?: return
+        if (demoSessionFlag) return
+        val firebaseUid = firebase.currentIdentity()?.uid
+        if (firebaseUid == null) {
+            stateMutex.withLock {
+                // Re-read under the lock: a sign-in that finished meanwhile must not be cleared.
+                if (_authState.value is AuthState.SignedIn && !demoSessionFlag &&
+                    firebase.currentIdentity() == null
+                ) {
+                    clearLocalSessionLocked()
+                }
+            }
+        } else if (firebaseUid != current.user.uid) {
+            refreshSession()
+        }
+    }
+
+    internal fun close() {
+        removeFirebaseIdentityListener?.invoke()
+        removeFirebaseIdentityListener = null
+    }
+
+    /** Merges fields into the signed-in user's `users/{uid}` profile record. */
+    internal suspend fun mergeUserProfile(uid: String, fields: Map<String, Any?>) {
+        firebase.mergeUserProfile(uid, fields)
+    }
+
     /**
      * Suspends until the initial persisted DataStore session restoration completes so cold-start
      * FCM push wakeups never fail with [CloudSyncError.AccountUnavailable] while [authState] is
      * still [AuthState.Loading].
      */
-    suspend fun awaitSessionRestored(): AuthState = restorePersistedSessionIfLoading()
+    suspend fun awaitSessionRestored(): AuthState {
+        val current = _authState.value
+        return if (current is AuthState.Loading) restorePersistedSessionIfLoading() else current
+    }
 
     /**
      * Private local name suggestion derived from Google ID credential metadata.
@@ -193,23 +252,22 @@ class GoogleAuthRepository(
                 .build()
 
             val credentialManager = CredentialManager.create(activityContext)
-            val response = try {
-                credentialManager.getCredential(
-                    context = activityContext,
-                    request = request,
-                )
-            } catch (_: Throwable) {
-                val fallbackOption = GetGoogleIdOption.Builder()
-                    .setFilterByAuthorizedAccounts(false)
-                    .setServerClientId(trimmedClientId)
-                    .setAutoSelectEnabled(false)
-                    .build()
-                credentialManager.getCredential(
-                    context = activityContext,
-                    request = GetCredentialRequest.Builder()
-                        .addCredentialOption(fallbackOption)
-                        .build(),
-                )
+            val response = withReauthenticationCredentialFallback { filterByAuthorizedAccounts ->
+                if (filterByAuthorizedAccounts) {
+                    credentialManager.getCredential(context = activityContext, request = request)
+                } else {
+                    val fallbackOption = GetGoogleIdOption.Builder()
+                        .setFilterByAuthorizedAccounts(false)
+                        .setServerClientId(trimmedClientId)
+                        .setAutoSelectEnabled(false)
+                        .build()
+                    credentialManager.getCredential(
+                        context = activityContext,
+                        request = GetCredentialRequest.Builder()
+                            .addCredentialOption(fallbackOption)
+                            .build(),
+                    )
+                }
             }
 
             val credential = response.credential
@@ -235,11 +293,8 @@ class GoogleAuthRepository(
         }
         runCatching {
             if (!isFirebaseAvailable || demoSessionFlag) return@runCatching
-            val firebaseUser = FirebaseAuth.getInstance().currentUser
-                ?: throw CloudSyncError.AccountUnavailable()
-            val credential = GoogleAuthProvider.getCredential(idToken, null)
-            firebaseUser.reauthenticate(credential).await()
-            Unit
+            firebase.currentIdentity() ?: throw CloudSyncError.AccountUnavailable()
+            firebase.reauthenticateWithGoogleIdToken(idToken)
         }
     }
 
@@ -259,19 +314,18 @@ class GoogleAuthRepository(
                 CloudSyncError.AccountUnavailable("Sign in to your Google Account, then try again."),
             )
         }
-        suggestedNameCache = ProfileName.usable(displayName)
-
         stateMutex.withLock {
+            retirePreviousIdentity()
             runCatching {
                 try {
-                    performGoogleSignInAttempt(idToken, displayName, email, photoUrl)
+                    performGoogleSignInAttemptWithCleanup(idToken, displayName, email, photoUrl)
                 } catch (error: Throwable) {
                     val retrySeconds = (error as? CloudSyncError.NetworkError)
                         ?.retryAfterSeconds
                         ?.let(CloudSyncError::signInRetryDelaySeconds)
                     if (retrySeconds != null) {
                         delay((retrySeconds * 1000.0).roundToLong())
-                        performGoogleSignInAttempt(idToken, displayName, email, photoUrl)
+                        performGoogleSignInAttemptWithCleanup(idToken, displayName, email, photoUrl)
                     } else {
                         throw error
                     }
@@ -280,24 +334,30 @@ class GoogleAuthRepository(
         }
     }
 
+    override suspend fun hasCompletedProfileSetup(uid: String): Boolean = withContext(ioDispatcher) {
+        safeReadPreferences()[profileSetupKey(uid)] ?: false
+    }
+
     override suspend fun signInDemoOffline(displayName: String): Result<FlashUser> =
         withContext(ioDispatcher) {
             stateMutex.withLock {
+                retirePreviousIdentity()
                 runCatching {
                     val now = clockMs()
                     val usableName = ProfileName.usable(displayName)
                     val resolvedName = usableName ?: ProfileName.PLACEHOLDER
                     val prefs = safeReadPreferences()
                     val existingUid = prefs[KEY_DEMO_UID]?.takeIf { it.isNotBlank() } ?: DEFAULT_DEMO_UID
-                    val existingAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH]
+                    val cachedUid = prefs[KEY_UID]
+                    val existingAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH].takeIf { cachedUid == existingUid }
                     val setupAlreadyDone = prefs[profileSetupKey(existingUid)] ?: false
                     val needsSetup = usableName == null && !setupAlreadyDone
 
                     val user = FlashUser(
                         uid = existingUid,
                         displayName = resolvedName,
-                        email = prefs[KEY_EMAIL] ?: "demo@flashpaper.app",
-                        avatarUrl = prefs[KEY_AVATAR_URL],
+                        email = prefs[KEY_EMAIL].takeIf { cachedUid == existingUid } ?: "demo@flashpaper.app",
+                        avatarUrl = prefs[KEY_AVATAR_URL].takeIf { cachedUid == existingUid },
                         localAvatarPath = existingAvatarPath,
                         updatedAtEpochMs = now,
                     )
@@ -308,7 +368,9 @@ class GoogleAuthRepository(
                         needsProfileSetup = needsSetup,
                         isDemo = true,
                         markSetupDone = !needsSetup,
+                        recordsDemoUid = true,
                     )
+                    suggestedNameCache = usableName
                     _authState.value = AuthState.SignedIn(user = user, needsProfileSetup = needsSetup)
                     user
                 }
@@ -322,36 +384,41 @@ class GoogleAuthRepository(
             val isDemo = prefs[KEY_IS_DEMO] ?: false
 
             if (isFirebaseAvailable && !isDemo) {
-                val firebaseUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
+                val firebaseUser = firebase.currentIdentity()
                 if (firebaseUser == null) {
-                    if (cachedUid.isNullOrBlank()) {
-                        _authState.value = AuthState.SignedOut
-                        return@withLock AuthState.SignedOut
-                    }
-                } else {
-                    val refreshed = runCatching {
-                        provisionOrLoadFirestoreUser(
-                            uid = firebaseUser.uid,
-                            fallbackEmail = firebaseUser.email,
-                            fallbackPhotoUrl = firebaseUser.photoUrl?.toString(),
-                            existingLocalAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH],
-                        )
-                    }.getOrNull()
-                    if (refreshed != null) {
-                        val (user, hasCloudName) = refreshed
-                        val setupDone = hasCloudName || (prefs[profileSetupKey(user.uid)] ?: false)
-                        val needsSetup = !setupDone || ProfileName.usable(user.displayName) == null
-                        demoSessionFlag = false
-                        persistSession(
-                            user = user,
-                            needsProfileSetup = needsSetup,
-                            isDemo = false,
-                            markSetupDone = !needsSetup,
-                        )
-                        val state = AuthState.SignedIn(user = user, needsProfileSetup = needsSetup)
-                        _authState.value = state
-                        return@withLock state
-                    }
+                    clearLocalSessionLocked()
+                    return@withLock AuthState.SignedOut
+                }
+
+                if (!cachedUid.isNullOrBlank() && cachedUid != firebaseUser.uid) {
+                    clearLocalSessionLocked()
+                }
+                val refreshed = runCatching {
+                    provisionOrLoadFirestoreUser(
+                        uid = firebaseUser.uid,
+                        fallbackEmail = firebaseUser.email,
+                        existingLocalAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH]
+                            .takeIf { cachedUid == firebaseUser.uid },
+                    )
+                }.getOrNull()
+                if (refreshed != null) {
+                    val (user, hasCloudName) = refreshed
+                    val setupDone = hasCloudName || (prefs[profileSetupKey(user.uid)] ?: false)
+                    val needsSetup = !setupDone || ProfileName.usable(user.displayName) == null
+                    demoSessionFlag = false
+                    persistSession(
+                        user = user,
+                        needsProfileSetup = needsSetup,
+                        isDemo = false,
+                        markSetupDone = !needsSetup,
+                    )
+                    val state = AuthState.SignedIn(user = user, needsProfileSetup = needsSetup)
+                    _authState.value = state
+                    return@withLock state
+                }
+                if (cachedUid != firebaseUser.uid) {
+                    clearLocalSessionLocked()
+                    return@withLock AuthState.SignedOut
                 }
             }
 
@@ -362,8 +429,10 @@ class GoogleAuthRepository(
     override suspend fun signOut() {
         withContext(ioDispatcher) {
             stateMutex.withLock {
+                // Revokes peer routes and unregisters this device's FCM token before credentials are cleared.
+                retirePreviousIdentity()
                 if (isFirebaseAvailable) {
-                    runCatching { FirebaseAuth.getInstance().signOut() }
+                    runCatching { firebase.signOut() }
                 }
                 if (isFirebaseAvailable && !demoSessionFlag && context != null) {
                     runCatching {
@@ -372,19 +441,7 @@ class GoogleAuthRepository(
                         }
                     }
                 }
-                dataStore.edit { prefs ->
-                    prefs.remove(KEY_UID)
-                    prefs.remove(KEY_DISPLAY_NAME)
-                    prefs.remove(KEY_EMAIL)
-                    prefs.remove(KEY_AVATAR_URL)
-                    prefs.remove(KEY_LOCAL_AVATAR_PATH)
-                    prefs.remove(KEY_UPDATED_AT_MS)
-                    prefs.remove(KEY_NEEDS_PROFILE_SETUP)
-                    prefs.remove(KEY_IS_DEMO)
-                }
-                _authState.value = AuthState.SignedOut
-                demoSessionFlag = false
-                suggestedNameCache = null
+                clearLocalSessionLocked()
             }
         }
     }
@@ -418,28 +475,39 @@ class GoogleAuthRepository(
                 val useFirebase = isFirebaseAvailable && !demoSessionFlag
 
                 if (useFirebase) {
-                    val firebaseUser = FirebaseAuth.getInstance().currentUser
+                    val firebaseUser = firebase.currentIdentity()
                         ?: throw CloudSyncError.AccountUnavailable()
-                    val lastSignIn = firebaseUser.metadata?.lastSignInTimestamp ?: 0L
-                    if (reauthenticate != null &&
-                        lastSignIn > 0L &&
-                        clockMs() - lastSignIn > RECENT_LOGIN_WINDOW_MS
-                    ) {
+                    if (firebaseUser.uid != uid) {
+                        throw CloudSyncError.AccountUnavailable("Signed-in account changed. Try again.")
+                    }
+                    val lastSignIn = firebase.authoritativeRecentSignInMs()
+                    val needsRecentAuthentication = shouldReauthenticateBeforeDeletion(lastSignIn, clockMs())
+                    if (needsRecentAuthentication) {
+                        if (reauthenticate == null) {
+                            throw CloudSyncError.AccountUnavailable(
+                                "Sign out and sign back in with Google, then try deleting your account again.",
+                            )
+                        }
                         reauthenticate().getOrThrow()
+                        if (firebase.currentIdentity()?.uid != firebaseUser.uid) {
+                            throw CloudSyncError.AccountUnavailable("Signed-in account changed during reauthentication.")
+                        }
                     }
                 }
 
                 beforeAuthDelete?.invoke(uid, useFirebase)
 
                 if (useFirebase) {
-                    val firebaseUser = FirebaseAuth.getInstance().currentUser
-                    if (firebaseUser != null) {
+                    if (firebase.currentIdentity() != null) {
                         try {
-                            firebaseUser.delete().await()
+                            firebase.deleteCurrentUser()
                         } catch (error: FirebaseAuthRecentLoginRequiredException) {
                             if (reauthenticate != null) {
                                 reauthenticate().getOrThrow()
-                                FirebaseAuth.getInstance().currentUser?.delete()?.await()
+                                if (firebase.currentIdentity()?.uid != uid) {
+                                    throw CloudSyncError.AccountUnavailable("Signed-in account changed during reauthentication.")
+                                }
+                                firebase.deleteCurrentUser()
                             } else {
                                 throw CloudSyncError.AccountUnavailable(
                                     "Sign out and sign back in with Google, then try deleting your account again.",
@@ -450,7 +518,7 @@ class GoogleAuthRepository(
                 }
 
                 if (isFirebaseAvailable) {
-                    runCatching { FirebaseAuth.getInstance().signOut() }
+                    runCatching { firebase.signOut() }
                 }
                 if (isFirebaseAvailable && !demoSessionFlag && context != null) {
                     runCatching {
@@ -489,21 +557,19 @@ class GoogleAuthRepository(
     suspend fun updateCachedUser(
         user: FlashUser,
         markProfileSetupComplete: Boolean = ProfileName.usable(user.displayName) != null,
-    ) {
-        withContext(ioDispatcher) {
-            stateMutex.withLock {
-                // A profile save may finish after logout or an account switch.
-                val current = _authState.value as? AuthState.SignedIn ?: return@withLock
-                if (current.user.uid != user.uid) return@withLock
-                val nextNeedsSetup = !markProfileSetupComplete && current.needsProfileSetup
-                persistSession(
-                    user = user,
-                    needsProfileSetup = nextNeedsSetup,
-                    isDemo = isDemoSession(),
-                    markSetupDone = markProfileSetupComplete,
-                )
-                _authState.value = AuthState.SignedIn(user = user, needsProfileSetup = nextNeedsSetup)
-            }
+    ): Boolean = withContext(ioDispatcher) {
+        stateMutex.withLock {
+            val current = _authState.value as? AuthState.SignedIn ?: return@withLock false
+            if (current.user.uid != user.uid) return@withLock false
+            val nextNeedsSetup = !markProfileSetupComplete && current.needsProfileSetup
+            persistSession(
+                user = user,
+                needsProfileSetup = nextNeedsSetup,
+                isDemo = isDemoSession(),
+                markSetupDone = markProfileSetupComplete,
+            )
+            _authState.value = AuthState.SignedIn(user = user, needsProfileSetup = nextNeedsSetup)
+            true
         }
     }
 
@@ -513,8 +579,27 @@ class GoogleAuthRepository(
     suspend fun currentFirebaseIdToken(forceRefresh: Boolean = false): String? {
         if (!isFirebaseAvailable || demoSessionFlag) return null
         return runCatching {
-            FirebaseAuth.getInstance().currentUser?.getIdToken(forceRefresh)?.await()?.token
+            CloudPushBridge.withTokenRetrievalTimeout {
+                FirebaseAuth.getInstance().currentUser?.getIdToken(forceRefresh)?.await()?.token
+            }
         }.getOrNull()
+    }
+
+    private suspend fun performGoogleSignInAttemptWithCleanup(
+        idToken: String,
+        displayName: String?,
+        email: String?,
+        photoUrl: String?,
+    ): FlashUser = try {
+        performGoogleSignInAttempt(idToken, displayName, email, photoUrl).also {
+            suggestedNameCache = ProfileName.usable(displayName)
+        }
+    } catch (error: Throwable) {
+        if (isFirebaseAvailable) {
+            runCatching { firebase.signOut() }
+        }
+        clearLocalSessionLocked()
+        throw error
     }
 
     private suspend fun performGoogleSignInAttempt(
@@ -525,15 +610,12 @@ class GoogleAuthRepository(
     ): FlashUser {
         val prefs = safeReadPreferences()
         if (isFirebaseAvailable) {
-            val auth = FirebaseAuth.getInstance()
-            val credential = GoogleAuthProvider.getCredential(idToken, null)
-            val result = auth.signInWithCredential(credential).await()
-            val firebaseUser = result.user ?: throw CloudSyncError.MissingUserRecordId()
+            val firebaseUser = firebase.signInWithGoogleIdToken(idToken)
             val (user, hasCloudName) = provisionOrLoadFirestoreUser(
                 uid = firebaseUser.uid,
                 fallbackEmail = firebaseUser.email ?: email,
-                fallbackPhotoUrl = photoUrl ?: firebaseUser.photoUrl?.toString(),
-                existingLocalAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH],
+                existingLocalAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH]
+                    .takeIf { prefs[KEY_UID] == firebaseUser.uid },
             )
             val setupAlreadyDone = hasCloudName || (prefs[profileSetupKey(user.uid)] ?: false)
             val needsSetup = !setupAlreadyDone || ProfileName.usable(user.displayName) == null
@@ -558,7 +640,7 @@ class GoogleAuthRepository(
             displayName = usableName ?: ProfileName.PLACEHOLDER,
             email = email,
             avatarUrl = photoUrl,
-            localAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH],
+            localAvatarPath = prefs[KEY_LOCAL_AVATAR_PATH].takeIf { prefs[KEY_UID] == deterministicUid },
             updatedAtEpochMs = clockMs(),
         )
         demoSessionFlag = true
@@ -575,21 +657,17 @@ class GoogleAuthRepository(
     private suspend fun provisionOrLoadFirestoreUser(
         uid: String,
         fallbackEmail: String?,
-        fallbackPhotoUrl: String?,
         existingLocalAvatarPath: String?,
     ): Pair<FlashUser, Boolean> {
-        val db = FirebaseFirestore.getInstance()
-        val docRef = db.collection(CloudSchema.COLLECTION_USERS).document(uid)
-        val snapshot = docRef.get().await()
+        val snapshot = firebase.fetchUserProfile(uid)
         val now = clockMs()
 
-        if (snapshot.exists()) {
-            val remoteName = ProfileName.usable(snapshot.getString(CloudSchema.UserAliasKey.NAME.rawValue))
-            val remoteAvatar = snapshot.getString(CloudSchema.UserAliasKey.AVATAR.rawValue)
-                ?: snapshot.getString("avatarUrl")
-                ?: fallbackPhotoUrl
-            val remoteEmail = fallbackEmail ?: snapshot.getString("email")
-            val updatedAt = snapshot.getLong("updatedAtEpochMs") ?: now
+        if (snapshot != null) {
+            val remoteName = ProfileName.usable(snapshot[CloudSchema.UserAliasKey.NAME.rawValue] as? String)
+            val remoteAvatar = snapshot[CloudSchema.UserAliasKey.AVATAR.rawValue] as? String
+                ?: snapshot["avatarUrl"] as? String
+            val remoteEmail = fallbackEmail ?: snapshot["email"] as? String
+            val updatedAt = (snapshot["updatedAtEpochMs"] as? Number)?.toLong() ?: now
             val user = FlashUser(
                 uid = uid,
                 displayName = remoteName ?: ProfileName.PLACEHOLDER,
@@ -616,8 +694,24 @@ class GoogleAuthRepository(
             CloudSchema.UserAliasKey.CREATOR.rawValue to uid,
             "updatedAtEpochMs" to now,
         )
-        docRef.set(payload, SetOptions.merge()).await()
+        firebase.mergeUserProfile(uid, payload)
         return newUser to false
+    }
+
+    private suspend fun clearLocalSessionLocked() {
+        dataStore.edit { prefs ->
+            prefs.remove(KEY_UID)
+            prefs.remove(KEY_DISPLAY_NAME)
+            prefs.remove(KEY_EMAIL)
+            prefs.remove(KEY_AVATAR_URL)
+            prefs.remove(KEY_LOCAL_AVATAR_PATH)
+            prefs.remove(KEY_UPDATED_AT_MS)
+            prefs.remove(KEY_NEEDS_PROFILE_SETUP)
+            prefs.remove(KEY_IS_DEMO)
+        }
+        demoSessionFlag = false
+        suggestedNameCache = null
+        _authState.value = AuthState.SignedOut
     }
 
     private suspend fun restorePersistedSessionIfLoading(): AuthState = stateMutex.withLock {
@@ -635,6 +729,13 @@ class GoogleAuthRepository(
             return AuthState.SignedOut
         }
         val isDemo = prefs[KEY_IS_DEMO] ?: !isFirebaseAvailable
+        if (isFirebaseAvailable && !isDemo) {
+            val firebaseUid = firebase.currentIdentity()?.uid
+            if (!shouldRestorePersistedIdentity(uid, firebaseUid, isDemo = false, firebaseAvailable = true)) {
+                clearLocalSessionLocked()
+                return AuthState.SignedOut
+            }
+        }
         demoSessionFlag = isDemo
         val name = prefs[KEY_DISPLAY_NAME] ?: ProfileName.PLACEHOLDER
         val setupDone = prefs[profileSetupKey(uid)] ?: false
@@ -657,6 +758,8 @@ class GoogleAuthRepository(
         needsProfileSetup: Boolean,
         isDemo: Boolean,
         markSetupDone: Boolean,
+        // Only the offline demo account owns the demo identity; the offline Google fallback must not.
+        recordsDemoUid: Boolean = false,
     ) {
         dataStore.edit { prefs ->
             prefs[KEY_UID] = user.uid
@@ -664,7 +767,7 @@ class GoogleAuthRepository(
             prefs[KEY_UPDATED_AT_MS] = user.updatedAtEpochMs
             prefs[KEY_NEEDS_PROFILE_SETUP] = needsProfileSetup
             prefs[KEY_IS_DEMO] = isDemo
-            if (isDemo) {
+            if (recordsDemoUid) {
                 prefs[KEY_DEMO_UID] = user.uid
             }
             val email = user.email
@@ -701,6 +804,40 @@ class GoogleAuthRepository(
         const val DEFAULT_DEMO_UID: String = "demo-local-user"
         private const val RECENT_LOGIN_WINDOW_MS: Long = 4L * 60L * 1000L
 
+        internal fun shouldRestorePersistedIdentity(
+            cachedUid: String,
+            firebaseUid: String?,
+            isDemo: Boolean,
+            firebaseAvailable: Boolean,
+        ): Boolean = isDemo || !firebaseAvailable || cachedUid == firebaseUid
+
+        internal fun shouldReauthenticateBeforeDeletion(lastSignInMs: Long?, nowMs: Long): Boolean =
+            lastSignInMs == null || nowMs - lastSignInMs > RECENT_LOGIN_WINDOW_MS
+
+        /** Converts a Firebase ID token `auth_time` claim (epoch seconds) to epoch milliseconds. */
+        internal fun authTimeClaimToEpochMs(claim: Any?): Long? {
+            val authTime = (claim as? Number)?.toLong() ?: return null
+            if (authTime <= 0L) return null
+            return if (authTime < 100_000_000_000L) authTime * 1_000L else authTime
+        }
+
+        /**
+         * Requests a reauthentication credential from previously authorized accounts first. Only a
+         * credential failure (for example no saved credential) retries once with every account;
+         * user and coroutine cancellation propagate without opening a second picker.
+         */
+        internal suspend fun <T> withReauthenticationCredentialFallback(
+            fetch: suspend (filterByAuthorizedAccounts: Boolean) -> T,
+        ): T = try {
+            fetch(true)
+        } catch (cancelled: GetCredentialCancellationException) {
+            throw cancelled
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: GetCredentialException) {
+            fetch(false)
+        }
+
         private val KEY_UID = stringPreferencesKey("current_user_cloudkit_record_name")
         private val KEY_DISPLAY_NAME = stringPreferencesKey("current_user_name")
         private val KEY_EMAIL = stringPreferencesKey("current_user_email")
@@ -719,5 +856,79 @@ class GoogleAuthRepository(
             val sanitized = seed.replace(Regex("[^a-z0-9._-]"), "_")
             return "local-${sanitized.take(40)}"
         }
+    }
+}
+
+/** The Firebase user this device is signed in as. */
+data class FirebaseIdentity(val uid: String, val email: String?)
+
+/**
+ * Firebase Auth and the `users/{uid}` profile record used by [GoogleAuthRepository]. The default
+ * implementation talks to the Firebase SDK; tests inject a fake to drive identity transitions.
+ */
+interface FirebaseIdentityBackend {
+    fun currentIdentity(): FirebaseIdentity?
+    suspend fun signInWithGoogleIdToken(idToken: String): FirebaseIdentity
+    suspend fun reauthenticateWithGoogleIdToken(idToken: String)
+    fun signOut()
+
+    /** The current ID token's `auth_time` in epoch milliseconds, or `null` when it cannot be confirmed. */
+    suspend fun authoritativeRecentSignInMs(): Long?
+    suspend fun deleteCurrentUser()
+
+    /** Server copy of `users/{uid}`, or `null` when the record does not exist. */
+    suspend fun fetchUserProfile(uid: String): Map<String, Any?>?
+    suspend fun mergeUserProfile(uid: String, fields: Map<String, Any?>)
+
+    /** Registers [onChange] for Firebase sign-in state changes and returns its removal. */
+    fun addIdentityListener(onChange: () -> Unit): () -> Unit
+}
+
+internal object FirebaseSdkIdentityBackend : FirebaseIdentityBackend {
+    private val auth: FirebaseAuth get() = FirebaseAuth.getInstance()
+
+    private fun profile(uid: String) =
+        FirebaseFirestore.getInstance().collection(CloudSchema.COLLECTION_USERS).document(uid)
+
+    override fun currentIdentity(): FirebaseIdentity? =
+        runCatching { auth.currentUser }.getOrNull()?.let { FirebaseIdentity(it.uid, it.email) }
+
+    override suspend fun signInWithGoogleIdToken(idToken: String): FirebaseIdentity {
+        val result = auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null)).await()
+        val user = result.user ?: throw CloudSyncError.MissingUserRecordId()
+        return FirebaseIdentity(user.uid, user.email)
+    }
+
+    override suspend fun reauthenticateWithGoogleIdToken(idToken: String) {
+        val user = auth.currentUser ?: throw CloudSyncError.AccountUnavailable()
+        user.reauthenticate(GoogleAuthProvider.getCredential(idToken, null)).await()
+    }
+
+    override fun signOut() = auth.signOut()
+
+    override suspend fun authoritativeRecentSignInMs(): Long? {
+        val result = CloudPushBridge.withTokenRetrievalTimeout {
+            auth.currentUser?.getIdToken(true)?.await()
+        } ?: return null
+        return GoogleAuthRepository.authTimeClaimToEpochMs(result.claims["auth_time"])
+    }
+
+    override suspend fun deleteCurrentUser() {
+        auth.currentUser?.delete()?.await()
+    }
+
+    override suspend fun fetchUserProfile(uid: String): Map<String, Any?>? {
+        val snapshot = profile(uid).get(Source.SERVER).await()
+        return if (snapshot.exists()) snapshot.data.orEmpty() else null
+    }
+
+    override suspend fun mergeUserProfile(uid: String, fields: Map<String, Any?>) {
+        profile(uid).set(fields, SetOptions.merge()).await()
+    }
+
+    override fun addIdentityListener(onChange: () -> Unit): () -> Unit {
+        val listener = FirebaseAuth.AuthStateListener { onChange() }
+        auth.addAuthStateListener(listener)
+        return { runCatching { auth.removeAuthStateListener(listener) } }
     }
 }

@@ -13,6 +13,7 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.joeblau.flashpaper.core.camera.MediaOverlayCompositor
 import com.joeblau.flashpaper.core.editor.CameraEditorPanelMetrics
+import com.joeblau.flashpaper.core.editor.SongBadgeMetrics
 import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.music.MusicUrlSecurity
@@ -85,6 +86,20 @@ data class FlashThread(
     val others: Set<UUID> = emptySet(),
     val conversationKey: String? = null,
 )
+
+object FlashConversationIdentity {
+    fun key(
+        routeKind: String,
+        callingPackage: String?,
+        suppliedConversationKey: String?,
+        anonymousIntentId: UUID,
+    ): String {
+        val host = callingPackage?.trim()?.takeIf { it.isNotEmpty() } ?: "unknown-host"
+        val conversation = suppliedConversationKey?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "anonymous-$anonymousIntentId"
+        return "$routeKind:$host:$conversation"
+    }
+}
 
 /**
  * Exact 1:1 port of `FlashMessage.swift` extended with Android verified App Link and
@@ -349,7 +364,7 @@ object FlashIncomingIntentRouter {
                         link = parsedLink,
                         mediaUriString = resolvedMediaUri,
                         mediaTypeHint = typeHint,
-                        shouldExpire = parsedLink?.shouldExpire ?: extraShouldExpire,
+                        shouldExpire = extraShouldExpire,
                     )
                 }
 
@@ -383,26 +398,27 @@ object FlashIncomingIntentRouter {
                 FlashMessageLink.EXTRA_SHOULD_EXPIRE,
                 FlashMessageLink.DEFAULT_SHOULD_EXPIRE,
             ),
-            conversationKey = intent.getStringExtra(FlashMessageLink.EXTRA_CONVERSATION_KEY)
-                ?: callingPackage,
+            conversationKey = intent.getStringExtra(FlashMessageLink.EXTRA_CONVERSATION_KEY),
         )
     }
 
     /**
-     * Rejects remote network URLs (`http://`, `https://`) for received media playback,
-     * mirroring `FlashViewer.video(at:)` (`url.isFileURL` guard). Accepts only local `file://`
-     * or Android `content://` URIs.
+     * Accepts a canonical Android `content://` URI without trimming or rewriting it. Remote URLs
+     * and path-based `file://` URIs are rejected before media routing or playback.
      */
-    fun isAllowedLocalMediaUri(uriString: String?): Boolean {
-        if (uriString.isNullOrBlank()) return false
+    fun allowedLocalMediaUri(uriString: String?): String? {
+        if (uriString.isNullOrBlank() || uriString != uriString.trim()) return null
         val uri = try {
-            URI(uriString.trim())
+            URI(uriString)
         } catch (_: Throwable) {
-            return false
+            return null
         }
-        val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
-        return scheme == "file" || scheme == "content"
+        if (!uri.scheme.equals("content", ignoreCase = true)) return null
+        if (uri.rawAuthority.isNullOrBlank() || uri.rawUserInfo != null || uri.port != -1) return null
+        return uriString
     }
+
+    fun isAllowedLocalMediaUri(uriString: String?): Boolean = allowedLocalMediaUri(uriString) != null
 
     private fun parseMediaTypeHint(extra: String?, mimeType: String?): CaptureMediaType? {
         if (!extra.isNullOrBlank()) {
@@ -431,10 +447,10 @@ enum class SongPlacementEdge {
 }
 
 object FlashSongPlacement {
-    const val EDGE_INSET_DP: Float = 18f
-    const val HORIZONTAL_MARGIN_TOTAL_DP: Float = 136f
-    const val SONG_FONT_SIZE_SP: Float = 16f
-    const val SONG_MAX_LINES: Int = 2
+    const val EDGE_INSET_DP: Float = SongBadgeMetrics.EDGE_INSET_DP
+    const val HORIZONTAL_MARGIN_TOTAL_DP: Float = SongBadgeMetrics.HORIZONTAL_MARGIN_TOTAL_DP
+    const val SONG_FONT_SIZE_SP: Float = SongBadgeMetrics.FONT_SIZE_SP
+    const val SONG_MAX_LINES: Int = SongBadgeMetrics.MAX_LINES
     const val SONG_PREFIX: String = "♫  "
 
     fun edgeFor(mediaType: CaptureMediaType): SongPlacementEdge = when (mediaType) {
@@ -469,10 +485,12 @@ object FlashSongPlacement {
         labelHeightPx: Float,
         edgeInsetPx: Float,
         mediaType: CaptureMediaType,
-    ): Float = when (mediaType) {
-        CaptureMediaType.PHOTO -> edgeInsetPx.coerceIn(0f, max(0f, canvasHeightPx - labelHeightPx))
-        CaptureMediaType.VIDEO -> (canvasHeightPx - edgeInsetPx - labelHeightPx).coerceAtLeast(0f)
-    }
+    ): Float = SongBadgeMetrics.topYPx(
+        canvasHeightPx = canvasHeightPx,
+        labelHeightPx = labelHeightPx,
+        edgeInsetPx = edgeInsetPx,
+        atBottom = isSongAtBottom(mediaType),
+    )
 }
 
 /**
@@ -490,6 +508,7 @@ object FlashMediaGeometry {
     const val PREVIEW_FADE_HEIGHT_DP: Float = 134f
     const val DRAG_HANDLE_EXCLUSION_TOP_DP: Float = 44f
     const val PHOTO_MAX_PIXEL_DIMENSION: Int = 1920
+    const val KEYBOARD_SETTLE_MS: Long = 120L
 
     data class PixelSize(val width: Int, val height: Int)
 
@@ -556,6 +575,7 @@ object FlashMediaGeometry {
         editorBarHeightDp: Float = CameraEditorPanelMetrics.EDITOR_BAR_HEIGHT_DP,
         measuredImeHeightDp: Float? = null,
         measuredImeWidthDp: Float? = null,
+        measuredImeViewportHeightDp: Float? = null,
     ): Float {
         if (!totalHeightDp.isFinite() || totalHeightDp <= 0f) return 0f
         val panelHeight = CameraEditorPanelMetrics.panelHeightDp(
@@ -563,6 +583,7 @@ object FlashMediaGeometry {
             viewportHeightDp = totalHeightDp,
             measuredImeHeightDp = measuredImeHeightDp,
             measuredImeWidthDp = measuredImeWidthDp,
+            measuredImeViewportHeightDp = measuredImeViewportHeightDp,
         )
         val controlsHeight = panelHeight + editorBarHeightDp + EXPANDED_CONTROLS_EXTRA_GAP_DP
         return max(totalHeightDp * EXPANDED_MIN_PREVIEW_FRACTION, totalHeightDp - controlsHeight)
@@ -713,15 +734,16 @@ class FlashMediaException(
  * - Edited photos center-crop to match the aspect-fill preview canvas (`FlashMediaGeometry.computeCropPlacement`)
  *   before drawing the watermark so an edge of the canvas is an edge of the export.
  * - Unedited videos take a strict zero-reencode fast path.
- * - Edited videos composite the bottom-anchored song watermark + drawing + caption via
- *   [MediaOverlayCompositor.compositeVideoFile] into a fresh [FlashDraftFiles], preserving
- *   the original recording for insertion retry.
+ * - Edited videos center-crop to the editor aspect and composite the bottom-anchored song
+ *   watermark + drawing + caption via [MediaOverlayCompositor.compositeVideoFile] into a fresh
+ *   [FlashDraftFiles], preserving the original recording for insertion retry.
  */
 object FlashMediaCompositor {
     const val JPEG_QUALITY: Int = MediaOverlayCompositor.DEFAULT_JPEG_QUALITY
 
     /**
-     * Decodes raw JPEG/PNG bytes into an upright, max-1920px, metadata-stripped JPEG file.
+     * Decodes raw JPEG/PNG bytes into an upright, metadata-stripped JPEG capped at the requested
+     * pixel dimension (1920px by default).
      * Mirrors `FlashMedia.photoData(_:)`: rejects empty or unreadable bytes with [FlashMediaFailure.UNREADABLE].
      */
     suspend fun normalizePhotoBytes(
@@ -768,7 +790,8 @@ object FlashMediaCompositor {
     }
 
     /**
-     * Normalizes a CameraX-captured photo file into an upright, max-1920px, metadata-stripped JPEG.
+     * Normalizes a CameraX-captured photo file into an upright, metadata-stripped JPEG capped at
+     * the requested pixel dimension (1920px by default).
      */
     suspend fun normalizePhotoFile(
         sourceFile: File,
@@ -781,14 +804,34 @@ object FlashMediaCompositor {
             )
         }
         runCatching {
-            val upright = MediaOverlayCompositor.decodeUprightBitmap(sourceFile)
+            val orientation = runCatching {
+                ExifInterface(sourceFile).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(sourceFile.absolutePath, bounds)
+            // #104 (C0440): floor sampling keeps the decoded longest side >= maxPixelSize so the
+            // final downscale lands exactly on the requested limit instead of undershooting it.
+            val decodeOptions = BitmapFactory.Options().apply {
+                inSampleSize = computePowerOfTwoSampleSize(
+                    sourceWidth = bounds.outWidth,
+                    sourceHeight = bounds.outHeight,
+                    maxPixelSize = maxPixelSize,
+                )
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeFile(sourceFile.absolutePath, decodeOptions)
                 ?: throw FlashMediaException(FlashMediaFailure.UNREADABLE, "Could not decode captured photo.")
+            val upright = applyExifOrientation(decoded, orientation)
             val scaled = downscaleIfNeeded(upright, maxPixelSize)
             try {
                 writeCleanJpeg(scaled, destination)
             } finally {
                 if (scaled !== upright) scaled.recycle()
-                upright.recycle()
+                if (upright !== decoded) upright.recycle()
+                decoded.recycle()
             }
         }
     }
@@ -852,6 +895,7 @@ object FlashMediaCompositor {
                         inputVideoFile = media.file,
                         outputVideoFile = outputFiles.editedVideoFile,
                         drawingBitmap = watermarkBitmap,
+                        cropToOverlay = true,
                     )
                 } catch (cancelled: CancellationException) {
                     outputFiles.cleanup()
@@ -939,14 +983,31 @@ object FlashMediaCompositor {
         return sampleSize
     }
 
-    private fun downscaleIfNeeded(bitmap: Bitmap, maxPixelSize: Int): Bitmap {
-        if (maxPixelSize <= 0) return bitmap
-        val maxDim = max(bitmap.width, bitmap.height)
-        if (maxDim <= maxPixelSize) return bitmap
+    internal fun computeNormalizationSize(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        maxPixelSize: Int,
+    ): FlashMediaGeometry.PixelSize {
+        if (sourceWidth <= 0 || sourceHeight <= 0) return FlashMediaGeometry.PixelSize(0, 0)
+        val maxDim = max(sourceWidth, sourceHeight)
+        if (maxPixelSize <= 0 || maxDim <= maxPixelSize) {
+            return FlashMediaGeometry.PixelSize(sourceWidth, sourceHeight)
+        }
         val scale = maxPixelSize.toFloat() / maxDim.toFloat()
-        val targetW = max(2, (bitmap.width * scale).roundToInt())
-        val targetH = max(2, (bitmap.height * scale).roundToInt())
-        return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+        return FlashMediaGeometry.PixelSize(
+            width = (sourceWidth * scale).roundToInt().coerceIn(1, maxPixelSize),
+            height = (sourceHeight * scale).roundToInt().coerceIn(1, maxPixelSize),
+        )
+    }
+
+    private fun downscaleIfNeeded(bitmap: Bitmap, maxPixelSize: Int): Bitmap {
+        val target = computeNormalizationSize(bitmap.width, bitmap.height, maxPixelSize)
+        if (target.width <= 0 || target.height <= 0 ||
+            (target.width == bitmap.width && target.height == bitmap.height)
+        ) {
+            return bitmap
+        }
+        return Bitmap.createScaledBitmap(bitmap, target.width, target.height, true)
     }
 
     private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {

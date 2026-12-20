@@ -25,6 +25,7 @@ interface AuthRepository {
     val authState: StateFlow<AuthState>
     suspend fun signInWithGoogle(idToken: String, displayName: String?, email: String?, photoUrl: String?): Result<FlashUser>
     suspend fun signInDemoOffline(displayName: String = "Flashpaper User"): Result<FlashUser>
+    suspend fun hasCompletedProfileSetup(uid: String): Boolean = false
     suspend fun refreshSession(): AuthState
     suspend fun signOut()
     suspend fun deleteAccount(): Result<Unit> =
@@ -80,15 +81,30 @@ data class PairedContacts(
     val lists: Map<String, Set<String>> = emptyMap(),
 )
 
+object PhonePairingIdentity {
+    const val PUBLIC_KEY_BYTES: Int = 32
+
+    fun isValidPublicKey(key: ByteArray): Boolean =
+        key.size == PUBLIC_KEY_BYTES && key.any { it != 0.toByte() }
+}
+
+class NearbyPairingOffer(
+    val payload: ByteArray,
+    val membership: PhoneMembership,
+)
+
 interface PeerNotifications {
     val groupChanges: StateFlow<Long>
     suspend fun memberships(): List<PhoneMembership>
     suspend fun phoneRoster(row: PhoneMembership): PhoneRoster? = null
     fun requestPhoneRoster(row: PhoneMembership) {}
     suspend fun createPhoneLink(group: FlashGroup): String = error("Link sharing unavailable")
+    fun canonicalPhoneLink(text: String): String? = null
+    suspend fun joinPhoneLink(text: String): PhoneMembership = error("Link joining unavailable")
     suspend fun invitePhone(group: FlashGroup, peer: String)
-    suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray): ByteArray
+    suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray): NearbyPairingOffer
     suspend fun receiveOffer(bytes: ByteArray, peer: ByteArray): PhoneMembership
+    suspend fun withdrawNearbyOffer(offer: PhoneMembership) = Unit
     suspend fun joinGroup(membership: PhoneMembership)
     suspend fun endMembership(membership: PhoneMembership)
     suspend fun tapGroup(membership: PhoneMembership)

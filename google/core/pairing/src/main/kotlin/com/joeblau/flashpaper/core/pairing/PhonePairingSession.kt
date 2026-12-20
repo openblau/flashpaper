@@ -1,23 +1,29 @@
 package com.joeblau.flashpaper.core.pairing
 
 import android.content.Context
-import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.ConnectionInfo
+import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
+import com.google.android.gms.nearby.connection.ConnectionResolution
 import com.google.android.gms.nearby.connection.DiscoveredEndpointInfo
 import com.google.android.gms.nearby.connection.DiscoveryOptions
 import com.google.android.gms.nearby.connection.EndpointDiscoveryCallback
-import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
-import com.google.android.gms.nearby.connection.ConnectionResolution
 import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
+import com.google.android.gms.tasks.Task
+import com.joeblau.flashpaper.core.model.NearbyPairingOffer
+import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.PhonePairingIdentity
 import java.util.Base64
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -48,34 +54,149 @@ internal object PhonePairingWire {
     }
 
     fun identity(key: ByteArray): ByteArray {
-        require(key.size == 32 && key.any { it != 0.toByte() })
+        require(PhonePairingIdentity.isValidPublicKey(key))
         return hello + key
     }
 
     fun readIdentity(data: ByteArray, own: ByteArray): ByteArray? {
         if (data.size != 36 || !data.copyOfRange(0, 4).contentEquals(hello)) return null
         return data.copyOfRange(4, 36).takeIf { key ->
-            !key.contentEquals(own) && key.any { it != 0.toByte() }
+            PhonePairingIdentity.isValidPublicKey(key) && !key.contentEquals(own)
         }
     }
 
     fun receipt(key: ByteArray) = receipt + key
 }
 
-/** One phone advertises while the other discovers. Play services uses the main thread. */
-class PhonePairingSession(
-    context: Context,
-    private val scope: CoroutineScope,
-    private val ownKey: ByteArray,
-    private val discover: Boolean,
-    private val offer: suspend (ByteArray) -> ByteArray,
-    private val receiveOffer: suspend (ByteArray, ByteArray) -> PhoneMembership,
-    private val update: (PhonePairingState) -> Unit,
-) {
+internal data class PhonePairingSend(
+    val payloadId: Long,
+    val completion: Task<Void>,
+)
+
+internal interface PhonePairingOperations {
+    fun startDiscovery(callback: EndpointDiscoveryCallback): Task<Void>
+    fun startAdvertising(callback: ConnectionLifecycleCallback): Task<Void>
+    fun requestConnection(endpointId: String, callback: ConnectionLifecycleCallback): Task<Void>
+    fun acceptConnection(endpointId: String, callback: PayloadCallback): Task<Void>
+    fun rejectConnection(endpointId: String)
+    fun disconnectFromEndpoint(endpointId: String)
+    fun stopDiscovery()
+    fun stopAdvertising()
+    fun sendPayload(endpointId: String, bytes: ByteArray): PhonePairingSend
+}
+
+internal interface PhonePairingRecordStore {
+    fun contains(entry: String): Boolean
+    fun put(entry: String): Boolean
+    fun remove(entry: String)
+}
+
+private class NearbyPhonePairingOperations(context: Context) : PhonePairingOperations {
     private val client = Nearby.getConnectionsClient(context.applicationContext)
+
+    override fun startDiscovery(callback: EndpointDiscoveryCallback): Task<Void> = client.startDiscovery(
+        PhonePairingWire.SERVICE,
+        callback,
+        DiscoveryOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build(),
+    )
+
+    override fun startAdvertising(callback: ConnectionLifecycleCallback): Task<Void> = client.startAdvertising(
+        PhonePairingWire.ANDROID,
+        PhonePairingWire.SERVICE,
+        callback,
+        AdvertisingOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build(),
+    )
+
+    override fun requestConnection(endpointId: String, callback: ConnectionLifecycleCallback): Task<Void> =
+        client.requestConnection(PhonePairingWire.ANDROID, endpointId, callback)
+
+    override fun acceptConnection(endpointId: String, callback: PayloadCallback): Task<Void> =
+        client.acceptConnection(endpointId, callback)
+
+    override fun rejectConnection(endpointId: String) {
+        client.rejectConnection(endpointId)
+    }
+
+    override fun disconnectFromEndpoint(endpointId: String) {
+        client.disconnectFromEndpoint(endpointId)
+    }
+
+    override fun stopDiscovery() = client.stopDiscovery()
+    override fun stopAdvertising() = client.stopAdvertising()
+
+    override fun sendPayload(endpointId: String, bytes: ByteArray): PhonePairingSend {
+        val payload = Payload.fromBytes(bytes)
+        return PhonePairingSend(payload.id, client.sendPayload(endpointId, payload))
+    }
+}
+
+private class SharedPreferencesPairingRecords(context: Context) : PhonePairingRecordStore {
     private val preferences = context.getSharedPreferences("paired_phones", Context.MODE_PRIVATE)
+    override fun contains(entry: String): Boolean = preferences.getBoolean(entry, false)
+    override fun put(entry: String): Boolean = preferences.edit().putBoolean(entry, true).commit()
+    override fun remove(entry: String) {
+        preferences.edit().remove(entry).commit()
+    }
+}
+
+interface PhonePairingDevice {
+    fun start()
+    fun confirm()
+    fun stop()
+}
+
+fun interface PhonePairingDeviceFactory {
+    fun create(
+        scope: CoroutineScope,
+        ownKey: ByteArray,
+        discover: Boolean,
+        offer: suspend (ByteArray) -> NearbyPairingOffer,
+        receiveOffer: suspend (ByteArray, ByteArray) -> PhoneMembership,
+        withdrawOffer: suspend (PhoneMembership) -> Unit,
+        update: (PhonePairingState) -> Unit,
+    ): PhonePairingDevice
+}
+
+/** One phone advertises while the other discovers. Play services uses the main thread. */
+class PhonePairingSession internal constructor(
+    private val operations: PhonePairingOperations,
+    private val records: PhonePairingRecordStore,
+    private val scope: CoroutineScope,
+    ownKey: ByteArray,
+    private val discover: Boolean,
+    private val offer: suspend (ByteArray) -> NearbyPairingOffer,
+    private val receiveOffer: suspend (ByteArray, ByteArray) -> PhoneMembership,
+    private val withdrawOffer: suspend (PhoneMembership) -> Unit,
+    private val update: (PhonePairingState) -> Unit,
+    private val connectionTimeoutMs: Long = 60_000L,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : PhonePairingDevice {
+    constructor(
+        context: Context,
+        scope: CoroutineScope,
+        ownKey: ByteArray,
+        discover: Boolean,
+        offer: suspend (ByteArray) -> NearbyPairingOffer,
+        receiveOffer: suspend (ByteArray, ByteArray) -> PhoneMembership,
+        withdrawOffer: suspend (PhoneMembership) -> Unit = {},
+        update: (PhonePairingState) -> Unit,
+    ) : this(
+        NearbyPhonePairingOperations(context),
+        SharedPreferencesPairingRecords(context),
+        scope,
+        ownKey,
+        discover,
+        offer,
+        receiveOffer,
+        withdrawOffer,
+        update,
+    )
+
+    private val ownKey = ownKey.copyOf()
     private var endpoint: String? = null
     private var requested: String? = null
+    private var started = false
+    private var stopped = false
     private var finished = false
     private var confirmed = false
     private var connected = false
@@ -88,174 +209,287 @@ class PhonePairingSession(
         private set
     private var known: Boolean? = null
     private var newlyPersistedEntry: String? = null
+    private var pendingHostOffer: PhoneMembership? = null
     private var timeout: Job? = null
-    private var save: Job? = null
+    private val deliveredCallbacks = mutableMapOf<Long, () -> Unit>()
+    private val payloadEndpoints = mutableMapOf<Long, String>()
 
     private val payloads = object : PayloadCallback() {
         override fun onPayloadReceived(id: String, payload: Payload) {
-            if (finished || id != endpoint || !connected || !confirmed) return
-            val bytes = payload.asBytes() ?: return fail()
-            if (bytes.size >= 36 && bytes.copyOfRange(0, 36).contentEquals(PhonePairingWire.receipt(ownKey))) {
-                if (receiptReceived || (if (discover) bytes.size !in 90..199 else bytes.size != 36)) return fail()
-                invitation = bytes.copyOfRange(36, bytes.size)
-                receiptReceived = true
-                completeIfReady()
-                return
-            }
-            val key = PhonePairingWire.readIdentity(bytes, ownKey) ?: return fail()
-            if (peerKey != null) return fail()
-            peerKey = key
-            save = scope.launch {
-                val (alreadyPaired, entry) = withContext(Dispatchers.IO) {
-                    val encoder = Base64.getEncoder()
-                    val keyEntry = encoder.encodeToString(ownKey) + "." + encoder.encodeToString(key)
-                    val exists = preferences.contains(keyEntry)
-                    val ok = exists || preferences.edit().putBoolean(keyEntry, true).commit()
-                    (if (ok) exists else null) to keyEntry
-                }
-                if (alreadyPaired == false) newlyPersistedEntry = entry
-                if (finished) {
-                    rollbackPendingPair()
-                    return@launch
-                }
-                val extra = if (discover) byteArrayOf() else runCatching { offer(key) }.getOrNull() ?: return@launch fail()
-                if (finished) {
-                    rollbackPendingPair()
-                    return@launch
-                }
-                known = alreadyPaired ?: return@launch fail()
-                if (!discover) send(id, PhonePairingWire.receipt(key) + extra)
-                completeIfReady()
-            }
+            onPayload(id, payload.asBytes())
         }
 
         override fun onPayloadTransferUpdate(id: String, update: PayloadTransferUpdate) {
-            if (!finished && id == endpoint && (update.status == PayloadTransferUpdate.Status.FAILURE ||
-                    update.status == PayloadTransferUpdate.Status.CANCELED)) fail()
+            when (update.status) {
+                PayloadTransferUpdate.Status.SUCCESS -> onPayloadDelivered(update.payloadId)
+                PayloadTransferUpdate.Status.FAILURE,
+                PayloadTransferUpdate.Status.CANCELED,
+                -> if (!finished && id == endpoint) onPayloadDeliveryFailed(update.payloadId)
+                else -> Unit
+            }
         }
     }
 
     private val lifecycle = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(id: String, info: ConnectionInfo) {
-            if (finished || endpoint != null || !PhonePairingWire.supports(info.endpointName) ||
-                (discover && id != requested) || info.isIncomingConnection == discover) {
-                client.rejectConnection(id)
-                return
-            }
-            val code = PhonePairingWire.verificationCode(info.rawAuthenticationToken)
-            if (code == null) {
-                client.rejectConnection(id)
-                return fail()
-            }
-            endpoint = id
-            update(PhonePairingState.Verify(code))
-            timeout = scope.launch {
-                delay(60_000)
-                fail()
-            }
+            onConnectionInitiated(id, info.endpointName, info.isIncomingConnection, info.rawAuthenticationToken)
         }
 
         override fun onConnectionResult(id: String, result: ConnectionResolution) {
-            if (finished || id != endpoint) return
-            if (!confirmed || !result.status.isSuccess) return fail()
-            connected = true
-            send(id, PhonePairingWire.identity(ownKey))
+            onConnectionResult(id, result.status.isSuccess)
         }
 
         override fun onDisconnected(id: String) {
-            if (!finished && id == endpoint) fail()
+            this@PhonePairingSession.onDisconnected(id)
         }
     }
 
     private val discovery = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) {
-            if (finished || requested != null || info.serviceId != PhonePairingWire.SERVICE ||
-                !PhonePairingWire.supports(info.endpointName)) return
-            requested = id
-            try {
-                client.requestConnection(PhonePairingWire.ANDROID, id, lifecycle).addOnFailureListener { fail() }
-            } catch (_: SecurityException) {
-                fail()
-            }
+            onEndpointFound(id, info.serviceId, info.endpointName)
         }
 
         override fun onEndpointLost(id: String) = Unit
     }
 
-    fun start() {
-        // Keep BLE active through the receipt. Stopping earlier can sever the GATT connection.
-        update(if (discover) PhonePairingState.Discovering else PhonePairingState.Searching)
+    internal fun onConnectionInitiated(id: String, endpointName: String, isIncoming: Boolean, rawToken: ByteArray?) {
+        if (finished || endpoint != null || !PhonePairingWire.supports(endpointName) ||
+            (discover && id != requested) || isIncoming == discover
+        ) {
+            operations.rejectConnection(id)
+            return
+        }
+        val code = PhonePairingWire.verificationCode(rawToken)
+        if (code == null) {
+            operations.rejectConnection(id)
+            return fail()
+        }
+        endpoint = id
+        update(PhonePairingState.Verify(code))
+        beginTimeout()
+    }
+
+    internal fun onConnectionResult(id: String, successful: Boolean) {
+        if (finished || id != endpoint) return
+        if (!confirmed || !successful) return fail()
+        connected = true
+        send(id, PhonePairingWire.identity(ownKey))
+    }
+
+    internal fun onDisconnected(id: String) {
+        if (!finished && id == endpoint) fail()
+    }
+
+    internal fun onEndpointFound(id: String, serviceId: String, endpointName: String) {
+        if (finished || requested != null || serviceId != PhonePairingWire.SERVICE ||
+            !PhonePairingWire.supports(endpointName)
+        ) return
+        requested = id
+        beginTimeout()
         try {
-            if (discover) {
-                client.startDiscovery(
-                    PhonePairingWire.SERVICE, discovery,
-                    DiscoveryOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build(),
-                ).addOnFailureListener { fail() }
-                return
-            }
-            client.startAdvertising(
-                PhonePairingWire.ANDROID, PhonePairingWire.SERVICE, lifecycle,
-                AdvertisingOptions.Builder().setStrategy(Strategy.P2P_POINT_TO_POINT).build(),
-            ).addOnFailureListener { fail() }
+            operations.requestConnection(id, lifecycle).addOnFailureListener { fail() }
         } catch (_: SecurityException) {
             fail()
         }
     }
 
-    fun confirm() {
+    internal fun onPayload(id: String, bytes: ByteArray?) {
+        if (finished || id != endpoint || !connected || !confirmed) return
+        if (bytes == null) return fail()
+        if (bytes.size >= 36 && bytes.copyOfRange(0, 36).contentEquals(PhonePairingWire.receipt(ownKey))) {
+            if (receiptReceived || (if (discover) bytes.size !in 90..199 else bytes.size != 36)) return fail()
+            invitation = bytes.copyOfRange(36, bytes.size)
+            receiptReceived = true
+            completeIfReady()
+            return
+        }
+        val key = PhonePairingWire.readIdentity(bytes, ownKey) ?: return fail()
+        if (peerKey != null) return fail()
+        peerKey = key
+        scope.launch {
+            try {
+                exchangeIdentity(id, key)
+            } catch (cancelled: CancellationException) {
+                // The owner's scope can be cancelled (and stop() can run) while the record write or the
+                // offer is in flight; withContext then throws on resume, so undo provisional state here.
+                rollbackPendingPair()
+                withdrawPendingHostOffer()
+                throw cancelled
+            }
+        }
+    }
+
+    private suspend fun exchangeIdentity(id: String, key: ByteArray) {
+        val alreadyPaired = withContext(NonCancellable + ioDispatcher) {
+            val encoder = Base64.getEncoder()
+            val keyEntry = encoder.encodeToString(ownKey) + "." + encoder.encodeToString(key)
+            val exists = records.contains(keyEntry)
+            val stored = exists || records.put(keyEntry)
+            if (stored && !exists) newlyPersistedEntry = keyEntry
+            if (stored) exists else null
+        }
+        if (finished) {
+            rollbackPendingPair()
+            return
+        }
+        val extra = if (discover) {
+            byteArrayOf()
+        } else {
+            val nearbyOffer = withContext(NonCancellable) {
+                runCatching { offer(key) }.getOrNull()?.also { created ->
+                    // Track it before resuming so a cancelled resume can still withdraw it.
+                    pendingHostOffer = created.membership.takeIf {
+                        it.owned && it.state == PhoneMembership.State.INVITED
+                    }
+                }
+            } ?: return fail()
+            if (finished) {
+                rollbackPendingPair()
+                withdrawPendingHostOffer()
+                return
+            }
+            nearbyOffer.payload
+        }
+        if (finished) {
+            rollbackPendingPair()
+            withdrawPendingHostOffer()
+            return
+        }
+        known = alreadyPaired ?: return fail()
+        if (!discover) send(id, PhonePairingWire.receipt(key) + extra)
+        completeIfReady()
+    }
+
+    override fun start() {
+        if (started || finished) return
+        started = true
+        if (!PhonePairingIdentity.isValidPublicKey(ownKey)) {
+            finished = true
+            update(PhonePairingState.Failed("Unlock your account to load your encryption key, then try again."))
+            return
+        }
+        // Keep BLE active through the receipt. Stopping earlier can sever the GATT connection.
+        update(if (discover) PhonePairingState.Discovering else PhonePairingState.Searching)
+        beginTimeout()
+        try {
+            if (discover) {
+                operations.startDiscovery(discovery).addOnFailureListener { fail() }
+                return
+            }
+            operations.startAdvertising(lifecycle).addOnFailureListener { fail() }
+        } catch (_: SecurityException) {
+            fail()
+        }
+    }
+
+    override fun confirm() {
         val id = endpoint ?: return
         if (finished || confirmed) return
         confirmed = true
         update(PhonePairingState.Exchanging)
-        client.acceptConnection(id, payloads).addOnFailureListener { fail() }
+        operations.acceptConnection(id, payloads).addOnFailureListener { fail() }
     }
 
-    private fun send(id: String, bytes: ByteArray) {
-        client.sendPayload(id, Payload.fromBytes(bytes)).addOnFailureListener { fail() }
+    private fun send(id: String, bytes: ByteArray, onDelivered: (() -> Unit)? = null) {
+        val outgoing = try {
+            operations.sendPayload(id, bytes)
+        } catch (t: Throwable) {
+            fail()
+            return
+        }
+        payloadEndpoints[outgoing.payloadId] = id
+        if (onDelivered != null) deliveredCallbacks[outgoing.payloadId] = onDelivered
+        outgoing.completion.addOnFailureListener {
+            payloadEndpoints.remove(outgoing.payloadId)
+            deliveredCallbacks.remove(outgoing.payloadId)
+            fail()
+        }
+    }
+
+    internal fun onPayloadDelivered(payloadId: Long) {
+        payloadEndpoints.remove(payloadId)
+        val callback = deliveredCallbacks.remove(payloadId) ?: return
+        if (!finished) callback()
+    }
+
+    internal fun onPayloadDeliveryFailed(payloadId: Long) {
+        payloadEndpoints.remove(payloadId) ?: return
+        deliveredCallbacks.remove(payloadId)
+        fail()
     }
 
     private fun completeIfReady() {
-        if (known == null) return
-        if (!receiptReceived || finished || completing) return
+        if (known == null || !receiptReceived || finished || completing) return
         completing = true
-        save = scope.launch {
-            if (discover) {
-                membership = runCatching { receiveOffer(requireNotNull(invitation), requireNotNull(peerKey)) }
-                    .getOrNull() ?: return@launch fail()
-            }
-            if (finished) return@launch
-            // The host can safely dismiss once the invitation is saved on this phone.
-            if (discover) send(requireNotNull(endpoint), PhonePairingWire.receipt(requireNotNull(peerKey)))
-            newlyPersistedEntry = null
-            timeout?.cancel()
-            finished = true
-            update(PhonePairingState.Paired(membership))
+        if (!discover) {
+            finishSuccessfully()
+            return
         }
+        scope.launch {
+            membership = withContext(NonCancellable) {
+                runCatching { receiveOffer(requireNotNull(invitation), requireNotNull(peerKey)) }.getOrNull()
+            } ?: return@launch fail()
+            if (finished) {
+                rollbackPendingPair()
+                return@launch
+            }
+            send(requireNotNull(endpoint), PhonePairingWire.receipt(requireNotNull(peerKey))) {
+                finishSuccessfully()
+            }
+        }
+    }
+
+    private fun finishSuccessfully() {
+        if (finished) return
+        pendingHostOffer = null
+        newlyPersistedEntry = null
+        timeout?.cancel()
+        finished = true
+        update(PhonePairingState.Paired(membership))
     }
 
     private fun rollbackPendingPair() {
         val pending = newlyPersistedEntry ?: return
         newlyPersistedEntry = null
-        preferences.edit().remove(pending).apply()
+        records.remove(pending)
+    }
+
+    private fun withdrawPendingHostOffer() {
+        val pending = pendingHostOffer ?: return
+        pendingHostOffer = null
+        scope.launch(NonCancellable) {
+            runCatching { withdrawOffer(pending) }
+        }
+    }
+
+    private fun beginTimeout() {
+        timeout?.cancel()
+        timeout = scope.launch {
+            delay(connectionTimeoutMs)
+            fail()
+        }
     }
 
     private fun fail() {
         if (finished) return
-        rollbackPendingPair()
         stop()
         update(PhonePairingState.Failed("Check Bluetooth and Wi-Fi on both phones and try again."))
     }
 
-    fun stop() {
+    override fun stop() {
         finished = true
+        if (stopped) return
+        stopped = true
         rollbackPendingPair()
+        withdrawPendingHostOffer()
         timeout?.cancel()
-        save?.cancel()
-        if (discover) client.stopDiscovery() else client.stopAdvertising()
-        if (endpoint == null) requested?.let { client.disconnectFromEndpoint(it) }
+        deliveredCallbacks.clear()
+        payloadEndpoints.clear()
+        if (discover) operations.stopDiscovery() else operations.stopAdvertising()
+        if (endpoint == null) requested?.let { operations.disconnectFromEndpoint(it) }
         requested = null
         endpoint?.let {
-            if (confirmed) client.disconnectFromEndpoint(it) else client.rejectConnection(it)
+            if (confirmed) operations.disconnectFromEndpoint(it) else operations.rejectConnection(it)
         }
         endpoint = null
     }

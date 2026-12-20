@@ -266,6 +266,34 @@ private final class CameraRotationBridge {
     }
 }
 
+// MARK: - Zoomable Device
+
+/// The zoom path reads limits from the device's current lens and format on every
+/// change, and drives the zoom factor only through this surface.
+nonisolated protocol ZoomableCaptureDevice: AnyObject {
+    var videoZoomFactor: CGFloat { get }
+    var zoomProfile: CameraZoomProfile { get }
+    func setZoomFactor(_ factor: CGFloat, animated: Bool) throws
+}
+
+nonisolated extension AVCaptureDevice: ZoomableCaptureDevice {
+    var zoomProfile: CameraZoomProfile { CameraZoomProfile.from(device: self) }
+
+    func setZoomFactor(_ factor: CGFloat, animated: Bool) throws {
+        try lockForConfiguration()
+        defer { unlockForConfiguration() }
+        if animated {
+            // Exponential hardware ramp gives buttery, jump-free optical lens transitions.
+            ramp(toVideoZoomFactor: factor, withRate: 8.0)
+        } else {
+            if isRampingVideoZoom {
+                cancelVideoZoomRamp()
+            }
+            videoZoomFactor = factor
+        }
+    }
+}
+
 // MARK: - Camera Session Controller
 
 /// Session configuration, lens switching, orientation syncing, and smooth zoom are coordinated safely
@@ -276,6 +304,18 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
     let microphoneSession = AVCaptureSession()
     let photoOutput = AVCapturePhotoOutput()
     private let recorder = CameraMovieRecorder()
+
+    var hasActivePhotoConnection: Bool {
+        let connection = photoOutput.connection(with: .video)
+        return Self.isPhotoConnectionReady(interrupted: session.isInterrupted,
+                                           enabled: connection?.isEnabled, active: connection?.isActive)
+    }
+
+    /// `capturePhoto(with:delegate:)` raises unless the video connection exists,
+    /// is enabled and is active, and an interrupted session never delivers a photo.
+    static func isPhotoConnectionReady(interrupted: Bool, enabled: Bool?, active: Bool?) -> Bool {
+        !interrupted && enabled == true && active == true
+    }
 
     private let queue = DispatchQueue(label: "app.flashpaper.camera.session", qos: .userInitiated)
     private let requestedPosition = Mutex<AVCaptureDevice.Position>(.back)
@@ -300,6 +340,9 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
     private var current: AVCaptureDeviceInput?
     private var activePortraitAngle: CGFloat = 90
     private var activeZoomProfile: CameraZoomProfile = .identity
+    /// Test seam: drives zoom on this device instead of the active input's.
+    var zoomDeviceOverride: (any ZoomableCaptureDevice)?
+    private var zoomDevice: (any ZoomableCaptureDevice)? { zoomDeviceOverride ?? current?.device }
 
     @MainActor
     init(hasActiveCall: @escaping @Sendable (CXCallObserver) -> Bool = { $0.calls.contains { !$0.hasEnded } }) {
@@ -703,7 +746,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             }
         case .cyclePreset:
             queue.async { [self] in
-                guard let device = current?.device else { return }
+                guard let device = zoomDevice else { return }
                 refreshZoomProfile(for: device)
                 guard activeZoomProfile.supportsZoom else { return }
                 let next = activeZoomProfile.nextOpticalPreset(after: device.videoZoomFactor)
@@ -712,7 +755,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             }
         case let .rampTo(rawFactor):
             queue.async { [self] in
-                guard let device = current?.device else { return }
+                guard let device = zoomDevice else { return }
                 refreshZoomProfile(for: device)
                 applyZoom(rawFactor, for: device, animated: true, interactive: false)
             }
@@ -736,10 +779,8 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             return captured
         }
 
-        guard let device = current?.device else { return }
-        if activeZoomProfile == .identity {
-            refreshZoomProfile(for: device)
-        }
+        guard let device = zoomDevice else { return }
+        refreshZoomProfile(for: device)
         guard activeZoomProfile.supportsZoom else { return }
 
         var nextZoom = device.videoZoomFactor
@@ -752,18 +793,18 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         applyZoom(nextZoom, for: device, animated: false, interactive: true)
     }
 
-    private func refreshZoomProfile(for device: AVCaptureDevice) {
-        activeZoomProfile = CameraZoomProfile.from(device: device)
+    private func refreshZoomProfile(for device: any ZoomableCaptureDevice) {
+        activeZoomProfile = device.zoomProfile
     }
 
     private func resetZoom(animated: Bool) {
-        guard let device = current?.device else { return }
+        guard let device = zoomDevice else { return }
         refreshZoomProfile(for: device)
         applyZoom(activeZoomProfile.defaultZoomFactor, for: device, animated: animated, interactive: false)
     }
 
     private func applyZoom(_ rawTarget: CGFloat,
-                           for device: AVCaptureDevice,
+                           for device: any ZoomableCaptureDevice,
                            animated: Bool,
                            interactive: Bool) {
         let target = activeZoomProfile.clamp(rawTarget)
@@ -773,18 +814,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         guard abs(previous - target) > 0.0005 else { return }
 
         do {
-            try device.lockForConfiguration()
-            defer { device.unlockForConfiguration() }
-
-            if animated {
-                // Exponential hardware ramp gives buttery, jump-free optical lens transitions.
-                device.ramp(toVideoZoomFactor: target, withRate: 8.0)
-            } else {
-                if device.isRampingVideoZoom {
-                    device.cancelVideoZoomRamp()
-                }
-                device.videoZoomFactor = target
-            }
+            try device.setZoomFactor(target, animated: animated)
         } catch {
             AppLogger.avFoundation.error("Failed adjusting zoom: \(error.localizedDescription, privacy: .public)")
             return
@@ -853,8 +883,12 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         }
         if silent != isVideoOnly {
             videoOnly.withLock { $0 = silent }
-            Task { @MainActor [weak self] in self?.onVideoOnlyChange?(silent) }
+            publishVideoOnlyChange(silent)
         }
+    }
+
+    nonisolated func publishVideoOnlyChange(_ silent: Bool) {
+        DispatchQueue.main.async { [weak self] in self?.onVideoOnlyChange?(silent) }
     }
 
     func detachMicrophoneForPlayback() {

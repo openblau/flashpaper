@@ -2,6 +2,7 @@
 // Copyright (c) 2020 Flashpaper, LLC
 
 import CloudKit
+import CryptoKit
 import os
 
 /// Foregrounding, a push and accepting a share can coincide. Join the current
@@ -31,7 +32,96 @@ final class RefreshCoordinator {
     }
 }
 
-nonisolated enum CloudKitSyncError: Error, LocalizedError, Sendable {
+nonisolated struct ZoneChangeSnapshot: Sendable {
+    let records: [CKRecord]
+    let tokenData: Data?
+}
+
+nonisolated struct ZoneChangeStore: Sendable {
+    let root: URL
+    let key: String
+
+    init(root: URL, key: String) {
+        self.root = root
+        self.key = key
+    }
+
+    static func make(zoneID: CKRecordZone.ID, in database: CKDatabase,
+                     recordType: CKRecord.RecordType, including additionalTypes: Set<CKRecord.RecordType>,
+                     desiredKeys: [CKRecord.FieldKey], defaults: UserDefaults = .standard) -> Self {
+        let account = defaults.string(forKey: Constant.currentUserRecordName) ?? "unknown"
+        let configuration = [
+            account, String(database.databaseScope.rawValue), zoneID.ownerName, zoneID.zoneName,
+            recordType, additionalTypes.sorted().joined(separator: ","), desiredKeys.sorted().joined(separator: ","),
+        ].joined(separator: "|")
+        let key = SHA256.hash(data: Data(configuration.utf8)).map { String(format: "%02x", $0) }.joined()
+        let root = URL.applicationSupportDirectory.appendingPathComponent("CloudKitZoneChanges", isDirectory: true)
+        return Self(root: root, key: key)
+    }
+
+    private var directory: URL { root.appendingPathComponent(key, isDirectory: true) }
+    private var recordsURL: URL { directory.appendingPathComponent("records") }
+    private var tokenURL: URL { directory.appendingPathComponent("token") }
+
+    func load() -> ZoneChangeSnapshot? {
+        guard let data = try? Data(contentsOf: recordsURL),
+              let records = try? NSKeyedUnarchiver.unarchivedObject(
+                ofClasses: [NSArray.self, CKRecord.self], from: data
+              ) as? [CKRecord] else { return nil }
+        return ZoneChangeSnapshot(records: records, tokenData: try? Data(contentsOf: tokenURL))
+    }
+
+    func save(records: [CKRecord], tokenData: Data?) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var localDirectory = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? localDirectory.setResourceValues(values)
+        let archived = try NSKeyedArchiver.archivedData(withRootObject: records, requiringSecureCoding: true)
+        try archived.write(to: recordsURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        if let tokenData {
+            try tokenData.write(to: tokenURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } else {
+            try? FileManager.default.removeItem(at: tokenURL)
+        }
+    }
+
+    func clear() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+/// One page of `recordZoneChanges`, with the change token archived so the paging logic can be tested.
+nonisolated struct ZoneChangePage {
+    var modifications: [(CKRecord.ID, Result<CKRecord, Error>)]
+    var deletions: [CKRecord.ID]
+    var tokenData: Data?
+    var moreComing: Bool
+}
+
+nonisolated struct QueryPage<Cursor> {
+    var results: [Result<CKRecord, Error>]
+    var cursor: Cursor?
+}
+
+/// Records read by a zone or query scan. `isComplete` is false when any record or page failed.
+nonisolated struct RecordScan {
+    let records: [CKRecord]
+    let isComplete: Bool
+}
+
+nonisolated enum WallClock {
+    static func isDue(_ timestamp: TimeInterval?, now: TimeInterval, interval: TimeInterval) -> Bool {
+        guard let timestamp, timestamp > 0, timestamp <= now else { return true }
+        return now - timestamp >= interval
+    }
+
+    static func elapsed(since timestamp: TimeInterval, now: TimeInterval) -> TimeInterval {
+        max(0, now - timestamp)
+    }
+}
+
+nonisolated enum CloudKitSyncError: Error, Equatable, LocalizedError, Sendable {
     case accountUnavailable(CKAccountStatus)
     case missingUserRecordID
     case missingShareReference
@@ -39,6 +129,11 @@ nonisolated enum CloudKitSyncError: Error, LocalizedError, Sendable {
     case missingSigningKeys
     case missingEncryptionKey
     case noRecipientsInGroup
+    case incompleteLocalIdentity
+    case identityPublicationMismatch
+    case invalidRecordOwnership
+    case remoteIdentityChanged
+    case identityActiveOnAnotherDevice
 
     var errorDescription: String? {
         switch self {
@@ -67,6 +162,16 @@ nonisolated enum CloudKitSyncError: Error, LocalizedError, Sendable {
             return "Local encryption key is unavailable."
         case .noRecipientsInGroup:
             return "There are no other participants in this group yet."
+        case .incompleteLocalIdentity:
+            return "The saved identity is incomplete. Keep the current keys and retry after unlocking this device."
+        case .identityPublicationMismatch:
+            return "iCloud did not preserve the identity update. The previous local keys are still active."
+        case .invalidRecordOwnership:
+            return "The CloudKit identity record belongs to a different account."
+        case .remoteIdentityChanged:
+            return "This account’s identity changed on another device. Review the change before rotating keys again."
+        case .identityActiveOnAnotherDevice:
+            return "Flashpaper is now set up on another device with this iCloud account. Use this device to send from it again."
         }
     }
 }
@@ -177,11 +282,12 @@ nonisolated extension CKContainer {
         }
     }
 
+    static func cachedUserRecordID(defaults: UserDefaults = .standard) -> CKRecord.ID? {
+        AccountScope.current(defaults: defaults).map { CKRecord.ID(recordName: $0.recordName) }
+    }
+
     func resolveUserRecordID() async throws -> CKRecord.ID {
-        if let cachedName = UserDefaults.standard.string(forKey: Constant.currentUserRecordName),
-           !cachedName.isEmpty {
-            return CKRecord.ID(recordName: cachedName)
-        }
+        if let cached = Self.cachedUserRecordID() { return cached }
 
         let recordID = try await userRecordID()
         UserDefaults.standard.set(recordID.recordName, forKey: Constant.currentUserRecordName)
@@ -203,21 +309,47 @@ nonisolated extension CKContainer {
         }
     }
 
+    static let maximumMediaBytes = 64 * 1024 * 1024
+
+    static func readAssetData(at url: URL, maximumBytes: Int = maximumMediaBytes) throws -> Data {
+        if let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > maximumBytes {
+            throw CocoaError(.fileReadTooLarge)
+        }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard data.count <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+        return data
+    }
+
     /// Batch-fetches records by deterministic IDs without requiring any CloudKit queryable indexes.
     func fetchRecordsIfPresent(for recordIDs: [CKRecord.ID], in database: CKDatabase) async throws -> [CKRecord.ID: CKRecord] {
+        try await Self.collectRecords(for: recordIDs) { chunk in
+            try await database.records(for: chunk)
+        }
+    }
+
+    /// A failed 100-record chunk is logged and skipped. Records found in other chunks are kept.
+    static func collectRecords(for recordIDs: [CKRecord.ID], chunkSize: Int = 100,
+                               fetch: ([CKRecord.ID]) async throws -> [CKRecord.ID: Result<CKRecord, Error>])
+        async throws -> [CKRecord.ID: CKRecord] {
         guard !recordIDs.isEmpty else { return [:] }
         var found = [CKRecord.ID: CKRecord]()
-        for chunk in recordIDs.chunked(into: 100) {
-            let results = try await database.records(for: chunk)
-            for (recordID, result) in results {
-                switch result {
-                case let .success(record):
-                    found[recordID] = record
-                case let .failure(error):
-                    if !Self.isMissingSchemaOrIndexError(error) {
-                        AppLogger.cloudKit.error("Failed fetching record \(recordID.recordName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        for chunk in recordIDs.chunked(into: chunkSize) {
+            do {
+                let results = try await fetch(chunk)
+                for (recordID, result) in results {
+                    switch result {
+                    case let .success(record):
+                        found[recordID] = record
+                    case let .failure(error):
+                        if !Self.isMissingSchemaOrIndexError(error) {
+                            AppLogger.cloudKit.error("Failed fetching record \(recordID.recordName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        }
                     }
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                AppLogger.cloudKit.error("Failed fetching record batch: \(error.localizedDescription, privacy: .public)")
             }
         }
         return found
@@ -229,76 +361,169 @@ nonisolated extension CKContainer {
                                in database: CKDatabase,
                                recordType: CKRecord.RecordType,
                                including additionalTypes: Set<CKRecord.RecordType> = [],
-                               desiredKeys: [CKRecord.FieldKey]) async throws -> [CKRecord] {
-        var recordsByID = [CKRecord.ID: CKRecord]()
-        var token: CKServerChangeToken?
+                               desiredKeys: [CKRecord.FieldKey],
+                               allowsPartialRecordFailures: Bool = true) async throws -> [CKRecord] {
+        try await scanZone(zoneID: zoneID, in: database, recordType: recordType, including: additionalTypes,
+                           desiredKeys: desiredKeys, allowsPartialRecordFailures: allowsPartialRecordFailures).records
+    }
+
+    /// Like `fetchAllRecordsInZone`, and also reports whether every record in the zone was read.
+    func scanZone(zoneID: CKRecordZone.ID,
+                  in database: CKDatabase,
+                  recordType: CKRecord.RecordType,
+                  including additionalTypes: Set<CKRecord.RecordType> = [],
+                  desiredKeys: [CKRecord.FieldKey],
+                  allowsPartialRecordFailures: Bool = true) async throws -> RecordScan {
+        let store = ZoneChangeStore.make(
+            zoneID: zoneID, in: database, recordType: recordType,
+            including: additionalTypes, desiredKeys: desiredKeys
+        )
+        return try await Self.collectZoneChanges(
+            store: store,
+            recordTypes: additionalTypes.union([recordType]),
+            failsOnRecordError: recordType == .group || !allowsPartialRecordFailures,
+            isValidToken: { data in
+                (try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: data)) != nil
+            },
+            fetchPage: { tokenData in
+                let token = try tokenData.flatMap {
+                    try NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: $0)
+                }
+                let page = try await database.recordZoneChanges(inZoneWith: zoneID, since: token, desiredKeys: desiredKeys)
+                return ZoneChangePage(
+                    modifications: page.modificationResultsByID.map { ($0.key, $0.value.map(\.record)) },
+                    deletions: page.deletions.map(\.recordID),
+                    tokenData: try NSKeyedArchiver.archivedData(withRootObject: page.changeToken, requiringSecureCoding: true),
+                    moreComing: page.moreComing
+                )
+            }
+        )
+    }
+
+    /// Applies zone change pages over the persisted snapshot. A per-record failure keeps the records
+    /// that did load but leaves the saved checkpoint unchanged, so the next scan replays the gap.
+    static func collectZoneChanges(store: ZoneChangeStore,
+                                   recordTypes: Set<CKRecord.RecordType>,
+                                   failsOnRecordError: Bool,
+                                   isValidToken: (Data) -> Bool,
+                                   fetchPage: (Data?) async throws -> ZoneChangePage) async throws -> RecordScan {
+        var snapshot = store.load()
+        if let tokenData = snapshot?.tokenData, !isValidToken(tokenData) { snapshot = nil }
+        if snapshot == nil { store.clear() }
+        var retriedExpiredToken = false
 
         while true {
-            try Task.checkCancellation()
-            let page = try await database.recordZoneChanges(inZoneWith: zoneID, since: token, desiredKeys: desiredKeys)
-            for (_, modification) in page.modificationResultsByID {
-                switch modification {
-                case let .success(change):
-                    if change.record.recordType == recordType || additionalTypes.contains(change.record.recordType) {
-                        recordsByID[change.record.recordID] = change.record
+            var recordsByID = Dictionary((snapshot?.records ?? []).map { ($0.recordID, $0) }) { _, latest in latest }
+            var activeToken = snapshot?.tokenData
+            var hasPartialFailure = false
+            do {
+                while true {
+                    try Task.checkCancellation()
+                    let page = try await fetchPage(activeToken)
+                    for (_, modification) in page.modifications {
+                        switch modification {
+                        case let .success(record):
+                            if recordTypes.contains(record.recordType) {
+                                recordsByID[record.recordID] = record
+                            }
+                        case let .failure(error):
+                            if failsOnRecordError { throw error }
+                            hasPartialFailure = true
+                            AppLogger.cloudKit.error("Zone change fetch failed: \(error.localizedDescription, privacy: .public)")
+                        }
                     }
-                case let .failure(error):
-                    // A partial group list must not evict working camera tiles.
-                    if recordType == .group { throw error }
-                    AppLogger.cloudKit.error("Zone change fetch failed: \(error.localizedDescription, privacy: .public)")
+                    for deletion in page.deletions {
+                        recordsByID.removeValue(forKey: deletion)
+                    }
+                    activeToken = page.tokenData
+                    if !page.moreComing { break }
                 }
-            }
-            for deletion in page.deletions {
-                recordsByID.removeValue(forKey: deletion.recordID)
-            }
-            token = page.changeToken
-            if !page.moreComing {
-                break
+
+                if !hasPartialFailure {
+                    do {
+                        try store.save(records: Array(recordsByID.values), tokenData: activeToken)
+                    } catch {
+                        AppLogger.cloudKit.notice("Zone change checkpoint could not be saved; the next scan will replay")
+                    }
+                }
+                return RecordScan(records: Array(recordsByID.values), isComplete: !hasPartialFailure)
+            } catch let error as CKError where error.code == .changeTokenExpired && !retriedExpiredToken {
+                retriedExpiredToken = true
+                snapshot = nil
+                store.clear()
             }
         }
-
-        return Array(recordsByID.values)
     }
 
     func fetchAllRecords(matching query: CKQuery,
                          in database: CKDatabase,
                          zoneID: CKRecordZone.ID? = nil,
-                         desiredKeys: [CKRecord.FieldKey]? = nil) async throws -> [CKRecord] {
-        var collected = [CKRecord]()
-        let firstPage = try await database.records(
-            matching: query,
-            inZoneWith: zoneID,
-            desiredKeys: desiredKeys,
-            resultsLimit: CKQueryOperation.maximumResults
-        )
+                         desiredKeys: [CKRecord.FieldKey]? = nil,
+                         allowsPartialPageFailure: Bool = false) async throws -> [CKRecord] {
+        try await scanQuery(matching: query, in: database, zoneID: zoneID, desiredKeys: desiredKeys,
+                            allowsPartialPageFailure: allowsPartialPageFailure).records
+    }
 
-        for (_, result) in firstPage.matchResults {
-            switch result {
-            case let .success(record):
-                collected.append(record)
-            case let .failure(error):
-                AppLogger.cloudKit.error("Record match failed: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-
-        var cursor = firstPage.queryCursor
-        while let activeCursor = cursor {
+    /// Like `fetchAllRecords`, and also reports whether every matching record was read.
+    func scanQuery(matching query: CKQuery,
+                   in database: CKDatabase,
+                   zoneID: CKRecordZone.ID? = nil,
+                   desiredKeys: [CKRecord.FieldKey]? = nil,
+                   allowsPartialPageFailure: Bool = false) async throws -> RecordScan {
+        try await Self.collectQueryPages(allowsPartialPageFailure: allowsPartialPageFailure, first: {
             let page = try await database.records(
-                continuingMatchFrom: activeCursor,
+                matching: query,
+                inZoneWith: zoneID,
                 desiredKeys: desiredKeys,
                 resultsLimit: CKQueryOperation.maximumResults
             )
-            for (_, result) in page.matchResults {
+            return QueryPage(results: page.matchResults.map(\.1), cursor: page.queryCursor)
+        }, next: { cursor in
+            let page = try await database.records(
+                continuingMatchFrom: cursor,
+                desiredKeys: desiredKeys,
+                resultsLimit: CKQueryOperation.maximumResults
+            )
+            return QueryPage(results: page.matchResults.map(\.1), cursor: page.queryCursor)
+        })
+    }
+
+    /// Collects every query page. A failed continuation rethrows unless `allowsPartialPageFailure`
+    /// is set, in which case the earlier pages are returned and the scan is marked incomplete.
+    static func collectQueryPages<Cursor>(allowsPartialPageFailure: Bool,
+                                          first: () async throws -> QueryPage<Cursor>,
+                                          next: (Cursor) async throws -> QueryPage<Cursor>) async throws -> RecordScan {
+        var collected = [CKRecord]()
+        var isComplete = true
+        func append(_ results: [Result<CKRecord, Error>]) {
+            for result in results {
                 switch result {
                 case let .success(record):
                     collected.append(record)
                 case let .failure(error):
-                    AppLogger.cloudKit.error("Record continuation match failed: \(error.localizedDescription, privacy: .public)")
+                    isComplete = false
+                    AppLogger.cloudKit.error("Record match failed: \(error.localizedDescription, privacy: .public)")
                 }
             }
-            cursor = page.queryCursor
         }
 
-        return collected
+        let firstPage = try await first()
+        append(firstPage.results)
+        var cursor = firstPage.cursor
+        while let activeCursor = cursor {
+            do {
+                let page = try await next(activeCursor)
+                append(page.results)
+                cursor = page.cursor
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if !allowsPartialPageFailure { throw error }
+                AppLogger.cloudKit.error("Record continuation failed; keeping earlier matches: \(error.localizedDescription, privacy: .public)")
+                isComplete = false
+                break
+            }
+        }
+        return RecordScan(records: collected, isComplete: isComplete)
     }
 }

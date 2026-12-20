@@ -313,6 +313,15 @@ class NotificationStackingAndSyncTest {
                 scope = coldScope,
             )
 
+            val wrongAccount = FlashpaperMessagingService.runConcurrentPushSync(
+                authRepository = bobAuth2,
+                groupRepository = bobGroups2,
+                messageRepository = bobMessages2,
+                targetGroupId = group.id,
+                targetAccountUid = "another-account",
+            )
+            assertTrue(wrongAccount.isFailure)
+
             val result = FlashpaperMessagingService.runConcurrentPushSync(
                 authRepository = bobAuth2,
                 groupRepository = bobGroups2,
@@ -325,6 +334,10 @@ class NotificationStackingAndSyncTest {
             assertEquals(
                 "Photo from Alice",
                 manager.activeNotifications.single().notification.extras.getString(Notification.EXTRA_TITLE),
+            )
+            assertEquals(
+                "Cold Start Crew",
+                manager.activeNotifications.single().notification.extras.getString(Notification.EXTRA_TEXT),
             )
         } finally {
             coldScope.cancel()
@@ -544,11 +557,69 @@ class NotificationStackingAndSyncTest {
 
             foreground = true
             bobMessages.reconcileInboxNotifications(alertNewArrival = false, uid = bobUid)
-            assertTrue(peerPush.activePendingNotificationItems(bobUid).isEmpty())
+            assertEquals(2, peerPush.activePendingNotificationItems(bobUid).size)
             val summary3 = manager.activeNotifications.single { it.id == NotificationHelper.SUMMARY_NOTIFICATION_ID }
             assertEquals(3, summary3.notification.number)
+
+            foreground = false
+            bobMessages.reconcileInboxNotifications(alertNewArrival = false, uid = bobUid)
+            val summaryRestored = manager.activeNotifications.single { it.id == NotificationHelper.SUMMARY_NOTIFICATION_ID }
+            assertEquals(5, summaryRestored.notification.number)
+
+            foreground = true
             bobMessages.inboxTaps.value.forEach { bobMessages.consumeLocalTap(it.id).getOrThrow() }
             assertEquals(NotificationHelper.CHANNEL_INVITES, manager.activeNotifications.single().notification.channelId)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun channelVerificationAndCategoryIdsSurviveOfflineReconciliation() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val manager = app.getSystemService(NotificationManager::class.java)
+        manager.cancelAll()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val helper = NotificationHelper(
+                context = app,
+                scope = scope,
+                ioDispatcher = Dispatchers.Unconfined,
+                isAppInForeground = { false },
+            )
+            helper.createChannels()
+            listOf(
+                NotificationHelper.CHANNEL_TAPS,
+                NotificationHelper.CHANNEL_INVITES,
+                NotificationHelper.CHANNEL_SYNC,
+            ).forEach { assertNotNull(manager.getNotificationChannel(it)) }
+
+            helper.reconcileInboxNotificationsSync(
+                items = listOf(
+                    InboxNotificationItem("tap-a", "Photo A", timestampMs = 2L),
+                    InboxNotificationItem("tap-b", "Photo B", timestampMs = 1L),
+                ),
+                alertNewArrival = true,
+            )
+            helper.showGroupEventNotification("Crew", "A new member joined your group.", "group-a")
+            helper.showInviteNotification("Crew", "https://flashpaper.app/invite/synthetic-token-1234567890")
+            helper.scheduleNoConnectivityAlert(delayMs = 0L)
+
+            val active = manager.activeNotifications.toList()
+            assertEquals(6, active.size)
+            assertEquals(active.size, active.map { it.id }.toSet().size)
+            assertEquals(active.size, active.map { it.tag to it.id }.toSet().size)
+            val group = active.single { it.tag == NotificationHelper.GROUP_EVENT_NOTIFICATION_TAG }
+            val invite = active.single { it.tag == NotificationHelper.INVITE_NOTIFICATION_TAG }
+            assertTrue(group.id >= 100_000_000)
+            assertTrue(invite.id >= 200_000_000)
+            assertTrue(active.any { it.notification.channelId == NotificationHelper.CHANNEL_SYNC })
+
+            helper.cancelNoConnectivityAlert()
+            assertTrue(manager.activeNotifications.none { it.notification.channelId == NotificationHelper.CHANNEL_SYNC })
+            helper.scheduleNoConnectivityAlert(delayMs = 10_000L)
+            helper.cancelNoConnectivityAlert()
+            assertTrue(manager.activeNotifications.none { it.notification.channelId == NotificationHelper.CHANNEL_SYNC })
         } finally {
             scope.cancel()
         }

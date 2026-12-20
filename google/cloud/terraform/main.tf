@@ -83,6 +83,46 @@ resource "google_firestore_database" "default" {
   depends_on = [google_project_service.enabled]
 }
 
+resource "google_firestore_field" "push_routes_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "pushRoutes"
+  field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
+  index_config {}
+  ttl_config {}
+}
+
+resource "google_firestore_field" "push_limits_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "pushLimits"
+  field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
+  index_config {}
+  ttl_config {}
+}
+
+resource "google_firestore_field" "push_route_limits_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "pushRouteLimits"
+  field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
+  index_config {}
+  ttl_config {}
+}
+
+resource "google_firestore_field" "stream_tickets_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "streamTickets"
+  field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup with no single-field indexes on the expiry timestamp.
+  index_config {}
+  ttl_config {}
+}
+
 # -----------------------------------------------------------------------------
 # Cloud Storage Buckets (Replaces CloudKit CKAsset)
 # -----------------------------------------------------------------------------
@@ -161,7 +201,8 @@ resource "google_storage_bucket" "envelopes" {
   lifecycle_rule {
     condition {
       age            = var.orphaned_envelope_retention_days
-      matches_prefix = ["messages/"]
+      matches_prefix = ["groups/"]
+      matches_suffix = [".dat"]
     }
     action {
       type = "Delete"
@@ -213,4 +254,11 @@ resource "google_project_iam_member" "push_trigger_eventarc_receiver" {
   project = var.project_id
   role    = "roles/eventarc.eventReceiver"
   member  = "serviceAccount:${google_service_account.push_trigger.email}"
+}
+
+# The receipt and group-deletion triggers remove legacy ciphertext from the default Firebase bucket.
+resource "google_storage_bucket_iam_member" "push_trigger_legacy_cleanup" {
+  bucket = var.firebase_storage_bucket != "" ? var.firebase_storage_bucket : "${var.project_id}.firebasestorage.app"
+  role   = "roles/storage.objectUser"
+  member = "serviceAccount:${google_service_account.push_trigger.email}"
 }

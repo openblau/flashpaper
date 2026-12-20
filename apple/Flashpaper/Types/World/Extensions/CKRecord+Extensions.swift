@@ -28,6 +28,26 @@ nonisolated extension CKRecord {
         recordID.zoneID.ownerName == CKCurrentUserDefaultName
     }
 
+    func hasVerifiedOwnership(currentUserID: CKRecord.ID) -> Bool {
+        Self.matchesGroupOwnership(
+            zoneOwnerName: recordID.zoneID.ownerName,
+            creatorRecordName: creatorUserRecordID?.recordName,
+            referenceRecordName: (self[GroupKey.creator] as? CKRecord.Reference)?.recordID.recordName,
+            currentUserID: currentUserID
+        )
+    }
+
+    static func matchesGroupOwnership(zoneOwnerName: String, creatorRecordName: String?,
+                                      referenceRecordName: String?, currentUserID: CKRecord.ID) -> Bool {
+        let zoneMatches = zoneOwnerName == currentUserID.recordName || zoneOwnerName == CKCurrentUserDefaultName
+        let referenceMatches = referenceRecordName == currentUserID.recordName
+        return zoneMatches && referenceMatches && matchesCreatorRecordName(
+            creatorRecordName,
+            expectedUserID: currentUserID,
+            currentUserID: currentUserID
+        )
+    }
+
     static func archive(record: CKRecord) throws -> Data {
         try NSKeyedArchiver.archivedData(withRootObject: record, requiringSecureCoding: true)
     }

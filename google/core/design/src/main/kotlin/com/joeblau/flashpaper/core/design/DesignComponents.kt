@@ -26,7 +26,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -63,9 +65,9 @@ private val DefaultGlassBorderDark = BorderStroke(0.75.dp, FlashpaperColors.Glas
 private val DefaultGlassBorderLight = BorderStroke(0.75.dp, FlashpaperColors.GlassStrokeLight)
 private val DefaultGlassPillShape = RoundedCornerShape(22.dp)
 
-private val TouchOuterFillColor = Color.White.copy(alpha = 0.25f)
-private val TouchOuterStrokeColor = Color.White.copy(alpha = 0.9f)
-private val TouchInnerFillColor = FlashpaperColors.EmberOrange.copy(alpha = 0.85f)
+internal val TouchOuterFillColor = Color.White.copy(alpha = 0.25f)
+internal val TouchOuterStrokeColor = Color.White.copy(alpha = 0.9f)
+internal val TouchInnerFillColor = FlashpaperColors.EmberOrange.copy(alpha = 0.85f)
 
 private fun isSystemReduceMotionEnabled(context: Context): Boolean = runCatching {
     Settings.Global.getFloat(
@@ -226,7 +228,7 @@ fun GlassPillSurface(
  * Fixed-capacity primitive ring/array buffer for up to 10 simultaneous multi-touch pointers.
  * Avoids `SnapshotStateMap` boxing and per-event allocations during 120Hz touch moves.
  */
-private class TouchPointerBuffer {
+internal class TouchPointerBuffer {
     val ids = LongArray(MAX_POINTERS)
     val xs = FloatArray(MAX_POINTERS)
     val ys = FloatArray(MAX_POINTERS)
@@ -278,9 +280,9 @@ private class TouchPointerBuffer {
  * Mirrors apple/Flashpaper/Types/World/SensorVisuzlier/SensorVisualizerWindow.swift
  * and SensorVisualizerWindow+Touch.swift using non-consuming Initial pass pointer observation.
  *
- * Short-circuits directly to [content] with zero state allocations when disabled; when enabled,
- * draws active pointers inside `Modifier.drawWithCache` backed by primitive arrays + cached
- * [Stroke] with zero recompositions per touch move.
+ * Keeps [content] in the same composition when toggled. When enabled, draws active pointers inside
+ * `Modifier.drawWithCache` backed by primitive arrays + cached [Stroke] with zero recompositions
+ * per touch move.
  */
 @Composable
 fun TouchVisualizerOverlay(
@@ -288,79 +290,87 @@ fun TouchVisualizerOverlay(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
-    if (!enabled) {
-        content()
-        return
-    }
-
     val pointerBuffer = remember { TouchPointerBuffer() }
     val pointerVersion = remember { mutableIntStateOf(0) }
+    // Dialogs and bottom sheets are separate windows the pointer modifier below cannot see.
+    VisualizeDialogWindowTouches(enabled)
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .pointerInput(pointerBuffer) {
-                try {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                            var mutated = false
-                            for (change in event.changes) {
-                                if (change.pressed) {
-                                    pointerBuffer.upsert(
-                                        change.id.value,
-                                        change.position.x,
-                                        change.position.y,
-                                    )
-                                    mutated = true
-                                } else {
-                                    pointerBuffer.remove(change.id.value)
-                                    mutated = true
-                                }
-                            }
-                            if (mutated) {
-                                pointerVersion.intValue = pointerVersion.intValue + 1
-                            }
-                        }
-                    }
-                } finally {
-                    pointerBuffer.clear()
-                    pointerVersion.intValue = pointerVersion.intValue + 1
-                }
-            }
-            .drawWithCache {
-                val outerRadius = 26.dp.toPx()
-                val innerRadius = 11.dp.toPx()
-                val outerStroke = Stroke(width = 2.5.dp.toPx())
-                onDrawWithContent {
-                    drawContent()
-                    // Read version strictly in Draw phase so touch moves never trigger recomposition.
-                    val version = pointerVersion.intValue
-                    if (version >= 0) {
-                        val n = pointerBuffer.count
-                        for (i in 0 until n) {
-                            val center = Offset(pointerBuffer.xs[i], pointerBuffer.ys[i])
-                            drawCircle(
-                                color = TouchOuterFillColor,
-                                radius = outerRadius,
-                                center = center,
-                            )
-                            drawCircle(
-                                color = TouchOuterStrokeColor,
-                                radius = outerRadius,
-                                center = center,
-                                style = outerStroke,
-                            )
-                            drawCircle(
-                                color = TouchInnerFillColor,
-                                radius = innerRadius,
-                                center = center,
-                            )
-                        }
-                    }
-                }
-            },
-    ) {
-        content()
+    Box(modifier = modifier.fillMaxSize().touchRings(enabled, pointerBuffer, pointerVersion)) {
+        // Popups (DropdownMenu) have no Window to hook, so their content opts in through this local.
+        CompositionLocalProvider(LocalTouchVisualizerEnabled provides enabled) {
+            content()
+        }
     }
 }
+
+/**
+ * Records pressed pointers on the non-consuming Initial pass and draws Apple's touch rings over the
+ * content. Shared by [TouchVisualizerOverlay] and [visualizePopupTouches].
+ */
+internal fun Modifier.touchRings(
+    enabled: Boolean,
+    pointerBuffer: TouchPointerBuffer,
+    pointerVersion: MutableIntState,
+): Modifier = this
+    .pointerInput(enabled) {
+        if (!enabled) return@pointerInput
+        try {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                    var mutated = false
+                    for (change in event.changes) {
+                        if (change.pressed) {
+                            pointerBuffer.upsert(
+                                change.id.value,
+                                change.position.x,
+                                change.position.y,
+                            )
+                            mutated = true
+                        } else {
+                            pointerBuffer.remove(change.id.value)
+                            mutated = true
+                        }
+                    }
+                    if (mutated) {
+                        pointerVersion.intValue = pointerVersion.intValue + 1
+                    }
+                }
+            }
+        } finally {
+            pointerBuffer.clear()
+            pointerVersion.intValue = pointerVersion.intValue + 1
+        }
+    }
+    .drawWithCache {
+        val outerRadius = 26.dp.toPx()
+        val innerRadius = 11.dp.toPx()
+        val outerStroke = Stroke(width = 2.5.dp.toPx())
+        onDrawWithContent {
+            drawContent()
+            // Read version strictly in Draw phase so touch moves never trigger recomposition.
+            val version = pointerVersion.intValue
+            if (enabled && version >= 0) {
+                val n = pointerBuffer.count
+                for (i in 0 until n) {
+                    val center = Offset(pointerBuffer.xs[i], pointerBuffer.ys[i])
+                    drawCircle(
+                        color = TouchOuterFillColor,
+                        radius = outerRadius,
+                        center = center,
+                    )
+                    drawCircle(
+                        color = TouchOuterStrokeColor,
+                        radius = outerRadius,
+                        center = center,
+                        style = outerStroke,
+                    )
+                    drawCircle(
+                        color = TouchInnerFillColor,
+                        radius = innerRadius,
+                        center = center,
+                    )
+                }
+            }
+        }
+    }

@@ -32,7 +32,10 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.joeblau.flashpaper.core.camera.FlashCameraController
 import com.joeblau.flashpaper.core.cloud.AutoFlushPolicy as CloudAutoFlushPolicy
+import com.joeblau.flashpaper.core.cloud.CloudMessageRepository
+import com.joeblau.flashpaper.core.cloud.DriveAccess
 import com.joeblau.flashpaper.core.cloud.MediaStoragePaths
+import com.joeblau.flashpaper.core.cloud.MessageFlushWindow as CloudMessageFlushWindow
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.FlashGroup
@@ -62,6 +65,7 @@ import com.joeblau.flashpaper.feature.menu.AppPreferencesSensorGlobalSharingStor
 import com.joeblau.flashpaper.feature.menu.AutoFlushPolicy as MenuAutoFlushPolicy
 import com.joeblau.flashpaper.feature.menu.MenuController
 import com.joeblau.flashpaper.feature.menu.MenuScreen
+import com.joeblau.flashpaper.feature.menu.MessageFlushWindow as MenuMessageFlushWindow
 import com.joeblau.flashpaper.feature.menu.MusicSettingsController
 import com.joeblau.flashpaper.feature.menu.MusicSettingsScreen
 import com.joeblau.flashpaper.feature.menu.ResetKeysController
@@ -125,13 +129,15 @@ fun FlashpaperAppRoot(
     modifier: Modifier = Modifier,
     openInboxRequestCount: Int = 0,
     phoneLink: String? = null,
-    onDismissPhoneLink: () -> Unit = {},
+    onDismissPhoneLink: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val authState by container.cloud.authRepository.authState.collectAsStateWithLifecycle()
     val onboardingCompleted by container.cloud.preferencesRepository.onboardingCompleted
+        .collectAsStateWithLifecycle()
+    val preferencesHydrated by container.cloud.preferencesRepository.isHydrated
         .collectAsStateWithLifecycle()
 
     var hasSeenOnboarding by rememberSaveable { mutableStateOf(false) }
@@ -160,14 +166,17 @@ fun FlashpaperAppRoot(
     var driveAttempt by remember(signedInUid) { mutableStateOf(0) }
     var checkingDrive by remember(signedInUid, driveAttempt) { mutableStateOf(signedInUid != null) }
     val bootstrap by container.bootstrapCoordinator.state.collectAsStateWithLifecycle()
-    var pendingDriveUid by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDriveUid by rememberSaveable(signedInUid) { mutableStateOf<String?>(null) }
     val driveConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val uid = pendingDriveUid
         pendingDriveUid = null
-        if (uid != null && uid == auth.currentUidOrNull()) {
-            driveReady = result.resultCode == android.app.Activity.RESULT_OK &&
-                runCatching { auth.driveAccess.finishConsent(uid, result.data) }.isSuccess
-            driveError = !driveReady
+        DriveAccess.consentResult(
+            initiatingUid = uid,
+            currentUid = auth.currentUidOrNull(),
+            approved = result.resultCode == android.app.Activity.RESULT_OK,
+        ) { initiating -> auth.driveAccess.finishConsent(initiating, result.data) }?.let { ready ->
+            driveReady = ready
+            driveError = !ready
         }
     }
 
@@ -234,11 +243,15 @@ fun FlashpaperAppRoot(
             }
         }
 
-    val destination = resolveRootDestination(
-        authState = authState,
-        onboardingCompleted = onboardingCompleted,
-        hasSeenOnboarding = hasSeenOnboarding,
-    )
+    val destination = if (!preferencesHydrated) {
+        RootDestination.LOADING
+    } else {
+        resolveRootDestination(
+            authState = authState,
+            onboardingCompleted = onboardingCompleted,
+            hasSeenOnboarding = hasSeenOnboarding,
+        )
+    }
 
     when (destination) {
         RootDestination.LOADING -> {
@@ -257,6 +270,18 @@ fun FlashpaperAppRoot(
                 haptics = container.haptics,
                 onOnboardingComplete = { hasSeenOnboarding = true },
                 modifier = modifier,
+                suggestedProfileName = container.cloud.authRepository::suggestedProfileName,
+                onProfileSetupSkipped = { user ->
+                    persistOnboardingProfileSkip(container.cloud.authRepository, user)
+                },
+                onSensorPermissionLaunched = { setting, permissions ->
+                    SensorPermissionRequestTracker(
+                        context.applicationContext.getSharedPreferences(
+                            SensorPermissionRequestTracker.PREFERENCES_NAME,
+                            Context.MODE_PRIVATE,
+                        ),
+                    ).recordLaunch(setting, permissions)
+                },
                 groupCapturePreferencesStore = container.sensorPreferencesStore,
                 requestGoogleSignIn = requestGoogleSignIn,
                 enableDemoSignInFallback = !openedInvite,
@@ -306,7 +331,12 @@ fun FlashpaperAppRoot(
             val user = signedInState?.user
             if (user != null) {
                 if (phoneLink != null && bootstrap.bootstrappedUid == user.uid) {
-                    PhoneLinkDialog(container, phoneLink, onDismissPhoneLink)
+                    PhoneLinkDialog(
+                        text = phoneLink,
+                        previewPhoneLink = container.cloud.peerPush::previewPhoneLink,
+                        joinPhoneLink = container.cloud.peerPush::joinPhoneLink,
+                        dismiss = { onDismissPhoneLink(phoneLink) },
+                    )
                 }
                 FlashpaperMainNavHost(
                     container = container,
@@ -361,7 +391,16 @@ private fun FlashpaperMainNavHost(
 
     var menuVisible by rememberSaveable(signedInUser.uid) { mutableStateOf(false) }
 
-    var requestedSensorPermissions by remember { mutableStateOf<Set<SensorSetting>>(emptySet()) }
+    val sensorPermissionRequests = remember(appContext) {
+        SensorPermissionRequestTracker(
+            appContext.getSharedPreferences(SensorPermissionRequestTracker.PREFERENCES_NAME, Context.MODE_PRIVATE),
+        )
+    }
+    var requestedSensorPermissions by rememberSaveable(signedInUser.uid) {
+        mutableStateOf(
+            SensorSetting.entries.filter(sensorPermissionRequests::hasRequested).map { it.name },
+        )
+    }
     var pendingPermissionCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val sensorPermissionLauncher = rememberLauncherForActivityResult(
@@ -373,13 +412,18 @@ private fun FlashpaperMainNavHost(
     }
 
     val requestSensorPermission: (SensorSetting, () -> Unit) -> Unit = { setting, onResult ->
-        requestedSensorPermissions = requestedSensorPermissions + setting
         val permissions = permissionsForSensor(setting)
         if (permissions.isEmpty()) {
             onResult()
         } else {
             pendingPermissionCallback = onResult
-            sensorPermissionLauncher.launch(permissions)
+            try {
+                sensorPermissionRequests.launchAndRecord(setting, permissions, sensorPermissionLauncher::launch)
+                requestedSensorPermissions = (requestedSensorPermissions + setting.name).distinct()
+            } catch (error: Exception) {
+                pendingPermissionCallback = null
+                throw error
+            }
         }
     }
 
@@ -429,13 +473,14 @@ private fun FlashpaperMainNavHost(
                                 context = appContext,
                                 motionSensor = container.motionSensor,
                                 locationSensor = container.locationSensor,
+                                hasRequestedBefore = { it.name in requestedSensorPermissions },
                             ),
                             mediaProcessor = AndroidCaptureMediaProcessor(context = appContext),
                             autoSaver = AndroidCaptureAutoSaver(
                                 context = appContext,
                                 savedTapRepository = savedTapStore,
                             ),
-                            tempDirectory = MediaStoragePaths.outboxDirectory(appContext.filesDir),
+                            tempDirectory = MediaStoragePaths.outboxDirectory(appContext.filesDir, signedInUser.uid),
                         )
                     },
                 )
@@ -462,18 +507,15 @@ private fun FlashpaperMainNavHost(
                     onOpenAppSettings = { openAndroidAppSettings(context) },
                     onConnectSpotify = {
                         scope.launch {
-                            runCatching {
-                                val authorization = container.spotifyClient.beginAuthorization()
-                                val launched = container.spotifyClient.launchAuthorizationInCustomTab(
-                                    context = context,
-                                    authorization = authorization,
-                                )
-                                if (!launched) {
-                                    container.spotifyClient.cancelAuthorization()
-                                }
-                            }.onFailure {
-                                container.spotifyClient.cancelAuthorization()
-                            }
+                            // A rejected begin means another attempt is already in flight: leave it alone.
+                            val authorization = runCatching {
+                                container.spotifyClient.beginAuthorization()
+                            }.getOrNull() ?: return@launch
+                            // Cancels only this attempt when the Custom Tab cannot be launched.
+                            container.spotifyClient.launchAuthorizationInCustomTab(
+                                context = context,
+                                authorization = authorization,
+                            )
                         }
                     },
                     onOpenMusicApp = { provider ->
@@ -533,7 +575,7 @@ private fun FlashpaperMainNavHost(
                 container = container,
                 signedInUser = signedInUser,
                 savedTapStore = savedTapStore,
-                hasRequestedPermission = { it in requestedSensorPermissions },
+                hasRequestedPermission = { it.name in requestedSensorPermissions },
                 requestSensorPermission = requestSensorPermission,
                 onDismiss = { menuVisible = false },
             )
@@ -585,12 +627,18 @@ private fun FlashpaperMenu(
                             initialValue = container.musicCoordinator.state.value.activeProvider,
                         )
                 }
-                val initialAutoFlush = remember(container.cloud.messageRepository) {
-                    container.cloud.messageRepository.autoFlushPolicy.value.toMenuAutoFlushPolicy()
+                val autoFlushPolicyFlow = remember(container.cloud.messageRepository, menuScope) {
+                    container.cloud.messageRepository.autoFlushPolicy
+                        .map { it.toMenuAutoFlushPolicy() }
+                        .stateIn(
+                            scope = menuScope,
+                            started = SharingStarted.Eagerly,
+                            initialValue = container.cloud.messageRepository.autoFlushPolicy.value.toMenuAutoFlushPolicy(),
+                        )
                 }
                 val hostActivity = remember(context) { context.findHostActivity() }
                 val googleWebClientId = remember(context) { resolveGoogleWebClientId(context) }
-                val menuController = remember(container, resolvedMusicProviderFlow, menuScope, hostActivity, googleWebClientId) {
+                val menuController = remember(container, resolvedMusicProviderFlow, autoFlushPolicyFlow, menuScope, hostActivity, googleWebClientId) {
                     MenuController(
                         createInviteLink = container.cloud.peerPush::createPhoneLink,
                         appPreferences = container.cloud.preferencesRepository,
@@ -600,16 +648,16 @@ private fun FlashpaperMenu(
                         authRepository = container.cloud.authRepository,
                         haptics = container.haptics,
                         resolvedMusicProviderFlow = resolvedMusicProviderFlow,
-                        initialAutoFlushPolicy = initialAutoFlush,
+                        initialAutoFlushPolicy = autoFlushPolicyFlow.value,
+                        autoFlushPolicyFlow = autoFlushPolicyFlow,
+                        // MenuController awaits this write, then runs the automatic flush itself.
                         onAutoFlushPolicyChanged = { policy ->
-                            menuScope.launch {
-                                container.cloud.messageRepository.setAutoFlushPolicy(
-                                    policy.toCloudAutoFlushPolicy(),
-                                )
-                                if (policy != MenuAutoFlushPolicy.OFF) {
-                                    container.cloud.messageRepository.autoFlushExpiredMessagesIfEnabled()
-                                }
-                            }
+                            container.cloud.messageRepository.setAutoFlushPolicy(
+                                policy.toCloudAutoFlushPolicy(),
+                            )
+                        },
+                        onManualFlush = { window ->
+                            container.cloud.messageRepository.flushForMenu(window)
                         },
                         onDeleteAccount = {
                             val reauth: (suspend () -> Result<Unit>)? =
@@ -761,6 +809,7 @@ private fun FlashpaperMenu(
                     userRepository = container.cloud.userRepository,
                     groupRepository = container.cloud.groupRepository,
                     haptics = container.haptics,
+                    canonicalPhoneLink = container.cloud.peerPush::canonicalPhoneLink,
                     onNavigateBack = { navController.popBackStack() },
                 )
             }
@@ -817,6 +866,7 @@ private fun FlashpaperMenu(
                             }
                         },
                         weatherAttribution = container.weatherClient.attribution,
+                        scope = sensorScope,
                     ).also { controllerHolder[0] = it }
                 }
 
@@ -974,7 +1024,7 @@ private fun resolveGoogleWebClientId(context: Context): String? {
     return resolved
 }
 
-private fun permissionsForSensor(setting: SensorSetting): Array<String> = when (setting) {
+internal fun permissionsForSensor(setting: SensorSetting): Array<String> = when (setting) {
     SensorSetting.MOTION -> arrayOf(Manifest.permission.ACTIVITY_RECOGNITION)
     SensorSetting.LOCATION,
     SensorSetting.WEATHER,
@@ -983,6 +1033,17 @@ private fun permissionsForSensor(setting: SensorSetting): Array<String> = when (
         Manifest.permission.ACCESS_COARSE_LOCATION,
     )
     SensorSetting.LOCK -> emptyArray()
+}
+
+/** Menu flush: a partial deletion is a failure, never a success toast with only the deleted count. */
+internal suspend fun CloudMessageRepository.flushForMenu(window: MenuMessageFlushWindow): Result<Int> =
+    flushUndownloadedMessagesCompletely(window.toCloudMessageFlushWindow())
+
+private fun MenuMessageFlushWindow.toCloudMessageFlushWindow(): CloudMessageFlushWindow = when (this) {
+    MenuMessageFlushWindow.ONE_WEEK -> CloudMessageFlushWindow.ONE_WEEK
+    MenuMessageFlushWindow.ONE_MONTH -> CloudMessageFlushWindow.ONE_MONTH
+    MenuMessageFlushWindow.ONE_YEAR -> CloudMessageFlushWindow.ONE_YEAR
+    MenuMessageFlushWindow.ALL -> CloudMessageFlushWindow.ALL
 }
 
 private fun CloudAutoFlushPolicy.toMenuAutoFlushPolicy(): MenuAutoFlushPolicy = when (this) {
@@ -1000,10 +1061,14 @@ private fun MenuAutoFlushPolicy.toCloudAutoFlushPolicy(): CloudAutoFlushPolicy =
 }
 
 @Composable
-private fun PhoneLinkDialog(container: FlashpaperAppContainer, text: String, dismiss: () -> Unit) {
-    val push = container.cloud.peerPush
+internal fun PhoneLinkDialog(
+    text: String,
+    previewPhoneLink: (String) -> String?,
+    joinPhoneLink: suspend (String) -> Unit,
+    dismiss: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
-    val title = remember(text) { push.previewPhoneLink(text) }
+    val title = remember(text, previewPhoneLink) { previewPhoneLink(text) }
     var busy by remember(text) { mutableStateOf(false) }
     var result by remember(text) { mutableStateOf<String?>(null) }
     val canJoin = title != null && result == null
@@ -1023,8 +1088,8 @@ private fun PhoneLinkDialog(container: FlashpaperAppContainer, text: String, dis
                     busy = true
                     scope.launch {
                         try {
-                            push.joinPhoneLink(text)
-                            result = "Check My Groups for confirmation from the owner’s phone."
+                            joinPhoneLink(text)
+                            dismiss()
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {

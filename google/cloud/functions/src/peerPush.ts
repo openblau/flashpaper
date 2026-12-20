@@ -1,24 +1,39 @@
 import { onRequest } from "firebase-functions/v2/https";
+import { defineString, expr, projectID } from "firebase-functions/params";
 import { getApps, initializeApp } from "firebase-admin/app";
 import { getAppCheck } from "firebase-admin/app-check";
 import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
 import {
-  digest, parseBody, peerMessage, Rejected, transition,
+  digest, isInvalidTokenCode, parseBody, peerMessage, Rejected, transition,
 } from "./peer.js";
 import type { Route } from "./peer.js";
 
-const allowedAppCheckIds = new Set([
+const environment = defineString("FLASHPAPER_ENVIRONMENT", { default: "prod" });
+// Terraform's least-privilege runtime identity, shared by peerPush and the Firestore triggers.
+export const pushServiceAccount = expr`flashpaper-${environment}-push@${projectID}.iam.gserviceaccount.com`;
+const configuredAppCheckIds = defineString("ALLOWED_APP_CHECK_IDS", { default: "" });
+const defaultAppCheckIds = [
   "1:31889313846:ios:fe0d6ded759890f4270897",
   "1:31889313846:android:bff46ab61c652cf5270897",
-]);
+];
+
+export function isAllowedAppCheckId(appId: string): boolean {
+  try {
+    const configured = configuredAppCheckIds.value();
+    const allowed: unknown = configured ? JSON.parse(configured) : defaultAppCheckIds;
+    return Array.isArray(allowed) && allowed.every(id => typeof id === "string") && allowed.includes(appId);
+  } catch {
+    return false;
+  }
+}
 
 async function authenticate(appCheck: string | undefined, authorization: string | undefined) {
   try {
     if (appCheck && !authorization) {
       const verified = await getAppCheck().verifyToken(appCheck);
-      if (allowedAppCheckIds.has(verified.appId)) return "app:" + digest(appCheck);
+      if (isAllowedAppCheckId(verified.appId)) return "app:" + digest(appCheck);
     } else if (authorization?.startsWith("Bearer ") && !appCheck) {
       const decoded = await getAuth().verifyIdToken(authorization.slice(7));
       if (decoded.firebase.sign_in_provider === "google.com") return "android:" + decoded.uid;
@@ -31,7 +46,7 @@ async function authenticate(appCheck: string | undefined, authorization: string 
 
 export const peerPush = onRequest({
   region: "us-central1", invoker: "public", maxInstances: 4, timeoutSeconds: 20, memory: "256MiB",
-  serviceAccount: "flashpaper-prod-push@flashpaper-app.iam.gserviceaccount.com", cpu: 1, concurrency: 12,
+  serviceAccount: pushServiceAccount, cpu: 1, concurrency: 12,
 }, async (req, res) => {
   res.set("Cache-Control", "no-store");
   try {
@@ -40,17 +55,29 @@ export const peerPush = onRequest({
     if (!getApps().length) initializeApp();
     const db = getFirestore();
     const now = Date.now();
+    const body = parseBody(req.body);
     const caller = await authenticate(req.get("X-Firebase-AppCheck"), req.get("Authorization"));
-    // No message documents or media relays. Per-caller counters are separate from the private token directory.
+    // No message documents or media relays. Caller and stable owner counters are separate from private tokens.
+    // Route management (register/revoke) is charged to the route *and* its owner credential,
+    // so it survives an App Check token refresh but never shares a bucket with senders: anyone who
+    // knows a destination route (every paired peer) cannot exhaust its owner's management calls.
+    // Sends are charged per caller here and per destination by transition()'s route send limit.
     const bucket = db.collection("pushLimits").doc(digest(caller));
+    const ownerBucket = "owner" in body
+      ? db.collection("pushRouteLimits").doc(digest("owner/v1\n" + body.route + "\n" + body.owner))
+      : undefined;
     const minute = Math.floor(now / 60000);
     await db.runTransaction(async tx => {
-      const limit = (await tx.get(bucket)).data();
-      const count = limit?.minute === minute ? limit.count + 1 : 1;
-      if (count > 90) throw new Rejected(429);
-      tx.set(bucket, { minute, count, expiresAt: new Date(now + 3600_000) });
+      const [limit, ownerLimit] = await Promise.all([tx.get(bucket), ownerBucket ? tx.get(ownerBucket) : undefined]);
+      const limitData = limit.data();
+      const ownerLimitData = ownerLimit?.data();
+      const count = limitData?.minute === minute ? limitData.count + 1 : 1;
+      const ownerCount = ownerLimitData?.minute === minute ? ownerLimitData.count + 1 : 1;
+      if (count > 90 || ownerCount > 90) throw new Rejected(429);
+      const expiresAt = new Date(now + 3600_000);
+      tx.set(bucket, { minute, count, expiresAt });
+      if (ownerBucket) tx.set(ownerBucket, { minute, count: ownerCount, expiresAt });
     });
-    const body = parseBody(req.body);
     const ref = db.collection("pushRoutes").doc(digest(body.route));
     if (body.action === "register") {
       // Reject arbitrary strings before allocating a long-lived routing record.
@@ -68,7 +95,7 @@ export const peerPush = onRequest({
       try {
         await getMessaging().send(peerMessage(body, route.token, now));
       } catch (error) {
-        if ((error as { code?: string }).code === "messaging/registration-token-not-registered") {
+        if (isInvalidTokenCode((error as { code?: string }).code)) {
           await db.runTransaction(async tx => {
             const current = (await tx.get(ref)).data();
             if (current?.token === route.token) tx.delete(ref);

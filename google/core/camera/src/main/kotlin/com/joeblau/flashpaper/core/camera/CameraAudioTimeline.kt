@@ -5,6 +5,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
+import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
 import java.io.File
 import java.nio.ByteBuffer
 
@@ -35,6 +36,7 @@ internal fun holdPictureThroughAudio(movie: File, destination: File): File {
         // Ignore normal frame rounding and AAC padding.
         if (endUs - videoFormat.getLong(MediaFormat.KEY_DURATION) < 50_000L) return movie
 
+        val embeddedMetadata = FlashpaperMetadataCodec.readEmbeddedVideoMetadataOrNull(movie)
         destination.parentFile?.mkdirs()
         val output = if (movie == destination) File.createTempFile("held-", ".mp4", movie.parentFile) else destination
         try {
@@ -67,6 +69,9 @@ internal fun holdPictureThroughAudio(movie: File, destination: File): File {
                 muxer.release()
             }
             if (output != destination) check(output.renameTo(destination))
+            if (embeddedMetadata != null) {
+                FlashpaperMetadataCodec.writeVideoMetadata(destination, embeddedMetadata)
+            }
             return destination
         } catch (error: Exception) {
             output.delete()

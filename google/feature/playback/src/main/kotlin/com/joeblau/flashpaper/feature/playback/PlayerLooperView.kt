@@ -88,6 +88,9 @@ data class SeamlessLoopPlan(
         get() = alignedRangeUs != null && alignedRangeUs.isValid && repeatCount > 1
 }
 
+internal fun shouldPlayLoop(isActive: Boolean, isPaused: Boolean, isHostResumed: Boolean): Boolean =
+    isActive && !isPaused && isHostResumed
+
 /**
  * Pure Kotlin timeline alignment math mirroring `MovieTimelineAlignment` and
  * `PlayerLooper.buildSeamlessLoopComposition` from
@@ -164,8 +167,9 @@ object PlaybackTimelineAlignment {
     }
 
     /**
-     * Inspects local MP4/MOV track durations via [MediaExtractor] to align video and audio
-     * spans without decoding media frames. Returns `null` gracefully if inspection fails.
+     * Inspects local MP4/MOV track offsets and durations via [MediaExtractor], plus the container
+     * duration via [MediaMetadataRetriever], without decoding media frames. Returns `null` gracefully
+     * if inspection fails.
      */
     fun inspectTrackTimings(file: File): VideoTrackTimings? {
         if (!file.exists() || !file.isFile || file.length() <= 0L) return null
@@ -174,7 +178,7 @@ object PlaybackTimelineAlignment {
             extractor.setDataSource(file.absolutePath)
             var videoRange: PlaybackTimeRangeUs? = null
             var audioRange: PlaybackTimeRangeUs? = null
-            var maxDurationUs = 0L
+            var maxTrackEndUs = 0L
 
             for (trackIndex in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(trackIndex)
@@ -185,11 +189,13 @@ object PlaybackTimelineAlignment {
                     0L
                 }
                 if (durationUs <= 0L) continue
-                maxDurationUs = max(maxDurationUs, durationUs)
+                val startUs = readTrackStartUs(file, trackIndex)
+                val trackEndUs = runCatching { Math.addExact(startUs, durationUs) }.getOrDefault(Long.MAX_VALUE)
+                maxTrackEndUs = max(maxTrackEndUs, trackEndUs)
                 if (mime.startsWith("video/") && videoRange == null) {
-                    videoRange = PlaybackTimeRangeUs(startUs = 0L, durationUs = durationUs)
+                    videoRange = PlaybackTimeRangeUs(startUs = startUs, durationUs = durationUs)
                 } else if (mime.startsWith("audio/") && audioRange == null) {
-                    audioRange = PlaybackTimeRangeUs(startUs = 0L, durationUs = durationUs)
+                    audioRange = PlaybackTimeRangeUs(startUs = startUs, durationUs = durationUs)
                 }
             }
 
@@ -197,12 +203,40 @@ object PlaybackTimelineAlignment {
             VideoTrackTimings(
                 videoRange = vRange,
                 audioRange = audioRange,
-                containerDurationUs = maxDurationUs,
+                containerDurationUs = readContainerDurationUs(file) ?: maxTrackEndUs,
             )
         } catch (_: Throwable) {
             null
         } finally {
             runCatching { extractor.release() }
+        }
+    }
+
+    private fun readTrackStartUs(file: File, trackIndex: Int): Long {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            extractor.selectTrack(trackIndex)
+            extractor.sampleTime.coerceAtLeast(0L)
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun readContainerDurationUs(file: File): Long? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+                ?.let { durationMs -> Math.multiplyExact(durationMs, 1_000L) }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 
@@ -286,12 +320,51 @@ fun PlayerLooperView(
     sharedExoPlayer: ExoPlayer? = null,
     onFirstFrameRendered: () -> Unit = {},
 ) {
+    PlayerLooperView(
+        filePath = filePath,
+        isActive = isActive,
+        isPaused = isPaused,
+        modifier = modifier,
+        sharedExoPlayer = sharedExoPlayer,
+        onFirstFrameRendered = onFirstFrameRendered,
+        createLocalPlayer = ::createFlashpaperExoPlayer,
+    )
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+internal fun PlayerLooperView(
+    filePath: String,
+    isActive: Boolean,
+    isPaused: Boolean,
+    modifier: Modifier = Modifier,
+    sharedExoPlayer: ExoPlayer? = null,
+    onFirstFrameRendered: () -> Unit = {},
+    createLocalPlayer: (Context) -> ExoPlayer,
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestOnFirstFrame by rememberUpdatedState(onFirstFrameRendered)
     val latestIsActive by rememberUpdatedState(isActive)
     val latestIsPaused by rememberUpdatedState(isPaused)
+    var isHostResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    val latestIsHostResumed by rememberUpdatedState(isHostResumed)
     val videoFile = remember(filePath) { File(filePath) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            isHostResumed = when (event) {
+                Lifecycle.Event.ON_RESUME -> true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_DESTROY -> false
+                else -> lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        isHostResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var fileExists by remember(filePath) { mutableStateOf<Boolean?>(null) }
     var posterBitmap by remember(filePath) { mutableStateOf<Bitmap?>(null) }
@@ -340,7 +413,20 @@ fun PlayerLooperView(
         if (sharedExoPlayer != null || !isActive || fileExists != true) {
             null
         } else {
-            createFlashpaperExoPlayer(context)
+            createLocalPlayer(context)
+        }
+    }
+    // A local player lives exactly as long as the remember above: release it when that slot is
+    // replaced or leaves composition, never on unrelated effect restarts (e.g. a new lifecycle owner).
+    DisposableEffect(localExoPlayer) {
+        val owned = localExoPlayer
+        onDispose {
+            if (owned != null) {
+                owned.playWhenReady = false
+                owned.stop()
+                owned.clearMediaItems()
+                owned.release()
+            }
         }
     }
     val exoPlayer: ExoPlayer? = if (isActive && fileExists == true) {
@@ -358,18 +444,19 @@ fun PlayerLooperView(
         player.repeatMode = repeatMode
         player.setMediaItems(items, /* resetPosition = */ true)
         player.prepare()
-        player.playWhenReady = latestIsActive && !latestIsPaused
+        player.playWhenReady = shouldPlayLoop(latestIsActive, latestIsPaused, latestIsHostResumed)
     }
 
     // Instant play/pause synchronization.
-    LaunchedEffect(exoPlayer, isActive, isPaused) {
+    LaunchedEffect(exoPlayer, isActive, isPaused, isHostResumed) {
         val player = exoPlayer ?: return@LaunchedEffect
-        player.playWhenReady = isActive && !isPaused
+        player.playWhenReady = shouldPlayLoop(isActive, isPaused, isHostResumed)
     }
 
-    // Observe first rendered video frame and app lifecycle pause/resume, and deterministically
-    // clean up codecs (releasing only locally-owned players; preserving session-scoped players).
-    DisposableEffect(exoPlayer, filePath, ownsPlayer, lifecycleOwner) {
+    // Observe the first rendered video frame. Owned players are released by the
+    // DisposableEffect(localExoPlayer) above; a session-scoped player is only stopped here, and
+    // only while it still holds this card's file.
+    DisposableEffect(exoPlayer, filePath, ownsPlayer) {
         val player = exoPlayer
         if (player == null) {
             onDispose { }
@@ -384,29 +471,37 @@ fun PlayerLooperView(
             }
             player.addListener(playerListener)
 
+            onDispose {
+                player.removeListener(playerListener)
+                if (!ownsPlayer && player.currentMediaItem?.localConfiguration?.uri == expectedUri) {
+                    player.playWhenReady = false
+                    player.stop()
+                    player.clearMediaItems()
+                }
+            }
+        }
+    }
+
+    // Pause immediately on host pause (frames may stop before recomposition runs). Re-keying on a
+    // new lifecycle owner only moves this observer; it never stops or releases the player.
+    DisposableEffect(exoPlayer, lifecycleOwner) {
+        val player = exoPlayer
+        if (player == null) {
+            onDispose { }
+        } else {
             val lifecycleObserver = LifecycleEventObserver { _, event ->
                 when (event) {
                     Lifecycle.Event.ON_PAUSE -> player.playWhenReady = false
-                    Lifecycle.Event.ON_RESUME -> player.playWhenReady = latestIsActive && !latestIsPaused
+                    Lifecycle.Event.ON_RESUME -> player.playWhenReady = shouldPlayLoop(
+                        latestIsActive,
+                        latestIsPaused,
+                        isHostResumed = true,
+                    )
                     else -> Unit
                 }
             }
             lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
-
-            onDispose {
-                lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
-                player.removeListener(playerListener)
-                if (ownsPlayer) {
-                    player.playWhenReady = false
-                    player.stop()
-                    player.clearMediaItems()
-                    player.release()
-                } else if (player.currentMediaItem?.localConfiguration?.uri == expectedUri) {
-                    player.playWhenReady = false
-                    player.stop()
-                    player.clearMediaItems()
-                }
-            }
+            onDispose { lifecycleOwner.lifecycle.removeObserver(lifecycleObserver) }
         }
     }
 

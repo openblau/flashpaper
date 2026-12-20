@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.design.visualizePopupTouches
 import java.io.File
 
 private const val CARD_PORTRAIT_ASPECT_RATIO = 1f / 1.45f
@@ -251,6 +252,7 @@ fun SavedTapCard(
         DropdownMenu(
             expanded = menuExpanded && !isEditing && interactionEnabled,
             onDismissRequest = { menuExpanded = false },
+            modifier = Modifier.visualizePopupTouches(),
         ) {
             DropdownMenuItem(
                 text = {

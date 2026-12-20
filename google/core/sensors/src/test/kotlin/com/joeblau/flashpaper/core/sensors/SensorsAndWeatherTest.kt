@@ -1,6 +1,10 @@
 package com.joeblau.flashpaper.core.sensors
 
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import com.google.android.gms.location.ActivityTransition
 import com.google.android.gms.location.DetectedActivity
 import com.joeblau.flashpaper.core.model.CaptureActivity
@@ -9,7 +13,14 @@ import com.joeblau.flashpaper.core.model.Formatters
 import com.joeblau.flashpaper.core.model.GlobalSensorPauses
 import com.joeblau.flashpaper.core.model.SensorSetting
 import com.joeblau.flashpaper.core.model.WeatherArea
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -17,6 +28,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -24,6 +36,9 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class SensorsAndWeatherTest {
 
@@ -88,6 +103,8 @@ class SensorsAndWeatherTest {
         for (setting in SensorSetting.entries) {
             store.setEnabled("alice", "friends", setting, true)
         }
+        store.setGlobalSharing("alice", SensorSetting.MOTION, enabled = true)
+        store.setGlobalSharing("alice", SensorSetting.LOCATION, enabled = true)
 
         // Before weather consent is granted or migrated, weather sharing is OFF.
         val beforeMigration = store.read("alice")
@@ -108,8 +125,8 @@ class SensorsAndWeatherTest {
         assertTrue(afterMigration.snapshotFor("friends").includeWeather)
 
         // Pause location and motion globally: per-group bits stay set, effective selection turns off.
-        store.setGlobalSharing(SensorSetting.LOCATION, enabled = false)
-        store.setGlobalSharing(SensorSetting.MOTION, enabled = false)
+        store.setGlobalSharing("alice", SensorSetting.LOCATION, enabled = false)
+        store.setGlobalSharing("alice", SensorSetting.MOTION, enabled = false)
 
         val pausedLocationAndMotion = store.read("alice")
         assertTrue(pausedLocationAndMotion.isEnabled("friends", SensorSetting.LOCATION))
@@ -121,7 +138,7 @@ class SensorsAndWeatherTest {
         assertTrue(weatherOnly.keepEdits)
 
         // Pause weather globally: decision stays recorded so legacy migration will NOT re-enable it.
-        store.setGlobalSharing(SensorSetting.WEATHER, enabled = false)
+        store.setGlobalSharing("alice", SensorSetting.WEATHER, enabled = false)
         assertFalse(store.migrateLegacyWeatherConsentIfNeeded("alice", listOf("friends")))
 
         val pausedWeather = store.read("alice")
@@ -130,15 +147,172 @@ class SensorsAndWeatherTest {
         assertFalse(pausedWeather.snapshotFor("friends").includeWeather)
 
         // Unpausing restores all saved per-group choices without re-selecting groups.
-        store.setGlobalSharing(SensorSetting.LOCATION, enabled = true)
-        store.setGlobalSharing(SensorSetting.MOTION, enabled = true)
-        store.setGlobalSharing(SensorSetting.WEATHER, enabled = true)
+        store.setGlobalSharing("alice", SensorSetting.LOCATION, enabled = true)
+        store.setGlobalSharing("alice", SensorSetting.MOTION, enabled = true)
+        store.setGlobalSharing("alice", SensorSetting.WEATHER, enabled = true)
 
         val restored = store.read("alice").snapshotFor("friends")
         assertTrue(restored.includeLocation)
         assertTrue(restored.includeMotion)
         assertTrue(restored.includeWeather)
         assertTrue(restored.keepEdits)
+    }
+
+    @Test
+    fun globalSharingAndConsentRemainSeparateAcrossAccounts() = runTest {
+        val store = createTestStore(newPreferencesFile(), backgroundScope)
+
+        store.setGlobalSharing(SensorSetting.WEATHER, enabled = true, accountUid = "alice")
+        store.setGlobalSharing(SensorSetting.LOCATION, enabled = false, accountUid = "alice")
+
+        val alice = store.readGlobalPauses("alice")
+        val bob = store.readGlobalPauses("bob")
+        assertTrue(alice.hasWeatherConsent)
+        assertTrue(alice.locationPaused)
+        assertFalse(bob.hasWeatherConsent)
+        assertFalse(bob.locationPaused)
+
+        store.setGlobalSharing(SensorSetting.MOTION, enabled = false, accountUid = "bob")
+        assertTrue(store.readGlobalPauses("bob").motionPaused)
+        assertFalse(store.readGlobalPauses("alice").motionPaused)
+        assertTrue(store.read("alice").globalPauses.hasWeatherConsent)
+        assertFalse(store.read("bob").globalPauses.hasWeatherConsent)
+    }
+
+    @Test
+    fun corruptGroupJsonIsRebuiltOnWriteWithoutLosingGlobalPauses() = runTest {
+        val file = newPreferencesFile()
+        val dataStore = PreferenceDataStoreFactory.create(scope = backgroundScope) { file }
+        val store = GroupCapturePreferencesStore(dataStore)
+        dataStore.edit { prefs ->
+            prefs[stringPreferencesKey(GroupCapturePreferencesStore.accountPreferencesKeyName("alice"))] = "{broken"
+        }
+        store.updateGlobalPauses("alice") {
+            it.copy(motionPaused = true, hasMotionConsent = true, hasLocationConsent = true)
+        }
+
+        store.setEnabled("alice", "friends", SensorSetting.LOCATION, true)
+
+        val restored = store.read("alice")
+        assertTrue(restored.isEnabled("friends", SensorSetting.LOCATION))
+        assertEquals(1, restored.groupBitmasks.size)
+        assertTrue(restored.globalPauses.motionPaused)
+        assertTrue(restored.globalPauses.hasMotionConsent)
+        assertTrue(restored.globalPauses.hasLocationConsent)
+    }
+
+    @Test
+    fun renamingGroupsMovesBitmasksKeepsNewIdChoicesAndIsIdempotent() = runTest {
+        // #85 C0123: a remote key rotation renames phone tiles; saved choices follow the new id.
+        val file = newPreferencesFile()
+        val store = GroupCapturePreferencesStore(PreferenceDataStoreFactory.create(scope = backgroundScope) { file })
+        store.setEnabled("alice", "phone.old.crew", SensorSetting.MOTION, true)
+        store.setEnabled("alice", "phone.old.crew", SensorSetting.LOCK, true)
+        store.setEnabled("alice", "phone.old.club", SensorSetting.LOCATION, true)
+        store.setEnabled("alice", "phone.new.club", SensorSetting.WEATHER, true)
+        store.setEnabled("bob", "phone.old.crew", SensorSetting.LOCATION, true)
+        val renames = mapOf("phone.old.crew" to "phone.new.crew", "phone.old.club" to "phone.new.club")
+
+        store.renameGroups("alice", renames)
+        store.renameGroups("alice", renames)
+
+        val alice = store.read("alice")
+        assertEquals(SensorSetting.MOTION.bitMask or SensorSetting.LOCK.bitMask, alice.bitmaskFor("phone.new.crew"))
+        assertEquals("existing new-id choices win", SensorSetting.WEATHER.bitMask, alice.bitmaskFor("phone.new.club"))
+        assertEquals(setOf("phone.new.crew", "phone.new.club"), alice.groupBitmasks.keys)
+        assertEquals(SensorSetting.LOCATION.bitMask, store.read("bob").bitmaskFor("phone.old.crew"))
+    }
+
+    @Test
+    fun accountPausesConsentAndRemovalAreIsolated() = runTest {
+        val store = createTestStore(newPreferencesFile(), backgroundScope)
+        store.setEnabled("alice", "friends", SensorSetting.MOTION, true)
+        store.setEnabled("bob", "friends", SensorSetting.WEATHER, true)
+        store.setGlobalSharing("alice", SensorSetting.MOTION, enabled = true)
+        store.setGlobalSharing("bob", SensorSetting.WEATHER, enabled = true)
+
+        assertTrue(store.read("alice").globalPauses.hasMotionConsent)
+        assertFalse(store.read("alice").globalPauses.hasWeatherConsent)
+        assertTrue(store.read("bob").globalPauses.hasWeatherConsent)
+        assertFalse(store.read("bob").globalPauses.hasMotionConsent)
+
+        store.clearAccount("alice")
+
+        val cleared = store.read("alice")
+        assertTrue(cleared.groupBitmasks.isEmpty())
+        assertEquals(GlobalSensorPauses(), cleared.globalPauses)
+        assertFalse(cleared.hasWeatherDecision)
+        assertTrue(store.read("bob").isEnabled("friends", SensorSetting.WEATHER))
+        assertTrue(store.read("bob").globalPauses.hasWeatherConsent)
+    }
+
+    @Test
+    fun concurrentGlobalPauseUpdatesPreserveAllFields() = runTest {
+        val store = createTestStore(newPreferencesFile(), backgroundScope)
+        coroutineScope {
+            listOf<(GlobalSensorPauses) -> GlobalSensorPauses>(
+                { it.copy(motionPaused = true) },
+                { it.copy(weatherPaused = true) },
+                { it.copy(locationPaused = true) },
+                { it.copy(hasMotionConsent = true) },
+                { it.copy(hasWeatherConsent = true) },
+                { it.copy(hasLocationConsent = true) },
+            ).forEach { transform ->
+                launch(Dispatchers.IO) {
+                    store.updateGlobalPauses("alice", transform)
+                }
+            }
+        }
+
+        assertEquals(
+            GlobalSensorPauses(
+                motionPaused = true,
+                weatherPaused = true,
+                locationPaused = true,
+                hasMotionConsent = true,
+                hasWeatherConsent = true,
+                hasLocationConsent = true,
+            ),
+            store.readGlobalPauses("alice"),
+        )
+    }
+
+    @Test
+    fun productionStoreFactorySharesOneDataStorePerFile() = runTest {
+        val context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = tempFolder.root
+        }
+
+        val first = GroupCapturePreferencesStore.create(context, backgroundScope, fileName = "shared")
+        val second = GroupCapturePreferencesStore.create(context, backgroundScope, fileName = "shared")
+        val different = GroupCapturePreferencesStore.create(context, backgroundScope, fileName = "different")
+
+        assertSame(first, second)
+        assertTrue(first !== different)
+    }
+
+    @Test
+    fun productionStoreRecoversFromCorruptPreferencesFileOnWrites() = runTest {
+        // #101 C0481: an unreadable file must not make writes throw CorruptionException.
+        val filesDir = tempFolder.newFolder("corrupt_${UUID.randomUUID()}")
+        val fileName = "corrupt_${UUID.randomUUID()}"
+        val file = File(filesDir, "datastore/$fileName.preferences_pb")
+        file.parentFile!!.mkdirs()
+        file.writeBytes(byteArrayOf(0x0A, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x7F, 0x01, 0x02))
+        val context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = filesDir
+        }
+        val store = GroupCapturePreferencesStore.create(context, backgroundScope, fileName = fileName)
+
+        store.setEnabled("alice", "friends", SensorSetting.MOTION, true)
+        store.updateGlobalPauses("alice") { it.copy(hasMotionConsent = true, locationPaused = true) }
+
+        val restored = store.read("alice")
+        assertTrue(restored.isEnabled("friends", SensorSetting.MOTION))
+        assertTrue(restored.globalPauses.hasMotionConsent)
+        assertTrue(restored.globalPauses.locationPaused)
     }
 
     // -------------------------------------------------------------------------
@@ -245,6 +419,11 @@ class SensorsAndWeatherTest {
         sensor.updateMonitoring(isForeground = true, isGloballyAllowed = true, hasEnabledTargetGroup = true)
         assertTrue(sensor.isMonitoring.value)
         assertEquals(1, backend.startCount)
+        assertEquals(1, backend.resolveCount)
+
+        sensor.updateMonitoring(isForeground = true, isGloballyAllowed = true, hasEnabledTargetGroup = true)
+        assertEquals(1, backend.startCount)
+        assertEquals(2, backend.resolveCount)
 
         // Uncertain detected activity (< 50) is omitted.
         backend.emitDetected(listOf(DetectedActivity.WALKING to 30))
@@ -264,6 +443,54 @@ class SensorsAndWeatherTest {
         // Late callback after stop() is ignored.
         backend.emitTransition(DetectedActivity.RUNNING, ActivityTransition.ACTIVITY_TRANSITION_ENTER)
         assertNull(sensor.current)
+    }
+
+    @Test
+    fun failedMotionRegistrationStaysInactiveAndIgnoresRegistrationCallbacks() {
+        val backend = FakeMotionBackend(available = true, permitted = true).apply {
+            startResult = false
+            emitDuringStart = true
+        }
+        val sensor = MotionSensor(backend = backend, monotonicClockMs = { 1_000L })
+
+        sensor.monitor(true)
+
+        assertFalse(sensor.isMonitoring.value)
+        assertNull(sensor.current)
+        assertEquals(0, backend.resolveCount)
+    }
+
+    @Test
+    fun lateMotionRegistrationCannotReactivateStoppedSession() {
+        val backend = FakeMotionBackend(available = true, permitted = true).apply {
+            deferRegistration = true
+        }
+        val sensor = MotionSensor(backend = backend, monotonicClockMs = { 1_000L })
+        sensor.monitor(true)
+        assertFalse(sensor.isMonitoring.value)
+
+        sensor.stop()
+        backend.completeRegistration(started = true)
+
+        assertFalse(sensor.isMonitoring.value)
+        assertNull(sensor.current)
+        assertEquals(0, backend.resolveCount)
+    }
+
+    @Test
+    fun detectedActivityReplacesStaleTransitionModes() {
+        val backend = FakeMotionBackend(available = true, permitted = true)
+        val sensor = MotionSensor(backend = backend, monotonicClockMs = { 1_000L })
+        sensor.monitor(true)
+        backend.emitTransition(DetectedActivity.WALKING, ActivityTransition.ACTIVITY_TRANSITION_ENTER)
+        backend.emitTransition(DetectedActivity.STILL, ActivityTransition.ACTIVITY_TRANSITION_ENTER)
+
+        backend.emitDetected(listOf(DetectedActivity.IN_VEHICLE to 95))
+        assertEquals(CaptureActivity.AUTOMOTIVE, sensor.current)
+
+        backend.emitTransition(DetectedActivity.STILL, ActivityTransition.ACTIVITY_TRANSITION_EXIT)
+        backend.emitTransition(DetectedActivity.WALKING, ActivityTransition.ACTIVITY_TRANSITION_EXIT)
+        assertEquals(CaptureActivity.AUTOMOTIVE, sensor.current)
     }
 
     // -------------------------------------------------------------------------
@@ -287,7 +514,7 @@ class SensorsAndWeatherTest {
         assertTrue(sensor.refreshWeatherLocationIfStale(nowMs))
         assertEquals(1, backend.currentLocationRequests)
         assertEquals("San Francisco, CA", sensor.lastKnownPlaceName.value)
-        assertEquals(WeatherArea(37.8, -122.4), sensor.resolveWeatherArea(nowMs))
+        assertEquals(WeatherArea(37.75, -122.38229093464511), sensor.resolveWeatherArea(nowMs))
 
         // At 4m 59.999s (299_999 ms < 300s), fix is NOT stale -> skip refresh.
         nowMs += Constants.WEATHER_LOCATION_REFRESH_MS - 1L
@@ -304,7 +531,7 @@ class SensorsAndWeatherTest {
         // Exact 15-minute expiry boundary (900_000 ms accepted; 900_001 ms rejected).
         val fixTime = sensor.lastKnownLocation.value!!.timestampEpochMs
         assertEquals(
-            WeatherArea(37.8, -122.4),
+            WeatherArea(37.75, -122.38229093464511),
             sensor.resolveWeatherArea(fixTime + Constants.WEATHER_LOCATION_MAX_AGE_MS),
         )
         assertNull(sensor.resolveWeatherArea(fixTime + Constants.WEATHER_LOCATION_MAX_AGE_MS + 1L))
@@ -318,9 +545,9 @@ class SensorsAndWeatherTest {
 
     @Test
     fun weatherAreaCoarseRoundingAndAppleV1GridCellMatchExactBounds() {
-        // Coarse 0.1-degree WeatherArea rounding.
+        // Apple latitude-compensated cell centers, not independent 0.1-degree rounding.
         val area = WeatherArea.fromCoordinates(37.7749, -122.4194)
-        assertEquals(WeatherArea(37.8, -122.4), area)
+        assertEquals(WeatherArea(37.75, -122.38229093464511), area)
         assertNull(WeatherArea.fromCoordinates(91.0, 0.0))
         assertNull(WeatherArea.fromCoordinates(Double.NaN, -122.0))
 
@@ -370,6 +597,229 @@ class SensorsAndWeatherTest {
                 horizontalAccuracyMeters = -1f,
             ),
         )
+    }
+
+    @Test
+    fun olderLocationReadCannotReplaceNewerFixOrItsPlaceName() = runTest {
+        val nowMs = 1_700_000_000_000L
+        val older = LocationFix(37.0, -122.0, horizontalAccuracyMeters = 10f, timestampEpochMs = nowMs - 1_000L)
+        val newer = LocationFix(40.0, -74.0, horizontalAccuracyMeters = 10f, timestampEpochMs = nowMs)
+        val fixes = ArrayDeque(listOf(older, newer))
+        val backend = FakeLocationBackend(permitted = true, currentFixProvider = { fixes.removeFirst() })
+        val firstGeocodeStarted = CompletableDeferred<Unit>()
+        val releaseFirstGeocode = CompletableDeferred<Unit>()
+        val geocoder = FakeLocationGeocoder { latitude, _ ->
+            if (latitude == older.latitude) {
+                firstGeocodeStarted.complete(Unit)
+                releaseFirstGeocode.await()
+                "Old City"
+            } else {
+                "New City"
+            }
+        }
+        val sensor = LocationSensor(backend, geocoder, clockMs = { nowMs })
+
+        val firstRead = async { sensor.refreshCurrentLocation() }
+        firstGeocodeStarted.await()
+        val secondRead = async { sensor.refreshCurrentLocation() }
+        assertEquals(newer, secondRead.await())
+        releaseFirstGeocode.complete(Unit)
+        assertNull(firstRead.await())
+
+        val current = sensor.currentLocation()
+        assertEquals(newer, current?.fix)
+        assertEquals("New City", current?.placeName)
+
+        sensor.seedLocation(older, placeName = "Paired City")
+        sensor.seedLocation(newer)
+        assertEquals(newer, sensor.currentLocation()?.fix)
+        assertNull(sensor.currentLocation()?.placeName)
+    }
+
+    @Test
+    fun reusedPlaceNameKeepsItsGeocodedAnchorSoSmallStepsCannotDrift() = runTest {
+        // #101 C0474: each step is under 50 m from the last, but the run moves well past 50 m.
+        val nowMs = 1_700_000_000_000L
+        val stepDegrees = 30.0 / 111_320.0
+        val origin = LocationFix(37.0, -122.0, horizontalAccuracyMeters = 5f, timestampEpochMs = nowMs)
+        val steps = (1..3).map { i ->
+            origin.copy(latitude = origin.latitude + i * stepDegrees, timestampEpochMs = nowMs + i)
+        }
+        val fixes = ArrayDeque(steps)
+        val backend = FakeLocationBackend(permitted = true, currentFixProvider = { fixes.removeFirst() })
+        var geocodes = 0
+        val geocoder = FakeLocationGeocoder { _, _ ->
+            geocodes++
+            "Moved City"
+        }
+        val sensor = LocationSensor(backend, geocoder, clockMs = { nowMs })
+        sensor.seedLocation(origin, placeName = "Origin City")
+
+        // ~30 m from the anchor: reuse the name.
+        assertEquals(steps[0], sensor.refreshCurrentLocation())
+        assertEquals("Origin City", sensor.currentLocation()?.placeName)
+        assertEquals(0, geocodes)
+
+        // ~60 m from the anchor (only ~30 m from the previous fix): must geocode again.
+        assertEquals(steps[1], sensor.refreshCurrentLocation())
+        assertEquals(1, geocodes)
+        assertEquals(LocationReading(steps[1], "Moved City"), sensor.currentLocation())
+
+        // The new anchor is steps[1], so the next ~30 m step reuses its name.
+        assertEquals(steps[2], sensor.refreshCurrentLocation())
+        assertEquals(1, geocodes)
+        assertEquals(LocationReading(steps[2], "Moved City"), sensor.currentLocation())
+    }
+
+    @Test
+    fun reusedPlaceNameIsRecheckedAgainstAnchorCommittedConcurrently() = runBlocking {
+        // #101 C0474: a geocoded fix far away commits between a near fix's checks and its commit.
+        val nowMs = 1_700_000_000_000L
+        val origin = LocationFix(37.0, -122.0, horizontalAccuracyMeters = 5f, timestampEpochMs = nowMs)
+        val far = origin.copy(latitude = 37.01, timestampEpochMs = nowMs + 1)
+        val near = origin.copy(latitude = 37.0 + 10.0 / 111_320.0, timestampEpochMs = nowMs + 2)
+        val farGeocodeStarted = CompletableDeferred<Unit>()
+        val releaseFarGeocode = CompletableDeferred<Unit>()
+        val farCommitted = CountDownLatch(1)
+        val nearThreadName = "near-location-read"
+        var nearChecks = 0
+        val backend = object : LocationBackend {
+            override fun hasLocationPermission(): Boolean {
+                if (Thread.currentThread().name.startsWith(nearThreadName)) {
+                    nearChecks++
+                    // Checks 1-2 run before the near fix's decision; any later check sits between
+                    // its decision and its commit, which is where the far fix lands.
+                    if (nearChecks == 3) {
+                        releaseFarGeocode.complete(Unit)
+                        farCommitted.await(5, TimeUnit.SECONDS)
+                    }
+                }
+                return true
+            }
+
+            override fun hasFineLocationPermission(): Boolean = true
+            override suspend fun getCurrentLocation(highAccuracy: Boolean): LocationFix =
+                if (Thread.currentThread().name.startsWith(nearThreadName)) near else far
+
+            override suspend fun getLastKnownLocation(): LocationFix? = null
+        }
+        val geocoder = FakeLocationGeocoder { latitude, _ ->
+            when (latitude) {
+                far.latitude -> {
+                    farGeocodeStarted.complete(Unit)
+                    releaseFarGeocode.await()
+                    "Far City"
+                }
+                else -> "Near City"
+            }
+        }
+        val sensor = LocationSensor(backend, geocoder, clockMs = { nowMs })
+        sensor.seedLocation(origin, placeName = "Origin City")
+        val nearDispatcher = Executors.newSingleThreadExecutor { r -> Thread(r, nearThreadName) }
+            .asCoroutineDispatcher()
+        try {
+            val farRead = async(Dispatchers.Default) {
+                sensor.refreshCurrentLocation().also {
+                    if (sensor.currentLocation()?.fix == far) farCommitted.countDown()
+                }
+            }
+            farGeocodeStarted.await()
+            val nearRead = async(nearDispatcher) { sensor.refreshCurrentLocation() }
+            nearRead.await()
+            releaseFarGeocode.complete(Unit)
+            farRead.await()
+
+            val reading = sensor.currentLocation()!!
+            val pairedNames = when (reading.fix) {
+                far -> setOf("Far City")
+                // Near the origin anchor, or geocoded on its own: never the far fix's name.
+                near -> setOf("Origin City", "Near City")
+                else -> error("unexpected fix ${reading.fix}")
+            }
+            assertTrue("${reading.placeName} is not paired with ${reading.fix}", reading.placeName in pairedNames)
+        } finally {
+            nearDispatcher.close()
+        }
+    }
+
+    @Test
+    fun locationAgeUsesMonotonicClockWhenWallClockIsSkewed() = runTest {
+        // #101 C0477: the wall clock is 20 minutes ahead of the provider's fix time.
+        val fixEpochMs = 1_700_000_000_000L
+        var wallClockMs = fixEpochMs + 20 * 60_000L
+        var elapsedNanos = 50_000_000_000L
+        val fix = LocationFix(
+            latitude = 37.7749,
+            longitude = -122.4194,
+            horizontalAccuracyMeters = 12f,
+            timestampEpochMs = fixEpochMs,
+            elapsedRealtimeNanos = elapsedNanos,
+        )
+        val backend = FakeLocationBackend(permitted = true, currentFixProvider = { fix })
+        val sensor = LocationSensor(
+            backend = backend,
+            geocoder = FakeLocationGeocoder { _, _ -> "San Francisco, CA" },
+            clockMs = { wallClockMs },
+            elapsedRealtimeNanos = { elapsedNanos },
+        )
+        sensor.seedLocation(fix)
+
+        // Just captured on the monotonic clock: fresh and usable despite the wall-clock skew.
+        assertFalse(sensor.isWeatherLocationStale())
+        assertFalse(sensor.refreshWeatherLocationIfStale())
+        assertEquals(0, backend.currentLocationRequests)
+        assertEquals(WeatherArea(37.75, -122.38229093464511), sensor.resolveWeatherArea())
+        assertNotNull(sensor.resolveWeatherGridCell())
+
+        // Wall clock jumps back to match the fix, but 16 real minutes pass: stale and expired.
+        wallClockMs = fixEpochMs
+        elapsedNanos += 16 * 60_000L * 1_000_000L
+        assertTrue(sensor.isWeatherLocationStale())
+        assertNull(sensor.resolveWeatherArea())
+        assertNull(sensor.resolveWeatherGridCell())
+
+        // Exact boundaries: 5 minutes is stale, 15 minutes is the last accepted expiry instant.
+        elapsedNanos = fix.elapsedRealtimeNanos!! + Constants.WEATHER_LOCATION_REFRESH_MS * 1_000_000L - 1_000_000L
+        assertFalse(sensor.isWeatherLocationStale())
+        elapsedNanos += 1_000_000L
+        assertTrue(sensor.isWeatherLocationStale())
+        elapsedNanos = fix.elapsedRealtimeNanos!! + Constants.WEATHER_LOCATION_MAX_AGE_MS * 1_000_000L
+        assertNotNull(sensor.resolveWeatherArea())
+        elapsedNanos += 1_000_000L
+        assertNull(sensor.resolveWeatherArea())
+    }
+
+    @Test
+    fun permissionLossClearsCacheAndInvalidatesInflightGeocoding() = runTest {
+        val nowMs = 1_700_000_000_000L
+        val initial = LocationFix(37.0, -122.0, horizontalAccuracyMeters = 10f, timestampEpochMs = nowMs)
+        val next = initial.copy(latitude = 40.0, timestampEpochMs = nowMs + 1_000L)
+        val backend = FakeLocationBackend(permitted = true, currentFixProvider = { next })
+        val geocodeStarted = CompletableDeferred<Unit>()
+        val releaseGeocode = CompletableDeferred<Unit>()
+        val geocoder = FakeLocationGeocoder { _, _ ->
+            geocodeStarted.complete(Unit)
+            releaseGeocode.await()
+            "Delayed City"
+        }
+        val sensor = LocationSensor(backend, geocoder, clockMs = { nowMs })
+        sensor.seedLocation(initial, placeName = "Initial City")
+
+        backend.permitted = false
+        assertFalse(sensor.onPermissionStateChanged())
+        assertNull(sensor.lastKnownLocation.value)
+        assertNull(sensor.lastKnownPlaceName.value)
+
+        backend.permitted = true
+        val read = async { sensor.refreshCurrentLocation() }
+        geocodeStarted.await()
+        backend.permitted = false
+        sensor.onPermissionStateChanged()
+        releaseGeocode.complete(Unit)
+
+        assertNull(read.await())
+        assertNull(sensor.currentLocation())
+        assertNull(sensor.lastKnownPlaceName.value)
     }
 
     // -------------------------------------------------------------------------
@@ -445,8 +895,8 @@ class SensorsAndWeatherTest {
             val recorded = server.takeRequest()
             val url = recorded.requestUrl!!
             assertEquals("/v1/history/hours:lookup", url.encodedPath)
-            assertEquals("37.8", url.queryParameter("location.latitude"))
-            assertEquals("-122.4", url.queryParameter("location.longitude"))
+            assertEquals("37.75", url.queryParameter("location.latitude"))
+            assertEquals("-122.3823", url.queryParameter("location.longitude"))
             assertEquals("METRIC", url.queryParameter("unitsSystem"))
             assertEquals("test-api-key", url.queryParameter("key"))
             assertEquals("com.joeblau.flashpaper.debug", recorded.getHeader(GoogleWeatherClient.HEADER_ANDROID_PACKAGE))
@@ -587,6 +1037,25 @@ class SensorsAndWeatherTest {
         }
     }
 
+    @Test
+    fun weatherSigningCertificateSelectionPrefersCurrentSignerAndLatestHistoryEntry() {
+        assertEquals(
+            "current",
+            GoogleWeatherClient.selectCurrentSigningCertificate(
+                currentSigners = listOf("current"),
+                signingHistory = listOf("oldest", "previous"),
+            ),
+        )
+        assertEquals(
+            "current",
+            GoogleWeatherClient.selectCurrentSigningCertificate(
+                currentSigners = emptyList(),
+                signingHistory = listOf("oldest", "current"),
+            ),
+        )
+        assertNull(GoogleWeatherClient.selectCurrentSigningCertificate<String>(null, null))
+    }
+
     // -------------------------------------------------------------------------
     // 5. CaptureSensorCoordinator Snapshot Isolation & Lifecycle
     // -------------------------------------------------------------------------
@@ -623,6 +1092,8 @@ class SensorsAndWeatherTest {
         store.setEnabled("alice", "family", SensorSetting.LOCATION, true)
         store.setEnabled("alice", "runners", SensorSetting.MOTION, true)
         store.setEnabled("alice", "runners", SensorSetting.LOCK, true)
+        store.setGlobalSharing("alice", SensorSetting.MOTION, enabled = true)
+        store.setGlobalSharing("alice", SensorSetting.LOCATION, enabled = true)
 
         // Foregrounding runs legacy weather migration, starts motion, and refreshes stale weather fix.
         coordinator.onCameraForegroundChanged(
@@ -637,7 +1108,7 @@ class SensorsAndWeatherTest {
 
         // Weather-only group MUST emit coarse weatherArea and strictly null GPS/placeName/activity!
         val friendsSnapshot = coordinator.captureSnapshot("alice", "friends", nowEpochMs = wallMs)
-        assertEquals(WeatherArea(37.8, -122.4), friendsSnapshot.weatherArea)
+        assertEquals(WeatherArea(37.75, -122.38229093464511), friendsSnapshot.weatherArea)
         assertNull(friendsSnapshot.latitude)
         assertNull(friendsSnapshot.longitude)
         assertNull(friendsSnapshot.placeName)
@@ -672,6 +1143,57 @@ class SensorsAndWeatherTest {
         assertFalse(motionSensor.isMonitoring.value)
         val afterBackground = coordinator.captureSnapshot("alice", "runners", nowEpochMs = wallMs)
         assertNull(afterBackground.activity)
+    }
+
+    @Test
+    fun foregroundAndCaptureRequireCurrentEligibilityAndAccountResetClearsSensors() = runTest {
+        val nowMs = 1_700_000_000_000L
+        val store = createTestStore(newPreferencesFile(), backgroundScope)
+        val motionBackend = FakeMotionBackend(available = true, permitted = true)
+        val motionSensor = MotionSensor(motionBackend, monotonicClockMs = { 5_000L })
+        val fix = LocationFix(37.7749, -122.4194, horizontalAccuracyMeters = 8f, timestampEpochMs = nowMs)
+        val locationBackend = FakeLocationBackend(permitted = true, currentFixProvider = { fix })
+        val locationSensor = LocationSensor(locationBackend, FakeLocationGeocoder { _, _ -> "San Francisco, CA" })
+        val coordinator = CaptureSensorCoordinator(store, motionSensor, locationSensor, clockMs = { nowMs })
+        store.setEnabled("alice", "friends", SensorSetting.MOTION, true)
+        store.setEnabled("alice", "friends", SensorSetting.LOCATION, true)
+
+        coordinator.onCameraForegroundChanged("alice", listOf("friends"), isForeground = true)
+
+        assertFalse(motionSensor.isMonitoring.value)
+        assertEquals(0, locationBackend.currentLocationRequests)
+        val withoutConsent = coordinator.captureSnapshot("alice", "friends", nowMs)
+        assertNull(withoutConsent.activity)
+        assertNull(withoutConsent.latitude)
+        assertNull(withoutConsent.placeName)
+
+        store.setGlobalSharing("alice", SensorSetting.MOTION, enabled = true)
+        store.setGlobalSharing("alice", SensorSetting.LOCATION, enabled = true)
+        coordinator.onCameraForegroundChanged("alice", listOf("friends"), isForeground = true)
+
+        assertTrue(motionSensor.isMonitoring.value)
+        assertEquals(1, locationBackend.currentLocationRequests)
+        assertEquals(true, locationBackend.lastHighAccuracy)
+        motionBackend.emitTransition(DetectedActivity.WALKING, ActivityTransition.ACTIVITY_TRANSITION_ENTER)
+        val eligible = coordinator.captureSnapshot("alice", "friends", nowMs)
+        assertEquals(CaptureActivity.WALKING, eligible.activity)
+        assertEquals(fix.latitude, eligible.latitude!!, 0.0001)
+        assertEquals("San Francisco, CA", eligible.placeName)
+
+        locationBackend.permitted = false
+        motionBackend.permitted = false
+        val afterPermissionLoss = coordinator.captureSnapshot("alice", "friends", nowMs)
+        assertNull(afterPermissionLoss.activity)
+        assertNull(afterPermissionLoss.latitude)
+        assertNull(afterPermissionLoss.placeName)
+
+        locationBackend.permitted = true
+        motionBackend.permitted = true
+        locationSensor.seedLocation(fix, placeName = "Private City")
+        coordinator.resetForAccountChange()
+        assertFalse(motionSensor.isMonitoring.value)
+        assertNull(locationSensor.lastKnownLocation.value)
+        assertNull(locationSensor.lastKnownPlaceName.value)
     }
 
     @Test
@@ -715,7 +1237,13 @@ class SensorsAndWeatherTest {
             private set
         var stopCount: Int = 0
             private set
+        var startResult: Boolean = true
+        var emitDuringStart: Boolean = false
+        var deferRegistration: Boolean = false
+        var resolveCount: Int = 0
+            private set
 
+        private var registrationCallback: ((Boolean) -> Unit)? = null
         private var onTransition: ((Int, Int) -> Unit)? = null
         private var onDetected: ((List<Pair<Int, Int>>) -> Unit)? = null
 
@@ -726,12 +1254,32 @@ class SensorsAndWeatherTest {
         override fun startMonitoring(
             onTransition: (activityType: Int, transitionType: Int) -> Unit,
             onDetected: (activities: List<Pair<Int, Int>>) -> Unit,
-        ): Boolean {
-            if (!available || !permitted) return false
+            onRegistrationResult: (Boolean) -> Unit,
+        ) {
+            if (!available || !permitted) {
+                onRegistrationResult(false)
+                return
+            }
             startCount++
             this.onTransition = onTransition
             this.onDetected = onDetected
-            return true
+            if (emitDuringStart) {
+                onTransition(DetectedActivity.IN_VEHICLE, ActivityTransition.ACTIVITY_TRANSITION_ENTER)
+            }
+            if (deferRegistration) {
+                registrationCallback = onRegistrationResult
+            } else {
+                onRegistrationResult(startResult)
+            }
+        }
+
+        fun completeRegistration(started: Boolean) {
+            registrationCallback?.invoke(started)
+            registrationCallback = null
+        }
+
+        override fun resolveCurrentActivity() {
+            resolveCount++
         }
 
         override fun stopMonitoring() {
@@ -757,6 +1305,8 @@ class SensorsAndWeatherTest {
     ) : LocationBackend {
         var currentLocationRequests: Int = 0
             private set
+        var lastHighAccuracy: Boolean? = null
+            private set
 
         override fun hasLocationPermission(): Boolean = permitted
 
@@ -765,6 +1315,7 @@ class SensorsAndWeatherTest {
         override suspend fun getCurrentLocation(highAccuracy: Boolean): LocationFix? {
             if (!permitted) return null
             currentLocationRequests++
+            lastHighAccuracy = highAccuracy
             return currentFixProvider()
         }
 
@@ -775,7 +1326,7 @@ class SensorsAndWeatherTest {
     }
 
     private class FakeLocationGeocoder(
-        private val resolver: (Double, Double) -> String?,
+        private val resolver: suspend (Double, Double) -> String?,
     ) : LocationGeocoder {
         override suspend fun reverseGeocode(latitude: Double, longitude: Double): String? =
             resolver(latitude, longitude)

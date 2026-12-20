@@ -152,11 +152,9 @@ fun LoggedOutScreen(
                 Button(
                     onClick = {
                         runSignIn {
-                            if (requestGoogleSignIn != null) {
-                                requestGoogleSignIn.invoke()
-                            } else {
-                                authRepository.signInDemoOffline()
-                            }
+                            requestGoogleSignIn?.invoke() ?: Result.failure(
+                                IllegalStateException("Google Sign-In is unavailable on this device."),
+                            )
                         }
                     },
                     enabled = !isLoading,
@@ -187,7 +185,7 @@ fun LoggedOutScreen(
                     }
                 }
 
-                if (enableDemoSignInFallback && requestGoogleSignIn != null) {
+                if (enableDemoSignInFallback) {
                     Spacer(modifier = Modifier.height(8.dp))
                     TextButton(
                         onClick = { runSignIn { authRepository.signInDemoOffline() } },

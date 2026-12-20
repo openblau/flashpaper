@@ -17,10 +17,12 @@ From `google/cloud`, use Node 22 and run
 ```sh
 npm --prefix invites ci --engine-strict
 npm --prefix invites test
-firebase deploy --project flashpaper-app --only functions:invites,hosting
+npm --prefix invites run deploy -- --project flashpaper-app
 ```
 
-The renderer uses a dedicated service account with no project roles. The production account already exists. When adopting it into a new Terraform state, import it as `google_service_account.invite_preview`. Test a synthetic invitation in Safari, then remove the fragment and confirm the preview remains visible and the app link disappears.
+The page's script, icon, fonts and artwork ship inside the `invitePreview` function next to its template. The function serves them at `/join/assets/<fingerprint>/`, where the fingerprint is a hash of exactly those bytes, with immutable caching. A request for any other fingerprint, such as from a page rendered by the previous release while a deploy is in progress, gets an uncached 404. The page then shows the generic preview without the app link until it is reloaded; it never loads another release's files. Hosting only routes `/join/assets/**` to the function. It no longer has to be released together with the function. The deploy script releases Hosting first, so the route exists before any page uses it, and then `functions:invites`. It passes extra arguments such as `--project` to both steps. Hosting still serves the old unversioned `/join/open.js` and `/join/art/*` files for pages rendered before this change. Remove them once no cached page can still refer to them.
+
+The renderer uses a dedicated service account with no project roles. Functions derive `flashpaper-${FLASHPAPER_ENVIRONMENT}-invites@${PROJECT_ID}.iam.gserviceaccount.com`, matching Terraform; the default environment is `prod`. Set `FLASHPAPER_ENVIRONMENT` in the codebase's Firebase `.env.<project-id>` file for another environment. Metadata URLs default to that project's `https://<project-id>.web.app/join/`; set `INVITE_BASE_URL` to use a verified custom Hosting domain. The production account already exists. When adopting it into a new Terraform state, import it as `google_service_account.invite_preview`. Test a synthetic invitation in Safari, then remove the fragment and confirm the preview remains visible and the app link disappears.
 
 ## Artwork
 

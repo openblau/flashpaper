@@ -28,9 +28,14 @@ class CoreModelTest {
     }
 
     @Test
-    fun weatherAreaRoundsToPointOneDegreeGridAndRejectsInvalidCoordinates() {
+    fun weatherAreaUsesLatitudeCompensatedCellCentersAndRejectsInvalidCoordinates() {
         val sf = WeatherArea.fromCoordinates(37.7749, -122.4194)
-        assertEquals(WeatherArea(37.8, -122.4), sf)
+        assertEquals(37.75, sf!!.latitudeCell, 1e-12)
+        assertEquals(-122.38229093464511, sf.longitudeCell, 1e-12)
+
+        val southwest = WeatherArea.fromCoordinates(-90.0, -180.0)!!
+        assertEquals(-89.95, southwest.latitudeCell, 1e-12)
+        assertEquals(-120.0, southwest.longitudeCell, 1e-12)
         assertNull(WeatherArea.fromCoordinates(91.0, 0.0))
         assertNull(WeatherArea.fromCoordinates(Double.NaN, -122.0))
     }

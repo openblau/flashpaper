@@ -1,7 +1,6 @@
 package com.joeblau.flashpaper.feature.messages
 
 import android.content.Intent
-import com.joeblau.flashpaper.core.editor.InkBrushTool
 import com.joeblau.flashpaper.core.editor.InkStroke
 import com.joeblau.flashpaper.core.editor.NormalizedPoint
 import com.joeblau.flashpaper.core.editor.TextOverlayState
@@ -193,6 +192,20 @@ class MessagesCompanionTest {
         assertTrue(open.shouldExpire)
         assertNotNull(open.mediaUriString)
 
+        for (sharedLink in listOf(
+            FlashMessageLink.encodeCustomScheme(id),
+            FlashMessageLink.encodeAppleCanonicalLink(id),
+        )) {
+            val route = FlashIncomingIntentRouter.resolve(
+                action = Intent.ACTION_VIEW,
+                dataUriString = sharedLink,
+                mimeType = "video/mp4",
+                extraMediaUriString = "content://com.joeblau.flashpaper.messages.fileprovider/flashpaper_messages_drafts/a/capture.mp4",
+            )
+            assertTrue(route is FlashIncomingRoute.OpenReceivedFlash)
+            assertEquals(id, (route as FlashIncomingRoute.OpenReceivedFlash).link?.id)
+        }
+
         // Spoofed/invalid remote URL falls back safely to DirectCompose with unavailable message.
         val invalidRoute = FlashIncomingIntentRouter.resolve(
             action = Intent.ACTION_VIEW,
@@ -208,7 +221,7 @@ class MessagesCompanionTest {
         // Remote video URL is strictly rejected by FlashVideoValidator.
         assertFalse(FlashVideoValidator.isAllowedLocalVideoUri("https://example.com/video.mp4"))
         assertFalse(FlashVideoValidator.isAllowedLocalVideoUri("http://example.com/video.mp4"))
-        assertTrue(FlashVideoValidator.isAllowedLocalVideoUri("file:///tmp/capture.mp4"))
+        assertFalse(FlashVideoValidator.isAllowedLocalVideoUri("file:///tmp/capture.mp4"))
         assertTrue(FlashVideoValidator.isAllowedLocalVideoUri("content://com.joeblau.flashpaper.messages.fileprovider/draft/1"))
     }
 
@@ -318,6 +331,24 @@ class MessagesCompanionTest {
         assertFalse(reset.hasAnyEdits)
     }
 
+    @Test
+    fun messagesEditorRejectsCaptionsUsingRenderedLineCount() {
+        val editor = FlashEditorDraftState().updateCaption("Keep this caption", renderedLineCount = 4)
+        assertEquals("Keep this caption", editor.editState.text.text)
+
+        val wrappedTooFar = editor.updateCaption(
+            proposed = "One logical line that wraps beyond the badge-safe area",
+            renderedLineCount = 5,
+        )
+        assertEquals(editor, wrappedTooFar)
+
+        val sameLengthButWider = editor.updateCaption(
+            proposed = "Keep this CAPTION",
+            renderedLineCount = 5,
+        )
+        assertEquals(editor, sameLengthButWider)
+    }
+
     // MARK: - 5. 10-Second Playback Cap & Received Flash Viewer Lifecycle
 
     @Test
@@ -338,7 +369,7 @@ class MessagesCompanionTest {
             thread = thread,
             presentationStyle = FlashPresentationStyle.COMPACT,
             selectedMessageLink = link,
-            selectedMediaUri = "file:///tmp/received.mp4",
+            selectedMediaUri = "content://flashpaper.test/received.mp4",
             selectedMediaType = CaptureMediaType.VIDEO,
             isPendingMessage = false,
             isSelectedMediaReadable = true,
@@ -522,7 +553,6 @@ class MessagesCompanionTest {
                 points = listOf(NormalizedPoint(0.2f, 0.2f), NormalizedPoint(0.8f, 0.8f)),
                 colorArgb = 0xFFFFFFFFL,
                 widthDp = 12f,
-                tool = InkBrushTool.PEN,
             ),
         )
         coordinator.showEditorTool(CameraEditorTool.MUSIC)
@@ -644,6 +674,7 @@ class MessagesCompanionTest {
             job.join()
 
             assertEquals(0, deliveryCount)
+            assertFalse(files.directory.exists())
         } finally {
             root.deleteRecursively()
         }
@@ -812,7 +843,7 @@ class MessagesCompanionTest {
             thread = FlashThread(local = UUID.randomUUID()),
             presentationStyle = FlashPresentationStyle.COMPACT,
             selectedMessageLink = FlashMessageLink.encodeAppLink(),
-            selectedMediaUri = "file:///tmp/pending.jpg",
+            selectedMediaUri = "content://flashpaper.test/pending.jpg",
             selectedMediaType = CaptureMediaType.PHOTO,
             isPendingMessage = true,
             isSelectedMediaReadable = true,

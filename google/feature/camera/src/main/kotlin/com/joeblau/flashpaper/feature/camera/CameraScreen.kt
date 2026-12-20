@@ -97,6 +97,7 @@ import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.editor.CameraEditorDock
 import com.joeblau.flashpaper.core.editor.CameraEditorToolOrdering
 import com.joeblau.flashpaper.core.editor.CameraInputPanelContainer
+import com.joeblau.flashpaper.core.editor.DEFAULT_DRAWING_REFERENCE_WIDTH_DP
 import com.joeblau.flashpaper.core.editor.DrawingCanvasView
 import com.joeblau.flashpaper.core.editor.TextOverlayCanvas
 import com.joeblau.flashpaper.core.model.CameraEditorTool
@@ -187,6 +188,9 @@ fun CameraScreen(
 
     var rootOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var previewRectInRoot by remember { mutableStateOf(FlightRect.ZERO) }
+    // One value feeds both the live DrawingCanvasView and the photo/video/flight export, so the
+    // preview and the exported watermark can never disagree about the editor reference width.
+    val editorGeometry = cameraEditorGeometry(previewRectInRoot, density.density)
     var gridHeightPx by remember { mutableIntStateOf(0) }
     // Plain non-snapshot HashMap so HorizontalPager scrolling never triggers per-frame
     // snapshot writes or CameraScreen recompositions.
@@ -281,13 +285,18 @@ fun CameraScreen(
                             isDrawingEnabled = uiState.editState.activeTool == CameraEditorTool.DRAW,
                             onStrokeCompleted = viewModel::addDrawingStroke,
                             onStrokeStarted = viewModel::onDrawingStrokeStarted,
+                            onStrokeCancelled = viewModel::onDrawingStrokeCancelled,
+                            // Same reference width the photo/video/flight export uses, so stroke
+                            // thickness relative to the image matches what was drawn.
+                            referenceWidthDp = editorGeometry.referenceWidthDp,
                         )
 
                         TextOverlayCanvas(
                             state = uiState.editState.text,
                             isEditingText = uiState.editState.activeTool == CameraEditorTool.TEXT,
-                            onTextChanged = viewModel::updateCaptionText,
+                            onTextChanged = { text, _ -> viewModel.updateCaptionText(text) },
                             onTransformChanged = viewModel::transformCaptionText,
+                            captionResetRevision = uiState.editState.captionResetRevision,
                             onBackgroundTap = if (uiState.editState.activeTool == CameraEditorTool.TEXT) {
                                 { viewModel.dismissEditor(playHaptic = true) }
                             } else {
@@ -323,11 +332,6 @@ fun CameraScreen(
             // Bottom 4x2 paginated group shutter tile grid (hidden while editing,
             // reserving its slot so the preview and caption never jump when toggling the keyboard)
             if (!uiState.editState.isEditing) {
-                val previewWidthPx = previewRectInRoot.width.roundToInt().coerceAtLeast(1080)
-                val previewHeightPx = previewRectInRoot.height.roundToInt().coerceAtLeast(1920)
-                val previewWidthDp = with(density) { previewRectInRoot.width.toDp().value }
-                    .takeIf { it > 0f } ?: 390f
-
                 CameraGroupPagerGrid(
                     pages = uiState.groupPages,
                     loadingGroups = loadingGroups,
@@ -347,9 +351,9 @@ fun CameraScreen(
                         viewModel.capturePhoto(
                             group = group,
                             cameraController = cameraController,
-                            previewWidthPx = previewWidthPx,
-                            previewHeightPx = previewHeightPx,
-                            previewWidthDp = previewWidthDp,
+                            previewWidthPx = editorGeometry.previewWidthPx,
+                            previewHeightPx = editorGeometry.previewHeightPx,
+                            previewWidthDp = editorGeometry.referenceWidthDp,
                             reduceMotion = reduceMotion,
                         )
                     },
@@ -363,17 +367,17 @@ fun CameraScreen(
                         viewModel.startVideoRecording(
                             group = group,
                             cameraController = cameraController,
-                            previewWidthPx = previewWidthPx,
-                            previewHeightPx = previewHeightPx,
-                            previewWidthDp = previewWidthDp,
+                            previewWidthPx = editorGeometry.previewWidthPx,
+                            previewHeightPx = editorGeometry.previewHeightPx,
+                            previewWidthDp = editorGeometry.referenceWidthDp,
                             reduceMotion = reduceMotion,
                         )
                     },
-                    onEndVideoRecording = {
-                        viewModel.stopVideoRecording(cameraController)
+                    onEndVideoRecording = { group ->
+                        viewModel.stopVideoRecording(cameraController, groupId = group.id)
                     },
-                    onVerticalDragZoom = { deltaYDp ->
-                        viewModel.onVideoVerticalDragZoom(cameraController, deltaYDp)
+                    onVerticalDragZoom = { group, deltaYDp ->
+                        viewModel.onVideoVerticalDragZoom(cameraController, deltaYDp, groupId = group.id)
                     },
                     onCreateGroupClick = {
                         if (viewModel.onMenuTapped()) {
@@ -445,7 +449,7 @@ fun CameraScreen(
             editState = uiState.editState,
             onSelectTool = viewModel::openEditorTool,
             onDone = { viewModel.dismissEditor(playHaptic = false) },
-            onDrawingStateChange = viewModel::updateDrawingState,
+            onDrawingAction = viewModel::updateDrawing,
             musicPanelContent = { panelHeightDp ->
                 CameraInputPanelContainer(panelHeightDp = panelHeightDp) {
                     val cardModifier = Modifier
@@ -458,7 +462,10 @@ fun CameraScreen(
                         SoundtrackCard(
                             file = file,
                             onCue = viewModel::cueSoundtrack,
-                            onRemove = { viewModel.selectSoundtrack(null) },
+                            onRemove = {
+                                VideoSoundtrack.releaseAccess(context, file.uri)
+                                viewModel.selectSoundtrack(null)
+                            },
                             modifier = cardModifier,
                         )
                     } else {
@@ -513,6 +520,7 @@ fun CameraScreen(
             targetRect = targetTileRect?.let(::toRootLocal),
             reduceMotion = reduceMotion,
             onFlightFinished = viewModel::onFlightAnimationFinished,
+            onFlightRenderingChanged = viewModel::onFlightRenderingChanged,
         )
 
         // First-time explicit sensor sharing confirmation dialog
@@ -955,6 +963,43 @@ private fun rememberSystemReduceMotion(context: Context): Boolean = remember(con
         ) <= 0f
     }.getOrDefault(false)
 }
+
+/**
+ * Width in dp of the Camera preview, used as the editor reference width by BOTH the live
+ * [DrawingCanvasView] and the photo/video/flight watermark export. Sharing one value keeps exported
+ * stroke and caption sizes proportional to what was shown in the preview.
+ */
+internal fun cameraEditorReferenceWidthDp(previewWidthPx: Float, density: Float): Float {
+    if (!previewWidthPx.isFinite() || previewWidthPx <= 0f || !density.isFinite() || density <= 0f) {
+        return DEFAULT_DRAWING_REFERENCE_WIDTH_DP
+    }
+    return previewWidthPx / density
+}
+
+/**
+ * Preview geometry shared by the live editor canvas and every Camera export path. Before the
+ * preview is measured the export falls back to a 1080x1920 image, and the reference width falls
+ * back to [DEFAULT_DRAWING_REFERENCE_WIDTH_DP] for BOTH the preview and the export, so stroke
+ * thickness relative to the image still matches.
+ */
+internal data class CameraEditorGeometry(
+    val previewWidthPx: Int,
+    val previewHeightPx: Int,
+    val referenceWidthDp: Float,
+)
+
+internal fun cameraEditorGeometry(previewRect: FlightRect, density: Float): CameraEditorGeometry =
+    CameraEditorGeometry(
+        previewWidthPx = previewRect.width.positiveRoundedPxOr(FALLBACK_PREVIEW_WIDTH_PX),
+        previewHeightPx = previewRect.height.positiveRoundedPxOr(FALLBACK_PREVIEW_HEIGHT_PX),
+        referenceWidthDp = cameraEditorReferenceWidthDp(previewWidthPx = previewRect.width, density = density),
+    )
+
+private const val FALLBACK_PREVIEW_WIDTH_PX = 1080
+private const val FALLBACK_PREVIEW_HEIGHT_PX = 1920
+
+private fun Float.positiveRoundedPxOr(fallback: Int): Int =
+    if (isFinite()) roundToInt().takeIf { it > 0 } ?: fallback else fallback
 
 private fun openApplicationDetailsSettings(context: Context) {
     val intent = Intent(

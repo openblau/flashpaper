@@ -3,9 +3,14 @@ package com.joeblau.flashpaper.feature.camera
 import android.graphics.Bitmap
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import com.joeblau.flashpaper.core.camera.CameraState
+import com.joeblau.flashpaper.core.camera.CameraZoomCommand
+import com.joeblau.flashpaper.core.camera.VideoCaptureController
+import com.joeblau.flashpaper.core.camera.VideoRecordingResult
 import com.joeblau.flashpaper.core.camera.VideoSoundtrack
 import com.joeblau.flashpaper.core.editor.CameraEditState
 import com.joeblau.flashpaper.core.editor.CameraSensorControlState
+import com.joeblau.flashpaper.core.editor.EditorSwatchColors
 import com.joeblau.flashpaper.core.editor.InkStroke
 import com.joeblau.flashpaper.core.editor.NormalizedPoint
 import com.joeblau.flashpaper.core.haptics.RecordingHapticsEngine
@@ -28,6 +33,17 @@ import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.model.ReachabilityMonitor
 import com.joeblau.flashpaper.core.model.SensorSetting
 import com.joeblau.flashpaper.core.model.UserRepository
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
+import com.joeblau.flashpaper.core.sensors.CaptureSensorCoordinator
+import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
+import com.joeblau.flashpaper.core.sensors.LocationBackend
+import com.joeblau.flashpaper.core.sensors.LocationFix
+import com.joeblau.flashpaper.core.sensors.LocationGeocoder
+import com.joeblau.flashpaper.core.sensors.LocationSensor
+import com.joeblau.flashpaper.core.sensors.MotionBackend
+import com.joeblau.flashpaper.core.sensors.MotionSensor
 import com.joeblau.flashpaper.core.sensors.SensorAccess
 import com.joeblau.flashpaper.core.sensors.SensorSharingPrompt
 import kotlinx.coroutines.CompletableDeferred
@@ -38,6 +54,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -46,6 +65,9 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -57,6 +79,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import kotlin.math.PI
 import kotlin.math.min
 
@@ -197,8 +220,23 @@ class CameraFeatureTest {
         assertEquals(1, env.haptics.countOf(HapticCue.SUCCESS))
         assertEquals(1, env.autoSaver.savedMediaTypes.size)
         assertEquals(CaptureMediaType.PHOTO, env.autoSaver.savedMediaTypes.single())
+        assertTrue(env.autoSaver.savedFileNames.single().startsWith("1750000000.000000-photo_out_"))
         assertNull(env.viewModel.uiState.value.cancelSendWindow)
         assertFalse(env.viewModel.uiState.value.isUploading)
+    }
+
+    @Test
+    fun outboxFilenamesPreserveChronologicalOrderAcrossMediaPrefixes() {
+        val olderPhoto = cameraOutboxFileName("photo_out", "jpg", 1_750_000_000_000L, "photo-id")
+        val newerVideo = cameraOutboxFileName("video_out", "mp4", 1_750_000_001_000L, "video-id")
+
+        assertTrue(olderPhoto < newerVideo)
+        assertEquals(
+            listOf(newerVideo, olderPhoto),
+            listOf(olderPhoto, newerVideo).sortedDescending(),
+        )
+        assertTrue(olderPhoto.startsWith("1750000000.000000-photo_out_"))
+        assertTrue(newerVideo.startsWith("1750000001.000000-video_out_"))
     }
 
     @Test
@@ -333,6 +371,35 @@ class CameraFeatureTest {
         assertEquals(3, env.mediaProcessor.preparedPhotoCalls.size)
         assertFalse(env.mediaProcessor.preparedPhotoCalls[2].hasWatermark)
         assertTrue(env.viewModel.uiState.value.editState.isWatermarkClean)
+    }
+
+    @Test
+    fun drawingToolbarActionsApplyToTheCurrentDrawingInsideTheStateUpdate() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val stroke = InkStroke(
+            points = listOf(NormalizedPoint(0.2f, 0.3f), NormalizedPoint(0.6f, 0.7f)),
+            colorArgb = 0xFFFFFFFFL,
+            widthDp = 12f,
+        )
+        val second = stroke.copy(colorArgb = 0xFFFF3B30L)
+        val third = stroke.copy(colorArgb = 0xFF007AFFL)
+        env.viewModel.openEditorTool(CameraEditorTool.DRAW)
+        env.viewModel.addDrawingStroke(stroke)
+        env.viewModel.addDrawingStroke(second)
+
+        // Picks dispatched while a newer stroke commit already landed: the commit survives and both picks apply.
+        env.viewModel.addDrawingStroke(third)
+        env.viewModel.updateDrawing { it.selectColor(EditorSwatchColors.PURPLE) }
+        env.viewModel.updateDrawing { it.selectWidth(25f) }
+        val drawing = env.viewModel.uiState.value.editState.drawing
+        assertEquals(listOf(stroke, second, third), drawing.strokes)
+        assertEquals(EditorSwatchColors.PURPLE, drawing.selectedColorArgb)
+        assertEquals(25f, drawing.strokeWidthDp)
+
+        env.viewModel.updateDrawing { it.clear() }
+        assertTrue(env.viewModel.uiState.value.editState.drawing.isEmpty)
+        assertEquals(EditorSwatchColors.PURPLE, env.viewModel.uiState.value.editState.drawing.selectedColorArgb)
+        env.viewModel.dismissEditor()
     }
 
     // -------------------------------------------------------------------------
@@ -547,6 +614,291 @@ class CameraFeatureTest {
         assertTrue(consent!!.prompt.formattedMessage(consent.access).contains("Android Settings"))
     }
 
+    @Test
+    fun undecidedPermissionQueuesRequestAndEnablesGroupOnlyAfterGrant() = runTest(testDispatcher) {
+        var access = SensorAccess.NOT_DETERMINED
+        val provider = object : SensorAccessProvider {
+            override fun accessFor(setting: SensorSetting): SensorAccess =
+                if (setting == SensorSetting.LOCK) SensorAccess.AUTHORIZED else access
+
+            override fun isMotionHardwareAvailable(): Boolean = true
+        }
+        val env = createEnvironment(this, sensorAccessProvider = provider)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+
+        env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
+        assertNotNull(env.viewModel.uiState.value.pendingSensorConsent)
+        env.viewModel.confirmSensorConsent()
+        runCurrent()
+
+        assertTrue(env.preferences.globalSensorPauses.value.hasMotionConsent)
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+        assertEquals(
+            CameraTransientEffect.RequestSensorPermission(SensorSetting.MOTION),
+            withTimeoutOrNull(1_000L) { env.viewModel.effects.first() },
+        )
+
+        access = SensorAccess.DENIED
+        env.viewModel.onPermissionResultChanged()
+        runCurrent()
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+        access = SensorAccess.AUTHORIZED
+        env.viewModel.onPermissionResultChanged()
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+    }
+
+    @Test
+    fun deniedConsentQueuesSettingsAndDoesNotEnableUntilAuthorization() = runTest(testDispatcher) {
+        var access = SensorAccess.DENIED
+        val provider = object : SensorAccessProvider {
+            override fun accessFor(setting: SensorSetting): SensorAccess =
+                if (setting == SensorSetting.LOCK) SensorAccess.AUTHORIZED else access
+
+            override fun isMotionHardwareAvailable(): Boolean = true
+        }
+        val env = createEnvironment(this, sensorAccessProvider = provider)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+
+        env.viewModel.onSensorControlTapped(SensorSetting.LOCATION, group)
+        env.viewModel.confirmSensorConsent()
+        runCurrent()
+
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.LOCATION))
+        assertEquals(
+            CameraTransientEffect.OpenAppSettings,
+            withTimeoutOrNull(1_000L) { env.viewModel.effects.first() },
+        )
+
+        access = SensorAccess.AUTHORIZED
+        env.viewModel.onPermissionResultChanged()
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.LOCATION))
+    }
+
+    @Test
+    fun deniedAndUndecidedAccessRemainDistinct() {
+        assertEquals(SensorAccess.NOT_DETERMINED, accessWithoutGrantedPermission(hasRequestedBefore = false))
+        assertEquals(SensorAccess.DENIED, accessWithoutGrantedPermission(hasRequestedBefore = true))
+    }
+
+    @Test
+    fun accountSwitchDropsPreviousAccountsSensorChoices() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        env.preferences.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) }
+        advanceUntilIdle()
+        env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+        env.users.setCurrentUser(FlashUser(uid = "user-2", displayName = "Bob"))
+        advanceUntilIdle()
+
+        assertEquals("user-2", env.viewModel.uiState.value.sensorPreferences.accountUid)
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.groupBitmasks.isEmpty())
+    }
+
+    @Test
+    fun accountChangeDuringConsentConfirmationDropsDelayedEnable() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+        env.viewModel.onSensorControlTapped(SensorSetting.WEATHER, group)
+        assertNotNull(env.viewModel.uiState.value.pendingSensorConsent)
+
+        env.viewModel.confirmSensorConsent()
+        env.users.setCurrentUser(FlashUser(uid = "user-2", displayName = "Bob"))
+        advanceUntilIdle()
+
+        assertFalse(env.preferences.globalSensorPauses.value.hasWeatherConsent)
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.WEATHER))
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.groupBitmasks.isEmpty())
+    }
+
+    @Test
+    fun delayedPersistedReadDuringPendingToggleKeepsNewChoice() = runTest(testDispatcher) {
+        // #101 C0529: the store's first emission is a snapshot taken before the toggle.
+        val dataStore = ControlledPreferencesDataStore()
+        val store = GroupCapturePreferencesStore(dataStore)
+        val env = createEnvironment(this, sensorPreferencesStore = store)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        val delayedRead = CompletableDeferred<Unit>()
+        dataStore.readHold = delayedRead
+        env.preferences.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) }
+        advanceUntilIdle()
+
+        val delayedWrite = CompletableDeferred<Unit>()
+        dataStore.writeHold = delayedWrite
+        env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+        delayedRead.complete(Unit)
+        runCurrent()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+        delayedWrite.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+        assertTrue(store.read("user-1").isEnabled(group.id, SensorSetting.MOTION))
+    }
+
+    @Test
+    fun coordinatorReadBeforePendingToggleWriteDoesNotRevertChoice() = runTest(testDispatcher) {
+        // #101 C0529: a monitoring sync starts after the toggle but reads before its write lands.
+        val sensors = coordinatorSensors()
+        val env = createEnvironment(
+            this,
+            sensorPreferencesStore = sensors.store,
+            sensorCoordinator = sensors.coordinator,
+            motionSensor = sensors.motion,
+        )
+        val group = sampleGroup("g1", "Friends")
+        sensors.grantMotionConsent(env)
+        env.groups.setGroups(listOf(group))
+        env.viewModel.onCameraForegroundChanged(true)
+        runCurrent()
+        try {
+            assertFalse(sensors.motion.isMonitoring.value)
+
+            val delayedWrite = CompletableDeferred<Unit>()
+            sensors.dataStore.writeHold = delayedWrite
+            env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
+            runCurrent()
+            env.viewModel.onPermissionResultChanged()
+            runCurrent()
+            assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+            delayedWrite.complete(Unit)
+            runCurrent()
+            assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+            assertTrue(sensors.store.read("user-1").isEnabled(group.id, SensorSetting.MOTION))
+            assertTrue(sensors.motion.isMonitoring.value)
+        } finally {
+            // Leave the foreground so the 15 s inbox loop stops before runTest drains.
+            env.viewModel.onCameraForegroundChanged(false)
+        }
+    }
+
+    @Test
+    fun coordinatorReadOverlappingFinishedToggleResyncsMonitoring() = runTest(testDispatcher) {
+        // #101 C0529: a sync reads before a toggle's write and decides monitoring after it lands.
+        val sensors = coordinatorSensors()
+        val env = createEnvironment(
+            this,
+            sensorPreferencesStore = sensors.store,
+            sensorCoordinator = sensors.coordinator,
+            motionSensor = sensors.motion,
+        )
+        val group = sampleGroup("g1", "Friends")
+        sensors.grantMotionConsent(env)
+        env.groups.setGroups(listOf(group))
+        env.viewModel.onCameraForegroundChanged(true)
+        runCurrent()
+        try {
+            assertFalse(sensors.motion.isMonitoring.value)
+
+            val delayedRead = CompletableDeferred<Unit>()
+            sensors.dataStore.readHold = delayedRead
+            env.viewModel.onPermissionResultChanged()
+            runCurrent()
+            sensors.dataStore.readHold = null
+
+            env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
+            runCurrent()
+            assertTrue(sensors.motion.isMonitoring.value)
+
+            delayedRead.complete(Unit)
+            runCurrent()
+            assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+            assertTrue(sensors.motion.isMonitoring.value)
+        } finally {
+            // Leave the foreground so the 15 s inbox loop stops before runTest drains.
+            env.viewModel.onCameraForegroundChanged(false)
+        }
+    }
+
+    private class CoordinatorSensors(
+        val dataStore: ControlledPreferencesDataStore,
+        val store: GroupCapturePreferencesStore,
+        val motion: MotionSensor,
+        val coordinator: CaptureSensorCoordinator,
+    ) {
+        suspend fun grantMotionConsent(env: TestEnvironment) {
+            store.setGlobalSharing("user-1", SensorSetting.MOTION, enabled = true)
+            env.preferences.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) }
+        }
+    }
+
+    private fun coordinatorSensors(): CoordinatorSensors {
+        val dataStore = ControlledPreferencesDataStore()
+        val store = GroupCapturePreferencesStore(dataStore)
+        val motion = MotionSensor(ImmediateMotionBackend())
+        val location = LocationSensor(
+            backend = object : LocationBackend {
+                override fun hasLocationPermission(): Boolean = false
+                override fun hasFineLocationPermission(): Boolean = false
+                override suspend fun getCurrentLocation(highAccuracy: Boolean): LocationFix? = null
+                override suspend fun getLastKnownLocation(): LocationFix? = null
+            },
+            geocoder = object : LocationGeocoder {
+                override suspend fun reverseGeocode(latitude: Double, longitude: Double): String? = null
+            },
+        )
+        return CoordinatorSensors(dataStore, store, motion, CaptureSensorCoordinator(store, motion, location))
+    }
+
+    /**
+     * In-memory preferences DataStore. While [readHold] is set, a new collection emits the value
+     * it saw when it started only after the hold completes (a delayed read). [writeHold] holds
+     * the next update before it reads or writes anything.
+     */
+    private class ControlledPreferencesDataStore : DataStore<Preferences> {
+        private val state = MutableStateFlow(emptyPreferences())
+        private val writeLock = Mutex()
+        var readHold: CompletableDeferred<Unit>? = null
+        var writeHold: CompletableDeferred<Unit>? = null
+
+        override val data: Flow<Preferences> = flow {
+            val snapshot = state.value
+            readHold?.await()
+            emit(snapshot)
+            emitAll(state)
+        }
+
+        override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+            writeHold?.let { hold ->
+                writeHold = null
+                hold.await()
+            }
+            return writeLock.withLock {
+                transform(state.value).also { state.value = it }
+            }
+        }
+    }
+
+    private class ImmediateMotionBackend : MotionBackend {
+        override fun isAvailable(): Boolean = true
+        override fun hasPermission(): Boolean = true
+        override fun startMonitoring(
+            onTransition: (activityType: Int, transitionType: Int) -> Unit,
+            onDetected: (activities: List<Pair<Int, Int>>) -> Unit,
+            onRegistrationResult: (Boolean) -> Unit,
+        ) = onRegistrationResult(true)
+
+        override fun stopMonitoring() = Unit
+    }
+
     // -------------------------------------------------------------------------
     // 5. Top-Left Nav Mode, Pagination, Flight Cancellation & Unread Badge
     // -------------------------------------------------------------------------
@@ -578,6 +930,11 @@ class CameraFeatureTest {
         assertEquals(TopLeftNavMode.NONE, env.viewModel.uiState.value.topLeftNavMode)
         env.viewModel.onDrawingStrokeStarted()
         assertEquals(TopLeftNavMode.CLEAR, env.viewModel.uiState.value.topLeftNavMode)
+        env.viewModel.onDrawingStrokeCancelled()
+        assertEquals(TopLeftNavMode.NONE, env.viewModel.uiState.value.topLeftNavMode)
+        assertTrue(env.viewModel.uiState.value.editState.drawing.isEmpty)
+        assertFalse(env.viewModel.uiState.value.editState.hasWatermark)
+        env.viewModel.onDrawingStrokeStarted()
         env.viewModel.addDrawingStroke(
             InkStroke(
                 points = listOf(NormalizedPoint(0.1f, 0.1f)),
@@ -626,6 +983,415 @@ class CameraFeatureTest {
         assertEquals(1, env.haptics.countOf(HapticCue.SELECTION))
     }
 
+    @Test
+    fun photoCaptureExceptionClosesCountdownAndRemovesTemporaryFiles() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+        lateinit var rawFile: File
+
+        val sendId = env.viewModel.capturePhotoWithCaptureBlock(group = group) { file ->
+            rawFile = file
+            file.writeBytes(byteArrayOf(1, 2, 3))
+            throw IOException("Synthetic capture failure")
+        }
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS + 500L)
+        advanceUntilIdle()
+
+        assertNotNull(sendId)
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertFalse(env.viewModel.uiState.value.isUploading)
+        assertTrue(env.messages.sentCalls.isEmpty())
+        assertFalse(rawFile.exists())
+        assertTrue(env.outboxDirectory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun photoPreparationExceptionClosesCountdownAndRemovesRawAndFinalFiles() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+        env.mediaProcessor.photoPreparationFailure = IOException("Synthetic preparation failure")
+
+        env.viewModel.capturePhotoWithCaptureBlock(group = group) { file ->
+            file.writeBytes(byteArrayOf(4, 5, 6))
+            Result.success(file)
+        }
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS + 500L)
+        advanceUntilIdle()
+
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertFalse(env.viewModel.uiState.value.isUploading)
+        assertTrue(env.messages.sentCalls.isEmpty())
+        assertTrue(env.outboxDirectory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun unavailableOutboxFailsCaptureBeforeInvokingCameraOrStartingSend() = runTest(testDispatcher) {
+        val blockedOutbox = tempFolder.newFile("outbox-regular-file")
+        val env = createEnvironment(this, outboxDirectory = blockedOutbox)
+        val group = sampleGroup("g1", "Friends")
+        var captureCalled = false
+        advanceUntilIdle()
+
+        env.viewModel.capturePhotoWithCaptureBlock(group = group) { file ->
+            captureCalled = true
+            Result.success(file)
+        }
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS + 500L)
+        advanceUntilIdle()
+
+        assertFalse(captureCalled)
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertFalse(env.viewModel.uiState.value.isUploading)
+        assertTrue(env.messages.sentCalls.isEmpty())
+        assertTrue(blockedOutbox.isFile)
+    }
+
+    @Test
+    fun fullResolutionPhotoAndWatermarkProcessingSharesOnePermitAcrossCaptures() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val groupA = sampleGroup("gA", "Alpha")
+        val groupB = sampleGroup("gB", "Beta")
+        env.groups.setGroups(listOf(groupA, groupB))
+        advanceUntilIdle()
+        val firstOperationStarted = CompletableDeferred<Unit>()
+        val releaseFirstOperation = CompletableDeferred<Unit>()
+        env.mediaProcessor.operationHook = {
+            if (env.mediaProcessor.operationCalls == 1) {
+                firstOperationStarted.complete(Unit)
+                releaseFirstOperation.await()
+            }
+        }
+
+        env.viewModel.updateCaptionText("First")
+        env.viewModel.capturePhotoWithCaptureBlock(group = groupA) { file ->
+            file.writeBytes(byteArrayOf(1))
+            Result.success(file)
+        }
+        runCurrent()
+        assertTrue(firstOperationStarted.isCompleted)
+
+        env.viewModel.updateCaptionText("Second")
+        env.viewModel.capturePhotoWithCaptureBlock(group = groupB) { file ->
+            file.writeBytes(byteArrayOf(2))
+            Result.success(file)
+        }
+        runCurrent()
+        assertEquals(1, env.mediaProcessor.maxActiveOperations)
+
+        releaseFirstOperation.complete(Unit)
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS)
+        advanceUntilIdle()
+
+        assertTrue(env.mediaProcessor.operationCalls >= 2)
+        assertEquals(1, env.mediaProcessor.maxActiveOperations)
+        assertEquals(2, env.messages.sentCalls.size)
+    }
+
+    @Test
+    fun captureFlightResourceLeaseReleasesEachUniqueResourceExactlyOnce() {
+        val thumbnail = Any()
+        val watermark = Any()
+        val recycled = mutableListOf<Any>()
+        val lease = CaptureFlightResourceLease(thumbnail, watermark) { recycled += it }
+
+        assertFalse(lease.isReleased)
+        assertTrue(recycled.isEmpty())
+        lease.release()
+        lease.release()
+
+        assertTrue(lease.isReleased)
+        assertEquals(listOf(thumbnail, watermark), recycled)
+
+        val shared = Any()
+        val sharedRecycles = mutableListOf<Any>()
+        val sharedLease = CaptureFlightResourceLease(shared, shared) { sharedRecycles += it }
+        sharedLease.release()
+        sharedLease.release()
+        assertEquals(listOf(shared), sharedRecycles)
+    }
+
+    @Test
+    fun renderingFlightKeepsResourcesUntilOverlayStopsRenderingThenReleasesOnce() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val group = sampleGroup("g1", "Friends")
+        env.groups.setGroups(listOf(group))
+        advanceUntilIdle()
+        val captureFlight: () -> CaptureFlightEvent = {
+            val sendId = env.viewModel.capturePhotoWithCaptureBlock(group = group) { rawFile ->
+                rawFile.writeBytes(byteArrayOf(1, 2, 3))
+                Result.success(rawFile)
+            }
+            runCurrent()
+            val flight = requireNotNull(env.viewModel.uiState.value.activeFlight)
+            assertEquals(sendId, flight.sendId)
+            flight
+        }
+
+        // A new capture displaces a flight the overlay is still drawing: keep its bitmaps.
+        val first = captureFlight()
+        env.viewModel.onFlightRenderingChanged(first, true)
+        val second = captureFlight()
+        assertFalse(first.resourceLease.isReleased)
+        assertFalse(second.resourceLease.isReleased)
+
+        // Cancelling a flight that never started rendering releases it right away.
+        env.viewModel.cancelActiveFlight()
+        assertNull(env.viewModel.uiState.value.activeFlight)
+        assertTrue(second.resourceLease.isReleased)
+        assertFalse(first.resourceLease.isReleased)
+
+        // Cancelling a flight that is rendering defers release to the overlay leaving.
+        val third = captureFlight()
+        env.viewModel.onFlightRenderingChanged(third, true)
+        env.viewModel.cancelActiveFlight()
+        assertNull(env.viewModel.uiState.value.activeFlight)
+        assertFalse(third.resourceLease.isReleased)
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertFalse(first.resourceLease.isReleased)
+        assertFalse(third.resourceLease.isReleased)
+
+        env.viewModel.onFlightRenderingChanged(first, false)
+        env.viewModel.onFlightRenderingChanged(third, false)
+        assertTrue(first.resourceLease.isReleased)
+        assertTrue(third.resourceLease.isReleased)
+
+        // Late cancels after the overlay left are no-ops on the already-released lease.
+        env.viewModel.cancelActiveFlight(first.sendId)
+        env.viewModel.cancelActiveFlight()
+        assertTrue(first.resourceLease.isReleased)
+        assertTrue(third.resourceLease.isReleased)
+        env.viewModel.onCameraForegroundChanged(false)
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS)
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun offscreenWatermarkSizingPreservesAspectRatioAndMinimumDimensions() {
+        assertEquals(1080 to 1920, CameraViewModel.computeOffscreenWatermarkSize(720, 1280))
+        assertEquals(1296 to 1920, CameraViewModel.computeOffscreenWatermarkSize(1080, 1600))
+        assertEquals(1080 to 1920, CameraViewModel.computeOffscreenWatermarkSize(0, 1600))
+
+        val originalWidth = 2400
+        val originalHeight = 1400
+        val (width, height) = CameraViewModel.computeOffscreenWatermarkSize(originalWidth, originalHeight)
+        assertTrue(width >= 1080 && height >= 1920)
+        assertEquals(originalWidth.toFloat() / originalHeight, width.toFloat() / height, 0.001f)
+    }
+
+    @Test
+    fun mediaStorePublishesOnlyAfterSuccessfulWriteAndCleansFailures() {
+        val events = mutableListOf<String>()
+        publishMediaStoreAfterWrite(
+            insert = { events += "insert"; "row" },
+            write = { events += "write" },
+            publish = { events += "publish" },
+            cleanup = { events += "cleanup" },
+        )
+        assertEquals(listOf("insert", "write", "publish"), events)
+
+        val failedEvents = mutableListOf<String>()
+        val failed = runCatching {
+            publishMediaStoreAfterWrite(
+                insert = { failedEvents += "insert"; "row" },
+                write = {
+                    failedEvents += "write"
+                    throw IOException("Synthetic stream failure")
+                },
+                publish = { failedEvents += "publish" },
+                cleanup = { failedEvents += "cleanup" },
+            )
+        }
+        assertTrue(failed.exceptionOrNull() is IOException)
+        assertEquals(listOf("insert", "write", "cleanup"), failedEvents)
+
+        val rejected = runCatching {
+            publishMediaStoreAfterWrite<String>(
+                insert = { null },
+                write = { error("Write must not run") },
+                publish = { error("Publish must not run") },
+                cleanup = { error("Cleanup has no row") },
+            )
+        }
+        assertTrue(rejected.exceptionOrNull() is IOException)
+    }
+
+    @Test
+    fun deferredRecordingStartAfterCameraIsCoveredIsCancelledAndCleaned() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val controller = FakeVideoCaptureController()
+        val group = sampleGroup("g1", "Friends")
+        env.viewModel.onCameraForegroundChanged(true)
+        assertTrue(startVideo(env, group, controller))
+
+        env.viewModel.onCameraForegroundChanged(false)
+        runCurrent()
+
+        assertTrue(controller.startedFiles.isEmpty())
+        assertFalse(env.viewModel.uiState.value.isRecordingVideo)
+        assertNull(env.viewModel.uiState.value.recordingGroupId)
+        assertTrue(env.outboxDirectory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun stoppingDeferredRecordingResolvesCountdownWithoutAwaitingFinalize() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val controller = FakeVideoCaptureController()
+        val group = sampleGroup("g1", "Friends")
+        env.viewModel.onCameraForegroundChanged(true)
+        assertTrue(startVideo(env, group, controller))
+
+        env.viewModel.stopVideoRecording(controller)
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS + 500L)
+        runCurrent()
+        env.viewModel.onCameraForegroundChanged(false)
+
+        assertTrue(controller.startedFiles.isEmpty())
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertFalse(env.viewModel.uiState.value.isUploading)
+        assertTrue(env.messages.sentCalls.isEmpty())
+        assertTrue(env.outboxDirectory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun automaticVideoTerminationStartsAndResolvesCountdown() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val controller = FakeVideoCaptureController()
+        val group = sampleGroup("g1", "Friends")
+        env.viewModel.onCameraForegroundChanged(true)
+        runCurrent()
+        assertTrue(startVideo(env, group, controller))
+
+        controller.finalizeSuccess()
+        runCurrent()
+        assertFalse(env.viewModel.uiState.value.isRecordingVideo)
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS)
+        runCurrent()
+        env.viewModel.onCameraForegroundChanged(false)
+
+        assertEquals(1, env.messages.sentCalls.size)
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertFalse(env.viewModel.uiState.value.isUploading)
+        assertTrue(env.outboxDirectory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun videoFailureAfterStopResolvesCountdownAndCleansRecording() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val controller = FakeVideoCaptureController()
+        val group = sampleGroup("g1", "Friends")
+        env.viewModel.onCameraForegroundChanged(true)
+        runCurrent()
+        assertTrue(startVideo(env, group, controller))
+        env.viewModel.stopVideoRecording(controller)
+
+        controller.finalizeFailure()
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS + 500L)
+        runCurrent()
+        env.viewModel.onCameraForegroundChanged(false)
+
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertFalse(env.viewModel.uiState.value.isUploading)
+        assertTrue(env.messages.sentCalls.isEmpty())
+        assertTrue(env.outboxDirectory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun videoPreparationExceptionResolvesCountdownAndCleansAllOutputs() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val controller = FakeVideoCaptureController()
+        val group = sampleGroup("g1", "Friends")
+        env.mediaProcessor.videoPreparationFailure = IOException("Synthetic video preparation failure")
+        env.viewModel.onCameraForegroundChanged(true)
+        runCurrent()
+        assertTrue(startVideo(env, group, controller))
+        env.viewModel.stopVideoRecording(controller)
+        controller.finalizeSuccess()
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS + 500L)
+        runCurrent()
+        env.viewModel.onCameraForegroundChanged(false)
+
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertFalse(env.viewModel.uiState.value.isUploading)
+        assertTrue(env.messages.sentCalls.isEmpty())
+        assertTrue(env.outboxDirectory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun onlyAcceptedRecordingGestureCanDriveZoomAndSecondHoldIsRejected() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val controller = FakeVideoCaptureController()
+        val groupA = sampleGroup("gA", "Alpha")
+        val groupB = sampleGroup("gB", "Beta")
+        env.viewModel.onCameraForegroundChanged(true)
+        runCurrent()
+
+        assertTrue(startVideo(env, groupA, controller))
+        assertFalse(startVideo(env, groupB, controller))
+        assertEquals(groupA.id, env.viewModel.uiState.value.recordingGroupId)
+        env.viewModel.onVideoVerticalDragZoom(controller, -20f)
+        assertEquals(1, controller.zoomCommands.size)
+
+        env.viewModel.stopVideoRecording(controller)
+        env.viewModel.onVideoVerticalDragZoom(controller, -20f)
+        assertEquals(1, controller.zoomCommands.size)
+        controller.finalizeSuccess()
+        advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS)
+        runCurrent()
+        env.viewModel.onCameraForegroundChanged(false)
+        assertEquals(1, env.messages.sentCalls.size)
+    }
+
+    @Test
+    fun staleHoldAfterAutoStopCannotZoomOrStopTheNextTilesRecording() = runTest(testDispatcher) {
+        val env = createEnvironment(this)
+        val firstController = FakeVideoCaptureController()
+        val secondController = FakeVideoCaptureController()
+        val groupA = sampleGroup("gA", "Alpha")
+        val groupB = sampleGroup("gB", "Beta")
+        env.viewModel.onCameraForegroundChanged(true)
+        runCurrent()
+
+        try {
+            // Finger A holds tile A; the recording hits the duration cap and finalizes on its own
+            // while finger A is still down.
+            assertTrue(startVideo(env, groupA, firstController))
+            firstController.finalizeSuccess()
+            runCurrent()
+            assertFalse(env.viewModel.uiState.value.isRecordingVideo)
+
+            // Finger B holds tile B and starts the next recording.
+            assertTrue(startVideo(env, groupB, secondController))
+            assertEquals(groupB.id, env.viewModel.uiState.value.recordingGroupId)
+
+            // Finger A's stale hold moves and lifts: it must neither zoom nor stop B's recording.
+            env.viewModel.onVideoVerticalDragZoom(secondController, -20f, groupId = groupA.id)
+            env.viewModel.stopVideoRecording(secondController, groupId = groupA.id)
+            assertTrue(secondController.zoomCommands.isEmpty())
+            assertEquals(0, secondController.stopCalls)
+            assertTrue(env.viewModel.uiState.value.isRecordingVideo)
+            assertEquals(groupB.id, env.viewModel.uiState.value.recordingGroupId)
+
+            // Finger B still drives and ends its own recording.
+            env.viewModel.onVideoVerticalDragZoom(secondController, -20f, groupId = groupB.id)
+            assertEquals(1, secondController.zoomCommands.size)
+            env.viewModel.stopVideoRecording(secondController, groupId = groupB.id)
+            assertEquals(1, secondController.stopCalls)
+            assertFalse(env.viewModel.uiState.value.isRecordingVideo)
+            secondController.finalizeSuccess()
+            advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS)
+            runCurrent()
+            assertEquals(2, env.messages.sentCalls.size)
+        } finally {
+            // Stop the foreground inbox poll so a failed assertion cannot hang runTest.
+            env.viewModel.onCameraForegroundChanged(false)
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Test Harness & Fakes
     // -------------------------------------------------------------------------
@@ -640,11 +1406,16 @@ class CameraFeatureTest {
         val haptics: RecordingHapticsEngine,
         val mediaProcessor: RecordingCaptureMediaProcessor,
         val autoSaver: RecordingAutoSaver,
+        val outboxDirectory: File,
     )
 
     private fun createEnvironment(
         scope: TestScope,
         sensorAccessProvider: SensorAccessProvider = AlwaysAuthorizedSensorAccessProvider,
+        outboxDirectory: File? = null,
+        sensorPreferencesStore: GroupCapturePreferencesStore? = null,
+        sensorCoordinator: CaptureSensorCoordinator? = null,
+        motionSensor: MotionSensor? = null,
     ): TestEnvironment {
         val groups = FakeGroupRepository()
         val messages = FakeMessageRepository()
@@ -654,7 +1425,7 @@ class CameraFeatureTest {
         val haptics = RecordingHapticsEngine()
         val mediaProcessor = RecordingCaptureMediaProcessor()
         val autoSaver = RecordingAutoSaver()
-        val outboxDir = tempFolder.newFolder("outbox_${System.nanoTime()}")
+        val outboxDir = outboxDirectory ?: tempFolder.newFolder("outbox_${System.nanoTime()}")
 
         val store = ViewModelStore()
         activeStores.add(store)
@@ -669,6 +1440,9 @@ class CameraFeatureTest {
                     appPreferencesRepository = preferences,
                     reachabilityMonitor = reachability,
                     haptics = haptics,
+                    sensorPreferencesStore = sensorPreferencesStore,
+                    sensorCoordinator = sensorCoordinator,
+                    motionSensor = motionSensor,
                     sensorAccessProvider = sensorAccessProvider,
                     mediaProcessor = mediaProcessor,
                     autoSaver = autoSaver,
@@ -690,6 +1464,7 @@ class CameraFeatureTest {
             haptics = haptics,
             mediaProcessor = mediaProcessor,
             autoSaver = autoSaver,
+            outboxDirectory = outboxDir,
         )
     }
 
@@ -699,6 +1474,19 @@ class CameraFeatureTest {
         ownerUid = "owner-1",
         isOwned = true,
         iconSpec = GroupIconSpec(),
+    )
+
+    private fun startVideo(
+        env: TestEnvironment,
+        group: FlashGroup,
+        controller: VideoCaptureController,
+    ): Boolean = env.viewModel.startVideoRecording(
+        group = group,
+        cameraController = controller,
+        previewWidthPx = 1080,
+        previewHeightPx = 1920,
+        previewWidthDp = 390f,
+        reduceMotion = false,
     )
 
     private data class SentMediaCall(
@@ -716,6 +1504,26 @@ class CameraFeatureTest {
 
     private class RecordingCaptureMediaProcessor : CaptureMediaProcessor {
         val preparedPhotoCalls = mutableListOf<PreparedPhotoCall>()
+        var operationHook: suspend () -> Unit = {}
+        var photoPreparationFailure: Throwable? = null
+        var videoPreparationFailure: Throwable? = null
+        var activeOperations = 0
+            private set
+        var maxActiveOperations = 0
+            private set
+        var operationCalls = 0
+            private set
+
+        private suspend fun trackOperation() {
+            activeOperations += 1
+            operationCalls += 1
+            maxActiveOperations = maxOf(maxActiveOperations, activeOperations)
+            try {
+                operationHook()
+            } finally {
+                activeOperations -= 1
+            }
+        }
 
         override suspend fun decodePhotoThumbnail(file: File, reduceMotion: Boolean): Bitmap? = null
 
@@ -730,7 +1538,10 @@ class CameraFeatureTest {
             previewWidthPx: Int,
             previewHeightPx: Int,
             referenceWidthDp: Float,
-        ): Bitmap? = null
+        ): Bitmap? {
+            trackOperation()
+            return null
+        }
 
         override suspend fun preparePhotoForSend(
             rawPhotoFile: File,
@@ -743,6 +1554,8 @@ class CameraFeatureTest {
             metadata: PlaybackMetadata,
         ): Result<File> {
             preparedPhotoCalls.add(PreparedPhotoCall(editState, hasWatermark, metadata))
+            trackOperation()
+            photoPreparationFailure?.let { throw it }
             return runCatching {
                 outputFile.parentFile?.mkdirs()
                 rawPhotoFile.copyTo(outputFile, overwrite = true)
@@ -761,14 +1574,72 @@ class CameraFeatureTest {
             metadata: PlaybackMetadata,
             musicTrack: MusicTrack?,
             soundtrack: VideoSoundtrack?,
-        ): Result<File> = Result.success(rawVideoFile)
+        ): Result<File> {
+            trackOperation()
+            videoPreparationFailure?.let { throw it }
+            return Result.success(rawVideoFile)
+        }
     }
 
     private class RecordingAutoSaver : CaptureAutoSaver {
         val savedMediaTypes = mutableListOf<CaptureMediaType>()
+        val savedFileNames = mutableListOf<String>()
         override suspend fun autoSave(file: File, mediaType: CaptureMediaType): Result<Unit> {
             savedMediaTypes.add(mediaType)
+            savedFileNames.add(file.name)
             return Result.success(Unit)
+        }
+    }
+
+    private class FakeVideoCaptureController : VideoCaptureController {
+        private val _state = MutableStateFlow(CameraState(isBound = true))
+        override val state: StateFlow<CameraState> = _state.asStateFlow()
+        val startedFiles = mutableListOf<File>()
+        val zoomCommands = mutableListOf<CameraZoomCommand>()
+        var stopCalls = 0
+            private set
+        private var finalizeCallback: ((Result<VideoRecordingResult>) -> Unit)? = null
+
+        override fun handleZoomCommand(command: CameraZoomCommand) {
+            zoomCommands += command
+        }
+
+        override fun primeRecording(touchDownRealtimeMs: Long) = Unit
+
+        override fun discardPrimedRecording() = Unit
+
+        override fun startRecording(
+            outputFile: File,
+            withAudio: Boolean,
+            resetZoomOnStopAnimated: Boolean,
+            onWarningTick: ((thresholdMs: Long) -> Unit)?,
+            onFinalized: (Result<VideoRecordingResult>) -> Unit,
+        ): Boolean {
+            outputFile.writeBytes(byteArrayOf(1, 2, 3))
+            startedFiles += outputFile
+            finalizeCallback = onFinalized
+            return true
+        }
+
+        override fun stopRecording() {
+            stopCalls += 1
+        }
+
+        fun finalizeSuccess() {
+            val file = startedFiles.single()
+            finalizeCallback?.invoke(
+                Result.success(
+                    VideoRecordingResult(
+                        file = file,
+                        durationMs = 1_000L,
+                        segments = emptyList(),
+                    ),
+                ),
+            )
+        }
+
+        fun finalizeFailure() {
+            finalizeCallback?.invoke(Result.failure(IOException("Synthetic recording failure")))
         }
     }
 
@@ -846,6 +1717,10 @@ class CameraFeatureTest {
 
         private val _friends = MutableStateFlow<List<FlashUser>>(emptyList())
         override val friends: StateFlow<List<FlashUser>> = _friends.asStateFlow()
+
+        fun setCurrentUser(user: FlashUser?) {
+            _currentUser.value = user
+        }
 
         override suspend fun updateProfile(displayName: String, avatarBytes: ByteArray?): Result<FlashUser> =
             Result.success(_currentUser.value!!)

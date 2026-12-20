@@ -6,6 +6,8 @@ import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.MusicTrack
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,6 +29,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MusicProviderAndSpotifyTest {
@@ -327,6 +330,42 @@ class MusicProviderAndSpotifyTest {
         assertFalse(MusicUrlSecurity.isAllowedArtworkUrl("https://evil.example/cover.jpg"))
     }
 
+    @Test
+    fun youtubeMusicDestinationsAreValidatedBeforeLaunch() {
+        val validDestinations = listOf(
+            "https://music.youtube.com",
+            "https://music.youtube.com/",
+            "https://music.youtube.com/watch?v=$sampleYouTubeId",
+            "https://music.youtube.com/watch?v=$sampleYouTubeId&list=RDAMVM$sampleYouTubeId",
+            PlaybackSong.buildYouTubeMusicSearchUrl("A+B & C", "X #2"),
+        )
+        for (url in validDestinations) {
+            assertTrue("Expected allowed destination: $url", MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl(url))
+        }
+
+        val invalidDestinations = listOf(
+            "",
+            "file:///tmp/track.mp3",
+            "intent://music.youtube.com/watch?v=$sampleYouTubeId",
+            "http://music.youtube.com/watch?v=$sampleYouTubeId",
+            "https://evil.example/watch?v=$sampleYouTubeId",
+            "https://music.youtube.com.evil.example/watch?v=$sampleYouTubeId",
+            "https://music.youtube.com@evil.example/watch?v=$sampleYouTubeId",
+            "https://music.youtube.com:8443/watch?v=$sampleYouTubeId",
+            "https://music.youtube.com/redirect?q=https%3A%2F%2Fevil.example",
+            "https://music.youtube.com/watch?v=short",
+            "https://music.youtube.com/watch",
+            "https://music.youtube.com/watch?v=$sampleYouTubeId&v=dQw4w9WgXcQ",
+            "https://music.youtube.com/search?q=%20%20",
+            "https://music.youtube.com/search?q=one&q=two",
+            "https://music.youtube.com/?q=https%3A%2F%2Fevil.example",
+            "https://youtu.be/$sampleYouTubeId",
+        )
+        for (url in invalidDestinations) {
+            assertFalse("Expected rejected destination: $url", MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl(url))
+        }
+    }
+
     // --- 4. Spotify OAuth, Web API via MockWebServer ---
 
     @Test
@@ -466,7 +505,7 @@ class MusicProviderAndSpotifyTest {
     }
 
     @Test
-    fun spotifyPrivateSessionAndPodcastEpisodesAreExcluded() {
+    fun spotifyPrivateSessionPodcastEpisodesAndBlankTitlesAreExcluded() {
         val privatePlayback = SpotifyPlayback(
             device = SpotifyDevice(isPrivateSession = true, isRestricted = false),
             item = SpotifyTrackItem(
@@ -493,6 +532,62 @@ class MusicProviderAndSpotifyTest {
             isPlaying = true,
         )
         assertNull(episodePlayback.track)
+
+        val unapprovedArtwork = SpotifyTrackItem(
+            id = sampleSpotifyId,
+            name = "Track",
+            type = "track",
+            album = SpotifyAlbum(images = listOf(SpotifyCover("https://evil.example/cover.jpg"))),
+        ).toTrack()
+        assertNull(unapprovedArtwork!!.artworkUrl)
+        val approvedArtwork = SpotifyTrackItem(
+            id = sampleSpotifyId,
+            name = "Track",
+            type = "track",
+            album = SpotifyAlbum(images = listOf(SpotifyCover("https://i.scdn.co/image/approved"))),
+        ).toTrack()
+        assertEquals("https://i.scdn.co/image/approved", approvedArtwork!!.artworkUrl)
+
+        val blankTitlePlayback = episodePlayback.copy(
+            item = episodePlayback.item?.copy(name = " \n\t ", type = "track"),
+        )
+        assertNull(blankTitlePlayback.track)
+
+        val trimmedTitle = episodePlayback.item?.copy(name = "  Usable Title  ", type = "track")
+        assertEquals("Usable Title", trimmedTitle?.toTrack()?.title)
+    }
+
+    @Test
+    fun spotifyPreviewSurvivesTransientStatesButNotKnownTrackOrDeviceChanges() {
+        val spotify = SpotifyAuthAndApiClient(clientId = "", tokenStore = InMemorySpotifyTokenStore())
+        val id = SpotifyTrackId.fromRaw(sampleSpotifyId)!!
+        fun playback(
+            trackId: String? = sampleSpotifyId,
+            deviceId: String? = "phone",
+            isPlaying: Boolean = true,
+        ) = SpotifyPlayback(
+            device = SpotifyDevice(id = deviceId, isPrivateSession = false, isRestricted = null),
+            item = trackId?.let {
+                SpotifyTrackItem(id = it, name = "Title", type = "track", durationMs = 100_000L)
+            },
+            isPlaying = isPlaying,
+        )
+
+        spotify.beginPreview(id, deviceId = null)
+        spotify.observePreview(null)
+        assertEquals(id, spotify.previewTrackId)
+        spotify.observePreview(playback(isPlaying = false))
+        assertEquals(id, spotify.previewTrackId)
+        spotify.observePreview(playback(trackId = null, isPlaying = false))
+        assertEquals(id, spotify.previewTrackId)
+        spotify.observePreview(playback(trackId = secondSpotifyId))
+        assertNull(spotify.previewTrackId)
+
+        spotify.beginPreview(id, deviceId = "phone")
+        spotify.observePreview(playback(isPlaying = false))
+        assertEquals(id, spotify.previewTrackId)
+        spotify.observePreview(playback(deviceId = "speaker"))
+        assertNull(spotify.previewTrackId)
     }
 
     // --- 6. 5-Second Rewind Clamping & Time Formatting ---
@@ -588,6 +683,45 @@ class MusicProviderAndSpotifyTest {
         assertNull(coordinator.state.value.track)
         assertNull(coordinator.applyMusicToMetadata(video).musicUrl)
         assertFalse(coordinator.state.value.syncEnabled)
+    }
+
+    @Test
+    fun accountTransitionDisconnectsSpotifyAndClearsAttachedPlayback() = runTest(UnconfinedTestDispatcher()) {
+        val tokenStore = InMemorySpotifyTokenStore().apply {
+            writeRefreshToken("com.joeblau.flashpaper.spotify.refresh.$validClientId", "saved-refresh")
+        }
+        val spotify = SpotifyAuthAndApiClient(clientId = validClientId, tokenStore = tokenStore)
+        val coordinator = MusicProviderCoordinator(
+            youtubeMusicController = FakeYouTubeMusicController(),
+            spotifyClient = spotify,
+            preferenceStore = InMemoryMusicPreferenceStore(MusicProviderType.SPOTIFY),
+            scope = backgroundScope,
+        )
+        coordinator.onSpotifyPlaybackUpdate(
+            SpotifyPlayback(
+                device = SpotifyDevice(id = "phone", isPrivateSession = false, isRestricted = false),
+                item = SpotifyTrackItem(
+                    id = sampleSpotifyId,
+                    name = "Live Song",
+                    type = "track",
+                    durationMs = 140_000L,
+                    artists = listOf(SpotifyArtist("Live Artist")),
+                ),
+                progressMs = 21_000L,
+                isPlaying = true,
+            ),
+        )
+        coordinator.setSyncEnabled(true)
+        assertTrue(coordinator.state.value.syncEnabled)
+
+        coordinator.resetForAccountTransition()
+
+        assertFalse(coordinator.state.value.syncEnabled)
+        assertNull(coordinator.state.value.track)
+        assertEquals(0L, coordinator.playbackPositionMs.value)
+        assertFalse(spotify.isConnected)
+        assertNull(tokenStore.readRefreshToken("com.joeblau.flashpaper.spotify.refresh.$validClientId"))
+        assertNull(coordinator.applyMusicToMetadata(PlaybackMetadata()).musicUrl)
     }
 
     @Test
@@ -760,6 +894,61 @@ class MusicProviderAndSpotifyTest {
         }
 
     @Test
+    fun spotifyFinishPreviewAllowsUnknownAndRejectsRestrictedDevices() = runTest {
+        var restrictionJson = "null"
+        val pauseCalls = CopyOnWriteArrayList<String>()
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path == "/api/token" -> MockResponse().setResponseCode(200)
+                        .setBody("""{"access_token":"tok","expires_in":3600}""")
+                    path == "/v1/me/player" -> MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "device":{"id":"phone","is_private_session":false,"is_restricted":$restrictionJson},
+                          "is_playing":true,
+                          "item":{"id":"$sampleSpotifyId","name":"Preview Track","type":"track","duration_ms":180000}
+                        }
+                        """.trimIndent(),
+                    )
+                    path.startsWith("/v1/me/player/pause") -> {
+                        pauseCalls.add(path)
+                        MockResponse().setResponseCode(204)
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val store = InMemorySpotifyTokenStore().apply {
+                writeRefreshToken("com.joeblau.flashpaper.spotify.refresh.$validClientId", "refresh-1")
+            }
+            val spotify = SpotifyAuthAndApiClient(
+                clientId = validClientId,
+                tokenStore = store,
+                accountsBaseUrl = baseUrl,
+                apiBaseUrl = baseUrl,
+            )
+            val id = SpotifyTrackId.fromRaw(sampleSpotifyId)!!
+
+            spotify.beginPreview(id, deviceId = "phone")
+            spotify.finishPreview()
+            assertEquals(listOf("/v1/me/player/pause?device_id=phone"), pauseCalls)
+
+            restrictionJson = "true"
+            spotify.beginPreview(id, deviceId = "phone")
+            spotify.finishPreview()
+            assertEquals(1, pauseCalls.size)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun spotifyPkceAuthorizationExchangeInvalidGrantAndRateLimit429() = runTest {
         var nowMs = 1_000_000L
         var tokenHits = 0
@@ -837,6 +1026,71 @@ class MusicProviderAndSpotifyTest {
                 assertNull(store.readRefreshToken(accountKey))
                 assertEquals(2, tokenHits)
             }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun expiredAccessTokenRetriesWithOneCoalescedRefreshAcrossConcurrentPlaybackReads() = runTest {
+        var nowMs = 1_000_000L
+        val tokenHits = AtomicInteger(0)
+        val expiredOldRequests = AtomicInteger(0)
+        val refreshedRequests = AtomicInteger(0)
+        var rejectOldToken = false
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path.orEmpty()) {
+                    "/api/token" -> {
+                        val tokenNumber = tokenHits.incrementAndGet()
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"access_token":"access-$tokenNumber","expires_in":61}""",
+                        )
+                    }
+                    "/v1/me/player" -> when (request.getHeader("Authorization")) {
+                        "Bearer access-1" -> if (rejectOldToken) {
+                            expiredOldRequests.incrementAndGet()
+                            MockResponse().setResponseCode(401)
+                        } else {
+                            MockResponse().setResponseCode(204)
+                        }
+                        "Bearer access-2" -> {
+                            refreshedRequests.incrementAndGet()
+                            MockResponse().setResponseCode(204)
+                        }
+                        else -> MockResponse().setResponseCode(401)
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val store = InMemorySpotifyTokenStore().apply {
+                writeRefreshToken("com.joeblau.flashpaper.spotify.refresh.$validClientId", "saved-refresh")
+            }
+            val client = SpotifyAuthAndApiClient(
+                clientId = validClientId,
+                tokenStore = store,
+                accountsBaseUrl = baseUrl,
+                apiBaseUrl = baseUrl,
+                clockMs = { nowMs },
+            )
+
+            client.fetchPlayback()
+            assertEquals(1, tokenHits.get())
+            rejectOldToken = true
+            listOf(
+                async { client.fetchPlayback() },
+                async { client.fetchPlayback() },
+            ).awaitAll()
+
+            assertEquals(2, tokenHits.get())
+            assertTrue(expiredOldRequests.get() >= 1)
+            assertEquals(2, refreshedRequests.get())
+            assertEquals("saved-refresh", store.readRefreshToken("com.joeblau.flashpaper.spotify.refresh.$validClientId"))
         } finally {
             server.shutdown()
         }

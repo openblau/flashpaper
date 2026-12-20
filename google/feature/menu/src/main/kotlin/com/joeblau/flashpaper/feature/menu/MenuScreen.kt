@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.haptics.confirm
 import com.joeblau.flashpaper.core.model.AppPreferencesRepository
@@ -95,16 +96,21 @@ import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.MessageRepository
 import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.UserRepository
+import com.joeblau.flashpaper.core.model.profileAvatarCacheKey
 import com.joeblau.flashpaper.core.music.MusicProviderMeta
 import com.joeblau.flashpaper.core.music.ProviderBadgeIcon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -261,7 +267,10 @@ class MenuController(
     private val haptics: HapticsEngine? = null,
     private val resolvedMusicProviderFlow: StateFlow<MusicProviderType>? = null,
     initialAutoFlushPolicy: AutoFlushPolicy = AutoFlushPolicy.OFF,
-    private val onAutoFlushPolicyChanged: ((AutoFlushPolicy) -> Unit)? = null,
+    private val autoFlushPolicyFlow: StateFlow<AutoFlushPolicy>? = null,
+    /** Persists the selected policy. The controller awaits it before running any automatic flush. */
+    private val onAutoFlushPolicyChanged: (suspend (AutoFlushPolicy) -> Unit)? = null,
+    private val onManualFlush: (suspend (MessageFlushWindow) -> Result<Int>)? = null,
     private val playStoreInviteUrl: String? = null,
     private val onDeleteAccount: (suspend () -> Result<Unit>)? = null,
     scope: CoroutineScope? = null,
@@ -319,6 +328,13 @@ class MenuController(
                 }
             }
         }
+        if (autoFlushPolicyFlow != null && scope != null) {
+            scope.launch {
+                autoFlushPolicyFlow.collectLatest { policy ->
+                    _uiState.update { it.copy(autoFlushPolicy = policy) }
+                }
+            }
+        }
     }
 
     fun refreshDynamicState() {
@@ -335,6 +351,7 @@ class MenuController(
                 visualizerEnabled = appPreferences.visualizerEnabled.value,
                 musicPreference = pref,
                 resolvedMusicProvider = resolved,
+                autoFlushPolicy = autoFlushPolicyFlow?.value ?: it.autoFlushPolicy,
             )
         }
     }
@@ -459,7 +476,8 @@ class MenuController(
         }
 
         return try {
-            val result = messageRepository.flushUndownloadedMessages(manual = true)
+            val result = onManualFlush?.invoke(window)
+                ?: messageRepository.flushUndownloadedMessages(manual = true)
             result.fold(
                 onSuccess = { deletedCount ->
                     haptics?.confirm(true)
@@ -514,13 +532,30 @@ class MenuController(
 
     suspend fun selectAutoFlushPolicy(policy: AutoFlushPolicy) {
         haptics?.play(HapticCue.SELECTION)
+        val previousPolicy = _uiState.value.autoFlushPolicy
         _uiState.update {
             it.copy(
                 autoFlushPolicy = policy,
                 showAutoFlushSheet = false,
             )
         }
-        onAutoFlushPolicyChanged?.invoke(policy)
+        // The automatic flush reads the persisted policy, so it must not run until the new
+        // policy is stored; otherwise it would delete with the window the user just replaced.
+        try {
+            onAutoFlushPolicyChanged?.invoke(policy)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            haptics?.play(HapticCue.ERROR)
+            _uiState.update {
+                it.copy(
+                    autoFlushPolicy = autoFlushPolicyFlow?.value ?: previousPolicy,
+                    alertTitle = "Auto-Flush Not Saved",
+                    alertMessage = error.localizedMessage ?: "Couldn't save the auto-flush setting.",
+                )
+            }
+            return
+        }
         if (policy != AutoFlushPolicy.OFF) {
             runCatching {
                 messageRepository.flushUndownloadedMessages(manual = false)
@@ -577,6 +612,14 @@ class MenuController(
         }
     }
 
+    /**
+     * The confirmed account deletion runs detached from the caller (#95, C0314): cancelling the
+     * menu or the calling coroutine never abandons a half-finished deletion. The caller's wait is
+     * still cancellable so the dialog can reset its progress (#107, C0570); a retry while the
+     * original deletion is in flight joins that same operation instead of starting a second one.
+     */
+    private var deleteAccountOperation: Deferred<Result<Unit>>? = null
+
     suspend fun confirmDeleteAccount(): Result<Unit> {
         val snapshot = _uiState.value
         if (snapshot.isDeletingAccount) {
@@ -592,7 +635,11 @@ class MenuController(
         _uiState.update { it.copy(isDeletingAccount = true, deleteAccountError = null) }
 
         return try {
-            val result = (onDeleteAccount ?: authRepository::deleteAccount).invoke()
+            val operation = deleteAccountOperation?.takeIf { it.isActive }
+                ?: CoroutineScope(currentCoroutineContext() + NonCancellable).async {
+                    (onDeleteAccount ?: authRepository::deleteAccount).invoke()
+                }.also { deleteAccountOperation = it }
+            val result = operation.await()
             result.fold(
                 onSuccess = {
                     haptics?.confirm(true)
@@ -1498,7 +1545,7 @@ fun MenuScreen(
  *   right vertical stack with user display name + `"Edit profile or use your contact card"`.
  */
 @Composable
-private fun ProfileHeaderRow(
+internal fun ProfileHeaderRow(
     user: FlashUser?,
     displayName: String,
     onRowClick: () -> Unit,
@@ -1513,10 +1560,12 @@ private fun ProfileHeaderRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val context = LocalContext.current
         val avatarModel: Any? by produceState<Any?>(
             initialValue = user?.avatarUrl?.takeIf { it.isNotBlank() },
             user?.localAvatarPath,
             user?.avatarUrl,
+            user?.updatedAtEpochMs,
         ) {
             value = withContext(Dispatchers.IO) {
                 val localFile = user?.localAvatarPath?.takeIf { it.isNotBlank() }?.let(::File)
@@ -1525,6 +1574,17 @@ private fun ProfileHeaderRow(
                     !user?.avatarUrl.isNullOrBlank() -> user?.avatarUrl
                     else -> null
                 }
+            }
+        }
+
+        val avatarCacheKey = user?.let(::profileAvatarCacheKey)
+        val avatarRequest = remember(context, avatarModel, avatarCacheKey) {
+            avatarModel?.let { model ->
+                ImageRequest.Builder(context)
+                    .data(model)
+                    .memoryCacheKey(avatarCacheKey)
+                    .diskCacheKey(avatarCacheKey)
+                    .build()
             }
         }
 
@@ -1537,9 +1597,9 @@ private fun ProfileHeaderRow(
                 .semantics { contentDescription = "Change profile photo" },
             contentAlignment = Alignment.Center,
         ) {
-            if (avatarModel != null) {
+            if (avatarRequest != null) {
                 AsyncImage(
-                    model = avatarModel,
+                    model = avatarRequest,
                     contentDescription = "Profile avatar",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),

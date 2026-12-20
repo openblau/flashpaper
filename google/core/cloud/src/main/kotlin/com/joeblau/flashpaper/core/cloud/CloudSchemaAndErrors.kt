@@ -27,6 +27,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -52,6 +53,15 @@ object CloudRecordType {
  * 1:1 mirror of Apple's `CloudKitKeys.swift` (`UserAliasKey`, `GroupKey`, `MessageKey`, `CryptoKey`)
  * paired with Firestore collections and legacy Cloud Storage paths.
  */
+internal object AccountIdentifier {
+    private val VALID = Regex("[A-Za-z0-9._-]{1,128}")
+
+    fun isValid(value: String): Boolean = VALID.matches(value)
+
+    fun validDistinct(values: Collection<String>): List<String> =
+        values.filter(::isValid).distinct()
+}
+
 object CloudSchema {
     const val COLLECTION_USERS: String = "users"
     const val COLLECTION_PUBLIC_KEYS: String = "publicKeys"
@@ -65,6 +75,27 @@ object CloudSchema {
     const val SUBCOLLECTION_DEVICES: String = "devices"
     const val SUBCOLLECTION_DEVICE_TOKENS: String = SUBCOLLECTION_DEVICES
 
+    const val MAX_GROUP_ID_LENGTH: Int = 128
+    private val GROUP_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,$MAX_GROUP_ID_LENGTH}")
+    private val MEMBER_UID_PATTERN = Regex("[A-Za-z0-9._-]{1,128}")
+
+    fun isValidGroupId(id: String): Boolean = GROUP_ID_PATTERN.matches(id)
+
+    fun isUsableMemberUid(uid: String): Boolean = uid != "." && uid != ".." && MEMBER_UID_PATTERN.matches(uid)
+
+    fun isSupportedDeliveryFolder(folder: String): Boolean {
+        if (folder == COLLECTION_PUBLIC_MESSAGES) return true
+        val parts = folder.split('/')
+        return parts.size == 3 && parts[0] == COLLECTION_GROUPS && isValidGroupId(parts[1]) &&
+            (parts[2] == SUBCOLLECTION_MESSAGES || parts[2] == SUBCOLLECTION_VIDEO_ENVELOPES)
+    }
+
+    fun deliveryFolderForDocumentPath(documentPath: String): String? {
+        val folder = documentPath.substringBeforeLast('/', missingDelimiterValue = "")
+        val recordId = documentPath.substringAfterLast('/', missingDelimiterValue = "")
+        return folder.takeIf { recordId.isNotEmpty() && isSupportedDeliveryFolder(it) }
+    }
+
     const val PRIVATE_KEY_DOCUMENT_ID: String = "flashpaper-private-key"
 
     fun userDeviceDocumentPath(uid: String, deviceId: String): String =
@@ -72,7 +103,19 @@ object CloudSchema {
 
     fun userAliasDocumentId(uid: String): String = "flashpaper-user-$uid"
 
-    fun publicKeyDocumentId(uid: String): String = "flashpaper-public-key-$uid"
+    fun publicKeyDocumentId(uid: String, agreementPublicKey: ByteArray? = null): String {
+        val base = "flashpaper-public-key-$uid"
+        if (agreementPublicKey == null) return base
+        val digest = MessageDigest.getInstance("SHA-256").digest(agreementPublicKey)
+        val suffix = buildString(digest.size * 2) {
+            for (byte in digest) {
+                val value = byte.toInt() and 0xff
+                append("0123456789abcdef"[value ushr 4])
+                append("0123456789abcdef"[value and 0x0f])
+            }
+        }
+        return "$base-$suffix"
+    }
 
     fun avatarStoragePath(uid: String): String = "avatars/$uid/profile.jpg"
 
@@ -200,6 +243,13 @@ sealed class CloudSyncError(
         cause: Throwable? = null,
     ) : CloudSyncError(message, cause)
 
+    class PartialCleanup(
+        val deletedCount: Int,
+        val failedCount: Int,
+    ) : CloudSyncError(
+        "Deleted $deletedCount messages; $failedCount could not be removed. Try again to finish cleanup.",
+    )
+
     companion object {
         const val MAX_SIGN_IN_RETRY_DELAY_SECONDS: Double = 5.0
 
@@ -257,7 +307,15 @@ object ProfileName {
     fun usable(name: String?): String? {
         val trimmed = name?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         if (trimmed.lowercase(Locale.US) in DISALLOWED_DEFAULTS) return null
+        if (trimmed.length > Constants.MAX_CLOUD_NAME_LENGTH) return null
         return trimmed
+    }
+}
+
+object GroupName {
+    fun usable(name: String?): String? {
+        val trimmed = name?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return trimmed.takeIf { it.length <= Constants.MAX_CLOUD_NAME_LENGTH }
     }
 }
 
@@ -318,22 +376,14 @@ object AvatarImageProcessor {
 
     /**
      * Center-crops and compresses [rawImageBytes] into a 256×256 JPEG `<= 32_000` bytes.
-     * In pure JVM unit tests where Android [BitmapFactory] returns `null`, returns [rawImageBytes]
-     * untouched if it is non-empty and within [Constants.AVATAR_MAX_BYTES].
+     * Returns `null` when the input cannot be decoded as an image or no non-empty JPEG fits the
+     * budget, so unreadable bytes are never published as a profile photo.
      */
     fun compressProfileAvatar(rawImageBytes: ByteArray): ByteArray? {
         if (rawImageBytes.isEmpty()) return null
-        val decoded: Bitmap? = runCatching {
+        val decoded: Bitmap = runCatching {
             BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size)
-        }.getOrNull()
-
-        if (decoded == null) {
-            return if (rawImageBytes.size <= Constants.AVATAR_MAX_BYTES) {
-                rawImageBytes.copyOf()
-            } else {
-                null
-            }
-        }
+        }.getOrNull() ?: return null
 
         val width = decoded.width
         val height = decoded.height
@@ -354,22 +404,23 @@ object AvatarImageProcessor {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             canvas.drawBitmap(decoded, src, dst, paint)
 
-            var compressed: ByteArray? = null
-            for (quality in AVATAR_JPEG_QUALITIES) {
+            firstAvatarJpegWithinBudget { quality ->
                 val out = ByteArrayOutputStream()
-                if (square.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
-                    val candidate = out.toByteArray()
-                    if (candidate.size <= APPLE_EXIF_SAFE_AVATAR_MAX_BYTES) {
-                        compressed = candidate
-                        break
-                    }
-                }
+                if (square.compress(Bitmap.CompressFormat.JPEG, quality, out)) out.toByteArray() else null
             }
-            compressed
         } finally {
             decoded.recycle()
             square.recycle()
         }
+    }
+
+    /** Returns the first non-empty encoded avatar within the EXIF-safe budget, trying qualities high to low. */
+    internal fun firstAvatarJpegWithinBudget(encode: (quality: Int) -> ByteArray?): ByteArray? {
+        for (quality in AVATAR_JPEG_QUALITIES) {
+            val candidate = encode(quality) ?: continue
+            if (candidate.isNotEmpty() && candidate.size <= APPLE_EXIF_SAFE_AVATAR_MAX_BYTES) return candidate
+        }
+        return null
     }
 
     /**
@@ -425,15 +476,19 @@ object MediaStoragePaths {
     private const val GROUP_ICONS_DIR = "group-icons"
     private const val PENDING_INVITES_FILE = "PendingGroupInvites.enc"
 
-    fun inboxDirectory(rootDir: File, uid: String? = null): File {
-        val base = File(rootDir, INBOX_DIR)
+    private fun accountDirectory(base: File, uid: String?): File {
         val cleanUid = uid?.trim()?.takeIf { it.isNotEmpty() }?.replace(Regex("[^A-Za-z0-9._-]"), "_")
         return if (cleanUid != null) File(base, cleanUid) else base
     }
 
-    fun outboxDirectory(rootDir: File): File = File(rootDir, OUTBOX_DIR)
+    fun inboxDirectory(rootDir: File, uid: String? = null): File =
+        accountDirectory(File(rootDir, INBOX_DIR), uid)
 
-    fun encryptedOutboxDirectory(rootDir: File): File = File(rootDir, ENCRYPTED_OUTBOX_DIR)
+    fun outboxDirectory(rootDir: File, uid: String? = null): File =
+        accountDirectory(File(rootDir, OUTBOX_DIR), uid)
+
+    fun encryptedOutboxDirectory(rootDir: File, uid: String? = null): File =
+        accountDirectory(File(rootDir, ENCRYPTED_OUTBOX_DIR), uid)
 
     fun avatarsDirectory(rootDir: File): File = File(rootDir, AVATARS_DIR)
 
@@ -443,8 +498,8 @@ object MediaStoragePaths {
 
     fun ensureDirectories(rootDir: File, uid: String? = null) {
         inboxDirectory(rootDir, uid).mkdirs()
-        outboxDirectory(rootDir).mkdirs()
-        encryptedOutboxDirectory(rootDir).mkdirs()
+        outboxDirectory(rootDir, uid).mkdirs()
+        encryptedOutboxDirectory(rootDir, uid).mkdirs()
         avatarsDirectory(rootDir).mkdirs()
         groupIconsDirectory(rootDir).mkdirs()
     }
@@ -476,8 +531,8 @@ object MediaStoragePaths {
         return File(dir, "${sortableTimestampUuid(capturedAtEpochMs)}.$ext")
     }
 
-    fun cleanUpEncryptedOutbox(rootDir: File) {
-        val dir = encryptedOutboxDirectory(rootDir)
+    fun cleanUpEncryptedOutbox(rootDir: File, uid: String? = null) {
+        val dir = encryptedOutboxDirectory(rootDir, uid)
         if (!dir.exists() || !dir.isDirectory) return
         dir.listFiles()?.forEach { file ->
             runCatching { file.delete() }

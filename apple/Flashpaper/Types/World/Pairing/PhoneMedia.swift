@@ -117,7 +117,7 @@ nonisolated struct PeerDriveMedia: Codable, Equatable, Sendable {
         guard sender.owned, matches(sender, inbound: true) else { return [] }
         return members.filter {
             $0.owned && $0.group == group && $0.peer != sender.peer &&
-                $0.state == .member && $0.generation <= sent
+                $0.state == .member && $0.generation <= sent + Self.dayMS
         }
     }
 
@@ -424,9 +424,15 @@ private nonisolated struct TrackedDriveUpload: Codable, Equatable, Sendable {
 /// recipients send back silent `FPD2` delivery receipts (or after 24 hours).
 @MainActor
 final class PhoneMedia {
+    struct SessionID: Hashable {
+        let local: Data
+        let peer: Data
+    }
+
     static let shared = PhoneMedia()
 
-    private let push = PeerPush.shared
+    private let pushOverride: PeerPush?
+    private var push: PeerPush { pushOverride ?? .shared }
     private let drive = GoogleDriveClient.shared
     private let log = Logger(subsystem: "com.joeblau.flashpaper", category: "PhoneMedia")
     private var syncTask: Task<Void, Never>?
@@ -440,9 +446,36 @@ final class PhoneMedia {
     private let pendingSnapshotsKey = "drive.pending.snapshots.v1"
     private let trackedUploadsKey = "drive.tracked.uploads.v1"
 
+    init(push: PeerPush? = nil) {
+        pushOverride = push
+    }
+
     func stop() {
         syncTask?.cancel()
         syncTask = nil
+    }
+
+    func migrateRoute(from oldRoute: String, to newRoute: String) {
+        guard oldRoute != newRoute else { return }
+        let updated = loadPendingMedia().map { item in
+            item.route == oldRoute
+                ? PendingDriveMediaItem(peer: item.peer, route: newRoute, pointer: item.pointer)
+                : item
+        }
+        if updated.isEmpty {
+            push.defaults.removeObject(forKey: pendingMediaKey)
+        } else if let data = try? JSONEncoder().encode(updated) {
+            push.defaults.set(data, forKey: pendingMediaKey)
+        }
+    }
+
+    func retireRoute(_ route: String) {
+        let remaining = loadPendingMedia().filter { $0.route != route }
+        if remaining.isEmpty {
+            push.defaults.removeObject(forKey: pendingMediaKey)
+        } else if let data = try? JSONEncoder().encode(remaining) {
+            push.defaults.set(data, forKey: pendingMediaKey)
+        }
     }
 
     func refresh() {
@@ -575,8 +608,7 @@ final class PhoneMedia {
         guard let sender = members.first(where: { $0.peer == peer && pointer.matches($0, inbound: true) }) else {
             return .noData
         }
-        let historyKey = "media.seen." + route
-        if push.defaults.stringArray(forKey: historyKey)?.contains(pointer.id.uuidString) == true {
+        if push.hasSeenMedia(pointer.id.uuidString, route: route) {
             await sendAck(kind: .media, group: pointer.group, generation: pointer.generation, toOwner: !pointer.toOwner, id: pointer.id, peer: peer)
             return .noData
         }
@@ -706,9 +738,7 @@ final class PhoneMedia {
             removePendingMedia(id: pointer.id)
             return
         }
-        let historyKey = "media.seen." + item.route
-        let seen = push.defaults.stringArray(forKey: historyKey) ?? []
-        if seen.contains(pointer.id.uuidString) {
+        if push.hasSeenMedia(pointer.id.uuidString, route: item.route) {
             removePendingMedia(id: pointer.id)
             await sendAck(kind: .media, group: pointer.group, generation: pointer.generation, toOwner: !pointer.toOwner, id: pointer.id, peer: item.peer)
             return
@@ -723,47 +753,55 @@ final class PhoneMedia {
             let ciphertext = try await drive.download(fileID: pointer.fileID, limit: pointer.size + 28)
             let plaintext = try pointer.open(ciphertext: ciphertext)
 
-            let others = pointer.forwardingTargets(from: sender, members: members)
-            if sender.owned && !others.isEmpty {
-                let verifiedSenderName = push.profile(for: sender)?.name ?? pointer.senderName
-                do {
-                    try await enqueue(
-                        PhonePayload(bytes: plaintext, type: pointer.type, targets: others, sender: verifiedSenderName),
-                        id: pointer.id,
-                        sent: pointer.sent
-                    )
-                } catch {
-                    log.error("Forwarding member flash to other paired peers deferred")
+            guard !Task.isCancelled, let account = AccountScope.current()?.recordName,
+                  push.memberships().contains(sender) else { return }
+            let committedURL = try commitToInbox(
+                plaintext: plaintext,
+                type: pointer.type,
+                id: pointer.id,
+                sent: pointer.sent,
+                account: account
+            )
+
+            let currentMembers = push.memberships()
+            if let currentSender = currentMembers.first(where: { $0 == sender }), currentSender.owned {
+                let others = pointer.forwardingTargets(from: currentSender, members: currentMembers)
+                if !others.isEmpty {
+                    let verifiedSenderName = push.profile(for: currentSender)?.name ?? pointer.senderName
+                    do {
+                        try await enqueue(
+                            PhonePayload(bytes: plaintext, type: pointer.type, targets: others, sender: verifiedSenderName),
+                            id: pointer.id,
+                            sent: pointer.sent
+                        )
+                    } catch {
+                        log.error("Forwarding member flash to other paired peers deferred")
+                    }
                 }
             }
 
-            guard !Task.isCancelled, push.memberships().contains(sender) else { return }
-            let committedURL = try commitToInbox(plaintext: plaintext, type: pointer.type)
-            push.defaults.set(Array((seen + [pointer.id.uuidString]).suffix(2048)), forKey: historyKey)
+            push.markMediaSeen(pointer.id.uuidString, route: item.route)
             removePendingMedia(id: pointer.id)
 
-            let wasPending = InboxNotificationReconciler.shared.markPendingPeerMediaResolved(pointer.id.uuidString)
             await CKContainer.flashpaper.loadInbox().value
             let unreadURLs = push.currentUnreadInboxURLs()
-            if !wasPending && UIApplication.shared.applicationState == .background {
-                let senderName = push.profile(for: sender)?.name ?? (pointer.senderName.isEmpty ? nil : pointer.senderName)
-                let title: String = if let senderName, !senderName.isEmpty {
-                    pointer.isVideo ? L10n.videoFrom(senderName) : L10n.photoFrom(senderName)
-                } else {
-                    pointer.isVideo ? "New Video" : "New Photo"
-                }
-                await InboxNotificationReconciler.shared.postDeliveredTaps(
-                    [DeliveredTapNotification(
-                        tapID: committedURL.lastPathComponent,
-                        title: title,
-                        groupID: pointer.group.uuidString,
-                        groupName: sender.title
-                    )],
-                    totalUnreadInboxCount: unreadURLs.count
-                )
+            let senderName = push.profile(for: sender)?.name ?? (pointer.senderName.isEmpty ? nil : pointer.senderName)
+            let title: String = if let senderName, !senderName.isEmpty {
+                pointer.isVideo ? L10n.videoFrom(senderName) : L10n.photoFrom(senderName)
             } else {
-                await InboxNotificationReconciler.shared.reconcile(unreadURLs: unreadURLs)
+                pointer.isVideo ? "New Video" : "New Photo"
             }
+            await InboxNotificationReconciler.shared.resolvePendingPeerMedia(
+                pointer.id.uuidString,
+                deliveredTap: DeliveredTapNotification(
+                    tapID: committedURL.lastPathComponent,
+                    title: title,
+                    groupID: pointer.group.uuidString,
+                    groupName: sender.title
+                ),
+                unreadURLs: unreadURLs,
+                postDeliveryAlert: UIApplication.shared.applicationState == .background
+            )
 
             await sendAck(
                 kind: .media,
@@ -785,7 +823,7 @@ final class PhoneMedia {
         let pointer = item.pointer
         guard !activeDownloads.contains(pointer.id) else { return }
         guard let row = push.memberships().first(where: { $0.peer == item.peer && pointer.matches($0, inbound: true) }),
-              let local = push.localKey(for: item.peer)?.publicKey.rawRepresentation else {
+              let local = push.localKey(for: row)?.publicKey.rawRepresentation else {
             removePendingSnapshot(id: pointer.id)
             return
         }
@@ -922,17 +960,33 @@ final class PhoneMedia {
         try? await push.sendSilentControl(to: peer, payload: ack.encode())
     }
 
-    private func commitToInbox(plaintext: Data, type: UInt8) throws -> URL {
-        let fm = FileManager.default
-        var dir = URL.inboxURL
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        var flags = URLResourceValues()
-        flags.isExcludedFromBackup = true
-        try? dir.setResourceValues(flags)
+    nonisolated static func commitToInbox(
+        plaintext: Data,
+        type: UInt8,
+        id: UUID,
+        sent: Int64,
+        inbox: URL? = nil,
+        account: String? = nil
+    ) throws -> URL {
+        let dir = inbox ?? URL.inboxURL(account: account)
+        URL.ensureDirectoryExists(dir)
         let ext = PeerDriveMedia.extensions[Int(type)]
-        let destination = dir.appendingPathComponent(URL.sortableTimestampUUID(for: Date())).appendingPathExtension(ext)
-        try plaintext.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let date = Date(timeIntervalSince1970: TimeInterval(sent) / 1000)
+        let destination = URL.inboxSaveURL(
+            in: dir,
+            deduplicationID: "peer/\(id.uuidString)",
+            pathExtension: ext,
+            date: date
+        )
+        if FileManager.default.fileExists(atPath: destination.path) {
+            return destination
+        }
+        try plaintext.write(to: destination, options: [.atomic, PeerDataProtection.writingOption])
         return destination
+    }
+
+    private func commitToInbox(plaintext: Data, type: UInt8, id: UUID, sent: Int64, account: String?) throws -> URL {
+        try Self.commitToInbox(plaintext: plaintext, type: type, id: id, sent: sent, account: account)
     }
 
     // MARK: - Persistent Local Queues

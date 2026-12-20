@@ -5,6 +5,39 @@ import CloudKit
 import UIKit
 import UserNotifications
 
+nonisolated enum NotificationCallbackBudget {
+    @MainActor private final class Once {
+        var continuation: CheckedContinuation<Void, Never>?
+        var deadline: Task<Void, Never>?
+        func resume() {
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    /// Returns when `work` finishes or the budget runs out, whichever is first. The work keeps
+    /// running past the deadline: much of it awaits unstructured tasks that cancellation never
+    /// reaches, so waiting for it to honour cancellation would not bound the callback.
+    @MainActor
+    static func run(seconds: TimeInterval = 10, work: @escaping @MainActor () async -> Void) async {
+        let once = Once()
+        await withCheckedContinuation { continuation in
+            once.continuation = continuation
+            let job = Task { @MainActor in
+                await work()
+                once.deadline?.cancel()
+                once.resume()
+            }
+            once.deadline = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(seconds))
+                guard !Task.isCancelled else { return }
+                job.cancel()
+                once.resume()
+            }
+        }
+    }
+}
+
 extension AppDelegate: UNUserNotificationCenterDelegate {
     // UIKit may update the scene snapshot inside the completion handler. Swift's
     // nonisolated async delegate bridge can invoke it on a worker thread.
@@ -19,16 +52,33 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         let isOfflineWarning = request.trigger is UNTimeIntervalNotificationTrigger
 
         Task { @MainActor in
-            var options: UNNotificationPresentationOptions = []
-            if let peer {
+            let options = await Self.foregroundPresentation(peer: peer, isPush: isPush, isOfflineWarning: isOfflineWarning,
+                                                            receivePeer: { peer in
                 _ = await PeerPush.shared.receiveAlert(route: peer.route, box: peer.box)
-            } else if isPush {
-                Task { await CKContainer.flashpaper.fetchUnreadMessages(silent: true, triggeredByPush: true) }
-            } else if isOfflineWarning {
-                options = [.banner, .list, .sound]
-            }
+            }, fetchInbox: { triggeredByPush in
+                _ = await CKContainer.flashpaper.fetchUnreadMessages(silent: true, triggeredByPush: triggeredByPush)
+            })
             completionHandler(options)
         }
+    }
+
+    /// A CloudKit push in the foreground is marked as push-triggered, so one that lands during an
+    /// active poll schedules a follow-up scan. The presentation decision returns only after the
+    /// refresh finishes (or its budget runs out).
+    @MainActor
+    static func foregroundPresentation(peer: (route: String, box: String)?, isPush: Bool, isOfflineWarning: Bool,
+                                       budget: TimeInterval = 10,
+                                       receivePeer: @escaping @MainActor ((route: String, box: String)) async -> Void,
+                                       fetchInbox: @escaping @MainActor (_ triggeredByPush: Bool) async -> Void)
+        async -> UNNotificationPresentationOptions {
+        if let peer {
+            await NotificationCallbackBudget.run(seconds: budget) { await receivePeer(peer) }
+        } else if isPush {
+            await NotificationCallbackBudget.run(seconds: budget) { await fetchInbox(true) }
+        } else if isOfflineWarning {
+            return [.banner, .list, .sound]
+        }
+        return []
     }
 
     nonisolated func userNotificationCenter(
@@ -42,15 +92,17 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         let isInboxTap = payload["tapID"] != nil
 
         Task { @MainActor in
-            defer { completionHandler() }
-            if let peer {
-                _ = await PeerPush.shared.receiveAlert(route: peer.route, box: peer.box)
+            await NotificationCallbackBudget.run {
+                if let peer {
+                    _ = await PeerPush.shared.receiveAlert(route: peer.route, box: peer.box)
+                }
+                if refreshMedia {
+                    PhoneMedia.shared.refresh()
+                } else if isInboxTap {
+                    await CKContainer.flashpaper.loadInbox().value
+                }
             }
-            if refreshMedia {
-                PhoneMedia.shared.refresh()
-            } else if isInboxTap {
-                await CKContainer.flashpaper.loadInbox().value
-            }
+            completionHandler()
         }
     }
 

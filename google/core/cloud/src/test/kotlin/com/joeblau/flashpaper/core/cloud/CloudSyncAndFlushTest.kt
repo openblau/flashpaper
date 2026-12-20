@@ -4,15 +4,21 @@ import android.graphics.Bitmap
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import com.joeblau.flashpaper.core.crypto.InMemorySecretKeyStore
+import com.joeblau.flashpaper.core.crypto.KeyStoreAliases
+import com.joeblau.flashpaper.core.crypto.KeyStoreException
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.crypto.RecipientPublicKey
+import com.joeblau.flashpaper.core.crypto.SecretKeyStore
+import com.joeblau.flashpaper.core.crypto.SigningKeyPair
 import com.joeblau.flashpaper.core.crypto.VideoEnvelopeCodec
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.CaptureActivity
 import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.GlobalSensorPauses
 import com.joeblau.flashpaper.core.model.GroupIconMark
 import com.joeblau.flashpaper.core.model.GroupIconSpec
@@ -23,16 +29,27 @@ import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
+import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -72,7 +89,7 @@ class CloudSyncAndFlushTest {
             storeKey("pairing.owner", owner.publicKey)
         }
         var ready = false
-        val push = PeerPush(
+        var push = PeerPush(
             MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
             CoroutineScope(SupervisorJob()).apply { cancel() }, // No outbound push or media tasks.
             ownedGroup = { group.takeIf { ready } }, onInbox = {}, uid = { "owner" },
@@ -92,6 +109,11 @@ class CloudSyncAndFlushTest {
         claim(b, secondBox)
         assertTrue(push.memberships().isEmpty())
         ready = true
+        push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() },
+            ownedGroup = { group.takeIf { ready } }, onInbox = {}, uid = { "owner" },
+        )
         push.retryLinkRequests()
         claim(b, secondBox)
         claim(b, b.request(third))
@@ -117,6 +139,131 @@ class CloudSyncAndFlushTest {
         assertEquals(4, push.memberships().size)
         claim(fresh, fresh.request(late))
         assertEquals(5, push.memberships().size)
+    }
+
+    @Test fun remoteIdentityMigrationPreservesContactLabelsAndLists() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val current = PublicKeyCryptography.generateAgreementKeyPair()
+        val oldPeer = PublicKeyCryptography.generateAgreementKeyPair()
+        val newPeer = PublicKeyCryptography.generateAgreementKeyPair()
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(current)
+            storeKey("pairing.owner", current.publicKey)
+        }
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() }, ownedGroup = { null }, onInbox = {}, uid = { "owner" },
+        )
+        val ownerId = current.publicKey.web64()
+        val oldId = oldPeer.publicKey.web64()
+        val newId = newPeer.publicKey.web64()
+        val pairSlot = java.util.Base64.getEncoder().encodeToString(current.publicKey) + "." +
+            java.util.Base64.getEncoder().encodeToString(oldPeer.publicKey)
+        app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(pairSlot, true).commit()
+        val prefs = app.getSharedPreferences("peer_push_v1", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putString("name.$ownerId.$oldId", "Kitchen phone")
+            .putStringSet("list.$ownerId.Family", setOf(oldId)).commit()
+
+        push.migrateRemotePeer(oldPeer.publicKey, newPeer.publicKey, current)
+        val contacts = push.contacts()
+        assertEquals("Kitchen phone", contacts.names[newId])
+        assertEquals(setOf(newId), contacts.lists["Family"])
+        assertFalse(contacts.names.containsKey(oldId))
+    }
+
+    @Test fun invitationGenerationTransitionWindowAndRouteRetentionStayBounded() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val current = PublicKeyCryptography.generateAgreementKeyPair()
+        val legacy = PublicKeyCryptography.generateAgreementKeyPair()
+        val peer = PublicKeyCryptography.generateAgreementKeyPair()
+        val now = 1_800_000_000_123L
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(current)
+            storeKey("pairing.owner", current.publicKey)
+            storeKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, legacy.privateKey)
+            storeKey("legacyPairing.owner", legacy.publicKey)
+            storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:${now - CloudPkiRepository.LEGACY_KEY_MAX_GRACE_MS + 1_000}")
+        }
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() }, ownedGroup = { null }, onInbox = {}, uid = { "owner" }, clockMs = { now },
+        )
+        val group = UUID.randomUUID().toString()
+        val first = push.nextInvitationGeneration(current, group, now)
+        val second = push.nextInvitationGeneration(current, group, now - 100_000_000L)
+        assertTrue(second > first)
+
+        val pairSlot = java.util.Base64.getEncoder().encodeToString(legacy.publicKey) + "." +
+            java.util.Base64.getEncoder().encodeToString(peer.publicKey)
+        app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(pairSlot, true).commit()
+        assertTrue(push.hasLegacyPeers())
+        keys.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:${now - CloudPkiRepository.LEGACY_KEY_MAX_GRACE_MS - 1}")
+        assertFalse(push.hasLegacyPeers())
+
+        val prefs = app.getSharedPreferences("peer_push_v1", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putString("received.expired", "id:1")
+            .putLong("registered.expired", now - 32L * 86_400_000L)
+            .putLong("rotate.sent.expired", now - 31L * 86_400_000L).commit()
+        push.pruneRouteMetadata(now)
+        assertFalse(prefs.contains("received.expired"))
+        assertFalse(prefs.contains("registered.expired"))
+        assertFalse(prefs.contains("rotate.sent.expired"))
+
+        keys.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:$now")
+        val ownerId = current.publicKey.web64()
+        val peerId = peer.publicKey.web64()
+        prefs.edit().putString("name.$ownerId.$peerId", "Phone")
+            .putStringSet("list.$ownerId.Family", setOf(peerId)).commit()
+        push.revokeAllForKeyReset()
+        assertFalse(prefs.contains("name.$ownerId.$peerId"))
+        assertFalse(prefs.contains("list.$ownerId.Family"))
+        assertFalse(app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE).contains(pairSlot))
+    }
+
+    @Test fun nearbyOfferEnrollmentRejectsInvalidPeersAndWithdrawsExactInvitation() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val owner = PublicKeyCryptography.generateAgreementKeyPair()
+        val peer = PublicKeyCryptography.generateAgreementKeyPair()
+        val group = FlashGroup(UUID.randomUUID().toString(), "Synthetic", "owner", isOwned = true)
+        val keys = InMemorySecretKeyStore().apply {
+            storeAgreementKeyPair(owner)
+            storeKey("pairing.owner", owner.publicKey)
+        }
+        val push = PeerPush(
+            MutableStateFlow(AuthState.SignedOut), app, keys, NotificationHelper(app, isAppInForeground = { true }),
+            CoroutineScope(SupervisorJob()).apply { cancel() },
+            ownedGroup = { group }, onInbox = {}, uid = { "owner" },
+        )
+        val preferences = app.getSharedPreferences("paired_phones", android.content.Context.MODE_PRIVATE)
+        val encoder = java.util.Base64.getEncoder()
+        val prefix = encoder.encodeToString(owner.publicKey) + "."
+        preferences.edit().clear()
+            .putBoolean(prefix + encoder.encodeToString(peer.publicKey), true)
+            .putBoolean(prefix + encoder.encodeToString(ByteArray(32)), true)
+            .putBoolean(prefix + encoder.encodeToString(owner.publicKey), true)
+            .commit()
+
+        try {
+            assertTrue(runCatching { push.nearbyOffer(group, ByteArray(32)) }.isFailure)
+            assertTrue(runCatching { push.nearbyOffer(group, owner.publicKey) }.isFailure)
+            val offer = push.nearbyOffer(group, peer.publicKey)
+            assertEquals(PhoneMembership.State.INVITED, offer.membership.state)
+            assertEquals(1, push.memberships().size)
+
+            push.withdrawNearbyOffer(offer.membership)
+            assertTrue(push.memberships().isEmpty())
+
+            val retained = push.nearbyOffer(group, peer.publicKey)
+            push.withdrawNearbyOffer(retained.membership.copy(generation = retained.membership.generation - 1))
+            push.withdrawNearbyOffer(retained.membership.copy(state = PhoneMembership.State.MEMBER))
+            assertEquals(1, push.memberships().size)
+            push.withdrawNearbyOffer(retained.membership)
+            assertTrue(push.memberships().isEmpty())
+        } finally {
+            preferences.edit().clear().commit()
+        }
     }
 
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -208,6 +355,11 @@ class CloudSyncAndFlushTest {
             "https://flashpaper.app/invite/AbCd1234_-xyz",
             InviteLinkParser.canonicalizeInviteUrl("  https://FLASHPAPER.APP/invite/AbCd1234_-xyz/  "),
         )
+        assertEquals(
+            "https://flashpaper.app/invite/AbCd1234_-xyz",
+            InviteLinkParser.canonicalizeInviteUrl("https://flashpaper.joeblau.com/invite/AbCd1234_-xyz"),
+        )
+        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper-app.web.app/invite/AbCd1234_-xyz"))
 
         // Reject untrusted hosts, http scheme, short tokens, nested paths, userinfo
         assertNull(InviteLinkParser.parseInviteToken("http://flashpaper.app/invite/AbCd123456"))
@@ -225,6 +377,53 @@ class CloudSyncAndFlushTest {
         )
         assertTrue(formatted.startsWith("Join \u201CWeekend Crew\u201D on Flashpaper\nhttps://flashpaper.app/invite/AbCd123456"))
         assertTrue(formatted.contains("https://play.google.com/store/apps/details?id=com.joeblau.flashpaper"))
+    }
+
+    @Test
+    fun cloudNameLimitsAndLegacySenderMembershipMatchServerPolicy() {
+        val longest = "a".repeat(Constants.MAX_CLOUD_NAME_LENGTH)
+        assertEquals(longest, ProfileName.usable(longest))
+        assertEquals(longest, GroupName.usable(longest))
+        assertNull(ProfileName.usable(longest + "x"))
+        assertNull(GroupName.usable(longest + "x"))
+        assertEquals("🌎".repeat(60), ProfileName.usable("🌎".repeat(60)))
+        assertNull(GroupName.usable("🌎".repeat(61)))
+        assertNull(GroupName.usable(" \n"))
+
+        val accepted = mapOf(
+            "group-a" to setOf("owner-a", "alice"),
+            "group-b" to setOf("owner-b", "bob"),
+        )
+        assertTrue(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.PUBLIC, null, "alice", accepted))
+        assertFalse(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.PUBLIC, null, "mallory", accepted))
+        assertTrue(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.SHARED, "group-a", "alice", accepted))
+        assertFalse(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.SHARED, "group-a", "bob", accepted))
+        assertFalse(MessageRoutingHelper.isAuthorizedSender(CloudDatabaseScope.PRIVATE, null, "alice", accepted))
+    }
+
+    @Test
+    fun deliveredDriveFilesAreReclaimedOnlyAfterTheirMessageDisappears() {
+        val now = 1_800_000_000_000L
+        fun file(id: String, created: Long, sender: String = "alice") = PersonalDrive.Entry(
+            id = id,
+            name = "Flashpaper encrypted message",
+            properties = mapOf("created" to created.toString(), "sender" to sender),
+        )
+        val files = listOf(
+            file("orphaned", now - 120_000),
+            file("still-live", now - 120_000),
+            file("too-new", now - 1_000),
+            file("other-sender", now - 120_000, sender = "mallory"),
+        )
+        assertEquals(
+            listOf("orphaned"),
+            DeliveredMediaCleanup.orphanedDeliveryIds(
+                files = files,
+                senderUid = "alice",
+                liveStoragePaths = setOf("drive:still-live"),
+                nowEpochMs = now,
+            ),
+        )
     }
 
     @Test
@@ -475,20 +674,22 @@ class CloudSyncAndFlushTest {
     // =========================================================================
 
     @Test
-    fun loadingInboxDiscardsLegacyMetadataWithoutReadingItIntoTaps() {
+    fun loadingInboxDiscardsLegacyMetadataWithoutReadingItIntoTaps() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
             val store = createDataStore(scope)
             val root = tempFolder.newFolder("legacy-inbox")
+            val auth = GoogleAuthRepository(store, scope = scope)
+            val uid = auth.signInDemoOffline().getOrThrow().uid
             val messages = CloudMessageRepository(
                 dataStore = store,
                 rootDir = root,
-                authRepository = GoogleAuthRepository(store, scope = scope),
-                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { "bob" }),
+                authRepository = auth,
+                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { uid }),
                 groupsProvider = { emptyList() },
                 scope = scope,
             )
-            val photo = MediaStoragePaths.nextInboxFile(root, "bob", CaptureMediaType.PHOTO)
+            val photo = MediaStoragePaths.nextInboxFile(root, uid, CaptureMediaType.PHOTO)
             val original = createJpeg(photo)
             val directory = photo.parentFile!!
             val legacy = File(directory, ".${photo.name}.meta.json")
@@ -496,7 +697,7 @@ class CloudSyncAndFlushTest {
             val orphan = File(directory, ".gone.mp4.meta.json").apply { writeText("{}") }
             val unrelated = File(directory, ".other.meta.json").apply { writeText("{}") }
 
-            val tap = messages.loadLocalInbox("bob").single()
+            val tap = messages.loadLocalInbox(uid).single()
             assertNull(tap.senderUid)
             assertNull(tap.metadata.latitude)
             assertNull(tap.metadata.longitude)
@@ -531,6 +732,14 @@ class CloudSyncAndFlushTest {
             val aliceUid = aliceAuth.currentUidOrNull()!!
             bobAuth.signInWithGoogle("token-bob", "Bob", "bob@flashpaper.app", null).getOrThrow()
             val bobUid = bobAuth.currentUidOrNull()!!
+            var refreshedRecipients = false
+            val refreshingBackend = object : RemoteMessageStoreBackend by sharedMessageBackend {
+                override suspend fun refreshRecipientUids(group: FlashGroup, senderUid: String): Set<String> {
+                    refreshedRecipients = true
+                    assertEquals(aliceUid, senderUid)
+                    return setOf(bobUid)
+                }
+            }
 
             val alicePki = CloudPkiRepository(InMemorySecretKeyStore(), { aliceUid }, remoteBackendOverride = sharedPkiBackend)
             val bobPki = CloudPkiRepository(InMemorySecretKeyStore(), { bobUid }, remoteBackendOverride = sharedPkiBackend)
@@ -546,6 +755,7 @@ class CloudSyncAndFlushTest {
                 members = listOf(
                     GroupMember(uid = aliceUid, displayName = "Alice", isOwner = true, isAccepted = true),
                     GroupMember(uid = bobUid, displayName = "Bob", isOwner = false, isAccepted = true),
+                    GroupMember(uid = "stale-member", displayName = "Removed", isOwner = false, isAccepted = true),
                 ),
             )
             val bobGroup = group.copy(isOwned = false)
@@ -557,7 +767,7 @@ class CloudSyncAndFlushTest {
                 authRepository = aliceAuth,
                 pkiRepository = alicePki,
                 groupsProvider = { listOf(group) },
-                remoteBackendOverride = sharedMessageBackend,
+                remoteBackendOverride = refreshingBackend,
                 scope = scope,
             )
             val bobMessages = CloudMessageRepository(
@@ -587,6 +797,7 @@ class CloudSyncAndFlushTest {
                 ),
             )
             assertTrue("Send failed: ${sendResult.exceptionOrNull()}", sendResult.isSuccess)
+            assertTrue(refreshedRecipients)
             assertArrayEquals(originalBytes, sourcePhoto.readBytes())
             assertEquals(1, sharedMessageBackend.allMessageIds().size)
             assertTrue(sharedMessageBackend.allVideoEnvelopeIds().isEmpty())
@@ -624,8 +835,53 @@ class CloudSyncAndFlushTest {
             assertTrue(bobMessages.consumeLocalTap(tap.id).isSuccess)
             assertFalse(File(tap.filePath).exists())
             assertTrue(bobMessages.inboxTaps.value.isEmpty())
+            assertTrue(bobMessages.loadLocalInbox(bobUid).isEmpty())
+            assertTrue(bobMessages.inboxTaps.value.isEmpty())
             assertTrue(savedHardLink.exists())
             assertArrayEquals(receivedBytes, savedHardLink.readBytes())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun consumedTapStaysHiddenBeforeDeletionRunsAndWhileItsFileStillExists() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val ioGate = StandardTestDispatcher()
+        try {
+            val store = createDataStore(scope)
+            val root = tempFolder.newFolder("consume-gate")
+            val auth = GoogleAuthRepository(store, scope = scope)
+            val uid = auth.signInDemoOffline().getOrThrow().uid
+            val messages = CloudMessageRepository(
+                dataStore = store,
+                rootDir = root,
+                authRepository = auth,
+                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { uid }),
+                groupsProvider = { emptyList() },
+                ioDispatcher = ioGate,
+                scope = scope,
+            )
+            val photo = MediaStoragePaths.nextInboxFile(root, uid, CaptureMediaType.PHOTO)
+            createJpeg(photo)
+            val tap = messages.loadLocalInbox(uid).single()
+            assertEquals(listOf(tap.id), messages.inboxTaps.value.map { it.id })
+
+            // Not a runBlocking child, so a failed assertion cancels it with the scope instead of hanging.
+            val consume = scope.async(start = CoroutineStart.UNDISPATCHED) { messages.consumeLocalTap(tap.id) }
+            // The IO block is parked on the gate, so nothing has been deleted yet, but the tap is
+            // already gone from the published inbox the next playback session collects.
+            assertFalse(consume.isCompleted)
+            assertTrue(photo.exists())
+            assertTrue(messages.inboxTaps.value.none { it.id == tap.id })
+            // Reloading from disk while the consumed file still exists keeps the tap hidden.
+            assertTrue(messages.loadLocalInbox(uid).isEmpty())
+            assertTrue(messages.inboxTaps.value.isEmpty())
+
+            ioGate.scheduler.advanceUntilIdle()
+            assertTrue(withTimeout(5_000) { consume.await() }.isSuccess)
+            assertFalse(photo.exists())
+            assertTrue(messages.loadLocalInbox(uid).isEmpty())
         } finally {
             scope.cancel()
         }
@@ -720,6 +976,15 @@ class CloudSyncAndFlushTest {
             assertTrue(sharedMessageBackend.allMessageIds().isEmpty())
             val envelopeId = sharedMessageBackend.allVideoEnvelopeIds().first()
             assertTrue(envelopeId.startsWith(VideoEnvelopeCodec.ENVELOPE_ID_PREFIX))
+            val uploaded = sharedMessageBackend.videoEnvelopeRecordForTesting(envelopeId)!!
+            assertEquals(setOf(bobUid, carolUid), uploaded.recipientUids.toSet())
+            val uploadedManifest = VideoEnvelopeCodec.decodeManifest(uploaded.manifestBytes)
+            assertEquals(
+                uploadedManifest.packets.values.map {
+                    java.util.HexFormat.of().formatHex(it.receiptHash)
+                }.toSet(),
+                uploaded.expectedReceiptHashes.toSet(),
+            )
 
             // Bob receives: decrypts video (+ embedded Flashpaper MP4 metadata atom), writes Bob's receipt; envelope MUST stay alive for Carol!
             val bobTaps = bobMessages.syncInbox().getOrThrow()
@@ -1029,6 +1294,112 @@ class CloudSyncAndFlushTest {
         }
     }
 
+    @Test
+    fun personalPreferencesRestoreOnlyTheActiveAccount() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val authState = MutableStateFlow<AuthState>(AuthState.SignedOut)
+            val prefs = DataStoreAppPreferencesRepository(
+                dataStore = createDataStore(scope),
+                scope = scope,
+                authState = authState,
+            )
+            val alice = FlashUser(uid = "alice", displayName = "Alice")
+            val bob = FlashUser(uid = "bob", displayName = "Bob")
+
+            authState.value = AuthState.SignedIn(alice, needsProfileSetup = false)
+            yield()
+            prefs.setAutoSave(true)
+            prefs.setMusicProvider(MusicProviderType.SPOTIFY)
+            prefs.updateGlobalSensorPauses {
+                GlobalSensorPauses(weatherPaused = true, hasWeatherConsent = true)
+            }
+
+            authState.value = AuthState.SignedOut
+            yield()
+            assertFalse(prefs.autoSaveEnabled.value)
+            assertEquals(MusicProviderType.AUTOMATIC, prefs.musicProvider.value)
+            assertFalse(prefs.globalSensorPauses.value.weatherPaused)
+
+            authState.value = AuthState.SignedIn(bob, needsProfileSetup = false)
+            yield()
+            assertFalse(prefs.autoSaveEnabled.value)
+            prefs.setVisualizerEnabled(true)
+            prefs.setMusicProvider(MusicProviderType.YOUTUBE_MUSIC)
+            prefs.updateGlobalSensorPauses { GlobalSensorPauses(motionPaused = true) }
+
+            authState.value = AuthState.SignedIn(alice, needsProfileSetup = false)
+            yield()
+            assertTrue(prefs.autoSaveEnabled.value)
+            assertFalse(prefs.visualizerEnabled.value)
+            assertEquals(MusicProviderType.SPOTIFY, prefs.musicProvider.value)
+            assertTrue(prefs.globalSensorPauses.value.weatherPaused)
+            assertFalse(prefs.globalSensorPauses.value.motionPaused)
+
+            authState.value = AuthState.SignedIn(bob, needsProfileSetup = false)
+            yield()
+            assertFalse(prefs.autoSaveEnabled.value)
+            assertTrue(prefs.visualizerEnabled.value)
+            assertEquals(MusicProviderType.YOUTUBE_MUSIC, prefs.musicProvider.value)
+            assertTrue(prefs.globalSensorPauses.value.motionPaused)
+            assertFalse(prefs.globalSensorPauses.value.weatherPaused)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun autoFlushPolicyIsScopedToEachAccount() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val auth = GoogleAuthRepository(createDataStore(scope), scope = scope)
+            val policyDataStore = createDataStore(scope)
+            val repo = CloudMessageRepository(
+                dataStore = policyDataStore,
+                rootDir = tempFolder.newFolder("account-flush-policy"),
+                authRepository = auth,
+                pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { auth.currentUidOrNull().orEmpty() }),
+                groupsProvider = { emptyList() },
+                remoteBackendOverride = InMemoryMessageStoreBackend(),
+                scope = scope,
+            )
+
+            auth.signInWithGoogle("synthetic-a", "Alice", "alice@example.com", null).getOrThrow()
+            yield()
+            repo.setAutoFlushPolicy(AutoFlushPolicy.ONE_YEAR)
+            assertEquals(AutoFlushPolicy.ONE_YEAR, repo.autoFlushPolicy.value)
+
+            auth.signOut()
+            yield()
+            assertEquals(AutoFlushPolicy.OFF, repo.autoFlushPolicy.value)
+
+            auth.signInWithGoogle("synthetic-b", "Bob", "bob@example.com", null).getOrThrow()
+            yield()
+            assertEquals(AutoFlushPolicy.OFF, repo.autoFlushPolicy.value)
+            repo.setAutoFlushPolicy(AutoFlushPolicy.ONE_MONTH)
+
+            auth.signOut()
+            val restoredUser = auth.signInWithGoogle("synthetic-a", "Alice", "alice@example.com", null).getOrThrow()
+            assertEquals("local-alice_example.com", restoredUser.uid)
+            val storedPreferences = policyDataStore.data.first()
+            assertEquals(
+                storedPreferences.asMap().toString(),
+                "oneYear",
+                storedPreferences[
+                    androidx.datastore.preferences.core.stringPreferencesKey(
+                        "auto_flush_server_messages_policy.local-alice_example.com",
+                    ),
+                ],
+            )
+            val restoredPolicy = withTimeout(5_000L) {
+                repo.autoFlushPolicy.first { it == AutoFlushPolicy.ONE_YEAR }
+            }
+            assertEquals(AutoFlushPolicy.ONE_YEAR, restoredPolicy)
+        } finally {
+            scope.cancel()
+        }
+    }
+
     // =========================================================================
     // 5. Offline Round-Trips: Auth, User, Groups, Prefs, Reachability,
     //    InboxRefreshCoordinator, ProcessedMessageStore, Direct Invites & FCM
@@ -1141,6 +1512,106 @@ class CloudSyncAndFlushTest {
     }
 
     @Test
+    fun appPreferenceSensorPausesFollowTheCurrentAccount() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val accountUid = MutableStateFlow("alice")
+            val prefs = DataStoreAppPreferencesRepository(
+                dataStore = createDataStore(scope),
+                scope = scope,
+                accountUidFlow = accountUid,
+                currentAccountUid = { accountUid.value },
+            )
+            prefs.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) }
+            assertTrue(prefs.globalSensorPauses.value.hasMotionConsent)
+
+            accountUid.value = "bob"
+            prefs.globalSensorPauses.first { !it.hasMotionConsent }
+            prefs.updateGlobalSensorPauses { it.copy(hasWeatherConsent = true, weatherPaused = true) }
+            assertTrue(prefs.globalSensorPauses.value.hasWeatherConsent)
+            assertFalse(prefs.globalSensorPauses.value.hasMotionConsent)
+
+            accountUid.value = "alice"
+            val restored = prefs.globalSensorPauses.first { it.hasMotionConsent && !it.hasWeatherConsent }
+            assertTrue(restored.hasMotionConsent)
+            assertFalse(restored.hasWeatherConsent)
+            assertFalse(restored.weatherPaused)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun overlappingGlobalSensorPauseUpdatesKeepEveryFieldWhenOneFinishesLate() = runBlocking {
+        // #101 C0573: production wiring (authState + sensor store); update A's mirror write is
+        // held until update B has had every chance to finish first.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val cloudStore = GatedPreferencesDataStore(createDataStore(scope))
+            val sensorStore = GroupCapturePreferencesStore(createDataStore(scope))
+            val authState = MutableStateFlow<AuthState>(
+                AuthState.SignedIn(FlashUser(uid = "alice", displayName = "Alice"), needsProfileSetup = false),
+            )
+            val prefs = DataStoreAppPreferencesRepository(
+                dataStore = cloudStore,
+                sensorPreferencesStore = sensorStore,
+                scope = scope,
+                authState = authState,
+            )
+            withTimeout(5_000L) { prefs.isHydrated.first { it } }
+
+            cloudStore.holdNextUpdate()
+            val first = async { prefs.updateGlobalSensorPauses { it.copy(hasMotionConsent = true) } }
+            withTimeout(5_000L) { cloudStore.heldUpdateStarted.await() }
+            val second = async { prefs.updateGlobalSensorPauses { it.copy(hasLocationConsent = true) } }
+            withTimeoutOrNull(500L) { second.await() }
+            cloudStore.releaseHeldUpdate()
+            withTimeout(5_000L) {
+                first.await()
+                second.await()
+            }
+
+            val expected = GlobalSensorPauses(hasMotionConsent = true, hasLocationConsent = true)
+            assertEquals(expected, sensorStore.readGlobalPauses("alice"))
+            val mirrored = cloudStore.data.first()
+            assertEquals(true, mirrored[booleanPreferencesKey("camera.sharing.hasMotionConsent.alice")])
+            assertEquals(true, mirrored[booleanPreferencesKey("camera.sharing.hasLocationConsent.alice")])
+            assertEquals(expected, prefs.globalSensorPauses.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    /** Delegating DataStore that can hold one update until released. */
+    private class GatedPreferencesDataStore(
+        private val delegate: DataStore<Preferences>,
+    ) : DataStore<Preferences> {
+        @Volatile private var hold: CompletableDeferred<Unit>? = null
+        val heldUpdateStarted = CompletableDeferred<Unit>()
+
+        override val data: Flow<Preferences> = delegate.data
+
+        fun holdNextUpdate() {
+            hold = CompletableDeferred()
+        }
+
+        fun releaseHeldUpdate() {
+            hold?.complete(Unit)
+        }
+
+        override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+            val gate = synchronized(this) {
+                if (heldUpdateStarted.isCompleted) null else hold
+            }
+            if (gate != null) {
+                heldUpdateStarted.complete(Unit)
+                gate.await()
+            }
+            return delegate.updateData(transform)
+        }
+    }
+
+    @Test
     fun processedMessageStoreEnforces500IdFifoCapAndInboxCoordinatorCoalescesPushes() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
@@ -1193,6 +1664,123 @@ class CloudSyncAndFlushTest {
     }
 
     @Test
+    fun inboxCoordinatorReleasesCancelledWorkerBeforeContendedRefresh() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val coordinator = InboxRefreshCoordinator(scope)
+            val workerStarted = CompletableDeferred<Unit>()
+            val cancelled = async {
+                coordinator.request(triggeredByPush = false) {
+                    workerStarted.complete(Unit)
+                    currentCoroutineContext().cancel()
+                    awaitCancellation()
+                }
+            }
+            workerStarted.await()
+            assertEquals(InboxSyncOutcome.FAILED, withTimeout(5_000) { cancelled.await() })
+
+            val scanCount = AtomicInteger(0)
+            val scanStarted = CompletableDeferred<Unit>()
+            val releaseScan = CompletableDeferred<Unit>()
+            val waiting = (1..24).map {
+                async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    withTimeout(5_000) {
+                        coordinator.request(triggeredByPush = false) {
+                            if (scanCount.incrementAndGet() == 1) {
+                                scanStarted.complete(Unit)
+                                releaseScan.await()
+                            }
+                            InboxSyncOutcome.NO_DATA
+                        }
+                    }
+                }
+            }
+            scanStarted.await()
+            releaseScan.complete(Unit)
+            assertEquals(List(24) { InboxSyncOutcome.NO_DATA }, waiting.map { it.await() })
+            assertEquals(1, scanCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun inboxCoordinatorCompletesWaitersWhenWorkerIsCancelledWhileMutexIsContended() = runBlocking {
+        val workerDispatcher = StandardTestDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
+        try {
+            val coordinator = InboxRefreshCoordinator(scope)
+            val mutex = InboxRefreshCoordinator::class.java.getDeclaredField("mutex")
+                .apply { isAccessible = true }
+                .get(coordinator) as Mutex
+            val scanCount = AtomicInteger(0)
+            val waiter = async(start = CoroutineStart.UNDISPATCHED) {
+                coordinator.requestResult(accountUid = "bob", triggeredByPush = false) {
+                    scanCount.incrementAndGet()
+                    awaitCancellation()
+                }
+            }
+            workerDispatcher.scheduler.runCurrent()
+            assertEquals(1, scanCount.get())
+
+            // Another coroutine holds the coordinator lock when the worker is cancelled, so every
+            // cleanup lock acquisition must suspend instead of taking the uncontended fast path.
+            mutex.lock()
+            scope.coroutineContext[Job]!!.children.single().cancel()
+            workerDispatcher.scheduler.runCurrent()
+            assertFalse(waiter.isCompleted)
+            mutex.unlock()
+            workerDispatcher.scheduler.runCurrent()
+
+            val result = withTimeout(5_000) { waiter.await() }
+            assertEquals(InboxSyncOutcome.FAILED, result.outcome)
+
+            val fresh = async(start = CoroutineStart.UNDISPATCHED) {
+                coordinator.requestResult(accountUid = "bob", triggeredByPush = false) {
+                    scanCount.incrementAndGet()
+                    InboxSyncResult(InboxSyncOutcome.NO_DATA)
+                }
+            }
+            workerDispatcher.scheduler.advanceUntilIdle()
+            assertEquals(InboxSyncOutcome.NO_DATA, withTimeout(5_000) { fresh.await() }.outcome)
+            assertEquals(2, scanCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cancelledInboxWorkerStopsInsteadOfRunningCoalescedRefreshPasses() = runBlocking {
+        val workerDispatcher = StandardTestDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
+        try {
+            val coordinator = InboxRefreshCoordinator(scope)
+            val scanCount = AtomicInteger(0)
+            val first = async(start = CoroutineStart.UNDISPATCHED) {
+                coordinator.requestResult(accountUid = "bob", triggeredByPush = false) {
+                    scanCount.incrementAndGet()
+                    awaitCancellation()
+                }
+            }
+            workerDispatcher.scheduler.runCurrent()
+            // A push arrives mid-scan and marks the active request for one more pass.
+            val push = async(start = CoroutineStart.UNDISPATCHED) {
+                coordinator.requestResult(accountUid = "bob", triggeredByPush = true) {
+                    error("coalesced push must reuse the active worker")
+                }
+            }
+            scope.coroutineContext[Job]!!.children.single().cancel()
+            workerDispatcher.scheduler.advanceUntilIdle()
+
+            assertEquals(InboxSyncOutcome.FAILED, withTimeout(5_000) { first.await() }.outcome)
+            assertEquals(InboxSyncOutcome.FAILED, withTimeout(5_000) { push.await() }.outcome)
+            assertEquals(1, scanCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun demoInvitesWaitForAnExplicitTapAndRemainUnusedAfterLogout() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
@@ -1221,11 +1809,12 @@ class CloudSyncAndFlushTest {
             assertEquals(demo.uid, auth.currentUidOrNull())
 
             auth.signOut()
-            auth.updateCachedUser(demo.copy(displayName = "Late profile save"))
+            assertFalse(auth.updateCachedUser(demo.copy(displayName = "Late profile save")))
             assertEquals(AuthState.SignedOut, auth.authState.value)
             assertEquals(AuthState.SignedOut, auth.refreshSession())
             assertEquals(0, groups.processPendingInvites())
-            assertEquals(listOf(link), inbox.pendingUrls.value)
+            assertEquals(emptyList<String>(), inbox.pendingUrls.value)
+            assertEquals(1, inbox.pendingCountForAccount(demo.uid))
         } finally {
             scope.cancel()
         }
@@ -1312,9 +1901,13 @@ class CloudSyncAndFlushTest {
             var failReceiptSave = true
 
             val flakyReceiptBackend = object : RemoteMessageStoreBackend by delegateBackend {
-                override suspend fun downloadVideoEnvelopeCiphertext(groupId: String, envelopeId: String): ByteArray? {
+                override suspend fun downloadVideoEnvelopeCiphertext(
+                    groupId: String,
+                    envelopeId: String,
+                    downloadBudget: InboxDownloadBudget?,
+                ): ByteArray? {
                     downloadCount.incrementAndGet()
-                    return delegateBackend.downloadVideoEnvelopeCiphertext(groupId, envelopeId)
+                    return delegateBackend.downloadVideoEnvelopeCiphertext(groupId, envelopeId, downloadBudget)
                 }
 
                 override suspend fun saveVideoReceipts(receipts: List<RemoteVideoReceiptRecord>) {
@@ -1379,8 +1972,10 @@ class CloudSyncAndFlushTest {
             assertTrue(aliceMessages.sendMedia(videoFile, CaptureMediaType.VIDEO, group, PlaybackMetadata()).isSuccess)
             val envelopeId = delegateBackend.allVideoEnvelopeIds().single()
 
-            // First sync: Bob decrypts the video, but Firestore receipt write fails -> envelope MUST stay alive!
-            assertEquals(1, bobMessages.syncInbox().getOrThrow().size)
+            // First sync persists the tap and processed state, reports the receipt failure, and keeps the envelope alive.
+            val firstSync = bobMessages.syncInbox()
+            assertTrue(firstSync.exceptionOrNull() is IOException)
+            assertEquals(1, bobMessages.inboxTaps.value.size)
             assertEquals(1, downloadCount.get())
             assertEquals(1, bobHaptics.playedCues.size)
             assertTrue(delegateBackend.allVideoEnvelopeIds().contains(envelopeId))
@@ -1402,18 +1997,27 @@ class CloudSyncAndFlushTest {
     @Test
     fun directFcmDeviceTokenRegistrationHashesTokenAndFormatsNotifications() = runBlocking {
         val recorded = mutableListOf<RecordedFcmDevice>()
+        val revoked = mutableListOf<String>()
         val fixedNow = 1_750_000_000_000L
+        CloudPushBridge.recordToken("fcm-token-abc")
         val container = FlashpaperCloudContainer(
             context = RuntimeEnvironment.getApplication(),
             secretKeyStore = InMemorySecretKeyStore(),
-            fcmTokenRegistrar = FcmDeviceTokenRegistrar { uid, deviceId, fcmToken, updatedAtEpochMs ->
-                recorded.add(RecordedFcmDevice(uid, deviceId, fcmToken, updatedAtEpochMs))
+            fcmTokenRegistrar = object : FcmDeviceTokenRegistrar {
+                override suspend fun registerDeviceToken(uid: String, deviceId: String, fcmToken: String, updatedAtEpochMs: Long) {
+                    recorded.add(RecordedFcmDevice(uid, deviceId, fcmToken, updatedAtEpochMs))
+                }
+
+                override suspend fun unregisterDeviceToken(uid: String, deviceId: String) {
+                    revoked.add("$uid/$deviceId")
+                }
             },
             clockMs = { fixedNow },
         )
         try {
             // Ensure deterministic signed-out baseline before testing auth guard.
             container.authRepository.signOut()
+            revoked.clear()
 
             val expectedDeviceId = FlashpaperCloudContainer.fcmDeviceDocumentId("fcm-token-abc")
             assertEquals(expectedDeviceId, FlashpaperCloudContainer.fcmDeviceDocumentId("  fcm-token-abc  "))
@@ -1461,11 +2065,174 @@ class CloudSyncAndFlushTest {
                 "3 New Taps",
                 NotificationHelper.formatInboxSummaryTitle(listOf("Photo from A", "Video from B", "Photo from C")),
             )
+
+            container.authRepository.signOut()
+            assertEquals(listOf("${user.uid}/$expectedDeviceId"), revoked)
+            assertEquals(1, recorded.size)
         } finally {
             container.authRepository.signOut()
             container.close()
         }
         assertNull(CloudPushBridge.currentDelegate())
+    }
+
+    @Test
+    fun accountSwitchRestoresIndependentIdentitySnapshots() = runBlocking {
+        var uid = "alice"
+        val store = InMemorySecretKeyStore()
+        val backend = InMemoryRemotePkiStoreBackend()
+        val pki = CloudPkiRepository(store, { uid }, remoteBackendOverride = backend)
+
+        pki.ensureKeysBootstrapped().getOrThrow()
+        val aliceAgreement = pki.localAgreementKeyPair()!!
+        val aliceSigning = pki.localSigningKeyPair()!!
+
+        uid = "bob"
+        pki.ensureKeysBootstrapped().getOrThrow()
+        val bobAgreement = pki.localAgreementKeyPair()!!
+        val bobSigning = pki.localSigningKeyPair()!!
+        assertNotEquals(aliceAgreement, bobAgreement)
+        assertNotEquals(aliceSigning, bobSigning)
+
+        uid = "alice"
+        pki.ensureKeysBootstrapped().getOrThrow()
+        assertEquals(aliceAgreement, pki.localAgreementKeyPair())
+        assertEquals(aliceSigning, pki.localSigningKeyPair())
+        assertArrayEquals(
+            aliceAgreement.publicKey,
+            backend.fetchPublicKey("alice")!!.agreementPublicKey,
+        )
+        assertArrayEquals(
+            bobAgreement.publicKey,
+            backend.fetchPublicKey("bob")!!.agreementPublicKey,
+        )
+    }
+
+    @Test
+    fun failedRemoteResetRestoresExistingLocalKeyPairs() = runBlocking {
+        val store = InMemorySecretKeyStore()
+        val originalAgreement = PublicKeyCryptography.generateAgreementKeyPair()
+        val originalSigning = PublicKeyCryptography.generateSigningKeyPair()
+        store.storeAgreementKeyPair(originalAgreement)
+        store.storeSigningKeyPair(originalSigning)
+        val delegate = InMemoryRemotePkiStoreBackend()
+        val backend = object : RemotePkiStoreBackend by delegate {
+            override suspend fun savePublicKey(record: RemotePublicKeyRecord) {
+                throw IOException("Synthetic recoverable backend failure")
+            }
+        }
+        val pki = CloudPkiRepository(store, { "alice" }, remoteBackendOverride = backend)
+
+        assertTrue(pki.resetKeys().isFailure)
+        assertEquals(originalAgreement, store.readAgreementKeyPair())
+        assertEquals(originalSigning, store.readSigningKeyPair())
+    }
+
+    @Test
+    fun failedRemoteResetKeepsGraceKeyAndPairingMarker() = runBlocking {
+        val store = InMemorySecretKeyStore()
+        store.storeAgreementKeyPair(PublicKeyCryptography.generateAgreementKeyPair())
+        store.storeSigningKeyPair(PublicKeyCryptography.generateSigningKeyPair())
+        val grace = PublicKeyCryptography.generateAgreementKeyPair()
+        store.storeKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, grace.privateKey)
+        store.storeKey("legacyPairing.alice", grace.publicKey)
+        var failPublish = true
+        val delegate = InMemoryRemotePkiStoreBackend()
+        val backend = object : RemotePkiStoreBackend by delegate {
+            override suspend fun savePublicKey(record: RemotePublicKeyRecord) {
+                if (failPublish) throw IOException("Synthetic recoverable backend failure")
+                delegate.savePublicKey(record)
+            }
+        }
+        val pki = CloudPkiRepository(store, { "alice" }, remoteBackendOverride = backend)
+
+        assertTrue(pki.resetKeys().isFailure)
+        assertArrayEquals(grace.privateKey, store.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
+        assertArrayEquals(grace.publicKey, store.readKey("legacyPairing.alice"))
+
+        failPublish = false
+        assertTrue(pki.resetKeys().isSuccess)
+        assertNull(store.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
+        assertNull(store.readKey("legacyPairing.alice"))
+    }
+
+    @Test
+    fun failedLocalSwitchDuringGraceRotationKeepsTheOriginalPrivateKey() = runBlocking {
+        val delegateStore = InMemorySecretKeyStore()
+        var failSigningWrites = 0
+        val store = object : SecretKeyStore by delegateStore {
+            override fun storeSigningKeyPair(keyPair: SigningKeyPair) {
+                if (failSigningWrites-- > 0) throw KeyStoreException("Synthetic signing key write failure")
+                delegateStore.storeSigningKeyPair(keyPair)
+            }
+        }
+        // A pre-hardening (generation 1) identity with no metadata triggers the one-time rotation.
+        val original = PublicKeyCryptography.generateAgreementKeyPair()
+        val originalSigning = PublicKeyCryptography.generateSigningKeyPair()
+        delegateStore.storeAgreementKeyPair(original)
+        delegateStore.storeSigningKeyPair(originalSigning)
+        val pki = CloudPkiRepository(store, { "alice" }, remoteBackendOverride = InMemoryRemotePkiStoreBackend())
+
+        failSigningWrites = 1
+        assertTrue(pki.ensureKeysBootstrapped().isFailure)
+        assertEquals(original, delegateStore.readAgreementKeyPair())
+        assertEquals(originalSigning, delegateStore.readSigningKeyPair())
+        assertNull(delegateStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
+        assertNull(delegateStore.readKey("legacyPairing.alice"))
+        assertNull(delegateStore.readString(KeyStoreAliases.PKI_KEY_METADATA))
+
+        // The retried rotation must still keep the ORIGINAL key as the grace key, never an intermediate one.
+        assertTrue(pki.ensureKeysBootstrapped().isSuccess)
+        assertArrayEquals(original.privateKey, delegateStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
+        assertArrayEquals(original.publicKey, delegateStore.readKey("legacyPairing.alice"))
+        assertNotEquals(original, delegateStore.readAgreementKeyPair())
+        assertNotEquals(originalSigning, delegateStore.readSigningKeyPair())
+        assertTrue(delegateStore.readString(KeyStoreAliases.PKI_KEY_METADATA)!!.startsWith("v2:"))
+    }
+
+    @Test
+    fun cloudBatchesAcceptOnlyDistinctValidAccountIdentifiersAndLibraryValidatedKeys() = runBlocking {
+        val requested = mutableListOf<List<String>>()
+        val delegate = InMemoryRemotePkiStoreBackend()
+        val backend = object : RemotePkiStoreBackend by delegate {
+            override suspend fun fetchPublicKeys(uids: List<String>): List<RemotePublicKeyRecord> {
+                requested.add(uids)
+                return emptyList()
+            }
+        }
+        val pki = CloudPkiRepository(InMemorySecretKeyStore(), { "alice" }, remoteBackendOverride = backend)
+        val resolved = pki.fetchRecipientPublicKeys(
+            listOf("alice", "", "bad/id", " alice ", "alice", "bob.smith"),
+        )
+        assertTrue(resolved.isEmpty())
+        assertEquals(listOf(listOf("alice", "bob.smith")), requested)
+        assertEquals(
+            listOf("alice", "bob.smith"),
+            AccountIdentifier.validDistinct(listOf("alice", "bad/id", "alice", "bob.smith")),
+        )
+
+        val agreement = PublicKeyCryptography.generateAgreementKeyPair()
+        val signing = PublicKeyCryptography.generateSigningKeyPair()
+        val validRecord = RemotePublicKeyRecord(
+            documentId = CloudSchema.publicKeyDocumentId("alice"),
+            ownerUid = "alice",
+            creatorUid = "alice",
+            agreementPublicKey = agreement.publicKey,
+            signingPublicKey = signing.publicKey,
+            videoEnvelopeVersion = 1,
+            updatedAtEpochMs = 1L,
+        )
+        val lowOrderRecord = validRecord.copy(
+            documentId = CloudSchema.publicKeyDocumentId("low-order"),
+            ownerUid = "low-order",
+            creatorUid = "low-order",
+            agreementPublicKey = ByteArray(32),
+        )
+        val filtered = CloudPkiRepository.filterAndDeduplicateRecipientKeys(
+            records = listOf(validRecord, lowOrderRecord),
+            expectedUids = setOf("alice", "low-order"),
+        )
+        assertEquals(listOf("alice"), filtered.map { it.uid })
     }
 
     @Test
@@ -1492,6 +2259,14 @@ class CloudSyncAndFlushTest {
             val inboxFile = File(inboxDir, "tap-1.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
             val avatarFile = File(MediaStoragePaths.avatarsDirectory(context.filesDir).apply { mkdirs() }, "${user.uid}.jpg")
                 .apply { writeBytes(byteArrayOf(4, 5, 6)) }
+            val outboxDir = MediaStoragePaths.outboxDirectory(context.filesDir, user.uid).apply { mkdirs() }
+            val outboxFile = File(outboxDir, "pending.mp4").apply { writeBytes(byteArrayOf(7, 8)) }
+            val encryptedDir = MediaStoragePaths.encryptedOutboxDirectory(context.filesDir, user.uid).apply { mkdirs() }
+            File(encryptedDir, "pending.dat").writeBytes(byteArrayOf(9))
+            val otherOutbox = MediaStoragePaths.outboxDirectory(context.filesDir, "other-account").apply { mkdirs() }
+            val otherPending = File(otherOutbox, "pending.jpg").apply { writeBytes(byteArrayOf(10)) }
+            val iconFile = File(MediaStoragePaths.groupIconsDirectory(context.filesDir), "${createdGroup.id}.png")
+            assertTrue(iconFile.exists())
             var cleanedUid: String? = null
 
             val result = container.deleteAccount(
@@ -1504,6 +2279,12 @@ class CloudSyncAndFlushTest {
             assertEquals(0, container.pkiRepository.keyByteCount())
             assertFalse(inboxFile.exists())
             assertFalse(avatarFile.exists())
+            assertFalse(outboxFile.exists())
+            assertFalse(encryptedDir.exists())
+            assertFalse(iconFile.exists())
+            assertTrue(otherPending.exists())
+            otherOutbox.deleteRecursively()
+            Unit
         } finally {
             container.close()
         }
@@ -1721,6 +2502,41 @@ class CloudSyncAndFlushTest {
             val taps = bobMessages.syncInbox().getOrThrow()
             assertEquals(1, taps.size)
             assertArrayEquals(jpegBytes, File(taps[0].filePath).readBytes())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun coalescedFollowUpFailureIsReturnedToEveryWaiter() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val coordinator = InboxRefreshCoordinator(scope)
+            val firstStarted = CompletableDeferred<Unit>()
+            val releaseFirst = CompletableDeferred<Unit>()
+            val scans = AtomicInteger(0)
+            val first = async {
+                coordinator.request(triggeredByPush = false) {
+                    if (scans.incrementAndGet() == 1) {
+                        firstStarted.complete(Unit)
+                        releaseFirst.await()
+                        InboxSyncOutcome.NO_DATA
+                    } else {
+                        InboxSyncOutcome.FAILED
+                    }
+                }
+            }
+            firstStarted.await()
+            val pushed = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                coordinator.request(triggeredByPush = true) {
+                    InboxSyncOutcome.NO_DATA
+                }
+            }
+            kotlinx.coroutines.yield()
+            releaseFirst.complete(Unit)
+            assertEquals(InboxSyncOutcome.FAILED, first.await())
+            assertEquals(InboxSyncOutcome.FAILED, pushed.await())
+            assertEquals(2, scans.get())
         } finally {
             scope.cancel()
         }

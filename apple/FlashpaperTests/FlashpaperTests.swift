@@ -3,6 +3,7 @@
 
 import AVFoundation
 import CloudKit
+import Combine
 import Contacts
 import ContactsUI
 import CoreHaptics
@@ -200,6 +201,941 @@ struct PublicKeyCryptographyTests {
     }
 }
 
+// MARK: - Identity and Subscription Fakes
+
+/// A device-local keychain. Writes to `failingAccounts` fail the way a locked or full keychain does.
+nonisolated private final class InMemoryKeychain: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items = [String: Data]()
+    private var failing = Set<String>()
+
+    func failWrites(to accounts: Set<String>) {
+        lock.withLock { failing = accounts }
+    }
+
+    private static func account(_ query: CFDictionary) -> String {
+        ((query as NSDictionary)[kSecAttrAccount as String] as? String) ?? ""
+    }
+
+    var client: KeychainClient {
+        KeychainClient(
+            add: { query in
+                self.lock.withLock {
+                    let account = Self.account(query)
+                    guard !self.failing.contains(account) else { return errSecAuthFailed }
+                    guard self.items[account] == nil else { return errSecDuplicateItem }
+                    self.items[account] = (query as NSDictionary)[kSecValueData as String] as? Data
+                    return errSecSuccess
+                }
+            },
+            copy: { query, result in
+                self.lock.withLock {
+                    guard let data = self.items[Self.account(query)] else { return errSecItemNotFound }
+                    result?.pointee = data as CFData
+                    return errSecSuccess
+                }
+            },
+            update: { query, attributes in
+                self.lock.withLock {
+                    let account = Self.account(query)
+                    guard !self.failing.contains(account) else { return errSecAuthFailed }
+                    guard self.items[account] != nil else { return errSecItemNotFound }
+                    self.items[account] = (attributes as NSDictionary)[kSecValueData as String] as? Data
+                    return errSecSuccess
+                }
+            },
+            delete: { query in
+                self.lock.withLock {
+                    self.items[Self.account(query)] = nil
+                    return errSecSuccess
+                }
+            }
+        )
+    }
+}
+
+/// One account's PublicKey record with CloudKit's `.ifServerRecordUnchanged` save semantics.
+nonisolated private final class FakePublicKeyDirectory: PublicKeyDirectory, @unchecked Sendable {
+    private static let versionKey = "fakeServerVersion"
+    private let lock = NSLock()
+    private var stored: CKRecord?
+    private var version = 0
+    private var failures = [Error]()
+    private var beforeNextSave: (@Sendable () async -> Void)?
+    private(set) var saveCount = 0
+
+    var published: CKRecord? { lock.withLock { stored?.copy() as? CKRecord } }
+
+    func failNextSave(with error: Error) {
+        lock.withLock { failures.append(error) }
+    }
+
+    /// Lets another device's write land between this device's read and its save.
+    func beforeNextSave(_ work: @escaping @Sendable () async -> Void) {
+        lock.withLock { beforeNextSave = work }
+    }
+
+    func ownedRecord(for _: CKRecord.ID) async throws -> CKRecord? {
+        lock.withLock {
+            guard let copy = stored?.copy() as? CKRecord else { return nil }
+            copy[Self.versionKey] = NSNumber(value: version)
+            return copy
+        }
+    }
+
+    func newRecord(for userID: CKRecord.ID) async throws -> CKRecord {
+        CKRecord(recordType: .publicKey, recordID: CKContainer.publicKeyRecordID(for: userID))
+    }
+
+    func saveIfUnchanged(_ record: CKRecord, owner _: CKRecord.ID) async throws -> CKRecord {
+        let hook = lock.withLock {
+            defer { beforeNextSave = nil }
+            return beforeNextSave
+        }
+        if let hook { await hook() }
+        return try lock.withLock {
+            if !failures.isEmpty { throw failures.removeFirst() }
+            let base = (record[Self.versionKey] as? NSNumber)?.intValue
+            if stored != nil, base != version { throw CKError(.serverRecordChanged) }
+            if stored == nil, base != nil { throw CKError(.unknownItem) }
+            version += 1
+            saveCount += 1
+            let saved = record.copy() as! CKRecord
+            saved[Self.versionKey] = nil
+            stored = saved
+            return saved.copy() as! CKRecord
+        }
+    }
+}
+
+/// One phone: its own keychain and defaults, signed in to the shared account.
+nonisolated private struct IdentityDevice: @unchecked Sendable {
+    let keychain = InMemoryKeychain()
+    let suite = UUID().uuidString
+    let defaults: UserDefaults
+    let store: IdentityKeyStore
+    let synchronizer: IdentitySynchronizer
+
+    init(account: String, directory: FakePublicKeyDirectory) throws {
+        defaults = try #require(UserDefaults(suiteName: suite))
+        store = try #require(IdentityKeyStore(
+            recordName: account,
+            defaults: defaults,
+            passwords: GenericPasswordStore(client: keychain.client)
+        ))
+        synchronizer = IdentitySynchronizer(
+            store: store,
+            directory: directory,
+            creatorReference: CKRecord.Reference(recordID: CKRecord.ID(recordName: account), action: .none)
+        )
+    }
+
+    var keys: IdentityKeySet? { try? IdentityKeySet.load(from: store) }
+
+    func sync(reset: Bool = false) async throws {
+        try await synchronizer.sync(reset: reset)
+    }
+
+    func syncIgnoringError(reset: Bool = false) async -> Error? {
+        do {
+            try await synchronizer.sync(reset: reset)
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    func publishedMatches(_ record: CKRecord?) -> Bool {
+        guard let keys else { return false }
+        return keys.matches(
+            encryption: record?[CryptoKey.encryption] as? Data ?? Data(),
+            signing: record?[CryptoKey.signing] as? Data ?? Data()
+        )
+    }
+
+    func remove() { defaults.removePersistentDomain(forName: suite) }
+}
+
+nonisolated private final class FakeSubscriptionServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var registered: [CKDatabase.Scope: Set<CKSubscription.ID>]
+    private(set) var log = [String]()
+    var dropsSaves = false
+
+    init(_ registered: [CKDatabase.Scope: Set<CKSubscription.ID>] = [:]) {
+        self.registered = registered
+    }
+
+    func ids(_ scope: CKDatabase.Scope) -> Set<CKSubscription.ID> {
+        lock.withLock { registered[scope] ?? [] }
+    }
+
+    var client: SubscriptionClient {
+        SubscriptionClient(
+            existing: { scope in
+                self.lock.withLock {
+                    self.log.append("read \(scope.rawValue)")
+                    return self.registered[scope] ?? []
+                }
+            },
+            save: { subscription, scope in
+                self.lock.withLock {
+                    self.log.append("save \(subscription.subscriptionID)")
+                    if !self.dropsSaves { self.registered[scope, default: []].insert(subscription.subscriptionID) }
+                }
+            },
+            delete: { id, scope in
+                self.lock.withLock {
+                    self.log.append("delete \(id)")
+                    self.registered[scope]?.remove(id)
+                }
+            }
+        )
+    }
+}
+
+// MARK: - CloudKit Identity and Account Transitions
+
+@Suite("CloudKit Identity and Account Transitions", .timeLimit(.minutes(3)))
+struct CloudKitIdentityTransitionTests {
+    @Test func `account namespaces isolate keys inbox invitations and processed deliveries`() throws {
+        let a = try #require(AccountScope(recordName: "_accountA"))
+        let b = try #require(AccountScope(recordName: "_accountB"))
+        #expect(a.identifier != b.identifier)
+        #expect(a.key(Constant.privateEncryptionKey) != b.key(Constant.privateEncryptionKey))
+        #expect(!a.key(Constant.privateEncryptionKey).contains(a.recordName))
+
+        let base = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let legacy = base.appendingPathComponent("inbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("account-a".utf8).write(to: legacy.appendingPathComponent("a.heic"))
+        try URL.migrateLegacyInbox(base: base, account: a.recordName)
+        let inboxA = URL.inboxURL(base: base, account: a.recordName)
+        let inboxB = URL.inboxURL(base: base, account: b.recordName)
+        #expect(inboxA != inboxB)
+        #expect(try Data(contentsOf: inboxA.appendingPathComponent("a.heic")) == Data("account-a".utf8))
+
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("account-b".utf8).write(to: legacy.appendingPathComponent("b.heic"))
+        try URL.migrateLegacyInbox(base: base, account: b.recordName)
+        #expect(try Data(contentsOf: inboxB.appendingPathComponent("b.heic")) == Data("account-b".utf8))
+        #expect(try Data(contentsOf: inboxA.appendingPathComponent("a.heic")) == Data("account-a".utf8))
+        #expect(GroupInvitationInbox.storageURL(base: base, account: a.recordName)
+            != GroupInvitationInbox.storageURL(base: base, account: b.recordName))
+
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        ProcessedMessageStore(account: a.recordName).markProcessed(["same-record"], defaults: defaults)
+        #expect(ProcessedMessageStore(account: a.recordName).contains("same-record", defaults: defaults))
+        #expect(!ProcessedMessageStore(account: b.recordName).contains("same-record", defaults: defaults))
+        #expect(AccountScope.key(Constant.databaseSubscriptionsCached, account: a.recordName)
+            != AccountScope.key(Constant.databaseSubscriptionsCached, account: b.recordName))
+    }
+
+    @Test func `failed keychain replacement never deletes or replaces the old item`() {
+        let operations = Mutex<[String]>([])
+        let client = KeychainClient(
+            add: { _ in
+                operations.withLock { $0.append("add") }
+                return errSecSuccess
+            },
+            copy: { _, _ in errSecItemNotFound },
+            update: { _, _ in
+                operations.withLock { $0.append("update") }
+                return errSecAuthFailed
+            },
+            delete: { _ in
+                operations.withLock { $0.append("delete") }
+                return errSecSuccess
+            }
+        )
+        let store = GenericPasswordStore(client: client)
+        #expect(throws: KeyStoreError.self) {
+            try store.storeKey(Curve25519.KeyAgreement.PrivateKey(), account: "synthetic")
+        }
+        #expect(operations.withLock { $0 } == ["update"])
+    }
+
+    @Test func `temporary keychain read failure is not an absent identity`() throws {
+        let client = KeychainClient(
+            add: { _ in errSecSuccess },
+            copy: { _, _ in errSecInteractionNotAllowed },
+            update: { _, _ in errSecSuccess },
+            delete: { _ in errSecSuccess }
+        )
+        let passwords = GenericPasswordStore(client: client)
+        let store = try #require(IdentityKeyStore(recordName: "_locked", passwords: passwords))
+        #expect(throws: KeyStoreError.self) {
+            let _: Curve25519.KeyAgreement.PrivateKey? = try store.readKey(Constant.privateEncryptionKey)
+        }
+        #expect(throws: KeyStoreError.self) {
+            _ = try IdentityKeySet.load(from: store)
+        }
+    }
+
+    @Test func `staged identity and generation metadata recover without touching active keys`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = try #require(IdentityKeyStore(recordName: "_\(UUID().uuidString)", defaults: defaults))
+        let other = try #require(IdentityKeyStore(recordName: "_other", defaults: defaults))
+        let active = IdentityKeySet()
+        let candidate = IdentityKeySet()
+        try store.storeKey(active.encryption, base: Constant.privateEncryptionKey)
+        try store.storeKey(active.signing, base: Constant.privateSigningKey)
+        try active.repairCachedPublicKeys(in: store)
+        let journal = IdentityUpdateJournal(
+            keys: candidate,
+            previousSigning: active.publicSigning,
+            generation: CKContainer.currentKeyGeneration,
+            rotatedAt: 123,
+            reset: false
+        )
+        defer {
+            for base in IdentityKeyStore.storageBases {
+                try? store.deleteKey(base)
+                try? store.deleteStagedKey(base, update: journal.id)
+            }
+        }
+
+        try await candidate.stage(in: store, update: journal.id)
+        #expect(try IdentityKeySet.load(from: store) == active)
+        #expect(try IdentityKeySet.load(from: store, update: journal.id) == candidate)
+        #expect(journal.previousSigning == active.publicSigning.rawRepresentation)
+        let encoded = try JSONEncoder().encode(journal)
+        #expect(try JSONDecoder().decode(IdentityUpdateJournal.self, from: encoded) == journal)
+        defaults.set(encoded, forKey: store.account("identity_update_journal_v1"))
+        #expect(store.hasPendingIdentityUpdate)
+        defaults.removeObject(forKey: store.account("identity_update_journal_v1"))
+        #expect(!store.hasPendingIdentityUpdate)
+
+        store.setKeyGeneration(2)
+        store.setRotatedAt(123)
+        #expect(store.keyGeneration == 2)
+        #expect(store.rotatedAt == 123)
+        #expect(other.keyGeneration == 0)
+        #expect(other.rotatedAt == 0)
+    }
+
+    @Test func `publication readback requires current keys crypto version and previous signer`() {
+        let keys = IdentityKeySet()
+        let previous = Curve25519.Signing.PrivateKey().publicKey
+        let record = CKRecord(recordType: .publicKey)
+        record[CryptoKey.encryption] = keys.publicEncryption.rawRepresentation
+        record[CryptoKey.signing] = keys.publicSigning.rawRepresentation
+        record[CryptoKey.previousSigning] = previous.rawRepresentation
+        record[CryptoKey.cryptoVersion] = NSNumber(value: CKContainer.currentCryptoProtocolVersion)
+        record[CryptoKey.videoEnvelopeVersion] = NSNumber(value: VideoEnvelope.version)
+        #expect(CKContainer.publicationFieldsMatch(
+            record,
+            encryption: keys.publicEncryption.rawRepresentation,
+            signing: keys.publicSigning.rawRepresentation,
+            previousSigning: previous.rawRepresentation
+        ))
+        record[CryptoKey.previousSigning] = nil
+        #expect(!CKContainer.publicationFieldsMatch(
+            record,
+            encryption: keys.publicEncryption.rawRepresentation,
+            signing: keys.publicSigning.rawRepresentation,
+            previousSigning: previous.rawRepresentation
+        ))
+        record[CryptoKey.cryptoVersion] = nil
+        #expect(!CKContainer.publicationFieldsMatch(
+            record,
+            encryption: keys.publicEncryption.rawRepresentation,
+            signing: keys.publicSigning.rawRepresentation,
+            previousSigning: nil
+        ))
+    }
+
+    @Test func `public key and alias records require matching CloudKit ownership`() {
+        let me = CKRecord.ID(recordName: "_me")
+        let other = CKRecord.ID(recordName: "_other")
+        #expect(CKRecord.validPublicKeyMetadata(
+            creatorRecordName: CKCurrentUserDefaultName,
+            referenceRecordName: me.recordName,
+            expectedUserID: me,
+            currentUserID: me
+        ))
+        #expect(!CKRecord.validPublicKeyMetadata(
+            creatorRecordName: other.recordName,
+            referenceRecordName: me.recordName,
+            expectedUserID: me,
+            currentUserID: me
+        ))
+        #expect(!CKRecord.validPublicKeyMetadata(
+            creatorRecordName: CKCurrentUserDefaultName,
+            referenceRecordName: other.recordName,
+            expectedUserID: me,
+            currentUserID: me
+        ))
+        #expect(CKRecord.validUserAliasMetadata(
+            creatorRecordName: me.recordName,
+            referenceRecordName: me.recordName,
+            expectedUserID: me,
+            currentUserID: other
+        ))
+        #expect(!CKRecord.validUserAliasMetadata(
+            creatorRecordName: other.recordName,
+            referenceRecordName: me.recordName,
+            expectedUserID: me,
+            currentUserID: me
+        ))
+    }
+
+    @Test func `legacy grace retirement waits for peers and preserves missing timestamps`() {
+        let now: TimeInterval = 1_800_000_000
+        let min = CKContainer.legacyKeyMinGraceSeconds
+        let max = CKContainer.legacyKeyMaxGraceSeconds
+        #expect(!LegacyKeyGrace.shouldRetire(rotatedAt: now - min + 1, hasLegacyPeers: false, now: now, minimum: min, maximum: max))
+        #expect(LegacyKeyGrace.shouldRetire(rotatedAt: now - min, hasLegacyPeers: false, now: now, minimum: min, maximum: max))
+        #expect(!LegacyKeyGrace.shouldRetire(rotatedAt: now - min, hasLegacyPeers: true, now: now, minimum: min, maximum: max))
+        #expect(LegacyKeyGrace.shouldRetire(rotatedAt: now - max, hasLegacyPeers: true, now: now, minimum: min, maximum: max))
+        #expect(!LegacyKeyGrace.shouldRetire(rotatedAt: 0, hasLegacyPeers: false, now: now, minimum: min, maximum: max))
+        #expect(LegacyKeyGrace.includesLegacyKey(rotatedAt: 0, now: now, maximum: max))
+        #expect(!LegacyKeyGrace.includesLegacyKey(rotatedAt: now - max, now: now, maximum: max))
+    }
+
+    @Test func `mixed version messages authenticate in both directions with consistent context`() throws {
+        let pki = PublicKeyCryptography()
+        let sender = Curve25519.Signing.PrivateKey()
+        let recipient = Curve25519.KeyAgreement.PrivateKey()
+        let payload = Data("mixed-version".utf8)
+        let legacyAAD = MessageCryptoPolicy.aad(
+            recipientCryptoVersion: 1,
+            scope: .private,
+            groupRecordName: "group",
+            recipientRecordName: "recipient"
+        )
+        #expect(legacyAAD.isEmpty)
+        let legacy = try pki.encrypt(payload, to: recipient.publicKey, signedBy: sender, authenticating: legacyAAD)
+        #expect(try pki.decrypt(legacy, using: recipient, from: sender.publicKey, authenticating: legacyAAD) == payload)
+
+        let currentAAD = MessageCryptoPolicy.aad(
+            recipientCryptoVersion: CKContainer.currentCryptoProtocolVersion,
+            scope: .private,
+            groupRecordName: "group",
+            recipientRecordName: "recipient"
+        )
+        #expect(currentAAD == CKContainer.messageContextAAD(groupRecordName: "group", recipientRecordName: "recipient"))
+        let current = try pki.encrypt(payload, to: recipient.publicKey, signedBy: sender, authenticating: currentAAD)
+        #expect(try pki.decrypt(current, using: recipient, from: sender.publicKey, authenticating: currentAAD) == payload)
+        #expect(throws: PublicKeyCryptography.DecryptionErrors.authenticationError) {
+            _ = try pki.decrypt(current, using: recipient, from: sender.publicKey, authenticating: Data())
+        }
+        #expect(MessageCryptoPolicy.allowsLegacyUnbound(senderCryptoVersion: 1, usedPreviousSigning: false))
+        #expect(MessageCryptoPolicy.allowsLegacyUnbound(senderCryptoVersion: 2, usedPreviousSigning: true))
+        #expect(!MessageCryptoPolicy.allowsLegacyUnbound(senderCryptoVersion: 2, usedPreviousSigning: false))
+        #expect(MessageCryptoPolicy.aad(
+            recipientCryptoVersion: 2,
+            scope: .public,
+            groupRecordName: "not-used",
+            recipientRecordName: "recipient"
+        ) == CKContainer.messageContextAAD(groupRecordName: nil, recipientRecordName: "recipient"))
+    }
+
+    @Test func `nonpublic deliveries require exact group parent zone and scope`() {
+        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+        let group = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "group", zoneID: zone))
+        let message = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "message", zoneID: zone))
+        message.setParent(group)
+        #expect(MessageCryptoPolicy.hasValidParent(message, group: group, scope: .private))
+        #expect(!MessageCryptoPolicy.hasValidParent(message, group: group, scope: .shared))
+        #expect(!MessageCryptoPolicy.hasValidParent(message, group: group, scope: .public))
+
+        let withoutParent = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "other", zoneID: zone))
+        #expect(!MessageCryptoPolicy.hasValidParent(withoutParent, group: group, scope: .private))
+        let otherZone = CKRecordZone.ID(zoneName: "OtherZone", ownerName: CKCurrentUserDefaultName)
+        let otherGroup = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "other-group", zoneID: otherZone))
+        let wrongZone = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "wrong", zoneID: otherZone))
+        wrongZone.setParent(otherGroup)
+        #expect(!MessageCryptoPolicy.hasValidParent(wrongZone, group: group, scope: .private))
+    }
+
+    @Test func `group identity includes database scope as well as zone and record name`() {
+        let id = CKRecord.ID(recordName: "same", zoneID: CKRecordZone.ID(zoneName: "SharedZone", ownerName: "_owner"))
+        let privateRecord = CKRecord(recordType: .group, recordID: id)
+        let sharedRecord = CKRecord(recordType: .group, recordID: id)
+        let both = CKContainer.deduplicatedSortedGroups([privateRecord, sharedRecord], scopes: [.private, .shared])
+        #expect(both.count == 2)
+        let one = CKContainer.deduplicatedSortedGroups([privateRecord, sharedRecord], scopes: [.private, .private])
+        #expect(one.count == 1)
+        #expect(ScopedCloudKitRecordID(scope: .private, recordID: id)
+            != ScopedCloudKitRecordID(scope: .shared, recordID: id))
+    }
+
+    @Test func `owner actions require verified zone creator and group reference`() {
+        let me = CKRecord.ID(recordName: "_me")
+        #expect(CKRecord.matchesGroupOwnership(
+            zoneOwnerName: CKCurrentUserDefaultName,
+            creatorRecordName: CKCurrentUserDefaultName,
+            referenceRecordName: me.recordName,
+            currentUserID: me
+        ))
+        #expect(!CKRecord.matchesGroupOwnership(
+            zoneOwnerName: CKCurrentUserDefaultName,
+            creatorRecordName: CKCurrentUserDefaultName,
+            referenceRecordName: "_other",
+            currentUserID: me
+        ))
+        #expect(!CKRecord.matchesGroupOwnership(
+            zoneOwnerName: "_other",
+            creatorRecordName: me.recordName,
+            referenceRecordName: me.recordName,
+            currentUserID: me
+        ))
+        #expect(!CKRecord.matchesGroupOwnership(
+            zoneOwnerName: me.recordName,
+            creatorRecordName: "_other",
+            referenceRecordName: me.recordName,
+            currentUserID: me
+        ))
+    }
+
+    @Test func `reset removes every subscription then saves and verifies both required registrations`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let privateID = CKContainer.privateDBSubscriptionID
+        let sharedID = CKContainer.sharedDBSubscriptionID
+        let server = FakeSubscriptionServer([.private: [privateID], .shared: [sharedID], .public: ["legacy-public"]])
+        let cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: "_A")
+        defaults.set(true, forKey: cacheKey)
+
+        await CKContainer.removeAllSubscriptions(client: server.client, defaults: defaults, account: "_A")
+        #expect(server.ids(.private).isEmpty && server.ids(.shared).isEmpty && server.ids(.public).isEmpty)
+        #expect(defaults.object(forKey: cacheKey) == nil)
+
+        let log = server.log.count
+        let restored = await CKContainer.reconcileInboxSubscriptions(
+            client: server.client, forceRefresh: true, defaults: defaults, cacheKey: cacheKey
+        )
+        #expect(restored)
+        #expect(server.ids(.private) == [privateID])
+        #expect(server.ids(.shared) == [sharedID])
+        let steps = Array(server.log[log...])
+        let lastSave = try #require(steps.lastIndex { $0.hasPrefix("save") })
+        #expect(steps.filter { $0.hasPrefix("save") } == ["save \(privateID)", "save \(sharedID)"])
+        // Both scopes are read back from the server after the saves, before the flag is written.
+        #expect(steps[(lastSave + 1)...].sorted() == ["read \(CKDatabase.Scope.private.rawValue)", "read \(CKDatabase.Scope.shared.rawValue)"].sorted())
+        #expect(defaults.bool(forKey: cacheKey))
+    }
+
+    @Test func `a stale subscription flag never suppresses server reconciliation`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: "_A")
+        defaults.set(true, forKey: cacheKey)
+
+        // The flag says both exist, but the server lost them (restore, deletion, another device's reset).
+        let server = FakeSubscriptionServer()
+        #expect(await CKContainer.reconcileInboxSubscriptions(
+            client: server.client, forceRefresh: false, defaults: defaults, cacheKey: cacheKey
+        ))
+        #expect(server.ids(.private) == [CKContainer.privateDBSubscriptionID])
+        #expect(server.ids(.shared) == [CKContainer.sharedDBSubscriptionID])
+
+        // Registered subscriptions are not saved again.
+        let saves = server.log.filter { $0.hasPrefix("save") }.count
+        #expect(await CKContainer.reconcileInboxSubscriptions(
+            client: server.client, forceRefresh: false, defaults: defaults, cacheKey: cacheKey
+        ))
+        #expect(server.log.filter { $0.hasPrefix("save") }.count == saves)
+
+        // A save the server silently drops is caught by the read-back and clears the flag.
+        let dropping = FakeSubscriptionServer()
+        dropping.dropsSaves = true
+        #expect(!(await CKContainer.reconcileInboxSubscriptions(
+            client: dropping.client, forceRefresh: false, defaults: defaults, cacheKey: cacheKey
+        )))
+        #expect(defaults.object(forKey: cacheKey) == nil)
+    }
+
+    @Test @MainActor func `iCloud account change clears the cached identity and adopts the new account`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = CKRecord(recordType: .userAlias)
+        profile[UserAliasKey.creator] = CKRecord.Reference(recordID: .init(recordName: "_A"), action: .none)
+        profile[UserAliasKey.name] = "Jo Chen"
+        defaults.set("_A", forKey: Constant.currentUserRecordName)
+        defaults.set(try CKRecord.archive(record: profile), forKey: Constant.userAccount)
+        defaults.set("Jo Chen", forKey: Constant.currentUserName)
+        defaults.set(Data([1, 2, 3]), forKey: Constant.currentUserAvatar)
+        #expect(CKContainer.cachedUserRecordID(defaults: defaults)?.recordName == "_A")
+
+        var resets = [String?]()
+        await CKContainer.clearAccountSession(defaults: defaults, migrate: { _ in }, resetServices: { resets.append($0) })
+        #expect(CKContainer.cachedUserRecordID(defaults: defaults) == nil)
+        for key in [Constant.userAccount, Constant.currentUserName, Constant.currentUserAvatar] {
+            #expect(defaults.object(forKey: key) == nil)
+        }
+        #expect(ProfileName.cachedSender(defaults: defaults) == nil)
+        #expect(resets == [nil])
+
+        // The refresh then reads the signed-in account from CloudKit, which is now B.
+        let established = CKContainer.establishedAccount(defaults: defaults)
+        #expect(established == "_A")
+        await CKContainer.prepareAccountScope(
+            for: CKRecord.ID(recordName: "_B"), establishedAccount: established,
+            defaults: defaults, migrate: { _ in }, resetServices: { resets.append($0) }
+        )
+        #expect(CKContainer.cachedUserRecordID(defaults: defaults)?.recordName == "_B")
+        #expect(defaults.string(forKey: Constant.previousUserRecordName) == "_A")
+        #expect(defaults.object(forKey: Constant.userAccount) == nil)
+        #expect(resets == [nil, nil, "_B"])
+
+        // Signing back in to the same account keeps its services.
+        await CKContainer.prepareAccountScope(
+            for: CKRecord.ID(recordName: "_B"), establishedAccount: CKContainer.establishedAccount(defaults: defaults),
+            defaults: defaults, migrate: { _ in }, resetServices: { resets.append($0) }
+        )
+        #expect(resets == [nil, nil, "_B"])
+    }
+
+    @Test @MainActor func `account change resets subjects sender names pairing and invitations`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let restoreAccount = AccountScope.current()?.recordName
+        let previous = (Current.cloudKitUserSubject.value, Current.cloudKitGroupsSubject.value,
+                        Current.cloudKitFriendsSubject.value, Current.cloudKitSelectedGroupSubject.value)
+
+        let user = CKRecord(recordType: .userAlias)
+        let group = CKRecord(recordType: "Group")
+        Current.cloudKitUserSubject.send(user)
+        Current.cloudKitGroupsSubject.send([group])
+        Current.cloudKitFriendsSubject.send([FriendContact(recordName: "_sender", displayName: "Jo Chen")])
+        Current.cloudKitSelectedGroupSubject.send(group)
+        Current.outboxRecordsSubject.send([CKRecord(recordType: .message)])
+        Current.loadingInitialGroups.send(false)
+        Current.identityConflictSubject.send(true)
+        let clip = URL.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mov")
+        // Account A's inbox snapshot names a file no other test can publish, so the checks below can
+        // tell it apart from inbox loads that suites running alongside this one publish. The file is
+        // never created, so a playback deck elsewhere that sees this snapshot skips it.
+        let accountAInbox = URL.temporaryDirectory.appendingPathComponent("account-a-inbox-\(UUID().uuidString).mov")
+        Current.inboxURLsSubject.send(.completedFetching([accountAInbox]))
+        try Data([0]).write(to: clip)
+        defer { try? FileManager.default.removeItem(at: clip) }
+        MovieSender.attach("_sender", to: clip)
+        MovieSender.remember([FriendContact(recordName: "_sender", displayName: "Jo Chen")], viewer: "_A")
+        #expect(MovieSender.name(for: clip, account: "_A") == "Jo Chen")
+        await GroupInvitationInbox.shared.switchAccount(to: "_A")
+        GroupInvitationInbox.errorMessage.send("Account A invitation failed")
+        let bridge = NotificationCenterBridge(
+            add: { _ in }, setBadgeCount: { _ in }, deliveredRequests: { [] }, removeDelivered: { _ in }
+        )
+        let notifications = InboxNotificationReconciler(defaults: defaults, bridge: bridge, account: "_A")
+        notifications.recordPendingPeerMedia("account-a-media")
+
+        // The inbox subject is process-wide, and other suites' inbox loads may publish to it while the
+        // reset awaits. Record what is published during the switch instead of reading only the end state.
+        var inboxStates = [InboxRequestState]()
+        let inboxObserver = Current.inboxURLsSubject.dropFirst().sink { inboxStates.append($0) }
+        await CKContainer.prepareAccountScope(
+            for: CKRecord.ID(recordName: "_B"), establishedAccount: "_A", defaults: defaults, migrate: { _ in },
+            resetServices: { await CKContainer.resetAccountServices(account: $0, notifications: notifications) }
+        )
+        inboxObserver.cancel()
+
+        #expect(Current.cloudKitUserSubject.value == nil)
+        #expect(Current.cloudKitGroupsSubject.value == nil)
+        #expect(Current.cloudKitFriendsSubject.value == nil)
+        #expect(Current.cloudKitSelectedGroupSubject.value == nil)
+        #expect(Current.outboxRecordsSubject.value == nil)
+        func isAccountASnapshot(_ state: InboxRequestState) -> Bool {
+            if case let .completedFetching(urls) = state { urls?.contains(accountAInbox) == true } else { false }
+        }
+        // Each of the two service resets (no account, then B) clears the inbox to idle...
+        #expect(inboxStates.count(where: { $0 == .idle }) >= 2, "The account reset did not clear the inbox")
+        // ...and account A's snapshot is never republished or left behind.
+        #expect(!inboxStates.contains(where: isAccountASnapshot), "Inbox republished account A's snapshot")
+        #expect(!isAccountASnapshot(Current.inboxURLsSubject.value), "Inbox kept account A's snapshot")
+        #expect(Current.loadingInitialGroups.value)
+        #expect(!Current.identityConflictSubject.value)
+        #expect(MovieSender.name(for: clip, account: "_A") == nil)
+        #expect(MovieSender.name(for: clip, account: "_B") == nil)
+        #expect(PeerPush.shared.registration == nil)
+        #expect(GroupInvitationInbox.errorMessage.value == nil)
+        #expect(notifications.pendingPeerMediaIDs().isEmpty)
+
+        Current.cloudKitUserSubject.send(previous.0)
+        Current.cloudKitGroupsSubject.send(previous.1)
+        Current.cloudKitFriendsSubject.send(previous.2)
+        Current.cloudKitSelectedGroupSubject.send(previous.3)
+        await GroupInvitationInbox.shared.switchAccount(to: restoreAccount)
+    }
+
+    @Test @MainActor func `an iCloud change that keeps the same account scopes its services back to it`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let restoreAccount = AccountScope.current()?.recordName
+        defaults.set("_A", forKey: Constant.currentUserRecordName)
+        let bridge = NotificationCenterBridge(
+            add: { _ in }, setBadgeCount: { _ in }, deliveredRequests: { [] }, removeDelivered: { _ in }
+        )
+        let notifications = InboxNotificationReconciler(defaults: defaults, bridge: bridge, account: "_A")
+        notifications.recordPendingPeerMedia("account-a-media")
+        var resets = [String?]()
+        var scopes = [String?]()
+        let reset: (String?) async -> Void = {
+            resets.append($0)
+            await CKContainer.resetAccountServices(account: $0, notifications: notifications)
+        }
+        let scope: (String?) async -> Void = {
+            scopes.append($0)
+            await CKContainer.scopeAccountServices(account: $0, notifications: notifications)
+        }
+
+        // CKAccountChanged fires (e.g. temporarily unavailable, then available again): the session is cleared...
+        await CKContainer.clearAccountSession(defaults: defaults, migrate: { _ in }, resetServices: reset)
+        #expect(notifications.pendingPeerMediaIDs().isEmpty)
+
+        // ...and the refresh reads the same account back from CloudKit.
+        await CKContainer.prepareAccountScope(
+            for: CKRecord.ID(recordName: "_A"), establishedAccount: CKContainer.establishedAccount(defaults: defaults),
+            defaults: defaults, migrate: { _ in }, resetServices: reset, scopeServices: scope
+        )
+        #expect(resets == [nil])
+        #expect(scopes == ["_A"])
+        #expect(AccountScope.current(defaults: defaults)?.recordName == "_A")
+        #expect(notifications.pendingPeerMediaIDs() == ["account-a-media"])
+
+        // A later sign-in for the already scoped account leaves the services alone.
+        await CKContainer.prepareAccountScope(
+            for: CKRecord.ID(recordName: "_A"), establishedAccount: CKContainer.establishedAccount(defaults: defaults),
+            defaults: defaults, migrate: { _ in }, resetServices: reset, scopeServices: scope
+        )
+        #expect(resets == [nil])
+        #expect(scopes == ["_A"])
+
+        await GroupInvitationInbox.shared.switchAccount(to: restoreAccount)
+    }
+
+    @Test func `an interrupted upgrade rotation resumes on the next sync instead of locking out`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let phone = try IdentityDevice(account: "_A", directory: directory)
+        defer { phone.remove() }
+        // An existing user: keys published before generation 2, so the next sync rotates.
+        let old = IdentityKeySet()
+        try phone.store.storeKey(old.encryption, base: Constant.privateEncryptionKey)
+        try phone.store.storeKey(old.signing, base: Constant.privateSigningKey)
+        phone.store.setKeyGeneration(1)
+        _ = try await directory.saveIfUnchanged({
+            let record = CKRecord(recordType: .publicKey, recordID: CKContainer.publicKeyRecordID(for: .init(recordName: "_A")))
+            record[CryptoKey.encryption] = old.publicEncryption.rawRepresentation
+            record[CryptoKey.signing] = old.publicSigning.rawRepresentation
+            return record
+        }(), owner: .init(recordName: "_A"))
+
+        directory.failNextSave(with: CKError(.networkUnavailable))
+        #expect(await phone.syncIgnoringError() != nil)
+        #expect(phone.store.hasPendingIdentityUpdate)
+        #expect(phone.store.keyGeneration == 1)
+        #expect(phone.keys == old)
+        #expect(old.matches(
+            encryption: directory.published?[CryptoKey.encryption] as? Data ?? Data(),
+            signing: directory.published?[CryptoKey.signing] as? Data ?? Data()
+        ))
+
+        // The published record still holds this device's own keys, so the update is finished, not refused.
+        try await phone.sync()
+        #expect(!phone.store.hasPendingIdentityUpdate)
+        #expect(!phone.store.hasIdentityConflict)
+        #expect(phone.store.keyGeneration == CKContainer.currentKeyGeneration)
+        let rotated = try #require(phone.keys)
+        #expect(rotated != old)
+        #expect(phone.publishedMatches(directory.published))
+        #expect(directory.published?[CryptoKey.previousSigning] as? Data == old.publicSigning.rawRepresentation)
+        let legacy: Curve25519.KeyAgreement.PrivateKey? = try phone.store.readKey(Constant.legacyPrivateEncryptionKey)
+        #expect(legacy?.rawRepresentation == old.encryption.rawRepresentation)
+        #expect(try phone.store.activeSigningKeyForSending()?.rawRepresentation == rotated.signing.rawRepresentation)
+
+        // A reset whose save fails offline also resumes once CloudKit is reachable.
+        directory.failNextSave(with: CKError(.networkFailure))
+        #expect(await phone.syncIgnoringError(reset: true) != nil)
+        #expect(phone.store.hasPendingIdentityUpdate)
+        try await phone.sync()
+        #expect(!phone.store.hasPendingIdentityUpdate)
+        #expect(phone.keys != rotated)
+        #expect(phone.publishedMatches(directory.published))
+    }
+
+    @Test func `the losing writer of a simultaneous rotation keeps its keys and enters a visible conflict`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let a = try IdentityDevice(account: "_A", directory: directory)
+        let b = try IdentityDevice(account: "_A", directory: directory)
+        defer { a.remove(); b.remove() }
+        let old = IdentityKeySet()
+        try a.store.storeKey(old.encryption, base: Constant.privateEncryptionKey)
+        try a.store.storeKey(old.signing, base: Constant.privateSigningKey)
+        a.store.setKeyGeneration(1)
+        try await a.sync(reset: false) // generation 1 -> rotation publishes A's generation 2 identity
+        let aKeys = try #require(a.keys)
+        a.store.setKeyGeneration(1) // force a second rotation that will race
+
+        // B's identity lands between A's read and A's conditional save.
+        directory.beforeNextSave { _ = await b.syncIgnoringError() }
+        let error = await a.syncIgnoringError()
+        #expect((error as? CKError)?.code == .serverRecordChanged)
+        #expect(b.publishedMatches(directory.published))
+        #expect(a.store.hasPendingIdentityUpdate)
+
+        // Next sync: the journal is dropped, the newer identity is left alone, and A says why it can't send.
+        let next = await a.syncIgnoringError()
+        #expect(next as? CloudKitSyncError == .identityActiveOnAnotherDevice)
+        #expect(!a.store.hasPendingIdentityUpdate)
+        #expect(a.store.hasIdentityConflict)
+        #expect(a.keys == aKeys) // still decrypts what it already received
+        #expect(b.publishedMatches(directory.published))
+        let legacy: Curve25519.KeyAgreement.PrivateKey? = try a.store.readKey(Constant.legacyPrivateEncryptionKey)
+        #expect(legacy?.rawRepresentation != aKeys.encryption.rawRepresentation)
+        #expect(throws: CloudKitSyncError.identityActiveOnAnotherDevice) {
+            _ = try a.store.activeSigningKeyForSending()
+        }
+    }
+
+    @Test func `a second device takes over explicitly and the first stops sending until it is chosen again`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let a = try IdentityDevice(account: "_A", directory: directory)
+        let b = try IdentityDevice(account: "_A", directory: directory)
+        defer { a.remove(); b.remove() }
+
+        try await a.sync()
+        let aKeys = try #require(a.keys)
+        #expect(a.publishedMatches(directory.published))
+
+        // A new phone has no device-only keys, so it publishes its own and keeps A's signer for the grace period.
+        try await b.sync()
+        let bKeys = try #require(b.keys)
+        #expect(b.publishedMatches(directory.published))
+        #expect(directory.published?[CryptoKey.previousSigning] as? Data == aKeys.publicSigning.rawRepresentation)
+
+        // A never overwrites B and never signs with its unpublished key.
+        let saves = directory.saveCount
+        for _ in 0 ..< 2 {
+            #expect(await a.syncIgnoringError() as? CloudKitSyncError == .identityActiveOnAnotherDevice)
+        }
+        #expect(directory.saveCount == saves)
+        #expect(a.store.hasIdentityConflict)
+        #expect(a.keys == aKeys)
+        #expect(throws: CloudKitSyncError.identityActiveOnAnotherDevice) {
+            _ = try a.store.activeSigningKeyForSending()
+        }
+        try await b.sync()
+        #expect(!b.store.hasIdentityConflict)
+
+        // Choosing A again (Use This Device) re-keys A, and B is now the one told to stop.
+        try await a.sync(reset: true)
+        #expect(!a.store.hasIdentityConflict)
+        #expect(a.publishedMatches(directory.published))
+        #expect(try a.store.activeSigningKeyForSending() != nil)
+        #expect(await b.syncIgnoringError() as? CloudKitSyncError == .identityActiveOnAnotherDevice)
+        #expect(b.store.hasIdentityConflict)
+        #expect(b.keys == bKeys)
+    }
+
+    @Test func `key generation is recorded only after every key is stored and read back`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let phone = try IdentityDevice(account: "_A", directory: directory)
+        defer { phone.remove() }
+        let old = IdentityKeySet()
+        try phone.store.storeKey(old.encryption, base: Constant.privateEncryptionKey)
+        try phone.store.storeKey(old.signing, base: Constant.privateSigningKey)
+        phone.store.setKeyGeneration(1)
+
+        // The active signing key can't be replaced, so the commit stops after the encryption key.
+        phone.keychain.failWrites(to: [phone.store.account(Constant.privateSigningKey)])
+        #expect(await phone.syncIgnoringError() is KeyStoreError)
+        #expect(phone.store.keyGeneration == 1)
+        #expect(phone.store.hasPendingIdentityUpdate)
+        #expect(throws: CloudKitSyncError.incompleteLocalIdentity) {
+            _ = try phone.store.activeSigningKeyForSending()
+        }
+
+        phone.keychain.failWrites(to: [])
+        try await phone.sync()
+        #expect(!phone.store.hasPendingIdentityUpdate)
+        #expect(phone.store.keyGeneration == CKContainer.currentKeyGeneration)
+        #expect(phone.publishedMatches(directory.published))
+        #expect(phone.keys != old)
+    }
+
+    @Test func `interrupted update resumes only for the same remote identity`() {
+        let candidate = IdentityKeySet()
+        let other = IdentityKeySet()
+        let journal = IdentityUpdateJournal(
+            keys: candidate,
+            previousSigning: nil,
+            generation: CKContainer.currentKeyGeneration,
+            rotatedAt: nil,
+            reset: true
+        )
+        #expect(IdentityRemoteReconciliation.canResume(journal, encryption: nil, signing: nil))
+        #expect(IdentityRemoteReconciliation.canResume(
+            journal,
+            encryption: candidate.publicEncryption.rawRepresentation,
+            signing: candidate.publicSigning.rawRepresentation
+        ))
+        #expect(!IdentityRemoteReconciliation.canResume(
+            journal,
+            encryption: other.publicEncryption.rawRepresentation,
+            signing: other.publicSigning.rawRepresentation
+        ))
+        #expect(!IdentityRemoteReconciliation.matches(
+            localEncryption: candidate.publicEncryption.rawRepresentation,
+            localSigning: candidate.publicSigning.rawRepresentation,
+            encryption: other.publicEncryption.rawRepresentation,
+            signing: other.publicSigning.rawRepresentation
+        ))
+    }
+
+    @Test @MainActor func `key reset removes dependent pairing and notification state`() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let push = PeerPush(defaults: defaults)
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let row = PhoneMembership(
+            group: UUID(), title: "Synthetic", peer: peer, owned: false,
+            generation: 1, state: .member, viaLink: false
+        )
+        push.replaceRows([row], key: local)
+        let localKey = local.publicKey.rawRepresentation.pushBase64
+        let pairedKey = "pairedPhones." + local.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString()
+        let labelKey = "peerPush." + localKey + "." + peer.pushBase64
+        defaults.set(false, forKey: pairedKey)
+        defaults.set("Phone", forKey: labelKey)
+        #expect(push.rows(local).count == 1)
+
+        await push.revokeAllForKeyReset(using: [local])
+        #expect(push.rows(local).isEmpty)
+        #expect(defaults.object(forKey: pairedKey) == nil)
+        #expect(defaults.object(forKey: labelKey) == nil)
+
+        let bridge = NotificationCenterBridge(
+            add: { _ in },
+            setBadgeCount: { _ in },
+            deliveredRequests: { [] },
+            removeDelivered: { _ in }
+        )
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: bridge, account: "A")
+        reconciler.recordPendingPeerMedia("account-a-media")
+        #expect(reconciler.pendingPeerMediaIDs() == ["account-a-media"])
+        await reconciler.switchAccount(to: "B")
+        #expect(reconciler.pendingPeerMediaIDs().isEmpty)
+        #expect(reconciler.totalBadgeCount(unreadInboxCount: 0) == 0)
+        await reconciler.switchAccount(to: "A")
+        #expect(reconciler.pendingPeerMediaIDs() == ["account-a-media"])
+    }
+}
+
 // MARK: - Timestamps, EXIF, and QuickTime Metadata
 
 @Suite("Timestamps & Media Metadata", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
@@ -217,6 +1153,32 @@ struct TimestampAndMetadataTests {
         #expect(ProfileName.cachedSender(defaults: defaults) == "Jo Chen")
         defaults.set("two", forKey: Constant.currentUserRecordName)
         #expect(ProfileName.cachedSender(defaults: defaults) == nil)
+    }
+
+    @Test func cachedAvatarBelongsToTheCurrentProfile() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func profile(_ owner: String) -> CKRecord {
+            let record = CKRecord(recordType: .userAlias)
+            record[UserAliasKey.creator] = CKRecord.Reference(recordID: .init(recordName: owner), action: .none)
+            record[UserAliasKey.avatar] = CKAsset(fileURL: URL.randomURL)
+            return record
+        }
+        let first = profile("one"), second = profile("two")
+        let firstBytes = Data("first avatar".utf8), secondBytes = Data("second avatar".utf8)
+        defaults.set("one", forKey: Constant.currentUserRecordName)
+        defaults.set(try CKRecord.archive(record: first), forKey: Constant.userAccount)
+        ProfileName.cacheAvatar(firstBytes, for: first, defaults: defaults)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == firstBytes)
+        ProfileName.cacheAvatar(secondBytes, for: second, defaults: defaults)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == firstBytes)
+        defaults.set("two", forKey: Constant.currentUserRecordName)
+        defaults.set(try CKRecord.archive(record: second), forKey: Constant.userAccount)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == secondBytes)
+        ProfileName.cacheAvatar(nil, for: second, defaults: defaults)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == nil)
+        #expect(defaults.data(forKey: Constant.currentUserAvatar) == nil)
     }
 
     @MainActor @Test func firstMovieUsesMatchingPortraitAndIgnoresPlaceholder() async throws {
@@ -315,14 +1277,87 @@ struct TimestampAndMetadataTests {
         let data = try #require(original.jpegData(compressionQuality: 0.95))
         let ink = makeSolidImage(size: CGSize(width: 300, height: 100), color: .yellow)
         async let preview = CaptureStill.photo(data).thumbnail()
-        let photo = try await PhotoCompositor.prepare(data, watermark: ink, group: "Friends",
-                                                      sensors: CaptureSensors(activity: .cycling), at: url)
+        let prepared = try await PhotoCompositor.prepare(data, watermark: ink, group: "Friends",
+                                                         sensors: CaptureSensors(activity: .cycling))
+        let photo = prepared.data
+        try photo.write(to: url)
         let thumbnail = await preview
         #expect(thumbnail?.size == CGSize(width: 672, height: 896))
+        #expect(prepared.fileExtension == .heic)
         #expect(try Data(contentsOf: url) == photo)
         #expect(UIImage(data: photo)?.size == CGSize(width: 900, height: 1200))
         #expect(photo.playbackMetadata?.group == "Friends")
         #expect(photo.playbackMetadata?.activity == .cycling)
+    }
+
+    @Test func photoPreparationRejectsFailuresAndUsesTheEncodedType() async throws {
+        await #expect(throws: PhotoProcessingError.metadataPreparationFailed) {
+            _ = try await PhotoCompositor.prepare(Data("not an image".utf8), watermark: nil,
+                                                  group: "Friends", sensors: CaptureSensors())
+        }
+        let image = makeSolidImage(size: CGSize(width: 64, height: 96), color: .blue)
+        let jpeg = try #require(image.jpegData(compressionQuality: 0.9))
+        let prepared = try await PhotoCompositor.prepare(jpeg, watermark: nil, group: "Friends",
+                                                         sensors: CaptureSensors())
+        #expect(prepared.uniformTypeIdentifier == "public.jpeg")
+        #expect(prepared.fileExtension == .jpg)
+        let invalidWatermark = UIImage()
+        await #expect(throws: PhotoProcessingError.invalidWatermark) {
+            _ = try await PhotoCompositor.prepare(jpeg, watermark: invalidWatermark,
+                                                  group: "Friends", sensors: CaptureSensors())
+        }
+    }
+
+    @Test func requestedWatermarkSurvivesPhotoEncodingAndMetadataWriting() async throws {
+        let original = makeSolidImage(size: CGSize(width: 64, height: 64), color: .blue)
+        let jpeg = try #require(original.jpegData(compressionQuality: 1))
+        let watermark = makeSolidImage(size: CGSize(width: 64, height: 16), color: .red)
+        let prepared = try await PhotoCompositor.prepare(jpeg, watermark: watermark, group: "Friends",
+                                                         sensors: CaptureSensors())
+        #expect(prepared.uniformTypeIdentifier == "public.heic" && prepared.fileExtension == .heic)
+        let decoded = try #require(UIImage(data: prepared.data)?.cgImage)
+        let context = try #require(CGContext(data: nil, width: decoded.width, height: decoded.height,
+                                             bitsPerComponent: 8, bytesPerRow: decoded.width * 4,
+                                             space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(decoded, in: CGRect(x: 0, y: 0, width: decoded.width, height: decoded.height))
+        let pixels = try #require(context.data?.assumingMemoryBound(to: UInt8.self))
+        func rgba(_ x: Int, _ y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+            let offset = (y * decoded.width + x) * 4
+            return (pixels[offset], pixels[offset + 1], pixels[offset + 2])
+        }
+        let corner = rgba(2, 2), center = rgba(decoded.width / 2, decoded.height / 2)
+        #expect(corner.b > 180 && corner.r < 80)
+        #expect(center.r > 180 && center.b < 80)
+    }
+
+    @Test func photoProcessingRemovesSyntheticDeviceAndLocationMetadataWhenSharingIsOff() async throws {
+        let image = makeSolidImage(size: CGSize(width: 32, height: 48), color: .green)
+        let bytes = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil))
+        let metadata: [String: Any] = [
+            kCGImagePropertyTIFFDictionary as String: [
+                kCGImagePropertyTIFFMake as String: "Synthetic Make",
+                kCGImagePropertyTIFFModel as String: "Synthetic Model",
+            ],
+            kCGImagePropertyGPSDictionary as String: [
+                kCGImagePropertyGPSLatitudeRef as String: "N",
+                kCGImagePropertyGPSLatitude as String: 37.0,
+                kCGImagePropertyGPSLongitudeRef as String: "W",
+                kCGImagePropertyGPSLongitude as String: 122.0,
+            ],
+        ]
+        CGImageDestinationAddImage(destination, try #require(image.cgImage), metadata as CFDictionary)
+        #expect(CGImageDestinationFinalize(destination))
+        let prepared = try await PhotoCompositor.prepare(bytes as Data, watermark: nil,
+                                                         group: "Friends", sensors: CaptureSensors())
+        let source = try #require(CGImageSourceCreateWithData(prepared.data as CFData, nil))
+        let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any])
+        let tiff = properties[kCGImagePropertyTIFFDictionary as String]
+        let gps = properties[kCGImagePropertyGPSDictionary as String]
+        #expect(tiff == nil || tiff is NSNull)
+        #expect(gps == nil || gps is NSNull)
+        #expect(prepared.data.playbackMetadata?.sharedLocation == nil)
     }
 
     @Test func `photo watermark then metadata round-trip preserves EXIF, GPS, timestamp and avatar without music`() throws {
@@ -612,6 +1647,132 @@ struct CloudKitRoutingTests {
         let emptyMessage = CKRecord(recordType: .message)
         #expect(MessageRoutingHelper.targetRecipientRecordName(for: emptyMessage) == nil)
     }
+
+    @Test("Processed IDs remain through cleanup retries and are removed only after acknowledgement")
+    func processedIDsFollowRemoteCleanup() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ProcessedMessageStore(key: "test_processed_messages")
+        let ids = (0..<600).map { "message-\($0)" } + ["me/video-1"]
+        store.markProcessed(ids, defaults: defaults)
+        #expect(store.recordNames(defaults: defaults).count == 601)
+        #expect(store.contains("message-0", defaults: defaults))
+        store.markCleanedUp(["message-0", "me/video-1"], defaults: defaults)
+        #expect(!store.contains("message-0", defaults: defaults))
+        #expect(!store.contains("me/video-1", defaults: defaults))
+        #expect(store.contains("message-599", defaults: defaults))
+    }
+
+    @Test("Zone snapshots and opaque change cursors survive reloads and are account scoped")
+    func zoneCheckpointPersistence() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ZoneChangeStore(root: root, key: "checkpoint")
+        let record = CKRecord(recordType: .message, recordID: CKRecord.ID(recordName: "pending"))
+        record[MessageKey.recipientRecordName] = "me"
+        let token = Data([0x01, 0x02, 0x03, 0x04])
+        try store.save(records: [record], tokenData: token)
+        let restored = try #require(ZoneChangeStore(root: root, key: "checkpoint").load())
+        #expect(restored.records.map(\.recordID) == [record.recordID])
+        #expect(restored.records.first?[MessageKey.recipientRecordName] as? String == "me")
+        #expect(restored.tokenData == token)
+        store.clear()
+        #expect(ZoneChangeStore(root: root, key: "checkpoint").load() == nil)
+
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+        func key(for account: String) -> String {
+            defaults.set(account, forKey: Constant.currentUserRecordName)
+            return ZoneChangeStore.make(
+                zoneID: zone, in: CKContainer.flashpaper.privateCloudDatabase,
+                recordType: .message, including: [.videoEnvelope], desiredKeys: ["recipientRecordName"], defaults: defaults
+            ).key
+        }
+        #expect(key(for: "account-a") != key(for: "account-b"))
+    }
+
+    @Test("Asset reads reject oversized files and inbox names are idempotent and excluded from backup")
+    func boundedAssetsAndInboxCommitNames() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let asset = root.appendingPathComponent("asset")
+        try Data([1, 2, 3, 4]).write(to: asset)
+        #expect(try CKContainer.readAssetData(at: asset, maximumBytes: 4) == Data([1, 2, 3, 4]))
+        #expect(throws: (any Error).self) { try CKContainer.readAssetData(at: asset, maximumBytes: 3) }
+
+        let inbox = root.appendingPathComponent("inbox", isDirectory: true)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = URL.inboxSaveURL(in: inbox, deduplicationID: "record-1", pathExtension: "mov", date: date)
+        let repeated = URL.inboxSaveURL(in: inbox, deduplicationID: "record-1", pathExtension: "mov", date: date)
+        let other = URL.inboxSaveURL(in: inbox, deduplicationID: "record-2", pathExtension: "mov", date: date)
+        #expect(first == repeated)
+        #expect(first != other)
+        #expect(try inbox.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+    }
+
+    @Test("Mixed delivery reports partial success and large uploads use bounded chunks")
+    func mixedDeliveryOutcome() {
+        let error = NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "offline"])
+        #expect(SendUploadResult.outcome(deliveredCount: 3, expectedCount: 3, groupName: "Group", error: nil)
+            == .sent(count: 3, groupName: "Group"))
+        #expect(SendUploadResult.outcome(deliveredCount: 2, expectedCount: 3, groupName: "Group", error: error)
+            == .partial(deliveredCount: 2, expectedCount: 3, groupName: "Group", message: "offline"))
+        #expect(SendUploadResult.outcome(deliveredCount: 0, expectedCount: 3, groupName: "Group", error: error)
+            == .failed("offline"))
+        #expect(Array(0..<123).chunked(into: 50).map(\.count) == [50, 50, 23])
+    }
+
+    @Test("Local rescans cannot end the last remote inbox refresh")
+    @MainActor
+    func inboxLoadState() {
+        let state = InboxLoadState()
+        #expect(state.canPublishLocalSnapshot)
+        state.beginRemoteRefresh()
+        state.beginRemoteRefresh()
+        #expect(!state.canPublishLocalSnapshot)
+        state.endRemoteRefresh()
+        #expect(!state.canPublishLocalSnapshot)
+        state.endRemoteRefresh()
+        #expect(state.canPublishLocalSnapshot)
+    }
+
+    @Test("Manual and automatic cloud flushes are serialized")
+    @MainActor
+    func cloudFlushSerialization() async throws {
+        let coordinator = CloudFlushCoordinator()
+        var active = 0
+        var maximum = 0
+        var events = [String]()
+        let first = Task { @MainActor in
+            try await coordinator.run {
+                active += 1
+                maximum = max(maximum, active)
+                events.append("first-start")
+                try await Task.sleep(for: .milliseconds(30))
+                events.append("first-end")
+                active -= 1
+                return 1
+            }
+        }
+        await Task.yield()
+        let second = Task { @MainActor in
+            await coordinator.run {
+                active += 1
+                maximum = max(maximum, active)
+                events.append("second")
+                active -= 1
+                return 2
+            }
+        }
+        #expect(try await first.value == 1)
+        #expect(await second.value == 2)
+        #expect(maximum == 1)
+        #expect(events == ["first-start", "first-end", "second"])
+    }
 }
 
 // MARK: - Pending Send & Cancel Countdown State Machine
@@ -691,6 +1852,22 @@ struct PendingSendStateMachineTests {
         #expect(window.fractionRemaining(at: window.deadline) == 0)
     }
 
+    @MainActor @Test func `countdown redisplays its current progress after an interrupted animation`() throws {
+        let meter = CancelSendProgressView(frame: .zero)
+        let window = CancelSendWindow(sendID: UUID(), now: .now - .seconds(1))
+        meter.display(window)
+        let layer = try #require(meter.layer.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+        let first = try #require(layer.animation(forKey: "countdown") as? CABasicAnimation)
+        meter.display(window)
+        let restored = try #require(layer.animation(forKey: "countdown") as? CABasicAnimation)
+        #expect(restored !== first)
+        let fraction = try #require(restored.fromValue as? Double)
+        #expect(abs(fraction - window.fractionRemaining(at: .now)) < 0.01)
+        #expect(restored.duration > 1.8 && restored.duration <= 2)
+        meter.display(nil)
+        #expect(meter.isHidden && layer.animation(forKey: "countdown") == nil)
+    }
+
     @Test func `fast encryption waits for countdown then sends once`() {
         var sm = PendingSendStateMachine<String>()
         let id = UUID()
@@ -768,6 +1945,35 @@ struct PendingSendStateMachineTests {
         indicator.isAnimating = false
         #expect(!indicator.isAnimating)
         #expect(indicator.subviews.first?.layer.opacity == 0)
+    }
+}
+
+@Suite("Capture state ordering", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+@MainActor
+struct CaptureStateOrderingTests {
+    @Test func reachabilityAndAudioChangesArriveInOrderOnTheMainActor() async throws {
+        let reachability = Reachability(startMonitoring: false)
+        let expectedPaths: [ReachabilityStatus] = [
+            .offline, .online(.wifi), .online(.wwan), .unknown, .offline, .online(.wifi),
+        ]
+        var paths: [ReachabilityStatus] = []
+        let subscription = reachability.reachabilitySubject.dropFirst().sink { paths.append($0) }
+        defer { subscription.cancel() }
+
+        let camera = CameraSessionController()
+        let expectedAudio = [true, false, true, true, false, true]
+        var audio: [Bool] = []
+        camera.onVideoOnlyChange = { audio.append($0) }
+        let queue = DispatchQueue(label: "CaptureStateOrderingTests")
+        for status in expectedPaths { queue.async { reachability.publish(status) } }
+        for silent in expectedAudio { queue.async { camera.publishVideoOnlyChange(silent) } }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (paths.count < expectedPaths.count || audio.count < expectedAudio.count),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(paths == expectedPaths)
+        #expect(audio == expectedAudio)
     }
 }
 
@@ -876,6 +2082,44 @@ struct ProfileSetupTests {
             #expect(ProfileName.usable(name) == nil)
         }
         #expect(ProfileName.usable("  Jo 🌍\n") == "Jo 🌍")
+        let longest = String(repeating: "a", count: 120)
+        #expect(ProfileName.usable(longest) == longest)
+        #expect(ProfileName.usable(longest + "x") == nil)
+        #expect(ProfileName.usable(String(repeating: "🌍", count: 60)) != nil)
+        #expect(ProfileName.usable(String(repeating: "🌍", count: 61)) == nil)
+    }
+
+    @Test("A reused profile cell ignores the previous account's avatar")
+    func reusedAvatarCell() async throws {
+        let previous = Current.cloudKitUserSubject.value
+        defer { Current.cloudKitUserSubject.send(previous) }
+        let first = CKRecord(recordType: .userAlias)
+        let second = CKRecord(recordType: .userAlias)
+        let oldAvatar = makeSolidImage(size: CGSize(width: 24, height: 24), color: .red)
+        let newAvatar = makeSolidImage(size: CGSize(width: 24, height: 24), color: .blue)
+        var continuation: CheckedContinuation<(username: String, avatar: UIImage?)?, Never>?
+        let cell = AvatarNameTableViewCell(style: .default, reuseIdentifier: "profile")
+        cell.fetchProfile = { id in
+            if id == first.recordID {
+                return await withCheckedContinuation { continuation = $0 }
+            }
+            return ("Second", newAvatar)
+        }
+        Current.cloudKitUserSubject.send(first)
+        cell.configure()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while continuation == nil && ContinuousClock.now < deadline { await Task.yield() }
+        let pending = try #require(continuation)
+        cell.prepareForReuse()
+        Current.cloudKitUserSubject.send(second)
+        cell.configure()
+        pending.resume(returning: ("First", oldAvatar))
+        while cell.avatarView.image(for: .normal) !== newAvatar && ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        #expect(cell.avatarView.image(for: .normal) === newAvatar)
+        await Task.yield()
+        #expect(cell.avatarView.image(for: .normal) === newAvatar)
     }
 
     @Test("Profile photos use a centered, square thumbnail that fits in photo metadata")
@@ -897,6 +2141,21 @@ struct ProfileSetupTests {
         let pixel = try #require(context.data?.assumingMemoryBound(to: UInt8.self))
         #expect(pixel[2] > 240)
         #expect(pixel[0] < 15)
+    }
+
+    @Test("An interrupted profile dismissal restores every editing control")
+    func interruptedDismissal() throws {
+        let profile = CKRecord(recordType: .userAlias)
+        profile[UserAliasKey.name] = "Ada"
+        let setup = ProfileSetupViewController(profile: profile)
+        setup.loadViewIfNeeded()
+        #expect(setup.continueButton.isEnabled && setup.nameField.isEnabled)
+        let skip = try #require(setup.view.descendant(UIButton.self, label: L10n.onboardingNotNow))
+        skip.sendActions(for: .touchUpInside)
+        #expect(!setup.continueButton.isEnabled && !setup.nameField.isEnabled)
+        setup.viewDidAppear(false)
+        #expect(setup.continueButton.isEnabled && setup.nameField.isEnabled)
+        #expect(setup.continueButton.configuration?.showsActivityIndicator == false)
     }
 }
 
@@ -1110,6 +2369,258 @@ struct CloudKitBootstrapAndOnboardingTests {
         #expect(primary.maxY <= secondary.minY)
         #expect(secondary.maxY <= scroll.contentSize.height)
     }
+
+    @Test("Existing media authorization states choose a complete onboarding action")
+    @MainActor
+    func existingMediaPermissions() {
+        #expect(RootViewController.mediaPermissionAction(.authorized, deviceAvailable: true) == .advance)
+        #expect(RootViewController.mediaPermissionAction(.notDetermined, deviceAvailable: true) == .request)
+        #expect(RootViewController.mediaPermissionAction(.denied, deviceAvailable: true) == .settings)
+        #expect(RootViewController.mediaPermissionAction(.restricted, deviceAvailable: true) == .settings)
+        #expect(RootViewController.mediaPermissionAction(.notDetermined, deviceAvailable: false) == .advance)
+    }
+
+    @Test("Skipped and superseded permission requests cannot advance onboarding")
+    @MainActor
+    func stalePermissionRequests() {
+        let root = RootViewController()
+        let page = root.onboardingNotifications
+        root.onboarding.setViewControllers([page], animated: false)
+        let skipped = root.beginPermissionRequest(for: .notifications)
+        root.cancelPermissionRequest(for: .notifications)
+        #expect(!root.finishPermissionRequest(skipped, for: .notifications, controller: page))
+
+        let stale = root.beginPermissionRequest(for: .notifications)
+        let current = root.beginPermissionRequest(for: .notifications)
+        #expect(!root.finishPermissionRequest(stale, for: .notifications, controller: page))
+        #expect(root.finishPermissionRequest(current, for: .notifications, controller: page))
+
+        let hidden = root.beginPermissionRequest(for: .notifications)
+        root.onboarding.setViewControllers([root.onboardingICloud], animated: false)
+        #expect(!root.finishPermissionRequest(hidden, for: .notifications, controller: page))
+    }
+
+    @Test("Root navigation retains the latest account across completed and cancelled dismissals")
+    func rootNavigationRequests() {
+        var state = RootNavigationState()
+        let first = UUID()
+        state.request(.loggedIn(account: "account-a"))
+        state.beginDismissal(first)
+        state.request(.loggedOut)
+        let unknownDismissal = state.finishDismissal(UUID())
+        let completedDismissal = state.finishDismissal(first)
+        #expect(!unknownDismissal && completedDismissal)
+        #expect(state.requested == .loggedOut && state.dismissalID == nil)
+
+        let interrupted = UUID()
+        state.beginDismissal(interrupted)
+        state.request(.loggedIn(account: "account-b"))
+        let interruptedDismissal = state.finishDismissal(interrupted)
+        #expect(interruptedDismissal)
+        #expect(state.requested == .loggedIn(account: "account-b") && state.dismissalID == nil)
+        let retry = UUID()
+        state.beginDismissal(retry)
+        let retriedDismissal = state.finishDismissal(retry)
+        #expect(retriedDismissal)
+    }
+
+    @Test("Root navigation settles on the latest account when requests interrupt presentations and dismissals")
+    @MainActor
+    func rootNavigationAcrossTransitions() async throws {
+        final class Screen: UIViewController {
+            let destination: RootDestination
+            init(_ destination: RootDestination) {
+                self.destination = destination
+                super.init(nibName: nil, bundle: nil)
+            }
+
+            @available(*, unavailable)
+            required init?(coder _: NSCoder) { nil }
+        }
+        let root = RootViewController()
+        root.makeRootController = { Screen($0) }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = root
+        window.isHidden = false
+        defer { window.isHidden = true }
+        func shown() -> RootDestination? { (root.presentedViewController as? Screen)?.destination }
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        func settle() async throws {
+            try await waitUntil {
+                !root.isSettlingRoot && root.presentedViewController?.isBeingPresented != true &&
+                    root.presentedViewController?.isBeingDismissed != true
+            }
+        }
+
+        root.requestRoot(.loggedIn(account: "account-a"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-a"))
+
+        // The signed-out screen animates in. A sign-in during that animation must wait for it.
+        root.requestRoot(.loggedOut)
+        try await waitUntil { shown() == .loggedOut && root.presentedViewController?.isBeingPresented == true }
+        #expect(shown() == .loggedOut && root.presentedViewController?.isBeingPresented == true)
+        root.requestRoot(.loggedIn(account: "account-a"))
+        root.requestRoot(.loggedIn(account: "account-b"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-b"))
+
+        // The signed-in screen is presenting its own sheet.
+        let signedIn = try #require(root.presentedViewController)
+        signedIn.present(UIViewController(), animated: true)
+        root.requestRoot(.loggedIn(account: "account-c"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-c"))
+        #expect(root.presentedViewController?.presentedViewController == nil)
+
+        // Another dismissal of the signed-in screen is already running.
+        let leaving = try #require(root.presentedViewController)
+        leaving.dismiss(animated: true)
+        root.requestRoot(.loggedIn(account: "account-d"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-d"))
+
+        let current = root.presentedViewController
+        root.requestRoot(.loggedIn(account: "account-d"))
+        #expect(root.presentedViewController === current && !root.isSettlingRoot)
+    }
+
+    @Test("Root navigation recovers when UIKit drops or outlasts a root transition")
+    @MainActor
+    func rootNavigationRecoversFromDroppedTransitions() async throws {
+        final class Screen: UIViewController {
+            let destination: RootDestination
+            var dropsNextDismissal = false
+            var droppedDismissals = 0
+            var dismissalsDuringSheetDismissal = 0
+            init(_ destination: RootDestination) {
+                self.destination = destination
+                super.init(nibName: nil, bundle: nil)
+            }
+
+            @available(*, unavailable)
+            required init?(coder _: NSCoder) { nil }
+
+            // Stands in for a dismissal UIKit refuses: the completion never runs.
+            override func dismiss(animated flag: Bool, completion: (() -> Void)? = nil) {
+                if dropsNextDismissal {
+                    dropsNextDismissal = false
+                    droppedDismissals += 1
+                    return
+                }
+                if presentedViewController?.isBeingDismissed == true { dismissalsDuringSheetDismissal += 1 }
+                super.dismiss(animated: flag, completion: completion)
+            }
+        }
+        // A sheet whose dismissal outlasts the root's 0.5 s transition check.
+        final class SlowSheet: UIViewController, UIViewControllerTransitioningDelegate,
+            UIViewControllerAnimatedTransitioning
+        {
+            init() {
+                super.init(nibName: nil, bundle: nil)
+                modalPresentationStyle = .overFullScreen
+                transitioningDelegate = self
+            }
+
+            @available(*, unavailable)
+            required init?(coder _: NSCoder) { nil }
+
+            func animationController(forDismissed _: UIViewController) -> UIViewControllerAnimatedTransitioning? { self }
+            func transitionDuration(using _: UIViewControllerContextTransitioning?) -> TimeInterval { 1.5 }
+            func animateTransition(using context: UIViewControllerContextTransitioning) {
+                let view = context.view(forKey: .from)
+                UIView.animate(withDuration: transitionDuration(using: context), animations: { view?.alpha = 0 }) { _ in
+                    context.completeTransition(!context.transitionWasCancelled)
+                }
+            }
+        }
+        let root = RootViewController()
+        root.makeRootController = { Screen($0) }
+        func shown() -> RootDestination? { (root.presentedViewController as? Screen)?.destination }
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        func settle() async throws {
+            try await waitUntil {
+                !root.isSettlingRoot && root.presentedViewController?.isBeingPresented != true &&
+                    root.presentedViewController?.isBeingDismissed != true
+            }
+        }
+
+        // UIKit refuses the animated signed-out presentation while the root is off screen.
+        root.loadViewIfNeeded()
+        root.requestRoot(.loggedOut)
+        #expect(root.presentedViewController == nil && root.isSettlingRoot)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = root
+        window.isHidden = false
+        defer { window.isHidden = true }
+        try await settle()
+        #expect(shown() == .loggedOut)
+
+        root.requestRoot(.loggedIn(account: "account-a"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-a"))
+
+        // The dismissal of the signed-in screen is dropped and never completes.
+        let dropping = try #require(root.presentedViewController as? Screen)
+        dropping.dropsNextDismissal = true
+        root.requestRoot(.loggedIn(account: "account-b"))
+        try await settle()
+        #expect(dropping.droppedDismissals == 1)
+        #expect(shown() == .loggedIn(account: "account-b"))
+
+        // The signed-in screen's own sheet takes longer to leave than the root's check interval.
+        let signedIn = try #require(root.presentedViewController as? Screen)
+        signedIn.present(SlowSheet(), animated: false)
+        root.requestRoot(.loggedIn(account: "account-c"))
+        try await settle()
+        #expect(shown() == .loggedIn(account: "account-c"))
+        #expect(signedIn.dismissalsDuringSheetDismissal == 0)
+    }
+
+    @Test("Profile aliases resolve to a stable creator account")
+    func stableAccountIdentity() throws {
+        let creator = CKRecord.ID(recordName: "_stable-user")
+        func alias(_ recordName: String, _ displayName: String) -> CKRecord {
+            let record = CKRecord(recordType: .userAlias, recordID: .init(recordName: recordName))
+            record[UserAliasKey.creator] = CKRecord.Reference(recordID: creator, action: .none)
+            record[UserAliasKey.name] = displayName
+            return record
+        }
+        let original = alias("legacy-alias", "Before")
+        let updated = alias("flashpaper-user-_stable-user", "After")
+        #expect(original.stableAccountIdentifier == "_stable-user")
+        #expect(updated.stableAccountIdentifier == original.stableAccountIdentifier)
+        let other = CKRecord(recordType: .userAlias, recordID: .init(recordName: "other-alias"))
+        other[UserAliasKey.creator] = CKRecord.Reference(recordID: .init(recordName: "_other-user"), action: .none)
+        #expect(other.stableAccountIdentifier != original.stableAccountIdentifier)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let legacy = SavedTapStore.resolvedDirectory(root: root, account: original.recordID.recordName)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("saved tap".utf8).write(to: legacy.appendingPathComponent("fixture.jpg"))
+        let stable = SavedTapStore.resolvedDirectory(root: root,
+                                                     account: original.stableAccountIdentifier,
+                                                     legacyAccount: original.recordID.recordName)
+        #expect(stable != legacy)
+        #expect(FileManager.default.fileExists(atPath: stable.appendingPathComponent("fixture.jpg").path))
+        let reopened = SavedTapStore.resolvedDirectory(root: root,
+                                                       account: updated.stableAccountIdentifier,
+                                                       legacyAccount: updated.recordID.recordName)
+        #expect(reopened == stable)
+    }
 }
 
 
@@ -1117,11 +2628,21 @@ struct CloudKitBootstrapAndOnboardingTests {
 final class PreviewPlayer: NSObject, MusicPlaybackControlling {
     var nowPlayingItem: MPMediaItem? { nil }
     var playbackState = MPMusicPlaybackState.paused
-    var currentPlaybackTime: TimeInterval = 63
+    private var playbackTime = 63.0
+    private(set) var playbackTimeReads = 0
+    private(set) var notificationStartCount = 0
+    private(set) var notificationEndCount = 0
+    var currentPlaybackTime: TimeInterval {
+        get {
+            playbackTimeReads += 1
+            return playbackTime
+        }
+        set { playbackTime = newValue }
+    }
     func play() { playbackState = .playing }
     func pause() { playbackState = .paused }
-    func beginGeneratingPlaybackNotifications() {}
-    func endGeneratingPlaybackNotifications() {}
+    func beginGeneratingPlaybackNotifications() { notificationStartCount += 1 }
+    func endGeneratingPlaybackNotifications() { notificationEndCount += 1 }
 }
 
 
@@ -1235,9 +2756,21 @@ var cameraPixelAttributes: CFDictionary {
 
 extension UIView {
     func descendant<T: UIView>(_ type: T.Type, label: String? = nil) -> T? {
-        if let view = self as? T, label == nil || accessibilityLabel == label { return view }
+        if let match = descendant(type, where: { label == nil || $0.accessibilityLabel == label }) { return match }
+        // UIKit only derives a configuration button's accessibilityLabel from its title when the
+        // accessibility runtime is active, which varies between simulators. Fall back to the
+        // visible title so lookups don't depend on that state.
+        guard let label else { return nil }
+        return descendant(type, where: { view in
+            guard let button = view as? UIButton else { return false }
+            return button.configuration?.title == label || button.currentTitle == label
+        })
+    }
+
+    private func descendant<T: UIView>(_ type: T.Type, where matches: (UIView) -> Bool) -> T? {
+        if let view = self as? T, matches(view) { return view }
         for child in subviews {
-            if let match = child.descendant(type, label: label) { return match }
+            if let match = child.descendant(type, where: matches) { return match }
         }
         return nil
     }
@@ -1253,20 +2786,50 @@ func makeSolidImage(size: CGSize, color: UIColor) -> UIImage {
     }
 }
 
-private actor SyntheticMovieCache {
+/// Encodes each metadata-free synthetic movie once per process and hands out copies.
+///
+/// Actor methods are reentrant across `await`, so a cache that only stored finished URLs let every
+/// concurrent caller start its own encode into the same file. Those writers deleted and reopened each
+/// other's output and AVFoundation failed with -11823 "Cannot Save". Callers now share one in-flight
+/// encode per orientation.
+actor SyntheticMovieCache {
     static let shared = SyntheticMovieCache()
-    private var templates: [Bool: URL] = [:]
+
+    private let directory: URL
+    private var templates: [Bool: Task<URL, Error>] = [:]
+    /// How many encodes each orientation started. Tests use it to check that callers shared one.
+    private(set) var encodes: [Bool: Int] = [:]
+
+    init(directory: URL = FileManager.default.temporaryDirectory) {
+        self.directory = directory
+    }
 
     func template(portrait: Bool) async throws -> URL {
-        if let existing = templates[portrait], FileManager.default.fileExists(atPath: existing.path) {
-            return existing
+        while true {
+            if let task = templates[portrait] {
+                let url: URL
+                do {
+                    url = try await task.value
+                } catch {
+                    // Let the next caller retry, unless another caller already replaced the task.
+                    if templates[portrait] == task { templates[portrait] = nil }
+                    throw error
+                }
+                if FileManager.default.fileExists(atPath: url.path) { return url }
+                // The template was removed from disk. Encode it again.
+                if templates[portrait] == task { templates[portrait] = nil }
+                continue
+            }
+            let target = directory.appendingPathComponent(
+                "flashpaper-synthetic-\(portrait ? "portrait" : "landscape")-\(ProcessInfo.processInfo.processIdentifier).mov"
+            )
+            encodes[portrait, default: 0] += 1
+            templates[portrait] = Task {
+                try? FileManager.default.removeItem(at: target)
+                try await encodeSyntheticMovie(to: target, metadata: [], portrait: portrait)
+                return target
+            }
         }
-        let cached = FileManager.default.temporaryDirectory
-            .appendingPathComponent("flashpaper-synthetic-\(portrait ? "portrait" : "landscape")-\(ProcessInfo.processInfo.processIdentifier).mov")
-        try? FileManager.default.removeItem(at: cached)
-        try await encodeSyntheticMovie(to: cached, metadata: [], portrait: portrait)
-        templates[portrait] = cached
-        return cached
     }
 }
 
@@ -1363,6 +2926,64 @@ private func encodeSyntheticMovie(to url: URL, metadata: [AVMetadataItem], portr
     await writer.finishWriting()
     if let error = writer.error {
         throw error
+    }
+}
+
+@Suite("Synthetic movie fixtures", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
+struct SyntheticMovieFixtureTests {
+    @Test func `concurrent callers share one in-flight encode per orientation`() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = SyntheticMovieCache(directory: directory)
+
+        let templates = try await withThrowingTaskGroup(of: (Bool, URL).self) { group in
+            for index in 0 ..< 16 {
+                let portrait = index.isMultiple(of: 2)
+                group.addTask { (portrait, try await cache.template(portrait: portrait)) }
+            }
+            var templates = [(Bool, URL)]()
+            for try await template in group { templates.append(template) }
+            return templates
+        }
+        #expect(templates.count == 16)
+        #expect(await cache.encodes == [true: 1, false: 1])
+        for portrait in [true, false] {
+            let urls = Set(templates.filter { $0.0 == portrait }.map(\.1))
+            #expect(urls.count == 1)
+            let url = try #require(urls.first)
+            let track = try #require(try await AVURLAsset(url: url).loadTracks(withMediaType: .video).first)
+            #expect(try await track.load(.naturalSize) == CGSize(width: 320, height: 180))
+            #expect(try await track.load(.preferredTransform).isIdentity != portrait)
+        }
+
+        // A template removed from disk is encoded again once, not handed out as a missing file.
+        let portrait = try #require(templates.first { $0.0 }?.1)
+        try FileManager.default.removeItem(at: portrait)
+        async let first = cache.template(portrait: true)
+        async let second = cache.template(portrait: true)
+        let reencoded = try await [first, second]
+        #expect(reencoded == [portrait, portrait])
+        #expect(FileManager.default.fileExists(atPath: portrait.path))
+        #expect(await cache.encodes == [true: 2, false: 1])
+    }
+
+    @Test func `concurrent copies of the shared template are all readable movies`() async throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = (0 ..< 12).map { directory.appendingPathComponent("movie-\($0).mov") }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for (index, file) in files.enumerated() {
+                group.addTask { try await writeSyntheticPortraitMovie(to: file, metadata: [], portrait: index.isMultiple(of: 3)) }
+            }
+            try await group.waitForAll()
+        }
+        for file in files {
+            let duration = try await AVURLAsset(url: file).load(.duration)
+            #expect(duration.seconds > 0)
+        }
     }
 }
 
@@ -1674,6 +3295,42 @@ struct InboxNotificationReconcilerTests {
         #expect(center.delivered.isEmpty)
     }
 
+    @Test func `a tap notification finishing after a newer snapshot cannot remain delivered`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var bridge = center.makeBridge()
+        let add = bridge.add
+        var onAdd: (@MainActor () async -> Void)?
+        bridge.add = { request in
+            await onAdd?()
+            try await add(request)
+            center.badgeHistory.append(request.content.badge?.intValue ?? 0)
+        }
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: bridge)
+        onAdd = { [weak inbox] in await inbox?.reconcile(unreadURLs: []) }
+        await inbox.postDeliveredTaps(
+            [.init(tapID: "late.mov", title: "New Video", groupID: "group", groupName: "Group")],
+            totalUnreadInboxCount: 1
+        )
+        #expect(center.badgeHistory == [0, 1, 0])
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test func `pending timers survive a backward wall-clock change without living forever`() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var time: TimeInterval = 10_000
+        let inbox = InboxNotificationReconciler(defaults: defaults, bridge: MockNotificationCenter().makeBridge(), now: { time })
+        inbox.recordPendingPeerMedia("media")
+        time = 100
+        #expect(inbox.pendingPeerMediaIDs() == ["media"])
+        time += InboxNotificationReconciler.pendingTTL - 1
+        #expect(inbox.pendingPeerMediaIDs() == ["media"])
+        time += 1
+        #expect(inbox.pendingPeerMediaIDs().isEmpty)
+    }
+
     @Test @MainActor func `settings clears seven pending alerts and offers a badge reset when empty`() async {
         let (defaults, suite) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1752,18 +3409,51 @@ struct InboxNotificationReconcilerTests {
         #expect(upgraded?.content.badge == 2)
         #expect(center.badgeHistory.last == 2)
 
-        // Once PhoneMedia commits the file to inbox/ (now 3 local files), the new file adds one to the badge.
-        #expect(reconciler.markPendingPeerMediaResolved(mediaID) == true)
+        // Once PhoneMedia commits the file to inbox/ (now 3 local files), replace the pending card
+        // with its delivered-media card without dropping the alert.
         let localThree = (1 ... 3).map { URL(fileURLWithPath: "/tmp/inbox/file-\($0).jpg") }
-        await reconciler.reconcile(unreadURLs: localThree)
+        await reconciler.resolvePendingPeerMedia(
+            mediaID,
+            deliveredTap: DeliveredTapNotification(
+                tapID: localThree[2].lastPathComponent,
+                title: "Photo from Alice",
+                groupID: "group-cross-1",
+                groupName: "Cross-Platform Crew"
+            ),
+            unreadURLs: localThree,
+            postDeliveryAlert: true
+        )
         #expect(center.badgeHistory.last == 3)
         #expect(center.delivered.contains { $0.identifier == InboxNotificationReconciler.peerMediaNotificationIdentifier(for: mediaID) } == false)
+        #expect(center.delivered.contains { $0.identifier == InboxNotificationReconciler.tapNotificationIdentifier(for: localThree[2].lastPathComponent) })
 
         // Ephemeral tap-only notifications clear on foreground without disturbing unread inbox file counts.
         reconciler.recordEphemeralPeerTap("tap-ephemeral-1")
         #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 4)
         reconciler.acknowledgePeerAlerts()
         #expect(reconciler.totalBadgeCount(unreadInboxCount: 3) == 3)
+    }
+
+    @Test func `pending peer media is bounded and acknowledgements reconcile to surviving IDs`() async {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = MockNotificationCenter()
+        var time: TimeInterval = 1_000
+        let reconciler = InboxNotificationReconciler(defaults: defaults, bridge: center.makeBridge(), now: { time })
+        for index in 0..<(InboxNotificationReconciler.maxPendingPeerMedia + 5) {
+            time += 0.01
+            reconciler.recordPendingPeerMedia("media-\(index)")
+        }
+        #expect(reconciler.pendingPeerMediaIDs().count == InboxNotificationReconciler.maxPendingPeerMedia)
+        #expect(!reconciler.pendingPeerMediaIDs().contains("media-0"))
+        let newest = "media-\(InboxNotificationReconciler.maxPendingPeerMedia + 4)"
+        #expect(reconciler.pendingPeerMediaIDs().contains(newest))
+        reconciler.acknowledgePeerAlerts()
+        #expect(reconciler.totalBadgeCount(unreadInboxCount: 0) == 0)
+        #expect(reconciler.markPendingPeerMediaResolved(newest))
+        #expect(!reconciler.pendingPeerMediaIDs().contains(newest))
+        await reconciler.reconcile(unreadURLs: [])
+        #expect(center.badgeHistory.last == 0)
     }
 }
 
@@ -1821,5 +3511,24 @@ struct NotificationDelegateTests {
             #expect(foregroundOnMain)
             #expect(options == (scenario == .offlineWarning ? [.banner, .list, .sound] : []))
         }.value
+    }
+
+    @Test func foregroundNotificationWorkIsBounded() async {
+        let start = ContinuousClock.now
+        await NotificationCallbackBudget.run(seconds: 0.05) {
+            try? await Task.sleep(for: .seconds(5))
+        }
+        #expect(start.duration(to: .now) < .seconds(1))
+    }
+
+    // Real callback work awaits unstructured tasks that never observe cancellation.
+    @Test func foregroundNotificationBudgetDoesNotWaitForWorkThatIgnoresCancellation() async {
+        let start = ContinuousClock.now
+        await NotificationCallbackBudget.run(seconds: 0.05) {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { continuation.resume() }
+            }
+        }
+        #expect(start.duration(to: .now) < .seconds(1))
     }
 }

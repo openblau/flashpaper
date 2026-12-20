@@ -46,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -95,6 +96,8 @@ import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.model.SavedTapRepository
 import com.joeblau.flashpaper.core.model.WeatherRepository
+import com.joeblau.flashpaper.core.music.SpotifyTrackId
+import com.joeblau.flashpaper.core.music.YouTubeMusicTrackId
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -334,22 +337,12 @@ object SavedTapPagerFormatting {
     fun resolveMusicDeepLinkUrl(metadata: PlaybackMetadata): String? {
         val rawUrl = metadata.musicUrl?.trim()?.takeIf { it.isNotEmpty() }
         if (rawUrl != null) {
-            return when {
-                rawUrl.startsWith("http://", ignoreCase = true) ||
-                    rawUrl.startsWith("https://", ignoreCase = true) -> rawUrl
-
-                rawUrl.startsWith("spotify:track:", ignoreCase = true) -> {
-                    val trackId = rawUrl.substringAfter("spotify:track:").trim()
-                    if (trackId.isNotEmpty()) "https://open.spotify.com/track/$trackId" else null
-                }
-
-                rawUrl.startsWith("spotify:", ignoreCase = true) -> rawUrl
-
-                rawUrl.all { it in '0'..'9' } && rawUrl != "0" ->
-                    "https://music.apple.com/song/$rawUrl"
-
-                else -> null
-            }
+            // musicUrl arrives from the sender's tap metadata: only canonical track destinations
+            // rebuilt from a validated ID are opened, never the raw string.
+            SpotifyTrackId.fromLink(rawUrl)?.let { return it.url }
+            YouTubeMusicTrackId.fromLink(rawUrl)?.let { return it.url }
+            val appleCatalogId = rawUrl.takeIf { id -> id.all { it in '0'..'9' } }?.toLongOrNull()
+            return appleCatalogId?.takeIf { it > 0L }?.let { "https://music.apple.com/song/$it" }
         }
 
         val title = metadata.musicTitle?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -456,10 +449,15 @@ fun SavedTapPagerScreen(
         return
     }
 
-    val pagerState = rememberPagerState(
-        initialPage = controller.safeInitialIndex,
-        pageCount = { controller.snapshot.size },
-    )
+    // rememberPagerState is saveable and ignores later initialPage values, so key it to the
+    // session: a new (items, initialIndex) request must open at its own page, never inherit the
+    // previous session's page while this screen stays composed (e.g. during an exit animation).
+    val pagerState = key(items, initialIndex) {
+        rememberPagerState(
+            initialPage = controller.safeInitialIndex,
+            pageCount = { controller.snapshot.size },
+        )
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     // Single shared ExoPlayer hoisted at pager level (eliminates 3 concurrent hardware MediaCodec

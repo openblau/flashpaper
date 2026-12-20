@@ -22,6 +22,17 @@ export function key(value: unknown): value is string {
     && Buffer.from(value, "base64url").toString("base64url") === value;
 }
 
+const INVALID_TOKEN_CODES = new Set([
+  "UNREGISTERED",
+  "INVALID_ARGUMENT",
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-registration-token",
+]);
+
+export function isInvalidTokenCode(code: unknown): boolean {
+  return typeof code === "string" && INVALID_TOKEN_CODES.has(code);
+}
+
 export function parseBody(input: unknown): RequestBody {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Rejected(400);
   const { action, route, owner, token, box } = input as Record<string, unknown>;

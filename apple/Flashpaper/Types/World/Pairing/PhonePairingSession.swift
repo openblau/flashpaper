@@ -29,6 +29,12 @@ final class PhonePairingSession {
         case searching, verify(String), exchanging, paired(known: Bool), failed(String)
     }
 
+    /// The Nearby calls this session makes. Tests substitute them to control delivery.
+    struct Link {
+        var send: @MainActor (Data, EndpointID, @escaping @Sendable (Error?) -> Void) -> Void
+        var disconnect: @MainActor (EndpointID) -> Void
+    }
+
     private let manager = ConnectionManager(serviceID: PhonePairingWire.service, strategy: .pointToPoint, queue: .main)
     private let group: UUID?
     private var advertising: Bool { group != nil }
@@ -37,6 +43,9 @@ final class PhonePairingSession {
     private lazy var browser = Discoverer(connectionManager: manager)
     private let mediums: Set<Medium> = [.ble, .wifiLAN]
     private let update: (State) -> Void
+    private let defaults: UserDefaults
+    private let push: PeerPush
+    private var link: Link?
     private var verification: ((Bool) -> Void)?
     private var endpoint: EndpointID?
     private var ownKey: Data?
@@ -45,14 +54,34 @@ final class PhonePairingSession {
     private var finished = false
     private(set) var peerKey: Data?
     private var known: Bool?
-    private var pendingEntry: String?
+    var pendingEntry: String?
+    /// An invitation row this session created for a phone that was not paired before.
+    private(set) var provisionalOffer: PhoneMembership?
     private var receivedReceipt = false
     private var incomingOffer: Data?
+    private var completing = false
     private var task: Task<Void, Never>?
 
-    init(group: UUID? = nil, update: @escaping (State) -> Void) {
+    init(group: UUID? = nil, defaults: UserDefaults = .standard, push: PeerPush = .shared, link: Link? = nil,
+         update: @escaping (State) -> Void) {
         self.group = group
+        self.defaults = defaults
+        self.push = push
+        self.link = link
         self.update = update
+    }
+
+    /// Test seam: the endpoint and local key that `start()` and discovery normally provide.
+    func attach(endpoint: EndpointID, ownKey: Data) {
+        self.endpoint = endpoint
+        self.ownKey = ownKey
+    }
+
+    static func finishAfterReceipt(
+        send: (@MainActor @escaping () -> Void) -> Void,
+        completion: @MainActor @escaping () -> Void
+    ) {
+        send(completion)
     }
 
     // Unlike the delegates, Nearby completion handlers run on its internal worker threads.
@@ -91,10 +120,13 @@ final class PhonePairingSession {
 
     func stop() {
         finished = true
+        completing = false
         if let pendingEntry {
-            UserDefaults.standard.removeObject(forKey: pendingEntry)
+            defaults.removeObject(forKey: pendingEntry)
             self.pendingEntry = nil
+            if let provisionalOffer { push.discardProvisional(provisionalOffer) }
         }
+        provisionalOffer = nil
         task?.cancel()
         verification?(false)
         verification = nil
@@ -106,7 +138,9 @@ final class PhonePairingSession {
             browser.delegate = nil
             browser.stopDiscovery()
         }
-        if let endpoint { manager.disconnect(from: endpoint) }
+        if let endpoint {
+            if let link { link.disconnect(endpoint) } else { manager.disconnect(from: endpoint) }
+        }
         endpoint = nil
     }
 
@@ -116,30 +150,55 @@ final class PhonePairingSession {
         update(.failed(message))
     }
 
-    private func send(_ data: Data, to endpoint: EndpointID) {
-        _ = manager.send(data, to: [endpoint]) { @Sendable [weak self] error in
-            if error != nil { Task { @MainActor in self?.fail() } }
+    private func send(_ data: Data, to endpoint: EndpointID, completion: (@MainActor @Sendable () -> Void)? = nil) {
+        let done: @Sendable (Error?) -> Void = { [weak self] error in
+            Task { @MainActor in
+                guard let self, !self.finished else { return }
+                if error != nil { self.fail() } else { completion?() }
+            }
         }
+        if let link { link.send(data, endpoint, done) } else { _ = manager.send(data, to: [endpoint], completionHandler: done) }
     }
 
     private func completeIfReady() {
-        guard let known, receivedReceipt, !finished, let ownKey, let peerKey else { return }
+        guard let known, receivedReceipt, !finished, !completing, let ownKey, let peerKey else { return }
         let entry = "pairedPhones." + ownKey.base64EncodedString() + "." + peerKey.base64EncodedString()
         if !advertising {
             // Persist pairing only after the full verified receipt + offer exchange succeeds.
-            UserDefaults.standard.set(true, forKey: entry)
-            guard let incomingOffer, let row = try? PeerPush.shared.receiveOffer(incomingOffer, peer: peerKey) else {
-                if !known { UserDefaults.standard.removeObject(forKey: entry) }
+            defaults.set(true, forKey: entry)
+            if !known { pendingEntry = entry }
+            let existing = push.memberships()
+            guard let incomingOffer, let row = try? push.receiveOffer(incomingOffer, peer: peerKey) else {
+                if !known {
+                    defaults.removeObject(forKey: entry)
+                    pendingEntry = nil
+                }
                 return fail("Couldn’t read the invitation. Check both apps are up to date and try again.")
             }
             offer = row
-            // Only acknowledge after the invitation is available in My Groups.
-            if let endpoint { send(PhonePairingWire.receipt(peerKey), to: endpoint) }
+            if !known, !existing.contains(row) { provisionalOffer = row }
+            // Only acknowledge after the invitation is available in My Groups. Stay connected
+            // until Nearby reports that the final receipt was handed off successfully.
+            guard let endpoint else { return fail() }
+            completing = true
+            Self.finishAfterReceipt { [weak self] done in
+                self?.send(PhonePairingWire.receipt(peerKey), to: endpoint, completion: done)
+            } completion: { [weak self] in
+                self?.finish(known: known)
+            }
+            return
         }
+        finish(known: known)
+    }
+
+    private func finish(known: Bool) {
+        guard !finished else { return }
         pendingEntry = nil
+        provisionalOffer = nil
         task?.cancel()
+        completing = false
         finished = true
-        PeerPush.shared.refresh()
+        push.refresh()
         update(.paired(known: known))
     }
 }
@@ -195,7 +254,12 @@ extension PhonePairingSession: @preconcurrency DiscovererDelegate, @preconcurren
             guard confirmed, let ownKey else { return fail() }
             connected = true
             send(PhonePairingWire.identity(ownKey), to: id)
-        case .rejected, .disconnected: fail()
+        case .rejected, .disconnected:
+            // The advertiser finishes and may disconnect as soon as it holds the final receipt,
+            // which can be before Nearby reports the send complete here. The send completion
+            // (or its error, or the timeout) decides the outcome instead.
+            if completing { return }
+            fail()
         @unknown default: fail()
         }
     }
@@ -210,19 +274,21 @@ extension PhonePairingSession: @preconcurrency DiscovererDelegate, @preconcurren
             guard known == nil, let key = PhonePairingWire.readIdentity(data, own: ownKey) else { return fail() }
             let entry = "pairedPhones." + ownKey.base64EncodedString() + "." + key.base64EncodedString()
             peerKey = key
-            known = UserDefaults.standard.bool(forKey: entry)
+            known = defaults.bool(forKey: entry)
             if let group {
                 // Advertiser needs the peer persisted to create the offer; roll back if receipt fails.
                 let wasKnown = known == true
                 if !wasKnown { pendingEntry = entry }
-                UserDefaults.standard.set(true, forKey: entry)
+                defaults.set(true, forKey: entry)
                 var receipt = PhonePairingWire.receipt(key)
                 do {
-                    let row = try PeerPush.shared.makeOffer(group: group, peer: key)
+                    let existing = push.memberships()
+                    let row = try push.makeOffer(group: group, peer: key)
+                    if !wasKnown, !existing.contains(row) { provisionalOffer = row }
                     receipt.append(try row.signal(.invite).encode())
                 } catch {
                     if !wasKnown {
-                        UserDefaults.standard.removeObject(forKey: entry)
+                        defaults.removeObject(forKey: entry)
                         pendingEntry = nil
                     }
                     return fail("Couldn’t share this group. Check that you own it and try again.")

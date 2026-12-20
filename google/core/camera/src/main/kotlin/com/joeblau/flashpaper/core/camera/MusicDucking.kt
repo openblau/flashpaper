@@ -13,6 +13,7 @@ import androidx.media3.common.util.UnstableApi
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -115,9 +116,29 @@ internal object MusicDucking {
     }
 }
 
+internal class SoundtrackProcessingTracker {
+    private val processedMicros = AtomicLong()
+
+    val hasProcessedAudio: Boolean
+        get() = processedMicros.get() > 0L
+
+    /** Song audio that has passed through the soundtrack processor. */
+    val processedDurationMs: Long
+        get() = processedMicros.get() / 1_000L
+
+    fun recordFrames(count: Long, sampleRate: Int) {
+        if (count > 0L && sampleRate > 0) {
+            processedMicros.addAndGet(maxOf(1L, count * 1_000_000L / sampleRate))
+        }
+    }
+}
+
 /** Interpolate between gain points per frame, including across decoder buffer boundaries. */
 @OptIn(UnstableApi::class)
-internal class SoundtrackGain(private val gains: FloatArray) : BaseAudioProcessor() {
+internal class SoundtrackGain(
+    private val gains: FloatArray,
+    private val onFramesProcessed: (frames: Long, sampleRate: Int) -> Unit = { _, _ -> },
+) : BaseAudioProcessor() {
     private var position = 0L
 
     override fun onConfigure(input: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
@@ -134,8 +155,10 @@ internal class SoundtrackGain(private val gains: FloatArray) : BaseAudioProcesso
     override fun queueInput(inputBuffer: ByteBuffer) {
         val output = replaceOutputBuffer(inputBuffer.remaining())
         val format = inputAudioFormat
+        var processedFrames = 0L
         while (inputBuffer.remaining() >= format.bytesPerFrame) {
             val tick = position++ * MusicDucking.WINDOWS_PER_SECOND
+            processedFrames++
             val window = (tick / format.sampleRate).toInt()
             val gain = if (window >= gains.lastIndex) gains.last() else {
                 val fraction = (tick % format.sampleRate).toFloat() / format.sampleRate
@@ -150,5 +173,6 @@ internal class SoundtrackGain(private val gains: FloatArray) : BaseAudioProcesso
             }
         }
         output.flip()
+        onFramesProcessed(processedFrames, format.sampleRate)
     }
 }

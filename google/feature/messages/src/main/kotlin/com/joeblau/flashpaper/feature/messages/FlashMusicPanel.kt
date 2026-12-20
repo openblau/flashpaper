@@ -52,10 +52,11 @@ import com.joeblau.flashpaper.core.music.FlashpaperMusicNotificationListenerServ
 import com.joeblau.flashpaper.core.music.MusicProviderMeta
 import com.joeblau.flashpaper.core.music.MusicUrlSecurity
 import com.joeblau.flashpaper.core.music.YouTubeMusicController
+import com.joeblau.flashpaper.core.music.rememberMusicArtworkImageLoader
 
 /**
- * Now-playing track candidate discovered from Android MediaSession (YouTube Music, Spotify,
- * or any active media player) without requiring any account login or OAuth flow.
+ * Now-playing track candidate discovered from Android MediaSession (YouTube Music or any other
+ * active media player except Spotify) without requiring any account login or OAuth flow.
  */
 @Immutable
 data class FlashMusicCandidate(
@@ -96,7 +97,7 @@ data class FlashMusicPanelUiState(
             !selectedSong.isNullOrBlank() -> "Title and artist will appear on your flash."
             !hasMusicAccess -> "Show what’s playing and choose whether to include the title and artist."
             candidate != null -> candidate.artist
-            else -> "Play a song in YouTube Music or Spotify, then refresh."
+            else -> "Play a song in YouTube Music, then refresh."
         }
 
     val actionButtonTitle: String
@@ -112,10 +113,24 @@ data class FlashMusicPanelUiState(
 }
 
 /**
- * Zero-auth Android MediaSession reader inspecting active YouTube Music, Spotify, or generic
- * music playback sessions when Notification Listener access has been granted.
+ * Zero-auth Android MediaSession reader inspecting active YouTube Music or generic music
+ * playback sessions when Notification Listener access has been granted.
+ *
+ * Spotify sessions (including Spotify Lite) are never offered (audit C0450). A MediaSession carries no signal for
+ * Spotify's private-listening mode, so the panel cannot tell whether the user hid the track.
+ * Like `apple/FlashpaperMessages/FlashMusicPanel.swift`, which reads only the system player,
+ * the Messages panel leaves Spotify to the main app, whose Web API checks honor private sessions.
  */
 object FlashMusicNowPlayingReader {
+    /** Packages whose MediaSession metadata the Messages music panel must never surface. */
+    internal val excludedPackages: Set<String> = setOf(
+        MusicProviderMeta.SPOTIFY_PACKAGE,
+        MusicProviderMeta.SPOTIFY_LITE_PACKAGE,
+    )
+
+    internal fun isExcluded(controller: MediaController): Boolean =
+        controller.packageName in excludedPackages
+
     fun hasAccess(context: Context): Boolean =
         YouTubeMusicController.hasNotificationListenerAccess(context)
 
@@ -132,7 +147,12 @@ object FlashMusicNowPlayingReader {
             return null
         }
 
+        return candidateFrom(controllers)
+    }
+
+    internal fun candidateFrom(controllers: List<MediaController>): FlashMusicCandidate? {
         val chosen = selectPreferredController(controllers) ?: return null
+        if (isExcluded(chosen)) return null
         val metadata = chosen.metadata ?: return null
         val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
             ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
@@ -147,31 +167,27 @@ object FlashMusicNowPlayingReader {
             metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI),
         ).firstOrNull { MusicUrlSecurity.isAllowedArtworkUrl(it) }
 
-        val provider = when (chosen.packageName) {
-            MusicProviderMeta.SPOTIFY_PACKAGE -> MusicProviderType.SPOTIFY
-            else -> MusicProviderType.YOUTUBE_MUSIC
-        }
-
         return FlashMusicCandidate(
             title = title,
             artist = artist,
             artworkBitmap = artworkBitmap,
             artworkUrl = artworkUrl,
-            provider = provider,
+            provider = MusicProviderType.YOUTUBE_MUSIC,
         )
     }
 
-    private fun selectPreferredController(controllers: List<MediaController>): MediaController? {
-        if (controllers.isEmpty()) return null
-        val playing = controllers.filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }
-        val pool = playing.ifEmpty { controllers }
+    internal fun selectPreferredController(controllers: List<MediaController>): MediaController? {
+        val candidates = controllers.filter { controller ->
+            if (isExcluded(controller)) return@filter false
+            val metadata = controller.metadata
+            val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.trim()?.takeIf { it.isNotEmpty() }
+            title != null
+        }
+        val playing = candidates.filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+        val pool = playing.ifEmpty { candidates }
         return pool.firstOrNull { it.packageName == MusicProviderMeta.YOUTUBE_MUSIC_PACKAGE }
-            ?: pool.firstOrNull { it.packageName == MusicProviderMeta.SPOTIFY_PACKAGE }
-            ?: pool.firstOrNull { controller ->
-                val title = controller.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
-                    ?: controller.metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
-                !title.isNullOrBlank()
-            }
+            ?: pool.firstOrNull()
     }
 }
 
@@ -226,6 +242,7 @@ fun FlashMusicPanel(
                     !artworkUrl.isNullOrBlank() -> {
                         AsyncImage(
                             model = artworkUrl,
+                            imageLoader = rememberMusicArtworkImageLoader(),
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),

@@ -9,10 +9,13 @@ import com.joeblau.flashpaper.core.model.FlashGroup
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.ListSerializer
@@ -167,6 +170,22 @@ object MessageRoutingHelper {
         return seen.toList()
     }
 
+    fun isAuthorizedSender(
+        scope: CloudDatabaseScope,
+        groupId: String?,
+        senderUid: String,
+        acceptedMembersByGroup: Map<String, Set<String>>,
+    ): Boolean {
+        val allowed = if (groupId != null) {
+            acceptedMembersByGroup[groupId] ?: return false
+        } else if (scope == CloudDatabaseScope.PUBLIC) {
+            acceptedMembersByGroup.values.flatten().toSet()
+        } else {
+            return false
+        }
+        return senderUid in allowed
+    }
+
     /**
      * Enforces Apple's exact undownloaded-message flush eligibility & video protection rules:
      *
@@ -230,27 +249,32 @@ object MessageRoutingHelper {
 
 /**
  * 1:1 mirror of Apple's `ProcessedMessageStore` (`CKContainer+Messages.swift:151-184`):
- * tracks up to 500 already-downloaded message / video-envelope IDs in FIFO order inside DataStore
- * so taps are never duplicated even when server cleanup fails due to offline transitions.
+ * tracks up to 500 already-downloaded message / video-envelope IDs per account in FIFO order inside
+ * DataStore so taps are never duplicated even when server cleanup fails due to offline transitions.
  */
 class ProcessedMessageStore(
     private val dataStore: DataStore<Preferences>,
     private val keyName: String = DEFAULT_KEY_NAME,
 ) {
-    private val prefKey = stringPreferencesKey(keyName)
     private val json = Json { ignoreUnknownKeys = true }
     private val listSerializer = ListSerializer(String.serializer())
     private val mutex = Mutex()
 
-    suspend fun recordNames(): Set<String> = readOrderedList().toSet()
+    private fun prefKey(accountUid: String?) = stringPreferencesKey(
+        if (accountUid == null) keyName else "$keyName.$accountUid",
+    )
 
-    suspend fun contains(recordName: String): Boolean = recordName in readOrderedList()
+    suspend fun recordNames(accountUid: String? = null): Set<String> = readOrderedList(accountUid).toSet()
 
-    suspend fun markProcessed(recordNames: Collection<String>) {
+    suspend fun contains(recordName: String, accountUid: String? = null): Boolean =
+        recordName in readOrderedList(accountUid)
+
+    suspend fun markProcessed(recordNames: Collection<String>, accountUid: String? = null) {
         if (recordNames.isEmpty()) return
+        val key = prefKey(accountUid)
         mutex.withLock {
             dataStore.edit { prefs ->
-                val existing = decodeList(prefs[prefKey]).toMutableList()
+                val existing = decodeList(prefs[key]).toMutableList()
                 val seen = existing.toHashSet()
                 for (name in recordNames) {
                     if (name.isNotBlank() && seen.add(name)) {
@@ -262,24 +286,26 @@ class ProcessedMessageStore(
                 } else {
                     existing
                 }
-                prefs[prefKey] = json.encodeToString(listSerializer, trimmed)
+                prefs[key] = json.encodeToString(listSerializer, trimmed)
             }
         }
     }
 
-    suspend fun clear() {
+    suspend fun clear(accountUid: String? = null) {
+        val key = prefKey(accountUid)
         mutex.withLock {
-            dataStore.edit { prefs -> prefs.remove(prefKey) }
+            dataStore.edit { prefs -> prefs.remove(key) }
         }
     }
 
-    private suspend fun readOrderedList(): List<String> {
+    private suspend fun readOrderedList(accountUid: String?): List<String> {
+        val key = prefKey(accountUid)
         val prefs = dataStore.data
             .catch { error ->
                 if (error is IOException) emit(emptyPreferences()) else throw error
             }
             .first()
-        return decodeList(prefs[prefKey])
+        return decodeList(prefs[key])
     }
 
     private fun decodeList(raw: String?): List<String> {
@@ -302,66 +328,100 @@ enum class InboxSyncOutcome {
     FAILED,
 }
 
+data class InboxSyncResult(
+    val outcome: InboxSyncOutcome,
+    val failure: Throwable? = null,
+)
+
 /**
  * Single-flight + push-coalescing inbox scan coordinator mirroring Apple's
  * `InboxRefreshCoordinator` (`CKContainer+Messages.swift:315-337`).
  *
  * When a silent push arrives while an active foreground poll is already scanning,
  * marks `needsRefresh = true` and loops exactly once more on completion so no tap is missed
- * without ever running overlapping inbox scans.
+ * without ever running overlapping inbox scans within an account.
  */
 class InboxRefreshCoordinator(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
+    private data class ActiveRequest(
+        val deferred: CompletableDeferred<InboxSyncResult>,
+        var needsRefresh: Boolean = false,
+    )
+
     private val mutex = Mutex()
-    private var active: CompletableDeferred<InboxSyncOutcome>? = null
-    private var needsRefresh: Boolean = false
+    private val activeByAccount = mutableMapOf<String, ActiveRequest>()
 
     suspend fun request(
         triggeredByPush: Boolean,
         scan: suspend () -> InboxSyncOutcome,
-    ): InboxSyncOutcome {
-        val deferredToAwait: CompletableDeferred<InboxSyncOutcome> = mutex.withLock {
-            val existing = active
+    ): InboxSyncOutcome = requestResult(
+        accountUid = DEFAULT_ACCOUNT,
+        triggeredByPush = triggeredByPush,
+    ) {
+        InboxSyncResult(scan())
+    }.outcome
+
+    suspend fun requestResult(
+        accountUid: String,
+        triggeredByPush: Boolean,
+        scan: suspend () -> InboxSyncResult,
+    ): InboxSyncResult {
+        val activeRequest = mutex.withLock {
+            val existing = activeByAccount[accountUid]
             if (existing != null) {
-                if (triggeredByPush) {
-                    needsRefresh = true
-                }
+                if (triggeredByPush) existing.needsRefresh = true
                 return@withLock existing
             }
 
-            val created = CompletableDeferred<InboxSyncOutcome>()
-            active = created
+            val created = ActiveRequest(CompletableDeferred())
+            activeByAccount[accountUid] = created
             scope.launch {
-                var result = InboxSyncOutcome.NO_DATA
+                var outcome = InboxSyncOutcome.NO_DATA
+                var failure: Throwable? = null
                 try {
                     while (true) {
-                        mutex.withLock { needsRefresh = false }
-                        val next = scan()
-                        if (result != InboxSyncOutcome.NEW_DATA) {
-                            result = next
+                        mutex.withLock { created.needsRefresh = false }
+                        val next = try {
+                            scan()
+                        } catch (t: Throwable) {
+                            // A cancelled worker must not keep looping scan(); rethrow into the
+                            // NonCancellable cleanup below so waiters and the account slot are released.
+                            ensureActive()
+                            InboxSyncResult(InboxSyncOutcome.FAILED, t)
                         }
+                        // A failed follow-up pass fails every coalesced waiter; NEW_DATA survives otherwise.
+                        outcome = when {
+                            next.outcome == InboxSyncOutcome.FAILED -> InboxSyncOutcome.FAILED
+                            outcome == InboxSyncOutcome.NEW_DATA -> InboxSyncOutcome.NEW_DATA
+                            else -> next.outcome
+                        }
+                        failure = next.failure
                         val repeatAgain = mutex.withLock {
-                            if (needsRefresh) {
+                            if (created.needsRefresh) {
                                 true
                             } else {
-                                active = null
+                                activeByAccount.remove(accountUid, created)
                                 false
                             }
                         }
                         if (!repeatAgain) break
                     }
-                    created.complete(result)
+                    created.deferred.complete(InboxSyncResult(outcome, failure))
                 } catch (t: Throwable) {
-                    mutex.withLock {
-                        active = null
-                        needsRefresh = false
+                    // #106: cleanup must run even when the scan coroutine was cancelled.
+                    withContext(NonCancellable) {
+                        mutex.withLock { activeByAccount.remove(accountUid, created) }
+                        created.deferred.complete(InboxSyncResult(InboxSyncOutcome.FAILED, failure ?: t))
                     }
-                    created.complete(InboxSyncOutcome.FAILED)
                 }
             }
             created
         }
-        return deferredToAwait.await()
+        return activeRequest.deferred.await()
+    }
+
+    private companion object {
+        const val DEFAULT_ACCOUNT = "default"
     }
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,6 +63,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,6 +113,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.UUID
 import kotlin.math.min
 
 /**
@@ -263,6 +266,11 @@ data class GroupEditorUiState(
         get() = !isNewGroup && isOwned && groupId != null && !isSaving && !isDeleting
 }
 
+private data class GroupEditorSaveSnapshot(
+    val state: GroupEditorUiState,
+    val customPhotoPngBytes: ByteArray?,
+)
+
 class GroupEditorViewModel(
     existingGroup: FlashGroup?,
     private val groupRepository: GroupRepository,
@@ -403,13 +411,17 @@ class GroupEditorViewModel(
      * Produces the 512x512 PNG payload with embedded `"FlashpaperIcon/1 "` metadata chunk when
      * the icon changed (or for a brand-new group), or `null` when only the name changed.
      */
-    fun buildPngBytesForSave(): ByteArray? {
-        val state = _uiState.value
+    fun buildPngBytesForSave(): ByteArray? = buildPngBytesForSave(
+        GroupEditorSaveSnapshot(_uiState.value, customPhotoPngBytes?.copyOf()),
+    )
+
+    private fun buildPngBytesForSave(snapshot: GroupEditorSaveSnapshot): ByteArray? {
+        val state = snapshot.state
         return when {
-            state.customPhotoChanged -> customPhotoPngBytes
+            state.customPhotoChanged -> snapshot.customPhotoPngBytes
             state.isNewGroup || state.iconSpec != state.originalIconSpec -> {
                 if (state.iconSpec.mark is GroupIconMark.CustomPhoto) {
-                    customPhotoPngBytes
+                    snapshot.customPhotoPngBytes
                 } else {
                     GroupIconCodec.renderGroupIconPng(
                         spec = state.iconSpec,
@@ -423,7 +435,8 @@ class GroupEditorViewModel(
     }
 
     fun save(onSaved: (FlashGroup) -> Unit) {
-        val state = _uiState.value
+        val snapshot = GroupEditorSaveSnapshot(_uiState.value, customPhotoPngBytes?.copyOf())
+        val state = snapshot.state
         if (!state.canSave) return
 
         haptics?.play(HapticCue.TAP)
@@ -431,7 +444,7 @@ class GroupEditorViewModel(
 
         viewModelScope.launch {
             val pngBytes = withContext(workDispatcher) {
-                runCatching { buildPngBytesForSave() }.getOrNull()
+                runCatching { buildPngBytesForSave(snapshot) }.getOrNull()
             }
             val result = if (state.isNewGroup || state.groupId == null) {
                 groupRepository.createGroup(
@@ -533,7 +546,8 @@ fun GroupEditorScreen(
     modifier: Modifier = Modifier,
     peerNotifications: PeerNotifications? = null,
 ) {
-    val viewModelKey = existingGroup?.id ?: "new_group_editor"
+    val newGroupInstanceKey = rememberSaveable(existingGroup?.id) { UUID.randomUUID().toString() }
+    val viewModelKey = existingGroup?.id ?: "new_group_editor_$newGroupInstanceKey"
     val viewModel: GroupEditorViewModel = viewModel(
         key = viewModelKey,
         factory = remember(existingGroup?.id, groupRepository, haptics) {
@@ -554,6 +568,8 @@ fun GroupEditorScreen(
     val canSave = state.canSave && !creatingLink
     var showEmojiDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = state.isSaving || state.isDeleting) { }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -756,6 +772,7 @@ fun GroupEditorScreen(
                 GroupInviteLink(
                     group = existingGroup,
                     createInviteLink = peerNotifications::createPhoneLink,
+                    canonicalPhoneLink = peerNotifications::canonicalPhoneLink,
                     haptics = haptics,
                     enabled = !state.isSaving && !state.isDeleting,
                     onLoading = {

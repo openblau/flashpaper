@@ -16,7 +16,7 @@ class MessagesViewController: MSMessagesAppViewController {
     private var operation: Task<Void, Never>?
     private var requestID = UUID()
     private var selectedID: UUID?
-    private var staged: (id: UUID, files: FlashFiles)?
+    private var staged: [UUID: FlashFiles] = [:]
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -136,7 +136,7 @@ class MessagesViewController: MSMessagesAppViewController {
                 }
                 try await conversation.insert(FlashMessage.make(prepared, id: messageID))
                 guard self.requestID == id else { return }
-                if case let .video(files) = prepared { self.staged = (messageID, files) }
+                if case let .video(files) = prepared { self.staged[messageID] = files }
                 self.clearDraft()
                 Haptics.play(.success)
                 self.dismiss()
@@ -155,19 +155,19 @@ class MessagesViewController: MSMessagesAppViewController {
                     guard let self, self.requestID == id else { return }
                     self.newFlash()
                 })
-                self.present(alert, animated: true)
+                self.presentError(alert)
             }
         }
     }
 
     override func didStartSending(_ message: MSMessage, conversation: MSConversation) {
         super.didStartSending(message, conversation: conversation)
-        if staged?.id == FlashMessage.identifier(message) { staged = nil }
+        // Sending can outlive this callback. Keep the local movie readable while Messages uploads it.
     }
 
     override func didCancelSending(_ message: MSMessage, conversation: MSConversation) {
         super.didCancelSending(message, conversation: conversation)
-        if staged?.id == FlashMessage.identifier(message) { staged = nil }
+        if let id = FlashMessage.identifier(message) { staged.removeValue(forKey: id) }
     }
 
     override func didSelect(_ message: MSMessage, conversation: MSConversation) {
@@ -215,10 +215,16 @@ class MessagesViewController: MSMessagesAppViewController {
         report("Open the original in the conversation. You can create a new flash here.")
     }
 
+    private func presentError(_ alert: UIAlertController) {
+        guard viewIfLoaded?.window != nil, presentedViewController == nil, !isBeingDismissed else { return }
+        present(alert, animated: true)
+    }
+
     private func report(_ message: String) {
+        guard viewIfLoaded?.window != nil, presentedViewController == nil, !isBeingDismissed else { return }
         Haptics.play(.error)
         let alert = UIAlertController(title: "Flashpaper", message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default))
-        present(alert, animated: true)
+        presentError(alert)
     }
 }

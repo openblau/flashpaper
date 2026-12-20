@@ -3,6 +3,7 @@ package com.joeblau.flashpaper.core.cloud
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import coil3.imageLoader
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
 import com.joeblau.flashpaper.core.crypto.AndroidKeyStoreSecretKeyStore
@@ -14,11 +15,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 /**
@@ -33,6 +38,8 @@ fun interface FcmDeviceTokenRegistrar {
         fcmToken: String,
         updatedAtEpochMs: Long,
     )
+
+    suspend fun unregisterDeviceToken(uid: String, deviceId: String) = Unit
 }
 
 /**
@@ -52,9 +59,11 @@ class FlashpaperCloudContainer(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     sharedHttpClient: OkHttpClient? = null,
     sharedHttpClientProvider: (() -> OkHttpClient)? = null,
+    firebaseIdentityBackend: FirebaseIdentityBackend? = null,
 ) {
     private val appContext: Context = context.applicationContext
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pushIdentityMutex = Mutex()
     private val dataStore: DataStore<Preferences> = FlashpaperCloudDataStore.get(appContext)
     private val rootDir: File = appContext.filesDir
     private val cloudHttpClient: OkHttpClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -67,20 +76,25 @@ class FlashpaperCloudContainer(
         isAppInForeground = isAppInForeground,
     )
 
-    val preferencesRepository: DataStoreAppPreferencesRepository = DataStoreAppPreferencesRepository(
-        dataStore = dataStore,
-        sensorPreferencesStore = sensorPreferencesStore,
-        scope = scope,
-    )
-
     val authRepository: GoogleAuthRepository = GoogleAuthRepository(
         dataStore = dataStore,
         context = appContext,
         scope = scope,
         httpClientProvider = { cloudHttpClient },
+        firebaseIdentityBackend = firebaseIdentityBackend,
+    )
+
+    val preferencesRepository: DataStoreAppPreferencesRepository = DataStoreAppPreferencesRepository(
+        dataStore = dataStore,
+        sensorPreferencesStore = sensorPreferencesStore,
+        scope = scope,
+        authState = authRepository.authState,
     )
 
     private var peerPushRef: PeerPush? = null
+
+    /** Firestore records removed during account deletion. Tests replace it with a fake. */
+    internal var accountCloudRecords: AccountCloudRecordStore = FirestoreAccountCloudRecordStore()
 
     val pkiRepository: CloudPkiRepository = CloudPkiRepository(
         secretKeyStore = secretKeyStore,
@@ -99,20 +113,19 @@ class FlashpaperCloudContainer(
         keyStore = secretKeyStore,
         notifications = notificationHelper,
         scope = scope,
-        ownedGroup = { id ->
-            groupRepository.groups.value.singleOrNull { it.id == id && it.isOwned }
-        },
+        ownedGroup = { id -> findOwnedGroup(groupRepository.groups.value, id) },
         onInbox = { uid -> messageRepositoryRef?.loadLocalInbox(uid) },
         httpClientProvider = { cloudHttpClient },
         onNotificationsChanged = { uid, alertNewArrival ->
             messageRepositoryRef?.reconcileInboxNotifications(alertNewArrival = alertNewArrival, uid = uid)
         },
         driveTransport = GoogleDrivePeerTransport { authRepository.driveAccess },
-    ) {
-        if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
-            com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
-        } else null
-    }.also {
+        uid = {
+            if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
+                com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+            } else null
+        },
+    ).also {
         peerPushRef = it
     }
 
@@ -128,12 +141,17 @@ class FlashpaperCloudContainer(
         hapticsEngine = hapticsEngine,
         context = appContext,
         peerPush = peerPush,
-        onGroupDeleted = peerPush::deleted,
+        onGroupDeleted = { uid, groupId ->
+            peerPush.deleted(uid, groupId)
+            scope.launch { messageRepositoryRef?.collectDeliveredFiles(uid, deletedGroupId = groupId) }
+        },
         onGroupJoinedSync = {
             messageRepositoryRef?.syncInbox(silent = true, triggeredByPush = false)
         },
         scope = scope,
-    )
+    ).also {
+        wireCameraTileRenames(peerPush, sensorPreferencesStore, it)
+    }
 
     val userRepository: CloudUserRepository = CloudUserRepository(
         authRepository = authRepository,
@@ -173,11 +191,22 @@ class FlashpaperCloudContainer(
         },
     )
 
+    private val peerPushProcessor = PeerPushProcessor(
+        awaitSessionRestored = { authRepository.awaitSessionRestored() },
+        receive = { payload -> peerPush.receive(payload) },
+        followUps = PeerPushFollowUpRunner(scope),
+    )
+
     private val pushDelegate = object : CloudPushSyncDelegate {
         override fun isAppInForeground(): Boolean = isAppInForeground.invoke()
 
-        override fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult =
-            peerPush.receive(payload)
+        override suspend fun awaitPeerPushReady() = peerPushProcessor.awaitReady()
+
+        override suspend fun onPeerPushReceived(payload: Map<String, String>): PeerPushReceiveResult =
+            peerPushProcessor.onPeerPushReceived(payload)
+
+        override suspend fun awaitPeerPushFollowUps(timeoutMs: Long): Boolean =
+            peerPushProcessor.awaitFollowUps(timeoutMs)
 
         override suspend fun onPeerMediaBackgroundSyncRequested(
             peerId: String?,
@@ -206,8 +235,10 @@ class FlashpaperCloudContainer(
                 groupRepository = groupRepository,
                 messageRepository = messageRepository,
                 targetGroupId = payload[FlashpaperMessagingService.KEY_GROUP_ID],
+                targetAccountUid = payload[FlashpaperMessagingService.KEY_RECIPIENT_UID],
             )
-            return result.isSuccess
+            // A push for another account is handled by dropping it: no retry worker, no placeholder.
+            return result.isSuccess || result.exceptionOrNull() is PushRecipientMismatch
         }
 
         override suspend fun onInvitePushReceived(groupName: String, inviteUrl: String) {
@@ -229,6 +260,7 @@ class FlashpaperCloudContainer(
 
     init {
         authRepository.accountDeletionHandler = { deleteAccount() }
+        authRepository.accountIdentityChangeHandler = { retirePushRoutesForIdentityChange() }
         CloudPushBridge.register(pushDelegate)
 
         scope.launch(Dispatchers.IO) {
@@ -238,6 +270,7 @@ class FlashpaperCloudContainer(
 
         scope.launch {
             groupRepository.groups.collect { groups ->
+                peerPush.syncGroupTitles(groups)
                 if (groups.any { it.isOwned }) peerPush.retryLinkRequests()
             }
         }
@@ -272,36 +305,66 @@ class FlashpaperCloudContainer(
         if (trimmedToken.isEmpty()) {
             return@withContext Result.failure(CloudSyncError.ValidationError("FCM token must not be blank."))
         }
-        val uid = authRepository.currentUidOrNull()
-            ?: return@withContext Result.failure(CloudSyncError.AccountUnavailable())
-        val deviceId = fcmDeviceDocumentId(trimmedToken)
-        val now = clockMs()
-        runCatching {
-            val overrideRegistrar = fcmTokenRegistrar
-            if (overrideRegistrar != null) {
-                overrideRegistrar.registerDeviceToken(
-                    uid = uid,
-                    deviceId = deviceId,
-                    fcmToken = trimmedToken,
-                    updatedAtEpochMs = now,
-                )
-            } else if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
-                val payload = hashMapOf<String, Any>(
-                    "deviceId" to deviceId,
-                    "uid" to uid,
-                    "fcmToken" to trimmedToken,
-                    "platform" to "android",
-                    "updatedAtEpochMs" to now,
-                )
-                FirebaseFirestore.getInstance()
-                    .collection(CloudSchema.COLLECTION_USERS)
-                    .document(uid)
-                    .collection(CloudSchema.SUBCOLLECTION_DEVICES)
-                    .document(deviceId)
-                    .set(payload, SetOptions.merge())
-                    .await()
+        pushIdentityMutex.withLock {
+            val uid = authRepository.currentUidOrNull()
+                ?: return@withContext Result.failure(CloudSyncError.AccountUnavailable())
+            val deviceId = fcmDeviceDocumentId(trimmedToken)
+            val now = clockMs()
+            runCatching {
+                writeFcmDeviceToken(uid, deviceId, trimmedToken, now)
+                if (authRepository.currentUidOrNull() != uid) {
+                    runCatching { deleteFcmDeviceToken(uid, deviceId) }
+                    throw CloudSyncError.AccountUnavailable()
+                }
+                deviceId
             }
-            deviceId
+        }
+    }
+
+    private suspend fun writeFcmDeviceToken(uid: String, deviceId: String, token: String, now: Long) {
+        val overrideRegistrar = fcmTokenRegistrar
+        if (overrideRegistrar != null) {
+            overrideRegistrar.registerDeviceToken(uid, deviceId, token, now)
+        } else if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
+            val payload = hashMapOf<String, Any>(
+                "deviceId" to deviceId,
+                "uid" to uid,
+                "fcmToken" to token,
+                "platform" to "android",
+                "updatedAtEpochMs" to now,
+            )
+            FirebaseFirestore.getInstance()
+                .collection(CloudSchema.COLLECTION_USERS)
+                .document(uid)
+                .collection(CloudSchema.SUBCOLLECTION_DEVICES)
+                .document(deviceId)
+                .set(payload, SetOptions.merge())
+                .await()
+        }
+    }
+
+    private suspend fun deleteFcmDeviceToken(uid: String, deviceId: String) {
+        val overrideRegistrar = fcmTokenRegistrar
+        if (overrideRegistrar != null) {
+            overrideRegistrar.unregisterDeviceToken(uid, deviceId)
+        } else if (FirebaseRuntime.isConfigured(appContext) && !authRepository.isDemoSession()) {
+            FirebaseFirestore.getInstance()
+                .collection(CloudSchema.COLLECTION_USERS)
+                .document(uid)
+                .collection(CloudSchema.SUBCOLLECTION_DEVICES)
+                .document(deviceId)
+                .delete()
+                .await()
+        }
+    }
+
+    private suspend fun retirePushRoutesForIdentityChange() = pushIdentityMutex.withLock {
+        val uid = authRepository.currentUidOrNull() ?: return@withLock
+        runCatching { peerPush.revokeAllForIdentityChange() }
+        val token = CloudPushBridge.latestFcmToken
+            ?: CloudPushBridge.fetchCurrentTokenIfConfigured(appContext)
+        if (!token.isNullOrBlank()) {
+            runCatching { deleteFcmDeviceToken(uid, fcmDeviceDocumentId(token)) }
         }
     }
 
@@ -315,113 +378,105 @@ class FlashpaperCloudContainer(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         authRepository.deleteAccountInternal(
             beforeAuthDelete = { uid, useFirebase ->
-                // 1. Delete owned groups and leave joined groups while authenticated.
-                val groups = groupRepository.groups.value.ifEmpty {
-                    groupRepository.fetchAllGroups().getOrDefault(emptyList())
-                }
+                // 1. Resolve and reconcile the complete authoritative group inventory.
+                val groups = groupRepository.loadGroupsForAccountDeletion(uid)
                 for (group in groups) {
-                    runCatching {
-                        if (group.isOwned || group.ownerUid == uid) {
-                            groupRepository.deleteGroup(group.id)
-                        } else {
-                            groupRepository.leaveGroup(group.id)
-                        }
+                    val result = if (group.isOwned || group.ownerUid == uid) {
+                        groupRepository.deleteGroup(group.id)
+                    } else {
+                        groupRepository.leaveGroup(group.id)
                     }
+                    result.getOrThrow()
+                }
+                check(groupRepository.loadGroupsForAccountDeletion(uid).isEmpty()) {
+                    "Some cloud groups could not be removed. Account deletion was stopped."
                 }
 
-                // 2. Clear undownloaded messages and revoke all paired-phone & link push routes.
-                runCatching { messageRepository.flushUndownloadedMessages(manual = true) }
-                runCatching {
-                    val peerIds = peerPush.contacts().names.keys.toList()
-                    for (peerId in peerIds) {
-                        runCatching { peerPush.unpair(peerId) }
-                    }
+                // 2. Delete eligible undownloaded messages and all local peer transfer state.
+                val flush = messageRepository.flushUndownloadedMessages(
+                    window = MessageFlushWindow.ALL,
+                ).getOrThrow()
+                if (flush.failedCount != 0) {
+                    throw IOException("Some cloud messages could not be deleted. Account deletion was stopped.")
                 }
-                runCatching { peerPush.revokeAllForKeyReset() }
+                peerPush.deleteLocalTransferDataForAccount(uid)
+                for (peerId in peerPush.contacts().names.keys.toList()) {
+                    peerPush.unpair(peerId)
+                }
+                peerPush.revokeAllForKeyReset()
 
-                // 3. Delete cloud and local PKI keys.
+                // 3. Delete Firestore user records, device registrations, and Drive app data,
+                //    re-reading each from the server to confirm it is gone.
+                if (useFirebase) deleteRemoteAccountRecords(uid)
+
+                // 4. Verify local account media, icons, invitations, and image caches are gone.
+                deleteRequired(MediaStoragePaths.inboxDirectory(rootDir, uid))
+                deleteRequired(MediaStoragePaths.outboxDirectory(rootDir, uid))
+                deleteRequired(MediaStoragePaths.encryptedOutboxDirectory(rootDir, uid))
+                deleteRequired(File(MediaStoragePaths.avatarsDirectory(rootDir), "$uid.jpg"))
+                for (group in groups) {
+                    deleteRequired(File(MediaStoragePaths.groupIconsDirectory(rootDir), "${group.id}.png"))
+                }
+                groupRepository.invitationInbox.clearForAccount(uid)
+                appContext.imageLoader.memoryCache?.clear()
+                appContext.imageLoader.diskCache?.clear()
+                deleteRequired(File(appContext.cacheDir, "FlashpaperDrafts"))
+                onLocalCleanup?.invoke(uid)
+
+                // 5. Delete cloud and local PKI keys last, so a failure in any earlier step
+                //    leaves the still-signed-in account with working keys.
                 pkiRepository.deleteKeysForAccount(uid)
-
-                // 4. Delete Firestore user records, device registrations, and Drive app data.
-                if (useFirebase) {
-                    val db = FirebaseFirestore.getInstance()
-                    runCatching {
-                        val devices = db.collection(CloudSchema.COLLECTION_USERS)
-                            .document(uid)
-                            .collection(CloudSchema.SUBCOLLECTION_DEVICES)
-                            .get()
-                            .await()
-                        for (doc in devices.documents) {
-                            runCatching { doc.reference.delete().await() }
-                        }
-                    }
-                    runCatching {
-                        val sentPublic = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
-                            .whereEqualTo("creatorUid", uid)
-                            .get()
-                            .await()
-                        for (doc in sentPublic.documents) {
-                            if (!doc.id.startsWith("movie-")) {
-                                runCatching { doc.reference.delete().await() }
-                            }
-                        }
-                    }
-                    runCatching {
-                        val receivedByRecordName = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
-                            .whereEqualTo(CloudSchema.MessageKey.RECIPIENT_RECORD_NAME.rawValue, uid)
-                            .get()
-                            .await()
-                        for (doc in receivedByRecordName.documents) {
-                            runCatching { doc.reference.delete().await() }
-                        }
-                    }
-                    runCatching {
-                        val receivedPublic = db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES)
-                            .whereEqualTo("recipientUid", uid)
-                            .get()
-                            .await()
-                        for (doc in receivedPublic.documents) {
-                            runCatching { doc.reference.delete().await() }
-                        }
-                    }
-                    runCatching {
-                        db.collection(CloudSchema.COLLECTION_USERS)
-                            .document(uid)
-                            .delete()
-                            .await()
-                    }
-                    runCatching {
-                        for (entry in authRepository.drive.groupIndex(uid)) {
-                            runCatching { authRepository.drive.delete(uid, entry.id) }
-                        }
-                    }
-                    runCatching {
-                        for (entry in authRepository.drive.deliveries(uid)) {
-                            runCatching { authRepository.drive.delete(uid, entry.id) }
-                        }
-                    }
-                }
-
-                // 5. Remove local ephemeral media, cached avatar, and pending invite queue.
-                runCatching { MediaStoragePaths.inboxDirectory(rootDir, uid).deleteRecursively() }
-                runCatching { File(MediaStoragePaths.avatarsDirectory(rootDir), "$uid.jpg").delete() }
-                runCatching { MediaStoragePaths.pendingInvitesFile(rootDir).delete() }
-                runCatching { File(appContext.cacheDir, "outbox").deleteRecursively() }
-                runCatching { File(appContext.cacheDir, "FlashpaperDrafts").deleteRecursively() }
-                runCatching { onLocalCleanup?.invoke(uid) }
             },
             reauthenticate = reauthenticate,
         )
     }
 
+    private suspend fun deleteRemoteAccountRecords(uid: String) {
+        val records = accountCloudRecords
+        for (deviceId in records.deviceRegistrationIds(uid)) records.deleteDeviceRegistration(uid, deviceId)
+        check(records.deviceRegistrationIds(uid).isEmpty()) {
+            "Device registrations could not be removed."
+        }
+
+        for (messageId in records.publicMessageIds(uid)) records.deletePublicMessage(messageId)
+        check(records.publicMessageIds(uid).isEmpty()) {
+            "Some public messages could not be removed."
+        }
+
+        records.deleteUserRecord(uid)
+        check(!records.userRecordExists(uid)) {
+            "The cloud profile could not be removed."
+        }
+
+        val drive = authRepository.drive
+        for (entry in drive.groupIndex(uid)) drive.delete(uid, entry.id)
+        for (entry in drive.deliveries(uid)) drive.delete(uid, entry.id)
+        check(drive.groupIndex(uid).isEmpty()) {
+            "Some private Drive files could not be removed."
+        }
+        check(drive.deliveries(uid).isEmpty()) {
+            "Some Drive deliveries could not be removed."
+        }
+    }
+
     fun close() {
         CloudPushBridge.unregister(pushDelegate)
+        authRepository.accountDeletionHandler = null
+        authRepository.accountIdentityChangeHandler = null
+        authRepository.close()
         reachabilityMonitor.stop()
         scope.cancel()
     }
 
     companion object {
         private const val HEX_CHARS = "0123456789abcdef"
+
+        internal fun deleteRequired(file: File) {
+            if (file.exists() && !file.deleteRecursively()) {
+                throw IOException("Unable to delete local account data at ${file.name}.")
+            }
+            if (file.exists()) throw IOException("Local account data remains at ${file.name}.")
+        }
 
         /**
          * Computes the deterministic Firestore document ID (`sha256(token)` lowercase hex)

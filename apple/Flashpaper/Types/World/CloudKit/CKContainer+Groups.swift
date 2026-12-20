@@ -10,18 +10,32 @@ nonisolated enum GroupJoinOutcome: Equatable, Sendable {
     case alreadyMember(groupName: String?)
 }
 
+nonisolated enum GroupName {
+    static func usable(_ name: String?) -> String? {
+        guard let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty, trimmed.utf16.count <= 120 else { return nil }
+        return trimmed
+    }
+}
+
 extension CKContainer {
     private static let groupRefresh = RefreshCoordinator()
+    private static var groupRefreshAccount: CKRecord.ID?
+    private static var groupSnapshotAccount: CKRecord.ID?
+
+    private func verifyGroupOwnership(_ group: CKRecord) async throws -> Bool {
+        try await group.hasVerifiedOwnership(currentUserID: userRecordID())
+    }
 
     /// New groups stay private. Keep existing iCloud memberships when editing older groups.
     func saveGroup(recordID: CKRecord.ID?, name: String, avatar: Data?) async throws -> CKRecord {
-        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { throw CocoaError(.validationMissingMandatoryProperty) }
+        guard let title = GroupName.usable(name) else { throw CocoaError(.validationMissingMandatoryProperty) }
 
         let group: CKRecord
         let share: CKShare?
         if let recordID {
             group = try await privateCloudDatabase.record(for: recordID)
+            guard try await verifyGroupOwnership(group) else { throw CKError(.permissionFailure) }
             if let shareID = group.share?.recordID {
                 share = try await privateCloudDatabase.record(for: shareID) as? CKShare
             } else {
@@ -105,7 +119,8 @@ extension CKContainer {
 
         var activeShare = share
         if group.isOwnedByCurrentUser {
-            activeShare = try await upgradeShareToReadWriteIfNeeded(activeShare, group: group)
+            guard try await verifyGroupOwnership(group) else { throw CKError(.permissionFailure) }
+            activeShare = try await updateShareMetadataIfNeeded(activeShare, group: group)
         }
 
         guard let url = activeShare.url else {
@@ -114,29 +129,25 @@ extension CKContainer {
         return url
     }
 
-    /// Ensures explicitly invited participants have `.readWrite` permission and keeps the share title
-    /// in sync. Never forces `publicPermission = .none` (which in CloudKit immediately evicts all
-    /// participants who joined via a public share link) and never forces `.readWrite` on a private share.
+    /// Keeps the share title in sync without changing participant or public permissions.
     @discardableResult
-    func upgradeShareToReadWriteIfNeeded(_ share: CKShare, group: CKRecord) async throws -> CKShare {
+    func updateShareMetadataIfNeeded(_ share: CKShare, group: CKRecord) async throws -> CKShare {
         guard group.isOwnedByCurrentUser else { return share }
-        var needsSave = false
-
-        if let title = group[GroupKey.name] as? String, !title.isEmpty,
-           (share[CKShare.SystemFieldKey.title] as? String) != title {
-            share[CKShare.SystemFieldKey.title] = title
-            needsSave = true
-        }
-        for participant in share.participants where participant.role != .owner && participant.permission != .readWrite {
-            participant.permission = .readWrite
-            needsSave = true
-        }
-
-        guard needsSave else { return share }
+        guard try await verifyGroupOwnership(group) else { throw CKError(.permissionFailure) }
+        guard Self.applyMetadata(to: share, group: group) else { return share }
         if let saved = try await privateCloudDatabase.save(share) as? CKShare {
             return saved
         }
         return share
+    }
+
+    /// Copies the group title onto its share. Participant roles and permissions are never touched,
+    /// so a member the owner made read-only stays read-only. Returns whether the share changed.
+    nonisolated static func applyMetadata(to share: CKShare, group: CKRecord) -> Bool {
+        guard let title = group[GroupKey.name] as? String, !title.isEmpty,
+              (share[CKShare.SystemFieldKey.title] as? String) != title else { return false }
+        share[CKShare.SystemFieldKey.title] = title
+        return true
     }
 
     /// Accepts a CloudKit group share strictly within Flashpaper's pinned CloudKit container.
@@ -175,32 +186,65 @@ extension CKContainer {
         return .joined(groupName: finalTitle)
     }
 
+    nonisolated static func groupChildDeletionPlan(records: [CKRecord], groupID: CKRecord.ID) -> [CKRecord.ID] {
+        let envelopes = records.filter {
+            $0.recordType == .videoEnvelope && $0.parent?.recordID == groupID
+        }
+        let envelopeIDs = Set(envelopes.map(\.recordID))
+        let receipts = records.filter { record in
+            guard record.recordType == .videoReceipt else { return false }
+            if let parent = record.parent?.recordID, parent == groupID || envelopeIDs.contains(parent) { return true }
+            guard let reference = record[MessageKey.videoReference] as? CKRecord.Reference else { return false }
+            return envelopeIDs.contains(reference.recordID)
+        }
+        let messages = records.filter {
+            $0.recordType == .message && $0.parent?.recordID == groupID
+        }
+        return receipts.map(\.recordID) + envelopes.map(\.recordID) + messages.map(\.recordID)
+    }
+
     @discardableResult
     func removeGroup(recordID: CKRecord.ID) async -> Bool {
         do {
-            // Delete orphaned child messages/envelopes/receipts in the group's zone before removing the group.
-            if let zoneRecords = try? await fetchAllRecordsInZone(
-                zoneID: recordID.zoneID,
-                in: privateCloudDatabase,
-                recordType: .message,
-                including: [.videoEnvelope, .videoReceipt],
-                desiredKeys: []
-            ) {
-                let childIDs = zoneRecords
-                    .filter { $0.parent?.recordID == recordID }
-                    .map(\.recordID)
-                for chunk in childIDs.chunked(into: 50) {
-                    _ = try? await privateCloudDatabase.modifyRecords(saving: [], deleting: chunk, atomically: false)
+            let group = try await privateCloudDatabase.record(for: recordID)
+            guard try await verifyGroupOwnership(group) else { return false }
+            try await Self.deleteGroupAfterChildren(fetchChildIDs: {
+                let zoneRecords = try await self.fetchAllRecordsInZone(
+                    zoneID: recordID.zoneID,
+                    in: self.privateCloudDatabase,
+                    recordType: .message,
+                    including: [.videoEnvelope, .videoReceipt],
+                    desiredKeys: [MessageKey.videoReference.rawValue],
+                    allowsPartialRecordFailures: false
+                )
+                return Self.groupChildDeletionPlan(records: zoneRecords, groupID: recordID)
+            }, deleteChildren: { ids in
+                let result = try await self.privateCloudDatabase.modifyRecords(saving: [], deleting: ids, atomically: false)
+                for (_, deletion) in result.deleteResults {
+                    if case let .failure(error) = deletion, (error as? CKError)?.code != .unknownItem {
+                        throw error
+                    }
                 }
-            }
-            _ = try await privateCloudDatabase.deleteRecord(withID: recordID)
-            await PeerPush.shared.deletedGroup(recordID.recordName)
+            }, deleteGroup: {
+                _ = try await self.privateCloudDatabase.deleteRecord(withID: recordID)
+            })
+            PeerPush.shared.deletedGroup(recordID.recordName)
             await fetchAllGroups(afterChange: true)
             return true
         } catch {
             AppLogger.cloudKit.error("Failed removing group: \(error.localizedDescription, privacy: .private)")
             return false
         }
+    }
+
+    static func deleteGroupAfterChildren(fetchChildIDs: () async throws -> [CKRecord.ID],
+                                         deleteChildren: ([CKRecord.ID]) async throws -> Void,
+                                         deleteGroup: () async throws -> Void) async throws {
+        let childIDs = try await fetchChildIDs()
+        for chunk in childIDs.chunked(into: 50) {
+            try await deleteChildren(chunk)
+        }
+        try await deleteGroup()
     }
 
     @discardableResult
@@ -255,6 +299,7 @@ extension CKContainer {
             guard !Task.isCancelled, sender.canPresentGroupShare else { return }
 
             if record.isOwnedByCurrentUser {
+                guard try await verifyGroupOwnership(record) else { return }
                 share[CKShare.SystemFieldKey.title] = groupTitle
                 if let thumbnailData {
                     share[CKShare.SystemFieldKey.thumbnailImageData] = thumbnailData
@@ -279,7 +324,11 @@ extension CKContainer {
     }
 
     func fetchAllGroups(afterChange: Bool = false) async {
-        await Self.groupRefresh.request(afterChange: afterChange) {
+        let account = Current.cloudKitUserSubject.value?.recordID
+        let accountChanged = Self.groupRefreshAccount != account
+        Self.groupRefreshAccount = account
+        if accountChanged { Current.cloudKitGroupsSubject.send(nil) }
+        await Self.groupRefresh.request(afterChange: afterChange || accountChanged) {
             // A queued follow-up read is part of the same initial load.
             if Current.cloudKitGroupsSubject.value == nil, !Current.loadingInitialGroups.value {
                 Current.loadingInitialGroups.send(true)
@@ -289,17 +338,27 @@ extension CKContainer {
                     Current.loadingInitialGroups.send(false)
                 }
             }
-            let account = Current.cloudKitUserSubject.value?.recordID
-            let previous = Current.cloudKitGroupsSubject.value ?? []
-            guard let groups = await self.loadGroups(previous: previous),
+            let previous = Self.previousGroups(
+                Current.cloudKitGroupsSubject.value, for: account, loadedAccount: Self.groupSnapshotAccount
+            )
+            guard let (groups, ownedZoneLoaded) = await self.loadGroups(previous: previous),
                   !Self.groupRefresh.hasPendingRefresh,
                   account == Current.cloudKitUserSubject.value?.recordID else { return }
+            for removed in Self.removedOwnedGroups(previous: previous, current: groups) {
+                PeerPush.shared.deletedGroup(removed.recordID.recordName)
+            }
+            // The in-memory snapshot is empty on launch and after an account switch. A complete read
+            // of the owned zone is authoritative, so close paired memberships of groups it lacks.
+            if ownedZoneLoaded {
+                PeerPush.shared.reconcileOwnedGroups(present: Self.ownedGroupIDs(groups))
+            }
+            Self.groupSnapshotAccount = account
             Current.cloudKitGroupsSubject.send(groups)
         }.value
     }
 
     @concurrent
-    private func loadGroups(previous: [CKRecord]) async -> [CKRecord]? {
+    private func loadGroups(previous: [CKRecord]) async -> (groups: [CKRecord], ownedZoneLoaded: Bool)? {
         do {
             let status = try await accountStatus()
             guard status == .available else { return nil }
@@ -307,19 +366,22 @@ extension CKContainer {
             // Group records share a zone with messages. Exclude all message assets.
             let groupKeys = GroupKey.allCases.map(\.rawValue)
             var groups = [CKRecord]()
+            var groupScopes = [CKDatabase.Scope]()
             var failedZones = Set<CKRecordZone.ID>()
             var loadedAnyZone = false
 
             // Fetch groups owned by the current user from privateCloudDatabase using zone changes (no query index needed).
             do {
                 try await ensureSharedZoneExists()
+                let currentUserID = try await userRecordID()
                 let ownedGroups = try await fetchAllRecordsInZone(
                     zoneID: sharedZoneID,
                     in: privateCloudDatabase,
                     recordType: .group,
                     desiredKeys: groupKeys
-                )
+                ).filter { $0.hasVerifiedOwnership(currentUserID: currentUserID) }
                 groups += ownedGroups
+                groupScopes.append(contentsOf: repeatElement(.private, count: ownedGroups.count))
                 loadedAnyZone = true
                 // One request per batch instead of a network round trip per tile.
                 let shareIDs = ownedGroups.compactMap { $0.share?.recordID }
@@ -327,7 +389,7 @@ extension CKContainer {
                 for record in ownedGroups {
                     if let shareID = record.share?.recordID,
                        let share = shares?[shareID] as? CKShare {
-                        _ = try? await upgradeShareToReadWriteIfNeeded(share, group: record)
+                        _ = try? await updateShareMetadataIfNeeded(share, group: record)
                     }
                 }
             } catch {
@@ -347,6 +409,7 @@ extension CKContainer {
                             desiredKeys: groupKeys
                         )
                         groups += sharedGroups
+                        groupScopes.append(contentsOf: repeatElement(.shared, count: sharedGroups.count))
                         loadedAnyZone = true
                     } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
                         continue
@@ -361,37 +424,64 @@ extension CKContainer {
             }
 
             guard loadedAnyZone || !previous.isEmpty else { return nil }
-            return Self.mergedGroups(groups, previous: previous, failedZones: failedZones)
+            let merged = Self.mergedGroups(groups, scopes: groupScopes, previous: previous, failedZones: failedZones)
+            return (merged, !failedZones.contains(sharedZoneID))
         } catch {
             AppLogger.cloudKit.error("Failed fetching groups: \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }
 
-    // A successfully scanned empty zone is authoritative. A failed read is not a deletion.
-    nonisolated static func mergedGroups(_ groups: [CKRecord], previous: [CKRecord],
-                                        failedZones: Set<CKRecordZone.ID>) -> [CKRecord] {
-        deduplicatedSortedGroups(groups + previous.filter { failedZones.contains($0.recordID.zoneID) })
+    nonisolated static func previousGroups(_ groups: [CKRecord]?, for account: CKRecord.ID?,
+                                           loadedAccount: CKRecord.ID?) -> [CKRecord] {
+        account == loadedAccount ? groups ?? [] : []
     }
 
-    nonisolated static func deduplicatedSortedGroups(_ records: [CKRecord]) -> [CKRecord] {
-        var unique = [CKRecord.ID: CKRecord]()
-        for record in records {
-            if let existing = unique[record.recordID] {
+    nonisolated static func ownedGroupIDs(_ groups: [CKRecord]) -> Set<UUID> {
+        Set(groups.filter { $0.recordType == .group && $0.isOwnedByCurrentUser }
+            .compactMap { UUID(uuidString: $0.recordID.recordName) })
+    }
+
+    nonisolated static func removedOwnedGroups(previous: [CKRecord], current: [CKRecord]) -> [CKRecord] {
+        let currentIDs = Set(current.map(\.recordID))
+        return previous.filter { $0.isOwnedByCurrentUser && !currentIDs.contains($0.recordID) }
+    }
+
+    // A successfully scanned empty zone is authoritative. A failed read is not a deletion.
+    nonisolated static func mergedGroups(_ groups: [CKRecord], scopes: [CKDatabase.Scope]? = nil,
+                                        previous: [CKRecord], failedZones: Set<CKRecordZone.ID>) -> [CKRecord] {
+        let retained = previous.filter { failedZones.contains($0.recordID.zoneID) }
+        let combinedScopes = (scopes ?? groups.map { ScopedCloudKitRecordID(record: $0).scope })
+            + retained.map { ScopedCloudKitRecordID(record: $0).scope }
+        return deduplicatedSortedGroups(groups + retained, scopes: combinedScopes)
+    }
+
+    nonisolated static func deduplicatedSortedGroups(_ records: [CKRecord],
+                                                      scopes: [CKDatabase.Scope]? = nil) -> [CKRecord] {
+        var unique = [ScopedCloudKitRecordID: CKRecord]()
+        for (index, record) in records.enumerated() {
+            let inferredScope = ScopedCloudKitRecordID(record: record).scope
+            let scope = scopes?.indices.contains(index) == true ? scopes?[index] ?? inferredScope : inferredScope
+            let identity = ScopedCloudKitRecordID(scope: scope, recordID: record.recordID)
+            if let existing = unique[identity] {
                 if (record.modificationDate ?? .distantPast) >= (existing.modificationDate ?? .distantPast) {
-                    unique[record.recordID] = record
+                    unique[identity] = record
                 }
             } else {
-                unique[record.recordID] = record
+                unique[identity] = record
             }
         }
         return unique.values.sorted { lhs, rhs in
             let lhsDate = lhs.creationDate ?? .distantPast
             let rhsDate = rhs.creationDate ?? .distantPast
-            if lhsDate != rhsDate {
-                return lhsDate < rhsDate
+            if lhsDate != rhsDate { return lhsDate < rhsDate }
+            if lhs.recordID.recordName != rhs.recordID.recordName {
+                return lhs.recordID.recordName < rhs.recordID.recordName
             }
-            return lhs.recordID.recordName < rhs.recordID.recordName
+            if lhs.recordID.zoneID.ownerName != rhs.recordID.zoneID.ownerName {
+                return lhs.recordID.zoneID.ownerName < rhs.recordID.zoneID.ownerName
+            }
+            return lhs.recordID.zoneID.zoneName < rhs.recordID.zoneID.zoneName
         }
     }
 

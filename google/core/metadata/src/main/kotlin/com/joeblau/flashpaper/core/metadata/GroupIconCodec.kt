@@ -22,6 +22,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import android.icu.text.BreakIterator
 import java.util.Base64
 import java.util.Locale
 import java.util.zip.CRC32
@@ -73,12 +74,26 @@ object GroupMemberGridLayout {
     fun initials(displayName: String?): String {
         val parts = displayName?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() }.orEmpty()
         if (parts.isEmpty()) return ""
-        val firstChar = parts.first().first()
-        val lastChar = if (parts.size > 1) parts.last().first() else null
+        val firstChar = firstGraphemeCluster(parts.first())
+        val lastChar = if (parts.size > 1) firstGraphemeCluster(parts.last()) else null
         return buildString {
             append(firstChar)
             if (lastChar != null) append(lastChar)
         }.uppercase(Locale.US)
+    }
+
+    /**
+     * Swift's `Substring.first` is a whole `Character` (extended grapheme cluster), so flags,
+     * ZWJ sequences, skin-tone modifiers, and combining accents must stay intact.
+     */
+    private fun firstGraphemeCluster(word: String): String {
+        val iterator = runCatching { BreakIterator.getCharacterInstance(Locale.ROOT) }.getOrNull()
+        if (iterator != null) {
+            iterator.setText(word)
+            val end = iterator.following(0)
+            if (end != BreakIterator.DONE && end in 1..word.length) return word.substring(0, end)
+        }
+        return String(Character.toChars(word.codePointAt(0)))
     }
 }
 
@@ -123,15 +138,8 @@ object GroupIconCodec {
     private const val COLOR_GLOSS_BOTTOM_ARGB: Int = 0x40000000
     private const val COLOR_SCRIM_BOTTOM_ARGB: Int = 0xB8000000.toInt()
 
-    /**
-     * Union of Android's [GroupIconSpec.CURATED_SYMBOLS] and Apple's `GroupIcon.symbols`
-     * (includes `"pawprint.fill"` for cross-platform iOS -> Android icon decoding and
-     * `"cup.and.saucer.fill"` from `:core:model`).
-     */
-    val ALLOWED_SYMBOLS: Set<String> = LinkedHashSet<String>().apply {
-        addAll(GroupIconSpec.CURATED_SYMBOLS)
-        add("pawprint.fill")
-    }
+    /** Exact shared symbol set accepted by both Android and Apple's `GroupIcon.symbols`. */
+    val ALLOWED_SYMBOLS: Set<String> = GroupIconSpec.CURATED_SYMBOLS.toSet()
 
     val CURATED_SYMBOL_LABELS: Map<String, String> = mapOf(
         "person.2.fill" to "Friends",
@@ -144,7 +152,6 @@ object GroupIconCodec {
         "gamecontroller.fill" to "Games",
         "music.note" to "Music",
         "airplane" to "Travel",
-        "cup.and.saucer.fill" to "Coffee",
     )
 
     private val json: Json = Json {
@@ -200,7 +207,7 @@ object GroupIconCodec {
      * and multi-emoji strings like `"🌵🌵"`. Mirrors `GroupIcon.isEmoji` + `value.count == 1`.
      */
     fun isValidEmoji(value: String): Boolean {
-        if (value.isEmpty()) return false
+        if (value.isEmpty() || !isSingleGraphemeCluster(value)) return false
         val codePoints = extractCodePoints(value)
         if (codePoints.isEmpty()) return false
 
@@ -219,9 +226,9 @@ object GroupIconCodec {
             }
         }
 
-        // Case 2: Regional Indicator flag pair (e.g. "🇮🇹") — must be exactly 2 regional indicators.
+        // Case 2: Regional Indicator symbol or flag pair, with no extra joined code points.
         if (isRegionalIndicator(first)) {
-            return codePoints.size == 2 && isRegionalIndicator(codePoints[1])
+            return codePoints.size in 1..2 && codePoints.all(::isRegionalIndicator)
         }
 
         // Case 3: Subdivision tag flag (U+1F3F4 + tag chars U+E0020..U+E007E + cancel tag U+E007F).
@@ -409,8 +416,8 @@ object GroupIconCodec {
                 throw IllegalArgumentException("Corrupt PNG chunk length at offset $pos.")
             }
             val dataLen = length.toInt()
-            val chunkTotal = 12 + dataLen
-            if (pos + chunkTotal > pngBytes.size) {
+            val chunkTotal = 12L + dataLen
+            if (chunkTotal > (pngBytes.size - pos).toLong()) {
                 throw IllegalArgumentException("Truncated PNG chunk at offset $pos.")
             }
 
@@ -419,7 +426,7 @@ object GroupIconCodec {
 
             if (chunkType == "IEND") {
                 out.write(textChunk)
-                out.write(pngBytes, pos, chunkTotal)
+                out.write(pngBytes, pos, chunkTotal.toInt())
                 foundIend = true
                 break
             }
@@ -428,10 +435,10 @@ object GroupIconCodec {
                 extractChunkKeyword(pngBytes, dataStart, dataLen) == keyword
 
             if (!isDuplicateKeyword) {
-                out.write(pngBytes, pos, chunkTotal)
+                out.write(pngBytes, pos, chunkTotal.toInt())
             }
 
-            pos += chunkTotal
+            pos += chunkTotal.toInt()
         }
 
         require(foundIend) { "Input PNG is missing terminating IEND chunk." }
@@ -452,8 +459,8 @@ object GroupIconCodec {
             val length = readUInt32BE(pngBytes, pos)
             if (length < 0L || length > Int.MAX_VALUE.toLong()) return pngBytes
             val dataLen = length.toInt()
-            val chunkTotal = 12 + dataLen
-            if (pos + chunkTotal > pngBytes.size) return pngBytes
+            val chunkTotal = 12L + dataLen
+            if (chunkTotal > (pngBytes.size - pos).toLong()) return pngBytes
 
             val chunkType = String(pngBytes, pos + 4, 4, StandardCharsets.ISO_8859_1)
             val dataStart = pos + 8
@@ -461,13 +468,13 @@ object GroupIconCodec {
             val matchesKeyword = (chunkType == "tEXt" || chunkType == "iTXt" || chunkType == "zTXt") &&
                 extractChunkKeyword(pngBytes, dataStart, dataLen) == keyword
             if (!matchesKeyword) {
-                out.write(pngBytes, pos, chunkTotal)
+                out.write(pngBytes, pos, chunkTotal.toInt())
             }
             if (chunkType == "IEND") {
                 foundIend = true
                 break
             }
-            pos += chunkTotal
+            pos += chunkTotal.toInt()
         }
         return if (foundIend) out.toByteArray() else pngBytes
     }
@@ -485,8 +492,8 @@ object GroupIconCodec {
             val length = readUInt32BE(pngBytes, pos)
             if (length < 0L || length > Int.MAX_VALUE.toLong()) return null
             val dataLen = length.toInt()
-            val chunkTotal = 12 + dataLen
-            if (pos + chunkTotal > pngBytes.size) return null
+            val chunkTotal = 12L + dataLen
+            if (chunkTotal > (pngBytes.size - pos).toLong()) return null
 
             val chunkType = String(pngBytes, pos + 4, 4, StandardCharsets.ISO_8859_1)
             val dataStart = pos + 8
@@ -507,7 +514,7 @@ object GroupIconCodec {
             }
 
             if (chunkType == "IEND") break
-            pos += chunkTotal
+            pos += chunkTotal.toInt()
         }
         return null
     }
@@ -527,8 +534,8 @@ object GroupIconCodec {
             val length = readUInt32BE(pngBytes, pos)
             if (length < 0L || length > Int.MAX_VALUE.toLong()) return false
             val dataLen = length.toInt()
-            val chunkTotal = 12 + dataLen
-            if (pos + chunkTotal > pngBytes.size) return false
+            val chunkTotal = 12L + dataLen
+            if (chunkTotal > (pngBytes.size - pos).toLong()) return false
 
             val chunkType = String(pngBytes, pos + 4, 4, StandardCharsets.ISO_8859_1)
             val storedCrc = readInt32BE(pngBytes, pos + 8 + dataLen)
@@ -541,9 +548,9 @@ object GroupIconCodec {
             }
             if (chunkType == "IEND") {
                 sawIend = true
-                return sawIhdr && dataLen == 0 && (pos + chunkTotal == pngBytes.size)
+                return sawIhdr && dataLen == 0 && (pos.toLong() + chunkTotal == pngBytes.size.toLong())
             }
-            pos += chunkTotal
+            pos += chunkTotal.toInt()
             chunkIndex++
         }
         return sawIhdr && sawIend
@@ -1074,6 +1081,14 @@ object GroupIconCodec {
             ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
             ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
             (bytes[offset + 3].toInt() and 0xFF)
+
+    private fun isSingleGraphemeCluster(value: String): Boolean {
+        val iterator = runCatching { BreakIterator.getCharacterInstance(Locale.ROOT) }.getOrNull()
+            ?: return true
+        iterator.setText(value)
+        if (iterator.first() != 0) return false
+        return iterator.next() == value.length && iterator.next() == BreakIterator.DONE
+    }
 
     private fun extractCodePoints(value: String): IntArray {
         val count = value.codePointCount(0, value.length)

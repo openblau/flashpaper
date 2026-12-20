@@ -1,0 +1,121 @@
+{
+  "description": "Sender name normalization shared by FlashPreview (iOS PhoneGroups.swift) and FlashPreview.from (Android PhoneGroups.kt). Remove Unicode Cc and Cf scalars except ZWNJ (U+200C) and ZWJ (U+200D), trim whitespace, keep at most 109 UTF-8 bytes on a scalar boundary, trim again, then return an empty name for default labels in any letter case.",
+  "cases": [
+    {
+      "input": "Joe Blau",
+      "expected": "Joe Blau"
+    },
+    {
+      "input": "  Zo\u00eb  ",
+      "expected": "Zo\u00eb"
+    },
+    {
+      "input": "A\u202eB",
+      "expected": "AB"
+    },
+    {
+      "input": "A\u200fB",
+      "expected": "AB"
+    },
+    {
+      "input": "A\u200bB\u2060C\ufeffD",
+      "expected": "ABCD"
+    },
+    {
+      "input": "A\u2066B\u2069C",
+      "expected": "ABC"
+    },
+    {
+      "input": "Ada\u200d\u202e",
+      "expected": "Ada\u200d"
+    },
+    {
+      "input": "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 Cr\u200cew",
+      "expected": "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 Cr\u200cew"
+    },
+    {
+      "input": "A\u0007B\u0085C\u007fD",
+      "expected": "ABCD"
+    },
+    {
+      "input": "\u00a0Ann\u3000",
+      "expected": "Ann"
+    },
+    {
+      "input": "\tTab\n",
+      "expected": "Tab"
+    },
+    {
+      "input": "-",
+      "expected": ""
+    },
+    {
+      "input": "Flashpaper",
+      "expected": ""
+    },
+    {
+      "input": "flashpaper",
+      "expected": ""
+    },
+    {
+      "input": "FLASHPAPER USER",
+      "expected": ""
+    },
+    {
+      "input": "Flashpaper Member",
+      "expected": ""
+    },
+    {
+      "input": "iPhone",
+      "expected": ""
+    },
+    {
+      "input": "IPAD",
+      "expected": ""
+    },
+    {
+      "input": "android",
+      "expected": ""
+    },
+    {
+      "input": " iPhone\u200b ",
+      "expected": ""
+    },
+    {
+      "input": "iPhone 15",
+      "expected": "iPhone 15"
+    },
+    {
+      "input": "Flashpaper Fan",
+      "expected": "Flashpaper Fan"
+    },
+    {
+      "input": "",
+      "expected": ""
+    },
+    {
+      "input": null,
+      "expected": ""
+    },
+    {
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "expected": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "input": "\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e",
+      "expected": "\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e\ud83c\udf0e"
+    },
+    {
+      "input": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+      "expected": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"
+    },
+    {
+      "input": "Flashpaper                                                                                                    abc",
+      "expected": ""
+    },
+    {
+      "input": "Ann                                                                                                          Lee",
+      "expected": "Ann"
+    }
+  ]
+}

@@ -1,11 +1,25 @@
 package com.joeblau.flashpaper.core.design
 
-import androidx.compose.foundation.isSystemInDarkTheme
+import android.content.res.Configuration
+import android.view.View
+import android.view.ViewParent
+import android.view.Window
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import java.util.TreeMap
+import java.util.WeakHashMap
 
 /**
  * Exact 1:1 color palette mirroring Apple Flashpaper system colors & sensor tints.
@@ -77,15 +91,111 @@ private val FlashpaperLightScheme = lightColorScheme(
  * Mirrors Apple's per-screen theme override hierarchy (`AppDelegate.swift:54-60`):
  * - Global default: forced Dark across Camera, Editor, Playback, Menu, Saved Taps, Groups.
  * - `followSystemTheme = true`: Onboarding and Profile Setup dynamically follow device light/dark mode.
+ *
+ * Like Apple's `overrideUserInterfaceStyle`, the chosen style is what descendants see as the system
+ * style: [LocalConfiguration]'s night bits are overridden, so `isSystemInDarkTheme()` (which Material3
+ * reads, e.g. to pick a ModalBottomSheet window's status and navigation bar icons) reports the theme.
+ * Use [isDeviceInDarkTheme] for the real device setting.
  */
 @Composable
 fun FlashpaperTheme(
     followSystemTheme: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val useDark = if (followSystemTheme) isSystemInDarkTheme() else true
-    MaterialTheme(
-        colorScheme = if (useDark) FlashpaperDarkScheme else FlashpaperLightScheme,
-        content = content,
-    )
+    val deviceDark = isDeviceInDarkTheme()
+    val useDark = if (followSystemTheme) deviceDark else true
+    val configuration = LocalConfiguration.current
+    val themedConfiguration = remember(configuration, useDark) { configuration.withNightMode(useDark) }
+    SystemBarIconsMatchTheme(darkTheme = useDark)
+    CompositionLocalProvider(
+        LocalDeviceDarkTheme provides deviceDark,
+        LocalConfiguration provides themedConfiguration,
+    ) {
+        MaterialTheme(
+            colorScheme = if (useDark) FlashpaperDarkScheme else FlashpaperLightScheme,
+            content = content,
+        )
+    }
+}
+
+/** The device's own light/dark setting, ignoring any enclosing [FlashpaperTheme] override. */
+@Composable
+@ReadOnlyComposable
+fun isDeviceInDarkTheme(): Boolean = LocalDeviceDarkTheme.current ?: LocalConfiguration.current.isNightMode()
+
+private val LocalDeviceDarkTheme = compositionLocalOf<Boolean?> { null }
+
+private fun Configuration.isNightMode(): Boolean =
+    (uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+private fun Configuration.withNightMode(dark: Boolean): Configuration {
+    if (isNightMode() == dark) return this
+    val night = if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+    return Configuration(this).also {
+        it.uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or night
+    }
+}
+
+/**
+ * Keeps status and navigation bar icons legible against the active theme, like Apple's forced-dark
+ * windows showing light status bar content: light icons while dark, dark icons only on a light
+ * follow-system screen. It drives the window hosting the theme: the activity window, or the dialog
+ * or sheet window when the theme sits inside one.
+ *
+ * Several themes can be active on one window at once (nested screens, or two screens during a
+ * transition), and they need not leave in the order they entered. Each window therefore keeps every
+ * active request: the most recently composed theme wins, and when the last one leaves the window gets
+ * back the icons it had before any theme touched it.
+ */
+@Composable
+private fun SystemBarIconsMatchTheme(darkTheme: Boolean) {
+    val view = LocalView.current
+    val order = remember { nextSystemBarRequestOrder++ }
+    DisposableEffect(view, darkTheme) {
+        val window = view.hostWindow()
+        if (view.isInEditMode || window == null) return@DisposableEffect onDispose {}
+        val requests = systemBarRequests.getOrPut(window) { SystemBarIconRequests(window) }
+        requests.put(order, lightIcons = !darkTheme)
+        onDispose {
+            if (requests.remove(order)) systemBarRequests.remove(window)
+        }
+    }
+}
+
+private var nextSystemBarRequestOrder = 0L
+private val systemBarRequests = WeakHashMap<Window, SystemBarIconRequests>()
+
+private class SystemBarIconRequests(window: Window) {
+    private val controller = WindowCompat.getInsetsController(window, window.decorView)
+    private val originalStatus = controller.isAppearanceLightStatusBars
+    private val originalNavigation = controller.isAppearanceLightNavigationBars
+    private val lightIconsByOrder = TreeMap<Long, Boolean>()
+
+    fun put(order: Long, lightIcons: Boolean) {
+        lightIconsByOrder[order] = lightIcons
+        apply()
+    }
+
+    /** Returns `true` once no request is left and the original icons are back. */
+    fun remove(order: Long): Boolean {
+        lightIconsByOrder.remove(order)
+        apply()
+        return lightIconsByOrder.isEmpty()
+    }
+
+    private fun apply() {
+        val top = lightIconsByOrder.lastEntry()?.value
+        controller.isAppearanceLightStatusBars = top ?: originalStatus
+        controller.isAppearanceLightNavigationBars = top ?: originalNavigation
+    }
+}
+
+private fun View.hostWindow(): Window? {
+    var current: ViewParent? = parent
+    if (this is DialogWindowProvider) return window
+    while (current is View) {
+        if (current is DialogWindowProvider) return current.window
+        current = current.parent
+    }
+    return context.findActivity()?.window
 }

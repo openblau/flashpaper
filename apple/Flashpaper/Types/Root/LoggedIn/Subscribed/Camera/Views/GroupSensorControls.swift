@@ -47,7 +47,8 @@ final class GroupSensorControls {
     }()
 
     init(preferences: GroupCapturePreferences = GroupCapturePreferences(),
-         locationStatus: @escaping () -> CLAuthorizationStatus = { Current.locationManager.authorizationStatus }) {
+         locationStatus: @escaping () -> CLAuthorizationStatus = { Current.locationManager.authorizationStatus })
+    {
         self.preferences = preferences
         self.locationStatus = locationStatus
         Current.cameraGroupsByPage
@@ -57,6 +58,7 @@ final class GroupSensorControls {
         Current.currentLocationAuthorizationSubject
             .sink { [weak self] status in
                 guard let self else { return }
+                self.preferences.reconcileLocationAuthorization(status)
                 if status != .notDetermined, let pendingLocation {
                     self.pendingLocation = nil
                     if allowed(.location) { enable(.location, for: pendingLocation) }
@@ -81,7 +83,12 @@ final class GroupSensorControls {
     }
 
     func configure(groups: [CKRecord], account: String?) {
+        if let account, let profile = Current.cloudKitUserSubject.value,
+           profile.stableAccountIdentifier == account {
+            preferences.migrateAccount(account, from: profile.recordID.recordName, groups: groups)
+        }
         preferences.account = account
+        preferences.migrateLegacySharing()
         targets = groups.compactMap { group in
             guard let account else { return nil }
             return Target(id: group.recordID,
@@ -120,9 +127,10 @@ final class GroupSensorControls {
             return CaptureSensors()
         }
         if preferences[.weather, target.key] { refreshWeatherLocation() }
+        let current = Current.currentLocationSnapshotSubject.value
         return preferences.snapshot(for: target.key,
-                                    location: hasLocationAccess ? Current.currentLocationSubject.value : nil,
-                                    address: Current.currentAddressSubject.value,
+                                    location: hasLocationAccess ? current?.location : nil,
+                                    address: current?.address,
                                     activity: motion.current)
     }
 
@@ -131,9 +139,9 @@ final class GroupSensorControls {
     }
 
     func disabledReason(for setting: Setting) -> String? {
-        if setting == .motion && !MotionSensor.available { return "Unavailable on this device" }
+        if setting == .motion, !MotionSensor.available { return "Unavailable on this device" }
         guard preferences[sharing: setting] else { return "Turn on in Menu → Sensors" }
-        if setting == .weather && !hasLocationAccess { return "Requires location access in Menu → Sensors" }
+        if setting == .weather, !hasLocationAccess { return "Requires location access in Menu → Sensors" }
         return nil
     }
 
@@ -200,7 +208,7 @@ final class GroupSensorControls {
 
     private func refresh() {
         motion.monitor(active && UIApplication.shared.applicationState == .active && allowed(.motion) &&
-                       targets.contains { preferences[.motion, $0.key] })
+            targets.contains { preferences[.motion, $0.key] })
         changes.send()
     }
 }

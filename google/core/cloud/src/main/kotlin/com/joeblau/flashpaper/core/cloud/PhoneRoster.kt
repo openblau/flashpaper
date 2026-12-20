@@ -36,10 +36,44 @@ internal fun decodePhoneRoster(payload: ByteArray): PhoneRoster {
     return PhoneRoster(style == 1, people)
 }
 
-private fun ByteArray.asThumbnail(): String? {
-    if (isEmpty()) return null
+internal data class PeerProfile(val name: String?, val jpeg: ByteArray?, val sent: Long)
+
+internal fun decodePeerProfile(payload: ByteArray, sent: Long): PeerProfile? {
+    if (payload.isEmpty()) return null
+    val length = payload[0].toInt()
+    if (length !in 0..109 || payload.size !in 1 + length..1 + length + 32_768) return null
+    val name = runCatching { payload.decodeToString(1, 1 + length, throwOnInvalidSequence = true) }.getOrNull() ?: return null
+    val usable = FlashPreview.from(name, 1).sender.senderDisplayName()
+    val jpeg = payload.copyOfRange(1 + length, payload.size).takeIf { it.isNotEmpty() && it.validatedJPEG() != null }
+    return PeerProfile(usable, jpeg, sent)
+}
+
+internal fun encodePhoneRoster(snapshot: PhoneRoster): ByteArray? {
+    if (snapshot.people.size !in 1..1024) return null
+    val names = snapshot.people.map {
+        FlashPreview.from(it.displayName.senderDisplayName(), 1).sender.encodeToByteArray()
+    }
+    var remaining = PHONE_ROSTER_MAX_PAYLOAD_BYTES - 3 - names.sumOf { it.size + 3 }
+    if (remaining < 0) return null
+    val output = ByteBuffer.allocate(PHONE_ROSTER_MAX_PAYLOAD_BYTES)
+    output.put(if (snapshot.showMembers) 1 else 0).putShort(snapshot.people.size.toShort())
+    for ((person, name) in snapshot.people.zip(names)) {
+        output.put(name.size.toByte()).put(name)
+        val decoded = person.avatarUrl?.takeIf { it.startsWith("data:image/jpeg;base64,") }
+            ?.let { runCatching { Base64.getDecoder().decode(it.removePrefix("data:image/jpeg;base64,")) }.getOrNull() }
+        val photo = decoded?.takeIf { it.validatedJPEG() != null && it.size <= minOf(remaining, 32_768) } ?: byteArrayOf()
+        output.putShort(photo.size.toShort()).put(photo)
+        remaining -= photo.size
+    }
+    return ByteArray(output.position()).also { output.flip(); output.get(it) }
+}
+
+private fun ByteArray.validatedJPEG(): String? {
+    if (isEmpty() || size > 32_768) return null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(this, 0, size, bounds)
-    if (bounds.outMimeType != "image/jpeg" || bounds.outWidth !in 1..256 || bounds.outHeight !in 1..256) return null
+    if (bounds.outMimeType != "image/jpeg" || bounds.outWidth !in 1..512 || bounds.outHeight !in 1..512) return null
     return "data:image/jpeg;base64," + Base64.getEncoder().encodeToString(this)
 }
+
+private fun ByteArray.asThumbnail(): String? = validatedJPEG()

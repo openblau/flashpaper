@@ -151,7 +151,10 @@ interface MotionBackend {
     fun startMonitoring(
         onTransition: (activityType: Int, transitionType: Int) -> Unit,
         onDetected: (activities: List<Pair<Int, Int>>) -> Unit,
-    ): Boolean
+        onRegistrationResult: (Boolean) -> Unit,
+    )
+
+    fun resolveCurrentActivity() = Unit
 
     fun stopMonitoring()
 }
@@ -170,6 +173,7 @@ class PlayServicesMotionBackend(
 
     private var receiver: BroadcastReceiver? = null
     private var pendingIntent: PendingIntent? = null
+    private var registrationGeneration = 0L
 
     override fun isAvailable(): Boolean {
         val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -187,10 +191,17 @@ class PlayServicesMotionBackend(
     override fun startMonitoring(
         onTransition: (activityType: Int, transitionType: Int) -> Unit,
         onDetected: (activities: List<Pair<Int, Int>>) -> Unit,
-    ): Boolean {
-        if (!isAvailable() || !hasPermission()) return false
+        onRegistrationResult: (Boolean) -> Unit,
+    ) {
+        if (!isAvailable() || !hasPermission()) {
+            onRegistrationResult(false)
+            return
+        }
         synchronized(lock) {
-            if (receiver != null) return true
+            if (receiver != null) {
+                onRegistrationResult(true)
+                return
+            }
 
             val broadcastReceiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
@@ -225,8 +236,9 @@ class PlayServicesMotionBackend(
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag,
             )
+            val registrationId = ++registrationGeneration
 
-            return try {
+            try {
                 ContextCompat.registerReceiver(
                     appContext,
                     broadcastReceiver,
@@ -238,23 +250,57 @@ class PlayServicesMotionBackend(
 
                 val request = MotionSensor.buildActivityTransitionRequest()
                 client.requestActivityTransitionUpdates(request, pi)
-                true
+                    .addOnSuccessListener {
+                        completeRegistration(registrationId, broadcastReceiver, true, onRegistrationResult)
+                    }
+                    .addOnFailureListener {
+                        completeRegistration(registrationId, broadcastReceiver, false, onRegistrationResult)
+                    }
+                    .addOnCanceledListener {
+                        completeRegistration(registrationId, broadcastReceiver, false, onRegistrationResult)
+                    }
             } catch (_: SecurityException) {
                 cleanupLocked()
-                false
+                onRegistrationResult(false)
             } catch (_: IllegalArgumentException) {
                 cleanupLocked()
-                false
+                onRegistrationResult(false)
             }
         }
+    }
+
+    private fun completeRegistration(
+        registrationId: Long,
+        expectedReceiver: BroadcastReceiver,
+        started: Boolean,
+        onRegistrationResult: (Boolean) -> Unit,
+    ) {
+        val isCurrent = synchronized(lock) {
+            if (registrationId != registrationGeneration || receiver !== expectedReceiver) {
+                false
+            } else {
+                if (!started) cleanupLocked()
+                true
+            }
+        }
+        if (isCurrent) onRegistrationResult(started)
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun resolveCurrentActivity() {
+        if (!hasPermission()) return
+        val pi = synchronized(lock) { pendingIntent } ?: return
+        runCatching { client.requestActivityUpdates(CURRENT_ACTIVITY_RESOLUTION_INTERVAL_MS, pi) }
     }
 
     @SuppressLint("MissingPermission")
     override fun stopMonitoring() {
         synchronized(lock) {
+            registrationGeneration++
             val pi = pendingIntent
             if (pi != null) {
                 runCatching { client.removeActivityTransitionUpdates(pi) }
+                runCatching { client.removeActivityUpdates(pi) }
             }
             cleanupLocked()
         }
@@ -273,6 +319,7 @@ class PlayServicesMotionBackend(
 
     companion object {
         private const val TRANSITION_REQUEST_CODE = 4039
+        private const val CURRENT_ACTIVITY_RESOLUTION_INTERVAL_MS = 10_000L
     }
 }
 
@@ -295,6 +342,7 @@ class MotionSensor(
     private val estimate = MotionEstimate(monotonicClockMs)
     private val activeTransitionFlags = LinkedHashSet<CaptureActivity>()
     private var generation: UUID? = null
+    private var pendingGeneration: UUID? = null
 
     private val _isMonitoring = MutableStateFlow(false)
     val isMonitoring: StateFlow<Boolean> = _isMonitoring.asStateFlow()
@@ -341,25 +389,42 @@ class MotionSensor(
             return
         }
         synchronized(lock) {
-            if (generation != null) return
+            if (generation != null) {
+                backend.resolveCurrentActivity()
+                return
+            }
+            if (pendingGeneration != null) return
             val id = UUID.randomUUID()
-            generation = id
-            val started = backend.startMonitoring(
+            pendingGeneration = id
+            backend.startMonitoring(
                 onTransition = { activityType, transitionType ->
                     handleTransition(id, activityType, transitionType, monotonicClockMs())
                 },
                 onDetected = { activities ->
                     handleDetectedActivities(id, activities, monotonicClockMs())
                 },
+                onRegistrationResult = { started ->
+                    completeMonitoringRegistration(id, started)
+                },
             )
-            if (started) {
+        }
+    }
+
+    private fun completeMonitoringRegistration(id: UUID, started: Boolean) {
+        synchronized(lock) {
+            if (pendingGeneration != id) return
+            pendingGeneration = null
+            if (started && backend.isAvailable() && backend.hasPermission()) {
+                generation = id
                 _isMonitoring.value = true
+                backend.resolveCurrentActivity()
             } else {
                 generation = null
                 activeTransitionFlags.clear()
                 estimate.reset()
                 _isMonitoring.value = false
                 _currentActivity.value = null
+                backend.stopMonitoring()
             }
         }
     }
@@ -367,8 +432,9 @@ class MotionSensor(
     /** Immediately stops activity updates, invalidates in-flight callbacks, and clears estimates. */
     fun stop() {
         synchronized(lock) {
-            val wasMonitoring = generation != null
+            val wasMonitoring = generation != null || pendingGeneration != null
             generation = null
+            pendingGeneration = null
             activeTransitionFlags.clear()
             estimate.reset()
             _isMonitoring.value = false
@@ -447,6 +513,7 @@ class MotionSensor(
                 detectedActivityTypeToCaptureActivity(type)?.let { it to score }
             }
             if (recognized.isEmpty()) {
+                activeTransitionFlags.clear()
                 estimate.update(emptySet(), MotionConfidence.LOW, atMs)
                 _currentActivity.value = null
                 return
@@ -464,6 +531,8 @@ class MotionSensor(
                 }
                 .mapTo(LinkedHashSet()) { it.first }
 
+            activeTransitionFlags.clear()
+            activeTransitionFlags.addAll(candidateFlags)
             estimate.update(candidateFlags, confidence, atMs)
             _currentActivity.value = estimate.best(atMs)
         }

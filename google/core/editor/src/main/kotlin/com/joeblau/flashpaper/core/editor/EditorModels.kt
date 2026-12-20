@@ -36,16 +36,22 @@ data class SwatchColor(
 
 /**
  * Two rows of four ink colors in the same order as the iPhone drawing panel.
+ *
+ * iOS (`DrawingToolsView.swift`) draws with `.white, .systemRed, .systemOrange, .systemYellow,
+ * .black, .systemGreen, .systemBlue, .systemPurple`, resolved with the tool panel's trait
+ * collection. The app forces dark appearance on every view (`AppDelegate`), so the panel and the
+ * ink use the dark variants of the iOS 26+ system colors. Every pen stroke then applies
+ * [DrawingState.PEN_ALPHA] (`color.withAlphaComponent(0.8)`).
  */
 object EditorSwatchColors {
     const val WHITE: Long = 0xFFFFFFFFL
-    const val RED: Long = 0xFFFF3B30L
-    const val ORANGE: Long = 0xFFFF9500L
-    const val YELLOW: Long = 0xFFFFCC00L
-    const val GREEN: Long = 0xFF34C759L
+    const val RED: Long = 0xFFFF4245L
+    const val ORANGE: Long = 0xFFFF9230L
+    const val YELLOW: Long = 0xFFFFD600L
     const val BLACK: Long = 0xFF000000L
-    const val BLUE: Long = 0xFF007AFFL
-    const val PURPLE: Long = 0xFFAF52DEL
+    const val GREEN: Long = 0xFF30D158L
+    const val BLUE: Long = 0xFF0091FFL
+    const val PURPLE: Long = 0xFFDB34F2L
 
     val ALL: List<SwatchColor> = listOf(
         SwatchColor("White", WHITE),
@@ -60,7 +66,7 @@ object EditorSwatchColors {
 }
 
 /**
- * Resolution-independent canvas coordinate in [0f..1f] relative to the drawing viewport.
+ * Resolution-independent canvas coordinate relative to the drawing viewport, with 5% edge overscan.
  * Preserves stroke alignment across keyboard resizes, compact/expanded transitions,
  * and full-resolution photo/video watermark compositing.
  */
@@ -72,107 +78,73 @@ data class NormalizedPoint(
     val timestampMs: Long = 0L,
 )
 
-enum class InkBrushTool(
-    val label: String,
-    val defaultAlpha: Float,
-    val widthMultiplier: Float,
-) {
-    /** Exact Apple parity: PKInkingTool(.pen, color: color.withAlphaComponent(0.8), width: w). */
-    PEN(label = "Pen", defaultAlpha = 0.80f, widthMultiplier = 1.0f),
-    MARKER(label = "Marker", defaultAlpha = 0.92f, widthMultiplier = 1.35f),
-    HIGHLIGHTER(label = "Highlighter", defaultAlpha = 0.38f, widthMultiplier = 2.1f),
-    ERASER(label = "Eraser", defaultAlpha = 1.0f, widthMultiplier = 1.6f),
-}
-
+/**
+ * One pen stroke. iOS offers a single tool, `PKInkingTool(.pen, color: color.withAlphaComponent(0.8),
+ * width: w)`, so every stroke is a pen stroke: there is no eraser, marker or highlighter.
+ */
 @Immutable
 data class InkStroke(
     val points: List<NormalizedPoint>,
     val colorArgb: Long,
     val widthDp: Float,
-    val tool: InkBrushTool = InkBrushTool.PEN,
-    val alpha: Float = tool.defaultAlpha,
+    val alpha: Float = DrawingState.PEN_ALPHA,
 ) {
     val isValid: Boolean
-        get() = points.isNotEmpty() && widthDp > 0f && widthDp.isFinite()
+        get() = points.isNotEmpty() &&
+            widthDp > 0f && widthDp.isFinite() &&
+            alpha > 0f && alpha <= 1f && alpha.isFinite() &&
+            points.all { point ->
+                point.x.isFinite() && point.y.isFinite() &&
+                    point.x in MIN_NORMALIZED_COORDINATE..MAX_NORMALIZED_COORDINATE &&
+                    point.y in MIN_NORMALIZED_COORDINATE..MAX_NORMALIZED_COORDINATE &&
+                    point.pressure.isFinite() && point.pressure > 0f
+            }
+
+    companion object {
+        const val MIN_NORMALIZED_COORDINATE: Float = -0.05f
+        const val MAX_NORMALIZED_COORDINATE: Float = 1.05f
+    }
 }
 
 /**
- * Pure immutable drawing state with undo/redo stacks and persistent brush configuration
- * matching Apple's retained DrawingToolsView across mode switches and clears.
+ * Pure immutable drawing state with the persistent pen configuration, matching Apple's retained
+ * `DrawingToolsView` across mode switches and clears.
+ *
+ * Like iOS, the only way to remove ink is [clear] (the Clear text and drawing action), so every
+ * valid stroke is visible ink.
  */
 @Immutable
 data class DrawingState(
     val strokes: List<InkStroke> = emptyList(),
-    val redoStack: List<InkStroke> = emptyList(),
-    val selectedTool: InkBrushTool = InkBrushTool.PEN,
     val selectedColorArgb: Long = EditorSwatchColors.WHITE,
     val strokeWidthDp: Float = DEFAULT_STROKE_WIDTH_DP,
 ) {
+    /** True when there is no ink: renderers skip invalid strokes, and nothing can hide a valid one. */
     val isEmpty: Boolean
-        get() = strokes.isEmpty()
-
-    val canUndo: Boolean
-        get() = strokes.isNotEmpty()
-
-    val canRedo: Boolean
-        get() = redoStack.isNotEmpty()
+        get() = strokes.none { it.isValid }
 
     fun addStroke(stroke: InkStroke): DrawingState {
         if (!stroke.isValid) return this
-        return copy(
-            strokes = strokes + stroke,
-            redoStack = emptyList(),
-        )
+        return copy(strokes = strokes + stroke)
     }
 
-    fun undo(): DrawingState {
-        if (strokes.isEmpty()) return this
-        return copy(
-            strokes = strokes.dropLast(1),
-            redoStack = redoStack + strokes.last(),
-        )
-    }
+    /** Erases all ink while preserving the user's selected color and width. */
+    fun clear(): DrawingState = copy(strokes = emptyList())
 
-    fun redo(): DrawingState {
-        if (redoStack.isEmpty()) return this
-        return copy(
-            strokes = strokes + redoStack.last(),
-            redoStack = redoStack.dropLast(1),
-        )
-    }
+    fun selectColor(colorArgb: Long): DrawingState = copy(selectedColorArgb = colorArgb)
 
-    /** Clears ink & undo history while preserving the user's selected pen tool, color, and width. */
-    fun clear(): DrawingState = copy(
-        strokes = emptyList(),
-        redoStack = emptyList(),
-    )
-
-    fun selectTool(tool: InkBrushTool): DrawingState = copy(selectedTool = tool)
-
-    fun selectColor(colorArgb: Long): DrawingState {
-        val nextTool = if (selectedTool == InkBrushTool.ERASER) InkBrushTool.PEN else selectedTool
-        return copy(
-            selectedTool = nextTool,
-            selectedColorArgb = colorArgb,
-        )
-    }
-
-    fun selectWidth(widthDp: Float): DrawingState {
-        val safeWidth = if (widthDp.isFinite()) {
-            widthDp.coerceIn(MIN_STROKE_WIDTH_DP, MAX_STROKE_WIDTH_DP)
-        } else {
-            strokeWidthDp
-        }
-        return copy(strokeWidthDp = safeWidth)
-    }
+    /** Accepts only the five iOS pen widths; any other value leaves the width unchanged. */
+    fun selectWidth(widthDp: Float): DrawingState =
+        if (widthDp in STROKE_WIDTHS_DP) copy(strokeWidthDp = widthDp) else this
 
     companion object {
         /** Exact 5 widths from Apple DrawingToolsView.swift: [1, 6, 12, 18, 25] pt. */
         val STROKE_WIDTHS_DP: List<Float> = listOf(1f, 6f, 12f, 18f, 25f)
         const val DEFAULT_STROKE_WIDTH_INDEX: Int = 2
         const val DEFAULT_STROKE_WIDTH_DP: Float = 12f
-        const val MIN_STROKE_WIDTH_DP: Float = 1f
-        const val MAX_STROKE_WIDTH_DP: Float = 36f
+
+        /** Apple DrawingToolsView.pen: `color.withAlphaComponent(0.8)`. */
+        const val PEN_ALPHA: Float = 0.80f
 
         /** Exact Apple dot diameter formula: max(4, width) -> [4, 6, 12, 18, 25]. */
         fun dotDiameterDp(widthDp: Float): Float = maxOf(4f, widthDp)
@@ -323,6 +295,7 @@ data class CameraEditState(
     val musicSyncEnabled: Boolean = false,
     val lockedByGroupId: Map<String, RetainedEditsSnapshot> = emptyMap(),
     val displayedLockedGroupId: String? = null,
+    val captionResetRevision: Int = 0,
 ) {
     val isEditing: Boolean
         get() = activeTool != CameraEditorTool.NONE
@@ -372,6 +345,7 @@ data class CameraEditState(
             text = text.cleared(),
             lockedByGroupId = nextLocked,
             displayedLockedGroupId = null,
+            captionResetRevision = captionResetRevision + 1,
         )
     }
 
@@ -383,6 +357,7 @@ data class CameraEditState(
         musicSyncEnabled = false,
         lockedByGroupId = emptyMap(),
         displayedLockedGroupId = null,
+        captionResetRevision = captionResetRevision + 1,
     )
 
     /**
@@ -419,17 +394,14 @@ data class CameraEditState(
                 val saved = updatedLocked[groupId]
                 if (saved != null) {
                     // Restore strokes while keeping the user's current pen tool/color/width intact.
-                    currentDrawing = currentDrawing.copy(
-                        strokes = saved.drawing.strokes,
-                        redoStack = emptyList(),
-                    )
+                    currentDrawing = currentDrawing.copy(strokes = saved.drawing.strokes)
                     currentText = saved.text
                 }
             }
             val stillHasEdits = !currentDrawing.isEmpty || currentText.hasText
             if (stillHasEdits) {
                 updatedLocked[groupId] = RetainedEditsSnapshot(
-                    drawing = currentDrawing.copy(redoStack = emptyList()),
+                    drawing = currentDrawing,
                     text = currentText,
                 )
                 nextDisplayed = groupId
@@ -441,6 +413,7 @@ data class CameraEditState(
             text = currentText,
             lockedByGroupId = updatedLocked,
             displayedLockedGroupId = nextDisplayed,
+            captionResetRevision = if (currentText != text) captionResetRevision + 1 else captionResetRevision,
         )
         return CapturePreparationResult(
             updatedState = updatedState,
@@ -458,6 +431,7 @@ data class CameraEditState(
             drawing = drawing.clear(),
             text = text.cleared(),
             displayedLockedGroupId = null,
+            captionResetRevision = captionResetRevision + 1,
         )
     }
 
@@ -470,6 +444,7 @@ data class CameraEditState(
                 text = text.cleared(),
                 lockedByGroupId = nextLocked,
                 displayedLockedGroupId = null,
+                captionResetRevision = captionResetRevision + 1,
             )
         } else {
             copy(lockedByGroupId = nextLocked)
@@ -486,6 +461,7 @@ data class CameraEditState(
                 text = text.cleared(),
                 lockedByGroupId = filtered,
                 displayedLockedGroupId = null,
+                captionResetRevision = captionResetRevision + 1,
             )
         } else {
             copy(lockedByGroupId = filtered)
@@ -520,8 +496,8 @@ object CameraEditorPanelMetrics {
     /**
      * Exact port of CameraEditorBar.panelHeight(in:measuredKeyboard:).
      *
-     * 1. If a valid [measuredImeHeightDp] (> 0) is provided AND either [measuredImeWidthDp] is null
-     *    or matches [viewportWidthDp] within 1dp, returns [measuredImeHeightDp].
+     * 1. If a valid [measuredImeHeightDp] (> 0) is provided and its viewport measurements match
+     *    the current viewport within 1dp, returns [measuredImeHeightDp].
      * 2. Otherwise seeds portrait height: 347dp for width >= 414dp, else 328dp.
      * 3. Caps fallback height at 50% of [viewportHeightDp] (rounded to nearest integer dp).
      */
@@ -530,11 +506,14 @@ object CameraEditorPanelMetrics {
         viewportHeightDp: Float,
         measuredImeHeightDp: Float? = null,
         measuredImeWidthDp: Float? = null,
+        measuredImeViewportHeightDp: Float? = null,
     ): Float {
         if (measuredImeHeightDp != null && measuredImeHeightDp.isFinite() && measuredImeHeightDp > 0f) {
             val widthMatches = measuredImeWidthDp == null ||
                 (measuredImeWidthDp.isFinite() && abs(measuredImeWidthDp - viewportWidthDp) < 1f)
-            if (widthMatches) {
+            val heightMatches = measuredImeViewportHeightDp == null ||
+                (measuredImeViewportHeightDp.isFinite() && abs(measuredImeViewportHeightDp - viewportHeightDp) < 1f)
+            if (widthMatches && heightMatches) {
                 return measuredImeHeightDp
             }
         }
@@ -546,6 +525,16 @@ object CameraEditorPanelMetrics {
         val safeHeight = if (viewportHeightDp.isFinite()) viewportHeightDp.coerceAtLeast(0f) else 0f
         val maxHalfViewport = (safeHeight * 0.5f).roundToInt().toFloat()
         return minOf(portraitHeight, maxHalfViewport)
+    }
+
+    fun usableKeyboardWidthDp(
+        viewportWidthDp: Float,
+        imeLeftDp: Float,
+        imeRightDp: Float,
+    ): Float? {
+        if (!viewportWidthDp.isFinite() || !imeLeftDp.isFinite() || !imeRightDp.isFinite()) return null
+        return (viewportWidthDp - imeLeftDp.coerceAtLeast(0f) - imeRightDp.coerceAtLeast(0f))
+            .coerceAtLeast(0f)
     }
 
     /**
@@ -609,6 +598,40 @@ object CameraEditorToolOrdering {
         SensorSetting.WEATHER -> EditorColors.SENSOR_WEATHER_GREEN
         SensorSetting.LOCATION -> EditorColors.SENSOR_LOCATION_MINT
         SensorSetting.LOCK -> EditorColors.SENSOR_LOCK_PURPLE
+    }
+}
+
+const val MAX_EDITOR_BITMAP_DIMENSION_PX: Int = 4096
+const val MAX_EDITOR_BITMAP_PIXEL_COUNT: Long = 16_777_216L
+
+fun areEditorBitmapDimensionsValid(widthPx: Int, heightPx: Int): Boolean =
+    widthPx > 0 && heightPx > 0 &&
+        widthPx <= MAX_EDITOR_BITMAP_DIMENSION_PX && heightPx <= MAX_EDITOR_BITMAP_DIMENSION_PX &&
+        widthPx.toLong() * heightPx.toLong() <= MAX_EDITOR_BITMAP_PIXEL_COUNT
+
+object SongBadgeMetrics {
+    const val EDGE_INSET_DP: Float = 18f
+    const val HORIZONTAL_MARGIN_TOTAL_DP: Float = 136f
+    const val FONT_SIZE_SP: Float = 16f
+    const val MAX_LINES: Int = 2
+    const val SHADOW_RADIUS_DP: Float = 3f
+
+    fun maxTextWidthDp(viewportWidthDp: Float): Float =
+        if (viewportWidthDp.isFinite()) {
+            (viewportWidthDp - HORIZONTAL_MARGIN_TOTAL_DP).coerceAtLeast(1f)
+        } else {
+            1f
+        }
+
+    fun topYPx(
+        canvasHeightPx: Float,
+        labelHeightPx: Float,
+        edgeInsetPx: Float,
+        atBottom: Boolean,
+    ): Float = if (atBottom) {
+        (canvasHeightPx - edgeInsetPx - labelHeightPx).coerceAtLeast(0f)
+    } else {
+        edgeInsetPx.coerceIn(0f, (canvasHeightPx - labelHeightPx).coerceAtLeast(0f))
     }
 }
 

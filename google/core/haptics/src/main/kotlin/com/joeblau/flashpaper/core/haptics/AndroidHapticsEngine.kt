@@ -443,12 +443,13 @@ class AndroidHapticsEngine internal constructor(
         scope: CoroutineScope? = null,
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
         initiallyEnabled: Boolean = true,
+        initiallyForegroundActive: Boolean = false,
     ) : this(
         actuator = AndroidVibratorActuator(context.applicationContext ?: context),
         externalScope = scope,
         dispatcher = dispatcher,
         initiallyEnabled = initiallyEnabled,
-        initiallyForegroundActive = true,
+        initiallyForegroundActive = initiallyForegroundActive,
     )
 
     private val _enabled = MutableStateFlow(initiallyEnabled)
@@ -636,7 +637,8 @@ class AndroidHapticsEngine internal constructor(
         }
     }
 
-    private fun canPlayHaptics(): Boolean = _enabled.value && _isForegroundActive.value
+    // Internal so tests can observe the gate every cue passes through, whichever actuator is wired.
+    internal fun canPlayHaptics(): Boolean = _enabled.value && _isForegroundActive.value
 
     companion object {
         /**

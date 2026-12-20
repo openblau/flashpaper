@@ -62,8 +62,23 @@ sign_aab() {
   : "${PLAY_UPLOAD_ALIAS:?Set the upload key alias}"
   : "${PLAY_STORE_PASSWORD:?Set the keystore password}"
   : "${PLAY_KEY_PASSWORD:?Set the upload key password}"
+  : "${PLAY_UPLOAD_CERT_SHA256:?Set the expected Play upload certificate SHA-256}"
   if [[ "${PLAY_UPLOAD_KEYSTORE##*/}" == debug.keystore || "$PLAY_UPLOAD_ALIAS" == androiddebugkey ]]; then
     echo "A debug key cannot be used for Play uploads." >&2
+    exit 1
+  fi
+  local expected actual certificate
+  expected=$(printf '%s' "$PLAY_UPLOAD_CERT_SHA256" | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]')
+  if [[ ! $expected =~ ^[0-9A-F]{64}$ ]]; then
+    echo "PLAY_UPLOAD_CERT_SHA256 must be a SHA-256 certificate fingerprint." >&2
+    exit 1
+  fi
+  certificate=$(keytool -list -v -keystore "$PLAY_UPLOAD_KEYSTORE" -alias "$PLAY_UPLOAD_ALIAS" \
+    -storepass:env PLAY_STORE_PASSWORD)
+  actual=$(printf '%s\n' "$certificate" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1 \
+    | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]')
+  if [[ $actual != "$expected" ]]; then
+    echo "The supplied keystore is not the intended Play upload identity." >&2
     exit 1
   fi
   # Sign the tested bundle without rebuilding it or passing passwords as arguments.

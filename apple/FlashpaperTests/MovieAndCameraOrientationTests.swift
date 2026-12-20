@@ -261,6 +261,147 @@ struct MovieRecordingTests {
         }
         if case .success = result { Issue.record("An empty recording should fail") }
     }
+
+    @Test("Recording startup bounds preroll and pre-video audio even with repeated timestamps")
+    func boundedStartupBuffers() async throws {
+        let preroll = CapturePreroll(pressedAt: .zero)
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 180, 320, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                         cameraPixelAttributes, &storage) == kCVReturnSuccess)
+        let pixels = try #require(storage)
+        CVPixelBufferLockBaseAddress(pixels, [])
+        for plane in 0..<2 {
+            let count = CVPixelBufferGetBytesPerRowOfPlane(pixels, plane) * CVPixelBufferGetHeightOfPlane(pixels, plane)
+            memset(CVPixelBufferGetBaseAddressOfPlane(pixels, plane), plane == 0 ? 48 : 128, count)
+        }
+        CVPixelBufferUnlockBaseAddress(pixels, [])
+        let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                        presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        let frame = try CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                       formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                       sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+        #expect(frame.dataReadiness == .ready)
+        let normalizer = VideoFrameNormalizer(targetWidth: 180, targetHeight: 320)
+        #expect(normalizer.normalize(frame, copyPixels: true) != nil)
+        let pcm = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
+                                             channels: 1, interleaved: true))
+        let sound = try makeAudioSampleBuffer(samples: [Int16](repeating: 1, count: 1), format: pcm, timestamp: .zero)
+        for _ in 0..<80 { preroll.capture(frame, isVideo: true, rotation: 0) }
+        for _ in 0..<300 { preroll.capture(sound, isVideo: false, rotation: 0) }
+        #expect(preroll.bufferedCounts.video == 60)
+        #expect(preroll.bufferedCounts.total == 240)
+
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let recorder = try MovieRecording(url: url,
+                                          videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264,
+                                                          AVVideoWidthKey: 180, AVVideoHeightKey: 320],
+                                          audioSettings: deviceAudioSettings, metadata: [])
+        for _ in 0..<300 { try recorder.append(sound, isVideo: false) }
+        #expect(recorder.pendingAudioCount == 256)
+        await recorder.cancel().value
+    }
+
+    @Test("Writer cancellation drains active consumers before temporary capture cleanup")
+    func coordinatedWriterCancellation() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let recorder = try MovieRecording(url: url,
+                                          videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264,
+                                                          AVVideoWidthKey: 180, AVVideoHeightKey: 320],
+                                          audioSettings: nil, metadata: [])
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 180, 320, kCVPixelFormatType_32BGRA,
+                                         cameraPixelAttributes, &storage) == kCVReturnSuccess)
+        let pixels = try #require(storage)
+        for index in 0..<12 {
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: CMTime(value: Int64(index), timescale: 30),
+                                            decodeTimeStamp: .invalid)
+            let frame = try CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                           formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                           sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+            try recorder.append(frame, isVideo: true)
+        }
+        await recorder.cancel().value
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test("The writer cancels only after an in-flight append returns, and no append starts after cancel")
+    func writerCancelWaitsForInFlightAppend() async throws {
+        let receiver = GatedSampleReceiver()
+        let track = MovieTrack(receiver, capacity: 8)
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 32, 32, kCVPixelFormatType_32BGRA, nil, &storage) == kCVReturnSuccess)
+        let pixels = try #require(storage)
+        for index in 0..<3 {
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: CMTime(value: Int64(index), timescale: 30),
+                                            decodeTimeStamp: .invalid)
+            try track.append(CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                            formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                            sampleTiming: timing, makeDataReadyHandler: { _ in noErr }))
+        }
+        // The first append is suspended inside the receiver when cancellation starts.
+        var started = receiver.started.makeAsyncIterator()
+        _ = await started.next()
+        let cancelled = MovieRecording.cancelWriting(after: [track.cancel()]) {
+            receiver.record("cancelWriting")
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(receiver.events == ["append"])
+        receiver.release()
+        await cancelled.value
+        #expect(receiver.events == ["append", "appended", "finish", "cancelWriting"])
+    }
+}
+
+private nonisolated final class FakeZoomDevice: ZoomableCaptureDevice, @unchecked Sendable {
+    private let state: Mutex<(factor: CGFloat, profile: CameraZoomProfile)>
+
+    init(profile: CameraZoomProfile) {
+        state = Mutex((factor: profile.defaultZoomFactor, profile: profile))
+    }
+
+    var videoZoomFactor: CGFloat { state.withLock { $0.factor } }
+    var profile: CameraZoomProfile {
+        get { state.withLock { $0.profile } }
+        set { state.withLock { $0.profile = newValue } }
+    }
+    var zoomProfile: CameraZoomProfile { profile }
+
+    func setZoomFactor(_ factor: CGFloat, animated _: Bool) throws {
+        state.withLock { $0.factor = factor }
+    }
+}
+
+/// Records the order of appends relative to writer cancellation. The first
+/// append stays suspended until the test releases it.
+private nonisolated final class GatedSampleReceiver: MovieSampleReceiver, @unchecked Sendable {
+    private let log = Mutex<[String]>([])
+    private let gate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+    private let startedPair = AsyncStream<Void>.makeStream()
+    var started: AsyncStream<Void> { startedPair.stream }
+    var events: [String] { log.withLock { $0 } }
+
+    func record(_ event: String) { log.withLock { $0.append(event) } }
+
+    nonisolated(nonsending) func append(_: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>) async throws {
+        record("append")
+        await withCheckedContinuation { continuation in
+            gate.withLock { $0 = continuation }
+            startedPair.continuation.yield()
+        }
+        record("appended")
+    }
+
+    func finish() { record("finish") }
+
+    func release() {
+        gate.withLock { $0?.resume(); $0 = nil }
+    }
 }
 
 
@@ -361,6 +502,32 @@ struct CameraOrientationAndZoomTests {
         }
     }
     #endif
+
+    @MainActor @Test("Photo capture requires an enabled, active camera connection")
+    func photoConnectionReadiness() {
+        let controller = CameraSessionController()
+        #expect(!controller.hasActivePhotoConnection)
+        #expect(CameraSessionController.isPhotoConnectionReady(interrupted: false, enabled: true, active: true))
+        // A configured connection that is disabled, inactive or interrupted, or none at all.
+        #expect(!CameraSessionController.isPhotoConnectionReady(interrupted: false, enabled: false, active: true))
+        #expect(!CameraSessionController.isPhotoConnectionReady(interrupted: false, enabled: true, active: false))
+        #expect(!CameraSessionController.isPhotoConnectionReady(interrupted: true, enabled: true, active: true))
+        #expect(!CameraSessionController.isPhotoConnectionReady(interrupted: false, enabled: nil, active: nil))
+    }
+
+    // The simulator has no camera, so the photo output never has a ready
+    // connection. Starting a capture anyway raises inside AVFoundation.
+    @MainActor @Test("The camera does not start a photo capture without a ready connection")
+    func capturePhotoSkipsUnreadyConnection() {
+        let previous = Current.mediaActionSubject.value
+        let camera = CameraViewController()
+        camera.loadViewIfNeeded()
+        defer { Current.mediaActionSubject.send(previous) }
+        #expect(!CameraSessionController().hasActivePhotoConnection)
+        Current.mediaActionSubject.send(.capturePhoto)
+        #expect(camera.photoCaptures.isEmpty)
+        Current.mediaActionSubject.send(.none)
+    }
 
     @Test("CameraOrientationPolicy normalizes angles, portrait settings, and dynamic aspect ratios")
     func orientationPolicyCalculations() {
@@ -748,6 +915,42 @@ struct CameraOrientationAndZoomTests {
         #expect(CameraAudio.hasIsolatedMonitoringOutput(for: [.usbAudio]))
     }
 
+    @Test("Volume analysis reads fragmented PCM and only the declared sample byte range")
+    func fragmentedAudioMeasurement() throws {
+        var storage: CMBlockBuffer?
+        try #require(CMBlockBufferCreateEmpty(allocator: kCFAllocatorDefault, capacity: 0,
+                                              flags: 0, blockBufferOut: &storage) == kCMBlockBufferNoErr)
+        let block = try #require(storage)
+        for _ in 0..<3 {
+            try #require(CMBlockBufferAppendMemoryBlock(
+                block, memoryBlock: nil, length: 8, blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil, offsetToData: 0, dataLength: 8, flags: 0
+            ) == kCMBlockBufferNoErr)
+        }
+        let values: [Float] = [1, -1, 0.5, -0.5, 100, 100]
+        try values.withUnsafeBytes { bytes in
+            let base = try #require(bytes.baseAddress)
+            try #require(CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block,
+                                                       offsetIntoDestination: 0,
+                                                       dataLength: bytes.count) == kCMBlockBufferNoErr)
+        }
+        #expect(!CMBlockBufferIsRangeContiguous(block, atOffset: 0, length: 24))
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
+                                                channels: 1, interleaved: false))
+        let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 16_000),
+                                        presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        let sample = try CMSampleBuffer(dataBuffer: block, dataReady: true,
+                                        formatDescription: format.formatDescription,
+                                        numSamples: 4, sampleTimings: [timing], sampleSizes: [4],
+                                        makeDataReadyHandler: { _ in noErr })
+        var measurement = MusicMixDucking.RMSMeasurement(sampleRate: 40)
+        measurement.consume(sample)
+        let completed = measurement.finish()
+        let rms = try #require(completed)
+        #expect(rms.count == 2)
+        #expect(abs(rms[0] - 1) < 0.001 && abs(rms[1] - 0.5) < 0.001)
+    }
+
     @Test("MusicMixDucking keeps background music clear when quiet and smoothly ducks it under speech")
     func musicMixDuckingEnvelope() {
         // 10 quiet windows (0.5s), 10 speech windows (0.5s), 16 quiet windows (0.8s).
@@ -809,6 +1012,19 @@ struct CameraOrientationAndZoomTests {
         }
     }
 
+    @Test("An empty imported soundtrack is rejected before creating cues")
+    @MainActor
+    func rejectEmptySoundtrack() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
+                                                channels: 1, interleaved: true))
+        _ = try AVAudioFile(forWriting: url, settings: format.settings)
+        await #expect(throws: OutgoingMovie.ValidationError.missingAudio) {
+            _ = try await SoundtrackSelection(pickerCopy: url)
+        }
+    }
+
     @Test("A movie without recorded sound cannot silently proceed to upload")
     func rejectMissingSound() async throws {
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
@@ -867,6 +1083,43 @@ struct CameraOrientationAndZoomTests {
         #expect(singleWide.defaultZoomFactor == 1.0)
         #expect(singleWide.maxZoomFactor == 10.0)
         #expect(singleWide.opticalPresetFactors == [1.0, 2.0])
+
+        let changedFormat = CameraZoomProfile.make(
+            minAvailableZoomFactor: 1.0, maxAvailableZoomFactor: 120.0, formatMaxZoomFactor: 6.0,
+            displayMultiplier: 0.5, switchOverFactors: [2.0, 10.0], hasUltraWideConstituent: true
+        )
+        #expect(changedFormat.maxZoomFactor == 6.0)
+        #expect(changedFormat.clamp(10.0) == 6.0)
+    }
+
+    @MainActor @Test("Each zoom gesture uses limits from the device's current lens and format")
+    func zoomDrainUsesFreshDeviceLimits() async throws {
+        func profile(max: CGFloat) -> CameraZoomProfile {
+            CameraZoomProfile(minZoomFactor: 1, maxZoomFactor: max, defaultZoomFactor: 1,
+                              displayMultiplier: 1, opticalPresetFactors: [1], switchOverFactors: [])
+        }
+        let device = FakeZoomDevice(profile: profile(max: 6))
+        let controller = CameraSessionController()
+        controller.zoomDeviceOverride = device
+        func drag(_ deltaY: CGFloat, until settled: @escaping (CGFloat) -> Bool) async throws {
+            controller.handleZoomCommand(.verticalDrag(deltaY: deltaY))
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !settled(device.videoZoomFactor), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        try await drag(-10_000) { $0 >= 6 }
+        #expect(device.videoZoomFactor == 6)
+
+        // A new format raises the ceiling between gestures.
+        device.profile = profile(max: 10)
+        try await drag(-10_000) { $0 > 6 }
+        #expect(device.videoZoomFactor == 10)
+
+        // A lens with a lower ceiling clamps the very next gesture.
+        device.profile = profile(max: 3)
+        try await drag(-1) { $0 < 10 }
+        #expect(device.videoZoomFactor == 3)
     }
 
     @Test("Logarithmic zoom tracks finger 1:1 continuously across all lens switchovers with zero jumps or dead zones")
@@ -968,6 +1221,22 @@ struct CameraOrientationAndZoomTests {
         // Short clips repeat enough times inside a single in-memory composition to avoid per-loop teardown pauses.
         #expect(MovieTimelineAlignment.seamlessRepeatCount(for: CMTime(seconds: 3.0, preferredTimescale: 600)) == 20)
         #expect(MovieTimelineAlignment.seamlessRepeatCount(for: CMTime(seconds: 10.0, preferredTimescale: 600)) == 6)
+    }
+
+    @Test("Movie export rejects invalid or nonoverlapping audio and video ranges")
+    func timelineAlignmentRequiresOverlap() {
+        let video = CMTimeRange(start: .zero, duration: CMTime(seconds: 1, preferredTimescale: 600))
+        let laterAudio = CMTimeRange(start: CMTime(seconds: 2, preferredTimescale: 600),
+                                     duration: CMTime(seconds: 1, preferredTimescale: 600))
+        #expect(!MovieTimelineAlignment.alignedTimeRange(videoRange: video, audioRange: laterAudio,
+                                                         containerDuration: laterAudio.end).isValid)
+        let touchingAudio = CMTimeRange(start: video.end, duration: video.duration)
+        #expect(!MovieTimelineAlignment.alignedTimeRange(videoRange: video, audioRange: touchingAudio,
+                                                         containerDuration: touchingAudio.end).isValid)
+        #expect(!MovieTimelineAlignment.alignedTimeRange(videoRange: video, audioRange: .invalid,
+                                                         containerDuration: video.end).isValid)
+        #expect(MovieTimelineAlignment.alignedTimeRange(videoRange: video, audioRange: nil,
+                                                        containerDuration: video.end).isValid)
     }
 
     @Test("Music Sync recording discards pre-music hold preroll and tracks camera-flip segments for song alignment")
@@ -1125,6 +1394,20 @@ struct CameraOrientationAndZoomTests {
         // Video and audio tracks in the seamless loop composition are locked to the exact same duration!
         #expect(abs(compVideoRange.duration.seconds - compAudioRange.duration.seconds) < 0.01)
         #expect(abs(compVideoRange.duration.seconds - seamless.singleLoopRange.duration.seconds * Double(seamless.repeatCount)) < 0.02)
+    }
+
+    @Test("PlayerLooper uses the original asset when seamless composition fails")
+    func loopCompositionFailureFallsBackToOriginalAsset() async throws {
+        enum FixtureError: Error { case compositionFailed }
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeSyntheticPortraitMovie(to: url, metadata: [])
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let prepared = try #require(try await PlayerLooper.preparePlayback(from: asset) { _ in
+            throw FixtureError.compositionFailed
+        })
+        #expect(prepared.asset === asset)
+        #expect(prepared.loopRange.isValid)
     }
 }
 

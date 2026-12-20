@@ -5,8 +5,10 @@ import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
 
 class PeerPushTest {
     private fun makePair(start: Int): AgreementKeyPair {
@@ -141,6 +143,7 @@ class PeerPushTest {
         assertTrue(roster.showMembers)
         assertEquals(listOf("Joe", "Jon C.", "Prasanth", "Ellins"), roster.people.map { it.displayName })
         assertEquals("Joe", roster.people.single { it.isOwner }.displayName)
+        assertArrayEquals(joeBody, encodePhoneRoster(roster))
         val groupModel = FlashGroup(joined.cameraId, "Content", "owner", false, phoneRoster = roster)
         assertTrue(MessageRoutingHelper.recipientUids(groupModel, "viewer").isEmpty())
         assertTrue(runCatching { decodePhoneRoster(joeBody.copyOf(joeBody.size - 1)) }.isFailure)
@@ -196,13 +199,16 @@ class PeerPushTest {
 
         val member = PhoneMembership(decoded.group, "Media", "peer", true, now, State.MEMBER)
         val other = member.copy(peer = "other", generation = now - 1)
+        // #94 (C0342): a member whose generation is ahead of the sender's clock is still forwarded.
+        // #85 (C0134): only a generation beyond the accepted one-day skew window is excluded.
         val rows = listOf(
             member, other,
             other.copy(peer = "new", generation = now + 1),
+            other.copy(peer = "late", generation = now + PeerDriveMedia.DAY_MS + 1),
             other.copy(group = java.util.UUID.randomUUID().toString()),
             other.copy(state = State.INVITED),
         )
-        assertEquals(listOf(other), decoded.forwardingTargets(member, rows))
+        assertEquals(listOf(other, other.copy(peer = "new", generation = now + 1)), decoded.forwardingTargets(member, rows))
         assertTrue(decoded.forwardingTargets(member.copy(owned = false), rows).isEmpty())
         assertTrue(decoded.matches(member, true))
         assertFalse(decoded.matches(member, false))
@@ -210,6 +216,35 @@ class PeerPushTest {
         assertFalse(decoded.matches(member.copy(state = State.CLOSED), true))
         assertTrue(runCatching { PeerDriveMedia.decode(wire.dropLast(1).toByteArray(), now) }.isFailure)
         assertTrue(runCatching { PeerDriveMedia.decode(wire, now + PeerDriveMedia.DAY_MS + 1) }.isFailure)
+    }
+
+    @Test fun handoffAcknowledgesBeforeRevocationAndStopsAfterFailure() = runBlocking {
+        val events = mutableListOf<String>()
+        runPeerHandoff(
+            registerRoute = { events += "register" },
+            sendAcknowledgement = { events += "acknowledge" },
+            revokeOldRoute = { events += "revoke" },
+        )
+        assertEquals(listOf("register", "acknowledge", "revoke"), events)
+
+        for (failedStep in 1..2) {
+            events.clear()
+            val result = runCatching {
+                runPeerHandoff(
+                    registerRoute = {
+                        events += "register"
+                        if (failedStep == 1) throw java.io.IOException("synthetic registration failure")
+                    },
+                    sendAcknowledgement = {
+                        events += "acknowledge"
+                        if (failedStep == 2) throw java.io.IOException("synthetic acknowledgement failure")
+                    },
+                    revokeOldRoute = { events += "revoke" },
+                )
+            }
+            assertTrue(result.isFailure)
+            assertEquals(if (failedStep == 1) listOf("register") else listOf("register", "acknowledge"), events)
+        }
     }
 
     @Test fun compatibleWithAppleAndIndependentCryptoFixture() {
@@ -230,5 +265,28 @@ class PeerPushTest {
         assertTrue(runCatching { PeerChannel(makePair(64), a.publicKey).open(fixture, 1700000000) }.isFailure)
         assertTrue(runCatching { PeerChannel(a, a.publicKey) }.isFailure)
         assertTrue(runCatching { PeerChannel(a, ByteArray(32)) }.isFailure)
+    }
+
+    @Test fun migrationMergesByGenerationAndToleratesFutureMembershipFields() {
+        val now = 1_700_000_000_000L
+        val member = PhoneMembership(
+            java.util.UUID.randomUUID().toString(), "Crew", b.publicKey.web64(), true, now, State.MEMBER,
+        )
+        val invited = member.copy(generation = now + 10_000L, state = State.INVITED)
+        // Generation-first, the same rule as iOS (#85 C0131): a newer re-invitation supersedes a stale member.
+        assertEquals(invited, mergeMigratedMembership(member, invited))
+        assertEquals(invited, mergeMigratedMembership(invited, member))
+        assertEquals(member, mergeMigratedMembership(member, member.copy(state = State.INVITED)))
+        assertEquals(
+            member.copy(state = State.CLOSED, generation = invited.generation),
+            mergeMigratedMembership(member, invited.copy(state = State.CLOSED)),
+        )
+        val deduplicated = deduplicatePeerDeliveryTargets(listOf(a to member, b to member, a to member.copy(peer = "other")))
+        assertEquals(2, deduplicated.size)
+        assertEquals(a, deduplicated.first().first)
+
+        val encoded = phoneMembershipJson.encodeToString(listOf(member))
+        val withFutureFields = encoded.substringBeforeLast("}") + ",\"futureField\":{\"enabled\":true}}]"
+        assertEquals(listOf(member), phoneMembershipJson.decodeFromString<List<PhoneMembership>>(withFutureFields))
     }
 }

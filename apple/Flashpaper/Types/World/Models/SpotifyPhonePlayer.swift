@@ -1,12 +1,33 @@
 // SpotifyPhonePlayer.swift
 // Copyright (c) 2026 Flashpaper, LLC
 
-import SpotifyiOS
+@preconcurrency import SpotifyiOS
 import UIKit
+
+nonisolated enum SpotifyMainActor {
+    static func deliver(_ update: @escaping @Sendable @MainActor () -> Void) {
+        Task { @MainActor in update() }
+    }
+}
+
+nonisolated struct SpotifyPlaybackRequest {
+    private(set) var current = UUID()
+
+    mutating func begin() -> UUID {
+        current = UUID()
+        return current
+    }
+
+    mutating func invalidate() {
+        current = UUID()
+    }
+
+    func isCurrent(_ id: UUID) -> Bool { id == current }
+}
 
 /// The Spotify app handles consent for the account the listener is using.
 /// Only an explicit Play tap supplies a track. Ordinary sign-in is silent.
-final class SpotifyPhoneLogin: NSObject, @preconcurrency SPTSessionManagerDelegate {
+final class SpotifyPhoneLogin: NSObject, SPTSessionManagerDelegate {
     struct Credentials {
         let refresh: String
         let access: String
@@ -23,14 +44,18 @@ final class SpotifyPhoneLogin: NSObject, @preconcurrency SPTSessionManagerDelega
         configuration.playURI = track?.uri
         let manager = SPTSessionManager(configuration: configuration, delegate: self)
         self.manager = manager
-        return try await withCheckedThrowingContinuation { continuation in
-            pending = continuation
-            timeout = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(120)) } catch { return }
-                self?.cancel()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pending = continuation
+                timeout = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                    self?.cancel()
+                }
+                manager.initiateSession(with: [.appRemoteControl, .userReadPlaybackState, .userModifyPlaybackState],
+                                        options: .clientOnly, campaign: nil)
             }
-            manager.initiateSession(with: [.appRemoteControl, .userReadPlaybackState, .userModifyPlaybackState],
-                                    options: .clientOnly, campaign: nil)
+        } onCancel: {
+            SpotifyMainActor.deliver { [weak self] in self?.cancel() }
         }
     }
 
@@ -58,19 +83,23 @@ final class SpotifyPhoneLogin: NSObject, @preconcurrency SPTSessionManagerDelega
         continuation?.resume(with: result)
     }
 
-    func sessionManager(manager: SPTSessionManager, didInitiate session: SPTSession) {
-        guard manager === self.manager else { return }
-        finish(.success(Credentials(refresh: session.refreshToken, access: session.accessToken, expiration: session.expirationDate)))
+    nonisolated func sessionManager(manager: SPTSessionManager, didInitiate session: SPTSession) {
+        SpotifyMainActor.deliver { [weak self] in
+            guard let self, manager === self.manager else { return }
+            finish(.success(Credentials(refresh: session.refreshToken, access: session.accessToken, expiration: session.expirationDate)))
+        }
     }
 
-    func sessionManager(manager: SPTSessionManager, didFailWith error: Error) {
-        guard manager === self.manager else { return }
-        finish(.failure(error))
+    nonisolated func sessionManager(manager: SPTSessionManager, didFailWith error: Error) {
+        SpotifyMainActor.deliver { [weak self] in
+            guard let self, manager === self.manager else { return }
+            finish(.failure(error))
+        }
     }
 }
 
 /// The music panel can hand off a playing preview when the keyboard closes.
-final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, @preconcurrency SPTAppRemotePlayerStateDelegate {
+final class SpotifyPhonePlayer: NSObject, SPTAppRemoteDelegate, SPTAppRemotePlayerStateDelegate {
     enum Event {
         case state(SpotifyPlayback?, canSeek: Bool)
         case artwork(SpotifyTrackID, UIImage)
@@ -87,11 +116,15 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
     private var pendingSeek: (id: SpotifyTrackID, position: Int)?
     private var queuedStart: SpotifyClient.Command?
 
-    init(clientID: String, token: String) {
+    convenience init(clientID: String, token: String) {
         let config = SPTConfiguration(clientID: clientID, redirectURL: URL(string: SpotifyAuthorization.redirect)!)
-        remote = SPTAppRemote(configuration: config, logLevel: .none)
-        super.init()
+        self.init(remote: SPTAppRemote(configuration: config, logLevel: .none))
         remote.connectionParameters.accessToken = token
+    }
+
+    init(remote: SPTAppRemote) {
+        self.remote = remote
+        super.init()
     }
 
     func start(_ listener: @escaping (Event) -> Void) {
@@ -108,6 +141,8 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
         timeout?.cancel()
         timeout = nil
         listener = nil
+        queuedStart = nil
+        pendingSeek = nil
         remote.delegate = nil
         remote.disconnect()
     }
@@ -128,7 +163,9 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             stop()
         }
-        player.pause { [weak self] _, _ in self?.stop() }
+        player.pause { [weak self] _, _ in
+            SpotifyMainActor.deliver { [weak self] in self?.stop() }
+        }
     }
 
     private func fail() {
@@ -137,15 +174,25 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
         listener?(.unavailable)
     }
 
-    func appRemoteDidEstablishConnection(_ appRemote: SPTAppRemote) {
+    nonisolated func appRemoteDidEstablishConnection(_ appRemote: SPTAppRemote) {
+        SpotifyMainActor.deliver { [weak self] in self?.didEstablishConnection() }
+    }
+
+    private func didEstablishConnection() {
+        // The hop to the main actor can land after stop().
+        guard listener != nil else { return }
         guard let player = remote.playerAPI else { fail(); return }
         player.delegate = self
         player.subscribe { [weak self] _, error in
-            if error != nil { self?.fail() }
+            SpotifyMainActor.deliver { [weak self] in
+                if error != nil { self?.fail() }
+            }
         }
         player.getPlayerState { [weak self] result, _ in
-            guard let self, self.timeout != nil, let state = result as? SPTAppRemotePlayerState else { return }
-            self.playerStateDidChange(state)
+            SpotifyMainActor.deliver { [weak self] in
+                guard let self, self.timeout != nil, let state = result as? SPTAppRemotePlayerState else { return }
+                self.processPlayerState(state)
+            }
         }
         if let queuedStart {
             self.queuedStart = nil
@@ -153,18 +200,29 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
         }
     }
 
-    func appRemote(_ appRemote: SPTAppRemote, didFailConnectionAttemptWithError error: Error?) { fail() }
-    func appRemote(_ appRemote: SPTAppRemote, didDisconnectWithError error: Error?) { fail() }
+    nonisolated func appRemote(_ appRemote: SPTAppRemote, didFailConnectionAttemptWithError error: Error?) {
+        SpotifyMainActor.deliver { [weak self] in self?.fail() }
+    }
+
+    nonisolated func appRemote(_ appRemote: SPTAppRemote, didDisconnectWithError error: Error?) {
+        SpotifyMainActor.deliver { [weak self] in self?.fail() }
+    }
 
     func refreshState() {
         remote.playerAPI?.getPlayerState { [weak self] result, error in
-            guard let self, listener != nil else { return }
-            guard error == nil, let state = result as? SPTAppRemotePlayerState else { fail(); return }
-            playerStateDidChange(state)
+            SpotifyMainActor.deliver { [weak self] in
+                guard let self, listener != nil else { return }
+                guard error == nil, let state = result as? SPTAppRemotePlayerState else { fail(); return }
+                processPlayerState(state)
+            }
         }
     }
 
-    func playerStateDidChange(_ state: SPTAppRemotePlayerState) {
+    nonisolated func playerStateDidChange(_ state: SPTAppRemotePlayerState) {
+        SpotifyMainActor.deliver { [weak self] in self?.processPlayerState(state) }
+    }
+
+    private func processPlayerState(_ state: SPTAppRemotePlayerState) {
         guard let listener else { return }
         timeout?.cancel()
         timeout = nil
@@ -192,8 +250,10 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
         guard id != currentID else { return }
         currentID = id
         remote.imageAPI?.fetchImage(forItem: track, with: CGSize(width: 320, height: 320)) { [weak self] image, _ in
-            guard let self, self.currentID == id, let image = image as? UIImage else { return }
-            self.listener?(.artwork(id, image))
+            SpotifyMainActor.deliver { [weak self] in
+                guard let self, self.currentID == id, let image = image as? UIImage else { return }
+                self.listener?(.artwork(id, image))
+            }
         }
     }
 
@@ -205,9 +265,11 @@ final class SpotifyPhonePlayer: NSObject, @preconcurrency SPTAppRemoteDelegate, 
         guard let player = remote.playerAPI else { fail(); return }
         pendingSeek = nil
         let completion: SPTAppRemoteCallback = { [weak self] _, error in
-            if error != nil {
-                self?.pendingSeek = nil
-                self?.listener?(.restricted)
+            SpotifyMainActor.deliver { [weak self] in
+                if error != nil {
+                    self?.pendingSeek = nil
+                    self?.listener?(.restricted)
+                }
             }
         }
         switch command {

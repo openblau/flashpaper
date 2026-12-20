@@ -22,6 +22,7 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.util.EnumMap
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -261,6 +262,35 @@ object FlashpaperNfcProtocol {
     }
 }
 
+internal class FlashpaperNfcReadSession {
+    private var aidSelected = false
+    private var selectedPayload: NfcInvitePayload? = null
+
+    @Synchronized
+    fun process(commandApdu: ByteArray?, activePayload: NfcInvitePayload?): ApduProcessResult {
+        val isSelect = commandApdu?.getOrNull(1) == FlashpaperNfcProtocol.INS_SELECT
+        if (!isSelect && aidSelected && activePayload == null) {
+            reset()
+            return ApduProcessResult(FlashpaperNfcProtocol.SW_CONDITIONS_NOT_SATISFIED.copyOf(), isAidSelected = false)
+        }
+        val result = FlashpaperNfcProtocol.processApdu(
+            commandApdu = commandApdu,
+            currentlySelected = aidSelected,
+            activePayload = if (isSelect) activePayload else selectedPayload,
+        )
+        aidSelected = result.isAidSelected
+        if (isSelect) selectedPayload = activePayload.takeIf { result.isAidSelected }
+        if (!aidSelected) selectedPayload = null
+        return result
+    }
+
+    @Synchronized
+    fun reset() {
+        aidSelected = false
+        selectedPayload = null
+    }
+}
+
 /**
  * Process-scoped thread-safe holder bridging [ProximityPairingCoordinator] (when sharing a group)
  * with Android's system-instantiated [FlashpaperNfcHceService].
@@ -308,16 +338,10 @@ object FlashpaperNfcHceRegistry {
  * Enables physical phone-to-phone Tap-to-Pair group invites on non-UWB Android devices.
  */
 class FlashpaperNfcHceService : HostApduService() {
-    @Volatile
-    private var aidSelected: Boolean = false
+    private val readSession = FlashpaperNfcReadSession()
 
     override fun processCommandApdu(commandApdu: ByteArray?, extras: Bundle?): ByteArray {
-        val result = FlashpaperNfcProtocol.processApdu(
-            commandApdu = commandApdu,
-            currentlySelected = aidSelected,
-            activePayload = FlashpaperNfcHceRegistry.currentOffer(),
-        )
-        aidSelected = result.isAidSelected
+        val result = readSession.process(commandApdu, FlashpaperNfcHceRegistry.currentOffer())
         if (result.completedFullRead) {
             FlashpaperNfcHceRegistry.notifyInviteServed()
         }
@@ -325,7 +349,7 @@ class FlashpaperNfcHceService : HostApduService() {
     }
 
     override fun onDeactivated(reason: Int) {
-        aidSelected = false
+        readSession.reset()
     }
 }
 
@@ -398,7 +422,8 @@ object PairingQrCodec {
     const val MIN_QR_SIZE_PX: Int = 64
     const val MAX_QR_SIZE_PX: Int = 2048
 
-    private val TOKEN_REGEX = Regex("^[A-Za-z0-9._~-]{1,256}$")
+    private val TOKEN_REGEX = Regex("^[A-Za-z0-9_-]{6,128}$")
+    private val ACCEPTED_INVITE_HOSTS = Constants.ACCEPTED_INVITE_HOSTS.mapTo(HashSet()) { it.lowercase(Locale.US) }
 
     /**
      * Strictly validates that [rawUrl] is an HTTPS Flashpaper invite link
@@ -422,19 +447,16 @@ object PairingQrCodec {
         }
 
         if (!uri.scheme.equals("https", ignoreCase = true)) return null
-        if (uri.rawUserInfo != null) return null
-        if (uri.port != -1 && uri.port != 443) return null
+        if (uri.port != -1 || !uri.userInfo.isNullOrEmpty()) return null
 
-        val host = uri.host ?: return null
-        if (!host.equals(Constants.INVITE_HOST, ignoreCase = true)) return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
+        if (host !in ACCEPTED_INVITE_HOSTS) return null
 
         val rawPath = uri.rawPath ?: return null
         if (!rawPath.startsWith(Constants.INVITE_PATH_PREFIX)) return null
 
-        val token = rawPath.removePrefix(Constants.INVITE_PATH_PREFIX).removeSuffix("/")
-        if (token.isEmpty() || token == "." || token == ".." || token.contains("..")) return null
-        if (!TOKEN_REGEX.matches(token)) return null
-
+        val token = rawPath.removePrefix(Constants.INVITE_PATH_PREFIX).trimEnd('/')
+        if (token.isEmpty() || '/' in token || !TOKEN_REGEX.matches(token)) return null
         return token
     }
 
@@ -443,7 +465,7 @@ object PairingQrCodec {
      */
     fun buildInviteUrl(token: String): String {
         val clean = token.trim()
-        require(clean.isNotEmpty() && clean != "." && clean != ".." && !clean.contains("..") && TOKEN_REGEX.matches(clean)) {
+        require(TOKEN_REGEX.matches(clean)) {
             "Invalid Flashpaper invite token"
         }
         return "https://${Constants.INVITE_HOST}${Constants.INVITE_PATH_PREFIX}$clean"
@@ -465,8 +487,10 @@ object PairingQrCodec {
         inviteUrl: String,
         sizePx: Int = DEFAULT_QR_SIZE_PX,
         marginModules: Int = 2,
+        normalizePayload: (String) -> String? = PairingQrCodec::parseScannedPayload,
     ): BitMatrix {
-        require(isValidInviteUrl(inviteUrl)) { "Invalid Flashpaper invite URL: $inviteUrl" }
+        val normalizedPayload = normalizePayload(inviteUrl)
+        require(normalizedPayload != null) { "Invalid Flashpaper invite URL: $inviteUrl" }
         require(sizePx in MIN_QR_SIZE_PX..MAX_QR_SIZE_PX) {
             "QR sizePx must be in $MIN_QR_SIZE_PX..$MAX_QR_SIZE_PX, got $sizePx"
         }
@@ -477,7 +501,7 @@ object PairingQrCodec {
             put(EncodeHintType.CHARACTER_SET, "UTF-8")
             put(EncodeHintType.MARGIN, marginModules)
         }
-        return QRCodeWriter().encode(inviteUrl, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+        return QRCodeWriter().encode(normalizedPayload, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
     }
 
     /**
@@ -509,8 +533,14 @@ object PairingQrCodec {
         foregroundColor: Int = Color.BLACK,
         backgroundColor: Int = Color.WHITE,
         marginModules: Int = 2,
+        normalizePayload: (String) -> String? = PairingQrCodec::parseScannedPayload,
     ): Bitmap {
-        val matrix = encodeMatrix(inviteUrl = inviteUrl, sizePx = sizePx, marginModules = marginModules)
+        val matrix = encodeMatrix(
+            inviteUrl = inviteUrl,
+            sizePx = sizePx,
+            marginModules = marginModules,
+            normalizePayload = normalizePayload,
+        )
         val pixels = matrixToArgbPixels(
             matrix = matrix,
             foregroundColor = foregroundColor,
@@ -525,7 +555,12 @@ object PairingQrCodec {
      * Decodes an ARGB pixel buffer containing a QR code and returns the validated Flashpaper
      * invite URL, or `null` if no valid Flashpaper invite QR code was found.
      */
-    fun decodePixels(pixels: IntArray, width: Int, height: Int): String? {
+    fun decodePixels(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        normalizePayload: (String) -> String? = PairingQrCodec::parseScannedPayload,
+    ): String? {
         if (width <= 0 || height <= 0 || pixels.size < width * height) return null
         val source = RGBLuminanceSource(width, height, pixels)
         val binaryBitmap = BinaryBitmap(HybridBinarizer(source))
@@ -535,7 +570,7 @@ object PairingQrCodec {
         }
         return try {
             val decodedText = QRCodeReader().decode(binaryBitmap, hints).text
-            parseScannedPayload(decodedText)
+            normalizePayload(decodedText)
         } catch (_: Throwable) {
             null
         }
@@ -544,12 +579,20 @@ object PairingQrCodec {
     /**
      * Decodes an Android [Bitmap] containing a QR code into a validated Flashpaper invite URL.
      */
-    fun decodeBitmap(bitmap: Bitmap): String? {
+    fun decodeBitmap(
+        bitmap: Bitmap,
+        normalizePayload: (String) -> String? = PairingQrCodec::parseScannedPayload,
+    ): String? {
         val width = bitmap.width
         val height = bitmap.height
         if (width <= 0 || height <= 0) return null
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        return decodePixels(pixels = pixels, width = width, height = height)
+        return decodePixels(
+            pixels = pixels,
+            width = width,
+            height = height,
+            normalizePayload = normalizePayload,
+        )
     }
 }

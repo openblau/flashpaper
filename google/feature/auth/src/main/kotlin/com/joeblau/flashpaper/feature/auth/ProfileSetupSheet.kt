@@ -85,6 +85,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.design.FlashpaperTheme
 import com.joeblau.flashpaper.core.model.Constants
@@ -92,6 +93,7 @@ import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.UserRepository
+import com.joeblau.flashpaper.core.model.profileAvatarCacheKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -359,11 +361,13 @@ object AvatarCompressor {
         maxBytes: Int = MAX_BYTES,
     ): ByteArray? {
         val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        runCatching {
+        val hasUsableBounds = runCatching {
             contentResolver.openInputStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, boundsOptions)
             }
-        }.getOrNull() ?: return null
+            boundsOptions.outWidth > 0 && boundsOptions.outHeight > 0
+        }.getOrDefault(false)
+        if (!hasUsableBounds) return null
 
         val sampleSize = computeInSampleSize(
             sourceWidth = boundsOptions.outWidth,
@@ -427,7 +431,7 @@ private fun readPickedContact(
         val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         val hasBounds = openPhotoStream()?.use { input ->
             BitmapFactory.decodeStream(input, null, boundsOptions)
-            true
+            boundsOptions.outWidth > 0 && boundsOptions.outHeight > 0
         } ?: false
         if (!hasBounds) return@runCatching null
 
@@ -577,6 +581,7 @@ private fun ProfileSetupForm(
         initialValue = user.avatarUrl?.takeIf { it.isNotBlank() },
         user.localAvatarPath,
         user.avatarUrl,
+        user.updatedAtEpochMs,
     ) {
         value = withContext(Dispatchers.IO) {
             val localFile = user.localAvatarPath?.takeIf { it.isNotBlank() }?.let { File(it) }
@@ -585,6 +590,18 @@ private fun ProfileSetupForm(
                 !user.avatarUrl.isNullOrBlank() -> user.avatarUrl
                 else -> null
             }
+        }
+    }
+    // A replaced avatar keeps the same file path; key the cache by profile revision so the sheet
+    // never shows the previous photo from Coil's path-keyed cache.
+    val existingAvatarCacheKey = profileAvatarCacheKey(user)
+    val existingAvatarRequest = remember(context, existingAvatarModel, existingAvatarCacheKey) {
+        existingAvatarModel?.let { model ->
+            ImageRequest.Builder(context)
+                .data(model)
+                .memoryCacheKey(existingAvatarCacheKey)
+                .diskCacheKey(existingAvatarCacheKey)
+                .build()
         }
     }
     val hasDisplayedPhoto = selectedBitmap != null || selectedPhotoBytes != null || existingAvatarModel != null
@@ -799,9 +816,9 @@ private fun ProfileSetupForm(
                             )
                         }
 
-                        existingAvatarModel != null -> {
+                        existingAvatarRequest != null -> {
                             AsyncImage(
-                                model = existingAvatarModel,
+                                model = existingAvatarRequest,
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
