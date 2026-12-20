@@ -116,14 +116,17 @@ data class FlashMusicPanelUiState(
  * Zero-auth Android MediaSession reader inspecting active YouTube Music or generic music
  * playback sessions when Notification Listener access has been granted.
  *
- * Spotify sessions are never offered (audit C0450). A MediaSession carries no signal for
+ * Spotify sessions (including Spotify Lite) are never offered (audit C0450). A MediaSession carries no signal for
  * Spotify's private-listening mode, so the panel cannot tell whether the user hid the track.
  * Like `apple/FlashpaperMessages/FlashMusicPanel.swift`, which reads only the system player,
  * the Messages panel leaves Spotify to the main app, whose Web API checks honor private sessions.
  */
 object FlashMusicNowPlayingReader {
     /** Packages whose MediaSession metadata the Messages music panel must never surface. */
-    internal val excludedPackages: Set<String> = setOf(MusicProviderMeta.SPOTIFY_PACKAGE)
+    internal val excludedPackages: Set<String> = setOf(
+        MusicProviderMeta.SPOTIFY_PACKAGE,
+        MusicProviderMeta.SPOTIFY_LITE_PACKAGE,
+    )
 
     internal fun isExcluded(controller: MediaController): Boolean =
         controller.packageName in excludedPackages

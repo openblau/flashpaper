@@ -93,6 +93,42 @@ class FlashMusicNowPlayingReaderTest {
     }
 
     @Test
+    fun spotifyLiteSessionIsNeverOffered() {
+        assertEquals("com.spotify.lite", MusicProviderMeta.SPOTIFY_LITE_PACKAGE)
+        val playingLite = controller(
+            packageName = MusicProviderMeta.SPOTIFY_LITE_PACKAGE,
+            title = "Spotify Lite Song",
+            artist = "Spotify Lite Artist",
+            isPlaying = true,
+        )
+        val pausedLite = controller(
+            packageName = MusicProviderMeta.SPOTIFY_LITE_PACKAGE,
+            title = " ",
+            displayTitle = "Spotify Lite Display Title",
+            isPlaying = false,
+        )
+        assertNull(FlashMusicNowPlayingReader.selectPreferredController(listOf(playingLite)))
+        assertNull(FlashMusicNowPlayingReader.selectPreferredController(listOf(playingLite, pausedLite)))
+        assertNull(FlashMusicNowPlayingReader.candidateFrom(listOf(playingLite)))
+        assertNull(FlashMusicNowPlayingReader.candidateFrom(listOf(pausedLite, playingLite)))
+
+        // A playing Spotify Lite session listed first never beats a paused generic player.
+        val pausedGeneric = controller(
+            packageName = "example.synthetic.player",
+            title = "Generic Song",
+            isPlaying = false,
+        )
+        assertSame(
+            pausedGeneric,
+            FlashMusicNowPlayingReader.selectPreferredController(listOf(playingLite, pausedGeneric)),
+        )
+        assertEquals(
+            "Generic Song",
+            FlashMusicNowPlayingReader.candidateFrom(listOf(playingLite, pausedGeneric))?.title,
+        )
+    }
+
+    @Test
     fun youTubeMusicCandidateIsStillOffered() {
         val youTube = controller(
             packageName = MusicProviderMeta.YOUTUBE_MUSIC_PACKAGE,

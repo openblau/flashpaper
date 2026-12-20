@@ -13,6 +13,12 @@ import kotlin.math.floor
 object MusicProviderMeta {
     const val YOUTUBE_MUSIC_PACKAGE = "com.google.android.apps.youtube.music"
     const val SPOTIFY_PACKAGE = "com.spotify.music"
+
+    /**
+     * Spotify Lite. Not used by the main app's Spotify integration, which targets only
+     * [SPOTIFY_PACKAGE]; listed so surfaces that must never read Spotify sessions can exclude both.
+     */
+    const val SPOTIFY_LITE_PACKAGE = "com.spotify.lite"
     const val REWIND_STEP_MS = 5_000L
     const val MAX_TIMELINE_DURATION_MS = 86_400_000L
     const val MAX_ARTWORK_BYTES = 4_000_000
