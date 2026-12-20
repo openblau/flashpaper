@@ -1114,6 +1114,39 @@ struct ProximityPairingTests {
         #expect(PhoneProfile(name: "Flashpaper User", jpeg: Data([1, 2, 3])).jpeg == nil)
     }
 
+    @Test("Full-size peer downloads survive temporary file cleanup and reject size mismatches")
+    func fullSizePeerDownload() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        for size in [1_311_362, 2_257_671] {
+            let bytes = Data(repeating: 0x53, count: size)
+            let group = UUID(), id = UUID()
+            let sealed = try PeerDriveMedia.seal(plaintext: bytes, group: group, type: 1, id: id)
+            let pointer = PeerDriveMedia(type: 1, group: group, generation: 1, toOwner: true, id: id,
+                                         sent: PeerDriveMedia.nowMS, size: size, contentKey: sealed.key,
+                                         fileID: "fixture", senderName: "")
+            try sealed.ciphertext.write(to: file)
+            for delta in [-1, 1] {
+                #expect(throws: (any Error).self) { try PeerStorage.readDelivery(file, limit: size + 28 + delta) }
+            }
+            let body = try PeerStorage.readDelivery(file, limit: size + 28)
+            try FileManager.default.removeItem(at: file)
+            #expect(try pointer.open(ciphertext: body) == bytes)
+        }
+    }
+
+    @Test("Read-only CloudKit pointers keep the root UUID and full share GUID")
+    func privateSharePointer() throws {
+        let root = UUID().uuidString
+        let parts = try PeerStorage.shareParts("cks_" + root + "_ab_C-d")
+        #expect(parts.name == root)
+        #expect(parts.guid == "ab_C-d")
+        for bad in ["cks_invalid_abc", "cks_" + root + "_", "cks_" + root + "_../bad",
+                    "cks_" + root + "_" + String(repeating: "a", count: 88)] {
+            #expect(throws: (any Error).self) { try PeerStorage.shareParts(bad) }
+        }
+    }
+
     @Test("Anonymous Drive downloads stay on the fixed API endpoint and require a valid file ID")
     func downloadRequest() throws {
         let request = try PeerStorage.request(id: "abc_123-A", key: "fixture")

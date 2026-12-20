@@ -23,6 +23,8 @@ final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<Int, 
                     }
                     content.secondaryText = status + " · " + name
                     if row.state != .member {
+                        content.secondaryText = status + " · " + name + "\n" + PeerStorage.disclosure
+                        content.secondaryTextProperties.numberOfLines = 0
                         let button = UIButton(configuration: .tinted(), primaryAction: UIAction(title: row.state == .joining ? "Retry" : "Join") { [weak collectionView] _ in
                             (collectionView?.delegate as? MyGroupsViewController)?.openInvitation(row)
                         })

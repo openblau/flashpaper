@@ -262,7 +262,7 @@ struct PhoneGroupsView: View {
             } header: {
                 Text("Android & Cross-Platform")
             } footer: {
-                Text("Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. Cross-platform flashes are encrypted before upload to iCloud or Google Drive. Anyone with the storage link can download ciphertext. Only members receive the key.")
+                Text("Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. Cross-platform flashes are encrypted before upload to iCloud or Google Drive. " + PeerStorage.disclosure)
             }
 
         }
@@ -313,6 +313,8 @@ struct PhoneGroupsView: View {
                 }
             }
             Button(endLabel(row), role: .destructive) { ending = row }
+        } footer: {
+            Text(PeerStorage.disclosure)
         }
     }
 

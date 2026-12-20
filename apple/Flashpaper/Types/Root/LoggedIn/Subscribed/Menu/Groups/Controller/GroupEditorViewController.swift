@@ -369,7 +369,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
                 guard let self, canPresentGroupShare else { return }
                 let detail: String
                 if crossPlatform {
-                    detail = "This link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person."
+                    detail = "This link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. " + PeerStorage.disclosure
                 } else {
                     detail = "Anyone on iPhone with this link can join directly through your iCloud share."
                 }

@@ -471,7 +471,7 @@ final class ProximityPairingViewController: UIViewController {
             let share = modeControl.selectedSegmentIndex == 1
             statusTitleLabel.text = share ? "Sharing Group" : "Looking for a Group"
             statusSubtitleLabel.text = share
-                ? "Choose Join Group on the other phone. Keep both phones nearby."
+                ? "Choose Join Group on the other phone. " + PeerStorage.disclosure
                 : "Choose Share Group on the other phone. Keep both phones nearby."
             startIdlePulseIfAllowed()
         case let .verify(code):
@@ -536,7 +536,7 @@ final class ProximityPairingViewController: UIViewController {
             updateAccentColor(.systemBlue)
             centerIconView.image = UIImage(systemName: "iphone.gen3.radiowaves.left.and.right")
             statusTitleLabel.text = row.title
-            statusSubtitleLabel.text = "Join to send and receive photos and videos."
+            statusSubtitleLabel.text = PeerStorage.disclosure
             configureActionButton(mode: .join, title: "Join Group")
         }
     }

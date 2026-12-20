@@ -550,7 +550,7 @@ internal class GoogleDrivePeerTransport(
     )
 
     override suspend fun download(uid: String, fileId: String, limit: Long): ByteArray =
-        if (fileId.startsWith("ck1_")) CloudKitDelivery.download(fileId, limit)
+        if (fileId.startsWith("cks_") || fileId.startsWith("ck1_")) CloudKitDelivery.download(fileId, limit)
         else driveAccess().files.download(uid, fileId, limit)
 
     override suspend fun delete(uid: String, fileId: String) {

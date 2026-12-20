@@ -171,7 +171,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let link = try? PhoneGroupLink(text, now: Int64(Date().timeIntervalSince1970 * 1000))
         let alert = UIAlertController(title: link.map { "Join “\($0.offer.title)”?" } ?? "Invitation unavailable",
                                       message: link == nil ? "This link is invalid or expired. Ask for a new invitation."
-                                          : "Only join if you trust the sender. Keep both phones online to finish connecting.",
+                                          : "Only join if you trust the sender. " + PeerStorage.disclosure,
                                       preferredStyle: .alert)
         presentingLink = true
         let finish = { [weak self] in
