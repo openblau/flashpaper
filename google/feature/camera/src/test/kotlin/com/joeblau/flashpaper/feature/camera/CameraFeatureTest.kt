@@ -10,6 +10,7 @@ import com.joeblau.flashpaper.core.camera.VideoRecordingResult
 import com.joeblau.flashpaper.core.camera.VideoSoundtrack
 import com.joeblau.flashpaper.core.editor.CameraEditState
 import com.joeblau.flashpaper.core.editor.CameraSensorControlState
+import com.joeblau.flashpaper.core.editor.EditorSwatchColors
 import com.joeblau.flashpaper.core.editor.InkStroke
 import com.joeblau.flashpaper.core.editor.NormalizedPoint
 import com.joeblau.flashpaper.core.haptics.RecordingHapticsEngine
@@ -386,15 +387,18 @@ class CameraFeatureTest {
         env.viewModel.addDrawingStroke(stroke)
         env.viewModel.addDrawingStroke(second)
 
-        // Undo dispatched while a newer stroke commit already landed: the commit survives.
+        // Picks dispatched while a newer stroke commit already landed: the commit survives and both picks apply.
         env.viewModel.addDrawingStroke(third)
-        env.viewModel.updateDrawing { it.undo() }
-        env.viewModel.updateDrawing { it.undo() }
-        assertEquals(listOf(stroke), env.viewModel.uiState.value.editState.drawing.strokes)
+        env.viewModel.updateDrawing { it.selectColor(EditorSwatchColors.PURPLE) }
+        env.viewModel.updateDrawing { it.selectWidth(25f) }
+        val drawing = env.viewModel.uiState.value.editState.drawing
+        assertEquals(listOf(stroke, second, third), drawing.strokes)
+        assertEquals(EditorSwatchColors.PURPLE, drawing.selectedColorArgb)
+        assertEquals(25f, drawing.strokeWidthDp)
 
-        env.viewModel.updateDrawing { it.redo() }
         env.viewModel.updateDrawing { it.clear() }
         assertTrue(env.viewModel.uiState.value.editState.drawing.isEmpty)
+        assertEquals(EditorSwatchColors.PURPLE, env.viewModel.uiState.value.editState.drawing.selectedColorArgb)
         env.viewModel.dismissEditor()
     }
 

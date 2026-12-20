@@ -133,35 +133,34 @@ class MessagesCompanionScreenEditorTest {
         coordinator.addInkStroke(third)
         setScreen()
 
-        // Tap the active Draw tab to reveal the history controls.
-        compose.onNodeWithContentDescription("Draw").performClick()
-        compose.waitForIdle()
-        val undo = compose.onNodeWithContentDescription("Undo stroke").fetchSemanticsNode()
+        fun click(description: String) = compose.onNodeWithContentDescription(description).fetchSemanticsNode()
             .config[SemanticsActions.OnClick].action!!
+        val purple = click("Purple")
+        val widest = click("Pen, 25 points")
+        fun drawing() = coordinator.uiState.value.editor.editState.drawing
 
-        // Two Undo taps inside one frame: the screen does not recompose between them.
+        // A color tap and a width tap inside one frame: the screen does not recompose between them.
         compose.runOnUiThread {
-            undo()
-            undo()
+            purple()
+            widest()
         }
         compose.waitForIdle()
-        assertEquals(listOf(stroke), coordinator.uiState.value.editor.editState.drawing.strokes)
+        assertEquals(listOf(stroke, second, third), drawing().strokes)
+        assertEquals(EditorSwatchColors.PURPLE, drawing().selectedColorArgb)
+        assertEquals(25f, drawing().strokeWidthDp)
 
-        // A stroke commit landing before Undo is handled in the same frame survives: Undo removes
-        // the newest stroke instead of restoring the stale composed snapshot.
+        // A stroke commit landing before a pick is handled in the same frame survives: the pick
+        // applies to the newest drawing instead of restoring the stale composed snapshot.
+        val green = click("Green")
+        val thinnest = click("Pen, 1 points")
         compose.runOnUiThread {
-            coordinator.addInkStroke(third)
-            undo()
+            coordinator.addInkStroke(stroke)
+            green()
+            thinnest()
         }
         compose.waitForIdle()
-        assertEquals(listOf(stroke), coordinator.uiState.value.editor.editState.drawing.strokes)
-        compose.runOnUiThread { coordinator.addInkStroke(third) }
-        compose.waitForIdle()
-        compose.runOnUiThread {
-            coordinator.addInkStroke(second)
-            undo()
-        }
-        compose.waitForIdle()
-        assertEquals(listOf(stroke, third), coordinator.uiState.value.editor.editState.drawing.strokes)
+        assertEquals(listOf(stroke, second, third, stroke), drawing().strokes)
+        assertEquals(EditorSwatchColors.GREEN, drawing().selectedColorArgb)
+        assertEquals(1f, drawing().strokeWidthDp)
     }
 }

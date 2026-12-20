@@ -7,7 +7,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.semantics.SemanticsActions
@@ -108,7 +110,6 @@ class EditorComposeInteractionTest {
                 musicPanelContent = {},
             )
         }
-        compose.onNodeWithContentDescription("Draw").performClick()
         compose.waitForIdle()
 
         // The editor state changes outside the toolbar (for example a newly committed stroke).
@@ -116,13 +117,14 @@ class EditorComposeInteractionTest {
         compose.runOnIdle { editState = editState.copy(drawing = updatedDrawing) }
         compose.waitForIdle()
 
-        compose.onNodeWithContentDescription("Undo stroke").performSemanticsAction(SemanticsActions.OnClick)
+        // Picking a color or width must keep the externally added strokes.
+        compose.onNodeWithContentDescription("Purple").performSemanticsAction(SemanticsActions.OnClick)
         compose.waitForIdle()
-        assertEquals(updatedDrawing.undo(), editState.drawing)
+        assertEquals(updatedDrawing.selectColor(EditorSwatchColors.PURPLE), editState.drawing)
 
-        compose.onNodeWithContentDescription("Clear drawing").performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithContentDescription("Pen, 25 points").performSemanticsAction(SemanticsActions.OnClick)
         compose.waitForIdle()
-        assertEquals(updatedDrawing.undo().clear(), editState.drawing)
+        assertEquals(updatedDrawing.selectColor(EditorSwatchColors.PURPLE).selectWidth(25f), editState.drawing)
     }
 
     @Test
@@ -141,32 +143,72 @@ class EditorComposeInteractionTest {
                 musicPanelContent = {},
             )
         }
-        compose.onNodeWithContentDescription("Draw").performClick()
         compose.waitForIdle()
 
-        val undo = compose.onNodeWithContentDescription("Undo stroke").fetchSemanticsNode()
+        fun click(description: String) = compose.onNodeWithContentDescription(description).fetchSemanticsNode()
             .config[SemanticsActions.OnClick].action!!
+        val purple = click("Purple")
+        val widest = click("Pen, 25 points")
 
-        // Double Undo inside one frame: the dock does not recompose between the two taps.
+        // A color tap and a width tap inside one frame: the dock does not recompose between them.
         compose.runOnUiThread {
-            undo()
-            undo()
+            purple()
+            widest()
         }
         compose.waitForIdle()
-        assertEquals(three.undo().undo(), editState.drawing)
+        assertEquals(three.selectColor(EditorSwatchColors.PURPLE).selectWidth(25f), editState.drawing)
 
-        // A stroke committed by another finger lands before Undo is handled in the same frame.
-        val redo = compose.onNodeWithContentDescription("Redo stroke").fetchSemanticsNode()
-            .config[SemanticsActions.OnClick].action!!
+        // A stroke committed by another finger lands before a pick is handled in the same frame.
+        val green = click("Green")
+        val thinnest = click("Pen, 1 points")
         val committed = stroke.copy(colorArgb = EditorSwatchColors.GREEN)
         val beforeRace = editState.drawing
         compose.runOnUiThread {
             editState = editState.updateDrawing { it.addStroke(committed) }
-            undo()
-            redo()
+            green()
+            thinnest()
         }
         compose.waitForIdle()
-        assertEquals(beforeRace.addStroke(committed).undo().redo(), editState.drawing)
+        assertEquals(beforeRace.addStroke(committed).selectColor(EditorSwatchColors.GREEN).selectWidth(1f), editState.drawing)
         assertEquals(committed, editState.drawing.strokes.last())
+    }
+
+    @Test
+    fun drawingPanelOffersOnlyApplePenWidthsAndColorsWithNoEraserOrUndo() {
+        val drawing = DrawingState().addStroke(
+            InkStroke(
+                points = listOf(NormalizedPoint(0.2f, 0.2f), NormalizedPoint(0.4f, 0.4f)),
+                colorArgb = EditorSwatchColors.RED,
+                widthDp = 12f,
+            ),
+        )
+        compose.setContent {
+            CameraEditorDock(
+                editState = CameraEditState(drawing = drawing).openTool(CameraEditorTool.DRAW),
+                onSelectTool = {},
+                onDone = {},
+                onDrawingAction = {},
+                musicPanelContent = {},
+            )
+        }
+        // Tapping the selected Draw tab used to reveal brush and history controls; like the iOS
+        // segmented control it now does nothing.
+        compose.onNodeWithContentDescription("Draw").performClick()
+        compose.waitForIdle()
+
+        for (width in IosDrawingToolsFixture.WIDTHS_PT) {
+            compose.onNodeWithContentDescription("Pen, ${width.toInt()} points").assertExists()
+        }
+        compose.onAllNodesWithContentDescription("points", substring = true)
+            .assertCountEquals(IosDrawingToolsFixture.WIDTHS_PT.size)
+        for ((name, _) in IosDrawingToolsFixture.SWATCHES) {
+            compose.onNodeWithContentDescription(name).assertExists()
+        }
+        for (removed in listOf(
+            "Eraser", "Pen", "Marker", "Highlighter", "Undo stroke", "Redo stroke", "Clear drawing",
+            "Show brush options", "Hide brush options",
+        )) {
+            compose.onAllNodesWithContentDescription(removed).assertCountEquals(0)
+        }
     }
 }

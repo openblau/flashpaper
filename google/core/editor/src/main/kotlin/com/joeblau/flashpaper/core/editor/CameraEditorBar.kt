@@ -25,7 +25,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Draw
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.Icon
@@ -42,7 +41,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -73,7 +71,7 @@ private val EditorBarSegmentShape = RoundedCornerShape(19.dp)
  *
  * - Displays tools left-to-right in canonical order: Draw, Music, Text.
  * - Keeps segmented tool icons permanently white regardless of selection state.
- * - Tap the selected Draw tab for brush options and undo controls.
+ * - Tapping the selected tool does nothing, like a `UISegmentedControl`.
  * - Prominent capsule "Done" button returns to capture mode (`CameraEditorTool.NONE`).
  */
 @Composable
@@ -83,8 +81,6 @@ fun CameraEditorBar(
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
     musicLabel: String = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
-    onToggleBrushOptions: () -> Unit,
-    brushOptionsVisible: Boolean,
     haptics: HapticsEngine? = null,
 ) {
     if (activeTool == CameraEditorTool.NONE) return
@@ -118,7 +114,6 @@ fun CameraEditorBar(
             ) {
                 tools.forEach { spec ->
                     val isSelected = spec.tool == activeTool
-                    val showOptions = isSelected && spec.tool == CameraEditorTool.DRAW
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -131,16 +126,8 @@ fun CameraEditorBar(
                                 contentDescription = spec.label
                                 selected = isSelected
                             }
-                            .clickable(
-                                role = Role.Tab,
-                                onClickLabel = if (showOptions) {
-                                    if (brushOptionsVisible) "Hide brush options" else "Show brush options"
-                                } else null,
-                            ) {
-                                if (showOptions) {
-                                    haptics?.play(HapticCue.SELECTION)
-                                    onToggleBrushOptions()
-                                } else if (!isSelected) {
+                            .clickable(role = Role.Tab) {
+                                if (!isSelected) {
                                     haptics?.play(HapticCue.SELECTION)
                                     onSelectTool(spec.tool)
                                 }
@@ -153,15 +140,6 @@ fun CameraEditorBar(
                             tint = Color.White,
                             modifier = Modifier.size(20.dp),
                         )
-                        if (showOptions) {
-                            Icon(
-                                imageVector = Icons.Rounded.ExpandMore,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 6.dp)
-                                    .size(16.dp).rotate(if (brushOptionsVisible) 180f else 0f),
-                            )
-                        }
                     }
                 }
             }
@@ -234,7 +212,6 @@ fun CameraEditorDock(
     var measuredImeWidthDp by remember { mutableStateOf<Float?>(null) }
     var measuredImeViewportHeightDp by remember { mutableStateOf<Float?>(null) }
     var previousTool by remember { mutableStateOf(editState.activeTool) }
-    var brushOptionsVisible by remember(editState.activeTool) { mutableStateOf(false) }
 
     LaunchedEffect(editState.activeTool) {
         if (previousTool == CameraEditorTool.MUSIC && editState.activeTool != CameraEditorTool.MUSIC) {
@@ -255,26 +232,14 @@ fun CameraEditorDock(
 
     // Toolbar actions are dispatched as transforms the host applies inside its own state update,
     // never as a whole DrawingState computed from the last composed snapshot. Two actions before
-    // the next recomposition (a double Undo, or Undo racing a stroke commit) then compose instead
-    // of the second overwriting the first.
+    // the next recomposition (a color and a width tap, or a pick racing a stroke commit) then
+    // compose instead of the second overwriting the first.
     val latestOnDrawingAction by rememberUpdatedState(onDrawingAction)
-    val onSelectBrushTool = remember {
-        { tool: InkBrushTool -> latestOnDrawingAction { it.selectTool(tool) } }
-    }
     val onSelectBrushColor = remember {
         { argb: Long -> latestOnDrawingAction { it.selectColor(argb) } }
     }
     val onSelectBrushWidth = remember {
         { width: Float -> latestOnDrawingAction { it.selectWidth(width) } }
-    }
-    val onUndoDrawing = remember {
-        { latestOnDrawingAction { it.undo() } }
-    }
-    val onRedoDrawing = remember {
-        { latestOnDrawingAction { it.redo() } }
-    }
-    val onClearDrawing = remember {
-        { latestOnDrawingAction { it.clear() } }
     }
 
     BoxWithConstraints(
@@ -337,8 +302,6 @@ fun CameraEditorDock(
                 onSelectTool = onSelectTool,
                 onDone = onDone,
                 musicLabel = musicLabel,
-                onToggleBrushOptions = { brushOptionsVisible = !brushOptionsVisible },
-                brushOptionsVisible = brushOptionsVisible,
                 haptics = haptics,
             )
 
@@ -348,14 +311,9 @@ fun CameraEditorDock(
                 CameraEditorTool.DRAW -> {
                     DrawingToolsPanel(
                         state = editState.drawing,
-                        showBrushOptions = brushOptionsVisible,
                         panelHeightDp = resolvedPanelHeightDp,
-                        onSelectTool = onSelectBrushTool,
                         onSelectColor = onSelectBrushColor,
                         onSelectWidth = onSelectBrushWidth,
-                        onUndo = onUndoDrawing,
-                        onRedo = onRedoDrawing,
-                        onClear = onClearDrawing,
                         haptics = haptics,
                         swatches = swatches,
                     )

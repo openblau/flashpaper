@@ -36,16 +36,22 @@ data class SwatchColor(
 
 /**
  * Two rows of four ink colors in the same order as the iPhone drawing panel.
+ *
+ * iOS (`DrawingToolsView.swift`) draws with `.white, .systemRed, .systemOrange, .systemYellow,
+ * .black, .systemGreen, .systemBlue, .systemPurple`, resolved with the tool panel's trait
+ * collection. The app forces dark appearance on every view (`AppDelegate`), so the panel and the
+ * ink use the dark variants of the iOS 26+ system colors. Every pen stroke then applies
+ * [DrawingState.PEN_ALPHA] (`color.withAlphaComponent(0.8)`).
  */
 object EditorSwatchColors {
     const val WHITE: Long = 0xFFFFFFFFL
-    const val RED: Long = 0xFFFF3B30L
-    const val ORANGE: Long = 0xFFFF9500L
-    const val YELLOW: Long = 0xFFFFCC00L
-    const val GREEN: Long = 0xFF34C759L
+    const val RED: Long = 0xFFFF4245L
+    const val ORANGE: Long = 0xFFFF9230L
+    const val YELLOW: Long = 0xFFFFD600L
     const val BLACK: Long = 0xFF000000L
-    const val BLUE: Long = 0xFF007AFFL
-    const val PURPLE: Long = 0xFFAF52DEL
+    const val GREEN: Long = 0xFF30D158L
+    const val BLUE: Long = 0xFF0091FFL
+    const val PURPLE: Long = 0xFFDB34F2L
 
     val ALL: List<SwatchColor> = listOf(
         SwatchColor("White", WHITE),
@@ -72,25 +78,16 @@ data class NormalizedPoint(
     val timestampMs: Long = 0L,
 )
 
-enum class InkBrushTool(
-    val label: String,
-    val defaultAlpha: Float,
-    val widthMultiplier: Float,
-) {
-    /** Exact Apple parity: PKInkingTool(.pen, color: color.withAlphaComponent(0.8), width: w). */
-    PEN(label = "Pen", defaultAlpha = 0.80f, widthMultiplier = 1.0f),
-    MARKER(label = "Marker", defaultAlpha = 0.92f, widthMultiplier = 1.35f),
-    HIGHLIGHTER(label = "Highlighter", defaultAlpha = 0.38f, widthMultiplier = 2.1f),
-    ERASER(label = "Eraser", defaultAlpha = 1.0f, widthMultiplier = 1.6f),
-}
-
+/**
+ * One pen stroke. iOS offers a single tool, `PKInkingTool(.pen, color: color.withAlphaComponent(0.8),
+ * width: w)`, so every stroke is a pen stroke: there is no eraser, marker or highlighter.
+ */
 @Immutable
 data class InkStroke(
     val points: List<NormalizedPoint>,
     val colorArgb: Long,
     val widthDp: Float,
-    val tool: InkBrushTool = InkBrushTool.PEN,
-    val alpha: Float = tool.defaultAlpha,
+    val alpha: Float = DrawingState.PEN_ALPHA,
 ) {
     val isValid: Boolean
         get() = points.isNotEmpty() &&
@@ -110,91 +107,44 @@ data class InkStroke(
 }
 
 /**
- * Pure immutable drawing state with undo/redo stacks and persistent brush configuration
- * matching Apple's retained DrawingToolsView across mode switches and clears.
+ * Pure immutable drawing state with the persistent pen configuration, matching Apple's retained
+ * `DrawingToolsView` across mode switches and clears.
+ *
+ * Like iOS, the only way to remove ink is [clear] (the Clear text and drawing action), so every
+ * valid stroke is visible ink.
  */
 @Immutable
 data class DrawingState(
     val strokes: List<InkStroke> = emptyList(),
-    val redoStack: List<InkStroke> = emptyList(),
-    val selectedTool: InkBrushTool = InkBrushTool.PEN,
     val selectedColorArgb: Long = EditorSwatchColors.WHITE,
     val strokeWidthDp: Float = DEFAULT_STROKE_WIDTH_DP,
 ) {
-    /**
-     * True when no stroke could leave visible ink: invalid strokes and eraser strokes never count.
-     *
-     * Known approximation: a pen stroke that a later eraser stroke fully covers still counts as ink.
-     * Strokes are stored as normalized points with widths relative to the canvas width, so whether an
-     * eraser covers a pen stroke depends on the canvas aspect ratio at render time (which changes,
-     * for example, between the compact and expanded Messages preview) and is not knowable here.
-     * Erring towards "not empty" never hides or drops ink that is actually visible.
-     */
+    /** True when there is no ink: renderers skip invalid strokes, and nothing can hide a valid one. */
     val isEmpty: Boolean
-        get() = strokes.none { it.isValid && it.tool != InkBrushTool.ERASER }
-
-    val canUndo: Boolean
-        get() = strokes.isNotEmpty()
-
-    val canRedo: Boolean
-        get() = redoStack.isNotEmpty()
+        get() = strokes.none { it.isValid }
 
     fun addStroke(stroke: InkStroke): DrawingState {
         if (!stroke.isValid) return this
-        return copy(
-            strokes = strokes + stroke,
-            redoStack = emptyList(),
-        )
+        return copy(strokes = strokes + stroke)
     }
 
-    fun undo(): DrawingState {
-        if (strokes.isEmpty()) return this
-        return copy(
-            strokes = strokes.dropLast(1),
-            redoStack = redoStack + strokes.last(),
-        )
-    }
+    /** Erases all ink while preserving the user's selected color and width. */
+    fun clear(): DrawingState = copy(strokes = emptyList())
 
-    fun redo(): DrawingState {
-        if (redoStack.isEmpty()) return this
-        return copy(
-            strokes = strokes + redoStack.last(),
-            redoStack = redoStack.dropLast(1),
-        )
-    }
+    fun selectColor(colorArgb: Long): DrawingState = copy(selectedColorArgb = colorArgb)
 
-    /** Clears ink & undo history while preserving the user's selected pen tool, color, and width. */
-    fun clear(): DrawingState = copy(
-        strokes = emptyList(),
-        redoStack = emptyList(),
-    )
-
-    fun selectTool(tool: InkBrushTool): DrawingState = copy(selectedTool = tool)
-
-    fun selectColor(colorArgb: Long): DrawingState {
-        val nextTool = if (selectedTool == InkBrushTool.ERASER) InkBrushTool.PEN else selectedTool
-        return copy(
-            selectedTool = nextTool,
-            selectedColorArgb = colorArgb,
-        )
-    }
-
-    fun selectWidth(widthDp: Float): DrawingState {
-        val safeWidth = if (widthDp.isFinite()) {
-            widthDp.coerceIn(MIN_STROKE_WIDTH_DP, MAX_STROKE_WIDTH_DP)
-        } else {
-            strokeWidthDp
-        }
-        return copy(strokeWidthDp = safeWidth)
-    }
+    /** Accepts only the five iOS pen widths; any other value leaves the width unchanged. */
+    fun selectWidth(widthDp: Float): DrawingState =
+        if (widthDp in STROKE_WIDTHS_DP) copy(strokeWidthDp = widthDp) else this
 
     companion object {
         /** Exact 5 widths from Apple DrawingToolsView.swift: [1, 6, 12, 18, 25] pt. */
         val STROKE_WIDTHS_DP: List<Float> = listOf(1f, 6f, 12f, 18f, 25f)
         const val DEFAULT_STROKE_WIDTH_INDEX: Int = 2
         const val DEFAULT_STROKE_WIDTH_DP: Float = 12f
-        const val MIN_STROKE_WIDTH_DP: Float = 1f
-        const val MAX_STROKE_WIDTH_DP: Float = 36f
+
+        /** Apple DrawingToolsView.pen: `color.withAlphaComponent(0.8)`. */
+        const val PEN_ALPHA: Float = 0.80f
 
         /** Exact Apple dot diameter formula: max(4, width) -> [4, 6, 12, 18, 25]. */
         fun dotDiameterDp(widthDp: Float): Float = maxOf(4f, widthDp)
@@ -444,17 +394,14 @@ data class CameraEditState(
                 val saved = updatedLocked[groupId]
                 if (saved != null) {
                     // Restore strokes while keeping the user's current pen tool/color/width intact.
-                    currentDrawing = currentDrawing.copy(
-                        strokes = saved.drawing.strokes,
-                        redoStack = emptyList(),
-                    )
+                    currentDrawing = currentDrawing.copy(strokes = saved.drawing.strokes)
                     currentText = saved.text
                 }
             }
             val stillHasEdits = !currentDrawing.isEmpty || currentText.hasText
             if (stillHasEdits) {
                 updatedLocked[groupId] = RetainedEditsSnapshot(
-                    drawing = currentDrawing.copy(redoStack = emptyList()),
+                    drawing = currentDrawing,
                     text = currentText,
                 )
                 nextDisplayed = groupId
