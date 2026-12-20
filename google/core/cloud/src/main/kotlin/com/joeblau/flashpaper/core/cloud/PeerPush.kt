@@ -1019,7 +1019,7 @@ class PeerPush internal constructor(
 
     override suspend fun refresh() = withContext(Dispatchers.IO) {
         pruneRouteMetadata(clockMs())
-        clampMembershipClock(clockMs())
+        clampMembershipClock()
         membershipsCache = null
         groupChanges.update { it + 1 }
         media.refresh()
@@ -1178,8 +1178,23 @@ class PeerPush internal constructor(
     override val groupChanges = MutableStateFlow(0L)
 
     private fun rows(key: AgreementKeyPair): List<PhoneMembership> {
-        val text = prefs.getString("groups." + key.publicKey.web64(), null) ?: return emptyList()
-        return phoneMembershipJson.decodeFromString<List<PhoneMembership>>(text)
+        val slot = "groups." + key.publicKey.web64()
+        val text = prefs.getString(slot, null) ?: return emptyList()
+        val stored = phoneMembershipJson.decodeFromString<List<PhoneMembership>>(text)
+        // Persist the clamp and the expiry latch as soon as they are observed (#83 C0088). This is
+        // bookkeeping only, so it is written without announcing a group change, and only over the
+        // exact text it was derived from so it can never undo a concurrent store.
+        val now = clockMs()
+        val settled = stored.map { it.settled(now) }
+        if (settled.indices.any { !settled[it].sameClock(stored[it]) }) {
+            synchronized(this) {
+                if (prefs.getString(slot, null) == text) {
+                    prefs.edit().putString(slot, phoneMembershipJson.encodeToString(settled)).apply()
+                    membershipsCache = null
+                }
+            }
+        }
+        return settled
     }
 
     private fun rosterFile(key: AgreementKeyPair, row: PhoneMembership): File {
@@ -1285,25 +1300,30 @@ class PeerPush internal constructor(
         media.refresh()
     }
 
-    /** Persists [PhoneMembership.clamped] for every stored row. Runs on refresh, after a launch or a clock change. */
-    internal fun clampMembershipClock(now: Long) {
+    /**
+     * Reads every stored row so [rows] persists its first-seen clamp and expiry latch (#83 C0088).
+     * Runs on refresh, after a launch or a clock change, so the bookkeeping lands even if nothing else reads.
+     */
+    internal fun clampMembershipClock() {
         val user = uid() ?: return
-        for (key in activeIdentities(user)) {
-            val stored = rows(key)
-            val clamped = stored.map { it.clamped(now) }
-            if (clamped != stored) store(key, clamped)
-        }
+        for (key in activeIdentities(user)) rows(key)
     }
 
     private fun put(key: AgreementKeyPair, entry: PhoneMembership, consumedInvite: String? = null) {
         // Keep the just-closed row until its outbound removal has been submitted,
         // even if the original invitation is older than 24 hours. Cap closed tombstones per peer.
-        val now = System.currentTimeMillis()
-        val others = rows(key).filterNot {
+        val now = clockMs()
+        val stored = rows(key)
+        // The same generation keeps the clock this phone already holds for it; a new generation
+        // (or a first store) starts its own (#83 C0088).
+        val stamped = stored.firstOrNull {
+            it.group == entry.group && it.owned == entry.owned && it.peer == entry.peer && it.generation == entry.generation
+        }?.let { entry.copy(firstSeen = it.firstSeen, lapsed = it.lapsed) } ?: entry.settled(now)
+        val others = stored.filterNot {
             it.state == State.CLOSED && it.expired(now) ||
                 it.group == entry.group && it.owned == entry.owned && it.peer == entry.peer
         }
-        val combined = others + entry
+        val combined = others + stamped
         val active = combined.filter { it.state != State.CLOSED }
         val closed = combined.filter { it.state == State.CLOSED }
             .groupBy { it.peer }
@@ -1331,10 +1351,17 @@ class PeerPush internal constructor(
 
     override suspend fun memberships(): List<PhoneMembership> {
         val user = uid() ?: return emptyList()
-        val snapshot = membershipsCache?.takeIf { it.uid == user }
+        var snapshot = membershipsCache?.takeIf { it.uid == user }
             ?: withContext(Dispatchers.IO) { loadMemberships(user) }
             ?: return emptyList()
-        val now = System.currentTimeMillis()
+        val now = clockMs()
+        // A cached row that has since expired (or whose clock must be clamped) is reloaded through
+        // rows(), which persists the latch before a backwards clock jump could revive it (#83 C0088).
+        if (snapshot.rawEntries.any { !it.settled(now).sameClock(it) }) {
+            val stale = snapshot
+            synchronized(this) { if (membershipsCache === stale) membershipsCache = null }
+            snapshot = withContext(Dispatchers.IO) { loadMemberships(user) } ?: return emptyList()
+        }
         return snapshot.rawEntries.filter {
             (it.viaLink || it.peer in snapshot.pairedPeerIds) && it.state != State.CLOSED && (!it.expired(now) || it.state == State.JOINING)
         }
@@ -1721,7 +1748,7 @@ class PeerPush internal constructor(
 
     override suspend fun receiveOffer(bytes: ByteArray, peer: ByteArray): PhoneMembership = withContext(Dispatchers.IO) {
         val key = requireNotNull(uid()?.let(::local))
-        val now = System.currentTimeMillis()
+        val now = clockMs()
         val signal = GroupSignal.decode(bytes, now / 1000)
         require(signal.action == GroupSignal.Action.INVITE)
         synchronized(this@PeerPush) {
@@ -1744,7 +1771,7 @@ class PeerPush internal constructor(
             require(peers(key).any { it.web64() == peer })
             val prior = rows(key).singleOrNull { it.group == id && it.peer == peer && it.owned }
             if (prior?.state == State.MEMBER) return prior
-            val now = System.currentTimeMillis()
+            val now = clockMs()
             // Re-sent invitations always carry the current normalized title (#85 G1_088).
             if (prior?.state == State.INVITED && !prior.expired(now)) prior.copy(title = title).also { if (it != prior) put(key, it) }
             else PhoneMembership(id, title, peer, true, nextInvitationGeneration(key, id, now), State.INVITED)
@@ -1757,10 +1784,12 @@ class PeerPush internal constructor(
         val user = requireNotNull(uid())
         val key = requireNotNull(localKeyForPeer(user, membership.peer))
         val waiting = synchronized(this@PeerPush) {
-            require(!membership.owned && membership in rows(key))
+            // Judge expiry by the stored copy, which carries this phone's first-seen clock (#83 C0088).
+            val stored = rows(key).firstOrNull { it == membership }
+            require(!membership.owned && stored != null)
             require(membership.state == State.JOINING ||
-                (membership.state == State.INVITED && !membership.expired(System.currentTimeMillis())))
-            membership.copy(state = State.JOINING).also { put(key, it) }
+                (membership.state == State.INVITED && !stored.expired(clockMs())))
+            stored.copy(state = State.JOINING).also { put(key, it) }
         }
         transmit(key, waiting, GroupSignal.Action.JOIN)
     }

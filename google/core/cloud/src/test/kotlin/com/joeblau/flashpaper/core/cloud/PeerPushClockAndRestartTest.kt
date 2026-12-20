@@ -99,8 +99,10 @@ class PeerPushClockAndRestartTest {
         val now = 1_800_000_000_000L
         val ahead = now + 30 * day
         val peer = PublicKeyCryptography.generateAgreementKeyPair().publicKey.web64()
+        // Stored while this phone's clock ran 30 days ahead, so the first-seen stamps are in the future.
         fun row(title: String, owned: Boolean, generation: Long, state: PhoneMembership.State) =
-            PhoneMembership(UUID.randomUUID().toString(), title, peer, owned, generation, state, viaLink = true)
+            PhoneMembership(UUID.randomUUID().toString(), title, peer, owned, generation, state, viaLink = true,
+                firstSeen = minOf(generation, ahead))
         val seeded = listOf(
             row("Owned", true, ahead, PhoneMembership.State.INVITED),
             row("Received", false, ahead, PhoneMembership.State.INVITED),
@@ -112,17 +114,19 @@ class PeerPushClockAndRestartTest {
         prefs.edit().putString(slot, phoneMembershipJson.encodeToString(seeded)).commit()
         fun stored() = phoneMembershipJson.decodeFromString<List<PhoneMembership>>(prefs.getString(slot, null)!!)
             .associateBy { it.title }
-        val push = push(app, keys, scope, clockMs = { now })
+        var clock = now
+        val push = push(app, keys, scope, clockMs = { clock })
         try {
-            // Without a correction the future generation would keep the invitation alive for a month.
+            // Unpersisted, the clamp would restart from every read and the invitation would never lapse.
             assertFalse(seeded[0].expired(now + 2 * day))
 
-            push.clampMembershipClock(now)
+            push.clampMembershipClock()
             val rows = stored()
-            // Generation is still the identity and ordering stamp; only the local expiry stamp moved.
+            // Generation is still the identity and ordering stamp; only the local first-seen stamp moved (#83 C0088).
             assertEquals(ahead, rows.getValue("Owned").generation)
-            assertEquals(now, rows.getValue("Owned").clockedAt)
-            assertEquals(now, rows.getValue("Received").clockedAt)
+            assertEquals(now, rows.getValue("Owned").firstSeen)
+            assertEquals(now, rows.getValue("Received").firstSeen)
+            assertEquals(now - 1_000L, rows.getValue("Current").firstSeen)
             assertEquals(seeded[2], rows.getValue("Member"))
             assertEquals(seeded[3], rows.getValue("Current"))
             for (title in listOf("Owned", "Received")) {
@@ -132,8 +136,9 @@ class PeerPushClockAndRestartTest {
             assertFalse(rows.getValue("Member").expired(now + 365 * day))
 
             // A later sweep with a sane clock leaves the stamp alone, so the day is not restarted.
-            push.clampMembershipClock(now + day / 2)
-            assertEquals(now, stored().getValue("Owned").clockedAt)
+            clock = now + day / 2
+            push.clampMembershipClock()
+            assertEquals(now, stored().getValue("Owned").firstSeen)
         } finally {
             scope.cancel()
         }

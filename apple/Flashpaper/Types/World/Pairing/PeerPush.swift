@@ -220,6 +220,8 @@ final class PeerPush: NSObject, MessagingDelegate {
     var requestBudget = 80
     var requestWindow: Duration = .seconds(60)
     private var recentRequests = [ContinuousClock.Instant]()
+    /// Wall clock for phone-group membership bookkeeping; tests move it to simulate clock changes.
+    var membershipClock: () -> Date = { Date() }
     private let log = Logger(subsystem: "com.joeblau.flashpaper", category: "PeerPush")
 
     init(
@@ -681,7 +683,8 @@ final class PeerPush: NSObject, MessagingDelegate {
             guard row.peer == oldPeer else { return row }
             let updated = PhoneMembership(
                 group: row.group, title: row.title, peer: newPeer, owned: row.owned,
-                generation: row.generation, state: row.state, viaLink: row.viaLink
+                generation: row.generation, state: row.state, viaLink: row.viaLink,
+                firstSeen: row.firstSeen, lapsed: row.lapsed
             )
             if let cached = profiles.read(row, local: localPub) {
                 _ = profiles.update(cached, row: updated, local: localPub)
@@ -695,7 +698,8 @@ final class PeerPush: NSObject, MessagingDelegate {
             guard departure.row.peer == oldPeer else { return departure }
             let row = PhoneMembership(
                 group: departure.row.group, title: departure.row.title, peer: newPeer, owned: departure.row.owned,
-                generation: departure.row.generation, state: departure.row.state, viaLink: departure.row.viaLink
+                generation: departure.row.generation, state: departure.row.state, viaLink: departure.row.viaLink,
+                firstSeen: departure.row.firstSeen, lapsed: departure.row.lapsed
             )
             return PendingDeparture(row: row, signal: departure.signal)
         }

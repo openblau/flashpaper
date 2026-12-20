@@ -624,18 +624,23 @@ struct CloudKitPartialFailureTests {
         let now: Int64 = 1_800_000_000_000
         let ahead = now + 30 * 86_400_000
         let day: Int64 = 86_400_000
+        var clock = ahead
+        push.membershipClock = { Date(timeIntervalSince1970: TimeInterval(clock) / 1000) }
         let owned = PhoneMembership(group: UUID(), title: "Owned", peer: peer, owned: true, generation: ahead, state: .invited)
         let received = PhoneMembership(group: UUID(), title: "Received", peer: peer, owned: false, generation: ahead, state: .invited)
         let member = PhoneMembership(group: UUID(), title: "Member", peer: peer, owned: false, generation: ahead, state: .member)
         let current = PhoneMembership(group: UUID(), title: "Current", peer: peer, owned: true, generation: now - 1000, state: .invited)
+        // Stored while this phone's clock ran 30 days ahead, so the first-seen stamps are in the future.
         for row in [owned, received, member, current] { _ = push.put(row, key: local) }
 
-        push.clampMembershipClock(now: now)
+        clock = now
+        push.clampMembershipClock()
         let rows = Dictionary(uniqueKeysWithValues: push.rows(local).map { ($0.title, $0) })
-        // Generation is still the identity and ordering stamp; only the local expiry stamp moved.
+        // Generation is still the identity and ordering stamp; only the local first-seen stamp moved (#83 C0088).
         #expect(rows.values.allSatisfy { $0.generation == ahead || $0.title == "Current" })
-        #expect(rows["Owned"]?.clockedAt == now)
-        #expect(rows["Received"]?.clockedAt == now)
+        #expect(rows["Owned"]?.firstSeen == now)
+        #expect(rows["Received"]?.firstSeen == now)
+        #expect(rows["Current"]?.firstSeen == now - 1000)
         #expect(rows["Member"] == member)
         #expect(rows["Current"] == current)
         for title in ["Owned", "Received"] {
@@ -645,8 +650,9 @@ struct CloudKitPartialFailureTests {
         #expect(rows["Member"]?.expired(now + 365 * day) == false)
 
         // A later sweep with a sane clock leaves the stamp alone, so the day is not restarted.
-        push.clampMembershipClock(now: now + day / 2)
-        #expect(push.rows(local).first { $0.title == "Owned" }?.clockedAt == now)
+        clock = now + day / 2
+        push.clampMembershipClock()
+        #expect(push.rows(local).first { $0.title == "Owned" }?.firstSeen == now)
     }
 
     @Test("Processed IDs follow remote deletions and survive failed cleanup")
@@ -875,6 +881,110 @@ struct CloudKitPartialFailureTests {
         })
         #expect(log.events == ["groups", "groups-done", "inbox"])
         #expect(result == .newData)
+    }
+}
+
+/// #83 C0088: pending membership expiry runs on a locally persisted first-seen clock, not on the generation.
+@Suite("Phone membership clock", .serialized, .timeLimit(.minutes(2)))
+@MainActor
+struct PhoneMembershipClockTests {
+    private let start: Int64 = 1_800_000_000_000
+    private let day: Int64 = 86_400_000
+    private let window = PhoneMembership.pendingWindowMS
+
+    private func row(generation: Int64, firstSeen: Int64? = nil, state: PhoneMembership.State = .invited) -> PhoneMembership {
+        PhoneMembership(group: UUID(), title: "Synthetic", peer: Data(repeating: 7, count: 32), owned: false,
+                        generation: generation, state: state, firstSeen: firstSeen)
+    }
+
+    private func invite(_ group: UUID, generation: Int64, now: Int64) throws -> Data {
+        try GroupSignal(action: .invite, group: group, generation: generation, title: "Synthetic", sentAt: now / 1000).encode()
+    }
+
+    private func stored(_ defaults: UserDefaults, _ key: Curve25519.KeyAgreement.PrivateKey) throws -> [PhoneMembership] {
+        let data = try #require(defaults.data(forKey: "peer.groups." + key.publicKey.rawRepresentation.pushBase64))
+        return try JSONDecoder().decode([PhoneMembership].self, from: data)
+    }
+
+    @Test("A future-stamped generation expires one window after it was first seen, and stays expired")
+    func futureStampedGeneration() {
+        let seen = row(generation: start + day).settled(start)
+        #expect(seen.firstSeen == start)
+        #expect(!seen.expired(start + window))
+        #expect(seen.expired(start + window + 1))
+        // A stamp written while the clock ran 30 days ahead counts from the correction.
+        let clamped = row(generation: start, firstSeen: start + 30 * day).settled(start)
+        #expect(clamped.firstSeen == start)
+        #expect(clamped.expired(start + window + 1))
+        // A backwards jump can never make the elapsed time negative or revive a latched row.
+        let lapsed = seen.settled(start + window + 1)
+        #expect(lapsed.lapsed == true)
+        #expect(lapsed.expired(start - 2 * day))
+        #expect(!row(generation: start, state: .member).settled(start + 10 * day).expired(start + 10 * day))
+    }
+
+    @Test("Rows saved before first-seen existed decode and keep their generation window")
+    func legacyRowsDecode() throws {
+        let legacy = Data("""
+        [{"group":"\(UUID().uuidString)","title":"Synthetic","peer":"\(Data(repeating: 7, count: 32).base64EncodedString())",
+          "owned":false,"generation":\(start),"state":"invited","viaLink":true}]
+        """.utf8)
+        let decoded = try #require(try JSONDecoder().decode([PhoneMembership].self, from: legacy).first)
+        #expect(decoded.firstSeen == nil && decoded.lapsed == nil)
+        #expect(decoded.seen(start + 1000) == start)
+        #expect(decoded.seen(start - day) == start - day)
+        #expect(decoded == decoded.settled(start + 2 * day))
+
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        var now = start + 3_600_000
+        let push = PeerPush(defaults: defaults, identity: { key }, legacyIdentity: { nil })
+        push.membershipClock = { Date(timeIntervalSince1970: TimeInterval(now) / 1000) }
+        defaults.set(legacy, forKey: "peer.groups." + key.publicKey.rawRepresentation.pushBase64)
+        #expect(push.memberships().count == 1)
+        #expect(try stored(defaults, key).first?.firstSeen == start)
+        now = start + window + 1
+        #expect(push.memberships().isEmpty)
+        #expect(try stored(defaults, key).first?.lapsed == true)
+    }
+
+    @Test("Stored invitations are stamped locally, latched once expired, and a higher generation still wins")
+    func storedInvitationClock() throws {
+        let (defaults, suite) = try isolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        defaults.set(true, forKey: "pairedPhones." + key.publicKey.rawRepresentation.base64EncodedString() + "." + peer.base64EncodedString())
+        var now = start
+        let push = PeerPush(defaults: defaults, identity: { key }, legacyIdentity: { nil })
+        push.membershipClock = { Date(timeIntervalSince1970: TimeInterval(now) / 1000) }
+        let group = UUID()
+        let future = start + day
+
+        // Clock +1 day on the sender: the generation is a day ahead of this phone.
+        let first = try push.receiveOffer(invite(group, generation: future, now: future), peer: peer)
+        #expect(first.generation == future)
+        #expect(try stored(defaults, key).first?.firstSeen == start)
+        now = start + window
+        #expect(push.memberships() == [first])
+        now = start + window + 1
+        #expect(push.memberships().isEmpty)
+        #expect(try stored(defaults, key).first?.lapsed == true)
+
+        // A backwards clock jump does not resurrect the expired invitation.
+        now = start - day
+        #expect(push.memberships().isEmpty)
+
+        // The same generation is still a replay; a higher generation still wins and gets its own clock.
+        now = start + window + 1
+        #expect(throws: PushError.self) { try push.receiveOffer(invite(group, generation: future, now: now), peer: peer) }
+        let again = try push.receiveOffer(invite(group, generation: future + 1, now: now), peer: peer)
+        #expect(again.generation == future + 1)
+        let fresh = try #require(try stored(defaults, key).first)
+        #expect(fresh.firstSeen == now && fresh.lapsed != true)
+        #expect(push.memberships() == [again])
+        #expect(throws: PushError.self) { try push.receiveOffer(invite(group, generation: future, now: now), peer: peer) }
     }
 }
 
