@@ -165,6 +165,10 @@ nonisolated struct VideoEnvelope: Sendable {
             guard Self.digest(ciphertext) == manifest.ciphertextHash else {
                 throw PublicKeyCryptography.DecryptionErrors.authenticationError
             }
+            // Accepted asymmetry (C0139): CryptoKit has no streaming AEAD, so iOS opens the whole box in
+            // memory while Android streams to disk. Recordings are capped at 10 s (MovieRecording.maximumDuration,
+            // about 6 MB), and maximumMovieBytes (64 MiB) still bounds a malicious envelope. Streaming here
+            // would need a chunked v2 envelope format.
             let box = try ChaChaPoly.SealedBox(combined: ciphertext)
             let symKey = SymmetricKey(data: material.key)
             let movie = try (aad.isEmpty
