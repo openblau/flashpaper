@@ -50,7 +50,7 @@ Keep Flashpaper open for transfer. The sender stores 128 KiB chunks encrypted wi
 
 An owner sends separately to each paired member. Incoming member media is decrypted by the owner's phone and re-encrypted for the remaining paired members. Each hop requires overlapping online time. There is no group roster on the relay. Native iCloud share participants and Android link recipients must join through nearby pairing or a cross-platform link to participate in this path. An owner can send directly to both native and paired recipients.
 
-Run `npm ci` and `npm test` in `relay/` to check the Worker. The deployment uses `cf deploy` with `cloudflare.config.ts`. The Worker redeems stream tickets at `https://us-central1-<project>.cloudfunctions.net/peerPush`, where `<project>` comes from `FLASHPAPER_PROJECT_ID` at deploy time and defaults to `flashpaper-app`. The host and path are fixed, and an invalid project ID makes the Worker refuse every connection. Both apps must point to the same Worker URL and Firebase project.
+Run `npm test` in `relay/` to check the Worker. The tests need only Node 22.15 or later, with no install, and CI runs them on every change under `relay/`. The deployment uses `cf deploy` with `cloudflare.config.ts`. The Worker redeems stream tickets at `https://us-central1-<project>.cloudfunctions.net/peerPush`, where `<project>` comes from `FLASHPAPER_PROJECT_ID` at deploy time and defaults to `flashpaper-app`. The host and path are fixed, and an invalid project ID makes the Worker refuse every connection. Both apps must point to the same Worker URL and Firebase project.
 
 ## Provider configuration
 
@@ -59,6 +59,22 @@ Use Firebase project `flashpaper-app` in both apps. The Apple bundle ID is `com.
 In [Firebase Cloud Messaging settings](https://console.firebase.google.com/project/flashpaper-app/settings/cloudmessaging), select the Apple app. Configure a valid APNs key for the development build and for production before TestFlight. Use the Apple team matching the signing profile. Keep the private key outside the source tree. The project uses explicit APNs token mapping. The FCM Admin SDK sends to registration tokens, so migration to Firebase installation ID targeting must be coordinated across the clients and the server.
 
 The HTTPS function validates Apple App Check tokens against the registered iOS app ID and Google sign-in ID tokens against the Firebase project. Its public HTTPS invocation setting permits the mobile apps to reach this check. Firestore clients must have no access to `pushRoutes` or `pushLimits`. Keep the default deny in `firestore.rules`. The runtime service account needs Firestore data access and Firebase Messaging send permission.
+
+## Environments
+
+The backend can be deployed per environment: the relay takes `FLASHPAPER_PROJECT_ID` (its `PEER_PUSH_PROJECT` binding), the functions take `FLASHPAPER_ENVIRONMENT` for their service accounts, and Terraform takes `project_id` and `environment`. The iOS and Android apps are production-only by design. They have no build flavors or Xcode configurations for staging, and every client endpoint is hard-coded to production:
+
+| Endpoint | Production value | Apple | Android |
+| --- | --- | --- | --- |
+| Push function | `https://us-central1-flashpaper-app.cloudfunctions.net/peerPush` | `PeerPush.swift` | `PeerPush.kt` |
+| Media relay | `wss://flashpaper-live.smelt-cash.workers.dev/v1` | `PhoneMedia.swift` | `PhoneMedia.kt` |
+| Invite link landing | `https://flashpaper-app.web.app/join/` | `PhoneGroupLink.swift` | `PhoneGroupLink.kt` |
+| Invite and Flash link host | `flashpaper.app`, `flashpaper.joeblau.com` | `apple/FlashpaperMessages/FlashMessage.swift` | `Constants.kt` (`INVITE_HOST`, `ACCEPTED_INVITE_HOSTS`) |
+| App Link hosts | `flashpaper-app.web.app`, `flashpaper.app`, `flashpaper.joeblau.com` | | `google/app/src/main/AndroidManifest.xml`, `google/feature/messages/src/main/AndroidManifest.xml` |
+
+The other Swift files are in `apple/Flashpaper/Types/World/Pairing/`, the Kotlin `PeerPush.kt`, `PhoneMedia.kt` and `PhoneGroupLink.kt` are in `google/core/cloud/src/main/kotlin/com/joeblau/flashpaper/core/cloud/`, and `Constants.kt` is in `google/core/model/src/main/kotlin/com/joeblau/flashpaper/core/model/`. Change all of them together, on both platforms, only when production moves. Do not point a release build at staging.
+
+Staging is tested with the emulators or with the production clients, never with staging builds of the apps. `npm run test:rules` in `google/cloud/functions` runs the security rules against the Firebase Auth, Firestore and Storage emulators, and `firebase emulators:start` in `google/cloud` starts the same emulators for manual checks. `npm test` in `relay/`, and `npm ci` then `npm test` in `google/cloud/functions` and `google/cloud/invites`, cover the server logic offline.
 
 ## Deploy and verify
 
