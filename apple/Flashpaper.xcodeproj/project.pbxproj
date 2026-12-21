@@ -949,6 +949,7 @@
 				DF85E74D7F913E1F547B770E /* Resources */,
 				377681444FB8F6BB979A5A14 /* Frameworks */,
 				15EF0FB3DBD87FB297B185E4 /* Embed App Extensions */,
+				FBA200000000000000000099 /* Verify Release Drive Download Key */,
 			);
 			buildRules = (
 			);
@@ -1073,6 +1074,29 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		FBA200000000000000000099 /* Verify Release Drive Download Key */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/GoogleService-Info.plist",
+			);
+			name = "Verify Release Drive Download Key";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "if [ \"$CONFIGURATION\" = \"Release\" ]; then\n  PLIST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/GoogleService-Info.plist\"\n  if [ ! -f \"$PLIST\" ]; then\n    echo \"error: Missing GoogleService-Info.plist in Release bundle.\" >&2\n    exit 1\n  fi\n  KEY=$(/usr/bin/plutil -extract DRIVE_DOWNLOAD_KEY raw \"$PLIST\" 2>/dev/null | /usr/bin/tr -d '[:space:]')\n  if [ -z \"$KEY\" ]; then\n    echo \"error: Missing or empty DRIVE_DOWNLOAD_KEY in GoogleService-Info.plist for Release build.\" >&2\n    exit 1\n  fi\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		01C64B6AF7E97FFB35F3331D /* Sources */ = {

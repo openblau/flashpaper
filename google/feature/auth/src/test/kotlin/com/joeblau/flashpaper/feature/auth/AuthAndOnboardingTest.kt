@@ -10,6 +10,8 @@ import com.joeblau.flashpaper.core.model.InboxTap
 import com.joeblau.flashpaper.core.model.MessageRepository
 import com.joeblau.flashpaper.core.model.PkiRepository
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
+import com.joeblau.flashpaper.core.model.ProfileName
+import com.joeblau.flashpaper.core.model.SquareCropRect
 import com.joeblau.flashpaper.core.sensors.SensorAccess
 import com.joeblau.flashpaper.core.sensors.SensorSharingPrompt
 import kotlinx.coroutines.CompletableDeferred
@@ -501,23 +503,23 @@ class AuthAndOnboardingTest {
     }
 
     @Test
-    fun `AvatarCompressor strictly enforces 32 KiB ceiling across iterative quality and downscale steps`() {
+    fun `AvatarCompressor strictly enforces 32,000 byte EXIF-safe ceiling across iterative quality and downscale steps`() {
         assertEquals(256, AvatarCompressor.MAX_DIMENSION_PX)
-        assertEquals(32_768, AvatarCompressor.MAX_BYTES)
+        assertEquals(32_000, AvatarCompressor.MAX_BYTES)
 
-        // Selects first quality that fits <= 32,768 bytes (exact boundary allowed, 32,769 rejected)
+        // Selects first quality that fits <= 32,000 bytes (exact boundary allowed, 32,001 rejected)
         val triedQualities = mutableListOf<Int>()
         val selected = AvatarCompressor.selectEncodedBytesWithinBudget { quality ->
             triedQualities.add(quality)
             when (quality) {
                 82 -> ByteArray(48_000)
-                65 -> ByteArray(32_769) // 1 byte over ceiling -> MUST reject
-                45 -> ByteArray(32_768) // exact 32 KiB ceiling -> MUST accept
+                65 -> ByteArray(32_001) // 1 byte over ceiling -> MUST reject
+                45 -> ByteArray(32_000) // exact 32,000 byte ceiling -> MUST accept
                 else -> ByteArray(10_000)
             }
         }
         assertNotNull(selected)
-        assertEquals(32_768, selected!!.size)
+        assertEquals(32_000, selected!!.size)
         assertEquals(listOf(82, 65, 45), triedQualities)
 
         // Downscale fallback triggers only when every quality at 256px exceeds 32 KiB

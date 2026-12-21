@@ -4,18 +4,34 @@ import android.content.res.Configuration
 import android.view.View
 import android.view.ViewParent
 import android.view.Window
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetDefaults
+import androidx.compose.material3.ModalBottomSheetProperties
+import androidx.compose.material3.SheetState
+import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import java.util.TreeMap
@@ -109,6 +125,7 @@ fun FlashpaperTheme(
     SystemBarIconsMatchTheme(darkTheme = useDark)
     CompositionLocalProvider(
         LocalDeviceDarkTheme provides deviceDark,
+        LocalFollowSystemTheme provides followSystemTheme,
         LocalConfiguration provides themedConfiguration,
     ) {
         MaterialTheme(
@@ -118,12 +135,78 @@ fun FlashpaperTheme(
     }
 }
 
+/**
+ * Shared [ModalBottomSheet] wrapper that re-applies [FlashpaperTheme] inside the bottom sheet's
+ * separate dialog window composition so `LocalConfiguration`, `isSystemInDarkTheme()`, nested
+ * sheets, and system-bar icon contrast stay consistent with the host theme.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FlashpaperModalBottomSheet(
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    sheetState: SheetState = rememberModalBottomSheetState(),
+    sheetMaxWidth: Dp = BottomSheetDefaults.SheetMaxWidth,
+    shape: Shape = BottomSheetDefaults.ExpandedShape,
+    containerColor: Color = BottomSheetDefaults.ContainerColor,
+    contentColor: Color = contentColorFor(containerColor),
+    tonalElevation: Dp = 0.dp,
+    scrimColor: Color = BottomSheetDefaults.ScrimColor,
+    dragHandle: @Composable (() -> Unit)? = { BottomSheetDefaults.DragHandle() },
+    contentWindowInsets: @Composable () -> WindowInsets = { BottomSheetDefaults.windowInsets },
+    properties: ModalBottomSheetProperties = ModalBottomSheetDefaults.properties,
+    followSystemTheme: Boolean = LocalFollowSystemTheme.current,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        sheetState = sheetState,
+        sheetMaxWidth = sheetMaxWidth,
+        shape = shape,
+        containerColor = containerColor,
+        contentColor = contentColor,
+        tonalElevation = tonalElevation,
+        scrimColor = scrimColor,
+        dragHandle = dragHandle,
+        contentWindowInsets = contentWindowInsets,
+        properties = properties,
+    ) {
+        FlashpaperTheme(followSystemTheme = followSystemTheme) {
+            content()
+        }
+    }
+}
+
+/**
+ * Shared [Dialog] wrapper that re-applies [FlashpaperTheme] inside the dialog's separate window
+ * composition so `LocalConfiguration`, `isSystemInDarkTheme()`, nested sheets, and system-bar
+ * icon contrast stay consistent with the host theme.
+ */
+@Composable
+fun FlashpaperDialog(
+    onDismissRequest: () -> Unit,
+    properties: DialogProperties = DialogProperties(),
+    followSystemTheme: Boolean = LocalFollowSystemTheme.current,
+    content: @Composable () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = properties,
+    ) {
+        FlashpaperTheme(followSystemTheme = followSystemTheme) {
+            content()
+        }
+    }
+}
+
 /** The device's own light/dark setting, ignoring any enclosing [FlashpaperTheme] override. */
 @Composable
 @ReadOnlyComposable
 fun isDeviceInDarkTheme(): Boolean = LocalDeviceDarkTheme.current ?: LocalConfiguration.current.isNightMode()
 
 private val LocalDeviceDarkTheme = compositionLocalOf<Boolean?> { null }
+private val LocalFollowSystemTheme = compositionLocalOf { false }
 
 private fun Configuration.isNightMode(): Boolean =
     (uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -154,10 +237,14 @@ private fun SystemBarIconsMatchTheme(darkTheme: Boolean) {
     DisposableEffect(view, darkTheme) {
         val window = view.hostWindow()
         if (view.isInEditMode || window == null) return@DisposableEffect onDispose {}
-        val requests = systemBarRequests.getOrPut(window) { SystemBarIconRequests(window) }
-        requests.put(order, lightIcons = !darkTheme)
+        val existing = systemBarRequests[window]
+        val requests = existing ?: SystemBarIconRequests.capture(window)
+        requests.put(window, order, lightIcons = !darkTheme)
+        if (existing == null) {
+            systemBarRequests[window] = requests
+        }
         onDispose {
-            if (requests.remove(order)) systemBarRequests.remove(window)
+            if (requests.remove(window, order)) systemBarRequests.remove(window)
         }
     }
 }
@@ -165,28 +252,39 @@ private fun SystemBarIconsMatchTheme(darkTheme: Boolean) {
 private var nextSystemBarRequestOrder = 0L
 private val systemBarRequests = WeakHashMap<Window, SystemBarIconRequests>()
 
-private class SystemBarIconRequests(window: Window) {
-    private val controller = WindowCompat.getInsetsController(window, window.decorView)
-    private val originalStatus = controller.isAppearanceLightStatusBars
-    private val originalNavigation = controller.isAppearanceLightNavigationBars
+internal class SystemBarIconRequests private constructor(
+    private val originalStatus: Boolean,
+    private val originalNavigation: Boolean,
+) {
     private val lightIconsByOrder = TreeMap<Long, Boolean>()
 
-    fun put(order: Long, lightIcons: Boolean) {
+    fun put(window: Window, order: Long, lightIcons: Boolean) {
         lightIconsByOrder[order] = lightIcons
-        apply()
+        apply(window)
     }
 
     /** Returns `true` once no request is left and the original icons are back. */
-    fun remove(order: Long): Boolean {
+    fun remove(window: Window, order: Long): Boolean {
         lightIconsByOrder.remove(order)
-        apply()
+        apply(window)
         return lightIconsByOrder.isEmpty()
     }
 
-    private fun apply() {
+    private fun apply(window: Window) {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
         val top = lightIconsByOrder.lastEntry()?.value
         controller.isAppearanceLightStatusBars = top ?: originalStatus
         controller.isAppearanceLightNavigationBars = top ?: originalNavigation
+    }
+
+    companion object {
+        fun capture(window: Window): SystemBarIconRequests {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            return SystemBarIconRequests(
+                originalStatus = controller.isAppearanceLightStatusBars,
+                originalNavigation = controller.isAppearanceLightNavigationBars,
+            )
+        }
     }
 }
 

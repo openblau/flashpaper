@@ -10,7 +10,10 @@ internal object BinaryPropertyList {
     private val HEADER = "bplist00".toByteArray(StandardCharsets.US_ASCII)
     private const val TRAILER_BYTES = 32
     private const val REFERENCE_BYTES = 8
-    private const val MAX_DEPTH = 64
+    internal const val MAX_DEPTH = 32
+    internal const val MAX_OBJECT_COUNT = 65_536
+    internal const val MAX_VISITED_OBJECTS = 4_096
+    internal const val MAX_DECODED_BYTES = 1_024 * 1_024
 
     fun isBinary(bytes: ByteArray): Boolean =
         bytes.size >= HEADER.size && bytes.copyOfRange(0, HEADER.size).contentEquals(HEADER)
@@ -121,7 +124,11 @@ internal object BinaryPropertyList {
         private val referenceSize: Int
         private val objectCount: Int
         private val topObject: Int
+        private val offsetTableOffsetInt: Int
         private val offsets: LongArray
+        private val visiting: BooleanArray
+        private var visitedObjects: Int = 0
+        private var decodedBytes: Int = 0
 
         init {
             require(bytes.size >= HEADER.size + TRAILER_BYTES) { "Truncated binary property list." }
@@ -134,74 +141,112 @@ internal object BinaryPropertyList {
             val top = trailer.long
             val offsetTableOffset = trailer.long
             require(offsetSize in 1..8 && referenceSize in 1..8) { "Invalid binary property-list reference sizes." }
-            require(count in 1..Int.MAX_VALUE.toLong() && top in 0 until count) { "Invalid binary property-list object table." }
-            require(offsetTableOffset >= HEADER.size && offsetTableOffset <= bytes.size - TRAILER_BYTES) {
+            require(count in 1..MAX_OBJECT_COUNT.toLong() && top in 0 until count) {
+                "Invalid binary property-list object table."
+            }
+            val trailerStart = (bytes.size - TRAILER_BYTES).toLong()
+            require(offsetTableOffset >= HEADER.size && offsetTableOffset <= trailerStart) {
                 "Invalid binary property-list offset table."
             }
-            require(offsetTableOffset + count * offsetSize <= bytes.size - TRAILER_BYTES) {
+            val availableOffsetTableBytes = trailerStart - offsetTableOffset
+            require(count <= availableOffsetTableBytes / offsetSize.toLong()) {
                 "Truncated binary property-list offset table."
             }
             objectCount = count.toInt()
             topObject = top.toInt()
+            offsetTableOffsetInt = offsetTableOffset.toInt()
+            visiting = BooleanArray(objectCount)
             offsets = LongArray(objectCount) { index ->
-                readUnsigned(offsetTableOffset + index * offsetSize, offsetSize)
+                readUnsigned(offsetTableOffset + index.toLong() * offsetSize.toLong(), offsetSize)
             }
         }
 
         fun decode(): Any? = readObject(topObject, 0)
 
+        private fun remainingBytes(position: Position): Int =
+            (offsetTableOffsetInt - position.value).coerceAtLeast(0)
+
+        private fun chargeDecodedBytes(amount: Int) {
+            require(amount >= 0 && amount <= MAX_DECODED_BYTES - decodedBytes) {
+                "Binary property-list exceeds maximum decoded byte budget."
+            }
+            decodedBytes += amount
+        }
+
         private fun readObject(index: Int, depth: Int): Any? {
             require(index in offsets.indices && depth <= MAX_DEPTH) { "Invalid binary property-list object reference." }
+            require(!visiting[index]) { "Cyclic binary property-list object reference." }
+            visitedObjects += 1
+            require(visitedObjects <= MAX_VISITED_OBJECTS) {
+                "Binary property-list exceeds maximum visited object budget."
+            }
             val start = offsets[index]
-            require(start >= HEADER.size && start < bytes.size - TRAILER_BYTES) { "Invalid binary property-list object offset." }
-            val position = Position(start.toInt())
-            val marker = readByte(position).toInt() and 0xFF
-            val type = marker and 0xF0
-            val info = marker and 0x0F
-            return when (type) {
-                0x00 -> when (info) {
-                    0x00 -> null
-                    0x08 -> false
-                    0x09 -> true
-                    else -> throw IllegalArgumentException("Unsupported binary property-list simple value.")
-                }
-                0x10 -> {
-                    val size = 1 shl info
-                    require(size in 1..8) { "Invalid binary property-list integer size." }
-                    readSigned(position, size)
-                }
-                0x40 -> {
-                    val length = readLength(info, position)
-                    ByteArray(length).also { value ->
-                        repeat(length) { value[it] = readByte(position) }
+            require(start >= HEADER.size && start < offsetTableOffsetInt) { "Invalid binary property-list object offset." }
+            visiting[index] = true
+            try {
+                val position = Position(start.toInt())
+                val marker = readByte(position).toInt() and 0xFF
+                val type = marker and 0xF0
+                val info = marker and 0x0F
+                return when (type) {
+                    0x00 -> when (info) {
+                        0x00 -> null
+                        0x08 -> false
+                        0x09 -> true
+                        else -> throw IllegalArgumentException("Unsupported binary property-list simple value.")
                     }
-                }
-                0x50 -> {
-                    val length = readLength(info, position)
-                    String(readBytes(position, length), StandardCharsets.US_ASCII)
-                }
-                0x60 -> {
-                    val length = readLength(info, position)
-                    String(readBytes(position, Math.multiplyExact(length, 2)), StandardCharsets.UTF_16BE)
-                }
-                0xA0 -> {
-                    val count = readLength(info, position)
-                    val references = readReferences(position, count)
-                    references.map { readObject(it, depth + 1) }
-                }
-                0xD0 -> {
-                    val count = readLength(info, position)
-                    val keys = readReferences(position, count)
-                    val values = readReferences(position, count)
-                    LinkedHashMap<String, Any?>(count).also { result ->
-                        repeat(count) { item ->
-                            val key = readObject(keys[item], depth + 1) as? String
-                                ?: throw IllegalArgumentException("Binary property-list dictionary key must be a string.")
-                            result[key] = readObject(values[item], depth + 1)
+                    0x10 -> {
+                        val size = 1 shl info
+                        require(size in 1..8) { "Invalid binary property-list integer size." }
+                        readSigned(position, size)
+                    }
+                    0x40 -> {
+                        val length = readLength(info, position)
+                        require(length <= remainingBytes(position)) { "Truncated binary property-list data payload." }
+                        chargeDecodedBytes(length)
+                        readBytes(position, length)
+                    }
+                    0x50 -> {
+                        val length = readLength(info, position)
+                        require(length <= remainingBytes(position)) { "Truncated binary property-list ASCII string." }
+                        chargeDecodedBytes(length)
+                        String(readBytes(position, length), StandardCharsets.US_ASCII)
+                    }
+                    0x60 -> {
+                        val length = readLength(info, position)
+                        val byteLength = Math.multiplyExact(length, 2)
+                        require(byteLength <= remainingBytes(position)) { "Truncated binary property-list UTF-16 string." }
+                        chargeDecodedBytes(byteLength)
+                        String(readBytes(position, byteLength), StandardCharsets.UTF_16BE)
+                    }
+                    0xA0 -> {
+                        val count = readLength(info, position)
+                        require(count <= MAX_VISITED_OBJECTS && count <= remainingBytes(position) / referenceSize) {
+                            "Truncated binary property-list array."
+                        }
+                        val references = readReferences(position, count)
+                        references.map { readObject(it, depth + 1) }
+                    }
+                    0xD0 -> {
+                        val count = readLength(info, position)
+                        val pairStride = Math.multiplyExact(referenceSize, 2)
+                        require(count <= MAX_VISITED_OBJECTS && count <= remainingBytes(position) / pairStride) {
+                            "Truncated binary property-list dictionary."
+                        }
+                        val keys = readReferences(position, count)
+                        val values = readReferences(position, count)
+                        LinkedHashMap<String, Any?>(count).also { result ->
+                            repeat(count) { item ->
+                                val key = readObject(keys[item], depth + 1) as? String
+                                    ?: throw IllegalArgumentException("Binary property-list dictionary key must be a string.")
+                                result[key] = readObject(values[item], depth + 1)
+                            }
                         }
                     }
+                    else -> throw IllegalArgumentException("Unsupported binary property-list object type 0x${type.toString(16)}.")
                 }
-                else -> throw IllegalArgumentException("Unsupported binary property-list object type 0x${type.toString(16)}.")
+            } finally {
+                visiting[index] = false
             }
         }
 
@@ -217,6 +262,9 @@ internal object BinaryPropertyList {
         }
 
         private fun readReferences(position: Position, count: Int): IntArray {
+            require(count >= 0 && count <= remainingBytes(position) / referenceSize) {
+                "Truncated binary property-list reference table."
+            }
             val result = IntArray(count)
             repeat(count) { index ->
                 val reference = readUnsigned(position, referenceSize)
@@ -227,12 +275,12 @@ internal object BinaryPropertyList {
         }
 
         private fun readByte(position: Position): Byte {
-            require(position.value < bytes.size - TRAILER_BYTES) { "Truncated binary property-list value." }
+            require(position.value < offsetTableOffsetInt) { "Truncated binary property-list value." }
             return bytes[position.value++]
         }
 
         private fun readBytes(position: Position, count: Int): ByteArray {
-            require(count >= 0 && position.value <= bytes.size - TRAILER_BYTES - count) {
+            require(count >= 0 && position.value <= offsetTableOffsetInt - count) {
                 "Truncated binary property-list payload."
             }
             return bytes.copyOfRange(position.value, position.value + count).also { position.value += count }
@@ -249,7 +297,12 @@ internal object BinaryPropertyList {
 
         private fun readUnsigned(offset: Long, size: Int): Long {
             require(offset >= 0 && size in 1..8 && offset + size <= bytes.size) { "Truncated binary property-list integer." }
-            return readUnsigned(Position(offset.toInt()), size)
+            var result = 0L
+            var cursor = offset.toInt()
+            repeat(size) {
+                result = (result shl 8) or (bytes[cursor++].toLong() and 0xFFL)
+            }
+            return result
         }
 
         private fun readUnsigned(position: Position, size: Int): Long {

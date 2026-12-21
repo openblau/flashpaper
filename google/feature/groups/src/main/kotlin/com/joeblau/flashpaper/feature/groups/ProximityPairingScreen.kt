@@ -77,7 +77,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -119,7 +118,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -129,6 +127,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.design.FlashpaperDialog
+import com.joeblau.flashpaper.core.design.FlashpaperModalBottomSheet
+import com.joeblau.flashpaper.core.design.findActivity
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.GroupRepository
 import com.joeblau.flashpaper.core.model.HapticCue
@@ -687,6 +688,7 @@ class ProximityPairingViewModel(
     private val pkiRepository: PkiRepository?,
     private val peerNotifications: PeerNotifications? = null,
     private val phoneSessionFactory: PhonePairingDeviceFactory? = null,
+    initialGroupId: String? = initialGroup?.id,
 ) : ViewModel() {
     private val _phone = MutableStateFlow<PhonePairingState>(PhonePairingState.Searching)
     val phone = _phone.asStateFlow()
@@ -720,11 +722,30 @@ class ProximityPairingViewModel(
             return
         }
         if (!joinGate.tryStart(session)) return
-        _phone.value = PhonePairingState.Paired(
-            membership = row.copy(state = PhoneMembership.State.JOINING),
-            failed = false,
-            connecting = true,
-        )
+        val started = run {
+            var transitioned = false
+            _phone.update { live ->
+                val livePaired = live as? PhonePairingState.Paired ?: return@update live
+                val liveRow = livePaired.membership ?: return@update live
+                if (liveRow.group != row.group || liveRow.peer != row.peer || liveRow.generation != row.generation) {
+                    return@update live
+                }
+                if (liveRow.state == PhoneMembership.State.MEMBER) {
+                    return@update PhonePairingState.Paired(membership = liveRow, failed = false, connecting = false)
+                }
+                transitioned = true
+                PhonePairingState.Paired(
+                    membership = liveRow.copy(state = PhoneMembership.State.JOINING),
+                    failed = false,
+                    connecting = true,
+                )
+            }
+            transitioned
+        }
+        if (!started) {
+            joinGate.finish(session)
+            return
+        }
         joinJob = viewModelScope.launch {
             try {
                 val failed = try {
@@ -739,23 +760,56 @@ class ProximityPairingViewModel(
                     it.peer == row.peer && it.group == row.group && !it.owned && it.generation == row.generation
                 }
                 if (currentJoinSession() === session) {
-                    _phone.value = when {
-                        latest != null -> PhonePairingState.Paired(
-                            membership = latest,
-                            failed = failed && latest.state != PhoneMembership.State.MEMBER,
-                            connecting = false,
-                        )
-                        failed -> PhonePairingState.Paired(row.copy(state = PhoneMembership.State.JOINING), failed = true, connecting = false)
-                        else -> PhonePairingState.Failed(
-                            "This invitation is no longer available. Ask the group owner for a new invitation.",
-                        )
+                    _phone.update { live ->
+                        if (currentJoinSession() !== session) return@update live
+                        val liveRow = (live as? PhonePairingState.Paired)?.membership
+                        if (liveRow != null &&
+                            liveRow.peer == row.peer &&
+                            liveRow.group == row.group &&
+                            liveRow.generation == row.generation &&
+                            liveRow.state == PhoneMembership.State.MEMBER
+                        ) {
+                            return@update PhonePairingState.Paired(
+                                membership = liveRow,
+                                failed = false,
+                                connecting = false,
+                            )
+                        }
+                        when {
+                            latest != null -> PhonePairingState.Paired(
+                                membership = latest,
+                                failed = failed && latest.state != PhoneMembership.State.MEMBER,
+                                connecting = false,
+                            )
+                            failed -> PhonePairingState.Paired(
+                                membership = row.copy(state = PhoneMembership.State.JOINING),
+                                failed = true,
+                                connecting = false,
+                            )
+                            else -> PhonePairingState.Failed(
+                                "This invitation is no longer available. Ask the group owner for a new invitation.",
+                            )
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 if (currentJoinSession() === session) {
-                    _phone.value = PhonePairingState.Paired(row.copy(state = PhoneMembership.State.JOINING), failed = true, connecting = false)
+                    _phone.update { live ->
+                        if (currentJoinSession() !== session) return@update live
+                        val liveRow = (live as? PhonePairingState.Paired)?.membership
+                        if (liveRow != null &&
+                            liveRow.peer == row.peer &&
+                            liveRow.group == row.group &&
+                            liveRow.generation == row.generation &&
+                            liveRow.state == PhoneMembership.State.MEMBER
+                        ) {
+                            PhonePairingState.Paired(membership = liveRow, failed = false, connecting = false)
+                        } else {
+                            PhonePairingState.Paired(row.copy(state = PhoneMembership.State.JOINING), failed = true, connecting = false)
+                        }
+                    }
                 }
             } finally {
                 joinGate.finish(session)
@@ -777,10 +831,21 @@ class ProximityPairingViewModel(
     }
 
 
+    private var pendingInitialGroupId: String? = initialGroupId?.takeIf { it.isNotBlank() }
+
+    private val resolvedInitialGroup: FlashGroup? = initialGroup
+        ?: pendingInitialGroupId?.let { targetId ->
+            groupRepository.groups.value.firstOrNull { it.id == targetId && it.isOwned }
+        }
+
     private val _screenState = MutableStateFlow(
         ProximityPairingScreenState(
-            selectedMode = if (initialGroup != null) PairingMode.SHARE else PairingMode.JOIN,
-            selectedGroup = initialGroup,
+            selectedMode = if (resolvedInitialGroup != null || pendingInitialGroupId != null) {
+                PairingMode.SHARE
+            } else {
+                PairingMode.JOIN
+            },
+            selectedGroup = resolvedInitialGroup,
             availableGroups = groupRepository.groups.value,
         ),
     )
@@ -896,6 +961,8 @@ class ProximityPairingViewModel(
                         offer = { push.nearbyOffer(requireNotNull(sharedGroup), it) },
                         receiveOffer = push::receiveOffer,
                         withdrawOffer = push::withdrawNearbyOffer,
+                        receiveNearbyOffer = push::receiveNearbyOffer,
+                        discardJoinerOffer = push::discardProvisionalOffer,
                     ) { state -> onState(state) }
                     if (generation != commandGeneration) {
                         newDevice.stop()
@@ -937,13 +1004,27 @@ class ProximityPairingViewModel(
     private suspend fun collectPhoneMembershipUpdates(push: PeerNotifications, generation: Long) {
         push.groupChanges.collect {
             if (generation != commandGeneration) return@collect
-            val currentPhone = _phone.value as? PhonePairingState.Paired ?: return@collect
-            val row = currentPhone.membership ?: return@collect
+            val snapshotPhone = _phone.value as? PhonePairingState.Paired ?: return@collect
+            val row = snapshotPhone.membership ?: return@collect
             val next = push.memberships().firstOrNull {
                 !it.owned && it.group == row.group && it.peer == row.peer && it.generation == row.generation
             }
             if (generation != commandGeneration) return@collect
-            _phone.value = currentPhone.withUpdatedMembership(next)
+            _phone.update { live ->
+                if (generation != commandGeneration) return@update live
+                val livePaired = live as? PhonePairingState.Paired ?: return@update live
+                val liveRow = livePaired.membership ?: return@update live
+                if (liveRow.group != row.group || liveRow.peer != row.peer || liveRow.generation != row.generation) {
+                    return@update live
+                }
+                if (liveRow.state == PhoneMembership.State.MEMBER &&
+                    next != null &&
+                    next.state != PhoneMembership.State.MEMBER
+                ) {
+                    return@update livePaired
+                }
+                livePaired.withUpdatedMembership(next)
+            }
         }
     }
 
@@ -958,10 +1039,14 @@ class ProximityPairingViewModel(
         val phoneLink = peerNotifications?.canonicalPhoneLink(rawUrl)
         if (phoneLink != null) {
             val push = requireNotNull(peerNotifications)
-            // A repeated read of the same link must not cancel a join that may already have posted its request.
-            if (phoneLinkJoinUrl == phoneLink &&
-                (_phone.value is PhonePairingState.Exchanging || _phone.value is PhonePairingState.Paired)
-            ) {
+            // Deduplicate only an in-flight exchange/retry or an already confirmed membership;
+            // re-scanning a link while idle in JOINING/INVITED (e.g. after a dropped push) retries it (F084).
+            val currentPhone = _phone.value
+            val alreadyInFlightOrMember = currentPhone is PhonePairingState.Exchanging ||
+                (currentPhone as? PhonePairingState.Paired)?.let {
+                    it.connecting || it.membership?.state == PhoneMembership.State.MEMBER
+                } == true
+            if (phoneLinkJoinUrl == phoneLink && alreadyInFlightOrMember) {
                 return true
             }
             stopPhone()
@@ -1051,9 +1136,14 @@ class ProximityPairingViewModel(
     private fun syncAvailableGroups(all: List<FlashGroup>) {
         val groups = all.filter { it.isOwned }
         val prev = _screenState.value
-        val refreshedSelected = prev.selectedGroup?.let { sel ->
-            groups.firstOrNull { it.id == sel.id }
-        } ?: groups.firstOrNull()
+        val pendingTarget = pendingInitialGroupId?.let { targetId ->
+            groups.firstOrNull { it.id == targetId }?.also { pendingInitialGroupId = null }
+        }
+        val refreshedSelected = pendingTarget
+            ?: prev.selectedGroup?.let { sel ->
+                groups.firstOrNull { it.id == sel.id }
+            }
+            ?: groups.firstOrNull()
 
         _screenState.update {
             it.copy(
@@ -1089,6 +1179,7 @@ class ProximityPairingViewModel(
         private val messageRepository: MessageRepository? = null,
         private val initialGroup: FlashGroup? = null,
         private val externalCoordinator: ProximityPairingCoordinator? = null,
+        private val initialGroupId: String? = initialGroup?.id,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1110,6 +1201,7 @@ class ProximityPairingViewModel(
                 appContext = context.applicationContext,
                 pkiRepository = pkiRepository,
                 peerNotifications = peerNotifications,
+                initialGroupId = initialGroupId,
             ) as T
         }
     }
@@ -1140,15 +1232,24 @@ fun ProximityPairingScreen(
     onRequestCameraQrScan: (((String) -> Unit) -> Unit)? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    initialGroupId: String? = initialGroup?.id,
 ) {
     val context = LocalContext.current
+    // Freeze the initial group identifier for the lifetime of this destination so NavHost exit
+    // transitions or parent recompositions can never allocate a second ViewModel in JOIN mode (F182).
+    val frozenInitialGroupId = remember { initialGroupId?.takeIf { it.isNotBlank() } ?: initialGroup?.id }
+    val viewModelKey = "proximity_pairing_${frozenInitialGroupId ?: "join"}"
     val viewModel: ProximityPairingViewModel = viewModel(
-        key = "proximity_pairing_${initialGroup?.id ?: "join"}",
+        key = viewModelKey,
         factory = remember(
             pairingCloudRepository,
             groupRepository,
             haptics,
-            initialGroup?.id,
+            peerNotifications,
+            pkiRepository,
+            userRepository,
+            messageRepository,
+            frozenInitialGroupId,
             externalCoordinator,
         ) {
             ProximityPairingViewModel.Factory(
@@ -1162,6 +1263,7 @@ fun ProximityPairingScreen(
                 messageRepository = messageRepository,
                 initialGroup = initialGroup,
                 externalCoordinator = externalCoordinator,
+                initialGroupId = frozenInitialGroupId,
             )
         },
     )
@@ -1645,7 +1747,7 @@ fun ProximityPairingScreen(
 
     // Inline Group Editor modal (preserves active coordinator session underneath)
     if (showInlineGroupEditor) {
-        Dialog(
+        FlashpaperDialog(
             onDismissRequest = { showInlineGroupEditor = false },
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
@@ -1944,7 +2046,7 @@ private fun ShareQrFallbackSheet(
         }
     }
 
-    ModalBottomSheet(
+    FlashpaperModalBottomSheet(
         onDismissRequest = {
             haptics?.play(HapticCue.CANCEL)
             onDismiss()
@@ -2106,7 +2208,7 @@ private fun JoinQrFallbackSheet(
         }
     }
 
-    ModalBottomSheet(
+    FlashpaperModalBottomSheet(
         onDismissRequest = {
             haptics?.play(HapticCue.CANCEL)
             onDismiss()
@@ -2271,12 +2373,6 @@ private fun resolvePairingIcon(kind: PairingIconKind): ImageVector = when (kind)
 private fun isReduceMotionEnabled(context: Context): Boolean = runCatching {
     Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f) == 0f
 }.getOrDefault(false)
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
 
 private fun decodeQrInviteFromUri(
     context: Context,

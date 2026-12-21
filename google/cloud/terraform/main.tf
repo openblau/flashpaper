@@ -123,6 +123,16 @@ resource "google_firestore_field" "stream_tickets_expiry" {
   ttl_config {}
 }
 
+resource "google_firestore_field" "video_envelopes_expiry" {
+  project    = var.project_id
+  database   = google_firestore_database.default.name
+  collection = "videoEnvelopes"
+  field      = "expiresAt"
+  # Matches firestore.indexes.json: TTL cleanup for undelivered VideoEnvelopes when a recipient departs.
+  index_config {}
+  ttl_config {}
+}
+
 # -----------------------------------------------------------------------------
 # Cloud Storage Buckets (Replaces CloudKit CKAsset)
 # -----------------------------------------------------------------------------

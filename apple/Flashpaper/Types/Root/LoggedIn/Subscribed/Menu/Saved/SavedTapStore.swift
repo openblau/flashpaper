@@ -73,10 +73,19 @@ nonisolated struct SavedTapStore: Sendable {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try folder.setResourceValues(values)
-        // Both paths are in Application Support. Linking gives the archive its
-        // own lifetime before a swipe can unlink the inbox file, even for large videos.
+        // Both paths are normally in Application Support. Linking gives the archive its
+        // own lifetime before a swipe can unlink the inbox file, even for large videos;
+        // fall back to an atomic copy if linking across volumes fails (F030).
         guard !contains(source) else { return }
-        try FileManager.default.linkItem(at: source, to: destination(for: source))
+        let target = destination(for: source)
+        do {
+            try FileManager.default.linkItem(at: source, to: target)
+        } catch {
+            let staging = directory.appending(component: ".staging-\(UUID().uuidString)-\(source.lastPathComponent)")
+            defer { try? FileManager.default.removeItem(at: staging) }
+            try FileManager.default.copyItem(at: source, to: staging)
+            try FileManager.default.moveItem(at: staging, to: target)
+        }
     }
 
     func remove(_ source: URL) throws {

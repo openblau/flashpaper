@@ -47,11 +47,14 @@ class MessagesManifestTest {
         assertEquals("true", (canonical.first as Element).getAttribute("android:autoVerify"))
         assertEquals("/flash/v1/", canonical.second.getAttribute("android:pathPrefix"))
 
-        val apple = dataElements.single { (_, data) ->
-            data.getAttribute("android:host") == "flashpaper.joeblau.com" &&
-                data.getAttribute("android:scheme") == "https"
-        }
-        assertEquals("/", apple.second.getAttribute("android:path"))
+        // F125: Never declare a root `android:path="/"` autoVerify filter on flashpaper.joeblau.com,
+        // because Android IntentFilters cannot match URL fragments and would hijack the homepage.
+        assertFalse(
+            dataElements.any { (_, data) ->
+                data.getAttribute("android:host") == "flashpaper.joeblau.com" &&
+                    data.getAttribute("android:path") == "/"
+            },
+        )
         assertFalse(
             dataElements.any { (_, data) ->
                 data.getAttribute("android:host") == "flashpaper.joeblau.com" &&

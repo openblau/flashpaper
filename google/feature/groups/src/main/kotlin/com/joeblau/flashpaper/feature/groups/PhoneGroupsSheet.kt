@@ -180,7 +180,6 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
         if (status.isNotEmpty()) Text(status, Modifier.padding(horizontal = 16.dp))
         return
     }
-    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { !busy })
     fun close() {
         selected = null
         status = ""
@@ -190,19 +189,14 @@ internal fun PhoneGroupRows(push: PeerNotifications, rows: List<PhoneMembership>
         if (joined) push.requestPhoneRoster(current)
     }
     val endAction = if (joined) "Leave Group" else "Decline Invitation"
-    ModalBottomSheet(onDismissRequest = { if (!busy) close() }, sheetState = sheet) {
+    BusyModalBottomSheet(busy = busy, onDismiss = ::close) { hideAndThen ->
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(current.title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                TextButton(enabled = !busy, onClick = {
-                    scope.launch {
-                        sheet.hide()
-                        if (!sheet.isVisible) close()
-                    }
-                }) { Text("Done") }
+                TextButton(enabled = !busy, onClick = { hideAndThen { close() } }) { Text("Done") }
             }
             val people = rosters[current]?.people.orEmpty()
             if (joined && people.isNotEmpty()) {

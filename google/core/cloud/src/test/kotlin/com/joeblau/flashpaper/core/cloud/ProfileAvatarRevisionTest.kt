@@ -59,14 +59,16 @@ class ProfileAvatarRevisionTest {
             users.applyRestoredPrivateAvatar(first, byteArrayOf(1, 2, 3))
             assertEquals(first, auth.currentUserOrNull())
 
-            // Different bytes at the same path, with a null avatarUrl both times.
+            // Different bytes write to a new revisioned content-addressed path and remove the superseded file.
             clock.set(30_000L)
             users.applyRestoredPrivateAvatar(first, byteArrayOf(4, 5, 6))
             val second = auth.currentUserOrNull()!!
 
-            assertEquals(path, second.localAvatarPath)
+            assertNotNull(second.localAvatarPath)
+            assertNotEquals(path, second.localAvatarPath)
+            assertEquals(false, File(path).exists())
             assertEquals(null, second.avatarUrl)
-            assertArrayEquals(byteArrayOf(4, 5, 6), File(path).readBytes())
+            assertArrayEquals(byteArrayOf(4, 5, 6), File(second.localAvatarPath!!).readBytes())
             assertEquals(30_000L, second.updatedAtEpochMs)
             assertNotEquals(profileAvatarCacheKey(first), profileAvatarCacheKey(second))
         } finally {

@@ -117,8 +117,9 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     private(set) var configured = false
     private var generation: UUID?
     var isStarted: Bool { generation != nil }
-    // Messages can change camera permission while the extension stays loaded.
+    // Messages can change camera and microphone permissions while the extension stays loaded.
     var videoAuthorization: () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .video) }
+    var audioAuthorization: () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .audio) }
     var hasVideoDevice: () -> Bool = { AVCaptureDevice.default(for: .video) != nil }
     var requestAccess: () async -> Bool = {
         let authorized = await AVCaptureDevice.requestAccess(for: .video)
@@ -130,8 +131,12 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     private var delay: Task<Void, Never>?
     private var modeTransition = RecordingModeTransition()
     private let processedPhotos = Mutex<Set<Int64>>([])
+    private let activePhotoID = Mutex<Int64?>(nil)
+    private var photoPending = false {
+        didSet { editor.isUserInteractionEnabled = !pressed && photoID == nil && !photoPending }
+    }
     var photoID: Int64? {
-        didSet { editor.isUserInteractionEnabled = photoID == nil && !pressed }
+        didSet { editor.isUserInteractionEnabled = photoID == nil && !pressed && !photoPending }
     }
     private var ready = false
     private var recording = false {
@@ -141,7 +146,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         }
     }
     private var pressed = false {
-        didSet { editor.isUserInteractionEnabled = !pressed && photoID == nil }
+        didSet { editor.isUserInteractionEnabled = !pressed && photoID == nil && !photoPending }
     }
 
     init(camera: CameraSessionController = CameraSessionController()) {
@@ -334,6 +339,9 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
                 stop()
                 start()
             } else {
+                if audioAuthorization() == .authorized {
+                    camera.enableMicrophoneIfNeeded()
+                }
                 camera.startRunningIfNeeded()
             }
             return
@@ -355,8 +363,10 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         if !configured {
             preview.session = camera.session
             camera.attachPreviewLayer(preview)
-            camera.bootstrap(includeMicrophone: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+            camera.bootstrap(includeMicrophone: audioAuthorization() == .authorized)
             configured = true
+        } else if audioAuthorization() == .authorized {
+            camera.enableMicrophoneIfNeeded()
         }
         // Messages can activate us before iOS grants foreground camera access.
         // AVFoundation resumes that start itself when the drawer finishes opening.
@@ -364,8 +374,8 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         let availability = session.publisher(for: \.isRunning)
             .combineLatest(session.publisher(for: \.isInterrupted))
             .receive(on: DispatchQueue.main)
-            .map { [output = camera.photoOutput] running, interrupted in
-                running && !interrupted && output.connection(with: .video) != nil
+            .map { [weak camera] running, interrupted in
+                running && !interrupted && (camera?.hasPhotoVideoConnection == true)
             }
         observePreview(availability)
         camera.startRunningIfNeeded()
@@ -406,7 +416,9 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
         generation = nil
         previewObservation = nil
         retryDelay?.cancel()
+        photoPending = false
         photoID = nil
+        activePhotoID.withLock { $0 = nil }
         processedPhotos.withLock { $0.removeAll() }
         cancelPress()
         if configured { camera.stopRunning() }
@@ -436,7 +448,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
         guard editor.mode == .none else { return false }
         guard gesture === zoomDrag else { return super.gestureRecognizerShouldBegin(gesture) }
-        guard ready, photoID == nil else { return false }
+        guard ready, photoID == nil, !photoPending else { return false }
         if pressed { return true }
         // Leave drags originating at the drawer handle to Messages.
         let delta = zoomDrag.translation(in: self)
@@ -445,7 +457,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     }
 
     @objc private func dragZoom(_ gesture: UIPanGestureRecognizer) {
-        guard ready, photoID == nil,
+        guard ready, photoID == nil, !photoPending,
               gesture.state == .began || gesture.state == .changed || gesture.state == .ended else { return }
         let delta = gesture.translation(in: window).y
         gesture.setTranslation(.zero, in: window)
@@ -459,7 +471,7 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     }
 
     @objc private func press() {
-        guard ready, !pressed, photoID == nil, editor.mode == .none else { return }
+        guard ready, !pressed, photoID == nil, !photoPending, editor.mode == .none else { return }
         pressed = true
         camera.primeRecording(at: CMClock.hostTimeClock.time)
         let start = ContinuousClock.now
@@ -477,36 +489,67 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     }
 
     @objc private func releaseShutter() {
-        let takePhoto = pressed && !recording && ready && photoID == nil
+        let takePhoto = pressed && !recording && ready && photoID == nil && !photoPending
         cancelPress()
         guard takePhoto else { return }
         Haptics.play(.shutter)
-        guard camera.hasActivePhotoConnection else {
+        processedPhotos.withLock { $0.removeAll() }
+        photoPending = true
+        let accepted = camera.capturePhoto(
+            options: .messages,
+            delegate: self,
+            onAccepted: { [weak self] id in
+                self?.activePhotoID.withLock { $0 = id }
+                Task { @MainActor [weak self] in
+                    guard let self, self.photoPending else { return }
+                    self.photoID = id
+                    self.photoPending = false
+                }
+            },
+            onUnavailable: { [weak self] in
+                guard let self else { return }
+                self.photoPending = false
+                self.photoID = nil
+                self.activePhotoID.withLock { $0 = nil }
+                self.onError?("The camera is temporarily unavailable.")
+            }
+        )
+        guard accepted else {
+            photoPending = false
             onError?("The camera is temporarily unavailable.")
             return
         }
-        let settings = AVCapturePhotoSettings()
-        photoID = settings.uniqueID
-        processedPhotos.withLock { $0.removeAll() }
-        camera.photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         photoProcessed(photo.resolvedSettings.uniqueID, data: error == nil ? photo.fileDataRepresentation() : nil)
     }
 
+    private func matchesActivePhoto(_ id: Int64) -> Bool {
+        if let photoID { return photoID == id }
+        return activePhotoID.withLock { $0 == id }
+    }
+
+    private func clearActivePhoto(_ id: Int64) {
+        if photoID == id { photoID = nil }
+        photoPending = false
+        activePhotoID.withLock { if $0 == id { $0 = nil } }
+    }
+
     nonisolated func photoProcessed(_ id: Int64, data: Data?) {
         _ = processedPhotos.withLock { $0.insert(id) }
         Task { @MainActor [weak self] in
-            guard let self, id == photoID else { return }
+            guard let self, matchesActivePhoto(id) else { return }
+            photoID = id
+            photoPending = false
             do {
                 guard let data else { throw FlashMedia.Failure.unreadable }
                 let media = try await FlashMedia.photoData(data)
-                guard id == photoID else { return }
+                guard matchesActivePhoto(id) else { return }
                 onCapture?(media)
             } catch {
-                guard id == photoID else { return }
-                photoID = nil
+                guard matchesActivePhoto(id) else { return }
+                clearActivePhoto(id)
                 onError?("Couldn’t take this photo. Try again.")
             }
         }
@@ -521,8 +564,8 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     nonisolated func photoCaptureFinished(_ id: Int64) {
         guard processedPhotos.withLock({ !$0.contains(id) }) else { return }
         Task { @MainActor [weak self] in
-            guard let self, photoID == id else { return }
-            photoID = nil
+            guard let self, matchesActivePhoto(id) else { return }
+            clearActivePhoto(id)
             onError?("Couldn’t take this photo. Try again.")
         }
     }
@@ -530,18 +573,22 @@ final class FlashCamera: UIView, AVCapturePhotoCaptureDelegate {
     private func beginMovie(start: ContinuousClock.Instant = .now) {
         guard pressed, !recording, let id = generation else { return }
         delay?.cancel()
-        guard camera.isVideoOnly || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+        let audio = audioAuthorization()
+        guard camera.isVideoOnly || audio == .authorized else {
             cancelPress()
-            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            if audio == .notDetermined {
                 Task { [weak self] in
                     if await AVCaptureDevice.requestAccess(for: .audio) == true {
-                        self?.camera.restoreMicrophone()
+                        self?.camera.enableMicrophoneIfNeeded()
                     }
                 }
             } else {
                 onError?("Allow microphone access for Flashpaper in Settings to record video with sound.")
             }
             return
+        }
+        if audio == .authorized {
+            camera.enableMicrophoneIfNeeded()
         }
         guard let files = try? FlashFiles() else {
             cancelPress()

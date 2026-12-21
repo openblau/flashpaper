@@ -9,14 +9,18 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.util.Log
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.preferencesDataStoreFile
 import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.Constants
+import com.joeblau.flashpaper.core.model.ProfileAvatarProcessor
+import com.joeblau.flashpaper.core.model.ProfileName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -67,6 +71,7 @@ object CloudSchema {
     const val COLLECTION_PUBLIC_KEYS: String = "publicKeys"
     const val SUBCOLLECTION_PRIVATE_KEYS: String = "privateKeys"
     const val COLLECTION_GROUPS: String = "groups"
+    const val COLLECTION_DELETED_GROUPS: String = "deletedGroups"
     const val COLLECTION_INVITES: String = "invites"
     const val SUBCOLLECTION_MESSAGES: String = "messages"
     const val SUBCOLLECTION_VIDEO_ENVELOPES: String = "videoEnvelopes"
@@ -79,7 +84,7 @@ object CloudSchema {
     private val GROUP_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,$MAX_GROUP_ID_LENGTH}")
     private val MEMBER_UID_PATTERN = Regex("[A-Za-z0-9._-]{1,128}")
 
-    fun isValidGroupId(id: String): Boolean = GROUP_ID_PATTERN.matches(id)
+    fun isValidGroupId(id: String): Boolean = id != "public" && GROUP_ID_PATTERN.matches(id)
 
     fun isUsableMemberUid(uid: String): Boolean = uid != "." && uid != ".." && MEMBER_UID_PATTERN.matches(uid)
 
@@ -102,6 +107,18 @@ object CloudSchema {
         "$COLLECTION_USERS/$uid/$SUBCOLLECTION_DEVICES/$deviceId"
 
     fun userAliasDocumentId(uid: String): String = "flashpaper-user-$uid"
+
+    private val HEX_64_PATTERN = Regex("^[0-9a-f]{64}$")
+
+    fun isOwnedPublicKeyDoc(docId: String, uid: String): Boolean {
+        if (!AccountIdentifier.isValid(uid)) return false
+        val base = publicKeyDocumentId(uid)
+        if (docId == uid || docId == base) return true
+        val prefix = "$base-"
+        return docId.length == prefix.length + 64 &&
+            docId.startsWith(prefix) &&
+            HEX_64_PATTERN.matches(docId.substring(prefix.length))
+    }
 
     fun publicKeyDocumentId(uid: String, agreementPublicKey: ByteArray? = null): String {
         val base = "flashpaper-public-key-$uid"
@@ -227,6 +244,11 @@ sealed class CloudSyncError(
         cause: Throwable? = null,
     ) : CloudSyncError(message, cause)
 
+    class DriveConsentRequired(
+        message: String = "Allow Google Drive access to sync your Flashpaper files.",
+        cause: Throwable? = null,
+    ) : CloudSyncError(message, cause)
+
     class NetworkError(
         message: String = "Check your internet connection and try again.",
         cause: Throwable? = null,
@@ -291,30 +313,9 @@ sealed class CloudSyncError(
     }
 }
 
-/**
- * Exact 1:1 mirror of Apple's `ProfileName` (`CKContainer+User.swift`).
- */
-object ProfileName {
-    const val PLACEHOLDER: String = "Flashpaper User"
-
-    private val DISALLOWED_DEFAULTS: Set<String> = setOf(
-        PLACEHOLDER.lowercase(Locale.US),
-        "iphone",
-        "ipad",
-        "android",
-    )
-
-    fun usable(name: String?): String? {
-        val trimmed = name?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        if (trimmed.lowercase(Locale.US) in DISALLOWED_DEFAULTS) return null
-        if (trimmed.length > Constants.MAX_CLOUD_NAME_LENGTH) return null
-        return trimmed
-    }
-}
-
 object GroupName {
     fun usable(name: String?): String? {
-        val trimmed = name?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val trimmed = name?.let(::trimTitleEdges)?.takeIf { it.isNotEmpty() } ?: return null
         return trimmed.takeIf { it.length <= Constants.MAX_CLOUD_NAME_LENGTH }
     }
 }
@@ -363,65 +364,30 @@ object FirebaseRuntime {
 
 /**
  * 1:1 port of Apple's `UIImage+Extensions.swift` (`profilePhotoData()` & `groupThumbnail(from:)`).
- * Produces a 256×256 center-cropped opaque JPEG `<= 32_000` bytes (testing qualities 82, 65, 45, 25)
- * so avatars safely fit inside EXIF/metadata segments as well as Cloud Storage.
+ * Delegates profile avatar compression to [ProfileAvatarProcessor] so UI preview and cloud upload
+ * share identical EXIF orientation handling, `<= 256×256` sizing (no upscaling), and `<= 32_000`-byte
+ * JPEG limits without redundant lossy re-encoding.
  */
 object AvatarImageProcessor {
-    const val AVATAR_SIDE_PX: Int = Constants.AVATAR_MAX_DIMENSION_PX
-    const val APPLE_EXIF_SAFE_AVATAR_MAX_BYTES: Int = 32_000
+    const val AVATAR_SIDE_PX: Int = ProfileAvatarProcessor.MAX_DIMENSION_PX
+    const val APPLE_EXIF_SAFE_AVATAR_MAX_BYTES: Int = ProfileAvatarProcessor.MAX_BYTES
     const val GROUP_THUMBNAIL_SIDE_PX: Int = 180
     const val GROUP_THUMBNAIL_QUALITY: Int = 90
 
-    private val AVATAR_JPEG_QUALITIES: IntArray = intArrayOf(82, 65, 45, 25)
-
     /**
-     * Center-crops and compresses [rawImageBytes] into a 256×256 JPEG `<= 32_000` bytes.
-     * Returns `null` when the input cannot be decoded as an image or no non-empty JPEG fits the
-     * budget, so unreadable bytes are never published as a profile photo.
+     * Normalizes EXIF orientation, center-crops without upscaling, and compresses [rawImageBytes]
+     * into an opaque JPEG `<= 32_000` bytes. Returns `null` when unreadable or impossible to fit.
      */
-    fun compressProfileAvatar(rawImageBytes: ByteArray): ByteArray? {
-        if (rawImageBytes.isEmpty()) return null
-        val decoded: Bitmap = runCatching {
-            BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size)
-        }.getOrNull() ?: return null
-
-        val width = decoded.width
-        val height = decoded.height
-        if (width <= 0 || height <= 0) {
-            decoded.recycle()
-            return null
-        }
-
-        val square = Bitmap.createBitmap(AVATAR_SIDE_PX, AVATAR_SIDE_PX, Bitmap.Config.ARGB_8888)
-        return try {
-            val canvas = Canvas(square)
-            canvas.drawColor(0xFF000000.toInt())
-            val cropSide = min(width, height)
-            val left = (width - cropSide) / 2
-            val top = (height - cropSide) / 2
-            val src = Rect(left, top, left + cropSide, top + cropSide)
-            val dst = RectF(0f, 0f, AVATAR_SIDE_PX.toFloat(), AVATAR_SIDE_PX.toFloat())
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-            canvas.drawBitmap(decoded, src, dst, paint)
-
-            firstAvatarJpegWithinBudget { quality ->
-                val out = ByteArrayOutputStream()
-                if (square.compress(Bitmap.CompressFormat.JPEG, quality, out)) out.toByteArray() else null
-            }
-        } finally {
-            decoded.recycle()
-            square.recycle()
-        }
-    }
+    fun compressProfileAvatar(rawImageBytes: ByteArray): ByteArray? =
+        ProfileAvatarProcessor.compressProfileAvatar(rawImageBytes)
 
     /** Returns the first non-empty encoded avatar within the EXIF-safe budget, trying qualities high to low. */
-    internal fun firstAvatarJpegWithinBudget(encode: (quality: Int) -> ByteArray?): ByteArray? {
-        for (quality in AVATAR_JPEG_QUALITIES) {
-            val candidate = encode(quality) ?: continue
-            if (candidate.isNotEmpty() && candidate.size <= APPLE_EXIF_SAFE_AVATAR_MAX_BYTES) return candidate
-        }
-        return null
-    }
+    internal fun firstAvatarJpegWithinBudget(encode: (quality: Int) -> ByteArray?): ByteArray? =
+        ProfileAvatarProcessor.selectEncodedBytesWithinBudget(
+            maxBytes = APPLE_EXIF_SAFE_AVATAR_MAX_BYTES,
+            qualitySteps = ProfileAvatarProcessor.QUALITY_STEPS,
+            encoder = encode,
+        )
 
     /**
      * Mirrors Apple's `CKContainer.groupThumbnail(from:)` (`180×180`, JPEG quality 90).
@@ -491,6 +457,46 @@ object MediaStoragePaths {
         accountDirectory(File(rootDir, ENCRYPTED_OUTBOX_DIR), uid)
 
     fun avatarsDirectory(rootDir: File): File = File(rootDir, AVATARS_DIR)
+
+    fun avatarDirectoryForAccount(rootDir: File, uid: String): File =
+        accountDirectory(avatarsDirectory(rootDir), uid)
+
+    fun legacyAvatarFile(rootDir: File, uid: String): File =
+        File(avatarsDirectory(rootDir), "$uid.jpg")
+
+    /**
+     * Revisioned, content-addressed local avatar filename under `avatars/<uid>/` so replacing
+     * an avatar never collides in path-keyed image caches across any UI surface.
+     */
+    fun avatarFile(rootDir: File, uid: String, revisionEpochMs: Long, contentBytes: ByteArray): File {
+        val digest = MessageDigest.getInstance("SHA-256").digest(contentBytes)
+        val shortHash = buildString(12) {
+            for (i in 0 until 6) {
+                val value = digest[i].toInt() and 0xFF
+                append("0123456789abcdef"[value ushr 4])
+                append("0123456789abcdef"[value and 0x0F])
+            }
+        }
+        return File(avatarDirectoryForAccount(rootDir, uid), "avatar-$revisionEpochMs-$shortHash.jpg")
+    }
+
+    fun deleteSupersededAvatars(rootDir: File, uid: String, keepFile: File?) {
+        val keepCanonical = keepFile?.let { runCatching { it.canonicalFile }.getOrDefault(it.absoluteFile) }
+        val legacy = legacyAvatarFile(rootDir, uid)
+        val legacyCanonical = runCatching { legacy.canonicalFile }.getOrDefault(legacy.absoluteFile)
+        if (legacy.exists() && legacyCanonical != keepCanonical) {
+            runCatching { legacy.delete() }
+        }
+        val dir = avatarDirectoryForAccount(rootDir, uid)
+        if (dir.isDirectory) {
+            dir.listFiles()?.forEach { child ->
+                val childCanonical = runCatching { child.canonicalFile }.getOrDefault(child.absoluteFile)
+                if (childCanonical != keepCanonical) {
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+        }
+    }
 
     fun groupIconsDirectory(rootDir: File): File = File(rootDir, GROUP_ICONS_DIR)
 
@@ -592,6 +598,7 @@ object FlashpaperCloudDataStore {
         val key = "${appContext.packageName}:$fileName"
         return instances.computeIfAbsent(key) {
             PreferenceDataStoreFactory.create(
+                corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
                 scope = scope,
                 produceFile = { appContext.preferencesDataStoreFile(fileName) },
             )

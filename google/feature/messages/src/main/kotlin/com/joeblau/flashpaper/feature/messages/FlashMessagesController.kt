@@ -136,6 +136,7 @@ data class FlashEditorDraftState(
     fun updateCaption(
         proposed: String,
         renderedLineCount: Int = proposed.count { it == '\n' } + 1,
+        editRevision: Long? = null,
     ): FlashEditorDraftState {
         val withinLimit = proposed.count { it == '\n' } < MAX_CAPTION_LINES &&
             renderedLineCount in 1..MAX_CAPTION_LINES
@@ -149,8 +150,14 @@ data class FlashEditorDraftState(
             return this
         }
         return copy(
-            editState = editState.updateText { current ->
-                current.withText(proposed).copy(fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP)
+            editState = editState.updateText { currentText ->
+                currentText.withText(
+                    newText = proposed,
+                    editRevision = editRevision ?: currentText.editRevision,
+                ).copy(
+                    fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP,
+                    maxLines = MAX_CAPTION_LINES,
+                )
             },
         )
     }
@@ -167,7 +174,10 @@ data class FlashEditorDraftState(
                 deltaNormalizedY = deltaNormalizedY,
                 scaleFactor = scaleFactor,
                 rotationDeltaDegrees = rotationDeltaDegrees,
-            ).copy(fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP)
+            ).copy(
+                fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP,
+                maxLines = MAX_CAPTION_LINES,
+            )
         },
     )
 
@@ -193,14 +203,20 @@ data class FlashEditorDraftState(
     /** Clears ink + caption while preserving song and active tool (inline editor bar trash). */
     fun clearDrawingAndCaption(): FlashEditorDraftState = copy(
         editState = editState.clearEdits().updateText {
-            it.copy(fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP)
+            it.copy(
+                fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP,
+                maxLines = MAX_CAPTION_LINES,
+            )
         },
     )
 
     /** Full Messages draft reset mirroring `FlashEditor.reset()`. */
     fun reset(): FlashEditorDraftState = FlashEditorDraftState(
         editState = editState.resetAllForMessages().updateText {
-            it.copy(fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP)
+            it.copy(
+                fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP,
+                maxLines = MAX_CAPTION_LINES,
+            )
         },
         selectedSong = null,
         isRecordingVideo = false,
@@ -210,7 +226,10 @@ data class FlashEditorDraftState(
         const val MAX_CAPTION_LINES: Int = 4
 
         fun defaultEditState(): CameraEditState = CameraEditState(
-            text = TextOverlayState(fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP),
+            text = TextOverlayState(
+                fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP,
+                maxLines = MAX_CAPTION_LINES,
+            ),
         )
     }
 }
@@ -253,6 +272,7 @@ data class MessagesCompanionUiState(
     val cameraSessionActive: Boolean = false,
     val isShutterPressed: Boolean = false,
     val isRecording: Boolean = false,
+    val isFinalizingRecording: Boolean = false,
     val isCapturingPhoto: Boolean = false,
     val isBusy: Boolean = false,
     val isInserting: Boolean = false,
@@ -277,6 +297,9 @@ data class MessagesCompanionUiState(
     val isResizeButtonVisible: Boolean
         get() = cameraReady && !editor.isEditing && viewer == null
 
+    val isResizeInteractive: Boolean
+        get() = isResizeButtonVisible && !isRecording && !isFinalizingRecording && !isCapturingPhoto && !isInserting
+
     val isEditorToolsVisible: Boolean
         get() = isExpanded && !editor.isEditing && viewer == null
 
@@ -284,7 +307,7 @@ data class MessagesCompanionUiState(
         get() = isEditorToolsVisible && editor.hasAnyEdits
 
     val isEditorInteractive: Boolean
-        get() = !isShutterPressed && !isCapturingPhoto && !isInserting
+        get() = !isShutterPressed && !isRecording && !isFinalizingRecording && !isCapturingPhoto && !isInserting
 
     val resizeButtonAccessibilityLabel: String
         get() = if (isExpanded) "Collapse camera" else "Expand camera"
@@ -296,7 +319,11 @@ data class MessagesCompanionUiState(
         get() = "Hold to record up to 10 seconds. Slide up to zoom in or down to zoom out."
 
     val shutterInstructionText: String
-        get() = if (isRecording) "Release to finish" else "Tap for photo · Hold for video"
+        get() = when {
+            isRecording -> "Release to finish"
+            isFinalizingRecording -> "Finishing video…"
+            else -> "Tap for photo · Hold for video"
+        }
 }
 
 data class MessagesCameraCapabilities(
@@ -341,11 +368,15 @@ class MessagesCompanionCoordinator(
     )
     val uiState: StateFlow<MessagesCompanionUiState> = _uiState.asStateFlow()
 
+    private var isForegroundActive: Boolean = false
     private var expandCameraOnActivation: Boolean = false
     private var requestId: UUID = UUID.randomUUID()
     private var cameraGeneration: UUID? = null
     private var selectedMessageId: UUID? = null
     private var stagedVideo: Pair<UUID, FlashDraftFiles>? = null
+    private var pendingPresentationStyle: FlashPresentationStyle? = null
+    private var finalizingEditorSnapshot: FlashEditorDraftState? = null
+    private var activeInsertDraftFiles: FlashDraftFiles? = null
 
     /** Counts how many times expansion was requested (mirrors Apple `MessageHost.expansions`). */
     var expansionRequestCount: Int = 0
@@ -433,6 +464,7 @@ class MessagesCompanionCoordinator(
         hasCameraPermission: Boolean = true,
         cameraPermissionDeniedPermanently: Boolean = false,
     ) {
+        isForegroundActive = true
         if (presentationStyle == FlashPresentationStyle.TRANSCRIPT) return
         val current = _uiState.value
         if (current.viewer != null || current.isInserting || current.isValidatingViewer || current.alert != null) return
@@ -450,15 +482,27 @@ class MessagesCompanionCoordinator(
      */
     fun onScreenAppeared() {
         expandCameraIfNeeded()
-        expandCameraOnActivation = false
+        if (_uiState.value.alert == null) {
+            expandCameraOnActivation = false
+        }
     }
 
     fun didTransition(toStyle: FlashPresentationStyle) {
+        val state = _uiState.value
+        if (state.isRecording || state.isFinalizingRecording) {
+            pendingPresentationStyle = toStyle
+            return
+        }
         applyPresentationStyle(toStyle)
     }
 
     fun requestPresentationStyle(style: FlashPresentationStyle) {
-        if (style == FlashPresentationStyle.EXPANDED && _uiState.value.presentationStyle != FlashPresentationStyle.EXPANDED) {
+        val state = _uiState.value
+        if (state.isRecording || state.isFinalizingRecording) {
+            pendingPresentationStyle = style
+            return
+        }
+        if (style == FlashPresentationStyle.EXPANDED && state.presentationStyle != FlashPresentationStyle.EXPANDED) {
             expansionRequestCount += 1
         }
         onRequestPresentationStyle?.invoke(style)
@@ -470,8 +514,12 @@ class MessagesCompanionCoordinator(
      * Plays `HapticCue.TAP`, toggles compact/expanded, and NEVER inserts a capture.
      */
     fun togglePresentationSize() {
+        val state = _uiState.value
+        if (state.isRecording || state.isFinalizingRecording || state.isCapturingPhoto || state.isInserting) {
+            return
+        }
         haptics?.play(HapticCue.TAP)
-        val next = if (_uiState.value.isExpanded) {
+        val next = if (state.isExpanded) {
             FlashPresentationStyle.COMPACT
         } else {
             FlashPresentationStyle.EXPANDED
@@ -480,11 +528,13 @@ class MessagesCompanionCoordinator(
     }
 
     fun willResignActive() {
+        isForegroundActive = false
         stopCamera()
         pauseViewer()
     }
 
     fun didResignActive() {
+        isForegroundActive = false
         clearDraft()
         _uiState.update { it.copy(thread = null) }
     }
@@ -492,6 +542,8 @@ class MessagesCompanionCoordinator(
     fun clearDraft() {
         (_uiState.value.alert as? FlashAlertState.InsertFailed)?.pendingMedia?.draftFiles?.cleanup()
         expandCameraOnActivation = false
+        pendingPresentationStyle = null
+        finalizingEditorSnapshot = null
         requestId = UUID.randomUUID()
         selectedMessageId = null
         stopCamera()
@@ -548,6 +600,7 @@ class MessagesCompanionCoordinator(
                 cameraSessionActive = false,
                 isShutterPressed = false,
                 isRecording = false,
+                isFinalizingRecording = false,
                 isCapturingPhoto = false,
             )
         }
@@ -575,6 +628,7 @@ class MessagesCompanionCoordinator(
 
     fun stopCamera() {
         cameraGeneration = null
+        finalizingEditorSnapshot = null
         _uiState.update { state ->
             state.copy(
                 cameraGeneration = null,
@@ -584,10 +638,12 @@ class MessagesCompanionCoordinator(
                 cameraSessionActive = false,
                 isShutterPressed = false,
                 isRecording = false,
+                isFinalizingRecording = false,
                 isCapturingPhoto = false,
                 welcomeState = CameraWelcomeState.Hidden,
             )
         }
+        flushDeferredPresentationStyle()
     }
 
     /**
@@ -599,15 +655,19 @@ class MessagesCompanionCoordinator(
         _uiState.update { state ->
             val wasPressed = state.isShutterPressed
             val nextRecording = if (!available && wasPressed) false else state.isRecording
+            val nextWelcomeState = when {
+                available -> CameraWelcomeState.Hidden
+                !state.cameraSessionActive -> state.welcomeState
+                state.welcomeState is CameraWelcomeState.Hidden -> CameraWelcomeState.startingCamera()
+                else -> state.welcomeState
+            }
             state.copy(
                 cameraReady = available,
                 isShutterPressed = if (!available) false else state.isShutterPressed,
+                isCapturingPhoto = if (!available) false else state.isCapturingPhoto,
                 isRecording = nextRecording,
                 editor = state.editor.setRecordingVideo(nextRecording),
-                welcomeState = when {
-                    available || state.editor.isEditing -> CameraWelcomeState.Hidden
-                    else -> CameraWelcomeState.startingCamera()
-                },
+                welcomeState = nextWelcomeState,
             )
         }
     }
@@ -619,7 +679,7 @@ class MessagesCompanionCoordinator(
     fun onCameraStartupTimeout(generation: UUID? = cameraGeneration) {
         if (cameraGeneration == null || generation != cameraGeneration) return
         val current = _uiState.value
-        if (current.cameraReady || current.editor.isEditing) return
+        if (current.cameraReady || !current.cameraSessionActive) return
         _uiState.update { it.copy(welcomeState = CameraWelcomeState.startupTimedOut()) }
     }
 
@@ -627,7 +687,14 @@ class MessagesCompanionCoordinator(
 
     fun onShutterPressed(): Boolean {
         val state = _uiState.value
-        if (!state.cameraReady || state.isShutterPressed || state.isCapturingPhoto || state.editor.isEditing) {
+        if (!state.cameraReady ||
+            state.isShutterPressed ||
+            state.isRecording ||
+            state.isFinalizingRecording ||
+            state.isCapturingPhoto ||
+            state.isInserting ||
+            state.editor.isEditing
+        ) {
             return false
         }
         _uiState.update { it.copy(isShutterPressed = true) }
@@ -636,36 +703,81 @@ class MessagesCompanionCoordinator(
 
     fun onRecordingStarted() {
         haptics?.play(HapticCue.RECORDING_STARTED)
+        finalizingEditorSnapshot = null
         _uiState.update { state ->
             state.copy(
                 isRecording = true,
+                isFinalizingRecording = false,
                 editor = state.editor.setRecordingVideo(true),
             )
         }
+    }
+
+    /**
+     * Marks an active video recording as stopping while CameraX flushes the MP4 and probes duration.
+     * Snapshots the editor state and locks shutter, editor edits, clear-edits, and resize until
+     * finalization either enters [insertCapture], fails via [onRecordingFailed], or [stopCamera] runs.
+     */
+    fun onRecordingStopping(): FlashEditorDraftState {
+        val current = _uiState.value
+        if (current.isRecording) {
+            haptics?.play(HapticCue.RECORDING_STOPPED)
+        }
+        val snapshot = finalizingEditorSnapshot ?: current.editor.setRecordingVideo(false)
+        finalizingEditorSnapshot = snapshot
+        _uiState.update { state ->
+            state.copy(
+                isRecording = false,
+                isShutterPressed = false,
+                isFinalizingRecording = true,
+                editor = state.editor.setRecordingVideo(false),
+            )
+        }
+        return snapshot
     }
 
     fun onRecordingStopped() {
         if (_uiState.value.isRecording) {
             haptics?.play(HapticCue.RECORDING_STOPPED)
         }
+        finalizingEditorSnapshot = null
         _uiState.update { state ->
             state.copy(
                 isRecording = false,
+                isFinalizingRecording = false,
                 isShutterPressed = false,
                 editor = state.editor.setRecordingVideo(false),
             )
         }
+        flushDeferredPresentationStyle()
+    }
+
+    fun onRecordingFailed(message: String = "Couldn’t record the video. Try again.") {
+        finalizingEditorSnapshot = null
+        _uiState.update { state ->
+            state.copy(
+                isRecording = false,
+                isFinalizingRecording = false,
+                isShutterPressed = false,
+                editor = state.editor.setRecordingVideo(false),
+            )
+        }
+        flushDeferredPresentationStyle()
+        report(message)
     }
 
     fun onShutterCancelled() {
+        finalizingEditorSnapshot = null
         _uiState.update { state ->
             state.copy(
                 isShutterPressed = false,
                 isRecording = false,
+                isFinalizingRecording = false,
                 isCapturingPhoto = false,
                 editor = state.editor.setRecordingVideo(false),
             )
         }
+        flushDeferredPresentationStyle()
     }
 
     fun onPhotoCaptureStarted() {
@@ -678,27 +790,40 @@ class MessagesCompanionCoordinator(
         report(message)
     }
 
+    /**
+     * Resets `isCapturingPhoto` when an in-flight photo capture coroutine aborts or cancels before
+     * handing off to [insertCapture] within the same [session] (F257).
+     */
+    fun clearPhotoCaptureInFlight(session: MessagesCaptureSession) {
+        if (!isCaptureSessionActive(session)) return
+        _uiState.update { state ->
+            if (state.isCapturingPhoto || state.isShutterPressed) {
+                state.copy(isCapturingPhoto = false, isShutterPressed = false)
+            } else {
+                state
+            }
+        }
+    }
+
     // MARK: - Creative Editor Actions (FlashEditor.swift parity)
 
     fun showEditorTool(tool: CameraEditorTool) {
         _uiState.update { state ->
+            if (!state.isEditorInteractive && tool != CameraEditorTool.NONE) return@update state
             val nextEditor = state.editor.showTool(tool, expanded = state.isExpanded)
-            state.copy(
-                editor = nextEditor,
-                welcomeState = if (nextEditor.isEditing || state.cameraReady) {
-                    CameraWelcomeState.Hidden
-                } else {
-                    state.welcomeState
-                },
-            )
+            state.copy(editor = nextEditor)
         }
     }
 
     fun updateCaption(
         text: String,
         renderedLineCount: Int = text.count { it == '\n' } + 1,
+        editRevision: Long? = null,
     ) {
-        _uiState.update { it.copy(editor = it.editor.updateCaption(text, renderedLineCount)) }
+        _uiState.update { state ->
+            if (!state.isEditorInteractive) return@update state
+            state.copy(editor = state.editor.updateCaption(text, renderedLineCount, editRevision))
+        }
     }
 
     fun updateCaptionTransform(
@@ -707,9 +832,10 @@ class MessagesCompanionCoordinator(
         scaleFactor: Float,
         rotationDeltaDegrees: Float,
     ) {
-        _uiState.update {
-            it.copy(
-                editor = it.editor.updateCaptionTransform(
+        _uiState.update { state ->
+            if (!state.isEditorInteractive) return@update state
+            state.copy(
+                editor = state.editor.updateCaptionTransform(
                     deltaNormalizedX = deltaNormalizedX,
                     deltaNormalizedY = deltaNormalizedY,
                     scaleFactor = scaleFactor,
@@ -720,7 +846,10 @@ class MessagesCompanionCoordinator(
     }
 
     fun addInkStroke(stroke: InkStroke) {
-        _uiState.update { it.copy(editor = it.editor.addStroke(stroke)) }
+        _uiState.update { state ->
+            if (!state.isEditorInteractive) return@update state
+            state.copy(editor = state.editor.addStroke(stroke))
+        }
     }
 
     /**
@@ -728,20 +857,32 @@ class MessagesCompanionCoordinator(
      * actions before the next recomposition (or an action racing a stroke commit) both land.
      */
     fun updateDrawing(transform: (DrawingState) -> DrawingState) {
-        _uiState.update { it.copy(editor = it.editor.updateDrawing(transform)) }
+        _uiState.update { state ->
+            if (!state.isEditorInteractive) return@update state
+            state.copy(editor = state.editor.updateDrawing(transform))
+        }
     }
 
     fun selectSong(song: String?) {
-        _uiState.update { it.copy(editor = it.editor.selectSong(song)) }
+        _uiState.update { state ->
+            if (!state.isEditorInteractive) return@update state
+            state.copy(editor = state.editor.selectSong(song))
+        }
     }
 
     fun clearDrawingAndCaption() {
-        _uiState.update { it.copy(editor = it.editor.clearDrawingAndCaption()) }
+        _uiState.update { state ->
+            if (!state.isEditorInteractive) return@update state
+            state.copy(editor = state.editor.clearDrawingAndCaption())
+        }
     }
 
     /** Exact parity with `FlashEditor.reset()` (top-left Trash button, intentionally no haptic). */
     fun resetEditor() {
-        _uiState.update { it.copy(editor = it.editor.reset()) }
+        _uiState.update { state ->
+            if (!state.isEditorInteractive) return@update state
+            state.copy(editor = state.editor.reset())
+        }
     }
 
     // MARK: - Capture Insertion & Single-Flight Handoff (MessagesViewController.insertCapture parity)
@@ -758,12 +899,22 @@ class MessagesCompanionCoordinator(
         deliveryHandler: FlashDeliveryHandler,
     ): Boolean {
         val snapshot = _uiState.value
-        val activeThread = snapshot.thread ?: return false
-        if (snapshot.isInserting || snapshot.viewer != null || selectedMessageId != null) return false
+        val activeThread = snapshot.thread
+        if (activeThread == null || snapshot.isInserting || snapshot.viewer != null || selectedMessageId != null) {
+            cleanupDroppedDraftFiles(media, snapshot)
+            if (!snapshot.isInserting && snapshot.isFinalizingRecording) {
+                finalizingEditorSnapshot = null
+                _uiState.update { it.copy(isFinalizingRecording = false) }
+                flushDeferredPresentationStyle()
+            }
+            return false
+        }
 
         val capturedRequestId = requestId
-        val editorSnapshot = snapshot.editor
+        val editorSnapshot = finalizingEditorSnapshot ?: snapshot.editor
+        finalizingEditorSnapshot = null
         var preparedMedia: FlashMedia? = null
+        activeInsertDraftFiles = media.draftFiles
 
         _uiState.update {
             it.copy(
@@ -772,9 +923,11 @@ class MessagesCompanionCoordinator(
                 isCapturingPhoto = false,
                 isShutterPressed = false,
                 isRecording = false,
+                isFinalizingRecording = false,
                 alert = null,
             )
         }
+        flushDeferredPresentationStyle()
 
         try {
             val preparedResult = prepareMedia(media, editorSnapshot)
@@ -833,6 +986,10 @@ class MessagesCompanionCoordinator(
             preparedMedia?.let { cleanupPreparedMedia(it, media) }
             handleInsertFailure(capturedRequestId, media)
             return false
+        } finally {
+            if (activeInsertDraftFiles === media.draftFiles) {
+                activeInsertDraftFiles = null
+            }
         }
     }
 
@@ -972,8 +1129,33 @@ class MessagesCompanionCoordinator(
         }
     }
 
+    fun prepareRetryFailedInsert() {
+        _uiState.update { state ->
+            if (state.alert is FlashAlertState.InsertFailed) state.copy(alert = null) else state
+        }
+    }
+
     fun dismissAlert() {
+        val previousAlert = _uiState.value.alert
         _uiState.update { it.copy(alert = null) }
+        if (previousAlert is FlashAlertState.Message) {
+            val state = _uiState.value
+            if (isForegroundActive &&
+                state.viewer == null &&
+                !state.isInserting &&
+                !state.isValidatingViewer &&
+                cameraGeneration == null &&
+                state.presentationStyle != FlashPresentationStyle.TRANSCRIPT
+            ) {
+                expandCameraIfNeeded()
+                val capabilities = cameraCapabilities()
+                startCamera(
+                    hasCameraHardware = capabilities.hasCameraHardware,
+                    hasCameraPermission = capabilities.hasCameraPermission,
+                    cameraPermissionDeniedPermanently = capabilities.cameraPermissionDeniedPermanently,
+                )
+            }
+        }
     }
 
     // MARK: - Internal Helpers
@@ -1013,6 +1195,30 @@ class MessagesCompanionCoordinator(
                 alert = FlashAlertState.InsertFailed(pendingMedia = originalMedia),
             )
         }
+    }
+
+    private fun cleanupDroppedDraftFiles(media: FlashMedia, snapshot: MessagesCompanionUiState) {
+        val draftFiles = media.draftFiles ?: return
+        val retryFiles = (snapshot.alert as? FlashAlertState.InsertFailed)?.pendingMedia?.draftFiles
+        if (draftFiles === activeInsertDraftFiles ||
+            draftFiles === stagedVideo?.second ||
+            draftFiles === retryFiles
+        ) {
+            return
+        }
+        draftFiles.cleanup()
+    }
+
+    private fun flushDeferredPresentationStyle() {
+        val deferred = pendingPresentationStyle ?: return
+        val state = _uiState.value
+        if (state.isRecording || state.isFinalizingRecording) return
+        pendingPresentationStyle = null
+        if (deferred == FlashPresentationStyle.EXPANDED && state.presentationStyle != FlashPresentationStyle.EXPANDED) {
+            expansionRequestCount += 1
+        }
+        onRequestPresentationStyle?.invoke(deferred)
+        applyPresentationStyle(deferred)
     }
 
     private fun applyPresentationStyle(style: FlashPresentationStyle) {

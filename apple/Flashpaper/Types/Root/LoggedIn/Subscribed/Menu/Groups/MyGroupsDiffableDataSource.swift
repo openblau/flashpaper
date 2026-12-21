@@ -1,9 +1,54 @@
 // MyGroupsDiffableDataSource.swift
 // Copyright (c) 2026 Flashpaper, LLC
 
+import CloudKit
 import UIKit
 
-final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<Int, GroupValue> {
+nonisolated enum MyGroupsSection: Hashable, Sendable {
+    case invitations
+    case page(Int)
+}
+
+final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<MyGroupsSection, GroupValue> {
+    static func snapshot(groups: [CKRecord],
+                         pending: [PhoneMembership] = []) -> NSDiffableDataSourceSnapshot<MyGroupsSection, GroupValue> {
+        var result = NSDiffableDataSourceSnapshot<MyGroupsSection, GroupValue>()
+        if !pending.isEmpty {
+            result.appendSections([.invitations])
+            result.appendItems(pending.map { GroupValue(record: $0.displayRecord) }, toSection: .invitations)
+        }
+        let pageSnapshot = GroupPages.snapshot(groups)
+        for page in pageSnapshot.sectionIdentifiers where page >= 0 {
+            let section = MyGroupsSection.page(page)
+            result.appendSections([section])
+            result.appendItems(pageSnapshot.itemIdentifiers(inSection: page), toSection: section)
+        }
+        result.reconfigureItems(result.itemIdentifiers.filter { $0.record?.recordType == "PhoneGroup" })
+        return result
+    }
+
+    static func pageOnlySnapshot(
+        from snapshot: NSDiffableDataSourceSnapshot<MyGroupsSection, GroupValue>
+    ) -> NSDiffableDataSourceSnapshot<Int, GroupValue> {
+        var pages = NSDiffableDataSourceSnapshot<Int, GroupValue>()
+        for section in snapshot.sectionIdentifiers {
+            guard case let .page(page) = section, page >= 0 else { continue }
+            pages.appendSections([page])
+            let items = snapshot.itemIdentifiers(inSection: section).filter {
+                $0.record?.recordType != "PhoneGroup"
+            }
+            pages.appendItems(items, toSection: page)
+        }
+        return pages
+    }
+
+    static func reordered(
+        from initial: NSDiffableDataSourceSnapshot<MyGroupsSection, GroupValue>,
+        to final: NSDiffableDataSourceSnapshot<MyGroupsSection, GroupValue>
+    ) -> [CKRecord]? {
+        GroupPages.reordered(from: pageOnlySnapshot(from: initial), to: pageOnlySnapshot(from: final))
+    }
+
     init(collectionView: UICollectionView) {
         super.init(collectionView: collectionView) { collectionView, indexPath, groupValue -> UICollectionViewCell? in
             if let record = groupValue.record, record.recordType == "PhoneGroup" {
@@ -56,18 +101,27 @@ final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<Int, 
                 return nil
             }
 
-            guard let page = self?.sectionIdentifier(for: indexPath.section) else { return nil }
-            header.configure(text: page < 0 ? "Invitations" : "Page \(page + 1)")
+            guard let section = self?.sectionIdentifier(for: indexPath.section) else { return nil }
+            switch section {
+            case .invitations:
+                header.configure(text: "Invitations")
+            case let .page(page):
+                header.configure(text: "Page \(page + 1)")
+            }
             return header
         }
 
         reorderingHandlers.canReorderItem = { [weak self] value in
-            value.record?.recordType != "PhoneGroup" && Current.cloudKitUserSubject.value != nil && (self?.snapshot().numberOfItems ?? 0) > 1
+            guard let self, value.record?.recordType != "PhoneGroup",
+                  Current.cloudKitUserSubject.value != nil else { return false }
+            let current = self.snapshot()
+            guard case .page = current.sectionIdentifier(containingItem: value) else { return false }
+            return Self.pageOnlySnapshot(from: current).numberOfItems > 1
         }
         reorderingHandlers.didReorder = { transaction in
             guard let profile = Current.cloudKitUserSubject.value,
-                  let records = GroupPages.reordered(from: transaction.initialSnapshot, to: transaction.finalSnapshot) else { return }
-            Current.groupPages.save(records.filter { $0.recordType != "PhoneGroup" },
+                  let records = Self.reordered(from: transaction.initialSnapshot, to: transaction.finalSnapshot) else { return }
+            Current.groupPages.save(records,
                                     account: profile.stableAccountIdentifier,
                                     legacyAccount: profile.recordID.recordName)
         }

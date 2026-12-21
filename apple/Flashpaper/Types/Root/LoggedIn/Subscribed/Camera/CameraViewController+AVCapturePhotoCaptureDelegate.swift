@@ -112,6 +112,12 @@ struct CaptureSendSteps {
     var resolveRecipients: @MainActor (CKRecord) async -> Result<MessageRecipients, Error>
     var prepareMessages: @MainActor (Result<MessageRecipients, Error>, MediaCapture) async -> SendPreparationResult
     var outputURL: @MainActor (FileExtension) -> URL
+    var sendMessages: @MainActor (OutgoingMessageBatch) async -> SendUploadResult = {
+        await CKContainer.flashpaper.sendMessages($0)
+    }
+    var saveAutoSavedMedia: @MainActor (AutoSaveMedia) async throws -> Void = {
+        _ = try await $0.asset.save()
+    }
 
     static var live: CaptureSendSteps {
         CaptureSendSteps(
@@ -147,8 +153,33 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
         let sensors: CaptureSensors
     }
 
+    /// Immutable handoff container constructed on `@MainActor`, parked synchronously on
+    /// `CameraSessionController.queue` before `capturePhoto(with:delegate:)`, and read back on `@MainActor`.
+    nonisolated final class PhotoCaptureBox: @unchecked Sendable {
+        let capture: PhotoCapture
+        init(_ capture: PhotoCapture) { self.capture = capture }
+    }
+
+    func registerAcceptedPhoto(id: Int64) {
+        guard let boxed = queuedPhotoCaptures.withLock({ $0.removeValue(forKey: id) }) else { return }
+        pendingPhotoSubmissions = max(0, pendingPhotoSubmissions - 1)
+        photoCaptures[id] = boxed.capture
+    }
+
+    private func takePhotoCapture(for id: Int64) -> PhotoCapture? {
+        if let capture = photoCaptures.removeValue(forKey: id) {
+            _ = queuedPhotoCaptures.withLock { $0.removeValue(forKey: id) }
+            return capture
+        }
+        if let boxed = queuedPhotoCaptures.withLock({ $0.removeValue(forKey: id) }) {
+            pendingPhotoSubmissions = max(0, pendingPhotoSubmissions - 1)
+            return boxed.capture
+        }
+        return nil
+    }
+
     func failPhoto(_ id: Int64) {
-        guard let capture = photoCaptures.removeValue(forKey: id) else { return }
+        guard let capture = takePhotoCapture(for: id) else { return }
         handlePreparedMessages(.failed("Couldn’t capture photo."), for: capture.sendID)
     }
 
@@ -173,7 +204,7 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
     }
 
     func sendCapturedPhoto(_ rawImageData: Data, id: Int64) async {
-        guard let capture = photoCaptures.removeValue(forKey: id) else { return }
+        guard let capture = takePhotoCapture(for: id) else { return }
         let steps = captureSendSteps
         let sendID = capture.sendID
         guard isSendPending(sendID) else { return }
@@ -208,18 +239,14 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
         guard isSendPending(sendID) else { return }
         let recipients = await steps.resolveRecipients(targetGroup)
         guard isSendPending(sendID) else { return }
-        let preparationResult = await steps.prepareMessages(recipients, .photo(outputFileURL))
-        handlePreparedMessages(preparationResult, for: sendID)
-
-        if case .ready = preparationResult, UserDefaults.standard.bool(forKey: Constant.settingAutoSave) {
-            do {
-                try await PhotoLibraryAsset.photo(
-                    prepared.data, uniformTypeIdentifier: prepared.uniformTypeIdentifier
-                ).save()
-            } catch {
-                AppLogger.photoLibrary.error("Failed auto-saving photo to Photos: \(error.localizedDescription, privacy: .public)")
-            }
+        var preparationResult = await steps.prepareMessages(recipients, .photo(outputFileURL))
+        if case var .ready(batch) = preparationResult, isSendPending(sendID), AccountPreferences.autoSave() {
+            batch.autoSaveMedia = .photo(
+                data: prepared.data, uniformTypeIdentifier: prepared.uniformTypeIdentifier
+            )
+            preparationResult = .ready(batch)
         }
+        handlePreparedMessages(preparationResult, for: sendID)
     }
 
     nonisolated func photoOutput(_: AVCapturePhotoOutput,

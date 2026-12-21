@@ -872,7 +872,7 @@ class SavedTapsAndEditModeTest {
             ),
         )
         assertEquals(
-            "https://music.youtube.com/search?q=Dreams+Fleetwood+Mac",
+            "https://music.youtube.com/search?q=Dreams%20Fleetwood%20Mac",
             SavedTapPagerFormatting.resolveMusicDeepLinkUrl(
                 PlaybackMetadata(
                     musicTitle = "Dreams",

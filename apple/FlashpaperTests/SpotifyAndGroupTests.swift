@@ -4,6 +4,7 @@
 import AuthenticationServices
 import AVFoundation
 import CloudKit
+import Combine
 import Contacts
 import ContactsUI
 import CoreHaptics
@@ -26,6 +27,7 @@ import UIKit
 private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked Sendable {
     static let commands = Mutex<[String]>([])
     static let privateSession = Mutex(false)
+    static let playbackStatusOverride = Mutex<(status: Int, retryAfter: String?)?>(nil)
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -34,19 +36,26 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
         guard let url = request.url else { return }
         let status: Int
         let body: String
+        var headers: [String: String]?
         if url.absoluteString == "https://accounts.spotify.com/api/token", request.httpMethod == "POST" {
             status = 200
             body = #"{"access_token":"mock","expires_in":3600,"refresh_token":"rotated"}"#
         } else if url.host == "api.spotify.com", request.value(forHTTPHeaderField: "Authorization") == "Bearer mock" {
             switch (request.httpMethod, url.path, url.query) {
             case ("GET", "/v1/me/player", nil):
-                status = 200
-                let hidden = Self.privateSession.withLock { $0 }
-                body = """
-                {"device":{"id":"phone","is_private_session":\(hidden),"is_restricted":false},"is_playing":true,"progress_ms":10000,
-                "item":{"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
-                "artists":[{"name":"Artist"}],"album":{"images":[]}}}
-                """
+                if let override = Self.playbackStatusOverride.withLock({ $0 }) {
+                    status = override.status
+                    if let retry = override.retryAfter { headers = ["Retry-After": retry] }
+                    body = ""
+                } else {
+                    status = 200
+                    let hidden = Self.privateSession.withLock { $0 }
+                    body = """
+                    {"device":{"id":"phone","is_private_session":\(hidden),"is_restricted":false},"is_playing":true,"progress_ms":10000,
+                    "item":{"id":"11dFghVXANMlKmJXsNCbNl","name":"Example","duration_ms":180000,"type":"track",
+                    "artists":[{"name":"Artist"}],"album":{"images":[]}}}
+                    """
+                }
             case ("PUT", "/v1/me/player/play", nil) where request.value(forHTTPHeaderField: "Content-Type") == "application/json":
                 var bytes = request.httpBody ?? Data()
                 if let stream = request.httpBodyStream {
@@ -78,7 +87,7 @@ private nonisolated final class SpotifyFixtureProtocol: URLProtocol, @unchecked 
             status = 400
             body = ""
         }
-        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         if !body.isEmpty { client?.urlProtocol(self, didLoad: Data(body.utf8)) }
         client?.urlProtocolDidFinishLoading(self)
@@ -200,7 +209,8 @@ struct SpotifyTests {
 
     private func browserSignIn(cancel: (SpotifyClient, Task<Void, Error>) throws -> Void) async throws {
         try #require(!MusicProvider.spotifyInstalled)
-        let client = SpotifyClient(clientID: UUID().uuidString.replacingOccurrences(of: "-", with: ""))
+        let scope = try #require(AccountScope(recordName: "_spotify_test"))
+        let client = SpotifyClient(clientID: UUID().uuidString.replacingOccurrences(of: "-", with: ""), accountScope: scope)
         let session = SilentSpotifyWebLogin()
         client.makeWebLogin = { _, _ in session }
         let window = UIWindow()
@@ -266,16 +276,20 @@ struct SpotifyTests {
         #expect(events == 0)
     }
 
-    private func connectedSpotifyClient() throws -> (SpotifyClient, cleanup: () -> Void) {
+    private func connectedSpotifyClient(
+        account: String = "_spotify_test",
+        monotonicNow: @escaping () -> ContinuousClock.Instant = { .now }
+    ) throws -> (SpotifyClient, cleanup: () -> Void) {
+        let scope = try #require(AccountScope(recordName: account))
         let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        let key = SpotifyClient.refreshTokenKey(clientID: clientID, account: scope)
         let store = GenericPasswordStore()
         try store.storeKey(SymmetricKey(data: Data("fixture".utf8)), account: key)
         let originalSync = Current.musicSyncSubject.value
         let attachment = MusicProvider.attachedSpotify
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [SpotifyFixtureProtocol.self]
-        let client = SpotifyClient(clientID: clientID, configuration: config)
+        let client = SpotifyClient(clientID: clientID, configuration: config, accountScope: scope, monotonicNow: monotonicNow)
         return (client, {
             try? store.deleteKey(account: key)
             MusicProvider.clearAttachment()
@@ -413,15 +427,85 @@ struct SpotifyTests {
         #expect(SpotifyClient.shared.isConfigured)
     }
 
+    @Test func unverifiedPhoneTrackCannotBeManuallySharedAnd204ClearsStaleAttachment() async throws {
+        let (client, cleanup) = try connectedSpotifyClient()
+        defer {
+            SpotifyFixtureProtocol.playbackStatusOverride.withLock { $0 = nil }
+            cleanup()
+        }
+        SpotifyFixtureProtocol.playbackStatusOverride.withLock { $0 = (204, nil) }
+        let shared = "4uLU6hMCjMI75M1A2tKUQC"
+        MusicProvider.attach(SpotifyTrack(id: try #require(SpotifyTrackID(shared)), title: "Old Song", artist: nil, artworkURL: nil))
+        let remote = FakeSpotifyRemote.make()
+        let player = SpotifyPhonePlayer(remote: remote)
+        let panel = SpotifyMusicView(keyboardHeight: 347, client: client, phonePlayer: { player })
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            panel.removeFromSuperview()
+            player.stop()
+            window.isHidden = true
+        }
+        window.addSubview(panel)
+        try await spotifyEventually { remote.connects == 1 }
+        player.playerStateDidChange(FakeSpotifyState(id: id, name: "Unverified Song"))
+        for _ in 0 ..< 1000 where panel.title.text != "Unverified Song" { await Task.yield() }
+        // While privacy check is pending, toggle must be disabled and programmatic selectTrack must refuse to attach.
+        #expect(!panel.toggle.isEnabled)
+        panel.toggle.isOn = true
+        panel.toggle.sendActions(for: .valueChanged)
+        #expect(MusicProvider.attachedSpotify?.id.value != id)
+        // Once HTTP 204 arrives, unverified phone track is hidden and stale prior attachment is cleared.
+        try await spotifyEventually { MusicProvider.attachedSpotify == nil && panel.title.text == "Not Playing" }
+        #expect(!panel.toggle.isEnabled)
+    }
+
+    @Test func spotifyClientIsolatesTokensPerAccountAndTracksBackoffMonotonically() async throws {
+        let clock = SpotifyBox(ContinuousClock.now)
+        let (client, cleanup) = try connectedSpotifyClient(account: "_acctA", monotonicNow: { clock.value })
+        defer {
+            SpotifyFixtureProtocol.playbackStatusOverride.withLock { $0 = nil }
+            cleanup()
+        }
+        #expect(client.isConnected)
+
+        // HTTP 429 uses monotonic clock and clears on account switch.
+        SpotifyFixtureProtocol.playbackStatusOverride.withLock { $0 = (429, "10") }
+        await #expect(throws: SpotifyError.busy) { _ = try await client.playback() }
+        SpotifyFixtureProtocol.playbackStatusOverride.withLock { $0 = nil }
+        await #expect(throws: SpotifyError.busy) { _ = try await client.playback() }
+        clock.value = clock.value + .seconds(11)
+        let state = try await client.playback()
+        #expect(state?.track?.id.value == id)
+
+        // Switching to Account B clears Account A's tokens, retry cooldown, and attached track.
+        MusicProvider.attach(SpotifyTrack(id: try #require(SpotifyTrackID(id)), title: "A", artist: nil, artworkURL: nil))
+        SpotifyFixtureProtocol.playbackStatusOverride.withLock { $0 = (429, "200") }
+        await #expect(throws: SpotifyError.busy) { _ = try await client.playback() }
+        SpotifyFixtureProtocol.playbackStatusOverride.withLock { $0 = nil }
+        client.switchAccount(to: "_acctB")
+        #expect(!client.isConnected)
+        #expect(MusicProvider.attachedSpotify == nil)
+        // Switching back to Account A restores Account A's scoped Keychain token with retryAfter cleared.
+        client.switchAccount(to: "_acctA")
+        #expect(client.isConnected)
+        let restored = try await client.playback()
+        #expect(restored?.track?.id.value == id)
+        // Unscoped nil account refuses connection.
+        client.switchAccount(to: nil)
+        #expect(!client.isConnected)
+    }
+
     @Test func refreshAndRemoteControlsUseOnlyTheConnectedAccount() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [SpotifyFixtureProtocol.self]
+        let scope = try #require(AccountScope(recordName: "_spotify_test"))
         let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        let key = SpotifyClient.refreshTokenKey(clientID: clientID, account: scope)
         let store = GenericPasswordStore()
         try store.storeKey(SymmetricKey(data: Data("fixture".utf8)), account: key)
         defer { try? store.deleteKey(account: key) }
-        let client = SpotifyClient(clientID: clientID, configuration: config)
+        let client = SpotifyClient(clientID: clientID, configuration: config, accountScope: scope)
         #expect(client.isConnected)
         let playback = try await client.playback()
         #expect(playback?.track?.artist == "Artist")
@@ -445,8 +529,9 @@ struct SpotifyTests {
     }
 
     @Test func restoredAccountStaysConnectedWithoutPlaybackAndUpdatesBothViewsOnDisconnect() throws {
+        let scope = try #require(AccountScope(recordName: "_spotify_test"))
         let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        let key = SpotifyClient.refreshTokenKey(clientID: clientID, account: scope)
         let store = GenericPasswordStore()
         try store.storeKey(SymmetricKey(data: Data("saved".utf8)), account: key)
         let originalSync = Current.musicSyncSubject.value
@@ -458,7 +543,7 @@ struct SpotifyTests {
             Current.musicSyncSubject.send(originalSync)
         }
         MusicProvider.clearAttachment()
-        let client = SpotifyClient(clientID: clientID)
+        let client = SpotifyClient(clientID: clientID, accountScope: scope)
         let settings = MusicSettingsViewController(client: client)
         settings.loadViewIfNeeded()
         let status = IndexPath(row: 0, section: 1)
@@ -581,9 +666,10 @@ struct SpotifyTests {
     }
 
     @Test func attachedNowPlayingKeepsCreditsAndPreviewsFromTheChosenPosition() async throws {
+        let scope = try #require(AccountScope(recordName: "_spotify_test"))
         let clientID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
         let store = GenericPasswordStore()
-        let key = "com.joeblau.flashpaper.spotify.refresh." + clientID
+        let key = SpotifyClient.refreshTokenKey(clientID: clientID, account: scope)
         try store.storeKey(SymmetricKey(data: Data("fixture".utf8)), account: key)
         let originalSync = Current.musicSyncSubject.value
         let attachment = MusicProvider.attachedSpotify
@@ -597,7 +683,7 @@ struct SpotifyTests {
         SpotifyFixtureProtocol.commands.withLock { $0.removeAll() }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [SpotifyFixtureProtocol.self]
-        let client = SpotifyClient(clientID: clientID, configuration: config)
+        let client = SpotifyClient(clientID: clientID, configuration: config, accountScope: scope)
         let track = SpotifyTrack(id: try #require(SpotifyTrackID(id)), title: "Example", artist: "Singer, Guest",
                                  artworkURL: nil, durationMS: 180000)
         MusicProvider.attach(track)
@@ -1233,7 +1319,13 @@ struct ProximityPairingTests {
         let changed = try #require(PhoneRoster.encode([people[0]], showMembers: false))
         let update = try #require(PhoneRoster(payload: changed, sent: now + 10))
         #expect(cache.update(update, row: joined, local: rotated))
-        #expect(!cache.update(roster, row: joined, local: rotated))
+        // Identical snapshot returns false; authenticated roster with an earlier wall-clock
+        // timestamp is still applied so backward sender clock jumps never lock out updates (F175).
+        #expect(!cache.update(update, row: joined, local: rotated))
+        let rolledBack = try #require(PhoneRoster(payload: body, sent: now - 10))
+        #expect(cache.update(rolledBack, row: joined, local: rotated))
+        #expect(cache.roster(joined, local: rotated) == rolledBack)
+        #expect(cache.update(update, row: joined, local: rotated))
         #expect(cache.roster(joined, local: rotated) == update)
         cache.remove(joined, local: rotated)
         #expect(cache.roster(joined, local: rotated) == nil)
@@ -1285,8 +1377,14 @@ struct ProximityPairingTests {
         let packet = Data([6]) + Data("Doodle".utf8) + jpeg
         let profile = try #require(PhoneProfile(payload: packet, sent: 124))
         #expect(cache.update(profile, row: doodle, local: local))
+        // Legacy metadata hints (sent == 0) never overwrite an explicit FPD3 profile (F169).
         #expect(!cache.update(PhoneProfile(name: "Old"), row: doodle, local: local))
-        #expect(!cache.update(PhoneProfile(name: "Old", sent: 123), row: doodle, local: local))
+        // Identical explicit profiles return false; backward clock steps still apply explicit updates (F175).
+        #expect(!cache.update(profile, row: doodle, local: local))
+        let rolledBackProfile = PhoneProfile(name: "RolledBack", jpeg: jpeg, sent: 123)
+        #expect(cache.update(rolledBackProfile, row: doodle, local: local))
+        #expect(cache.read(doodle, local: local)?.name == "RolledBack")
+        #expect(cache.update(profile, row: doodle, local: local))
         #expect(!cache.update(profile, row: row(2, state: .invited), local: local))
         let stored = try #require(PhoneProfileCache(directory: directory).read(doodle, local: local))
         #expect(stored.name == "Doodle")
@@ -1440,12 +1538,16 @@ struct ProximityPairingTests {
         for code: UInt8 in 1...10 {
             let action = try #require(GroupSignal.Action(rawValue: code))
             let frame = GroupSignal(action: action, group: id, generation: signal.generation,
-                                    title: action == .invite || action == .update ? String(repeating: "a", count: 110) : "",
+                                    title: action == .invite || action == .update ? String(repeating: "a", count: 109) : "",
                                     sentAt: signal.sentAt, id: notice)
             let box = try sender.sealBytes(frame.encode())
             #expect(box.count <= 256)
             #expect(try GroupSignal.decode(receiver.decrypt(box), now: signal.sentAt) == frame)
         }
+        // Rolling-upgrade compatibility: GroupSignal.decode still accepts 110-byte legacy titles and normalizes to 109 bytes (F082).
+        let legacy110 = GroupSignal(action: .invite, group: id, generation: signal.generation,
+                                    title: String(repeating: "a", count: 110), sentAt: signal.sentAt, id: notice)
+        #expect(try GroupSignal.decode(legacy110.encode(), now: signal.sentAt).title == String(repeating: "a", count: 109))
         var bad = signal
         bad.title = String(repeating: "a", count: 111)
         #expect(throws: (any Error).self) { try bad.encode() }
@@ -1745,6 +1847,103 @@ struct ProximityPairingTests {
         presenter.addChild(other)
         #expect(!ProximityPairingViewController.isDismissing(other))
     }
+
+    @Test("Disappearing selected group stops advertising instead of silently substituting another owned group (F029)")
+    @MainActor
+    func disappearingSelectedGroupNeverSubstitutesAnotherGroup() async throws {
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        defer { Current.cloudKitGroupsSubject.send(previousGroups) }
+        let family = CKRecord(recordType: .group, recordID: .init(recordName: UUID().uuidString))
+        family[GroupKey.name] = "Family"
+        let party = CKRecord(recordType: .group, recordID: .init(recordName: UUID().uuidString))
+        party[GroupKey.name] = "Party"
+        Current.cloudKitGroupsSubject.send([party, family])
+
+        var startedGroups = [UUID?]()
+        let fixture = ProximitySessionFixture()
+        let vc = ProximityPairingViewController()
+        vc.refreshGroups = {}
+        vc.makePairingSession = { id, _ in
+            startedGroups.append(id)
+            return fixture
+        }
+        vc.loadViewIfNeeded()
+        vc.modeControl.selectedSegmentIndex = 1
+        vc.viewWillAppear(false)
+        #expect(vc.selectedGroup?.recordID == party.recordID)
+        #expect(startedGroups == [UUID(uuidString: party.recordID.recordName)])
+
+        // Searching and verify render the active group name prominently.
+        vc.renderPhone(.searching)
+        #expect(vc.statusTitleLabel.text?.contains("Party") == true)
+        vc.renderPhone(.verify("AX2F3"))
+        #expect(vc.statusTitleLabel.text == "AX2F3")
+        #expect(vc.distancePillLabel.isHidden == false)
+        #expect(vc.distancePillLabel.text?.contains("Party") == true)
+        #expect(vc.statusSubtitleLabel.text?.contains("Party") == true)
+
+        // Party disappears from CloudKit leaving private group Family: MUST NOT substitute Family!
+        vc.syncAvailableGroups([family])
+        #expect(vc.selectedGroup == nil)
+        #expect(fixture.stops == 1)
+        #expect(startedGroups.count == 1)
+        #expect(vc.statusTitleLabel.text == "Select a Group to Share")
+    }
+
+    @Test("Transient didBecomeActive without backgrounding never tears down active verification or paired offer (F093)")
+    @MainActor
+    func transientBecomeActivePreservesActiveHandshake() throws {
+        let previousGroups = Current.cloudKitGroupsSubject.value
+        defer { Current.cloudKitGroupsSubject.send(previousGroups) }
+        Current.cloudKitGroupsSubject.send([])
+
+        let fixture = ProximitySessionFixture()
+        let vc = ProximityPairingViewController()
+        vc.refreshGroups = {}
+        vc.makePairingSession = { _, _ in fixture }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UINavigationController(rootViewController: vc)
+        window.isHidden = false
+        window.layoutIfNeeded()
+        defer { window.isHidden = true }
+
+        #expect(vc.viewIfLoaded?.window != nil)
+        #expect(fixture.starts == 1)
+        #expect(fixture.stops == 0)
+        vc.renderPhone(.verify("9K4M2"))
+
+        // Non-backgrounding interruption (permission prompt / Control Center / Face ID) -> didBecomeActive only.
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        #expect(fixture.stops == 0)
+        #expect(fixture.starts == 1)
+        #expect(vc.statusTitleLabel.text == "9K4M2")
+
+        // Backgrounding while searching stops and sets stoppedForBackground; becoming active restarts cleanly.
+        vc.renderPhone(.searching)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        #expect(fixture.stops == 1)
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        #expect(fixture.starts == 2)
+
+        // Backgrounding while already .paired preserves the completed state without stopping/restarting.
+        vc.renderPhone(.paired(known: false))
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        #expect(fixture.stops == 1)
+        #expect(fixture.starts == 2)
+    }
+
+    @Test("mergeSavedGroupIntoSnapshot makes newly saved groups immediately visible even when refresh failed (F107)")
+    @MainActor
+    func mergeSavedGroupIntoSnapshotPublishesImmediately() {
+        let subject = CurrentValueSubject<[CKRecord]?, Never>(nil)
+        let account = CKRecord.ID(recordName: "_owner_f107")
+        let saved = CKRecord(recordType: .group, recordID: .init(recordName: UUID().uuidString))
+        saved[GroupKey.name] = "Fresh"
+        CKContainer.mergeSavedGroupIntoSnapshot(saved, account: account, subject: subject)
+        #expect(subject.value?.contains(where: { $0.recordID == saved.recordID }) == true)
+    }
 }
 
 @Suite("Server Message Flush & Retention", .timeLimit(.minutes(2)))
@@ -1870,19 +2069,32 @@ struct ServerMessageFlushTests {
         #expect(WallClock.elapsed(since: 1_100, now: 1_000) == 0)
     }
 
-    @Test("AutoFlushPolicy persists selected retention window cleanly")
+    @Test("AutoFlushPolicy persists selected retention window cleanly per AccountScope")
     func autoFlushPolicyPersistence() throws {
         let suiteName = "app.flashpaper.tests.flush.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
+        let scope = try #require(AccountScope(recordName: "_flush_test"))
 
-        #expect(AutoFlushPolicy.current(defaults: defaults) == .off)
+        #expect(AutoFlushPolicy.current(account: scope, defaults: defaults) == .off)
         #expect(AutoFlushPolicy.off.flushWindow == nil)
 
         for policy in [AutoFlushPolicy.oneWeek, .oneMonth, .oneYear, .off] {
-            AutoFlushPolicy.setCurrent(policy, defaults: defaults)
-            #expect(AutoFlushPolicy.current(defaults: defaults) == policy)
+            AutoFlushPolicy.setCurrent(policy, account: scope, defaults: defaults)
+            #expect(AutoFlushPolicy.current(account: scope, defaults: defaults) == policy)
         }
+    }
+
+    @Test("requiresPublicLinkUpgrade flags private and read-only shares")
+    func sharePublicPermissionCheck() {
+        let root = CKRecord(recordType: .group)
+        let share = CKShare(rootRecord: root)
+        share.publicPermission = .none
+        #expect(CKContainer.requiresPublicLinkUpgrade(for: share))
+        share.publicPermission = .readOnly
+        #expect(CKContainer.requiresPublicLinkUpgrade(for: share))
+        share.publicPermission = .readWrite
+        #expect(!CKContainer.requiresPublicLinkUpgrade(for: share))
     }
 }
 
@@ -1967,5 +2179,1520 @@ actor MemoryBudgetGate {
 
     func release() {
         if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
+    }
+}
+
+private nonisolated final class Pack3PeerStorageProtocol: URLProtocol, @unchecked Sendable {
+    enum Mode: Sendable {
+        case exact(status: Int, body: Data)
+        case streamChunks(status: Int, expectedLength: Int64, chunks: [Data])
+        case redirectChain(hops: [String], finalBody: Data)
+    }
+
+    static let mode = Mutex<Mode>(.exact(status: 200, body: Data()))
+    static let seenRequests = Mutex<[URLRequest]>([])
+    static let deliveredChunks = Mutex<Int>(0)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        Self.seenRequests.withLock { $0.append(request) }
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        switch Self.mode.withLock({ $0 }) {
+        case let .exact(status, body):
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Length": "\(body.count)"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !body.isEmpty {
+                client?.urlProtocol(self, didLoad: body)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+
+        case let .streamChunks(status, expectedLength, chunks):
+            var headers = [String: String]()
+            if expectedLength >= 0 {
+                headers["Content-Length"] = "\(expectedLength)"
+            }
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks {
+                Self.deliveredChunks.withLock { $0 += 1 }
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+
+        case let .redirectChain(hops, finalBody):
+            let count = Self.seenRequests.withLock { $0.count }
+            if count <= hops.count, let nextURL = URL(string: hops[count - 1]) {
+                let redirectResponse = HTTPURLResponse(
+                    url: url,
+                    statusCode: 302,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": nextURL.absoluteString]
+                )!
+                var nextRequest = request
+                nextRequest.url = nextURL
+                client?.urlProtocol(self, wasRedirectedTo: nextRequest, redirectResponse: redirectResponse)
+                return
+            }
+            let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Length": "\(finalBody.count)"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: finalBody)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+}
+
+private nonisolated final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ initial: Value) { self.storage = initial }
+
+    func withLock<R>(_ body: (inout Value) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&storage)
+    }
+}
+
+@MainActor
+@Suite("Pack 3 Cross-Platform Delivery & Media Invariants", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
+struct Pack3DeliveryAndMediaTests {
+    private struct IsolatedHarness {
+        let suite: String
+        let defaults: UserDefaults
+        let scratch: URL
+        let inbox: URL
+        let push: PeerPush
+        let notifications: InboxNotificationReconciler
+        let sentPayloads: LockedBox<[[String: String]]>
+        let removedNotifications: LockedBox<[String]>
+        let account: String
+
+        func cleanup() {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: scratch)
+        }
+    }
+
+    private func makeHarness(
+        identity: Curve25519.KeyAgreement.PrivateKey,
+        legacyIdentity: Curve25519.KeyAgreement.PrivateKey? = nil,
+        account: String = "_pack3_acc_a",
+        failForRoutes: LockedBox<Set<String>>? = nil
+    ) throws -> IsolatedHarness {
+        let suite = "pack3.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.set(account, forKey: Constant.currentUserRecordName)
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("pack3-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let inbox = scratch.appendingPathComponent("inbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let sent = LockedBox<[[String: String]]>([])
+        let removed = LockedBox<[String]>([])
+        let bridge = NotificationCenterBridge(
+            add: { _ in },
+            setBadgeCount: { _ in },
+            deliveredRequests: { [] },
+            removeDelivered: { ids in removed.withLock { $0.append(contentsOf: ids) } }
+        )
+        let notifications = InboxNotificationReconciler(defaults: defaults, bridge: bridge, account: account)
+        let push = PeerPush(
+            defaults: defaults,
+            credentials: PeerCredentialStore(directory: scratch.appendingPathComponent("credentials")),
+            transport: { body in
+                if let failForRoutes, let route = body["route"],
+                   failForRoutes.withLock({ $0.contains(route) }) {
+                    throw PushError.rejected(503)
+                }
+                sent.withLock { $0.append(body) }
+            },
+            identity: { identity },
+            legacyIdentity: { legacyIdentity },
+            applicationState: { .active },
+            removeDelivered: { ids in removed.withLock { $0.append(contentsOf: ids) } }
+        )
+        push.profiles = PhoneProfileCache(directory: scratch.appendingPathComponent("profiles"))
+        return IsolatedHarness(
+            suite: suite,
+            defaults: defaults,
+            scratch: scratch,
+            inbox: inbox,
+            push: push,
+            notifications: notifications,
+            sentPayloads: sent,
+            removedNotifications: removed,
+            account: account
+        )
+    }
+
+    private func pair(_ defaults: UserDefaults, local: Curve25519.KeyAgreement.PrivateKey, peer: Data) {
+        defaults.set(
+            true,
+            forKey: "pairedPhones." + local.publicKey.rawRepresentation.base64EncodedString()
+                + "." + peer.base64EncodedString()
+        )
+    }
+
+    private func makeJPEG(color: UIColor = .systemBlue, size: CGSize = CGSize(width: 48, height: 48)) throws -> Data {
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let image = renderer.image { ctx in
+            color.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+        }
+        return try #require(image.jpegData(compressionQuality: 0.8))
+    }
+
+    private func decodeSentPackets(
+        _ payloads: [[String: String]],
+        local: Curve25519.KeyAgreement.PrivateKey,
+        peer: Curve25519.KeyAgreement.PrivateKey
+    ) throws -> [Data] {
+        let receiver = try PeerChannel(local: peer, peer: local.publicKey.rawRepresentation)
+        var out = [Data]()
+        for item in payloads {
+            guard let route = item["route"], route == receiver.incoming,
+                  let box = item["box"],
+                  let plain = try? receiver.decrypt(box) else { continue }
+            out.append(plain)
+        }
+        return out
+    }
+
+    @Test("F015: Key rotation synchronously migrates pending media, snapshots, tracked uploads, outbound pointers, and seen IDs")
+    func keyRotationSynchronouslyMigratesPhoneMediaQueues() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let oldRemote = Curve25519.KeyAgreement.PrivateKey()
+        let newRemote = Curve25519.KeyAgreement.PrivateKey()
+        let oldPeer = oldRemote.publicKey.rawRepresentation
+        let newPeer = newRemote.publicKey.rawRepresentation
+        let h = try makeHarness(identity: local)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: oldPeer)
+
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let nowMS = nowSec * 1000
+        let group = UUID()
+        let row = PhoneMembership(group: group, title: "Group", peer: oldPeer, owned: true,
+                                  generation: nowMS, state: .member)
+        _ = h.push.put(row, key: local)
+
+        let deletedFiles = Mutex<[String]>([])
+        let downloadShouldFail = Mutex(true)
+        let transport = PeerDeliveryTransport(
+            upload: { _ in "cks_\(UUID().uuidString)_guid1" },
+            download: { _, _ in
+                if downloadShouldFail.withLock({ $0 }) { throw PeerStorage.Failure.unavailable }
+                return Data()
+            },
+            delete: { fileID, _ in deletedFiles.withLock { $0.append(fileID) } },
+            sweepExpired: { _, _, _ in 0 },
+            purgeAll: { _ in }
+        )
+        let media = PhoneMedia(
+            push: h.push,
+            transport: transport,
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in },
+            rosterSnapshot: { _ in nil },
+            profilePayload: { nil }
+        )
+
+        let oldChannel = try PeerChannel(local: local, peer: oldPeer)
+        let newChannel = try PeerChannel(local: local, peer: newPeer)
+        let seenID = UUID()
+        h.push.markMediaSeen(seenID.uuidString, route: oldChannel.incoming, now: nowMS / 1000)
+
+        // Seed pending inbound media, pending inbound snapshot, and an outbound tracked upload.
+        let inboundID = UUID()
+        let inboundPointer = PeerDriveMedia(
+            type: 1, group: group, generation: nowMS, toOwner: true, id: inboundID,
+            sent: nowMS, size: 4, contentKey: Data(repeating: 1, count: 32), fileID: "drive_in_1", senderName: "Sam"
+        )
+        _ = await media.handleIncomingMediaPointer(inboundPointer, peer: oldPeer, route: oldChannel.incoming, systemAlert: false, replacingRemoteBox: "")
+        let snapPointer = PeerDriveSnapshot(
+            kind: PeerDriveSnapshot.profileKind, group: group, generation: nowMS, toOwner: true,
+            id: UUID(), sent: nowMS, size: 4, contentKey: Data(repeating: 2, count: 32), fileID: "drive_snap_1"
+        )
+        _ = await media.handleIncomingSnapshot(snapPointer, peer: oldPeer, route: oldChannel.incoming)
+
+        let sentID = UUID()
+        try await media.enqueue(
+            PhonePayload(bytes: Data([1, 2, 3, 4]), type: 1, targets: [row], sender: "Owner"),
+            id: sentID
+        )
+        let uploadedFileID = try #require(media.trackedUploadFileIDsForTesting.first)
+        #expect(media.trackedUploadPendingPeersForTesting(fileID: uploadedFileID) == [oldPeer.pushBase64])
+
+        // Rotate remote peer key: PhoneMedia queues and seen-media IDs must migrate synchronously.
+        h.push.migrateRemotePeer(from: oldPeer, to: newPeer, under: local)
+        #expect(h.push.hasSeenMedia(seenID.uuidString, route: newChannel.incoming, now: nowMS / 1000))
+        #expect(media.pendingMediaCountForTesting == 1)
+        #expect(media.pendingSnapshotCountForTesting == 1)
+        #expect(media.trackedUploadPendingPeersForTesting(fileID: uploadedFileID) == [newPeer.pushBase64])
+
+        // An FPD2 ACK arriving from the rotated peer must clear pendingPeers and delete the blob.
+        let ack = PeerDriveAck(kind: .media, group: group, generation: nowMS, toOwner: true, id: sentID, sent: nowMS)
+        let ackResult = await media.handleAck(ack, peer: newPeer)
+        #expect(ackResult == .newData)
+        #expect(deletedFiles.withLock { $0 } == [uploadedFileID])
+    }
+
+    @Test("F016: PhoneMedia scopes storage per account, blocks cross-account access, and migrates bare legacy keys once")
+    func phoneMediaAccountIsolationAndLegacyMigration() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try makeHarness(identity: local, account: "_acc_A")
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: peer)
+
+        // Seed bare legacy key before migration.
+        h.defaults.set(Data("legacy-blob".utf8), forKey: PhoneMedia.pendingMediaBaseKey)
+        PhoneMedia.migrateLegacyStorage(for: "_acc_A", defaults: h.defaults)
+        #expect(h.defaults.data(forKey: PhoneMedia.pendingMediaBaseKey) == nil)
+        let scopeA = try #require(AccountScope(recordName: "_acc_A"))
+        #expect(h.defaults.data(forKey: scopeA.key(PhoneMedia.pendingMediaBaseKey)) == Data("legacy-blob".utf8))
+        h.defaults.removeObject(forKey: scopeA.key(PhoneMedia.pendingMediaBaseKey))
+
+        let nowMS: Int64 = 1_800_000_000_000
+        let group = UUID()
+        let row = PhoneMembership(group: group, title: "Group", peer: peer, owned: true, generation: nowMS, state: .member)
+        _ = h.push.put(row, key: local)
+        let deleted = Mutex<[String]>([])
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_accA" },
+                download: { _, _ in throw PeerStorage.Failure.unavailable },
+                delete: { id, _ in deleted.withLock { $0.append(id) } },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: "_acc_A",
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+
+        let tid = UUID()
+        try await media.enqueue(PhonePayload(bytes: Data([9, 8, 7]), type: 1, targets: [row], sender: "A"), id: tid)
+        #expect(media.trackedUploadFileIDsForTesting.count == 1)
+
+        // Switch to account B: account A's queue is completely invisible and cannot be deleted by B's ACK.
+        h.defaults.set("_acc_B", forKey: Constant.currentUserRecordName)
+        media.switchAccount(to: "_acc_B")
+        #expect(media.trackedUploadFileIDsForTesting.isEmpty)
+        let ack = PeerDriveAck(kind: .media, group: group, generation: nowMS, toOwner: true, id: tid, sent: nowMS)
+        _ = await media.handleAck(ack, peer: peer)
+        #expect(deleted.withLock { $0 }.isEmpty)
+
+        // Signed out (`nil`) blocks persisted storage access completely.
+        media.switchAccount(to: nil)
+        #expect(media.trackedUploadFileIDsForTesting.isEmpty)
+
+        // Switching back to account A restores A's tracked upload intact.
+        h.defaults.set("_acc_A", forKey: Constant.currentUserRecordName)
+        media.switchAccount(to: "_acc_A")
+        #expect(media.trackedUploadFileIDsForTesting.count == 1)
+    }
+
+    @Test("F019: Cross-identity membership merge suppresses legacy rows closed on current identity and closes across all identities")
+    func crossIdentityMembershipDeduplicationAndClosing() async throws {
+        let current = Curve25519.KeyAgreement.PrivateKey()
+        let legacy = Curve25519.KeyAgreement.PrivateKey()
+        let peerKey = Curve25519.KeyAgreement.PrivateKey()
+        let peer = peerKey.publicKey.rawRepresentation
+        let h = try makeHarness(identity: current, legacyIdentity: legacy)
+        defer { h.cleanup() }
+        // Deliberately pair ONLY on legacy (not current) to verify current's closed tombstone still suppresses legacy.
+        pair(h.defaults, local: legacy, peer: peer)
+
+        let nowMS: Int64 = 1_800_000_000_000
+        h.push.membershipClock = { Date(timeIntervalSince1970: TimeInterval(nowMS) / 1000) }
+        let group = UUID()
+        let legacyActive = PhoneMembership(group: group, title: "Friends", peer: peer, owned: true,
+                                           generation: nowMS, state: .member)
+        let currentClosed = PhoneMembership(group: group, title: "Friends", peer: peer, owned: true,
+                                            generation: nowMS, state: .closed)
+        _ = h.push.put(legacyActive, key: legacy)
+        _ = h.push.put(currentClosed, key: current)
+
+        // Merged memberships MUST honor the closed tombstone from `current` and hide the stale `legacy` row.
+        #expect(h.push.memberships().isEmpty)
+
+        // Now test closing an active group duplicated across BOTH identities via endMembership.
+        pair(h.defaults, local: current, peer: peer)
+        let group2 = UUID()
+        let activeLegacy = PhoneMembership(group: group2, title: "Dual", peer: peer, owned: true,
+                                           generation: nowMS, state: .member)
+        let activeCurrent = PhoneMembership(group: group2, title: "Dual", peer: peer, owned: true,
+                                            generation: nowMS + 1, state: .member)
+        _ = h.push.put(activeLegacy, key: legacy)
+        _ = h.push.put(activeCurrent, key: current)
+        #expect(h.push.memberships().count == 1)
+
+        try await h.push.endMembership(activeCurrent)
+        #expect(h.push.memberships().isEmpty)
+        // tapGroup on a closed membership must reject and not transmit any taps (route revokes from endMembership are expected).
+        h.sentPayloads.withLock { $0.removeAll() }
+        await #expect(throws: PushError.self) {
+            try await h.push.tapGroup(activeCurrent)
+        }
+        #expect(h.sentPayloads.withLock { $0.filter { $0["action"] != "revoke" } }.isEmpty)
+    }
+
+    @Test("F022, F045, F081: Owner defers FPD2 ACK until sibling forwarding and CloudKit bridge succeed, without duplicating inbox")
+    func ownerAckWaitsForForwardAndCloudBridge() async throws {
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let senderKey = Curve25519.KeyAgreement.PrivateKey()
+        let siblingKey = Curve25519.KeyAgreement.PrivateKey()
+        let senderPeer = senderKey.publicKey.rawRepresentation
+        let siblingPeer = siblingKey.publicKey.rawRepresentation
+        let h = try makeHarness(identity: owner)
+        defer { h.cleanup() }
+        pair(h.defaults, local: owner, peer: senderPeer)
+        pair(h.defaults, local: owner, peer: siblingPeer)
+
+        let nowMS: Int64 = 1_800_000_000_000
+        let group = UUID()
+        let senderRow = PhoneMembership(group: group, title: "Family", peer: senderPeer, owned: true,
+                                        generation: nowMS - 1000, state: .member)
+        let siblingRow = PhoneMembership(group: group, title: "Family", peer: siblingPeer, owned: true,
+                                         generation: nowMS - 1000, state: .member)
+        _ = h.push.put(senderRow, key: owner)
+        _ = h.push.put(siblingRow, key: owner)
+
+        let plaintext = Data("hello-flash".utf8)
+        let incomingID = UUID()
+        let sealed = try PeerDriveMedia.seal(plaintext: plaintext, group: group, type: 1, id: incomingID)
+        let pointer = PeerDriveMedia(
+            type: 1, group: group, generation: senderRow.generation, toOwner: true,
+            id: incomingID, sent: nowMS, size: plaintext.count, contentKey: sealed.key,
+            fileID: "drive_from_sender", senderName: "Sender"
+        )
+        let senderChannel = try PeerChannel(local: owner, peer: senderPeer)
+
+        let bridgeFail = Mutex(true)
+        let bridgeCalls = Mutex(0)
+        let forwardUploadFail = Mutex(false)
+        let forwardUploads = Mutex(0)
+
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in
+                    if forwardUploadFail.withLock({ $0 }) { throw CancellationError() }
+                    forwardUploads.withLock { $0 += 1 }
+                    return "cks_\(UUID().uuidString)_fwd1"
+                },
+                download: { _, _ in sealed.ciphertext },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { bridgedGroup, bridgedData, bridgedType, expectedAcc in
+                bridgeCalls.withLock { $0 += 1 }
+                #expect(bridgedGroup == group)
+                #expect(bridgedData == plaintext)
+                #expect(bridgedType == 1)
+                #expect(expectedAcc == h.account)
+                if bridgeFail.withLock({ $0 }) {
+                    throw PeerStorage.Failure.unavailable
+                }
+            }
+        )
+
+        // Attempt 1: CloudKit bridge fails -> inbox committed once, sibling forwarded, but NO FPD2 ACK and NOT marked seen!
+        _ = await media.handleIncomingMediaPointer(pointer, peer: senderPeer, route: senderChannel.incoming, systemAlert: false, replacingRemoteBox: "")
+        let inboxAfterFirst = try FileManager.default.contentsOfDirectory(at: h.inbox, includingPropertiesForKeys: nil)
+        #expect(inboxAfterFirst.count == 1)
+        #expect(forwardUploads.withLock { $0 } == 1)
+        #expect(bridgeCalls.withLock { $0 } == 1)
+        #expect(!h.push.hasSeenMedia(incomingID.uuidString, route: senderChannel.incoming, now: nowMS / 1000))
+        #expect(media.pendingMediaCountForTesting == 1)
+        let acksAfterFirst = try decodeSentPackets(h.sentPayloads.withLock { $0 }, local: owner, peer: senderKey)
+            .filter { $0.prefix(4) == PeerDriveAck.magic }
+        #expect(acksAfterFirst.isEmpty)
+
+        // Attempt 2: CloudKit bridge succeeds -> no duplicate inbox file or duplicate forward upload, AND FPD2 ACK is sent!
+        bridgeFail.withLock { $0 = false }
+        await media.syncPendingDownloads()
+        let inboxAfterSecond = try FileManager.default.contentsOfDirectory(at: h.inbox, includingPropertiesForKeys: nil)
+        #expect(inboxAfterSecond.count == 1)
+        #expect(forwardUploads.withLock { $0 } == 1)
+        #expect(bridgeCalls.withLock { $0 } == 2)
+        #expect(h.push.hasSeenMedia(incomingID.uuidString, route: senderChannel.incoming, now: nowMS / 1000))
+        #expect(media.pendingMediaCountForTesting == 0)
+        let acksAfterSecond = try decodeSentPackets(h.sentPayloads.withLock { $0 }, local: owner, peer: senderKey)
+            .compactMap { try? PeerDriveAck.decode($0, now: nowMS) }
+        #expect(acksAfterSecond.count == 1 && acksAfterSecond.first?.id == incomingID)
+
+        // Verify F045 CloudKit -> PhoneMedia bridge target filtering and deterministic transfer UUIDs.
+        let otherGroupRow = PhoneMembership(group: UUID(), title: "Other", peer: siblingPeer, owned: true,
+                                            generation: nowMS, state: .member)
+        let joinedRow = PhoneMembership(group: group, title: "Family", peer: siblingPeer, owned: false,
+                                        generation: nowMS, state: .member)
+        let futureRow = PhoneMembership(group: group, title: "Family", peer: Data(repeating: 9, count: 32), owned: true,
+                                        generation: nowMS + PeerDriveMedia.dayMS + 100, state: .member)
+        let targets = MessageRoutingHelper.bridgeTargetMemberships(
+            for: group,
+            createdAtMS: nowMS,
+            in: [senderRow, siblingRow, otherGroupRow, joinedRow, futureRow]
+        )
+        #expect(targets == [senderRow, siblingRow])
+        let id1 = MessageRoutingHelper.deterministicBridgeTransferID(groupID: group, recordName: "msg-1")
+        let id2 = MessageRoutingHelper.deterministicBridgeTransferID(groupID: group, recordName: "msg-1")
+        let id3 = MessageRoutingHelper.deterministicBridgeTransferID(groupID: group, recordName: "msg-2")
+        #expect(id1 == id2 && id1 != id3)
+    }
+
+    @Test("F036: Group share validation restricts acceptance strictly to Group records in SharedZone")
+    func groupShareValidationRejectsPhoneDeliveries() {
+        #expect(CKContainer.isAllowedGroupShare(
+            containerIdentifier: CKContainer.flashpaperContainerIdentifier,
+            zoneName: CKContainer.sharedZoneName,
+            rootRecordType: .group
+        ))
+        #expect(CKContainer.isAllowedGroupShare(
+            containerIdentifier: CKContainer.flashpaperContainerIdentifier,
+            zoneName: CKContainer.sharedZoneName,
+            rootRecordType: nil
+        ))
+        #expect(!CKContainer.isAllowedGroupShare(
+            containerIdentifier: CKContainer.flashpaperContainerIdentifier,
+            zoneName: PeerStorage.deliveryZoneName,
+            rootRecordType: PeerStorage.deliveryRecordType
+        ))
+        #expect(!CKContainer.isAllowedGroupShare(
+            containerIdentifier: CKContainer.flashpaperContainerIdentifier,
+            zoneName: CKContainer.sharedZoneName,
+            rootRecordType: PeerStorage.deliveryRecordType
+        ))
+        #expect(!CKContainer.isAllowedGroupShare(
+            containerIdentifier: "iCloud.com.other.app",
+            zoneName: CKContainer.sharedZoneName,
+            rootRecordType: .group
+        ))
+    }
+
+    @Test("F048: GroupAvatarCache survives purged CKAsset temp files, scopes by account, and identifies records needing refetch")
+    func groupAvatarCacheDurabilityAndRefetchDetection() throws {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("f048-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        let accA = try #require(AccountScope(recordName: "_f048_A"))
+        let accB = try #require(AccountScope(recordName: "_f048_B"))
+        let bytes = try makeJPEG(color: .systemGreen)
+
+        let zoneID = CKRecordZone.ID(zoneName: CKContainer.sharedZoneName, ownerName: CKCurrentUserDefaultName)
+        let tempAsset1 = scratch.appendingPathComponent("asset1.jpg")
+        try bytes.write(to: tempAsset1)
+        let rec1 = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "g1", zoneID: zoneID))
+        rec1[GroupKey.avatar] = CKAsset(fileURL: tempAsset1)
+
+        let tempAsset2 = scratch.appendingPathComponent("asset2.jpg")
+        try bytes.write(to: tempAsset2)
+        let rec2 = CKRecord(recordType: .group, recordID: CKRecord.ID(recordName: "g2", zoneID: zoneID))
+        rec2[GroupKey.avatar] = CKAsset(fileURL: tempAsset2)
+
+        // Cache rec1 only, then delete BOTH underlying temp files (simulating CloudKit cache purge).
+        GroupAvatarCache.cacheReadableAvatars(for: [rec1], scope: .private, account: accA, base: scratch)
+        try FileManager.default.removeItem(at: tempAsset1)
+        try FileManager.default.removeItem(at: tempAsset2)
+
+        #expect(GroupAvatarCache.avatarData(for: rec1, scope: .private, account: accA, base: scratch) == bytes)
+        #expect(GroupAvatarCache.avatarData(for: rec1, scope: .private, account: accB, base: scratch) == nil)
+        #expect(GroupAvatarCache.recordsNeedingAvatarRefetch(in: [rec1, rec2], scope: .private, account: accA, base: scratch) == [rec2.recordID])
+
+        // Pruning while retaining no records removes cached avatar file.
+        GroupAvatarCache.prune(retaining: [], scopes: [], account: accA, base: scratch)
+        #expect(GroupAvatarCache.avatarData(for: rec1, scope: .private, account: accA, base: scratch) == nil)
+    }
+
+    @Test("F074: Partial multi-recipient enqueue retries failed FPD1 pointers and prunes unpaired peers")
+    func partialMultiRecipientEnqueueRetryAndUnpairPrune() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peerAKey = Curve25519.KeyAgreement.PrivateKey()
+        let peerBKey = Curve25519.KeyAgreement.PrivateKey()
+        let peerA = peerAKey.publicKey.rawRepresentation
+        let peerB = peerBKey.publicKey.rawRepresentation
+        let peerBChannel = try PeerChannel(local: local, peer: peerB)
+        let failRoutes = LockedBox<Set<String>>([peerBChannel.destination])
+        let h = try makeHarness(identity: local, failForRoutes: failRoutes)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: peerA)
+        pair(h.defaults, local: local, peer: peerB)
+
+        let nowMS: Int64 = 1_800_000_000_000
+        let group = UUID()
+        let rowA = PhoneMembership(group: group, title: "Squad", peer: peerA, owned: true, generation: nowMS, state: .member)
+        let rowB = PhoneMembership(group: group, title: "Squad", peer: peerB, owned: true, generation: nowMS, state: .member)
+        _ = h.push.put(rowA, key: local)
+        _ = h.push.put(rowB, key: local)
+
+        let deleted = Mutex<[String]>([])
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_multi" },
+                download: { _, _ in throw PeerStorage.Failure.unavailable },
+                delete: { id, _ in deleted.withLock { $0.append(id) } },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+
+        // Peer B push fails during enqueue -> durable retry entry is recorded and enqueue succeeds for Peer A.
+        let tid1 = UUID()
+        try await media.enqueue(PhonePayload(bytes: Data([1, 2, 3]), type: 1, targets: [rowA, rowB], sender: "Owner"), id: tid1)
+        #expect(media.outboundPointerCountForTesting == 1)
+
+        // Recover Peer B route and run refresh() -> retryPendingOutboundPointers delivers FPD1 to Peer B.
+        failRoutes.withLock { $0.removeAll() }
+        media.refresh()
+        await media.waitForSyncForTesting()
+        #expect(media.outboundPointerCountForTesting == 0)
+        let sentToB = try decodeSentPackets(h.sentPayloads.withLock { $0 }, local: local, peer: peerBKey)
+            .compactMap { try? PeerDriveMedia.decode($0, now: nowMS) }
+        #expect(sentToB.count == 1 && sentToB.first?.id == tid1)
+
+        // Second send where Peer B fails, then Peer B is unpaired: retirePeer must prune retry & pendingPeers.
+        _ = failRoutes.withLock { $0.insert(peerBChannel.destination) }
+        let tid2 = UUID()
+        try await media.enqueue(PhonePayload(bytes: Data([4, 5, 6]), type: 1, targets: [rowA, rowB], sender: "Owner"), id: tid2)
+        #expect(media.outboundPointerCountForTesting == 1)
+        let secondFileID = try #require(media.trackedUploadFileIDsForTesting.last)
+        _ = h.push.unpair(peerB)
+        #expect(media.outboundPointerCountForTesting == 0)
+        #expect(media.trackedUploadPendingPeersForTesting(fileID: secondFileID) == [peerA.pushBase64])
+
+        // Now Peer A ACKs -> blob is immediately deleted without waiting 24h for unpaired Peer B.
+        let ackA = PeerDriveAck(kind: .media, group: group, generation: nowMS, toOwner: true, id: tid2, sent: nowMS)
+        _ = await media.handleAck(ackA, peer: peerA)
+        #expect(deleted.withLock { $0 }.contains(secondFileID))
+    }
+
+    @Test("F076, F168: Photo-only profile decodes cleanly and corrupt FPD3 snapshots are discarded without sending FPD2 ACK")
+    func photoOnlyProfileAndCorruptFPD3NoAck() async throws {
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let memberKey = Curve25519.KeyAgreement.PrivateKey()
+        let memberPeer = memberKey.publicKey.rawRepresentation
+        let h = try makeHarness(identity: owner)
+        defer { h.cleanup() }
+        pair(h.defaults, local: owner, peer: memberPeer)
+
+        // 0-byte name + valid JPEG decodes as a photo-only PhoneProfile (F076).
+        let jpeg = try makeJPEG(color: .systemOrange)
+        let photoOnly = try #require(PhoneProfile(payload: Data([0]) + jpeg, sent: 1_800_000_000_000))
+        #expect(photoOnly.name == nil && photoOnly.jpeg != nil)
+
+        // Corrupt FPD3 payload (invalid UTF-8 name length 255) must NOT trigger FPD2 ACK (F168).
+        let nowMS: Int64 = 1_800_000_000_000
+        let group = UUID()
+        let row = PhoneMembership(group: group, title: "Art", peer: memberPeer, owned: true, generation: nowMS, state: .member)
+        _ = h.push.put(row, key: owner)
+
+        let corruptPayload = Data([255, 0xFF, 0xFE])
+        let snapID = UUID()
+        let sealed = try PeerDriveSnapshot.seal(plaintext: corruptPayload, group: group, kind: PeerDriveSnapshot.profileKind, id: snapID)
+        let pointer = PeerDriveSnapshot(
+            kind: PeerDriveSnapshot.profileKind, group: group, generation: nowMS, toOwner: true,
+            id: snapID, sent: nowMS, size: corruptPayload.count, contentKey: sealed.key, fileID: "drive_corrupt"
+        )
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_unused" },
+                download: { _, _ in sealed.ciphertext },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+
+        _ = await media.handleIncomingSnapshot(pointer, peer: memberPeer, route: try PeerChannel(local: owner, peer: memberPeer).incoming)
+        #expect(media.pendingSnapshotCountForTesting == 0)
+        let acks = try decodeSentPackets(h.sentPayloads.withLock { $0 }, local: owner, peer: memberKey)
+            .filter { $0.prefix(4) == PeerDriveAck.magic }
+        #expect(acks.isEmpty)
+    }
+
+    @Test("F077: Renaming a group preserves cached member PhoneProfile via ProfileCacheKey")
+    func groupRenamePreservesPhoneProfileCache() throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try makeHarness(identity: local)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: peer)
+
+        let group = UUID()
+        let initial = PhoneMembership(group: group, title: "Old Title", peer: peer, owned: true, generation: 100, state: .member)
+        _ = h.push.put(initial, key: local)
+        let jpeg = try makeJPEG(color: .systemTeal)
+        h.push.remember(.explicit(PhoneProfile(name: "Taylor", jpeg: jpeg, sent: 200)), for: initial, local: local.publicKey.rawRepresentation)
+
+        let renamed = PhoneMembership(group: group, title: "Renamed Title", peer: peer, owned: true, generation: 100, state: .member)
+        #expect(ProfileCacheKey(row: initial, local: local.publicKey.rawRepresentation) == ProfileCacheKey(row: renamed, local: local.publicKey.rawRepresentation))
+        _ = h.push.put(renamed, key: local)
+        let cached = try #require(h.push.profiles.read(renamed, local: local.publicKey.rawRepresentation))
+        #expect(cached.name == "Taylor" && cached.jpeg != nil)
+    }
+
+    @Test("F080: Early FPD1/FPD3 during joining never burn replay IDs, delivered alerts sort FPG1 first, and duplicate FPD1 re-ACKs")
+    func joiningRaceReplayPreservationOrderingAndDuplicateAck() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let ownerKey = Curve25519.KeyAgreement.PrivateKey()
+        let ownerPeer = ownerKey.publicKey.rawRepresentation
+        let h = try makeHarness(identity: local)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: ownerPeer)
+
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let nowMS: Int64 = nowSec * 1000
+        let group = UUID()
+        let joiningRow = PhoneMembership(group: group, title: "Club", peer: ownerPeer, owned: false,
+                                         generation: nowMS, state: .joining)
+        _ = h.push.put(joiningRow, key: local)
+
+        let plaintext = Data("after-confirm".utf8)
+        let mediaID = UUID()
+        let sealed = try PeerDriveMedia.seal(plaintext: plaintext, group: group, type: 1, id: mediaID)
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_x" },
+                download: { _, _ in sealed.ciphertext },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+
+        let sender = try PeerChannel(local: ownerKey, peer: local.publicKey.rawRepresentation)
+        let pointer = PeerDriveMedia(
+            type: 1, group: group, generation: nowMS, toOwner: false, id: mediaID,
+            sent: nowMS, size: plaintext.count, contentKey: sealed.key, fileID: "drive_early", senderName: "Owner"
+        )
+        let fpd1Box = try sender.sealBytes(pointer.encode())
+        let confirmBox = try sender.sealBytes(
+            GroupSignal(action: .confirm, group: group, generation: nowMS, sentAt: nowSec).encode()
+        )
+        let snapBox = try sender.sealBytes(
+            PeerDriveSnapshot(
+                kind: PeerDriveSnapshot.rosterKind, group: group, generation: nowMS, toOwner: false,
+                id: UUID(), sent: nowMS, size: 10, contentKey: Data(repeating: 3, count: 32), fileID: "drive_r"
+            ).encode()
+        )
+
+        // Delivered Notification Center ordering must prioritize FPG1 (.confirm) < FPD3 < FPD1.
+        let ordered = h.push.orderedDeliveredPeerPayloads([
+            ("fpd1", ["route": sender.destination, "box": fpd1Box]),
+            ("fpd3", ["route": sender.destination, "box": snapBox]),
+            ("confirm", ["route": sender.destination, "box": confirmBox]),
+        ])
+        #expect(ordered.map(\.identifier) == ["confirm", "fpd3", "fpd1"])
+
+        // FPD1 arriving while still `.joining` returns `.noData` WITHOUT recording its replay ID.
+        let earlyResult = await h.push.receive(["route": sender.destination, "box": fpd1Box])
+        #expect(earlyResult == .noData)
+        #expect(media.pendingMediaCountForTesting == 0)
+
+        // Confirm membership, then re-deliver the exact same FPD1 -> now downloads and commits cleanly!
+        _ = await h.push.receive(["route": sender.destination, "box": confirmBox])
+        let deliveredResult = await h.push.receive(["route": sender.destination, "box": fpd1Box])
+        #expect(deliveredResult == .newData)
+        #expect(try FileManager.default.contentsOfDirectory(at: h.inbox, includingPropertiesForKeys: nil).count == 1)
+
+        // Re-delivering the already-seen FPD1 must NOT re-enqueue download, and MUST re-emit FPD2 ACK (rate-limited).
+        h.sentPayloads.withLock { $0.removeAll() }
+        var mono = ContinuousClock.now
+        let mediaDup = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_x" },
+                download: { _, _ in Issue.record("Should not re-download seen media"); throw PeerStorage.Failure.invalid },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            monotonicNow: { mono },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+        _ = mediaDup // binds as h.push.mediaObserver
+        let dupResult = await h.push.receive(["route": sender.destination, "box": fpd1Box])
+        #expect(dupResult == .noData)
+        let dupAcks = try decodeSentPackets(h.sentPayloads.withLock { $0 }, local: local, peer: ownerKey)
+            .compactMap { try? PeerDriveAck.decode($0, now: nowMS) }
+        #expect(dupAcks.count == 1 && dupAcks.first?.id == mediaID)
+        // Immediate second duplicate within cooldown is rate-limited.
+        h.sentPayloads.withLock { $0.removeAll() }
+        _ = await h.push.receive(["route": sender.destination, "box": fpd1Box])
+        #expect(h.sentPayloads.withLock { $0 }.isEmpty)
+        mono = mono + .seconds(31)
+        _ = await h.push.receive(["route": sender.destination, "box": fpd1Box])
+        #expect(!h.sentPayloads.withLock { $0 }.isEmpty)
+    }
+
+    @Test("F086, F180, F181: PeerStorage classifies backends, rejects unsupported/mismatched pointers without discarding pending media, and rejects blank keys")
+    func peerStorageBackendClassificationAndRetention() async throws {
+        let root = UUID().uuidString
+        #expect(try PeerStorage.parseBackend("cks_\(root)_abC-1") == .cloudKitShare(name: root, guid: "abC-1", environment: nil))
+        #expect(try PeerStorage.parseBackend("ckd_\(root)_abC-1") == .cloudKitShare(name: root, guid: "abC-1", environment: .development))
+        #expect(try PeerStorage.parseBackend("ckp_\(root)_abC-1") == .cloudKitShare(name: root, guid: "abC-1", environment: .production))
+        #expect(try PeerStorage.parseBackend("ck1_\(root)") == .cloudKitPublic(recordName: "ck1_\(root)"))
+        #expect(try PeerStorage.parseBackend("snapFile_99") == .googleDrive(fileID: "snapFile_99"))
+        #expect(try PeerStorage.parseBackend("ck2_\(root)_future") == .unsupported(prefix: "ck2_"))
+        #expect(try PeerStorage.parseBackend("cks2_\(root)_future") == .unsupported(prefix: "cks2_"))
+
+        // Downloading unsupported format or mismatched CloudKit environment throws typed non-discardable failures.
+        let storage = PeerStorage()
+        await #expect(throws: PeerStorage.Failure.unsupportedFormat) {
+            _ = try await storage.download(fileID: "ck2_\(root)_future", limit: 128)
+        }
+        let wrongEnvPrefix = PeerStorage.currentCloudKitEnvironment == .development ? "ckp_" : "ckd_"
+        let wrongEnv = PeerStorage.currentCloudKitEnvironment == .development
+            ? PeerStorage.CloudKitEnvironment.production
+            : .development
+        await #expect(throws: PeerStorage.Failure.environmentMismatch(expected: PeerStorage.currentCloudKitEnvironment, actual: wrongEnv)) {
+            _ = try await storage.download(fileID: "\(wrongEnvPrefix)\(root)_guid1", limit: 128)
+        }
+
+        // Blank / whitespace API key is rejected (F181).
+        #expect(throws: PeerStorage.Failure.invalid) {
+            _ = try PeerStorage.request(id: "drive123", key: "   \n\t  ")
+        }
+
+        // PhoneMedia retains pending media on unsupportedFormat/environmentMismatch, but discards on Failure.invalid (F086/F089/F180).
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try makeHarness(identity: local)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: peer)
+        let nowMS: Int64 = 1_800_000_000_000
+        let group = UUID()
+        let row = PhoneMembership(group: group, title: "G", peer: peer, owned: true, generation: nowMS, state: .member)
+        _ = h.push.put(row, key: local)
+        let route = try PeerChannel(local: local, peer: peer).incoming
+
+        let errorToThrow = Mutex<PeerStorage.Failure>(.unsupportedFormat)
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_x" },
+                download: { _, _ in throw errorToThrow.withLock { $0 } },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+
+        let ptr = PeerDriveMedia(
+            type: 1, group: group, generation: nowMS, toOwner: true, id: UUID(),
+            sent: nowMS, size: 10, contentKey: Data(repeating: 4, count: 32), fileID: "ck2_\(root)_future", senderName: "A"
+        )
+        _ = await media.handleIncomingMediaPointer(ptr, peer: peer, route: route, systemAlert: false, replacingRemoteBox: "")
+        #expect(media.pendingMediaCountForTesting == 1)
+
+        errorToThrow.withLock { $0 = .environmentMismatch(expected: .development, actual: .production) }
+        await media.syncPendingDownloads()
+        #expect(media.pendingMediaCountForTesting == 1)
+
+        errorToThrow.withLock { $0 = .invalid }
+        await media.syncPendingDownloads()
+        #expect(media.pendingMediaCountForTesting == 0)
+    }
+
+    @Test("F089, F112, F139: PeerStorage enforces streaming didWriteData byte ceiling, Range 206, and bounded credential-stripping HTTPS redirects")
+    func peerStorageStreamingGuardAndRedirectPolicy() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Pack3PeerStorageProtocol.self]
+
+        // 1. Limit above 64 MiB + 1 MiB ceiling is rejected immediately (F112).
+        #expect(throws: PeerStorage.Failure.invalid) {
+            _ = try PeerStorage.request(id: "file1", key: "secret", limit: PeerStorage.maximumDownloadBytes + 1)
+        }
+
+        // 2. Valid Range header + HTTP 206 succeeds.
+        let req = try PeerStorage.request(id: "file1", key: "api-key-123", limit: 8)
+        #expect(req.value(forHTTPHeaderField: "Range") == "bytes=0-8")
+        Pack3PeerStorageProtocol.seenRequests.withLock { $0.removeAll() }
+        Pack3PeerStorageProtocol.mode.withLock { $0 = .exact(status: 206, body: Data(repeating: 0xAA, count: 8)) }
+        let ok = try await PeerStorage.executeDownload(request: req, limit: 8, configuration: config)
+        #expect(ok == Data(repeating: 0xAA, count: 8))
+
+        // 3. Oversized chunked stream (unknown Content-Length) cancels via didWriteData -> Failure.invalid (F089).
+        Pack3PeerStorageProtocol.seenRequests.withLock { $0.removeAll() }
+        Pack3PeerStorageProtocol.mode.withLock {
+            $0 = .streamChunks(status: 200, expectedLength: -1, chunks: [Data(repeating: 1, count: 6), Data(repeating: 2, count: 6)])
+        }
+        await #expect(throws: PeerStorage.Failure.invalid) {
+            _ = try await PeerStorage.executeDownload(request: req, limit: 8, configuration: config)
+        }
+
+        // 4. Allowlisted redirect to googleusercontent.com follows redirect AND strips X-Goog-Api-Key & X-Ios-Bundle-Identifier (F139).
+        Pack3PeerStorageProtocol.seenRequests.withLock { $0.removeAll() }
+        Pack3PeerStorageProtocol.mode.withLock {
+            $0 = .redirectChain(
+                hops: ["https://lh3.googleusercontent.com/drive-blob/file1"],
+                finalBody: Data(repeating: 0xBB, count: 8)
+            )
+        }
+        let redirected = try await PeerStorage.executeDownload(request: req, limit: 8, configuration: config)
+        #expect(redirected == Data(repeating: 0xBB, count: 8))
+        let requests = Pack3PeerStorageProtocol.seenRequests.withLock { $0 }
+        #expect(requests.count == 2)
+        #expect(requests[0].value(forHTTPHeaderField: "X-Goog-Api-Key") == "api-key-123")
+        #expect(requests[1].url?.host == "lh3.googleusercontent.com")
+        #expect(requests[1].value(forHTTPHeaderField: "X-Goog-Api-Key") == nil)
+        #expect(requests[1].value(forHTTPHeaderField: "X-Ios-Bundle-Identifier") == nil)
+        #expect(requests[1].value(forHTTPHeaderField: "Range") == "bytes=0-8")
+
+        // 5. Redirects to evil host, HTTP downgrade, userinfo URL, or >5 hops are rejected with .unavailable (F139).
+        for badHop in [
+            "https://evil.example.com/file1",
+            "http://www.googleapis.com/file1",
+            "https://user:pass@www.googleapis.com/file1",
+            "https://www.googleapis.com:8443/file1",
+        ] {
+            Pack3PeerStorageProtocol.seenRequests.withLock { $0.removeAll() }
+            Pack3PeerStorageProtocol.mode.withLock { $0 = .redirectChain(hops: [badHop], finalBody: Data(repeating: 1, count: 8)) }
+            await #expect(throws: PeerStorage.Failure.unavailable) {
+                _ = try await PeerStorage.executeDownload(request: req, limit: 8, configuration: config)
+            }
+        }
+        Pack3PeerStorageProtocol.seenRequests.withLock { $0.removeAll() }
+        Pack3PeerStorageProtocol.mode.withLock {
+            $0 = .redirectChain(
+                hops: (1...6).map { "https://lh\($0).googleusercontent.com/hop\($0)" },
+                finalBody: Data(repeating: 1, count: 8)
+            )
+        }
+        await #expect(throws: PeerStorage.Failure.unavailable) {
+            _ = try await PeerStorage.executeDownload(request: req, limit: 8, configuration: config)
+        }
+    }
+
+    @Test("F108: PhotoLibraryAsset detects MP4 vs QuickTime video container formats from ftyp header and extension fallback")
+    func videoContainerFormatDetection() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("f108-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // MP4 bytes saved with a .mov extension still resolve as public.mpeg-4 via ftyp header.
+        let mp4Header = Data([0, 0, 0, 0x18]) + Data("ftypisom".utf8) + Data(repeating: 0, count: 12)
+        let disguisedMP4 = dir.appendingPathComponent("clip.mov")
+        try mp4Header.write(to: disguisedMP4)
+        #expect(PhotoLibraryAsset.videoContainerFormat(for: disguisedMP4) == .mpeg4)
+
+        // QuickTime bytes saved with a .mp4 extension resolve as com.apple.quicktime-movie via ftyp header.
+        let qtHeader = Data([0, 0, 0, 0x14]) + Data("ftypqt  ".utf8) + Data(repeating: 0, count: 8)
+        let disguisedMOV = dir.appendingPathComponent("clip.mp4")
+        try qtHeader.write(to: disguisedMOV)
+        #expect(PhotoLibraryAsset.videoContainerFormat(for: disguisedMOV) == .quickTime)
+
+        // Unreadable / non-ISO fallback uses path extension.
+        let fallbackMP4 = dir.appendingPathComponent("missing.mp4")
+        let fallbackMOV = dir.appendingPathComponent("missing.mov")
+        #expect(PhotoLibraryAsset.videoContainerFormat(for: fallbackMP4) == .mpeg4)
+        #expect(PhotoLibraryAsset.videoContainerFormat(for: fallbackMOV) == .quickTime)
+    }
+
+    @Test("F138, F163: Failed deletion preserves empty-pendingPeers retry entry, terminal invalid evicts, key reset & flush clear tracked uploads")
+    func deliveryDeletionRetryKeyResetAndFlush() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try makeHarness(identity: local)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: peer)
+
+        let nowMS: Int64 = 1_800_000_000_000
+        let group = UUID()
+        let row = PhoneMembership(group: group, title: "G", peer: peer, owned: true, generation: nowMS, state: .member)
+        _ = h.push.put(row, key: local)
+
+        let deleteError = Mutex<Error?>(PeerStorage.Failure.unavailable)
+        let deleteAttempts = Mutex<[String]>([])
+        let purgeCalls = Mutex(0)
+        let sweepCalls = Mutex(0)
+        let root1 = UUID().uuidString
+        let root2 = UUID().uuidString
+        let nextUploadID = Mutex("cks_\(root1)_g1")
+
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in nextUploadID.withLock { $0 } },
+                download: { _, _ in throw PeerStorage.Failure.unavailable },
+                delete: { id, _ in
+                    deleteAttempts.withLock { $0.append(id) }
+                    if let err = deleteError.withLock({ $0 }) { throw err }
+                },
+                sweepExpired: { _, _, _ in
+                    sweepCalls.withLock { $0 += 1 }
+                    return 1
+                },
+                purgeAll: { _ in purgeCalls.withLock { $0 += 1 } }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+
+        let tid1 = UUID()
+        try await media.enqueue(PhonePayload(bytes: Data([1, 2, 3]), type: 1, targets: [row], sender: "A"), id: tid1)
+        let file1 = "cks_\(root1)_g1"
+        // ACK arrives while transport.delete fails -> pendingPeers is durably cleared to empty, entry retained for retry (F163).
+        _ = await media.handleAck(PeerDriveAck(kind: .media, group: group, generation: nowMS, toOwner: true, id: tid1, sent: nowMS), peer: peer)
+        #expect(media.trackedUploadPendingPeersForTesting(fileID: file1) == [])
+
+        // Terminal Failure.invalid during retry evicts the tracked entry cleanly (F138).
+        deleteError.withLock { $0 = PeerStorage.Failure.invalid }
+        media.refresh()
+        await media.waitForSyncForTesting()
+        #expect(media.trackedUploadPendingPeersForTesting(fileID: file1) == nil)
+        #expect(sweepCalls.withLock { $0 } == 1)
+        // Second sync within 6h does not repeat zone sweep.
+        media.refresh()
+        await media.waitForSyncForTesting()
+        #expect(sweepCalls.withLock { $0 } == 1)
+
+        // didFlushDeliveryRecordNames removes matching cks_<recordName>_... uploads; purgeAllForKeyReset invokes purgeAll.
+        nextUploadID.withLock { $0 = "cks_\(root2)_g2" }
+        try await media.enqueue(PhonePayload(bytes: Data([4, 5]), type: 1, targets: [row], sender: "A"), id: UUID())
+        #expect(media.trackedUploadFileIDsForTesting == ["cks_\(root2)_g2"])
+        media.didFlushDeliveryRecordNames([root2], account: h.account)
+        #expect(media.trackedUploadFileIDsForTesting.isEmpty)
+
+        await media.purgeAllForKeyReset()
+        #expect(purgeCalls.withLock { $0 } == 1)
+
+        // Verify PhoneDelivery flush-window cutoff helper (F138).
+        let nowDate = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(MessageRoutingHelper.shouldFlushPhoneDelivery(creationDate: nowDate.addingTimeInterval(-8 * 86_400), window: .oneWeek, now: nowDate))
+        #expect(!MessageRoutingHelper.shouldFlushPhoneDelivery(creationDate: nowDate.addingTimeInterval(-2 * 86_400), window: .oneWeek, now: nowDate))
+        #expect(MessageRoutingHelper.shouldFlushPhoneDelivery(creationDate: nil, window: .all, now: nowDate))
+    }
+
+    @Test("F146: ProfileName.syncCachedAvatar preserves cached avatar on rename/conflict with purged CKAsset fileURL and clears when avatar removed")
+    func profileSyncCachedAvatarPreservation() throws {
+        let suite = "f146.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let ownerID = CKRecord.ID(recordName: "_f146_user")
+        let alias = CKRecord(recordType: .userAlias, recordID: CKRecord.ID(recordName: "alias-1"))
+        alias[UserAliasKey.creator] = CKRecord.Reference(recordID: ownerID, action: .none)
+        let avatarBytes = try makeJPEG(color: .systemPurple)
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("f146-\(UUID().uuidString).jpg")
+        try avatarBytes.write(to: temp)
+        alias[UserAliasKey.avatar] = CKAsset(fileURL: temp)
+
+        defaults.set(ownerID.recordName, forKey: Constant.currentUserRecordName)
+        defaults.set(try CKRecord.archive(record: alias), forKey: Constant.userAccount)
+        ProfileName.syncCachedAvatar(for: alias, uploadedAvatar: avatarBytes, defaults: defaults)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == avatarBytes)
+
+        // Simulate rename-only save / serverRecordChanged where CKAsset points to a purged temp file.
+        try FileManager.default.removeItem(at: temp)
+        ProfileName.syncCachedAvatar(for: alias, uploadedAvatar: nil, defaults: defaults)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == avatarBytes)
+
+        // Explicitly removing the avatar clears the cache.
+        alias[UserAliasKey.avatar] = nil
+        defaults.set(try CKRecord.archive(record: alias), forKey: Constant.userAccount)
+        ProfileName.syncCachedAvatar(for: alias, uploadedAvatar: nil, defaults: defaults)
+        #expect(ProfileName.cachedAvatar(defaults: defaults) == nil)
+    }
+
+    @Test("F147: Remote inbox refresh indicator is decoupled from local inboxURLsSubject")
+    func remoteInboxRefreshDecoupledFromLocalState() {
+        let originalRemote = Current.isFetchingRemoteInboxSubject.value
+        let originalInbox = Current.inboxURLsSubject.value
+        defer {
+            Current.isFetchingRemoteInboxSubject.send(originalRemote)
+            Current.inboxURLsSubject.send(originalInbox)
+        }
+        Current.inboxURLsSubject.send(.completedFetching([]))
+        Current.isFetchingRemoteInboxSubject.send(true)
+        #expect(Current.isFetchingRemoteInboxSubject.value == true)
+        if case .completedFetching = Current.inboxURLsSubject.value {} else {
+            Issue.record("Local inbox snapshot should remain .completedFetching while remote fetch runs")
+        }
+        Current.isFetchingRemoteInboxSubject.send(false)
+        #expect(Current.isFetchingRemoteInboxSubject.value == false)
+    }
+
+    @Test("F157: SnapshotCacheKey scopes profile and roster publishing by generation and local identity")
+    func snapshotCacheKeyPublishesAcrossRejoinGenerations() async throws {
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try makeHarness(identity: owner)
+        defer { h.cleanup() }
+        pair(h.defaults, local: owner, peer: peer)
+
+        let group = UUID()
+        let gen1Row = PhoneMembership(group: group, title: "Crew", peer: peer, owned: true, generation: 1000, state: .member)
+        let gen2Row = PhoneMembership(group: group, title: "Crew", peer: peer, owned: true, generation: 2000, state: .member)
+        let k1 = PhoneMedia.SnapshotCacheKey(row: gen1Row, local: owner.publicKey.rawRepresentation)
+        let k2 = PhoneMedia.SnapshotCacheKey(row: gen2Row, local: owner.publicKey.rawRepresentation)
+        let k3 = PhoneMedia.SnapshotCacheKey(row: gen1Row, local: Data(repeating: 7, count: 32))
+        #expect(k1 != k2 && k1 != k3)
+
+        let rosterUploads = Mutex(0)
+        let rosterBody = try #require(PhoneRoster.encode([.init(name: "Owner")], showMembers: true))
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in
+                    rosterUploads.withLock { $0 += 1 }
+                    return "cks_\(UUID().uuidString)_r"
+                },
+                download: { _, _ in throw PeerStorage.Failure.unavailable },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { 1_800_000_000_000 },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in },
+            rosterSnapshot: { _ in rosterBody },
+            profilePayload: { nil }
+        )
+
+        _ = h.push.put(gen1Row, key: owner)
+        media.refresh()
+        await media.waitForSyncForTesting()
+        #expect(rosterUploads.withLock { $0 } == 1)
+        // Same generation with unchanged roster digest is deduplicated.
+        media.refresh()
+        await media.waitForSyncForTesting()
+        #expect(rosterUploads.withLock { $0 } == 1)
+        // Rejoining at generation 2000 MUST publish a fresh roster even with identical roster bytes!
+        _ = h.push.put(gen2Row, key: owner)
+        media.refresh()
+        await media.waitForSyncForTesting()
+        #expect(rosterUploads.withLock { $0 } == 2)
+    }
+
+    @Test("F161: Transfer IDs are composite-scoped, case-normalized, keyed by fileID on upload, and re-minted on owner forward")
+    func transferIDIsolationAndFreshForwardUUID() async throws {
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let senderKey = Curve25519.KeyAgreement.PrivateKey()
+        let siblingKey = Curve25519.KeyAgreement.PrivateKey()
+        let senderPeer = senderKey.publicKey.rawRepresentation
+        let siblingPeer = siblingKey.publicKey.rawRepresentation
+        let h = try makeHarness(identity: owner)
+        defer { h.cleanup() }
+        pair(h.defaults, local: owner, peer: senderPeer)
+        pair(h.defaults, local: owner, peer: siblingPeer)
+
+        let nowMS: Int64 = 1_800_000_000_000
+        let group = UUID()
+        let senderRow = PhoneMembership(group: group, title: "G", peer: senderPeer, owned: true, generation: nowMS, state: .member)
+        let siblingRow = PhoneMembership(group: group, title: "G", peer: siblingPeer, owned: true, generation: nowMS, state: .member)
+        _ = h.push.put(senderRow, key: owner)
+        _ = h.push.put(siblingRow, key: owner)
+
+        let uploadCounter = Mutex(0)
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in
+                    let n = uploadCounter.withLock { $0 += 1; return $0 }
+                    return "cks_\(UUID().uuidString)_f\(n)"
+                },
+                download: { _, _ in throw PeerStorage.Failure.unavailable },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+
+        // Two uploads with the SAME transferID produce distinct fileIDs and must NOT overwrite each other.
+        let sharedTID = UUID()
+        try await media.enqueue(PhonePayload(bytes: Data([1]), type: 1, targets: [senderRow], sender: "O"), id: sharedTID)
+        try await media.enqueue(PhonePayload(bytes: Data([2]), type: 1, targets: [siblingRow], sender: "O"), id: sharedTID)
+        #expect(media.trackedUploadFileIDsForTesting.count == 2)
+
+        // Same transferID arriving on two different routes stays distinct in pendingMedia.
+        let route1 = try PeerChannel(local: owner, peer: senderPeer).incoming
+        let route2 = try PeerChannel(local: owner, peer: siblingPeer).incoming
+        let ptr1 = PeerDriveMedia(type: 1, group: group, generation: nowMS, toOwner: true, id: sharedTID,
+                                  sent: nowMS, size: 3, contentKey: Data(repeating: 1, count: 32), fileID: "d1", senderName: "A")
+        let ptr2 = PeerDriveMedia(type: 1, group: group, generation: nowMS, toOwner: true, id: sharedTID,
+                                  sent: nowMS, size: 3, contentKey: Data(repeating: 2, count: 32), fileID: "d2", senderName: "B")
+        _ = await media.handleIncomingMediaPointer(ptr1, peer: senderPeer, route: route1, systemAlert: false, replacingRemoteBox: "")
+        _ = await media.handleIncomingMediaPointer(ptr2, peer: siblingPeer, route: route2, systemAlert: false, replacingRemoteBox: "")
+        #expect(media.pendingMediaCountForTesting == 2)
+
+        // Case-insensitive seen media matching.
+        h.push.markMediaSeen(sharedTID.uuidString.uppercased(), route: route1, now: nowMS / 1000)
+        #expect(h.push.hasSeenMedia(sharedTID.uuidString.lowercased(), route: route1, now: nowMS / 1000))
+
+        // Forwarding from sender to sibling mints a FRESH local UUID (F161) and uses local nowMS (F176).
+        let incomingID = UUID()
+        let plain = Data("forward-me".utf8)
+        let sealed = try PeerDriveMedia.seal(plaintext: plain, group: group, type: 1, id: incomingID)
+        let staleSentMS = nowMS - 10 * 3600 * 1000
+        let mediaForward = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_fwd" },
+                download: { _, _ in sealed.ciphertext },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+        h.sentPayloads.withLock { $0.removeAll() }
+        let stalePtr = PeerDriveMedia(
+            type: 1, group: group, generation: nowMS, toOwner: true, id: incomingID,
+            sent: staleSentMS, size: plain.count, contentKey: sealed.key, fileID: "d_stale", senderName: "Sender"
+        )
+        _ = await mediaForward.handleIncomingMediaPointer(stalePtr, peer: senderPeer, route: route1, systemAlert: false, replacingRemoteBox: "")
+        let forwarded = try decodeSentPackets(h.sentPayloads.withLock { $0 }, local: owner, peer: siblingKey)
+            .compactMap { try? PeerDriveMedia.decode($0, now: nowMS) }
+        let fwdPointer = try #require(forwarded.first)
+        #expect(fwdPointer.id != incomingID)
+        #expect(fwdPointer.sent == nowMS)
+    }
+
+    @Test("F165, F166: Monotonic syncGeneration prevents stale task cleanup clobber and pending discard reconciles notifications")
+    func syncGenerationAndPendingMediaDiscardReconciliation() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peer = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let h = try makeHarness(identity: local)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: peer)
+
+        let nowMS: Int64 = 1_800_000_000_000
+        let group = UUID()
+        let row = PhoneMembership(group: group, title: "G", peer: peer, owned: true, generation: nowMS, state: .member)
+        _ = h.push.put(row, key: local)
+        let route = try PeerChannel(local: local, peer: peer).incoming
+
+        // F166: Invalid download discards pending media and clears InboxNotificationReconciler alert.
+        let mediaID = UUID()
+        let notifID = PhoneMedia.pendingNotificationID(route: route, id: mediaID)
+        h.notifications.recordPendingPeerMedia(notifID)
+        #expect(h.notifications.pendingMediaCount == 1)
+
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_x" },
+                download: { _, _ in throw PeerStorage.Failure.invalid },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+        let ptr = PeerDriveMedia(type: 1, group: group, generation: nowMS, toOwner: true, id: mediaID,
+                                 sent: nowMS, size: 5, contentKey: Data(repeating: 5, count: 32), fileID: "bad", senderName: "A")
+        _ = await media.handleIncomingMediaPointer(ptr, peer: peer, route: route, systemAlert: false, replacingRemoteBox: "")
+        #expect(media.pendingMediaCountForTesting == 0)
+        #expect(h.notifications.pendingMediaCount == 0)
+        #expect(h.removedNotifications.withLock { $0 }.contains(InboxNotificationReconciler.peerMediaNotificationIdentifier(for: notifID)))
+
+        // F165: Starting refresh -> stop -> immediately starting refresh must not let cancelled task clear syncTask.
+        let enteredSweep = AsyncStream<Void>.makeStream()
+        let releaseSweep = AsyncStream<Void>.makeStream()
+        let mediaSync = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_s" },
+                download: { _, _ in throw PeerStorage.Failure.unavailable },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in
+                    enteredSweep.continuation.yield()
+                    for await _ in releaseSweep.stream { break }
+                    return 0
+                },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in },
+            rosterSnapshot: { _ in nil },
+            profilePayload: { nil }
+        )
+        mediaSync.refresh()
+        mediaSync.stop()
+        mediaSync.refresh()
+        var enteredIter = enteredSweep.stream.makeAsyncIterator()
+        _ = await enteredIter.next()
+        #expect(mediaSync.isSyncRunning)
+        releaseSweep.continuation.yield()
+        releaseSweep.continuation.finish()
+        await mediaSync.waitForSyncForTesting()
+        #expect(!mediaSync.isSyncRunning)
+    }
+
+    @Test("F167, F169, F175: Receiving member FPD3 profile fans out roster to siblings, FPD0 hints never wipe avatars, and backward clocks update")
+    func ownerProfileFanOutHintPreservationAndClockRollback() async throws {
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let memberAKey = Curve25519.KeyAgreement.PrivateKey()
+        let memberBKey = Curve25519.KeyAgreement.PrivateKey()
+        let peerA = memberAKey.publicKey.rawRepresentation
+        let peerB = memberBKey.publicKey.rawRepresentation
+        let h = try makeHarness(identity: owner)
+        defer { h.cleanup() }
+        pair(h.defaults, local: owner, peer: peerA)
+        pair(h.defaults, local: owner, peer: peerB)
+
+        let nowSec: Int64 = 1_800_000_000
+        let nowMS: Int64 = nowSec * 1000
+        let group = UUID()
+        let rowA = PhoneMembership(group: group, title: "Band", peer: peerA, owned: true, generation: nowMS, state: .member)
+        let rowB = PhoneMembership(group: group, title: "Band", peer: peerB, owned: true, generation: nowMS, state: .member)
+        _ = h.push.put(rowA, key: owner)
+        _ = h.push.put(rowB, key: owner)
+
+        let jpeg = try makeJPEG(color: .systemPink)
+        let profile1Payload = PhoneProfile(name: "Alice", jpeg: jpeg, sent: nowMS).payload
+        let snap1ID = UUID()
+        let sealed1 = try PeerDriveSnapshot.seal(plaintext: profile1Payload, group: group, kind: PeerDriveSnapshot.profileKind, id: snap1ID)
+        let profile2Payload = PhoneProfile(name: "AliceRenamed", jpeg: jpeg, sent: nowMS - 5000).payload
+        let snap2ID = UUID()
+        let sealed2 = try PeerDriveSnapshot.seal(plaintext: profile2Payload, group: group, kind: PeerDriveSnapshot.profileKind, id: snap2ID)
+
+        let blobs: [String: Data] = ["f_prof1": sealed1.ciphertext, "f_prof2": sealed2.ciphertext]
+        let rosterBody = try #require(PhoneRoster.encode([.init(name: "Owner"), .init(name: "Alice")], showMembers: true))
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_roster" },
+                download: { id, _ in
+                    guard let data = blobs[id] else { throw PeerStorage.Failure.notFound }
+                    return data
+                },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in },
+            rosterSnapshot: { _ in rosterBody },
+            profilePayload: { nil }
+        )
+
+        let ptr1 = PeerDriveSnapshot(
+            kind: PeerDriveSnapshot.profileKind, group: group, generation: nowMS, toOwner: true,
+            id: snap1ID, sent: nowMS, size: profile1Payload.count, contentKey: sealed1.key, fileID: "f_prof1"
+        )
+        _ = await media.handleIncomingSnapshot(ptr1, peer: peerA, route: try PeerChannel(local: owner, peer: peerA).incoming)
+
+        // F167: Member B MUST receive the fanned-out FPD3 roster snapshot!
+        let rostersToB = try decodeSentPackets(h.sentPayloads.withLock { $0 }, local: owner, peer: memberBKey)
+            .compactMap { try? PeerDriveSnapshot.decode($0, now: nowMS) }
+            .filter { $0.kind == PeerDriveSnapshot.rosterKind }
+        #expect(rostersToB.count == 1)
+
+        // F169: Subsequent FPD0 display-name hint must NOT overwrite explicit FPD3 profile or wipe its JPEG.
+        let senderAChannel = try PeerChannel(local: memberAKey, peer: owner.publicKey.rawRepresentation)
+        let fpd0 = try PeerDriveInfo(email: "alice@example.com", displayName: "HintName", sentAt: nowSec, id: UUID()).encode()
+        _ = await h.push.receive(["route": senderAChannel.destination, "box": try senderAChannel.sealBytes(fpd0)])
+        let afterHint = try #require(h.push.profiles.read(rowA, local: owner.publicKey.rawRepresentation))
+        #expect(afterHint.name == "Alice" && afterHint.jpeg != nil)
+
+        // F175: Subsequent explicit FPD3 profile with an EARLIER sender timestamp (clock rollback) MUST apply!
+        let ptr2 = PeerDriveSnapshot(
+            kind: PeerDriveSnapshot.profileKind, group: group, generation: nowMS, toOwner: true,
+            id: snap2ID, sent: nowMS - 5000, size: profile2Payload.count, contentKey: sealed2.key, fileID: "f_prof2"
+        )
+        _ = await media.handleIncomingSnapshot(ptr2, peer: peerA, route: try PeerChannel(local: owner, peer: peerA).incoming)
+        let afterRollback = try #require(h.push.profiles.read(rowA, local: owner.publicKey.rawRepresentation))
+        #expect(afterRollback.name == "AliceRenamed" && afterRollback.jpeg != nil)
+    }
+
+    @Test("F174: All peer wire decoders share the unified ±86,400s clock window and reject extra fields/bytes")
+    func peerPacketClockAndStrictFraming() throws {
+        let a = Curve25519.KeyAgreement.PrivateKey()
+        let b = Curve25519.KeyAgreement.PrivateKey()
+        let bNext = Curve25519.KeyAgreement.PrivateKey()
+        let channelA = try PeerChannel(local: a, peer: b.publicKey.rawRepresentation)
+        let nowSec: Int64 = 1_800_000_000
+        let nowMS: Int64 = nowSec * 1000
+        let group = UUID()
+        let id = UUID()
+
+        // 1. PeerChannel.parseTap accepts +86_400s and rejects +86_401s and extra JSON keys.
+        let futureTap = try JSONEncoder().encode(PeerNotice(v: 1, id: id, sentAt: Int(nowSec + 86_400), kind: .tap))
+        #expect(try channelA.parseTap(futureTap, now: Int(nowSec)).id == id)
+        let tooFutureTap = try JSONEncoder().encode(PeerNotice(v: 1, id: id, sentAt: Int(nowSec + 86_401), kind: .tap))
+        #expect(throws: PushError.self) { _ = try channelA.parseTap(tooFutureTap, now: Int(nowSec)) }
+        let extraKeyTap = Data("{\"v\":1,\"id\":\"\(id.uuidString)\",\"sentAt\":\(nowSec),\"kind\":\"tap\",\"extra\":true}".utf8)
+        #expect(throws: PushError.self) { _ = try channelA.parseTap(extraKeyTap, now: Int(nowSec)) }
+
+        // 2. PeerKeyRotate FPK1 / FPK2 accept +86_400s and reject +86_401s and slice offsets work.
+        let rotBytes = try PeerKeyRotate.create(oldKey: b, newKey: bNext, peer: a.publicKey.rawRepresentation, sentAt: nowSec + 86_400, id: id)
+        let slicedRot = (Data([0xFF]) + rotBytes).dropFirst()
+        #expect(try PeerKeyRotate.decodeAndVerify(slicedRot, localKey: a, oldPeerPublicKey: b.publicKey.rawRepresentation, now: nowSec).id == id)
+        #expect(throws: PushError.self) {
+            _ = try PeerKeyRotate.decodeAndVerify(rotBytes, localKey: a, oldPeerPublicKey: b.publicKey.rawRepresentation, now: nowSec - 1)
+        }
+        let ackRot = try PeerKeyRotate.encodeAck(oldPublicKey: b.publicKey.rawRepresentation, id: id, sentAt: nowSec + 86_400)
+        #expect(try PeerKeyRotate.decodeAck(ackRot, expectedOldPublicKey: b.publicKey.rawRepresentation, now: nowSec) == id)
+        #expect(throws: PushError.self) {
+            _ = try PeerKeyRotate.decodeAck(ackRot, expectedOldPublicKey: b.publicKey.rawRepresentation, now: nowSec - 1)
+        }
+
+        // 3. GroupSignal, PeerDriveInfo, PeerDriveMedia, PeerDriveAck, PeerDriveSnapshot all accept +86_400s and reject +86_401s.
+        let sigBytes = try GroupSignal(action: .sendTap, group: group, generation: nowMS, sentAt: nowSec + 86_400, id: id).encode()
+        #expect(try GroupSignal.decode(sigBytes, now: nowSec).id == id)
+        #expect(throws: PushError.self) { _ = try GroupSignal.decode(sigBytes, now: nowSec - 1) }
+
+        let infoBytes = try PeerDriveInfo(email: "a@b.co", displayName: "A", sentAt: nowSec + 86_400, id: id).encode()
+        #expect(try PeerDriveInfo.decode(infoBytes, now: nowSec).id == id)
+        #expect(throws: PushError.self) { _ = try PeerDriveInfo.decode(infoBytes, now: nowSec - 1) }
+
+        let mediaBytes = try PeerDriveMedia(type: 1, group: group, generation: nowMS, toOwner: true, id: id,
+                                            sent: nowMS + 86_400_000, size: 10, contentKey: Data(repeating: 1, count: 32),
+                                            fileID: "abc", senderName: "A").encode()
+        #expect(try PeerDriveMedia.decode(mediaBytes, now: nowMS).id == id)
+        #expect(throws: PushError.self) { _ = try PeerDriveMedia.decode(mediaBytes, now: nowMS - 1) }
+
+        let ackBytes = PeerDriveAck(kind: .media, group: group, generation: nowMS, toOwner: true, id: id, sent: nowMS + 86_400_000).encode()
+        #expect(try PeerDriveAck.decode(ackBytes, now: nowMS).id == id)
+        #expect(throws: PushError.self) { _ = try PeerDriveAck.decode(ackBytes, now: nowMS - 1) }
+
+        let snapBytes = try PeerDriveSnapshot(kind: PeerDriveSnapshot.profileKind, group: group, generation: nowMS, toOwner: true,
+                                              id: id, sent: nowMS + 86_400_000, size: 10, contentKey: Data(repeating: 1, count: 32),
+                                              fileID: "abc").encode()
+        #expect(try PeerDriveSnapshot.decode(snapBytes, now: nowMS).id == id)
+        #expect(throws: PushError.self) { _ = try PeerDriveSnapshot.decode(snapBytes, now: nowMS - 1) }
+    }
+
+    @Test("F192: Roster request throttle uses monotonic clock and is immune to wall-clock rollbacks")
+    func rosterRequestMonotonicThrottle() async throws {
+        let owner = Curve25519.KeyAgreement.PrivateKey()
+        let memberKey = Curve25519.KeyAgreement.PrivateKey()
+        let memberPeer = memberKey.publicKey.rawRepresentation
+        let h = try makeHarness(identity: owner)
+        defer { h.cleanup() }
+        pair(h.defaults, local: owner, peer: memberPeer)
+
+        var wallMS: Int64 = 1_800_000_000_000
+        var mono = ContinuousClock.now
+        let group = UUID()
+        let row = PhoneMembership(group: group, title: "G", peer: memberPeer, owned: true, generation: wallMS, state: .member)
+        _ = h.push.put(row, key: owner)
+        let rosterBody = try #require(PhoneRoster.encode([.init(name: "Owner")], showMembers: true))
+
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_x" },
+                download: { _, _ in throw PeerStorage.Failure.unavailable },
+                delete: { _, _ in },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { wallMS },
+            monotonicNow: { mono },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in },
+            rosterSnapshot: { _ in rosterBody },
+            profilePayload: { nil }
+        )
+
+        let req1 = PeerDriveAck(kind: .rosterRequest, group: group, generation: wallMS, toOwner: true, id: UUID(), sent: wallMS)
+        #expect(await media.handleAck(req1, peer: memberPeer) == .newData)
+        #expect(h.sentPayloads.withLock { $0.count } == 1)
+
+        // Roll wall clock backward by 1 hour while monotonic clock only moved 1s -> STILL throttled!
+        wallMS -= 3_600_000
+        mono = mono + .seconds(1)
+        let req2 = PeerDriveAck(kind: .rosterRequest, group: group, generation: row.generation, toOwner: true, id: UUID(), sent: wallMS)
+        #expect(await media.handleAck(req2, peer: memberPeer) == .noData)
+        #expect(h.sentPayloads.withLock { $0.count } == 1)
+
+        // Advance monotonic clock past 5s -> allowed!
+        mono = mono + .seconds(5)
+        let req3 = PeerDriveAck(kind: .rosterRequest, group: group, generation: row.generation, toOwner: true, id: UUID(), sent: wallMS)
+        #expect(await media.handleAck(req3, peer: memberPeer) == .newData)
+        #expect(h.sentPayloads.withLock { $0.count } == 2)
     }
 }

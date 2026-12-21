@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.MediaStore
 import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
 import com.joeblau.flashpaper.core.model.CaptureMediaType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -86,6 +87,8 @@ class MediaStoreExporter(
                     CaptureMediaType.PHOTO -> exportPhoto(file, spec)
                     CaptureMediaType.VIDEO -> exportVideo(file, spec)
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (sec: SecurityException) {
                 ExportResult.PermissionDenied()
             } catch (t: Throwable) {
@@ -131,6 +134,9 @@ class MediaStoreExporter(
                 throw IOException("MediaStore did not confirm photo publication.")
             }
             ExportResult.Success(itemUri.toString())
+        } catch (cancelled: CancellationException) {
+            runCatching { resolver.delete(itemUri, null, null) }
+            throw cancelled
         } catch (t: Throwable) {
             runCatching { resolver.delete(itemUri, null, null) }
             if (t is SecurityException) {
@@ -183,6 +189,9 @@ class MediaStoreExporter(
                     throw IOException("MediaStore did not confirm video publication.")
                 }
                 ExportResult.Success(itemUri.toString())
+            } catch (cancelled: CancellationException) {
+                runCatching { resolver.delete(itemUri, null, null) }
+                throw cancelled
             } catch (t: Throwable) {
                 runCatching { resolver.delete(itemUri, null, null) }
                 if (t is SecurityException) {
@@ -240,7 +249,7 @@ class MediaStoreExporter(
                     )
                 }
                 CaptureMediaType.VIDEO -> {
-                    val (ext, mime) = when (rawExt) {
+                    val (ext, mime) = detectVideoContainerFormat(file) ?: when (rawExt) {
                         "mov" -> "mov" to "video/quicktime"
                         else -> "mp4" to "video/mp4"
                     }
@@ -251,6 +260,36 @@ class MediaStoreExporter(
                         extension = ext,
                     )
                 }
+            }
+        }
+
+        /**
+         * Sniffs the ISO BMFF `ftyp` major brand from the first 12 bytes of [file] so exported
+         * videos receive the container extension and MIME type matching their actual payload
+         * (QuickTime `qt  ` vs ISO MP4), rather than trusting the filename suffix alone.
+         */
+        internal fun detectVideoContainerFormat(file: File): Pair<String, String>? {
+            if (!file.isFile || file.length() < 12L) return null
+            val header = ByteArray(12)
+            val bytesRead = runCatching {
+                FileInputStream(file).use { input ->
+                    var offset = 0
+                    while (offset < header.size) {
+                        val read = input.read(header, offset, header.size - offset)
+                        if (read <= 0) break
+                        offset += read
+                    }
+                    offset
+                }
+            }.getOrDefault(0)
+            if (bytesRead < 12) return null
+            val boxType = String(header, 4, 4, Charsets.US_ASCII)
+            if (boxType != "ftyp") return null
+            return when (String(header, 8, 4, Charsets.US_ASCII)) {
+                "qt  " -> "mov" to "video/quicktime"
+                "mp41", "mp42", "isom", "iso2", "M4V ", "avc1", "mp71", "MSNV", "3gp4", "3gp5", "3gp6" ->
+                    "mp4" to "video/mp4"
+                else -> null
             }
         }
 

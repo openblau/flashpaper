@@ -45,6 +45,9 @@ interface CloudPushSyncDelegate {
 
     /** Returns `true` when every follow-up started by earlier peer pushes finished within [timeoutMs]. */
     suspend fun awaitPeerPushFollowUps(timeoutMs: Long): Boolean = true
+
+    /** Drains any persisted peer push follow-up outbox entries, returning `true` when empty (F119). */
+    suspend fun drainPendingPeerFollowUps(): Boolean = true
     suspend fun onPeerMediaBackgroundSyncRequested(
         peerId: String?,
         expectedMediaId: String?,
@@ -108,6 +111,7 @@ internal class PeerPushProcessor(
     private val awaitSessionRestored: suspend () -> Unit,
     private val receive: (Map<String, String>) -> PeerPushReceiveResult,
     private val followUps: PeerPushFollowUpRunner,
+    private val drainOutbox: (suspend () -> Boolean)? = null,
 ) {
     suspend fun awaitReady() = awaitSessionRestored()
 
@@ -118,7 +122,18 @@ internal class PeerPushProcessor(
         return result
     }
 
-    suspend fun awaitFollowUps(timeoutMs: Long): Boolean = followUps.await(timeoutMs)
+    suspend fun awaitFollowUps(timeoutMs: Long): Boolean {
+        if (!followUps.await(timeoutMs)) return false
+        val drainer = drainOutbox ?: return true
+        return withTimeoutOrNull(timeoutMs) {
+            runCatching { drainer() }.getOrDefault(false)
+        } ?: false
+    }
+
+    suspend fun drainPendingFollowUps(): Boolean {
+        awaitSessionRestored()
+        return drainOutbox?.invoke() ?: true
+    }
 }
 
 /** A push addressed to another account: it is dropped, not retried, and shows no placeholder. */
@@ -155,6 +170,10 @@ object CloudPushBridge {
         latestFcmToken = token
     }
 
+    internal fun clearRecordedToken() {
+        latestFcmToken = null
+    }
+
     internal suspend fun <T> withTokenRetrievalTimeout(block: suspend () -> T): T? =
         withTimeoutOrNull(TOKEN_RETRIEVAL_TIMEOUT_MS) { block() }
 
@@ -169,6 +188,22 @@ object CloudPushBridge {
                 FirebaseMessaging.getInstance().token.await()
             }?.also(::recordToken)
         }.getOrNull()
+    }
+
+    /**
+     * Rotates/deletes the local FCM registration token when online revocation or Firestore device
+     * unregistration fails on sign-out/account switch, ensuring Google FCM invalidates the prior
+     * token and stops cross-account push delivery (F097).
+     */
+    suspend fun deleteTokenIfConfigured(context: android.content.Context): Boolean {
+        clearRecordedToken()
+        if (!FirebaseRuntime.isConfigured(context)) return false
+        return runCatching {
+            withTokenRetrievalTimeout {
+                FirebaseMessaging.getInstance().deleteToken().await()
+                true
+            } == true
+        }.getOrDefault(false)
     }
 }
 
@@ -369,13 +404,28 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
         }
 
         /**
+         * Captures membership authorization state (owner + accepted/owner flags per member) so
+         * callers never mistake UID-only equality for unchanged authorization.
+         */
+        internal fun membershipAuthorizationSignature(
+            groups: List<com.joeblau.flashpaper.core.model.FlashGroup>,
+        ): Map<String, Pair<String, Set<Triple<String, Boolean, Boolean>>>> =
+            groups.associate { group ->
+                group.id to (
+                    group.ownerUid to group.members.map { member ->
+                        Triple(member.uid, member.isAccepted, member.isOwner)
+                    }.toSet()
+                    )
+            }
+
+        /**
          * Cold-start-safe push sync helper:
          * 1. Awaits persisted session hydration so `authState` is never still [AuthState.Loading].
-         * 2. Hydrates cached groups from DataStore before scanning.
-         * 3. If cached groups are empty or missing [targetGroupId], awaits `fetchAllGroups()` FIRST
-         *    so `syncInbox()` scans the right group immediately.
-         * 4. Otherwise refreshes groups concurrently with `syncInbox()`, and runs one follow-up
-         *    `syncInbox()` pass if `fetchAllGroups()` discovered any new or updated group roster.
+         * 2. Snapshots cached group names for post-sync rename reconciliation (C0322).
+         * 3. Always awaits an authoritative `fetchAllGroups(requireAuthoritative = true)` BEFORE
+         *    calling `syncInbox()` so revoked senders/recipients cannot bypass membership checks
+         *    and transient refresh failures propagate for WorkManager retry.
+         * 4. Reconciles already-posted notifications when a group rename is observed.
          */
         suspend fun runConcurrentPushSync(
             authRepository: GoogleAuthRepository,
@@ -385,6 +435,10 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
             targetAccountUid: String? = null,
         ): Result<List<com.joeblau.flashpaper.core.model.InboxTap>> = coroutineScope {
             val authState = authRepository.awaitSessionRestored()
+            if (authState is AuthState.SignedOut) {
+                // Signed-out devices must drop incoming pushes without retry workers or placeholder alerts (F097).
+                return@coroutineScope Result.failure(PushRecipientMismatch())
+            }
             val uid = (authState as? AuthState.SignedIn)?.user?.uid
                 ?: return@coroutineScope Result.failure(CloudSyncError.AccountUnavailable())
             if (!targetAccountUid.isNullOrBlank() && targetAccountUid != uid) {
@@ -392,35 +446,20 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
             }
 
             val cachedGroups = groupRepository.ensureCachedGroupsLoaded(uid)
-            val missingTargetGroup = !targetGroupId.isNullOrBlank() &&
-                targetGroupId != "public" &&
-                cachedGroups.none { it.id == targetGroupId }
+            val cachedNames = cachedGroups.associate { it.id to it.name }
 
-            if (cachedGroups.isEmpty() || missingTargetGroup) {
-                val refreshed = runCatching { groupRepository.fetchAllGroups().getOrThrow() }
-                if (refreshed.isFailure) {
-                    return@coroutineScope Result.failure(refreshed.exceptionOrNull() ?: CloudSyncError.NetworkError())
-                }
-                return@coroutineScope messageRepository.syncInbox(silent = true, triggeredByPush = true)
+            val refreshedGroups = try {
+                groupRepository.fetchAllGroups(requireAuthoritative = true).getOrThrow()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                return@coroutineScope Result.failure(error)
             }
 
-            val cachedSignature = cachedGroups.associate { it.id to it.members.map { m -> m.uid }.toSet() }
-            val cachedNames = cachedGroups.associate { it.id to it.name }
-            val groupsJob = async { runCatching { groupRepository.fetchAllGroups() } }
             val inboxResult = messageRepository.syncInbox(silent = true, triggeredByPush = true)
-            val refreshedGroups = groupsJob.await().getOrNull()?.getOrNull()
-            if (refreshedGroups != null) {
-                val refreshedSignature = refreshedGroups.associate { it.id to it.members.map { m -> m.uid }.toSet() }
-                val result = if (refreshedSignature != cachedSignature) {
-                    messageRepository.syncInbox(silent = true, triggeredByPush = true)
-                } else {
-                    inboxResult
-                }
-                // A rename found by the concurrent refresh must reach already-posted notifications (C0322).
-                if (result.isSuccess && refreshedGroups.associate { it.id to it.name } != cachedNames) {
-                    messageRepository.reconcileInboxNotifications(alertNewArrival = false, uid = uid)
-                }
-                return@coroutineScope result
+            // A rename found by the authoritative refresh must reach already-posted notifications (C0322).
+            if (inboxResult.isSuccess && refreshedGroups.associate { it.id to it.name } != cachedNames) {
+                messageRepository.reconcileInboxNotifications(alertNewArrival = false, uid = uid)
             }
             inboxResult
         }
@@ -429,13 +468,26 @@ class FlashpaperMessagingService : FirebaseMessagingService() {
         suspend fun runConcurrentPushSync(
             groupRepository: CloudGroupRepository,
             messageRepository: CloudMessageRepository,
-        ) = coroutineScope {
-            val groupsJob = async { runCatching { groupRepository.fetchAllGroups() } }
-            val inboxResult = runCatching {
-                messageRepository.syncInbox(silent = true, triggeredByPush = true)
+        ): Result<Result<List<com.joeblau.flashpaper.core.model.InboxTap>>> = coroutineScope {
+            val refreshResult = try {
+                groupRepository.fetchAllGroups(requireAuthoritative = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                return@coroutineScope Result.failure(error)
             }
-            groupsJob.await()
-            inboxResult
+            if (refreshResult.isFailure) {
+                return@coroutineScope Result.failure(
+                    refreshResult.exceptionOrNull() ?: CloudSyncError.NetworkError(),
+                )
+            }
+            try {
+                Result.success(messageRepository.syncInbox(silent = true, triggeredByPush = true))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Result.failure(error)
+            }
         }
     }
 }

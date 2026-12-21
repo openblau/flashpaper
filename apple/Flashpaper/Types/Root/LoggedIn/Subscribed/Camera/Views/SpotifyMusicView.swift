@@ -74,6 +74,9 @@ final class SpotifyMusicView: MusicCardPanel {
         clock = nil
         if let phone { client.detachPlayer(phone) }
         phone = nil
+        if let pending = privacyCheck, let attached = MusicProvider.attachedSpotify, attached.id != pending.id {
+            MusicProvider.clearAttachment()
+        }
         endPrivacyCheck()
     }
 
@@ -249,7 +252,16 @@ final class SpotifyMusicView: MusicCardPanel {
         }
     }
 
+    private var canShareDisplayedTrack: Bool {
+        guard track != nil else { return false }
+        return playback == nil || playback?.device?.is_private_session == false
+    }
+
     @objc private func selectTrack() {
+        guard !toggle.isOn || canShareDisplayedTrack else {
+            setSync(false, animated: false)
+            return
+        }
         Haptics.play(.selection)
         setSync(toggle.isOn, animated: true)
         if toggle.isOn, let track {
@@ -340,8 +352,18 @@ final class SpotifyMusicView: MusicCardPanel {
             let snapshot = try? await client.playback()
             guard let self, !Task.isCancelled else { return }
             privacyCheck = nil
-            // Without an answer the song stays unshared. The next phone state asks again.
-            guard let isPrivate = snapshot?.device?.is_private_session else { return }
+            // Without confirmed non-private playback (e.g. HTTP 204/429 or network error), never leave
+            // an unverified phone track attachable or a stale prior song silently attached.
+            guard let isPrivate = snapshot?.device?.is_private_session else {
+                if MusicProvider.attachedSpotify != nil {
+                    MusicProvider.clearAttachment()
+                }
+                if phoneState?.state.item?.track?.id == id {
+                    phoneState = nil
+                    display(nil)
+                }
+                return
+            }
             privacy = (id, isPrivate)
             if let phoneState, phoneState.state.item?.track?.id == id {
                 receive(.state(phoneState.state, canSeek: phoneState.canSeek))
@@ -362,7 +384,11 @@ final class SpotifyMusicView: MusicCardPanel {
         if pendingStart == nil { client.observePreview(state) }
         if MusicProvider.attachedSpotify != nil {
             if let song {
-                if state?.device?.is_private_session == false { MusicProvider.attach(song) }
+                if state?.device?.is_private_session == false {
+                    MusicProvider.attach(song)
+                } else if privacyCheck?.id != song.id {
+                    MusicProvider.clearAttachment()
+                }
             } else {
                 MusicProvider.clearAttachment()
             }
@@ -392,8 +418,8 @@ final class SpotifyMusicView: MusicCardPanel {
         }
         track = song
         self.playback = playback
-        toggle.isEnabled = song != nil
-        setSync(song != nil && MusicProvider.attachedSpotify?.id == song?.id, animated: false)
+        toggle.isEnabled = canShareDisplayedTrack
+        setSync(canShareDisplayedTrack && MusicProvider.attachedSpotify?.id == song?.id, animated: false)
         updateAccount()
         let connect = action == .connect
         title.text = song?.title ?? (connect ? "Now Playing" : "Not Playing")

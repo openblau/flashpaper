@@ -561,7 +561,8 @@ class ProximityPairingCoordinator(
         userRepository?.currentUser?.value?.displayName?.trim()?.ifEmpty { null } ?: DEFAULT_DISPLAY_NAME
     },
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val elapsedMs: () -> Long = { monotonicElapsedMs() },
+    private val epochMs: () -> Long = { System.currentTimeMillis() },
 ) {
 
     /**
@@ -596,10 +597,14 @@ class ProximityPairingCoordinator(
         messageRepository = messageRepository,
         localDisplayNameProvider = localDisplayNameProvider,
         dispatcher = dispatcher,
+        elapsedMs = { monotonicElapsedMs() },
+        epochMs = { System.currentTimeMillis() },
     )
 
     private val coordinatorScope = CoroutineScope(SupervisorJob() + dispatcher)
     private val stateMutex = Mutex()
+    private val resourceLock = Any()
+    private val isClosed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val _uiState = MutableStateFlow(PairingUiSnapshot())
     val uiState: StateFlow<PairingUiSnapshot> = _uiState.asStateFlow()
@@ -656,8 +661,10 @@ class ProximityPairingCoordinator(
      * 4. Begins Nearby Connections advertising (`Strategy.P2P_POINT_TO_POINT`).
      */
     fun startHosting(group: FlashGroup, advertiseNearby: Boolean = true) {
+        if (isClosed.get()) return
         coordinatorScope.launch {
             val job = stateMutex.withLock {
+                if (isClosed.get()) return@withLock null
                 resetSessionLocked(keepMode = PairingMode.SHARE)
                 val gen = sessionGeneration
                 val groupName = group.name.trim().ifEmpty { DEFAULT_GROUP_NAME }
@@ -681,25 +688,30 @@ class ProximityPairingCoordinator(
                         }
 
                         stateMutex.withLock {
-                            if (gen != sessionGeneration) return@withLock
+                            if (isClosed.get() || gen != sessionGeneration) return@withLock
                             val resolvedGroupName = activeGroupName ?: DEFAULT_GROUP_NAME
                             activeShareUrl = inviteUrl
 
-                            FlashpaperNfcHceRegistry.publishActiveOffer(
-                                inviteUrl = inviteUrl,
-                                groupName = resolvedGroupName,
-                                hostName = hostName,
-                                onServed = {
-                                    haptics?.play(HapticCue.PAIRING_PROXIMITY_PULSE)
-                                },
-                            )
+                            val published = synchronized(resourceLock) {
+                                if (isClosed.get() || gen != sessionGeneration) return@synchronized false
+                                FlashpaperNfcHceRegistry.publishActiveOffer(
+                                    inviteUrl = inviteUrl,
+                                    groupName = resolvedGroupName,
+                                    hostName = hostName,
+                                    onServed = {
+                                        haptics?.play(HapticCue.PAIRING_PROXIMITY_PULSE)
+                                    },
+                                )
 
-                            // QR and NFC can still share a prepared invite without radio access.
-                            if (advertiseNearby) {
-                                val newTransport = createTransportLocked(gen)
-                                transport = newTransport
-                                newTransport.startAdvertising(hostName = hostName, groupName = resolvedGroupName)
+                                // QR and NFC can still share a prepared invite without radio access.
+                                if (advertiseNearby) {
+                                    val newTransport = createTransportLocked(gen)
+                                    transport = newTransport
+                                    newTransport.startAdvertising(hostName = hostName, groupName = resolvedGroupName)
+                                }
+                                true
                             }
+                            if (!published) return@withLock
 
                             _uiState.value = PairingUiSnapshot(
                                 mode = PairingMode.SHARE,
@@ -716,7 +728,7 @@ class ProximityPairingCoordinator(
                         throw e
                     } catch (t: Throwable) {
                         stateMutex.withLock {
-                            if (gen != sessionGeneration) return@withLock
+                            if (isClosed.get() || gen != sessionGeneration) return@withLock
                             haptics?.play(HapticCue.ERROR)
                             _uiState.value = PairingUiSnapshot(
                                 mode = PairingMode.SHARE,
@@ -729,7 +741,7 @@ class ProximityPairingCoordinator(
                     }
                 }.also { prepareJob = it }
             }
-            job.start()
+            job?.start()
         }
     }
 
@@ -737,13 +749,20 @@ class ProximityPairingCoordinator(
      * Starts Join Group mode: discovers nearby advertising Host phones via Nearby Connections.
      */
     fun startJoining() {
+        if (isClosed.get()) return
         coordinatorScope.launch {
             stateMutex.withLock {
+                if (isClosed.get()) return@withLock
                 resetSessionLocked(keepMode = PairingMode.JOIN)
                 val gen = sessionGeneration
-                val newTransport = createTransportLocked(gen)
-                transport = newTransport
-                newTransport.startBrowsing(joinerName = resolvedLocalDisplayName)
+                val started = synchronized(resourceLock) {
+                    if (isClosed.get() || gen != sessionGeneration) return@synchronized false
+                    val newTransport = createTransportLocked(gen)
+                    transport = newTransport
+                    newTransport.startBrowsing(joinerName = resolvedLocalDisplayName)
+                    true
+                }
+                if (!started) return@withLock
 
                 _uiState.value = PairingUiSnapshot(
                     mode = PairingMode.JOIN,
@@ -762,9 +781,10 @@ class ProximityPairingCoordinator(
      * Exact 1:1 parity with Apple's `sendInviteManually(to:)`.
      */
     fun sendInviteManually(peerKey: String? = null) {
+        if (isClosed.get()) return
         coordinatorScope.launch {
             stateMutex.withLock {
-                if (mode != PairingMode.SHARE) return@withLock
+                if (isClosed.get() || mode != PairingMode.SHARE) return@withLock
                 val targetKey = peerKey ?: primaryConnectedPeerKey ?: return@withLock
                 deliverInviteLocked(targetKey)
             }
@@ -776,8 +796,10 @@ class ProximityPairingCoordinator(
      * Used by UWB callbacks and also supports RSSI/non-UWB proximity estimation or manual QA triggers.
      */
     fun submitProximitySample(distanceMeters: Float, peerKey: String? = null) {
+        if (isClosed.get()) return
         coordinatorScope.launch {
             stateMutex.withLock {
+                if (isClosed.get()) return@withLock
                 val targetKey = peerKey ?: primaryConnectedPeerKey ?: return@withLock
                 processDistanceSampleLocked(targetKey, distanceMeters)
             }
@@ -793,6 +815,7 @@ class ProximityPairingCoordinator(
         groupNameHint: String? = null,
         hostNameHint: String? = null,
     ) {
+        if (isClosed.get()) return
         val normalizedUrl = PairingQrCodec.parseScannedPayload(inviteUrl)
         if (normalizedUrl == null) {
             coordinatorScope.launch {
@@ -811,6 +834,7 @@ class ProximityPairingCoordinator(
 
         coordinatorScope.launch {
             val job = stateMutex.withLock {
+                if (isClosed.get()) return@withLock null
                 if (mode == PairingMode.JOIN && externalInviteUrl == normalizedUrl &&
                     _uiState.value.state in setOf(PairingState.EXCHANGING, PairingState.JOINED)
                 ) {
@@ -845,8 +869,10 @@ class ProximityPairingCoordinator(
      * and stops the active session.
      */
     fun cancelActiveSession(reason: String? = null) {
+        if (isClosed.get()) return
         coordinatorScope.launch {
             stateMutex.withLock {
+                if (isClosed.get()) return@withLock
                 primaryConnectedPeerKey?.let { peerKey ->
                     transport?.send(PairingWireMessage.Cancel(reason), peerKey)
                 }
@@ -886,33 +912,49 @@ class ProximityPairingCoordinator(
      * Permanently tears down the coordinator and cancels its coroutine scope (call from ViewModel `onCleared`).
      */
     fun close() {
-        FlashpaperNfcHceRegistry.clearActiveOffer()
-        transport?.stop()
-        transport = null
+        isClosed.set(true)
         coordinatorScope.cancel()
+        synchronized(resourceLock) {
+            sessionGeneration += 1L
+            prepareJob?.cancel()
+            prepareJob = null
+            acceptJob?.cancel()
+            acceptJob = null
+            FlashpaperNfcHceRegistry.clearActiveOffer()
+            transport?.stop()
+            transport = null
+            uwbSetupJobsByPeer.values.forEach { it.cancel() }
+            uwbSetupJobsByPeer.clear()
+            uwbRangingJobsByPeer.values.forEach { it.cancel() }
+            uwbRangingJobsByPeer.clear()
+            uwbHandlesByPeer.values.forEach { runCatching { it.close() } }
+            uwbHandlesByPeer.clear()
+        }
     }
 
     // MARK: - Internal Transport & UWB Orchestration
 
     private fun resetSessionLocked(keepMode: PairingMode) {
-        sessionGeneration += 1L
-        mode = keepMode
+        synchronized(resourceLock) {
+            sessionGeneration += 1L
+            mode = keepMode
 
-        prepareJob?.cancel()
-        prepareJob = null
-        acceptJob?.cancel()
-        acceptJob = null
+            prepareJob?.cancel()
+            prepareJob = null
+            acceptJob?.cancel()
+            acceptJob = null
 
-        transport?.stop()
-        transport = null
-        FlashpaperNfcHceRegistry.clearActiveOffer()
+            transport?.stop()
+            transport = null
+            FlashpaperNfcHceRegistry.clearActiveOffer()
 
-        uwbSetupJobsByPeer.values.forEach { it.cancel() }
-        uwbSetupJobsByPeer.clear()
-        uwbRangingJobsByPeer.values.forEach { it.cancel() }
-        uwbRangingJobsByPeer.clear()
-        uwbHandlesByPeer.values.forEach { runCatching { it.close() } }
-        uwbHandlesByPeer.clear()
+            uwbSetupJobsByPeer.values.forEach { it.cancel() }
+            uwbSetupJobsByPeer.clear()
+            uwbRangingJobsByPeer.values.forEach { it.cancel() }
+            uwbRangingJobsByPeer.clear()
+            uwbHandlesByPeer.values.forEach { runCatching { it.close() } }
+            uwbHandlesByPeer.clear()
+        }
         pendingRemoteUwbByPeer.clear()
 
         detectorsByPeer.clear()
@@ -1054,7 +1096,7 @@ class ProximityPairingCoordinator(
                 }
 
                 val rangingJobToStart = stateMutex.withLock {
-                    if (gen != sessionGeneration || peerSessionIds[peerKey] != peerSessionId) {
+                    if (isClosed.get() || gen != sessionGeneration || peerSessionIds[peerKey] != peerSessionId) {
                         handle?.close()
                         return@withLock null
                     }
@@ -1074,7 +1116,16 @@ class ProximityPairingCoordinator(
                         return@withLock null
                     }
 
-                    uwbHandlesByPeer[peerKey] = handle
+                    val storedHandle = synchronized(resourceLock) {
+                        if (isClosed.get() || gen != sessionGeneration) {
+                            runCatching { handle.close() }
+                            false
+                        } else {
+                            uwbHandlesByPeer[peerKey] = handle
+                            true
+                        }
+                    }
+                    if (!storedHandle) return@withLock null
                     val creds = handle.localCredentials
                     transport?.send(
                         PairingWireMessage.UwbAddress(
@@ -1216,7 +1267,7 @@ class ProximityPairingCoordinator(
                     // the host must explicitly confirm via sendInviteManually().
                     val localDistance = peerDistances[peerKey]
                     val measuredAt = peerDistanceTimestamps[peerKey]
-                    val measurementAge = measuredAt?.let { clockMs() - it }
+                    val measurementAge = measuredAt?.let { elapsedMs() - it }
                     val localUwb = peerUwbAvailable[peerKey] ?: false
                     if (localUwb && localDistance != null && localDistance <= HOST_TAP_CONFIRM_MAX_METERS &&
                         measurementAge != null && measurementAge in 0L..HOST_TAP_CONFIRM_MAX_AGE_MS
@@ -1266,7 +1317,7 @@ class ProximityPairingCoordinator(
                     val event = PairedMemberEvent(
                         displayName = message.displayName.ifBlank { peerNames[peerKey] ?: DEFAULT_FRIEND_NAME },
                         outcome = message.outcome,
-                        timestampEpochMs = clockMs(),
+                        timestampEpochMs = epochMs(),
                     )
                     val updatedMembers = listOf(event) + _pairedMembers.value
                     _pairedMembers.value = updatedMembers
@@ -1358,7 +1409,7 @@ class ProximityPairingCoordinator(
             peerDistanceTimestamps.remove(peerKey)
             return
         }
-        val measuredAt = clockMs()
+        val measuredAt = elapsedMs()
         val reading = detector.record(distanceMeters = distanceMeters, timestampMs = measuredAt)
 
         peerDistances[peerKey] = reading.distanceMeters
@@ -1477,7 +1528,7 @@ class ProximityPairingCoordinator(
                 }
 
                 stateMutex.withLock {
-                    if (expectedGen != sessionGeneration) return@withLock
+                    if (isClosed.get() || expectedGen != sessionGeneration) return@withLock
                     acceptanceInFlightKey = null
                     completedAcceptanceKeys.add(acceptanceKey)
                     val outcome = if (alreadyMember) PairingJoinResult.AlreadyMember else PairingJoinResult.Joined
@@ -1510,7 +1561,7 @@ class ProximityPairingCoordinator(
             } catch (t: Throwable) {
                 val message = t.localizedMessage ?: "Failed accepting group invite."
                 stateMutex.withLock {
-                    if (expectedGen != sessionGeneration) return@withLock
+                    if (isClosed.get() || expectedGen != sessionGeneration) return@withLock
                     acceptanceInFlightKey = null
                     if (fromPeerKey != null) {
                         transport?.send(

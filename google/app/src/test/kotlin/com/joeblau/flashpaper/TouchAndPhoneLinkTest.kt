@@ -66,12 +66,14 @@ class TouchAndPhoneLinkTest {
     @Test
     fun failedPhoneJoinKeepsPendingDialogForRetry() {
         var dismissed = 0
+        var closedWithoutClearing = 0
         compose.setContent {
             PhoneLinkDialog(
                 text = "synthetic-link",
                 previewPhoneLink = { "Synthetic Group" },
                 joinPhoneLink = { error("Synthetic join failure") },
                 dismiss = { dismissed += 1 },
+                onCloseWithoutClearing = { closedWithoutClearing += 1 },
             )
         }
 
@@ -80,5 +82,36 @@ class TouchAndPhoneLinkTest {
             .assertIsDisplayed()
         assertEquals(0, dismissed)
         compose.onNodeWithText("OK").assertIsDisplayed()
+        compose.onNodeWithText("Try Again").assertIsDisplayed()
+
+        // F116: Tapping OK after a transient failure closes without clearing PendingPhoneLinkStore.
+        compose.onNodeWithText("OK").performClick()
+        assertEquals(0, dismissed)
+        assertEquals(1, closedWithoutClearing)
+    }
+
+    @Test
+    fun failedPhoneJoinTryAgainRetriesAndDismissesOnSuccess() {
+        var attempts = 0
+        var dismissed = 0
+        compose.setContent {
+            PhoneLinkDialog(
+                text = "synthetic-link",
+                previewPhoneLink = { "Synthetic Group" },
+                joinPhoneLink = {
+                    attempts += 1
+                    if (attempts == 1) error("Transient offline failure")
+                },
+                dismiss = { dismissed += 1 },
+            )
+        }
+
+        compose.onNodeWithText("Join Group").performClick()
+        compose.onNodeWithText("Try Again").assertIsDisplayed()
+        assertEquals(0, dismissed)
+
+        compose.onNodeWithText("Try Again").performClick()
+        compose.waitUntil(timeoutMillis = 5_000) { dismissed == 1 }
+        assertEquals(2, attempts)
     }
 }

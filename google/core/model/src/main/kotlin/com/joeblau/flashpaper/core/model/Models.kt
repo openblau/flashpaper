@@ -1,6 +1,7 @@
 package com.joeblau.flashpaper.core.model
 
 import kotlinx.serialization.Serializable
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
@@ -41,16 +42,30 @@ data class PhoneMembership(
 
     /**
      * Local elapsed time since [seen], never negative. Once latched, a pending row stays expired.
-     * Closed tombstones keep expiring by generation so they still block stale signals for as long as before.
+     * Closed tombstones keep expiring by generation using overflow-safe subtraction (F204).
      */
-    fun expired(now: Long): Boolean = when (state) {
-        State.MEMBER -> false
-        State.CLOSED -> generation + PENDING_WINDOW_MS < now
-        State.INVITED, State.JOINING -> lapsed || maxOf(0L, now - seen(now)) > PENDING_WINDOW_MS
+    fun expired(now: Long): Boolean {
+        return when (state) {
+            State.MEMBER -> false
+            State.CLOSED -> now >= PENDING_WINDOW_MS && generation < now - PENDING_WINDOW_MS
+            State.INVITED, State.JOINING -> {
+                if (lapsed) return true
+                val first = seen(now)
+                if (first < 0L && now > Long.MAX_VALUE + first) return true
+                (now - first) > PENDING_WINDOW_MS
+            }
+        }
     }
 
-    /** The row as storage persists it at [now]: first-seen filled in and clamped, expiry latched. */
-    fun settled(now: Long): PhoneMembership = copy(firstSeen = seen(now), lapsed = lapsed || expired(now))
+    /**
+     * The row as storage persists it at [now]: group normalized to canonical lowercase UUID (F073),
+     * first-seen filled in and clamped, and expiry latched.
+     */
+    fun settled(now: Long): PhoneMembership = copy(
+        group = canonicalGroupId(group),
+        firstSeen = seen(now),
+        lapsed = lapsed || expired(now),
+    )
 
     fun sameClock(other: PhoneMembership) = firstSeen == other.firstSeen && lapsed == other.lapsed
 
@@ -66,12 +81,19 @@ data class PhoneMembership(
 
     companion object {
         const val PENDING_WINDOW_MS = 86_400_000L
+
+        /** Strict upper bound so `generation + PENDING_WINDOW_MS` and `generation + 1` never overflow Long (F204). */
+        const val MAX_GENERATION: Long = Long.MAX_VALUE - PENDING_WINDOW_MS - 1L
+
+        /** Canonical lowercase UUID string matching `GroupSignal.decode` (F073). */
+        fun canonicalGroupId(id: String): String =
+            runCatching { java.util.UUID.fromString(id).toString() }.getOrElse { id.lowercase(Locale.US) }
     }
 }
 
 /** Never show a default profile or device label as a sender's name. */
 fun String?.senderDisplayName(): String? = this?.trim()?.takeUnless {
-    it.isEmpty() || it.lowercase() in setOf("-", "flashpaper", "flashpaper user", "flashpaper member", "ipad", "iphone", "android")
+    it.isEmpty() || it.lowercase(Locale.US) in setOf("-", "flashpaper", "flashpaper user", "flashpaper member", "ipad", "iphone", "android")
 }
 
 @Serializable
@@ -162,6 +184,7 @@ data class FlashGroup(
     val shareUrl: String? = null,
     val createdAtEpochMs: Long = 0L,
     val updatedAtEpochMs: Long = 0L,
+    val hasCloudDocument: Boolean = false,
     @kotlinx.serialization.Transient val hasActiveInvite: Boolean? = null,
     @kotlinx.serialization.Transient val phoneRoster: PhoneRoster? = null,
 ) {
@@ -249,8 +272,8 @@ data class WeatherArea(
     val longitudeCell: Double,
 ) {
     fun cacheKey(hourEpochSeconds: Long): String {
-        val roundedHour = (hourEpochSeconds / 3600L) * 3600L
-        return "${"%.1f".format(latitudeCell)},${"%.1f".format(longitudeCell)}@$roundedHour"
+        val roundedHour = Math.floorDiv(hourEpochSeconds, 3600L) * 3600L
+        return String.format(Locale.US, "%.4f,%.4f@%d", latitudeCell, longitudeCell, roundedHour)
     }
 
     companion object {

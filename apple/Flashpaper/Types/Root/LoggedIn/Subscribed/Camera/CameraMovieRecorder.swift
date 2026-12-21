@@ -6,6 +6,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import os
+import UIKit
 import VideoToolbox
 
 /// Pure orientation & portrait-frame policy shared across capture connections and movie writing.
@@ -66,6 +67,49 @@ nonisolated enum CameraOrientationPolicy {
         return angle == 90 || angle == 270 ? height <= width : width <= height
     }
 
+    /// Converts `AVCaptureDevice.RotationCoordinator.videoRotationAngleForHorizonLevelPreview`
+    /// into the device's fixed upright portrait angle on iOS 26 regardless of the current
+    /// window scene interface orientation (e.g. iPad Landscape) or camera facing position (F103).
+    static func portraitAngle(
+        fromPreviewAngle previewAngle: CGFloat,
+        interfaceOrientation: UIInterfaceOrientation,
+        position: AVCaptureDevice.Position
+    ) -> CGFloat {
+        let offset: CGFloat = switch interfaceOrientation {
+        case .portrait, .unknown:
+            0
+        case .portraitUpsideDown:
+            180
+        case .landscapeRight:
+            position == .front ? 270 : 90
+        case .landscapeLeft:
+            position == .front ? 90 : 270
+        @unknown default:
+            0
+        }
+        return normalizedAngle(previewAngle + offset)
+    }
+
+    /// Ensures a candidate capture rotation angle yields upright portrait (`width <= height`)
+    /// output for the active sensor dimensions (F103).
+    static func resolvedPortraitAngle(
+        candidateAngle: CGFloat,
+        sensorWidth: Int,
+        sensorHeight: Int,
+        fallbackAngle: CGFloat = 90
+    ) -> CGFloat {
+        let normalized = normalizedAngle(candidateAngle)
+        guard sensorWidth > 0, sensorHeight > 0 else { return normalized }
+        if isPortraitFrame(width: sensorWidth, height: sensorHeight, residualAngle: normalized) {
+            return normalized
+        }
+        let preferredFallback = sensorWidth > sensorHeight ? normalizedAngle(fallbackAngle) : 0
+        if isPortraitFrame(width: sensorWidth, height: sensorHeight, residualAngle: preferredFallback) {
+            return preferredFallback
+        }
+        return sensorWidth > sensorHeight ? 90 : 0
+    }
+
     /// Computes how many clockwise degrees (in `{0, 90, 180, 270}`) a delivered pixel buffer still needs
     /// to rotate when the capture connection's current rotation differs from the target portrait angle.
     static func residualRotationAngle(
@@ -123,14 +167,32 @@ nonisolated enum MovieTimelineAlignment {
         let duration = try await asset.load(.duration)
         let videoTracks = try await asset.loadTracks(withMediaType: .video)
         guard let videoTrack = videoTracks.first else { return .invalid }
-        let videoRange = try await videoTrack.load(.timeRange)
+        let videoRange = try await activeTrackRange(for: videoTrack)
         let audioRange: CMTimeRange?
         if let audioTrack = try await asset.loadTracks(withMediaType: .audio).first {
-            audioRange = try await audioTrack.load(.timeRange)
+            audioRange = try await activeTrackRange(for: audioTrack)
         } else {
             audioRange = nil
         }
         return alignedTimeRange(videoRange: videoRange, audioRange: audioRange, containerDuration: duration)
+    }
+
+    /// Excludes leading/trailing empty QuickTime edit segments so delayed audio starts
+    /// produce the true non-empty active media range `[start, end]` (F105).
+    private static func activeTrackRange(for track: AVAssetTrack) async throws -> CMTimeRange {
+        let segments = try await track.load(.segments)
+        if !segments.isEmpty {
+            let nonEmpty = segments.filter {
+                !$0.isEmpty && $0.timeMapping.target.isValid && $0.timeMapping.target.duration > .zero
+            }
+            guard let first = nonEmpty.first, let last = nonEmpty.last else { return .invalid }
+            let start = first.timeMapping.target.start
+            let end = last.timeMapping.target.end
+            let duration = end - start
+            guard duration.isNumeric, duration > .zero else { return .invalid }
+            return CMTimeRange(start: start, duration: duration)
+        }
+        return try await track.load(.timeRange)
     }
 
     /// Number of back-to-back in-memory repetitions spliced into a single `AVMutableComposition`
@@ -440,8 +502,8 @@ nonisolated final class VideoFrameNormalizer {
 nonisolated final class CapturePreroll {
     let pressedAt: CMTime
     private static let maxWindowSeconds: Double = 1.25
-    private static let maxVideoFrames = 60
-    private static let maxTotalFrames = 240
+    static let maxVideoFrames = 60
+    static let maxTotalFrames = 240
     private var frames: [(sample: CMSampleBuffer, video: Bool)] = []
     private var copier: VideoFrameNormalizer?
     private var videoCount = 0
@@ -820,6 +882,8 @@ nonisolated final class MovieRecording {
     private var observedFrameDuration = CMTime(value: 1, timescale: 30)
     private var pendingAudio: [CMSampleBuffer] = []
     private static let maximumPendingAudioBuffers = 256
+    static let videoTrackCapacity = CapturePreroll.maxVideoFrames + 24
+    static let audioTrackCapacity = max(maximumPendingAudioBuffers, CapturePreroll.maxTotalFrames)
     private var lastAudioTime: CMTime?
     let targetVideoSize: CGSize
     var pendingAudioCount: Int { pendingAudio.count }
@@ -864,9 +928,14 @@ nonisolated final class MovieRecording {
         }
         try writer.start()
         // Only start consumers once the writer can legally accept and finish its inputs.
-        video = MovieTrack(videoReceiver, capacity: 24)
+        // Capacity must exceed CapturePreroll's maximum synchronous drain burst (F199).
+        precondition(Self.videoTrackCapacity > CapturePreroll.maxVideoFrames,
+                     "Video track capacity must exceed CapturePreroll.maxVideoFrames")
+        precondition(Self.audioTrackCapacity >= CapturePreroll.maxTotalFrames,
+                     "Audio track capacity must cover CapturePreroll.maxTotalFrames")
+        video = MovieTrack(videoReceiver, capacity: Self.videoTrackCapacity)
         if let audioReceiver {
-            audio = MovieTrack(audioReceiver, capacity: 256)
+            audio = MovieTrack(audioReceiver, capacity: Self.audioTrackCapacity)
         } else {
             audio = nil
         }

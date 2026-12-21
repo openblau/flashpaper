@@ -29,8 +29,18 @@ final class ProximityPairingViewController: UIViewController {
 
     var refreshGroups: () async -> Void = { await CKContainer.flashpaper.fetchAllGroups() }
     private let fixedGroupID: CKRecord.ID?
-    private var selectedGroup: CKRecord?
+    private(set) var selectedGroup: CKRecord?
     private var availableGroups: [CKRecord] = []
+    /// Set when a previously selected owned group disappears from `availableGroups` so we never
+    /// silently substitute a different group and start advertising it without user confirmation (F029).
+    private var selectionDisappeared = false
+    private var currentSessionState: PhonePairingSession.State?
+    private var stoppedForBackground = false
+    private var stoppedForModal = false
+
+    private var activeGroupName: String? {
+        selectedGroup.map { GroupInvitation.name(of: $0) }
+    }
 
     private let softHaptic = UIImpactFeedbackGenerator(style: .soft)
     private var lastHapticZone = 0
@@ -46,7 +56,7 @@ final class ProximityPairingViewController: UIViewController {
         return v
     }()
 
-    private lazy var modeControl: UISegmentedControl = {
+    lazy var modeControl: UISegmentedControl = {
         let sc = UISegmentedControl(items: ["Join Group", "Share Group"])
         sc.translatesAutoresizingMaskIntoConstraints = false
         sc.selectedSegmentIndex = fixedGroupID == nil ? 0 : 1
@@ -257,6 +267,8 @@ final class ProximityPairingViewController: UIViewController {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         isVisible = false
+        stoppedForBackground = false
+        stoppedForModal = false
         stopPairing()
     }
 
@@ -273,12 +285,15 @@ final class ProximityPairingViewController: UIViewController {
 
     private func stopPairing() {
         joiningOffer = false
+        currentSessionState = nil
         phonePairing?.stop()
         phonePairing = nil
     }
 
     private func startActiveMode() {
         lastHapticZone = 0
+        stoppedForBackground = false
+        stoppedForModal = false
         stopPairing()
         guard UIApplication.shared.applicationState != .background else { return }
         let sharing = modeControl.selectedSegmentIndex == 1
@@ -288,10 +303,28 @@ final class ProximityPairingViewController: UIViewController {
             return
         }
         let id = selectedGroup.flatMap { UUID(uuidString: $0.recordID.recordName) }
-        if sharing && id == nil { applyEmptyHostState(); return }
+        if sharing && id == nil {
+            if fixedGroupID == nil && !availableGroups.isEmpty && selectionDisappeared {
+                applySelectGroupState()
+            } else {
+                applyEmptyHostState()
+            }
+            return
+        }
         let session = makePairingSession(sharing ? id : nil) { [weak self] state in self?.renderPhone(state) }
         phonePairing = session
         session.start()
+    }
+
+    private func applySelectGroupState() {
+        updateAccentColor(.systemBlue)
+        centerIconView.image = UIImage(systemName: "person.2.fill")
+        statusTitleLabel.text = "Select a Group to Share"
+        statusSubtitleLabel.text = "Your previous group is no longer available. Choose a group above to start sharing."
+        distancePillLabel.isHidden = true
+        spinnerView.stopAnimating()
+        stopIdlePulse()
+        configureActionButton(mode: .none, title: nil)
     }
 
     private func applyLoadingGroupsState() {
@@ -322,17 +355,42 @@ final class ProximityPairingViewController: UIViewController {
         configureActionButton(mode: .createGroup, title: "Create Group")
     }
 
-    private func syncAvailableGroups(_ groups: [CKRecord]) {
+    func syncAvailableGroups(_ groups: [CKRecord]) {
         availableGroups = GroupInvitation.ownedGroups(groups, restrictedTo: fixedGroupID)
         let previous = selectedGroup?.recordID
-        selectedGroup = availableGroups.first { $0.recordID == previous } ?? availableGroups.first
+        if let previous {
+            if let matched = availableGroups.first(where: { $0.recordID == previous }) {
+                selectedGroup = matched
+                selectionDisappeared = false
+            } else {
+                // Never silently substitute a different owned group when the selected group disappears (F029).
+                selectedGroup = nil
+                selectionDisappeared = true
+            }
+        } else if !selectionDisappeared {
+            selectedGroup = availableGroups.first
+        }
         if fixedGroupID == nil {
             rebuildGroupPills()
         } else {
             title = selectedGroup.map { GroupInvitation.name(of: $0) } ?? "Tap to Pair"
             modeControl.isHidden = true
         }
-        if modeControl.selectedSegmentIndex == 1, isVisible,
+        guard modeControl.selectedSegmentIndex == 1 else { return }
+        if selectionDisappeared && selectedGroup == nil {
+            stopPairing()
+            if isVisible {
+                if fixedGroupID == nil && !availableGroups.isEmpty {
+                    applySelectGroupState()
+                } else {
+                    applyEmptyHostState()
+                }
+            }
+            return
+        }
+        if isVisible,
+           presentedViewController == nil,
+           navigationController?.presentedViewController == nil,
            previous != selectedGroup?.recordID || phonePairing == nil
         {
             startActiveMode()
@@ -393,6 +451,7 @@ final class ProximityPairingViewController: UIViewController {
         let group = availableGroups[sender.tag]
         guard group.recordID != selectedGroup?.recordID else { return }
         Haptics.play(.selection)
+        selectionDisappeared = false
         selectedGroup = group
         rebuildGroupPills()
         startActiveMode()
@@ -400,12 +459,28 @@ final class ProximityPairingViewController: UIViewController {
 
     @objc private func createNewGroupForPairingAction() {
         Haptics.play(.tap)
+        stopPairing()
+        stoppedForModal = true
         let editor = GroupEditorViewController { [weak self] group in
             guard let self else { return }
+            self.stoppedForModal = false
+            self.selectionDisappeared = false
+            var groups = Current.cloudKitGroupsSubject.value ?? []
+            if !groups.contains(where: { $0.recordID == group.recordID }) {
+                groups.append(group)
+            }
             self.selectedGroup = group
             self.modeControl.selectedSegmentIndex = 1
             self.groupSelectorScrollView.isHidden = false
-            self.syncAvailableGroups(Current.cloudKitGroupsSubject.value ?? [group])
+            self.syncAvailableGroups(groups)
+            self.startActiveMode()
+        }
+        editor.onDismiss = { [weak self] in
+            guard let self, self.stoppedForModal else { return }
+            self.stoppedForModal = false
+            guard self.isVisible,
+                  self.presentedViewController == nil,
+                  self.navigationController?.presentedViewController == nil else { return }
             self.startActiveMode()
         }
         present(UINavigationController(rootViewController: editor), animated: true)
@@ -458,6 +533,7 @@ final class ProximityPairingViewController: UIViewController {
     // MARK: - Rendering State & Proximity Feedback
 
     func renderPhone(_ state: PhonePairingSession.State) {
+        currentSessionState = state
         distancePillLabel.isHidden = true
         pairedSummaryLabel.isHidden = true
         spinnerView.stopAnimating()
@@ -466,19 +542,34 @@ final class ProximityPairingViewController: UIViewController {
         updateAccentColor(.systemBlue)
         centerIconView.image = UIImage(systemName: "iphone.gen3.radiowaves.left.and.right")
         configureActionButton(mode: .none, title: nil)
+        let share = modeControl.selectedSegmentIndex == 1
+        let groupName = share ? activeGroupName : nil
         switch state {
         case .searching:
-            let share = modeControl.selectedSegmentIndex == 1
-            statusTitleLabel.text = share ? "Sharing Group" : "Looking for a Group"
+            statusTitleLabel.text = share
+                ? (groupName.map { "Sharing “\($0)”" } ?? "Sharing Group")
+                : "Looking for a Group"
             statusSubtitleLabel.text = share
                 ? "Choose Join Group on the other phone. " + PeerStorage.disclosure
                 : "Choose Share Group on the other phone. Keep both phones nearby."
             startIdlePulseIfAllowed()
         case let .verify(code):
+            if let groupName {
+                distancePillLabel.text = "  Sharing \(groupName)  "
+                distancePillLabel.isHidden = false
+            }
             statusTitleLabel.text = code
-            statusSubtitleLabel.text = "Check that the codes match on both phones before you pair. Close if they differ."
+            statusSubtitleLabel.text = if let groupName {
+                "Check that the codes match on both phones before sharing “\(groupName)”. Close if they differ."
+            } else {
+                "Check that the codes match on both phones before you pair. Close if they differ."
+            }
             configureActionButton(mode: .confirmPhone, title: "Codes Match")
         case .exchanging:
+            if let groupName {
+                distancePillLabel.text = "  Sharing \(groupName)  "
+                distancePillLabel.isHidden = false
+            }
             statusTitleLabel.text = "Pairing phones"
             statusSubtitleLabel.text = "Confirm the code on the other phone to exchange public keys."
             spinnerView.startAnimating()
@@ -748,12 +839,34 @@ extension ProximityPairingViewController: ViewBootstrappable {
 
     func configureStreams() {
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
-            .sink { [weak self] _ in self?.stopPairing() }
+            .sink { [weak self] _ in
+                guard let self else { return }
+                if case .paired = self.currentSessionState {
+                    self.stopIdlePulse()
+                    return
+                }
+                if self.joiningOffer {
+                    self.stopIdlePulse()
+                    return
+                }
+                if self.phonePairing != nil {
+                    self.stoppedForBackground = true
+                }
+                self.stopPairing()
+            }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
-                guard let self, viewIfLoaded?.window != nil else { return }
-                startActiveMode()
+                guard let self,
+                      self.stoppedForBackground,
+                      self.isVisible,
+                      self.viewIfLoaded?.window != nil,
+                      self.phonePairing == nil,
+                      !self.joiningOffer,
+                      self.presentedViewController == nil,
+                      self.navigationController?.presentedViewController == nil else { return }
+                self.stoppedForBackground = false
+                self.startActiveMode()
             }
             .store(in: &cancellables)
 

@@ -4,6 +4,8 @@ import android.content.Context
 import android.system.Os
 import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.SavedTapRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -16,6 +18,9 @@ import java.nio.file.NoSuchFileException as NioNoSuchFileException
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Media classification helpers shared across [SavedTapStore], [SavedTapsViewModel],
@@ -68,9 +73,42 @@ class SavedTapStore(
         runCatching { Os.getxattr(file.absolutePath, name) }.getOrNull()
     },
     private val writeExtendedAttribute: (file: File, name: String, value: ByteArray) -> Unit = { file, name, value ->
-        Os.setxattr(file.absolutePath, name, value, 0)
+        runCatching { Os.setxattr(file.absolutePath, name, value, 0) }
     },
 ) : SavedTapRepository {
+
+    private val activeExportSnapshotGates =
+        ConcurrentHashMap<String, CopyOnWriteArrayList<CompletableDeferred<Unit>>>()
+
+    /**
+     * Registers a per-file export snapshot barrier so [remove] and [removeAll] wait until an
+     * in-flight Photos export has read/hard-linked [file] before unlinking it from [directory] (F201).
+     */
+    internal fun acquireExportSnapshotGate(file: File): () -> Unit {
+        val key = runCatching { destinationFor(file).absolutePath }.getOrElse { file.absolutePath }
+        val gate = CompletableDeferred<Unit>()
+        val gates = activeExportSnapshotGates.computeIfAbsent(key) { CopyOnWriteArrayList() }
+        gates.add(gate)
+        val released = AtomicBoolean(false)
+        return {
+            if (released.compareAndSet(false, true)) {
+                gate.complete(Unit)
+                gates.remove(gate)
+                activeExportSnapshotGates.compute(key) { _, existing ->
+                    if (existing == null || existing.isEmpty()) null else existing
+                }
+            }
+        }
+    }
+
+    private suspend fun awaitExportSnapshotGates(destination: File) {
+        val key = destination.absolutePath
+        while (true) {
+            val snapshot = activeExportSnapshotGates[key]?.toList().orEmpty()
+            if (snapshot.isEmpty()) return
+            snapshot.forEach { it.await() }
+        }
+    }
 
     fun destinationFor(source: File): File {
         val name = source.name
@@ -88,7 +126,7 @@ class SavedTapStore(
     }
 
     override suspend fun save(source: File): Result<File> = withContext(ioDispatcher) {
-        runCatching {
+        try {
             if (!source.exists() || !source.isFile) {
                 throw NioNoSuchFileException(source.path)
             }
@@ -98,21 +136,27 @@ class SavedTapStore(
             if (destination.exists() && destination.isFile) {
                 copyMovieHint(source, destination, "sender")
                 copyMovieHint(source, destination, "group")
-                return@runCatching destination
+                return@withContext Result.success(destination)
             }
             linkFile(source, destination)
             if (!destination.exists() || !destination.isFile) {
+                runCatching { deleteFile(destination) }
                 throw IOException("Failed to materialize saved tap at ${destination.path}")
             }
             copyMovieHint(source, destination, "sender")
             copyMovieHint(source, destination, "group")
-            destination
+            Result.success(destination)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            Result.failure(error)
         }
     }
 
     override suspend fun remove(source: File): Result<Unit> = withContext(ioDispatcher) {
-        runCatching {
+        try {
             val destination = destinationFor(source)
+            awaitExportSnapshotGates(destination)
             try {
                 deleteFile(destination)
             } catch (error: Throwable) {
@@ -120,6 +164,11 @@ class SavedTapStore(
                     throw error
                 }
             }
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            Result.failure(error)
         }
     }
 
@@ -132,7 +181,10 @@ class SavedTapStore(
         for (source in sources) {
             try {
                 val destination = destinationFor(source)
+                awaitExportSnapshotGates(destination)
                 deleteFile(destination)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Throwable) {
                 if (!isMissingFileError(error) && firstFailure == null) {
                     firstFailure = error
@@ -167,9 +219,13 @@ class SavedTapStore(
     }
 
     private fun copyMovieHint(source: File, destination: File, field: String) {
+        // Hard-linked files share the same inode and already inherit extended attributes.
+        if (runCatching { Files.isSameFile(source.toPath(), destination.toPath()) }.getOrDefault(false)) {
+            return
+        }
         val attribute = "user.flashpaper.$field"
-        val value = readExtendedAttribute(source, attribute) ?: return
-        writeExtendedAttribute(destination, attribute, value)
+        val value = runCatching { readExtendedAttribute(source, attribute) }.getOrNull() ?: return
+        runCatching { writeExtendedAttribute(destination, attribute, value) }
     }
 
     private fun ensureDirectoryReady() {

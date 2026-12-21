@@ -25,6 +25,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Low-level hardware dispatch contract separating Android `VibratorManager`/`Vibrator` APIs
@@ -36,6 +39,48 @@ interface HapticActuator {
     fun playBurnKeyframe(keyframe: BurnKeyframe)
     fun playOneShot(durationMs: Long, amplitude: Int, isRecordingSafe: Boolean)
     fun cancel()
+
+    fun playPattern(spec: HapticPatternSpec, shouldDispatch: () -> Boolean) {
+        if (shouldDispatch()) playPattern(spec)
+    }
+
+    fun playBurnKeyframe(keyframe: BurnKeyframe, shouldDispatch: () -> Boolean) {
+        if (shouldDispatch()) playBurnKeyframe(keyframe)
+    }
+
+    fun playOneShot(
+        durationMs: Long,
+        amplitude: Int,
+        isRecordingSafe: Boolean,
+        shouldDispatch: () -> Boolean,
+    ) {
+        if (shouldDispatch()) playOneShot(durationMs, amplitude, isRecordingSafe)
+    }
+}
+
+internal interface VibratorDriver {
+    val hasHardwareVibrator: Boolean
+    fun warmUp()
+    fun vibratePattern(spec: HapticPatternSpec): Boolean
+    fun vibrateBurnKeyframe(keyframe: BurnKeyframe): Boolean
+    fun vibrateOneShot(durationMs: Long, amplitude: Int): Boolean
+    fun cancel()
+}
+
+internal class VibrationOwnerTracker {
+    private val ownerRef = AtomicReference<WeakReference<AndroidVibratorActuator>?>(null)
+
+    fun setOwner(actuator: AndroidVibratorActuator) {
+        ownerRef.set(WeakReference(actuator))
+    }
+
+    fun clearIfOwner(actuator: AndroidVibratorActuator): Boolean {
+        while (true) {
+            val current = ownerRef.get() ?: return false
+            if (current.get() !== actuator) return false
+            if (ownerRef.compareAndSet(current, null)) return true
+        }
+    }
 }
 
 /**
@@ -51,118 +96,191 @@ interface HapticActuator {
  *   so tactile cues never stall the UI thread.
  */
 class AndroidVibratorActuator internal constructor(
-    context: Context,
+    private val driver: VibratorDriver?,
     private val dispatchScope: CoroutineScope,
+    private val ownerTracker: VibrationOwnerTracker = defaultOwnerTracker,
 ) : HapticActuator {
+
+    internal constructor(
+        context: Context,
+        dispatchScope: CoroutineScope,
+        ownerTracker: VibrationOwnerTracker = defaultOwnerTracker,
+    ) : this(
+        driver = resolveVibrator(context.applicationContext ?: context)?.let { SystemVibratorDriver(it) },
+        dispatchScope = dispatchScope,
+        ownerTracker = ownerTracker,
+    )
 
     constructor(context: Context) : this(
         context = context,
         dispatchScope = defaultVibrationScope,
+        ownerTracker = defaultOwnerTracker,
     )
 
-    private val vibrator: Vibrator? = resolveVibrator(context.applicationContext ?: context)
-
-    private val cachedHasHardwareVibrator: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        try {
-            vibrator?.hasVibrator() == true
-        } catch (_: RuntimeException) {
-            false
-        }
-    }
-
-    private val cachedHasAmplitudeControl: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        try {
-            vibrator?.hasAmplitudeControl() == true
-        } catch (_: RuntimeException) {
-            false
-        }
-    }
-
-    private val primitiveSupport: BooleanArray by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        val entries = HapticPrimitive.entries
-        val result = BooleanArray(entries.size)
-        val activeVibrator = vibrator ?: return@lazy result
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !cachedHasHardwareVibrator) {
-            return@lazy result
-        }
-        val sdkInt = Build.VERSION.SDK_INT
-        val eligibleOrdinals = IntArray(entries.size)
-        val eligibleAndroidIds = IntArray(entries.size)
-        var eligibleCount = 0
-        for (i in entries.indices) {
-            val primitive = entries[i]
-            if (sdkInt >= primitive.minApiLevel) {
-                val androidId = toAndroidPrimitiveId(primitive)
-                if (androidId != null) {
-                    eligibleOrdinals[eligibleCount] = i
-                    eligibleAndroidIds[eligibleCount] = androidId
-                    eligibleCount += 1
-                }
-            }
-        }
-        if (eligibleCount == 0) return@lazy result
-        val queryIds = if (eligibleCount == eligibleAndroidIds.size) {
-            eligibleAndroidIds
-        } else {
-            eligibleAndroidIds.copyOf(eligibleCount)
-        }
-        val supported = try {
-            activeVibrator.arePrimitivesSupported(*queryIds)
-        } catch (_: RuntimeException) {
-            null
-        }
-        if (supported != null && supported.size == eligibleCount) {
-            for (i in 0 until eligibleCount) {
-                result[eligibleOrdinals[i]] = supported[i]
-            }
-        }
-        result
-    }
-
-    private val staticCueEffects: Array<VibrationEffect?> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        val entries = HapticCue.entries
-        if (vibrator == null || !cachedHasHardwareVibrator) {
-            arrayOfNulls(entries.size)
-        } else {
-            Array(entries.size) { index ->
-                buildPatternEffect(HapticCueRegistry.specFor(entries[index]))
-            }
-        }
-    }
-
     init {
-        if (vibrator != null) {
+        val activeDriver = driver
+        if (activeDriver != null) {
             dispatchScope.launch {
-                if (cachedHasHardwareVibrator) {
-                    // Warm hardware capability caches and all 17 static VibrationEffects off main thread.
-                    cachedHasAmplitudeControl
-                    primitiveSupport
-                    staticCueEffects
-                }
+                activeDriver.warmUp()
             }
         }
     }
 
     override val hasHardwareVibrator: Boolean
-        get() = cachedHasHardwareVibrator
+        get() = driver?.hasHardwareVibrator == true
 
     override fun playPattern(spec: HapticPatternSpec) {
-        val activeVibrator = vibrator ?: return
+        playPattern(spec) { true }
+    }
+
+    override fun playPattern(spec: HapticPatternSpec, shouldDispatch: () -> Boolean) {
+        val activeDriver = driver ?: return
         dispatchScope.launch {
-            if (!cachedHasHardwareVibrator) return@launch
-            val effect = if (spec === HapticCueRegistry.specFor(spec.cue)) {
-                staticCueEffects[spec.cue.ordinal]
-            } else {
-                buildPatternEffect(spec)
-            } ?: return@launch
-            dispatchEffect(activeVibrator, effect)
+            if (!shouldDispatch()) return@launch
+            if (!activeDriver.hasHardwareVibrator) return@launch
+            if (activeDriver.vibratePattern(spec)) {
+                ownerTracker.setOwner(this@AndroidVibratorActuator)
+            }
         }
     }
 
     override fun playBurnKeyframe(keyframe: BurnKeyframe) {
-        val activeVibrator = vibrator ?: return
+        playBurnKeyframe(keyframe) { true }
+    }
+
+    override fun playBurnKeyframe(keyframe: BurnKeyframe, shouldDispatch: () -> Boolean) {
+        val activeDriver = driver ?: return
         dispatchScope.launch {
-            if (!cachedHasHardwareVibrator) return@launch
+            if (!shouldDispatch()) return@launch
+            if (!activeDriver.hasHardwareVibrator) return@launch
+            if (activeDriver.vibrateBurnKeyframe(keyframe)) {
+                ownerTracker.setOwner(this@AndroidVibratorActuator)
+            }
+        }
+    }
+
+    override fun playOneShot(durationMs: Long, amplitude: Int, isRecordingSafe: Boolean) {
+        playOneShot(durationMs, amplitude, isRecordingSafe) { true }
+    }
+
+    override fun playOneShot(
+        durationMs: Long,
+        amplitude: Int,
+        isRecordingSafe: Boolean,
+        shouldDispatch: () -> Boolean,
+    ) {
+        val activeDriver = driver ?: return
+        val safeDuration = durationMs.coerceAtLeast(1L)
+        val safeAmplitude = amplitude.coerceIn(1, 255)
+        dispatchScope.launch {
+            if (!shouldDispatch()) return@launch
+            if (!activeDriver.hasHardwareVibrator) return@launch
+            if (activeDriver.vibrateOneShot(safeDuration, safeAmplitude)) {
+                ownerTracker.setOwner(this@AndroidVibratorActuator)
+            }
+        }
+    }
+
+    override fun cancel() {
+        val activeDriver = driver ?: return
+        dispatchScope.launch {
+            if (!ownerTracker.clearIfOwner(this@AndroidVibratorActuator)) return@launch
+            activeDriver.cancel()
+        }
+    }
+
+    private class SystemVibratorDriver(
+        private val vibrator: Vibrator,
+    ) : VibratorDriver {
+        private val cachedHasHardwareVibrator: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            try {
+                vibrator.hasVibrator()
+            } catch (_: RuntimeException) {
+                false
+            }
+        }
+
+        private val cachedHasAmplitudeControl: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            try {
+                vibrator.hasAmplitudeControl()
+            } catch (_: RuntimeException) {
+                false
+            }
+        }
+
+        private val primitiveSupport: BooleanArray by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            val entries = HapticPrimitive.entries
+            val result = BooleanArray(entries.size)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !cachedHasHardwareVibrator) {
+                return@lazy result
+            }
+            val sdkInt = Build.VERSION.SDK_INT
+            val eligibleOrdinals = IntArray(entries.size)
+            val eligibleAndroidIds = IntArray(entries.size)
+            var eligibleCount = 0
+            for (i in entries.indices) {
+                val primitive = entries[i]
+                if (sdkInt >= primitive.minApiLevel) {
+                    val androidId = toAndroidPrimitiveId(primitive)
+                    if (androidId != null) {
+                        eligibleOrdinals[eligibleCount] = i
+                        eligibleAndroidIds[eligibleCount] = androidId
+                        eligibleCount += 1
+                    }
+                }
+            }
+            if (eligibleCount == 0) return@lazy result
+            val queryIds = if (eligibleCount == eligibleAndroidIds.size) {
+                eligibleAndroidIds
+            } else {
+                eligibleAndroidIds.copyOf(eligibleCount)
+            }
+            val supported = try {
+                vibrator.arePrimitivesSupported(*queryIds)
+            } catch (_: RuntimeException) {
+                null
+            }
+            if (supported != null && supported.size == eligibleCount) {
+                for (i in 0 until eligibleCount) {
+                    result[eligibleOrdinals[i]] = supported[i]
+                }
+            }
+            result
+        }
+
+        private val staticCueEffects: Array<VibrationEffect?> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            val entries = HapticCue.entries
+            if (!cachedHasHardwareVibrator) {
+                arrayOfNulls(entries.size)
+            } else {
+                Array(entries.size) { index ->
+                    buildPatternEffect(HapticCueRegistry.specFor(entries[index]))
+                }
+            }
+        }
+
+        override val hasHardwareVibrator: Boolean
+            get() = cachedHasHardwareVibrator
+
+        override fun warmUp() {
+            if (cachedHasHardwareVibrator) {
+                // Warm hardware capability caches and all 17 static VibrationEffects off main thread.
+                cachedHasAmplitudeControl
+                primitiveSupport
+                staticCueEffects
+            }
+        }
+
+        override fun vibratePattern(spec: HapticPatternSpec): Boolean {
+            val effect = if (spec === HapticCueRegistry.specFor(spec.cue)) {
+                staticCueEffects[spec.cue.ordinal]
+            } else {
+                buildPatternEffect(spec)
+            } ?: return false
+            return dispatchEffect(vibrator, effect)
+        }
+
+        override fun vibrateBurnKeyframe(keyframe: BurnKeyframe): Boolean {
             val effect = buildSinglePrimitiveEffect(
                 primitive = keyframe.primitive,
                 scale = keyframe.intensity,
@@ -170,167 +288,158 @@ class AndroidVibratorActuator internal constructor(
                 durationMs = keyframe.pulseDurationMs,
                 amplitude = keyframe.amplitude,
             )
-            dispatchEffect(activeVibrator, effect)
+            return dispatchEffect(vibrator, effect)
         }
-    }
 
-    override fun playOneShot(durationMs: Long, amplitude: Int, isRecordingSafe: Boolean) {
-        val activeVibrator = vibrator ?: return
-        val safeDuration = durationMs.coerceAtLeast(1L)
-        val safeAmplitude = amplitude.coerceIn(1, 255)
-        dispatchScope.launch {
-            if (!cachedHasHardwareVibrator) return@launch
-            val effect = buildOneShotEffect(
-                durationMs = safeDuration,
-                amplitude = safeAmplitude,
-            )
-            dispatchEffect(activeVibrator, effect)
+        override fun vibrateOneShot(durationMs: Long, amplitude: Int): Boolean {
+            val effect = buildOneShotEffect(durationMs = durationMs, amplitude = amplitude)
+            return dispatchEffect(vibrator, effect)
         }
-    }
 
-    override fun cancel() {
-        val activeVibrator = vibrator ?: return
-        dispatchScope.launch {
+        override fun cancel() {
             try {
-                activeVibrator.cancel()
+                vibrator.cancel()
             } catch (_: SecurityException) {
                 // Ignore on restricted environments lacking VIBRATE permission.
             } catch (_: RuntimeException) {
                 // Ignore OEM vibrator binder errors.
             }
         }
-    }
 
-    private fun buildPatternEffect(spec: HapticPatternSpec): VibrationEffect? {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val composed = tryBuildCompositionEffect(spec.primitives)
-            if (composed != null) return composed
-        }
-        return buildWaveformFallbackEffect(spec.waveform)
-    }
-
-    @RequiresApi(Build.VERSION_CODES.R)
-    private fun tryBuildCompositionEffect(
-        steps: List<PrimitiveStep>,
-    ): VibrationEffect? {
-        val sdkInt = Build.VERSION.SDK_INT
-        val support = primitiveSupport
-        for (i in steps.indices) {
-            val primitive = steps[i].primitive
-            if (sdkInt < primitive.minApiLevel || !support[primitive.ordinal]) return null
-        }
-
-        val composition = VibrationEffect.startComposition()
-        for (i in steps.indices) {
-            val step = steps[i]
-            val androidId = toAndroidPrimitiveId(step.primitive) ?: return null
-            composition.addPrimitive(
-                androidId,
-                step.scale.coerceIn(HapticPatternSpec.MIN_INTENSITY_SCALE, 1.0f),
-                step.delayMs.coerceAtLeast(0),
-            )
-        }
-        return composition.compose()
-    }
-
-    private fun buildSinglePrimitiveEffect(
-        primitive: HapticPrimitive,
-        scale: Float,
-    ): VibrationEffect? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        if (Build.VERSION.SDK_INT < primitive.minApiLevel) return null
-        if (!primitiveSupport[primitive.ordinal]) return null
-        val androidId = toAndroidPrimitiveId(primitive) ?: return null
-        return VibrationEffect.startComposition()
-            .addPrimitive(androidId, scale.coerceIn(HapticPatternSpec.MIN_INTENSITY_SCALE, 1.0f), 0)
-            .compose()
-    }
-
-    @RequiresApi(Build.VERSION_CODES.R)
-    private fun toAndroidPrimitiveId(primitive: HapticPrimitive): Int? = when (primitive) {
-        HapticPrimitive.CLICK -> VibrationEffect.Composition.PRIMITIVE_CLICK
-        HapticPrimitive.TICK -> VibrationEffect.Composition.PRIMITIVE_TICK
-        HapticPrimitive.QUICK_RISE -> VibrationEffect.Composition.PRIMITIVE_QUICK_RISE
-        HapticPrimitive.SLOW_RISE -> VibrationEffect.Composition.PRIMITIVE_SLOW_RISE
-        HapticPrimitive.QUICK_FALL -> VibrationEffect.Composition.PRIMITIVE_QUICK_FALL
-        HapticPrimitive.THUD -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            VibrationEffect.Composition.PRIMITIVE_THUD
-        } else {
-            null
-        }
-        HapticPrimitive.SPIN -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            VibrationEffect.Composition.PRIMITIVE_SPIN
-        } else {
-            null
-        }
-        HapticPrimitive.LOW_TICK -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            VibrationEffect.Composition.PRIMITIVE_LOW_TICK
-        } else {
-            null
-        }
-    }
-
-    private fun buildWaveformFallbackEffect(
-        segments: List<WaveformSegment>,
-    ): VibrationEffect? {
-        if (segments.isEmpty()) return null
-        if (segments.size == 1) {
-            val seg = segments[0]
-            if (!seg.isActive) return null
-            return buildOneShotEffect(seg.durationMs, seg.amplitude)
-        }
-
-        val hasAmplitudeControl = cachedHasAmplitudeControl
-        val timings = LongArray(segments.size) { index ->
-            segments[index].durationMs.coerceAtLeast(1L)
-        }
-        val amplitudes = IntArray(segments.size) { index ->
-            val raw = segments[index].amplitude
-            when {
-                raw <= 0 -> 0
-                hasAmplitudeControl -> raw.coerceIn(1, 255)
-                else -> VibrationEffect.DEFAULT_AMPLITUDE
+        private fun buildPatternEffect(spec: HapticPatternSpec): VibrationEffect? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val composed = tryBuildCompositionEffect(spec.primitives)
+                if (composed != null) return composed
             }
+            return buildWaveformFallbackEffect(spec.waveform)
         }
-        return VibrationEffect.createWaveform(timings, amplitudes, -1)
-    }
 
-    private fun buildOneShotEffect(
-        durationMs: Long,
-        amplitude: Int,
-    ): VibrationEffect {
-        val resolvedAmplitude = if (cachedHasAmplitudeControl) {
-            amplitude.coerceIn(1, 255)
-        } else {
-            VibrationEffect.DEFAULT_AMPLITUDE
+        @RequiresApi(Build.VERSION_CODES.R)
+        private fun tryBuildCompositionEffect(
+            steps: List<PrimitiveStep>,
+        ): VibrationEffect? {
+            val sdkInt = Build.VERSION.SDK_INT
+            val support = primitiveSupport
+            for (i in steps.indices) {
+                val primitive = steps[i].primitive
+                if (sdkInt < primitive.minApiLevel || !support[primitive.ordinal]) return null
+            }
+
+            val composition = VibrationEffect.startComposition()
+            for (i in steps.indices) {
+                val step = steps[i]
+                val androidId = toAndroidPrimitiveId(step.primitive) ?: return null
+                composition.addPrimitive(
+                    androidId,
+                    step.scale.coerceIn(HapticPatternSpec.MIN_INTENSITY_SCALE, 1.0f),
+                    step.delayMs.coerceAtLeast(0),
+                )
+            }
+            return composition.compose()
         }
-        return VibrationEffect.createOneShot(durationMs.coerceAtLeast(1L), resolvedAmplitude)
-    }
 
-    private fun dispatchEffect(vibrator: Vibrator, effect: VibrationEffect) {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val attributes = cachedVibrationAttributes
-                if (attributes != null) {
-                    vibrator.vibrate(effect, attributes)
-                } else {
-                    vibrator.vibrate(effect)
-                }
+        private fun buildSinglePrimitiveEffect(
+            primitive: HapticPrimitive,
+            scale: Float,
+        ): VibrationEffect? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+            if (Build.VERSION.SDK_INT < primitive.minApiLevel) return null
+            if (!primitiveSupport[primitive.ordinal]) return null
+            val androidId = toAndroidPrimitiveId(primitive) ?: return null
+            return VibrationEffect.startComposition()
+                .addPrimitive(androidId, scale.coerceIn(HapticPatternSpec.MIN_INTENSITY_SCALE, 1.0f), 0)
+                .compose()
+        }
+
+        @RequiresApi(Build.VERSION_CODES.R)
+        private fun toAndroidPrimitiveId(primitive: HapticPrimitive): Int? = when (primitive) {
+            HapticPrimitive.CLICK -> VibrationEffect.Composition.PRIMITIVE_CLICK
+            HapticPrimitive.TICK -> VibrationEffect.Composition.PRIMITIVE_TICK
+            HapticPrimitive.QUICK_RISE -> VibrationEffect.Composition.PRIMITIVE_QUICK_RISE
+            HapticPrimitive.SLOW_RISE -> VibrationEffect.Composition.PRIMITIVE_SLOW_RISE
+            HapticPrimitive.QUICK_FALL -> VibrationEffect.Composition.PRIMITIVE_QUICK_FALL
+            HapticPrimitive.THUD -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                VibrationEffect.Composition.PRIMITIVE_THUD
             } else {
-                @Suppress("DEPRECATION")
-                val audioAttributes = cachedAudioAttributes
-                if (audioAttributes != null) {
-                    @Suppress("DEPRECATION")
-                    vibrator.vibrate(effect, audioAttributes)
-                } else {
-                    @Suppress("DEPRECATION")
-                    vibrator.vibrate(effect)
+                null
+            }
+            HapticPrimitive.SPIN -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                VibrationEffect.Composition.PRIMITIVE_SPIN
+            } else {
+                null
+            }
+            HapticPrimitive.LOW_TICK -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                VibrationEffect.Composition.PRIMITIVE_LOW_TICK
+            } else {
+                null
+            }
+        }
+
+        private fun buildWaveformFallbackEffect(
+            segments: List<WaveformSegment>,
+        ): VibrationEffect? {
+            if (segments.isEmpty()) return null
+            if (segments.size == 1) {
+                val seg = segments[0]
+                if (!seg.isActive) return null
+                return buildOneShotEffect(seg.durationMs, seg.amplitude)
+            }
+
+            val hasAmplitudeControl = cachedHasAmplitudeControl
+            val timings = LongArray(segments.size) { index ->
+                segments[index].durationMs.coerceAtLeast(1L)
+            }
+            val amplitudes = IntArray(segments.size) { index ->
+                val raw = segments[index].amplitude
+                when {
+                    raw <= 0 -> 0
+                    hasAmplitudeControl -> raw.coerceIn(1, 255)
+                    else -> VibrationEffect.DEFAULT_AMPLITUDE
                 }
             }
-        } catch (_: SecurityException) {
-            // Gracefully no-op if VIBRATE permission is absent in an isolated test host.
-        } catch (_: RuntimeException) {
-            // Gracefully no-op if the device vibrator service rejects an effect.
+            return VibrationEffect.createWaveform(timings, amplitudes, -1)
+        }
+
+        private fun buildOneShotEffect(
+            durationMs: Long,
+            amplitude: Int,
+        ): VibrationEffect {
+            val resolvedAmplitude = if (cachedHasAmplitudeControl) {
+                amplitude.coerceIn(1, 255)
+            } else {
+                VibrationEffect.DEFAULT_AMPLITUDE
+            }
+            return VibrationEffect.createOneShot(durationMs.coerceAtLeast(1L), resolvedAmplitude)
+        }
+
+        private fun dispatchEffect(vibrator: Vibrator, effect: VibrationEffect): Boolean {
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val attributes = cachedVibrationAttributes
+                    if (attributes != null) {
+                        vibrator.vibrate(effect, attributes)
+                    } else {
+                        vibrator.vibrate(effect)
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val audioAttributes = cachedAudioAttributes
+                    if (audioAttributes != null) {
+                        @Suppress("DEPRECATION")
+                        vibrator.vibrate(effect, audioAttributes)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        vibrator.vibrate(effect)
+                    }
+                }
+                true
+            } catch (_: SecurityException) {
+                // Gracefully no-op if VIBRATE permission is absent in an isolated test host.
+                false
+            } catch (_: RuntimeException) {
+                // Gracefully no-op if the device vibrator service rejects an effect.
+                false
+            }
         }
     }
 
@@ -341,6 +450,8 @@ class AndroidVibratorActuator internal constructor(
 
         private val defaultVibrationScope: CoroutineScope =
             CoroutineScope(SupervisorJob() + vibrationDispatcher)
+
+        private val defaultOwnerTracker = VibrationOwnerTracker()
 
         private val cachedVibrationAttributes: VibrationAttributes? by lazy(LazyThreadSafetyMode.PUBLICATION) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -461,42 +572,46 @@ class AndroidHapticsEngine internal constructor(
     private val ownsScope: Boolean = externalScope == null
     private val scope: CoroutineScope = externalScope ?: CoroutineScope(SupervisorJob() + dispatcher)
     private val burnJobLock = Any()
+    private val hapticGeneration = AtomicLong(0L)
     private var activeBurnJob: Job? = null
 
     /**
-     * Enables or disables all haptic playback. Disabling immediately halts any active burn sequence.
+     * Enables or disables all haptic playback. Disabling immediately halts any active or queued
+     * haptics owned by this engine.
      */
     override fun setEnabled(enabled: Boolean) {
         _enabled.value = enabled
         if (!enabled) {
-            cancelActiveBurnIfRunning()
+            haltActiveAndQueuedHaptics()
         }
     }
 
     /**
      * Updates whether the host Activity/Window is currently foreground-active. Backgrounding
-     * suppresses future cues and immediately halts any in-flight burn sequence.
+     * suppresses future cues and immediately halts any active or queued haptics owned by this engine.
      */
     fun setForegroundActive(active: Boolean) {
         _isForegroundActive.value = active
         if (!active) {
-            cancelActiveBurnIfRunning()
+            haltActiveAndQueuedHaptics()
         }
     }
 
     override fun play(cue: HapticCue) {
+        val expectedGen = hapticGeneration.get()
         if (!canPlayHaptics()) return
         val spec = HapticCueRegistry.specFor(cue)
-        actuator.playPattern(spec)
+        actuator.playPattern(spec) { canPlayHaptics() && hapticGeneration.get() == expectedGen }
     }
 
     /**
      * Plays [cue] scaled by [intensityScale] in `[0.05, 1.0]`, useful for progressive gestures.
      */
     fun playScaled(cue: HapticCue, intensityScale: Float) {
+        val expectedGen = hapticGeneration.get()
         if (!canPlayHaptics()) return
         val spec = HapticCueRegistry.specFor(cue).scaled(intensityScale)
-        actuator.playPattern(spec)
+        actuator.playPattern(spec) { canPlayHaptics() && hapticGeneration.get() == expectedGen }
     }
 
     /**
@@ -504,6 +619,7 @@ class AndroidHapticsEngine internal constructor(
      * (`soft.impactOccurred(intensity:)` with `0.08 + step * 0.07` in `PlaybackCardStack.swift`).
      */
     fun playDragTick(intensity: Float) {
+        val expectedGen = hapticGeneration.get()
         if (!canPlayHaptics()) return
         val clamped = if (intensity.isFinite()) intensity.coerceIn(0.08f, 1.0f) else 0.30f
         val spec = HapticPatternSpec(
@@ -521,7 +637,7 @@ class AndroidHapticsEngine internal constructor(
             viewFeedbackHint = ViewFeedbackHint.CLOCK_TICK,
             appleReference = "Haptics.Cue.drag(intensity) -> soft.impactOccurred(intensity:)",
         )
-        actuator.playPattern(spec)
+        actuator.playPattern(spec) { canPlayHaptics() && hapticGeneration.get() == expectedGen }
     }
 
     /**
@@ -566,26 +682,28 @@ class AndroidHapticsEngine internal constructor(
         val keyframes = BurnSequencePlanner.buildKeyframes(durationMs)
         if (keyframes.isEmpty()) return
 
-        val newJob = scope.launch(start = CoroutineStart.LAZY) {
-            var previousOffsetMs = 0L
-            for (frame in keyframes) {
-                val waitMs = frame.offsetMs - previousOffsetMs
-                if (waitMs > 0L) {
-                    delay(waitMs)
+        var previousJob: Job? = null
+        val newJob = synchronized(burnJobLock) {
+            if (!canPlayHaptics()) return
+            val burnGeneration = hapticGeneration.incrementAndGet()
+            val burnGuard = { canPlayHaptics() && hapticGeneration.get() == burnGeneration }
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                var previousOffsetMs = 0L
+                for (frame in keyframes) {
+                    val waitMs = frame.offsetMs - previousOffsetMs
+                    if (waitMs > 0L) {
+                        delay(waitMs)
+                    }
+                    if (!burnGuard()) {
+                        return@launch
+                    }
+                    actuator.playBurnKeyframe(frame, burnGuard)
+                    previousOffsetMs = frame.offsetMs
                 }
-                if (!canPlayHaptics()) {
-                    actuator.cancel()
-                    return@launch
-                }
-                actuator.playBurnKeyframe(frame)
-                previousOffsetMs = frame.offsetMs
             }
-        }
-
-        val previousJob = synchronized(burnJobLock) {
-            val prev = activeBurnJob
-            activeBurnJob = newJob
-            prev
+            previousJob = activeBurnJob
+            activeBurnJob = job
+            job
         }
         previousJob?.cancel()
         if (previousJob != null) {
@@ -603,10 +721,27 @@ class AndroidHapticsEngine internal constructor(
     }
 
     /**
-     * Immediately cancels any active burn sequence coroutine and stops hardware vibration.
+     * Immediately cancels any active burn sequence coroutine and stops hardware vibration
+     * owned by this engine.
      */
     override fun cancelBurnSequence() {
+        haltActiveAndQueuedHaptics()
+    }
+
+    /**
+     * Releases internal coroutine resources when this engine owns its scope without cancelling
+     * hardware vibrations owned by other active [AndroidHapticsEngine] instances.
+     */
+    fun close() {
+        cancelActiveBurnIfRunning()
+        if (ownsScope) {
+            scope.cancel()
+        }
+    }
+
+    private fun haltActiveAndQueuedHaptics() {
         val jobToCancel = synchronized(burnJobLock) {
+            hapticGeneration.incrementAndGet()
             val current = activeBurnJob
             activeBurnJob = null
             current
@@ -615,18 +750,9 @@ class AndroidHapticsEngine internal constructor(
         actuator.cancel()
     }
 
-    /**
-     * Releases internal coroutine resources when this engine owns its scope.
-     */
-    fun close() {
-        cancelBurnSequence()
-        if (ownsScope) {
-            scope.cancel()
-        }
-    }
-
     private fun cancelActiveBurnIfRunning() {
         val jobToCancel = synchronized(burnJobLock) {
+            hapticGeneration.incrementAndGet()
             val current = activeBurnJob
             activeBurnJob = null
             current

@@ -11,6 +11,7 @@ import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -27,6 +28,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import com.joeblau.flashpaper.core.design.FlashpaperDialog
+import com.joeblau.flashpaper.core.design.FlashpaperModalBottomSheet
 import com.joeblau.flashpaper.core.design.FlashpaperTheme
 import com.joeblau.flashpaper.core.design.TouchVisualizerOverlay
 import com.joeblau.flashpaper.core.design.visualizePopupTouches
@@ -315,6 +319,89 @@ class SystemBarsAndWindowTouchesTest {
             }
             .toList()
         assertTrue("A popup has no window the touch visualizer can hook; add Modifier.visualizePopupTouches(): $missing", missing.isEmpty())
+    }
+
+    @Test
+    fun dialogTouchVisualizerStopsWhenHostLifecycleStops() {
+        compose.setContent {
+            TouchVisualizerOverlay(enabled = true) {
+                AlertDialog(
+                    onDismissRequest = {},
+                    confirmButton = { TextButton(onClick = {}) { Text("OK") } },
+                    text = { Text("Lifecycle dialog") },
+                )
+            }
+        }
+        compose.onNodeWithText("Lifecycle dialog").fetchSemanticsNode()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+        val window = dialogWindow()
+        assertEquals(0, visualizedTouchPointerCount(window))
+
+        // Backgrounding the Activity moves Lifecycle to CREATED (ON_STOP): visualizer must detach and stop polling.
+        compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600))
+        assertNull(
+            "DialogTouchVisualizer must stop and detach when host Activity reaches ON_STOP",
+            visualizedTouchPointerCount(window),
+        )
+
+        // Returning to foreground restarts dialog touch observation.
+        compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(500))
+        assertEquals(0, visualizedTouchPointerCount(window))
+    }
+
+    @Test
+    @Config(qualifiers = "notnight")
+    fun flashpaperDialogAndNestedSheetPreserveForcedDarkThemeInSystemLightMode() {
+        useSystemFollowingEdgeToEdge()
+        var dialogSawDark: Boolean? = null
+        var nestedSheetSawDark: Boolean? = null
+        compose.setContent {
+            FlashpaperTheme {
+                FlashpaperDialog(onDismissRequest = {}) {
+                    dialogSawDark = isSystemInDarkTheme()
+                    FlashpaperModalBottomSheet(onDismissRequest = {}) {
+                        nestedSheetSawDark = isSystemInDarkTheme()
+                        Text("Nested dark sheet")
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Nested dark sheet").fetchSemanticsNode()
+        assertEquals("FlashpaperDialog must preserve forced-dark theme inside its window", true, dialogSawDark)
+        assertEquals("Nested FlashpaperModalBottomSheet must preserve forced-dark theme", true, nestedSheetSawDark)
+        val windows = dialogWindows()
+        assertEquals(2, windows.size)
+        windows.forEach { assertEquals(false to false, lightStatusIcons(it)) }
+    }
+
+    @Test
+    fun everyModalBottomSheetAndDialogOutsideCoreDesignUsesFlashpaperWrappers() {
+        var root = File(System.getProperty("user.dir")!!).absoluteFile
+        while (!File(root, "settings.gradle.kts").exists()) root = root.parentFile!!
+        val rawWindowCall = Regex("""(?<![A-Za-z0-9_])(ModalBottomSheet|Dialog)\(""")
+        val coreDesignPrefix = "core${File.separator}design${File.separator}"
+        val unwrapped = root.walkTopDown()
+            .onEnter { it.name != "build" && !it.name.startsWith(".") && it.name != "node_modules" }
+            .filter {
+                it.isFile &&
+                    it.extension == "kt" &&
+                    "${File.separator}src${File.separator}main${File.separator}" in it.path &&
+                    coreDesignPrefix !in it.relativeTo(root).path
+            }
+            .flatMap { file ->
+                val text = file.readText()
+                rawWindowCall.findAll(text).map { match ->
+                    val line = text.substring(0, match.range.first).count { it == '\n' } + 1
+                    "${file.relativeTo(root)}:$line (${match.groupValues[1]})"
+                }
+            }
+            .toList()
+        assertTrue(
+            "Use FlashpaperModalBottomSheet / FlashpaperDialog from :core:design so new windows re-apply FlashpaperTheme: $unwrapped",
+            unwrapped.isEmpty(),
+        )
     }
 
     private fun dialogWindows(): List<Window> {

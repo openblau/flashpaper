@@ -13,6 +13,7 @@ import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.GlobalSensorPauses
 import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -66,7 +67,7 @@ class DataStoreAppPreferencesRepository(
     val isHydrated: StateFlow<Boolean> = _isHydrated.asStateFlow()
 
     private var dataStoreLoaded = false
-    private var sensorStoreLoaded = sensorPreferencesStore == null
+    private var sensorStoreLoaded = sensorPreferencesStore == null && authState == null
 
     @Synchronized
     private fun markDataStoreLoaded() {
@@ -150,29 +151,58 @@ class DataStoreAppPreferencesRepository(
         } else {
             scope.launch {
                 var sensorObservation: Job? = null
+                var observedNonLoading = false
+                var previousUid: String? = null
                 authState.collect { state ->
-                    val uid = (state as? AuthState.SignedIn)?.user?.uid
-                    activeAccountUid = uid
-                    sensorObservation?.cancel()
-                    resetPersonalState()
-                    if (uid != null) {
-                        migrateLegacyPersonalSettingsIfNeeded(uid)
-                        render(dataStore.data.first())
-                        if (sensorPreferencesStore != null) {
-                            sensorObservation = scope.launch {
-                                sensorPreferencesStore.observeGlobalPauses(uid).collect { pauses ->
-                                    if (activeAccountUid == uid) {
-                                        _globalSensorPauses.value = pauses
-                                    }
-                                    markSensorStoreLoaded()
-                                }
-                            }
-                        } else {
+                    when (state) {
+                        AuthState.Loading -> {
+                            // Never mark hydration complete or wipe preferences while session restore is pending.
+                            return@collect
+                        }
+
+                        AuthState.SignedOut -> {
+                            if (observedNonLoading && previousUid == null) return@collect
+                            observedNonLoading = true
+                            previousUid = null
+                            activeAccountUid = null
+                            sensorObservation?.cancel()
+                            sensorObservation = null
+                            resetPersonalState()
                             markSensorStoreLoaded()
                         }
-                    } else {
-                        // Signed out: personal sensor pauses stay at defaults (#93 hydration still completes).
-                        markSensorStoreLoaded()
+
+                        is AuthState.SignedIn -> {
+                            val uid = state.user.uid
+                            if (observedNonLoading && previousUid == uid) {
+                                // Same-UID profile/session refreshes must not reset personal settings
+                                // or restart sensor observation.
+                                return@collect
+                            }
+                            observedNonLoading = true
+                            previousUid = uid
+                            activeAccountUid = uid
+                            sensorObservation?.cancel()
+                            sensorObservation = null
+                            resetPersonalState()
+                            runCatching {
+                                migrateLegacyPersonalSettingsIfNeeded(uid)
+                            }.onFailure { error ->
+                                if (error is CancellationException) throw error
+                            }
+                            render(safeData.first())
+                            if (sensorPreferencesStore != null) {
+                                sensorObservation = scope.launch {
+                                    sensorPreferencesStore.observeGlobalPauses(uid).collect { pauses ->
+                                        if (activeAccountUid == uid) {
+                                            _globalSensorPauses.value = pauses
+                                        }
+                                        markSensorStoreLoaded()
+                                    }
+                                }
+                            } else {
+                                markSensorStoreLoaded()
+                            }
+                        }
                     }
                 }
             }
@@ -211,6 +241,38 @@ class DataStoreAppPreferencesRepository(
         if (!canWritePersonalSettings()) return
         val uid = sensorAccountForWrite()
         sensorUpdateMutex.withLock { applyGlobalSensorPausesUpdate(uid, transform) }
+    }
+
+    override suspend fun readGlobalSensorPausesForAccount(accountUid: String?): GlobalSensorPauses {
+        if (authState != null && accountUid == null) {
+            return GlobalSensorPauses()
+        }
+        val scopedUid = when {
+            authState != null -> accountUid
+            accountUidFlow != null -> accountUid
+            else -> null
+        }
+        if (authState != null && scopedUid != null) {
+            runCatching {
+                migrateLegacyPersonalSettingsIfNeeded(scopedUid)
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+            }
+        }
+        val pauses = if (sensorPreferencesStore != null) {
+            sensorPreferencesStore.readGlobalPauses(scopedUid)
+        } else {
+            safeData.first().toGlobalSensorPauses(scopedUid)
+        }
+        val liveUid = when {
+            authState != null -> (authState.value as? AuthState.SignedIn)?.user?.uid
+            sensorAccountUid != null -> sensorAccountUid.invoke()
+            else -> null
+        }
+        if (liveUid == scopedUid) {
+            _globalSensorPauses.value = pauses
+        }
+        return pauses
     }
 
     private suspend fun applyGlobalSensorPausesUpdate(
@@ -287,6 +349,7 @@ class DataStoreAppPreferencesRepository(
     }
 
     private suspend fun migrateLegacyPersonalSettingsIfNeeded(accountUid: String) {
+        if (accountUid.isBlank() || accountUid == DEFAULT_ACCOUNT_UID) return
         dataStore.edit { prefs ->
             val migrationKey = personalMigrationKey(accountUid)
             if (prefs[migrationKey] == true) return@edit

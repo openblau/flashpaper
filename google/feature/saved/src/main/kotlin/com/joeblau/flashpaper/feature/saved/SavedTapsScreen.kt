@@ -78,6 +78,7 @@ import com.joeblau.flashpaper.core.model.Formatters
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.SavedTapRepository
 import com.joeblau.flashpaper.core.model.WeatherRepository
+import kotlinx.coroutines.CoroutineScope
 import java.io.File
 
 /**
@@ -96,9 +97,15 @@ fun SavedTapsRoute(
     viewerLocation: Pair<Double, Double>? = null,
     onOpenMusicUrl: ((String) -> Boolean)? = null,
     onOpenPager: ((items: List<File>, initialIndex: Int) -> Unit)? = null,
+    exportScope: CoroutineScope? = null,
+    onBusyChanged: (Boolean) -> Unit = {},
 ) {
-    val factory = remember(store, haptics) {
-        SavedTapsViewModel.factory(store = store, haptics = haptics)
+    val factory = remember(store, haptics, exportScope) {
+        SavedTapsViewModel.factory(
+            store = store,
+            haptics = haptics,
+            deletionScope = exportScope,
+        )
     }
     // Key the ViewModel to the account-scoped store so the list and the pager it opens always
     // share one store, even if the store changes while this back-stack entry stays alive.
@@ -116,6 +123,8 @@ fun SavedTapsRoute(
         viewerLocation = viewerLocation,
         onOpenMusicUrl = onOpenMusicUrl,
         onOpenPager = onOpenPager,
+        exportScope = exportScope,
+        onBusyChanged = onBusyChanged,
     )
 }
 
@@ -141,6 +150,8 @@ fun SavedTapsScreen(
     viewerLocation: Pair<Double, Double>? = null,
     onOpenMusicUrl: ((String) -> Boolean)? = null,
     onOpenPager: ((items: List<File>, initialIndex: Int) -> Unit)? = null,
+    exportScope: CoroutineScope? = null,
+    onBusyChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current.applicationContext
     val resolvedPreviewLoader = remember(previewLoader) {
@@ -192,9 +203,19 @@ fun SavedTapsScreen(
         }
     }
 
-    // System back exits edit mode cleanly before allowing screen dismissal.
-    BackHandler(enabled = uiState.isEditing && activePager == null) {
-        viewModel.exitEditMode()
+    val latestOnBusyChanged by rememberUpdatedState(onBusyChanged)
+    LaunchedEffect(uiState.isDeleting) {
+        latestOnBusyChanged(uiState.isDeleting)
+    }
+    DisposableEffect(Unit) {
+        onDispose { latestOnBusyChanged(false) }
+    }
+
+    // System back exits edit mode cleanly and blocks popping the screen while batch deletion runs (F225).
+    BackHandler(enabled = (uiState.isEditing || uiState.isDeleting) && activePager == null) {
+        if (!uiState.isDeleting) {
+            viewModel.exitEditMode()
+        }
     }
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -389,6 +410,7 @@ fun SavedTapsScreen(
                     weatherRepository = weatherRepository,
                     viewerLocation = viewerLocation,
                     onOpenMusicUrl = onOpenMusicUrl,
+                    exportScope = exportScope,
                     onDismiss = { viewModel.dismissPager(shouldReload = true) },
                 )
             }

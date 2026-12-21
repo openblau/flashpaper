@@ -2,7 +2,6 @@ package com.joeblau.flashpaper.feature.groups
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -59,10 +58,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -97,6 +99,7 @@ import com.joeblau.flashpaper.core.haptics.confirm
 import com.joeblau.flashpaper.core.metadata.GroupIconCodec
 import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.FlashGroup
+import com.joeblau.flashpaper.core.model.GroupIconEncoder
 import com.joeblau.flashpaper.core.model.GroupIconMark
 import com.joeblau.flashpaper.core.model.GroupIconSpec
 import com.joeblau.flashpaper.core.model.GroupIconTint
@@ -104,17 +107,17 @@ import com.joeblau.flashpaper.core.model.GroupRepository
 import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
+import com.joeblau.flashpaper.core.model.groupIconCacheKey
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.util.UUID
-import kotlin.math.min
 
 /**
  * Pure-JVM validator mirroring `DeleteGroupAlertFactory` (`DeleteGroupViewController.swift`).
@@ -226,10 +229,25 @@ fun DeleteGroupDialog(
     )
 }
 
+sealed interface GroupEditorMode {
+    data object Create : GroupEditorMode
+    data class Edit(val groupId: String) : GroupEditorMode
+}
+
+/**
+ * State-driven terminal outcome emitted by [GroupEditorViewModel] so completion survives
+ * configuration changes instead of invoking a stale captured `NavController` lambda (F217).
+ */
+sealed interface GroupEditorOutcome {
+    data class Saved(val group: FlashGroup) : GroupEditorOutcome
+    data object Deleted : GroupEditorOutcome
+}
+
 data class GroupEditorUiState(
     val isNewGroup: Boolean = true,
     val groupId: String? = null,
     val isOwned: Boolean = true,
+    val isLoadingGroup: Boolean = false,
     val originalName: String = "",
     val nameInput: String = "",
     val originalIconSpec: GroupIconSpec? = null,
@@ -237,10 +255,12 @@ data class GroupEditorUiState(
     val selectedTint: GroupIconTint = GroupIconTint.BLUE,
     val customPhotoChanged: Boolean = false,
     val existingIconUrl: String? = null,
+    val existingIconUpdatedAtEpochMs: Long = 0L,
     val isSaving: Boolean = false,
     val isDeleting: Boolean = false,
     val errorMessage: String? = null,
     val emojiError: String? = null,
+    val outcome: GroupEditorOutcome? = null,
 ) {
     val trimmedName: String
         get() = nameInput.trim()
@@ -255,7 +275,7 @@ data class GroupEditorUiState(
         get() = iconSpec.mark is GroupIconMark.Symbol || iconSpec.mark is GroupIconMark.Emoji
 
     val canSave: Boolean
-        get() = !isSaving && !isDeleting && trimmedName.isNotEmpty() && (
+        get() = !isLoadingGroup && !isSaving && !isDeleting && outcome == null && trimmedName.isNotEmpty() && (
             isNewGroup ||
                 trimmedName != originalName ||
                 iconSpec != originalIconSpec ||
@@ -263,7 +283,7 @@ data class GroupEditorUiState(
             )
 
     val canDelete: Boolean
-        get() = !isNewGroup && isOwned && groupId != null && !isSaving && !isDeleting
+        get() = !isLoadingGroup && !isNewGroup && isOwned && groupId != null && !isSaving && !isDeleting && outcome == null
 }
 
 private data class GroupEditorSaveSnapshot(
@@ -276,28 +296,117 @@ class GroupEditorViewModel(
     private val groupRepository: GroupRepository,
     private val haptics: HapticsEngine? = null,
     private val workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    val mode: GroupEditorMode = if (existingGroup == null) {
+        GroupEditorMode.Create
+    } else {
+        GroupEditorMode.Edit(existingGroup.id)
+    },
 ) : ViewModel() {
 
-    private val initialIconSpec: GroupIconSpec = existingGroup?.iconSpec ?: GroupIconSpec()
+    private val initialGroup: FlashGroup? = when (mode) {
+        GroupEditorMode.Create -> null
+        is GroupEditorMode.Edit -> existingGroup?.takeIf { it.id == mode.groupId }
+            ?: groupRepository.groups.value.firstOrNull { it.id == mode.groupId }
+    }
+    private val initialIconSpec: GroupIconSpec = initialGroup?.iconSpec ?: GroupIconSpec()
     private val _uiState = MutableStateFlow(
         GroupEditorUiState(
-            isNewGroup = existingGroup == null,
-            groupId = existingGroup?.id,
-            isOwned = existingGroup?.isOwned ?: true,
-            originalName = existingGroup?.name.orEmpty(),
-            nameInput = existingGroup?.name.orEmpty(),
-            originalIconSpec = existingGroup?.iconSpec,
+            isNewGroup = mode is GroupEditorMode.Create,
+            groupId = (mode as? GroupEditorMode.Edit)?.groupId,
+            isOwned = when (mode) {
+                GroupEditorMode.Create -> true
+                is GroupEditorMode.Edit -> initialGroup?.isOwned ?: false
+            },
+            isLoadingGroup = mode is GroupEditorMode.Edit && initialGroup == null,
+            originalName = initialGroup?.name.orEmpty(),
+            nameInput = initialGroup?.name.orEmpty(),
+            originalIconSpec = initialGroup?.iconSpec,
             iconSpec = initialIconSpec,
             selectedTint = initialIconSpec.tint,
-            existingIconUrl = existingGroup?.iconUrl,
+            existingIconUrl = initialGroup?.iconUrl,
+            existingIconUpdatedAtEpochMs = initialGroup?.updatedAtEpochMs ?: 0L,
         ),
     )
     val uiState: StateFlow<GroupEditorUiState> = _uiState.asStateFlow()
+
+    private val _loadedGroup = MutableStateFlow(initialGroup)
+    val loadedGroup: StateFlow<FlashGroup?> = _loadedGroup.asStateFlow()
+
+    private val _shouldDismissMissingGroup = MutableStateFlow(false)
+    val shouldDismissMissingGroup: StateFlow<Boolean> = _shouldDismissMissingGroup.asStateFlow()
 
     private val _customPhotoBitmap = MutableStateFlow<Bitmap?>(null)
     val customPhotoBitmap: StateFlow<Bitmap?> = _customPhotoBitmap.asStateFlow()
 
     private var customPhotoPngBytes: ByteArray? = null
+    private var hasHydratedEditGroup: Boolean = initialGroup != null
+
+    init {
+        if (mode is GroupEditorMode.Edit) {
+            viewModelScope.launch {
+                groupRepository.groups.collect { groups ->
+                    val match = groups.firstOrNull { it.id == mode.groupId }
+                    if (match != null) {
+                        syncLoadedGroup(match)
+                    } else if (hasHydratedEditGroup && !_uiState.value.isDeleting) {
+                        _shouldDismissMissingGroup.value = true
+                    }
+                }
+            }
+            if (initialGroup == null) {
+                viewModelScope.launch {
+                    val result = runCatching { groupRepository.fetchAllGroups() }
+                    val refreshed = groupRepository.groups.value.firstOrNull { it.id == mode.groupId }
+                    if (refreshed != null) {
+                        syncLoadedGroup(refreshed)
+                    } else if (result.isSuccess && !hasHydratedEditGroup) {
+                        _uiState.update { it.copy(isLoadingGroup = false) }
+                        _shouldDismissMissingGroup.value = true
+                    } else if (!hasHydratedEditGroup) {
+                        _uiState.update {
+                            it.copy(
+                                isLoadingGroup = false,
+                                errorMessage = "Couldn’t load this group. Try again.",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun syncLoadedGroup(group: FlashGroup?) {
+        val editMode = mode as? GroupEditorMode.Edit ?: return
+        if (group == null || group.id != editMode.groupId) return
+        _loadedGroup.value = group
+        if (!hasHydratedEditGroup) {
+            hasHydratedEditGroup = true
+            val spec = group.iconSpec ?: GroupIconSpec()
+            _uiState.update { state ->
+                state.copy(
+                    isNewGroup = false,
+                    groupId = editMode.groupId,
+                    isOwned = group.isOwned,
+                    isLoadingGroup = false,
+                    originalName = group.name,
+                    nameInput = group.name,
+                    originalIconSpec = group.iconSpec,
+                    iconSpec = spec,
+                    selectedTint = spec.tint,
+                    existingIconUrl = group.iconUrl,
+                    existingIconUpdatedAtEpochMs = group.updatedAtEpochMs,
+                )
+            }
+        } else {
+            _uiState.update { state ->
+                state.copy(
+                    isOwned = group.isOwned,
+                    existingIconUrl = group.iconUrl,
+                    existingIconUpdatedAtEpochMs = group.updatedAtEpochMs,
+                )
+            }
+        }
+    }
 
     fun updateName(value: String) {
         _uiState.update { it.copy(nameInput = value) }
@@ -376,11 +485,15 @@ class GroupEditorViewModel(
         pngBytes: ByteArray,
         previewBitmap: Bitmap?,
         alreadyStripped: Boolean = false,
-    ) {
+    ): Boolean {
         val stripped = if (alreadyStripped) {
             pngBytes
         } else {
             GroupIconCodec.removePngTextChunk(pngBytes, GroupIconCodec.PNG_DESCRIPTION_KEYWORD)
+        }
+        if (stripped.isEmpty() || stripped.size > Constants.GROUP_ICON_MAX_BYTES) {
+            reportPhotoError("Group image must be no larger than 512 KB.")
+            return false
         }
         customPhotoPngBytes = stripped
         _customPhotoBitmap.value = previewBitmap
@@ -390,8 +503,14 @@ class GroupEditorViewModel(
                 iconSpec = GroupIconSpec(mark = GroupIconMark.CustomPhoto, tint = state.selectedTint),
                 customPhotoChanged = true,
                 emojiError = null,
+                errorMessage = null,
             )
         }
+        return true
+    }
+
+    fun acknowledgeOutcome() {
+        _uiState.update { it.copy(outcome = null) }
     }
 
     fun reportPhotoError(message: String) {
@@ -434,7 +553,7 @@ class GroupEditorViewModel(
         }
     }
 
-    fun save(onSaved: (FlashGroup) -> Unit) {
+    fun save() {
         val snapshot = GroupEditorSaveSnapshot(_uiState.value, customPhotoPngBytes?.copyOf())
         val state = snapshot.state
         if (!state.canSave) return
@@ -446,24 +565,37 @@ class GroupEditorViewModel(
             val pngBytes = withContext(workDispatcher) {
                 runCatching { buildPngBytesForSave(snapshot) }.getOrNull()
             }
-            val result = if (state.isNewGroup || state.groupId == null) {
-                groupRepository.createGroup(
-                    name = state.trimmedName,
-                    iconSpec = state.iconSpec,
-                    iconPngBytes = pngBytes,
-                )
-            } else {
-                groupRepository.updateGroup(
-                    groupId = state.groupId,
-                    name = state.trimmedName,
-                    iconSpec = state.iconSpec,
-                    iconPngBytes = pngBytes,
-                )
+            val result = withContext(NonCancellable) {
+                when (val editorMode = mode) {
+                    GroupEditorMode.Create -> groupRepository.createGroup(
+                        name = state.trimmedName,
+                        iconSpec = state.iconSpec,
+                        iconPngBytes = pngBytes,
+                    )
+                    is GroupEditorMode.Edit -> groupRepository.updateGroup(
+                        groupId = editorMode.groupId,
+                        name = state.trimmedName,
+                        iconSpec = state.iconSpec,
+                        iconPngBytes = pngBytes,
+                    )
+                }
             }
             result.onSuccess { savedGroup ->
                 haptics?.play(HapticCue.SUCCESS)
-                _uiState.update { it.copy(isSaving = false) }
-                onSaved(savedGroup)
+                customPhotoPngBytes = null
+                _customPhotoBitmap.value = null
+                _loadedGroup.value = savedGroup
+                _uiState.update {
+                    it.copy(
+                        isSaving = false,
+                        originalName = savedGroup.name,
+                        originalIconSpec = savedGroup.iconSpec,
+                        customPhotoChanged = false,
+                        existingIconUrl = savedGroup.iconUrl,
+                        existingIconUpdatedAtEpochMs = savedGroup.updatedAtEpochMs,
+                        outcome = GroupEditorOutcome.Saved(savedGroup),
+                    )
+                }
             }.onFailure { error ->
                 haptics?.play(HapticCue.ERROR)
                 _uiState.update {
@@ -476,7 +608,7 @@ class GroupEditorViewModel(
         }
     }
 
-    fun deleteGroup(confirmationInput: String, onDeleted: () -> Unit): Boolean {
+    fun deleteGroup(confirmationInput: String): Boolean {
         val state = _uiState.value
         val targetId = state.groupId ?: return false
         if (!state.canDelete || !DeleteGroupValidator.isConfirmationValid(confirmationInput)) {
@@ -485,11 +617,15 @@ class GroupEditorViewModel(
         haptics?.play(HapticCue.TAP)
         _uiState.update { it.copy(isDeleting = true, errorMessage = null) }
         viewModelScope.launch {
-            val result = groupRepository.deleteGroup(targetId)
+            val result = withContext(NonCancellable) { groupRepository.deleteGroup(targetId) }
             haptics?.confirm(result.isSuccess)
             result.onSuccess {
-                _uiState.update { it.copy(isDeleting = false) }
-                onDeleted()
+                _uiState.update {
+                    it.copy(
+                        isDeleting = false,
+                        outcome = GroupEditorOutcome.Deleted,
+                    )
+                }
             }.onFailure { error ->
                 _uiState.update {
                     it.copy(
@@ -506,6 +642,11 @@ class GroupEditorViewModel(
         private val existingGroup: FlashGroup?,
         private val groupRepository: GroupRepository,
         private val haptics: HapticsEngine? = null,
+        private val mode: GroupEditorMode = if (existingGroup == null) {
+            GroupEditorMode.Create
+        } else {
+            GroupEditorMode.Edit(existingGroup.id)
+        },
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -513,6 +654,7 @@ class GroupEditorViewModel(
                 existingGroup = existingGroup,
                 groupRepository = groupRepository,
                 haptics = haptics,
+                mode = mode,
             ) as T
     }
 }
@@ -545,31 +687,85 @@ fun GroupEditorScreen(
     onDeleted: () -> Unit = onDismiss,
     modifier: Modifier = Modifier,
     peerNotifications: PeerNotifications? = null,
+    mode: GroupEditorMode = if (existingGroup == null) {
+        GroupEditorMode.Create
+    } else {
+        GroupEditorMode.Edit(existingGroup.id)
+    },
+    onBusyChanged: (Boolean) -> Unit = {},
 ) {
-    val newGroupInstanceKey = rememberSaveable(existingGroup?.id) { UUID.randomUUID().toString() }
-    val viewModelKey = existingGroup?.id ?: "new_group_editor_$newGroupInstanceKey"
+    // Scope every presentation (both Create and Edit) with its own saved UUID so reopening
+    // Edit Group inside a retained ViewModelStoreOwner starts fresh while config changes keep
+    // the same surviving ViewModel (F217, F260).
+    val modeScopeKey = when (mode) {
+        is GroupEditorMode.Edit -> "edit_group_editor_${mode.groupId}"
+        GroupEditorMode.Create -> "new_group_editor"
+    }
+    val instanceKey = rememberSaveable(modeScopeKey) { UUID.randomUUID().toString() }
+    val viewModelKey = "${modeScopeKey}_$instanceKey"
     val viewModel: GroupEditorViewModel = viewModel(
         key = viewModelKey,
-        factory = remember(existingGroup?.id, groupRepository, haptics) {
+        factory = remember(mode, groupRepository, haptics) {
             GroupEditorViewModel.Factory(
                 existingGroup = existingGroup,
                 groupRepository = groupRepository,
                 haptics = haptics,
+                mode = mode,
             )
         },
     )
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val loadedGroup by viewModel.loadedGroup.collectAsStateWithLifecycle()
+    val shouldDismissMissing by viewModel.shouldDismissMissingGroup.collectAsStateWithLifecycle()
     val customPhotoBitmap by viewModel.customPhotoBitmap.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val latestOnSaved by rememberUpdatedState(onSaved)
+    val latestOnDeleted by rememberUpdatedState(onDeleted)
+    val latestOnBusyChanged by rememberUpdatedState(onBusyChanged)
 
-    var creatingLink by remember(existingGroup?.id) { mutableStateOf(false) }
+    LaunchedEffect(existingGroup) {
+        viewModel.syncLoadedGroup(existingGroup)
+    }
+    LaunchedEffect(shouldDismissMissing) {
+        if (shouldDismissMissing) {
+            latestOnDismiss()
+        }
+    }
+
+    val resolvedGroup = existingGroup ?: loadedGroup
+    var creatingLink by remember(mode) { mutableStateOf(false) }
+    val isBusy = state.isSaving || state.isDeleting || creatingLink
     val canSave = state.canSave && !creatingLink
     var showEmojiDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = state.isSaving || state.isDeleting) { }
+    LaunchedEffect(isBusy) {
+        latestOnBusyChanged(isBusy)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            latestOnBusyChanged(false)
+        }
+    }
+    LaunchedEffect(state.outcome) {
+        when (val outcome = state.outcome) {
+            is GroupEditorOutcome.Saved -> {
+                viewModel.acknowledgeOutcome()
+                latestOnSaved(outcome.group)
+            }
+            GroupEditorOutcome.Deleted -> {
+                showDeleteDialog = false
+                viewModel.acknowledgeOutcome()
+                latestOnDeleted()
+            }
+            null -> Unit
+        }
+    }
+
+    BackHandler(enabled = isBusy) { }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -577,9 +773,7 @@ fun GroupEditorScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             val loaded = withContext(Dispatchers.IO) {
-                loadScaledGroupPhotoPng(context, uri, GroupIconCodec.DEFAULT_ICON_SIZE_PX)?.let { (rawPng, bmp) ->
-                    GroupIconCodec.removePngTextChunk(rawPng, GroupIconCodec.PNG_DESCRIPTION_KEYWORD) to bmp
-                }
+                loadScaledGroupPhotoPng(context, uri, GroupIconCodec.DEFAULT_ICON_SIZE_PX)
             }
             if (loaded != null) {
                 viewModel.applyCustomPhoto(
@@ -588,7 +782,7 @@ fun GroupEditorScreen(
                     alreadyStripped = true,
                 )
             } else {
-                viewModel.reportPhotoError("Unable to open this photo.")
+                viewModel.reportPhotoError("Unable to open this photo or fit it within 512 KB.")
             }
         }
     }
@@ -611,7 +805,7 @@ fun GroupEditorScreen(
                 },
                 navigationIcon = {
                     TextButton(
-                        enabled = !state.isSaving && !state.isDeleting,
+                        enabled = !state.isSaving && !state.isDeleting && !creatingLink,
                         onClick = {
                             keyboardController?.hide()
                             haptics?.play(HapticCue.CANCEL)
@@ -638,7 +832,7 @@ fun GroupEditorScreen(
                             enabled = canSave,
                             onClick = {
                                 keyboardController?.hide()
-                                viewModel.save(onSaved)
+                                viewModel.save()
                             },
                         ) {
                             Text(
@@ -659,6 +853,17 @@ fun GroupEditorScreen(
             )
         },
     ) { innerPadding ->
+        if (state.isLoadingGroup) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(color = FlashpaperColors.SelectionBlue)
+            }
+            return@Scaffold
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -682,9 +887,15 @@ fun GroupEditorScreen(
                 ) { (spec, bitmap) ->
                     GroupIconTile(
                         iconSpec = spec,
-                        members = existingGroup?.members.orEmpty(),
+                        members = resolvedGroup?.members.orEmpty(),
                         currentUserUid = currentUserUid,
                         customPhotoUrl = state.existingIconUrl,
+                        customPhotoCacheKey = resolvedGroup?.let(::groupIconCacheKey)
+                            ?: groupIconCacheKey(
+                                groupId = state.groupId,
+                                updatedAtEpochMs = state.existingIconUpdatedAtEpochMs,
+                                iconUrl = state.existingIconUrl,
+                            ),
                         customPhotoBitmap = bitmap,
                         isThumbnail = false,
                         shape = RectangleShape,
@@ -768,9 +979,9 @@ fun GroupEditorScreen(
 
             Spacer(Modifier.height(14.dp))
 
-            if (existingGroup != null && existingGroup.isOwned && existingGroup.ownerUid == currentUserUid && peerNotifications != null) {
+            if (resolvedGroup != null && resolvedGroup.isOwned && resolvedGroup.ownerUid == currentUserUid && peerNotifications != null) {
                 GroupInviteLink(
-                    group = existingGroup,
+                    group = resolvedGroup,
                     createInviteLink = peerNotifications::createPhoneLink,
                     canonicalPhoneLink = peerNotifications::canonicalPhoneLink,
                     haptics = haptics,
@@ -1008,10 +1219,7 @@ fun GroupEditorScreen(
             haptics = haptics,
             onDismiss = { showDeleteDialog = false },
             onConfirmDelete = { confirmation ->
-                val accepted = viewModel.deleteGroup(confirmation) {
-                    showDeleteDialog = false
-                    onDeleted()
-                }
+                val accepted = viewModel.deleteGroup(confirmation)
                 if (accepted) {
                     showDeleteDialog = false
                 }
@@ -1191,46 +1399,24 @@ private fun EmojiPickerDialog(
 }
 
 /**
- * Decodes a picked photo [Uri], center-crops to a square, scales to [targetSizePx]x[targetSizePx],
- * and compresses to PNG bytes (mirroring Apple's `image.scale(to: 512)`).
+ * Decodes a picked photo [Uri] with EXIF orientation normalization, center-crops to a square,
+ * strips any embedded `"Description"` icon tag, and encodes within [Constants.GROUP_ICON_MAX_BYTES]
+ * (512 KB) via [GroupIconEncoder] (F120).
  */
 private fun loadScaledGroupPhotoPng(
     context: Context,
     uri: Uri,
     targetSizePx: Int,
 ): Pair<ByteArray, Bitmap>? = runCatching {
-    val resolver = context.contentResolver
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    resolver.openInputStream(uri)?.use { stream ->
-        BitmapFactory.decodeStream(stream, null, bounds)
+    GroupIconEncoder.decodeAndEncode(
+        contentResolver = context.contentResolver,
+        uri = uri,
+        targetSizePx = targetSizePx,
+        maxBytes = Constants.GROUP_ICON_MAX_BYTES,
+        postProcessPng = { rawPng ->
+            GroupIconCodec.removePngTextChunk(rawPng, GroupIconCodec.PNG_DESCRIPTION_KEYWORD)
+        },
+    )?.let { encoded ->
+        encoded.bytes to encoded.previewBitmap
     }
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-
-    var sampleSize = 1
-    while (bounds.outWidth / (sampleSize * 2) >= targetSizePx &&
-        bounds.outHeight / (sampleSize * 2) >= targetSizePx
-    ) {
-        sampleSize *= 2
-    }
-
-    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-    val decoded = resolver.openInputStream(uri)?.use { stream ->
-        BitmapFactory.decodeStream(stream, null, decodeOpts)
-    } ?: return@runCatching null
-
-    val squareSide = min(decoded.width, decoded.height)
-    val startX = (decoded.width - squareSide) / 2
-    val startY = (decoded.height - squareSide) / 2
-    val cropped = Bitmap.createBitmap(decoded, startX, startY, squareSide, squareSide)
-    if (cropped !== decoded) decoded.recycle()
-
-    val scaled = Bitmap.createScaledBitmap(cropped, targetSizePx, targetSizePx, true)
-    if (scaled !== cropped) cropped.recycle()
-
-    val output = ByteArrayOutputStream()
-    if (!scaled.compress(Bitmap.CompressFormat.PNG, 100, output)) {
-        scaled.recycle()
-        return@runCatching null
-    }
-    output.toByteArray() to scaled
 }.getOrNull()

@@ -356,6 +356,203 @@ struct MovieRecordingTests {
         await cancelled.value
         #expect(receiver.events == ["append", "appended", "finish", "cancelWriting"])
     }
+
+    @Test("Full CapturePreroll video burst drains synchronously into MovieRecording without dropping frames (F199)")
+    func fullPrerollVideoBurstDrainsWithoutOverflow() async throws {
+        #expect(MovieRecording.videoTrackCapacity > CapturePreroll.maxVideoFrames)
+        let preroll = CapturePreroll(pressedAt: .zero)
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 180, 320, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                         cameraPixelAttributes, &storage) == kCVReturnSuccess)
+        let pixels = try #require(storage)
+        CVPixelBufferLockBaseAddress(pixels, [])
+        for plane in 0 ..< 2 {
+            let count = CVPixelBufferGetBytesPerRowOfPlane(pixels, plane) * CVPixelBufferGetHeightOfPlane(pixels, plane)
+            memset(CVPixelBufferGetBaseAddressOfPlane(pixels, plane), plane == 0 ? 96 : 128, count)
+        }
+        CVPixelBufferUnlockBaseAddress(pixels, [])
+        let desc = try CMVideoFormatDescription(imageBuffer: pixels)
+
+        // Buffer all 60 video frames within the 1.25s preroll window (60fps -> 1.0s).
+        for index in 0 ..< CapturePreroll.maxVideoFrames {
+            let timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(value: Int64(index), timescale: 60),
+                decodeTimeStamp: .invalid
+            )
+            let frame = try CMSampleBuffer(
+                imageBuffer: pixels,
+                dataReady: true,
+                formatDescription: desc,
+                sampleTiming: timing,
+                makeDataReadyHandler: { _ in noErr }
+            )
+            preroll.capture(frame, isVideo: true, rotation: 0)
+        }
+        #expect(preroll.bufferedCounts.video == CapturePreroll.maxVideoFrames)
+
+        let url = URL.temporaryDirectory.appendingPathComponent("preroll-burst-\(UUID().uuidString).mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let recorder = try MovieRecording(
+            url: url,
+            videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 180, AVVideoHeightKey: 320],
+            audioSettings: nil,
+            metadata: []
+        )
+        // Synchronous drain of all 60 frames must not overflow MovieTrack's AsyncStream buffer.
+        try preroll.drain(into: recorder)
+        let result = await withCheckedContinuation { continuation in
+            recorder.finish { continuation.resume(returning: $0) }
+        }
+        let outputURL = try result.get()
+        let asset = AVURLAsset(url: outputURL)
+        #expect(try await asset.load(.isPlayable))
+        let duration = try await asset.load(.duration)
+        #expect(duration.seconds > 0.8)
+    }
+
+    @Test("VideoWatermarkCompositor.addWatermark exports [aligned.start, aligned.end] when audio starts late (F105)")
+    func watermarkedVideoExportsNonZeroAlignedStartRange() async throws {
+        let inputURL = URL.temporaryDirectory.appendingPathComponent("delayed-audio-\(UUID().uuidString).mov")
+        defer { try? FileManager.default.removeItem(at: inputURL) }
+
+        let recorder = try MovieRecording(
+            url: inputURL,
+            videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 180, AVVideoHeightKey: 320],
+            audioSettings: deviceAudioSettings,
+            metadata: []
+        )
+        recorder.begin(at: .zero)
+
+        // Video covers [0.0s, 0.53s] (16 frames at 30fps): first 9 frames dark (Y=32), remaining bright (Y=220).
+        // Audio starts late at 0.30s (so aligned ≈ [0.28s, 0.53s], aligned.start > aligned.duration!).
+        let pcm = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: true))
+        let tone = testTone(frequency: 440, count: 1600)
+        for index in 0 ..< 16 {
+            var storage: CVPixelBuffer?
+            try #require(CVPixelBufferCreate(nil, 180, 320, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                             cameraPixelAttributes, &storage) == kCVReturnSuccess)
+            let pixels = try #require(storage)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            let yBytes = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) * CVPixelBufferGetHeightOfPlane(pixels, 0)
+            let uvBytes = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1) * CVPixelBufferGetHeightOfPlane(pixels, 1)
+            memset(CVPixelBufferGetBaseAddressOfPlane(pixels, 0), index < 9 ? 32 : 220, yBytes)
+            memset(CVPixelBufferGetBaseAddressOfPlane(pixels, 1), 128, uvBytes)
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            let pts = CMTime(value: Int64(index), timescale: 30)
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: pts, decodeTimeStamp: .invalid)
+            let frame = try CMSampleBuffer(
+                imageBuffer: pixels, dataReady: true,
+                formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                sampleTiming: timing, makeDataReadyHandler: { _ in noErr }
+            )
+            try recorder.append(frame, isVideo: true)
+            if index >= 9 {
+                let audioSample = try makeAudioSampleBuffer(samples: tone, format: pcm, timestamp: pts)
+                try recorder.append(audioSample, isVideo: false)
+            }
+        }
+        let recordedResult = await withCheckedContinuation { continuation in
+            recorder.finishMovie { continuation.resume(returning: $0) }
+        }
+        let recorded = try recordedResult.get()
+        let inputAsset = AVURLAsset(url: recorded.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let aligned = try await MovieTimelineAlignment.alignedTimeRange(for: inputAsset)
+        try #require(aligned.isValid && aligned.start.seconds >= 0.25 && aligned.start > aligned.duration)
+
+        let transparentFormat = UIGraphicsImageRendererFormat()
+        transparentFormat.scale = 1.0
+        transparentFormat.opaque = false
+        let watermark = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 320), format: transparentFormat).image { _ in }
+        let exportedURL = try await VideoWatermarkCompositor.addWatermark(
+            to: inputAsset,
+            image: watermark,
+            metadata: []
+        )
+        defer { try? FileManager.default.removeItem(at: exportedURL) }
+
+        let exportedAsset = AVURLAsset(url: exportedURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        try await OutgoingMovie.requireAudio(exportedAsset)
+        let exportedTracks = try await exportedAsset.loadTracks(withMediaType: .video)
+        let exportedVideo = try #require(exportedTracks.first)
+        let exportedDuration = try await exportedVideo.load(.timeRange).duration.seconds
+        #expect(abs(exportedDuration - aligned.duration.seconds) < 0.08)
+
+        // First frame of exported movie must come from the aligned bright post-0.27s region, not the dark prefix.
+        let generator = AVAssetImageGenerator(asset: exportedAsset)
+        generator.appliesPreferredTrackTransform = true
+        let firstFrame = try await generator.image(at: .zero).image
+        let ctx = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                         space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+        ctx.draw(firstFrame, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let luma = try #require(ctx.data?.assumingMemoryBound(to: UInt8.self))[0]
+        #expect(luma > 160)
+    }
+
+    @Test("CameraOrientationPolicy normalizes iOS 26 preview angles and validates sensor portrait geometry (F103)")
+    func portraitAngleFromPreviewAcrossOrientationsAndSensors() {
+        // Standard landscape-mounted back camera (native portrait = 90°):
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 90, interfaceOrientation: .portrait, position: .back) == 90)
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 270, interfaceOrientation: .portraitUpsideDown, position: .back) == 90)
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 0, interfaceOrientation: .landscapeRight, position: .back) == 90)
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 180, interfaceOrientation: .landscapeLeft, position: .back) == 90)
+
+        // Standard landscape-mounted front camera (native portrait = 90°):
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 90, interfaceOrientation: .portrait, position: .front) == 90)
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 270, interfaceOrientation: .portraitUpsideDown, position: .front) == 90)
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 180, interfaceOrientation: .landscapeRight, position: .front) == 90)
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 0, interfaceOrientation: .landscapeLeft, position: .front) == 90)
+
+        // Landscape-mounted iPad front camera (native portrait = 270°, upright at landscapeRight = 0°):
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 270, interfaceOrientation: .portrait, position: .front) == 270)
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 90, interfaceOrientation: .portraitUpsideDown, position: .front) == 270)
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 0, interfaceOrientation: .landscapeRight, position: .front) == 270)
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 180, interfaceOrientation: .landscapeLeft, position: .front) == 270)
+
+        // Sensor-dimension guard rejects corrupted landscape angles on landscape sensors and preserves valid portrait angles:
+        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 0, sensorWidth: 1920, sensorHeight: 1080) == 90)
+        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 180, sensorWidth: 1920, sensorHeight: 1080) == 90)
+        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 270, sensorWidth: 1920, sensorHeight: 1080) == 270)
+        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 90, sensorWidth: 1080, sensorHeight: 1920) == 0)
+        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 0, sensorWidth: 1080, sensorHeight: 1920) == 0)
+        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 180, sensorWidth: 1920, sensorHeight: 1920) == 180)
+    }
+
+    @Test("CameraSessionController clamps maxPhotoDimensions across lens changes and guards inactive capturePhoto (F104)")
+    @MainActor
+    func clampedPhotoDimensionsAndInactiveCaptureGuard() {
+        let highRes = CMVideoDimensions(width: 4032, height: 3024)
+        let frontMax = CMVideoDimensions(width: 3088, height: 2316)
+        let hd = CMVideoDimensions(width: 1920, height: 1080)
+
+        // Switching from high-res back to lower-res front clamps within formatSupported.
+        let clampedFront = CameraSessionController.clampedPhotoDimensions(
+            outputMax: highRes,
+            formatSupported: [hd, frontMax]
+        )
+        #expect(clampedFront.width == frontMax.width && clampedFront.height == frontMax.height)
+
+        // When outputMax is lower than largest supported format, clamps <= outputMax.
+        let clampedOutput = CameraSessionController.clampedPhotoDimensions(
+            outputMax: hd,
+            formatSupported: [hd, highRes]
+        )
+        #expect(clampedOutput.width == hd.width && clampedOutput.height == hd.height)
+
+        // Unbootstrapped controller rejects capturePhoto synchronously without calling onAccepted.
+        let controller = CameraSessionController()
+        final class DummyDelegate: NSObject, AVCapturePhotoCaptureDelegate {}
+        let delegate = DummyDelegate()
+        let acceptedCalled = Mutex<Bool>(false)
+        let submitted = controller.capturePhoto(
+            delegate: delegate,
+            onAccepted: { _ in acceptedCalled.withLock { $0 = true } },
+            onUnavailable: {}
+        )
+        #expect(!submitted)
+        #expect(!acceptedCalled.withLock { $0 })
+    }
 }
 
 private nonisolated final class FakeZoomDevice: ZoomableCaptureDevice, @unchecked Sendable {

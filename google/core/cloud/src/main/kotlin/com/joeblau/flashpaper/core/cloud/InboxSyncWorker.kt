@@ -114,12 +114,26 @@ class InboxSyncWorker(
         }
     }
 
-    // Follow-ups are in-memory requests started by the push delegate. Running this worker keeps the
-    // process alive until they finish instead of letting the FCM callback's budget cancel them.
+    // Follow-ups are persisted in PeerPush's durable outbox and also tracked in memory while in flight.
+    // Running this worker restores persisted state, awaits in-flight follow-ups, and drains any
+    // remaining outbox items across process death or transient network outages (F119).
     private suspend fun awaitFollowUps(delegate: CloudPushSyncDelegate): Result {
-        val finished = runCatching { delegate.awaitPeerPushFollowUps(PEER_FOLLOW_UP_WORKER_TIMEOUT_MS) }
+        val ready = runCatching {
+            delegate.awaitPeerPushReady()
+            true
+        }.getOrDefault(false)
+        if (!ready) {
+            return if (runAttemptCount >= MAX_PEER_PUSH_RETRIES) Result.success() else Result.retry()
+        }
+        val inFlightFinished = runCatching { delegate.awaitPeerPushFollowUps(PEER_FOLLOW_UP_WORKER_TIMEOUT_MS) }
             .getOrDefault(false)
-        return if (finished || runAttemptCount >= MAX_PEER_PUSH_RETRIES) Result.success() else Result.retry()
+        val outboxDrained = runCatching { delegate.drainPendingPeerFollowUps() }
+            .getOrDefault(false)
+        return if ((inFlightFinished && outboxDrained) || runAttemptCount >= MAX_PEER_PUSH_RETRIES) {
+            Result.success()
+        } else {
+            Result.retry()
+        }
     }
 
     companion object {
@@ -142,8 +156,8 @@ class InboxSyncWorker(
         private const val PEER_FOLLOW_UP_WORKER_TIMEOUT_MS: Long = 60_000L
 
         private const val MAX_INBOX_SYNC_RETRIES: Int = 3
-        private const val MAX_PEER_MEDIA_RETRIES: Int = 1
-        private const val PEER_MEDIA_WORKER_TIMEOUT_MS: Long = 20_000L
+        internal const val MAX_PEER_MEDIA_RETRIES: Int = 6
+        internal const val PEER_MEDIA_WORKER_TIMEOUT_MS: Long = 120_000L
 
         fun enqueueInboxSync(
             context: Context,
@@ -199,7 +213,7 @@ class InboxSyncWorker(
                         .build(),
                 )
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
 
             val workName = UNIQUE_PEER_MEDIA_WORK_PREFIX + (peerId?.take(24) ?: "all")
@@ -232,6 +246,11 @@ class InboxSyncWorker(
         fun enqueuePeerFollowUps(context: Context) {
             val request = OneTimeWorkRequestBuilder<InboxSyncWorker>()
                 .setInputData(Data.Builder().putString(KEY_MODE, MODE_PEER_FOLLOW_UPS).build())
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build(),
+                )
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
                 .build()

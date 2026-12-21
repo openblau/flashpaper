@@ -924,7 +924,8 @@ class PlaybackPhysicsAndFooterTest {
 
         assertNull(vm.uiState.value.activeCard)
         assertTrue(vm.uiState.value.shouldExitSession)
-        assertEquals(listOf("t1"), repo.consumedIds)
+        // F044: t1 never completed hydration / was never displayed, so pressing Back must NOT consume it.
+        assertTrue(repo.consumedIds.isEmpty())
     }
 
     @Test
@@ -1141,9 +1142,11 @@ class PlaybackPhysicsAndFooterTest {
             senderUid = null,
             metadata = PlaybackMetadata(senderName = "Alex"),
         )
+        val trustedAvatarA = "https://lh3.googleusercontent.com/a/alex"
+        val trustedAvatarB = "https://lh3.googleusercontent.com/a/alex-2"
         val duplicateNames = listOf(
-            FlashUser("a", "Alex", avatarUrl = "https://img.test/a"),
-            FlashUser("b", "alex", avatarUrl = "https://img.test/b"),
+            FlashUser("a", "Alex", avatarUrl = trustedAvatarA),
+            FlashUser("b", "alex", avatarUrl = trustedAvatarB),
         )
         val ambiguous = PlaybackViewModel.hydrateInboxTap(
             tap = tap,
@@ -1155,7 +1158,7 @@ class PlaybackPhysicsAndFooterTest {
         val friend = FlashUser(
             "a",
             "Alex",
-            avatarUrl = "https://img.test/a",
+            avatarUrl = trustedAvatarA,
             localAvatarPath = "/avatars/a.jpg",
         )
         val remote = PlaybackViewModel.hydrateInboxTap(
@@ -1163,13 +1166,21 @@ class PlaybackPhysicsAndFooterTest {
             friends = listOf(friend),
             localAvatarExists = { false },
         ) { _, _ -> null }
-        assertEquals("https://img.test/a", remote.senderAvatarUrl)
+        assertEquals(trustedAvatarA, remote.senderAvatarUrl)
         val local = PlaybackViewModel.hydrateInboxTap(
             tap = tap,
             friends = listOf(friend),
             localAvatarExists = { it == "/avatars/a.jpg" },
         ) { _, _ -> null }
         assertEquals("/avatars/a.jpg", local.senderAvatarUrl)
+
+        val untrustedFriend = friend.copy(avatarUrl = "https://attacker.example/tracker.png", localAvatarPath = null)
+        val sanitized = PlaybackViewModel.hydrateInboxTap(
+            tap = tap,
+            friends = listOf(untrustedFriend),
+            localAvatarExists = { false },
+        ) { _, _ -> null }
+        assertNull(sanitized.senderAvatarUrl)
     }
 
     @Test

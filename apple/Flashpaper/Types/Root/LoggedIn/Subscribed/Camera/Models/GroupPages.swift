@@ -94,6 +94,8 @@ final class GroupPages {
 
     static func reordered(from initial: NSDiffableDataSourceSnapshot<Int, GroupValue>,
                           to final: NSDiffableDataSourceSnapshot<Int, GroupValue>) -> [CKRecord]? {
+        guard initial.sectionIdentifiers.allSatisfy({ $0 >= 0 }),
+              final.sectionIdentifiers.allSatisfy({ $0 >= 0 }) else { return nil }
         let initialValues = initial.itemIdentifiers
         let finalValues = final.itemIdentifiers
         let initialIDs = initialValues.map(\.recordID)
@@ -105,15 +107,17 @@ final class GroupPages {
               Set(finalIDs.compactMap { $0 }).count == finalIDs.count,
               Set(initialIDs.compactMap { $0 }) == Set(finalIDs.compactMap { $0 }) else { return nil }
 
+        guard !finalValues.isEmpty else { return [] }
+
         // UIKit leaves the source page short and the destination overfull.
         // Pin the dragged tile to the requested page before packing the others.
         var values = finalValues
-        for section in final.sectionIdentifiers {
+        for section in final.sectionIdentifiers where section >= 0 {
             let items = final.itemIdentifiers(inSection: section)
             guard items.count > initial.numberOfItems(inSection: section),
                   let row = items.firstIndex(where: { initial.sectionIdentifier(containingItem: $0) != section }),
                   let index = values.firstIndex(of: items[row]) else { continue }
-            let destination = min(section * capacity + min(row, capacity - 1), values.count - 1)
+            let destination = max(0, min(section * capacity + min(row, capacity - 1), values.count - 1))
             let moved = values.remove(at: index)
             values.insert(moved, at: destination)
             break

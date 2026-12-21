@@ -142,7 +142,10 @@ function member(uid, owner = false, displayName = uid) {
 
 async function createGroup(groupId, extra = {}, expected = 200) {
   await commit(users.owner.token, [write(`groups/${groupId}`, {
+    id: groupId,
+    creator: users.owner.uid,
     ownerUid: users.owner.uid,
+    createdAtEpochMs: 1,
     name: "Synthetic Group",
     memberUids: [users.owner.uid],
     members: [member(users.owner.uid, true, "Owner")],
@@ -150,8 +153,20 @@ async function createGroup(groupId, extra = {}, expected = 200) {
     publicPermission: "readWrite",
     isReadOnly: false,
     hasActiveInvite: false,
+    inviteEpoch: 0,
     ...extra,
   })], expected);
+}
+
+function deleteGroupWrites(groupId, ownerUid = users.owner.uid) {
+  return [
+    write(`deletedGroups/${groupId}`, { groupId, ownerUid }),
+    remove(`groups/${groupId}`),
+  ];
+}
+
+function revokeInviteWrite(token, updatedAtEpochMs = 2) {
+  return write(`invites/${token}`, { revoked: true, updatedAtEpochMs });
 }
 
 async function createInvite(token, groupId, extra = {}, expected = 200) {
@@ -231,16 +246,19 @@ describe("Firestore group and invitation rules", () => {
     await commit(users.owner.token, [
       { delete: documentName(`groups/${groupId}/members/${users.alice.uid}/inviteProof/current`) },
       { delete: documentName(`groups/${groupId}/members/${users.alice.uid}`) },
-      { delete: documentName(`invites/${inviteToken}`) },
+      revokeInviteWrite(inviteToken, 2),
       write(`groups/${groupId}`, {
         memberUids: [users.owner.uid],
         members: [member(users.owner.uid, true, "Owner")],
         userCount: 1,
         rosterChangeUid: users.alice.uid,
         hasActiveInvite: false,
+        inviteEpoch: 1,
       }),
     ]);
     await get(users.owner.token, `groups/${groupId}/members/${users.alice.uid}`, 404);
+    // Invite deletion is permanently forbidden; tombstoned token cannot be deleted or recreated.
+    await commit(users.owner.token, [remove(`invites/${inviteToken}`)], 403);
   });
 
   it("rejects roster edits or invite credentials belonging to anyone but the changing member", async () => {
@@ -278,7 +296,7 @@ describe("Firestore group and invitation rules", () => {
     const inviteToken = id("invite-token");
     await createGroup(groupId, { hasActiveInvite: true });
     await createInvite(inviteToken, groupId);
-    await commit(users.owner.token, [{ delete: documentName(`groups/${groupId}`) }]);
+    await commit(users.owner.token, deleteGroupWrites(groupId));
     await join({
       groupId,
       inviteToken,
@@ -287,6 +305,8 @@ describe("Firestore group and invitation rules", () => {
       members: [member(users.owner.uid, true, "Owner")],
       expected: 403,
     });
+    // Tombstoned deleted groupId cannot be recreated by anyone.
+    await createGroup(groupId, {}, 403);
   });
 
   it("uses server issue time and rejects expiry rewrites, reactivation and inconsistent expiry fields", async () => {
@@ -469,7 +489,7 @@ describe("Firestore group and invitation rules", () => {
       write(`groups/${groupId}`, { name: "Synthetic Group", hasActiveInvite: true, updatedAtEpochMs: 2 }),
       write(`invites/${token}`, { ...invite(token), ...extra }),
       serverTimestamp(`invites/${token}`, "createdAt"),
-      { delete: documentName(`invites/${oldToken}`) },
+      revokeInviteWrite(oldToken, 2),
     ];
 
     // The pre-fix client added expiresAtEpochMs next to createdAt, so the whole rotation was denied.
@@ -477,7 +497,6 @@ describe("Firestore group and invitation rules", () => {
     await get(users.alice.token, `invites/${oldToken}`);
 
     await commit(users.owner.token, rotation(newToken));
-    await get(users.alice.token, `invites/${oldToken}`, 404);
     await join({
       groupId,
       inviteToken: oldToken,
@@ -520,8 +539,9 @@ describe("Firestore group and invitation rules", () => {
       { delete: documentName(`groups/${groupId}/members/${users.alice.uid}`) },
     ], 403);
 
-    await commit(users.owner.token, [{ delete: documentName(`invites/${inviteToken}`) }]);
-    await commit(users.owner.token, [{ delete: documentName(`groups/${groupId}`) }]);
+    await commit(users.owner.token, [revokeInviteWrite(inviteToken, 2)]);
+    await commit(users.owner.token, [remove(`groups/${groupId}`)], 403);
+    await commit(users.owner.token, deleteGroupWrites(groupId));
   });
 
   it("enforces the same 120-character profile and group name ceiling", async () => {
@@ -581,10 +601,9 @@ describe("Firestore group and invitation rules", () => {
       remove(`groups/${groupId}/members/${users.alice.uid}`),
     ], 403);
     // A stale invite token would fail the batch, so the client includes only a live invite it owns.
-    await commit(users.owner.token, [remove(`invites/${id("stale-invite")}`), remove(`groups/${groupId}`)], 403);
-    // GroupFirestoreWrites.ownedGroupDeletion: the invite and the group; onGroupDeleted cascades the rest.
-    await commit(users.owner.token, [remove(`invites/${inviteToken}`), remove(`groups/${groupId}`)]);
-    await get(users.owner.token, `invites/${inviteToken}`, 404);
+    await commit(users.owner.token, [revokeInviteWrite(id("stale-invite"), 7), ...deleteGroupWrites(groupId)], 403);
+    // GroupFirestoreWrites.ownedGroupDeletion: tombstone invite, write deletedGroups tombstone, and delete group.
+    await commit(users.owner.token, [revokeInviteWrite(inviteToken, 7), ...deleteGroupWrites(groupId)]);
   });
 
   it("lets the owner find and delete a group after removing its last joined member", async () => {
@@ -594,23 +613,24 @@ describe("Firestore group and invitation rules", () => {
     await createGroup(groupId, { hasActiveInvite: true });
     await createInvite(inviteToken, groupId);
     await join({ groupId, inviteToken, user: users.alice, memberUids: [users.owner.uid], members: [owner] });
-    // removeSharedMembership: the member, its proof, the invite and the roster in one write.
+    // removeSharedMembership: the member, its proof, the tombstoned invite, inviteEpoch bump and the roster in one write.
     await commit(users.owner.token, [
       remove(`groups/${groupId}/members/${users.alice.uid}/inviteProof/current`),
       remove(`groups/${groupId}/members/${users.alice.uid}`),
-      remove(`invites/${inviteToken}`),
+      revokeInviteWrite(inviteToken, 2),
       write(`groups/${groupId}`, {
         memberUids: [users.owner.uid],
         members: [owner],
         userCount: 1,
         rosterChangeUid: users.alice.uid,
         hasActiveInvite: false,
+        inviteEpoch: 1,
       }),
     ]);
     // The local copy now has no share link and no joined member, but groups/{id} is still on the server.
     // deleteGroup must look it up and delete it so onGroupDeleted removes the member's earlier content.
     await get(users.owner.token, `groups/${groupId}`);
-    await commit(users.owner.token, [remove(`groups/${groupId}`)]);
+    await commit(users.owner.token, deleteGroupWrites(groupId));
     // A missing group reads as denied, not as not-found, so a never-published group's lookup fails
     // with PERMISSION_DENIED and deleteGroup treats that as nothing on the server to clean up.
     await get(users.owner.token, `groups/${groupId}`, 403);
@@ -731,5 +751,118 @@ describe("Firestore group and invitation rules", () => {
     await commit(users.bob.token, [remove(devicePath)], 403);
     await commit(users.alice.token, [remove(devicePath)]);
     await commit(users.alice.token, [remove(canonicalPath)]);
+  });
+
+  it("blocks reserved groupId public, creator spoofing on publicKeys, post-leave phantom member joins, read-only write bypasses, mismatched message fields, and allows recipientRecordName publicMessages queries", async () => {
+    // F023: reserved groupId "public" cannot be created.
+    await createGroup("public", {}, 403);
+
+    // F001 + F038: publicKeys rejects mismatched creator/creatorUid, missing ownerUid, and mistyped optional fields.
+    const spoofPath = `publicKeys/flashpaper-public-key-${users.mallory.uid}`;
+    const validKey = {
+      ownerUid: users.mallory.uid,
+      creator: users.mallory.uid,
+      encryption: new Uint8Array(32).fill(3),
+      signing: new Uint8Array(32).fill(4),
+      videoEnvelopeVersion: 2,
+    };
+    await commit(users.mallory.token, [write(spoofPath, { ...validKey, creatorUid: users.mallory.uid, creator: users.alice.uid })], 403);
+    await commit(users.mallory.token, [write(spoofPath, { ...validKey, previousSigning: "not-bytes" })], 403);
+
+    // F013 + F025 + F034 + F098 + F118 + F188: group invite epoch, phantom member creation, read-only enforcement, and publicMessages queries.
+    const groupId = id("hardened-group");
+    const inviteToken = id("hardened-invite");
+    const owner = member(users.owner.uid, true, "Owner");
+    await createGroup(groupId, { hasActiveInvite: true });
+    await createInvite(inviteToken, groupId);
+    await join({ groupId, inviteToken, user: users.alice, memberUids: [users.owner.uid], members: [owner] });
+
+    // F034 + F098: arbitrary storage path or conflicting recipientUid/recipientRecordName rejected.
+    await commit(users.owner.token, [write(`groups/${groupId}/messages/${id("bad-path")}`, {
+      creatorUid: users.owner.uid,
+      groupId,
+      recipientUid: users.alice.uid,
+      senderSigningKey: "synthetic-signing-key",
+      ciphertextStoragePath: "groups/other/messages/m/ciphertext.dat",
+    })], 403);
+    await commit(users.owner.token, [write(`groups/${groupId}/messages/${id("bad-recip")}`, {
+      creatorUid: users.owner.uid,
+      groupId,
+      recipientUid: users.alice.uid,
+      recipientRecordName: users.owner.uid,
+      senderSigningKey: "synthetic-signing-key",
+      ciphertextStoragePath: "drive:valid-id",
+    })], 403);
+
+    // F118: publicMessages allows recipientRecordName, recipientUid, and creatorUid queries.
+    const pubId = id("pub-query");
+    await commit(users.owner.token, [write(`publicMessages/${pubId}`, {
+      creatorUid: users.owner.uid,
+      groupId,
+      recipientUid: users.alice.uid,
+      recipientRecordName: users.alice.uid,
+      senderSigningKey: "synthetic-signing-key",
+      ciphertextStoragePath: "drive:valid-public",
+    })]);
+    for (const [token, fieldPath, uid] of [
+      [users.alice.token, "recipientRecordName", users.alice.uid],
+      [users.alice.token, "recipientUid", users.alice.uid],
+      [users.owner.token, "creatorUid", users.owner.uid],
+    ]) {
+      const found = await runQuery(token, {
+        from: [{ collectionId: "publicMessages" }],
+        where: equalityFilter(fieldPath, uid),
+      });
+      assert.ok(found.includes(documentName(`publicMessages/${pubId}`)), `${fieldPath} query failed`);
+    }
+
+    // F188: setting per-member permission to readOnly blocks writes even when group is readWrite.
+    await commit(users.owner.token, [write(`groups/${groupId}/members/${users.alice.uid}`, { permission: "readOnly" })]);
+    await commit(users.alice.token, [write(`groups/${groupId}/messages/${id("ro-denied")}`, {
+      creatorUid: users.alice.uid,
+      groupId,
+      recipientUid: users.owner.uid,
+      senderSigningKey: "synthetic-signing-key",
+      ciphertextStoragePath: "drive:should-fail",
+    })], 403);
+
+    // F025: Alice leaves, leaving rosterChangeUid == alice; a 2-doc phantom member create without updating group fails.
+    await commit(users.alice.token, [
+      remove(`groups/${groupId}/members/${users.alice.uid}/inviteProof/current`),
+      remove(`groups/${groupId}/members/${users.alice.uid}`),
+      write(`groups/${groupId}`, {
+        memberUids: [users.owner.uid],
+        members: [owner],
+        userCount: 1,
+        rosterChangeUid: users.alice.uid,
+      }),
+    ]);
+    await commit(users.alice.token, [
+      write(`groups/${groupId}/members/${users.alice.uid}`, { ...member(users.alice.uid), permission: "readOnly" }),
+      write(`groups/${groupId}/members/${users.alice.uid}/inviteProof/current`, { inviteToken }),
+    ], 403);
+
+    // F013: Bob joins, then owner removes Bob WITHOUT deleting inviteToken -> inviteEpoch increment blocks replay!
+    await join({ groupId, inviteToken, user: users.bob, memberUids: [users.owner.uid], members: [owner] });
+    await commit(users.owner.token, [
+      remove(`groups/${groupId}/members/${users.bob.uid}/inviteProof/current`),
+      remove(`groups/${groupId}/members/${users.bob.uid}`),
+      write(`groups/${groupId}`, {
+        memberUids: [users.owner.uid],
+        members: [owner],
+        userCount: 1,
+        rosterChangeUid: users.bob.uid,
+        hasActiveInvite: false,
+        inviteEpoch: 1,
+      }),
+    ]);
+    await join({
+      groupId,
+      inviteToken,
+      user: users.bob,
+      memberUids: [users.owner.uid],
+      members: [owner],
+      expected: 403,
+    });
   });
 });

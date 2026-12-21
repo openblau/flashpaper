@@ -121,6 +121,14 @@ class MotionEstimate(
         return if (currentLatest.confidence == MotionConfidence.LOW) null else currentLatest.activity
     }
 
+    fun recordUncertaintyDip(atMs: Long = monotonicClockMs()) {
+        val currentLatest = latest ?: return
+        latest = currentLatest.copy(confidence = MotionConfidence.LOW)
+        if (transitionAtMs == null) {
+            transitionAtMs = atMs
+        }
+    }
+
     fun reset() {
         latest = null
         lastHigh = null
@@ -156,6 +164,8 @@ interface MotionBackend {
 
     fun resolveCurrentActivity() = Unit
 
+    fun stopCurrentActivityResolution() = Unit
+
     fun stopMonitoring()
 }
 
@@ -174,6 +184,7 @@ class PlayServicesMotionBackend(
     private var receiver: BroadcastReceiver? = null
     private var pendingIntent: PendingIntent? = null
     private var registrationGeneration = 0L
+    private var resolvingCurrentActivity = false
 
     override fun isAvailable(): Boolean {
         val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -289,14 +300,29 @@ class PlayServicesMotionBackend(
     @SuppressLint("MissingPermission")
     override fun resolveCurrentActivity() {
         if (!hasPermission()) return
-        val pi = synchronized(lock) { pendingIntent } ?: return
+        val pi = synchronized(lock) {
+            val current = pendingIntent ?: return
+            resolvingCurrentActivity = true
+            current
+        }
         runCatching { client.requestActivityUpdates(CURRENT_ACTIVITY_RESOLUTION_INTERVAL_MS, pi) }
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun stopCurrentActivityResolution() {
+        val pi = synchronized(lock) {
+            if (!resolvingCurrentActivity) return
+            resolvingCurrentActivity = false
+            pendingIntent ?: return
+        }
+        runCatching { client.removeActivityUpdates(pi) }
     }
 
     @SuppressLint("MissingPermission")
     override fun stopMonitoring() {
         synchronized(lock) {
             registrationGeneration++
+            resolvingCurrentActivity = false
             val pi = pendingIntent
             if (pi != null) {
                 runCatching { client.removeActivityTransitionUpdates(pi) }
@@ -341,6 +367,7 @@ class MotionSensor(
     private val lock = Any()
     private val estimate = MotionEstimate(monotonicClockMs)
     private val activeTransitionFlags = LinkedHashSet<CaptureActivity>()
+    private val confirmedTransitionFlags = LinkedHashSet<CaptureActivity>()
     private var generation: UUID? = null
     private var pendingGeneration: UUID? = null
 
@@ -421,6 +448,7 @@ class MotionSensor(
             } else {
                 generation = null
                 activeTransitionFlags.clear()
+                confirmedTransitionFlags.clear()
                 estimate.reset()
                 _isMonitoring.value = false
                 _currentActivity.value = null
@@ -436,6 +464,7 @@ class MotionSensor(
             generation = null
             pendingGeneration = null
             activeTransitionFlags.clear()
+            confirmedTransitionFlags.clear()
             estimate.reset()
             _isMonitoring.value = false
             _currentActivity.value = null
@@ -490,11 +519,14 @@ class MotionSensor(
             when (transitionType) {
                 ActivityTransition.ACTIVITY_TRANSITION_ENTER -> {
                     activeTransitionFlags.add(mapped)
+                    confirmedTransitionFlags.add(mapped)
                     estimate.update(activeTransitionFlags.toSet(), MotionConfidence.HIGH, atMs)
+                    backend.stopCurrentActivityResolution()
                 }
 
                 ActivityTransition.ACTIVITY_TRANSITION_EXIT -> {
                     activeTransitionFlags.remove(mapped)
+                    confirmedTransitionFlags.remove(mapped)
                     estimate.update(activeTransitionFlags.toSet(), MotionConfidence.HIGH, atMs)
                 }
             }
@@ -509,13 +541,24 @@ class MotionSensor(
     ) {
         synchronized(lock) {
             if (generation != expectedGeneration) return
+            if (activities.isEmpty()) return
             val recognized = activities.mapNotNull { (type, score) ->
                 detectedActivityTypeToCaptureActivity(type)?.let { it to score }
             }
             if (recognized.isEmpty()) {
-                activeTransitionFlags.clear()
-                estimate.update(emptySet(), MotionConfidence.LOW, atMs)
-                _currentActivity.value = null
+                // Device orientation / aggregate events (TILTING, ON_FOOT) carry no semantic
+                // activity change: ignore completely so confirmed state and estimates stay intact.
+                val onlyOrientationOrAggregate = activities.all { (type, _) ->
+                    type == DetectedActivity.TILTING || type == DetectedActivity.ON_FOOT
+                }
+                if (onlyOrientationOrAggregate) return
+
+                // Transient UNKNOWN / unmapped polls must not erase confirmed ActivityTransition
+                // ENTER state or bypass MotionEstimate's 3-second confidence-dip hold.
+                if (confirmedTransitionFlags.isEmpty()) {
+                    estimate.recordUncertaintyDip(atMs)
+                    _currentActivity.value = estimate.best(atMs)
+                }
                 return
             }
 
@@ -535,6 +578,9 @@ class MotionSensor(
             activeTransitionFlags.addAll(candidateFlags)
             estimate.update(candidateFlags, confidence, atMs)
             _currentActivity.value = estimate.best(atMs)
+            if (confidence != MotionConfidence.LOW) {
+                backend.stopCurrentActivityResolution()
+            }
         }
     }
 

@@ -46,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -84,6 +85,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -93,6 +95,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.joeblau.flashpaper.core.camera.CameraPreviewSurface
 import com.joeblau.flashpaper.core.camera.CameraZoomCommand
+import com.joeblau.flashpaper.core.camera.CaptureFraming
 import com.joeblau.flashpaper.core.camera.FlashCameraController
 import com.joeblau.flashpaper.core.camera.RecordingMeterBar
 import com.joeblau.flashpaper.core.camera.rememberCameraPreviewState
@@ -106,6 +109,7 @@ import com.joeblau.flashpaper.core.editor.DrawingCanvasView
 import com.joeblau.flashpaper.core.editor.DrawingState
 import com.joeblau.flashpaper.core.editor.FloatingGlassControlButton
 import com.joeblau.flashpaper.core.editor.TextOverlayCanvas
+import com.joeblau.flashpaper.core.editor.TextOverlayState
 import com.joeblau.flashpaper.core.editor.renderWatermarkToBitmap
 import com.joeblau.flashpaper.core.model.CameraEditorTool
 import com.joeblau.flashpaper.core.model.CaptureMediaType
@@ -146,8 +150,14 @@ fun renderMessagesWatermarkBitmap(
     referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
 ): Bitmap? {
     if (!editor.hasAnyEdits || canvasWidthPx <= 0 || canvasHeightPx <= 0) return null
+    val constrainedEditState = editor.editState.updateText { text ->
+        text.copy(
+            fontSizeSp = TextOverlayState.MESSAGES_FONT_SIZE_SP,
+            maxLines = FlashEditorDraftState.MAX_CAPTION_LINES,
+        )
+    }
     return renderWatermarkToBitmap(
-        editState = editor.editState,
+        editState = constrainedEditState,
         widthPx = canvasWidthPx,
         heightPx = canvasHeightPx,
         referenceWidthDp = referenceWidthDp,
@@ -302,6 +312,7 @@ fun MessagesCompanionScreen(
 
     var previewSizePx by remember { mutableStateOf(IntSize.Zero) }
     val lastViewportWidthDp = remember { floatArrayOf(DEFAULT_DRAWING_REFERENCE_WIDTH_DP) }
+    var stoppedRecordingGeometry by remember { mutableStateOf<Pair<IntSize, Float>?>(null) }
     var measuredImeHeightDp by remember { mutableStateOf<Float?>(null) }
     var measuredImeWidthDp by remember { mutableStateOf<Float?>(null) }
     var measuredImeViewportHeightDp by remember { mutableStateOf<Float?>(null) }
@@ -320,18 +331,29 @@ fun MessagesCompanionScreen(
     val imeInsets = WindowInsets.ime
     val navBarInsets = WindowInsets.navigationBars
 
-    // Sync live CameraX binding availability into coordinator state machine
-    LaunchedEffect(cameraState.isBound, uiState.cameraSessionActive, uiState.cameraGeneration) {
-        val previewAvailable = cameraState.isBound && uiState.cameraSessionActive
+    // Sync live CameraX binding availability into coordinator state machine, strictly verifying
+    // that the active CameraX binding belongs to the current cameraGeneration (not a prior one).
+    LaunchedEffect(
+        cameraState.isBound,
+        cameraState.boundSessionKey,
+        uiState.cameraSessionActive,
+        uiState.cameraGeneration,
+    ) {
+        val generation = uiState.cameraGeneration
+        val previewAvailable = cameraState.isBound &&
+            cameraState.boundSessionKey == generation &&
+            uiState.cameraSessionActive &&
+            generation != null
         stopRecordingForPreviewLoss(
             previewAvailable = previewAvailable,
             isRecording = coordinator.uiState.value.isRecording,
             stopRecording = {
-                coordinator.onRecordingStopped()
+                stoppedRecordingGeometry = previewSizePx to lastViewportWidthDp[0]
+                coordinator.onRecordingStopping()
                 cameraController.stopRecording()
             },
         )
-        coordinator.onPreviewAvailabilityChanged(available = previewAvailable)
+        coordinator.onPreviewAvailabilityChanged(available = previewAvailable, generation = generation)
     }
 
     // 3-second startup timeout -> "The camera hasn’t started yet." + "Try Camera Again"
@@ -385,63 +407,84 @@ fun MessagesCompanionScreen(
             return
         }
         val captureSession = coordinator.currentCaptureSession()
-        if (!cameraState.isBound || captureSession == null || !coordinator.isCaptureSessionActive(captureSession)) {
+        val currentState = coordinator.uiState.value
+        if (!cameraState.isBound ||
+            cameraState.boundSessionKey != captureSession?.cameraGeneration ||
+            captureSession == null ||
+            !coordinator.isCaptureSessionActive(captureSession) ||
+            currentState.isFinalizingRecording ||
+            currentState.isRecording
+        ) {
             coordinator.onPhotoCaptureFailed("The camera is temporarily unavailable.")
             return
         }
+        val capturePreviewSizePx = previewSizePx
+        val captureHasEdits = currentState.editor.hasAnyEdits
         coordinator.onPhotoCaptureStarted()
         scope.launch {
-            val files = try {
-                withContext(Dispatchers.IO) { latestCreateDraftFiles() }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
-                if (coordinator.isCaptureSessionActive(captureSession)) {
-                    coordinator.onPhotoCaptureFailed("Free up some storage and try again.")
-                }
-                return@launch
-            }
-            if (!coordinator.isCaptureSessionActive(captureSession) || !coordinator.uiState.value.cameraReady) {
-                withContext(Dispatchers.IO) { files.cleanup() }
-                return@launch
-            }
-            val rawResult = cameraController.takePhoto(
-                outputFile = files.photoFile,
-                resetZoomAnimated = true,
-            )
-            rawResult.fold(
-                onSuccess = { capturedFile ->
-                    val normalized = FlashMediaCompositor.normalizePhotoFile(
-                        sourceFile = capturedFile,
-                        destination = files.photoFile,
-                    )
-                    normalized.fold(
-                        onSuccess = normalizedSuccess@{ cleanFile ->
-                            if (!coordinator.isCaptureSessionActive(captureSession)) {
-                                withContext(Dispatchers.IO) { files.cleanup() }
-                                return@normalizedSuccess
-                            }
-                            latestOnCaptureReady(
-                                FlashMedia.Photo(file = cleanFile, draftFiles = files),
-                                previewSizePx,
-                                referenceWidthDp,
-                            )
-                        },
-                        onFailure = {
-                            withContext(Dispatchers.IO) { files.cleanup() }
-                            if (coordinator.isCaptureSessionActive(captureSession)) {
-                                coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
-                            }
-                        },
-                    )
-                },
-                onFailure = {
-                    withContext(Dispatchers.IO) { files.cleanup() }
+            var handedOffToInsert = false
+            try {
+                val files = try {
+                    withContext(Dispatchers.IO) { latestCreateDraftFiles() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
                     if (coordinator.isCaptureSessionActive(captureSession)) {
-                        coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                        coordinator.onPhotoCaptureFailed("Free up some storage and try again.")
                     }
-                },
-            )
+                    return@launch
+                }
+                if (!coordinator.isCaptureSessionActive(captureSession) || !coordinator.uiState.value.cameraReady) {
+                    withContext(Dispatchers.IO) { files.cleanup() }
+                    return@launch
+                }
+                val rawResult = cameraController.takePhoto(
+                    outputFile = files.photoFile,
+                    resetZoomAnimated = true,
+                )
+                rawResult.fold(
+                    onSuccess = { capturedFile ->
+                        // Unedited photos center-crop once here to match live preview aspect ratio;
+                        // edited photos stay full 9:16 so applyWatermark performs the single crop-match.
+                        val normalized = FlashMediaCompositor.normalizePhotoFile(
+                            sourceFile = capturedFile,
+                            destination = files.photoFile,
+                            cropCanvasWidthPx = if (captureHasEdits) 0 else capturePreviewSizePx.width,
+                            cropCanvasHeightPx = if (captureHasEdits) 0 else capturePreviewSizePx.height,
+                        )
+                        normalized.fold(
+                            onSuccess = normalizedSuccess@{ cleanFile ->
+                                if (!coordinator.isCaptureSessionActive(captureSession)) {
+                                    withContext(Dispatchers.IO) { files.cleanup() }
+                                    return@normalizedSuccess
+                                }
+                                handedOffToInsert = true
+                                latestOnCaptureReady(
+                                    FlashMedia.Photo(file = cleanFile, draftFiles = files),
+                                    capturePreviewSizePx,
+                                    referenceWidthDp,
+                                )
+                            },
+                            onFailure = {
+                                withContext(Dispatchers.IO) { files.cleanup() }
+                                if (coordinator.isCaptureSessionActive(captureSession)) {
+                                    coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                                }
+                            },
+                        )
+                    },
+                    onFailure = {
+                        withContext(Dispatchers.IO) { files.cleanup() }
+                        if (coordinator.isCaptureSessionActive(captureSession)) {
+                            coordinator.onPhotoCaptureFailed("Couldn’t take this photo. Try again.")
+                        }
+                    },
+                )
+            } finally {
+                if (!handedOffToInsert) {
+                    coordinator.clearPhotoCaptureInFlight(captureSession)
+                }
+            }
         }
     }
 
@@ -458,7 +501,13 @@ fun MessagesCompanionScreen(
             return false
         }
         val captureSession = coordinator.currentCaptureSession()
-        if (captureSession == null || !coordinator.isCaptureSessionActive(captureSession)) {
+        val stateNow = coordinator.uiState.value
+        if (captureSession == null ||
+            !coordinator.isCaptureSessionActive(captureSession) ||
+            stateNow.isRecording ||
+            stateNow.isFinalizingRecording ||
+            cameraController.state.value.isRecording
+        ) {
             coordinator.onShutterCancelled()
             cameraController.discardPrimedRecording()
             return false
@@ -476,40 +525,57 @@ fun MessagesCompanionScreen(
             }
             return false
         }
-        if (!coordinator.isCaptureSessionActive(captureSession) || !coordinator.uiState.value.cameraReady) {
+        val stateAfterDir = coordinator.uiState.value
+        if (!coordinator.isCaptureSessionActive(captureSession) ||
+            !stateAfterDir.cameraReady ||
+            stateAfterDir.isRecording ||
+            stateAfterDir.isFinalizingRecording ||
+            cameraController.state.value.isRecording
+        ) {
             withContext(Dispatchers.IO) { files.cleanup() }
             return false
         }
+        stoppedRecordingGeometry = null
         coordinator.onRecordingStarted()
         val started = cameraController.startRecording(
             outputFile = files.recordingFile,
             withAudio = true,
             resetZoomOnStopAnimated = true,
         ) { result ->
+            val snapshotGeometry = stoppedRecordingGeometry
+            stoppedRecordingGeometry = null
             if (!coordinator.isCaptureSessionActive(captureSession)) {
                 scope.launch(Dispatchers.IO) { files.cleanup() }
+                if (coordinator.uiState.value.isFinalizingRecording) {
+                    coordinator.onRecordingStopped()
+                }
                 return@startRecording
             }
-            coordinator.onRecordingStopped()
+            if (coordinator.uiState.value.isRecording) {
+                // Automatic 10s duration-cap stop where stopVideoRecording wasn't invoked by finger-up.
+                coordinator.onRecordingStopping()
+            }
             result.fold(
                 onSuccess = {
                     latestOnCaptureReady(
                         FlashMedia.Video(files = files),
-                        previewSizePx,
-                        referenceWidthDp,
+                        snapshotGeometry?.first ?: previewSizePx,
+                        snapshotGeometry?.second ?: referenceWidthDp,
                     )
                 },
                 onFailure = {
                     scope.launch(Dispatchers.IO) { files.cleanup() }
-                    coordinator.report("Couldn’t record the video. Try again.")
+                    coordinator.onRecordingFailed("Couldn’t record the video. Try again.")
                 },
             )
         }
         if (!started) {
             scope.launch(Dispatchers.IO) { files.cleanup() }
-            if (coordinator.isCaptureSessionActive(captureSession) && coordinator.uiState.value.isRecording) {
-                coordinator.onRecordingStopped()
-                coordinator.report("Couldn’t record the video. Try again.")
+            val current = coordinator.uiState.value
+            if (coordinator.isCaptureSessionActive(captureSession) &&
+                (current.isRecording || current.isFinalizingRecording)
+            ) {
+                coordinator.onRecordingFailed("Couldn’t record the video. Try again.")
             }
         }
         return started
@@ -517,7 +583,8 @@ fun MessagesCompanionScreen(
 
     fun stopVideoRecording() {
         if (!coordinator.uiState.value.isRecording) return
-        coordinator.onRecordingStopped()
+        stoppedRecordingGeometry = previewSizePx to lastViewportWidthDp[0]
+        coordinator.onRecordingStopping()
         cameraController.stopRecording()
     }
 
@@ -669,6 +736,7 @@ fun MessagesCompanionScreen(
                                     controller = cameraController,
                                     previewState = previewState,
                                     sessionKey = uiState.cameraGeneration,
+                                    captureFraming = CaptureFraming.FULL_SENSOR_9_16,
                                     gesturesEnabled = false,
                                     verticalDragZoomEnabled = false,
                                     modifier = Modifier.fillMaxSize(),
@@ -697,7 +765,12 @@ fun MessagesCompanionScreen(
                             TextOverlayCanvas(
                                 state = uiState.editor.editState.text,
                                 isEditingText = uiState.editor.activeTool == CameraEditorTool.TEXT,
-                                onTextChanged = coordinator::updateCaption,
+                                onTextChanged = { text, lineCount ->
+                                    coordinator.updateCaption(text, lineCount)
+                                },
+                                onTextEdited = { text, lineCount, editRevision ->
+                                    coordinator.updateCaption(text, lineCount, editRevision)
+                                },
                                 onTransformChanged = coordinator::updateCaptionTransform,
                                 maxLines = FlashEditorDraftState.MAX_CAPTION_LINES,
                                 captionResetRevision = uiState.editor.editState.captionResetRevision,
@@ -713,6 +786,9 @@ fun MessagesCompanionScreen(
                                     Alignment.TopCenter
                                 }
                                 val shadowBlurPx = with(density) { 3.dp.toPx() }
+                                val songImageDensity = remember(density.density) {
+                                    Density(density = density.density, fontScale = 1f)
+                                }
                                 Box(
                                     modifier = Modifier
                                         .align(songAlignment)
@@ -724,25 +800,27 @@ fun MessagesCompanionScreen(
                                         ),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(
-                                        text = songOverlayText,
-                                        style = TextStyle(
-                                            color = Color.White,
-                                            fontSize = FlashSongPlacement.SONG_FONT_SIZE_SP.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            textAlign = TextAlign.Center,
-                                            shadow = Shadow(
-                                                color = Color.Black,
-                                                offset = Offset.Zero,
-                                                blurRadius = shadowBlurPx,
+                                    CompositionLocalProvider(LocalDensity provides songImageDensity) {
+                                        Text(
+                                            text = songOverlayText,
+                                            style = TextStyle(
+                                                color = Color.White,
+                                                fontSize = FlashSongPlacement.SONG_FONT_SIZE_SP.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                textAlign = TextAlign.Center,
+                                                shadow = Shadow(
+                                                    color = Color.Black,
+                                                    offset = Offset.Zero,
+                                                    blurRadius = shadowBlurPx,
+                                                ),
                                             ),
-                                        ),
-                                        maxLines = FlashSongPlacement.SONG_MAX_LINES,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.semantics {
-                                            contentDescription = "Flash song: $songOverlayText"
-                                        },
-                                    )
+                                            maxLines = FlashSongPlacement.SONG_MAX_LINES,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.semantics {
+                                                contentDescription = "Flash song: $songOverlayText"
+                                            },
+                                        )
+                                    }
                                 }
                             }
 
@@ -784,6 +862,7 @@ fun MessagesCompanionScreen(
                                     contentDescription = uiState.resizeButtonAccessibilityLabel,
                                     isActive = false,
                                     activeColor = Color.White,
+                                    enabled = uiState.isResizeInteractive,
                                     onClick = { coordinator.togglePresentationSize() },
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
@@ -827,7 +906,7 @@ fun MessagesCompanionScreen(
                         // Layer 2: Welcome / Recovery Panel OR Compact/Expanded Shutter Capture Card
                         if (!uiState.editor.isEditing) {
                             val welcome = uiState.welcomeState
-                            if (welcome is CameraWelcomeState.Visible) {
+                            if (welcome is CameraWelcomeState.Visible && !uiState.cameraReady) {
                                 val panelModifier = if (uiState.isExpanded) {
                                     Modifier
                                         .fillMaxWidth()
@@ -979,10 +1058,10 @@ fun MessagesCompanionScreen(
                         title = { Text(alert.title, fontWeight = FontWeight.SemiBold) },
                         confirmButton = {
                             TextButton(
-                                    onClick = {
-                                        coordinator.dismissAlert()
-                                        onRetryFailedInsert(alert.pendingMedia, previewSizePx, lastViewportWidthDp[0])
-                                    },
+                                onClick = {
+                                    coordinator.prepareRetryFailedInsert()
+                                    onRetryFailedInsert(alert.pendingMedia, previewSizePx, lastViewportWidthDp[0])
+                                },
                             ) {
                                 Text("Try Again", color = FlashpaperColors.SelectionBlue)
                             }

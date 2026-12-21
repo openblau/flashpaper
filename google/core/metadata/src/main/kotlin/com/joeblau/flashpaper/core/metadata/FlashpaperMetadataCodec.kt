@@ -582,45 +582,106 @@ object FlashpaperMetadataCodec {
     }
 
     /**
-     * AndroidX writes UserComment as a NUL-terminated TIFF string. ImageIO ignores
-     * that tag unless its type is UNDEFINED (7) with the eight-byte charset prefix.
-     * Normalize only the entry AndroidX just wrote, leaving the JPEG scan untouched.
+     * AndroidX writes UserComment as a NUL-terminated TIFF ASCII (type 2) string. ImageIO ignores
+     * that tag unless its type is UNDEFINED (7) with an eight-byte EXIF charset prefix
+     * (`ASCII\0\0\0` for pure ASCII, `UNICODE\0` + UTF-16BE with BOM for non-ASCII).
+     * Write an exact-length ASCII placeholder through AndroidX, then patch the entry's type,
+     * count, and raw bytes in-place inside the JPEG APP1 EXIF segment without touching scan data.
      */
     private fun savePhotoComment(file: File, exif: ExifInterface, comment: String) {
-        val value = "ASCII\u0000\u0000\u0000$comment"
-        exif.setAttribute(ExifInterface.TAG_USER_COMMENT, value)
-        exif.saveAttributes()
-        RandomAccessFile(file, "rw").use { jpeg ->
-            // ExifInterface writes its new APP1 segment immediately after SOI.
-            if (jpeg.readUnsignedShort() != 0xffd8 || jpeg.readUnsignedShort() != 0xffe1) return
-            val length = jpeg.readUnsignedShort() - 8
-            if (length < 8 || jpeg.readInt() != 0x45786966 || jpeg.readUnsignedShort() != 0) return
-            val start = jpeg.filePointer
-            val tiff = ByteBuffer.wrap(ByteArray(length).also { jpeg.readFully(it) })
-            when (tiff.getShort(0).toInt()) {
-                0x4949 -> tiff.order(ByteOrder.LITTLE_ENDIAN)
-                0x4d4d -> tiff.order(ByteOrder.BIG_ENDIAN)
-                else -> return
-            }
-            fun entry(directory: Int, tag: Int): Int? {
-                if (directory !in 8..length - 2) return null
-                val count = tiff.getShort(directory).toInt() and 0xffff
-                if (count > (length - directory - 2) / 12) return null
-                return (0 until count).firstOrNull {
-                    tiff.getShort(directory + 2 + 12 * it) == tag.toShort()
-                }?.let { directory + 2 + 12 * it }
-            }
-            val pointer = entry(tiff.getInt(4), 0x8769) ?: return
-            val field = entry(tiff.getInt(pointer + 8), 0x9286) ?: return
-            val offset = tiff.getInt(field + 8)
-            if (tiff.getShort(field + 2).toInt() != 2 || tiff.getInt(field + 4) != value.length + 1 ||
-                offset !in 0..length - value.length || !String(tiff.array(), offset, value.length, StandardCharsets.US_ASCII).equals(value)
-            ) return
-            tiff.putShort(field + 2, 7)
-            tiff.putInt(field + 4, value.length)
-            jpeg.seek(start + field + 2)
-            jpeg.write(tiff.array(), field + 2, 6)
+        val isPureAscii = comment.all { it.code in 0..0x7F }
+        val payloadBytes = if (isPureAscii) {
+            EXIF_ASCII_PREFIX + comment.toByteArray(StandardCharsets.US_ASCII)
+        } else {
+            EXIF_UNICODE_PREFIX +
+                byteArrayOf(0xFE.toByte(), 0xFF.toByte()) +
+                comment.toByteArray(StandardCharsets.UTF_16BE)
         }
+        val placeholder = buildString(payloadBytes.size) {
+            val tag = "FP_UC_"
+            for (i in 0 until payloadBytes.size) {
+                append(if (i < tag.length) tag[i] else 'A')
+            }
+        }
+        val placeholderBytes = placeholder.toByteArray(StandardCharsets.US_ASCII)
+
+        exif.setAttribute(ExifInterface.TAG_USER_COMMENT, placeholder)
+        exif.saveAttributes()
+
+        var patched = false
+        RandomAccessFile(file, "rw").use { jpeg ->
+            val fileLength = jpeg.length()
+            if (fileLength < 4 || jpeg.readUnsignedShort() != 0xffd8) return@use
+            while (jpeg.filePointer + 4 <= fileLength) {
+                var markerPrefix = jpeg.readUnsignedByte()
+                while (markerPrefix != 0xff && jpeg.filePointer < fileLength) {
+                    markerPrefix = jpeg.readUnsignedByte()
+                }
+                if (markerPrefix != 0xff || jpeg.filePointer >= fileLength) break
+                var marker = jpeg.readUnsignedByte()
+                while (marker == 0xff && jpeg.filePointer < fileLength) {
+                    marker = jpeg.readUnsignedByte()
+                }
+                // Stop at SOS (0xDA) or EOI (0xD9).
+                if (marker == 0xda || marker == 0xd9) break
+                // Standalone markers without a length field.
+                if (marker == 0x01 || marker in 0xd0..0xd8) continue
+                if (jpeg.filePointer + 2 > fileLength) break
+                val segmentLength = jpeg.readUnsignedShort()
+                if (segmentLength < 2) break
+                val segmentBodyStart = jpeg.filePointer
+                val segmentEnd = segmentBodyStart + (segmentLength - 2)
+                if (segmentEnd > fileLength) break
+                if (marker == 0xe1 && segmentLength >= 16) {
+                    val headerMagic = jpeg.readInt()
+                    val headerPad = jpeg.readUnsignedShort()
+                    if (headerMagic == 0x45786966 && headerPad == 0) {
+                        val tiffLength = segmentLength - 8
+                        val tiffStart = jpeg.filePointer
+                        val tiffBytes = ByteArray(tiffLength).also { jpeg.readFully(it) }
+                        val tiff = ByteBuffer.wrap(tiffBytes)
+                        when (tiff.getShort(0).toInt()) {
+                            0x4949 -> tiff.order(ByteOrder.LITTLE_ENDIAN)
+                            0x4d4d -> tiff.order(ByteOrder.BIG_ENDIAN)
+                            else -> {
+                                jpeg.seek(segmentEnd)
+                                continue
+                            }
+                        }
+                        fun entry(directory: Int, tag: Int): Int? {
+                            if (directory !in 8..tiffLength - 2) return null
+                            val count = tiff.getShort(directory).toInt() and 0xffff
+                            if (count > (tiffLength - directory - 2) / 12) return null
+                            return (0 until count).firstOrNull {
+                                tiff.getShort(directory + 2 + 12 * it) == tag.toShort()
+                            }?.let { directory + 2 + 12 * it }
+                        }
+                        val pointer = entry(tiff.getInt(4), 0x8769)
+                        val field = pointer?.let { entry(tiff.getInt(it + 8), 0x9286) }
+                        if (field != null) {
+                            val offset = tiff.getInt(field + 8)
+                            if (tiff.getShort(field + 2).toInt() == 2 &&
+                                tiff.getInt(field + 4) == payloadBytes.size + 1 &&
+                                offset in 0..tiffLength - payloadBytes.size &&
+                                tiffBytes.copyOfRange(offset, offset + payloadBytes.size).contentEquals(placeholderBytes)
+                            ) {
+                                payloadBytes.copyInto(tiffBytes, offset)
+                                tiff.putShort(field + 2, 7)
+                                tiff.putInt(field + 4, payloadBytes.size)
+                                jpeg.seek(tiffStart + offset)
+                                jpeg.write(payloadBytes)
+                                jpeg.seek(tiffStart + field + 2)
+                                jpeg.write(tiffBytes, field + 2, 6)
+                                patched = true
+                                break
+                            }
+                        }
+                    }
+                }
+                jpeg.seek(segmentEnd)
+            }
+        }
+        check(patched) { "Failed to encode EXIF UserComment (0x9286) as TIFF UNDEFINED (7)" }
     }
 
     /**
@@ -703,8 +764,8 @@ object FlashpaperMetadataCodec {
                     exifWrite.setAttribute(deviceTag, null)
                 }
             }
-            if (hasLegacyMusic && isJpegBytes(photoBytes)) {
-                savePhotoComment(tempFile, exifWrite, requireNotNull(cleanedComment))
+            if (isJpegBytes(photoBytes) && cleanedComment != null) {
+                savePhotoComment(tempFile, exifWrite, cleanedComment)
             } else {
                 if (cleanedComment != null) {
                     exifWrite.setAttribute(ExifInterface.TAG_USER_COMMENT, cleanedComment)

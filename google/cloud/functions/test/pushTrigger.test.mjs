@@ -20,7 +20,7 @@ export async function load(url, context, nextLoad) {
     return {
       shortCircuit: true,
       format: "module",
-      source: "const options = (value) => typeof value === 'string' ? value : value.document; export const onDocumentCreated = (document, run) => ({ document: options(document), run }); export const onDocumentDeleted = (document, run) => ({ document: options(document), run });",
+      source: "const options = (value) => typeof value === 'string' ? value : value.document; export const onDocumentCreated = (document, run) => ({ document: options(document), run }); export const onDocumentUpdated = (document, run) => ({ document: options(document), run }); export const onDocumentDeleted = (document, run) => ({ document: options(document), run });",
     };
   }
   if (url === "virtual:firebase-admin/app") {
@@ -34,7 +34,7 @@ export async function load(url, context, nextLoad) {
     return {
       shortCircuit: true,
       format: "module",
-      source: "export const getFirestore = () => globalThis.__fpAdminMock.db;",
+      source: "export const getFirestore = () => globalThis.__fpAdminMock.db; export const FieldValue = { delete: () => ({ __op: 'DELETE' }) };",
     };
   }
   if (url === "virtual:firebase-admin/messaging") {
@@ -60,9 +60,11 @@ register(`data:text/javascript,${encodeURIComponent(virtualFirebaseLoader)}`);
 const {
   cleanupCompletedVideoEnvelope,
   cleanupDeletedGroup,
+  cleanupVideoEnvelopesForActiveParticipants,
   dispatchSilentPushForRecord,
   expectedReceiptHashes,
   onGroupDeleted,
+  onGroupUpdated,
   onMessageCreated,
   onNestedVideoReceiptCreated,
   onPublicMessageCreated,
@@ -722,7 +724,7 @@ describe("Delivery-gated media cleanup", () => {
 
   it("recursively removes dependent group records, invitations, public messages and legacy blobs", async () => {
     const calls = [];
-    const groupRef = { path: "groups/g-1" };
+    const groupRef = { path: "groups/g-1", get: async () => ({ exists: false }) };
     const inviteRef = { path: "invites/invite-1" };
     const messageRef = { path: "publicMessages/public-1" };
     const db = {
@@ -734,7 +736,7 @@ describe("Delivery-gated media cleanup", () => {
             assert.equal(groupId, "g-1");
             return {
               docs: name === "invites"
-                ? [{ id: "invite-1", ref: inviteRef, data: () => ({}) }]
+                ? [{ id: "invite-1", ref: inviteRef, data: () => ({ revoked: false }) }]
                 : [{ id: "public-1", ref: messageRef, data: () => ({
                   ciphertextStoragePath: "groups/public/messages/public-1/custom.dat",
                 }) }],
@@ -743,10 +745,11 @@ describe("Delivery-gated media cleanup", () => {
         }),
       }),
       batch: () => {
-        const refs = [];
+        const ops = [];
         return {
-          delete: (ref) => refs.push(ref),
-          commit: async () => calls.push(["delete", refs]),
+          update: (ref, data) => ops.push(["update", ref, data.revoked]),
+          delete: (ref) => ops.push(["delete", ref]),
+          commit: async () => calls.push(["batch", ops]),
         };
       },
       recursiveDelete: async (ref) => calls.push(["records", ref]),
@@ -757,13 +760,82 @@ describe("Delivery-gated media cleanup", () => {
     };
     await cleanupDeletedGroup({ db, groupRef, groupId: "g-1", bucket });
     assert.deepEqual(calls, [
-      ["files", "groups/g-1/"],
+      ["batch", [["update", inviteRef, true]]],
       ["blob", "groups/public/messages/public-1/custom.dat"],
-      ["delete", [inviteRef, messageRef]],
+      ["batch", [["delete", messageRef]]],
       ["records", groupRef],
+      ["files", "groups/g-1/"],
     ]);
     assert.equal(onGroupDeleted.document, "groups/{groupId}");
+    assert.equal(onGroupUpdated.document, "groups/{groupId}");
     assert.equal(onVideoReceiptCreated.document, "groups/{groupId}/videoReceipts/{receiptId}");
     assert.equal(onNestedVideoReceiptCreated.document, "groups/{groupId}/videoEnvelopes/{envelopeId}/receipts/{receiptId}");
+  });
+
+  it("rejects exponential DAG binary-plist bombs and reserved groupId public", async () => {
+    // Craft a 17-object DAG bplist00: objects 0..15 are 4-element arrays referencing i+1 four times.
+    const bodyParts = [Buffer.from("bplist00", "latin1")];
+    const offsets = [];
+    let cursor = 8;
+    for (let i = 0; i < 16; i += 1) {
+      offsets.push(cursor);
+      const entry = Buffer.from([0xa4, i + 1, i + 1, i + 1, i + 1]);
+      bodyParts.push(entry);
+      cursor += entry.length;
+    }
+    offsets.push(cursor);
+    bodyParts.push(Buffer.from([0x08]));
+    cursor += 1;
+    const tableOffset = cursor;
+    bodyParts.push(Buffer.from(offsets));
+    const trailer = Buffer.alloc(32);
+    trailer[6] = 1; // offsetSize
+    trailer[7] = 1; // refSize
+    trailer.writeBigUInt64BE(17n, 8);
+    trailer.writeBigUInt64BE(0n, 16);
+    trailer.writeBigUInt64BE(BigInt(tableOffset), 24);
+    bodyParts.push(trailer);
+    const bomb = Buffer.concat(bodyParts);
+    assert.throws(() => parseBinaryPropertyList(bomb), /nesting|limit/i);
+    assert.equal(
+      expectedReceiptHashes("video-" + createHash("sha256").update(bomb).digest("hex"), { videoManifest: bomb }),
+      null,
+    );
+
+    // Reserved groupId "public" is rejected before touching Storage or Firestore.
+    await assert.rejects(
+      () => cleanupDeletedGroup({ db: {}, groupRef: {}, groupId: "public" }),
+      /reserved group ID public/,
+    );
+  });
+
+  it("intersects departed recipients for VideoEnvelope pushes and cleans up envelopes after member departure", async () => {
+    assert.deepEqual(validatedNotificationRecipients({
+      participants: ["owner", "alice", "bob"],
+      senderUid: "owner",
+      requestedUids: ["alice", "bob", "departed-dave"],
+      allowDepartedRecipients: true,
+    }), ["alice", "bob"]);
+
+    // Video envelope addressed to alice + bob; only alice delivered receipt; bob departs -> cleanup succeeds.
+    const manifest = manifestFor(["receipt-alice", "receipt-bob"]);
+    const f = fixture({
+      manifest,
+      receiptIds: ["receipt-alice", "receipt-bob"],
+      deliveredReceiptIds: ["receipt-alice"],
+    });
+    const pendingBefore = await cleanupCompletedVideoEnvelope({
+      db: f.db, groupId: "g-1", envelopeId: f.envelopeId, bucket: f.bucket,
+    });
+    assert.equal(pendingBefore.status, "pending");
+    const afterDeparture = await cleanupCompletedVideoEnvelope({
+      db: f.db,
+      groupId: "g-1",
+      envelopeId: f.envelopeId,
+      bucket: () => { throw Object.assign(new Error("Bucket not found"), { code: 404 }); },
+      activeParticipantUids: new Set(["owner", "alice"]),
+    });
+    assert.equal(afterDeparture.status, "deleted");
+    assert.equal(typeof cleanupVideoEnvelopesForActiveParticipants, "function");
   });
 });

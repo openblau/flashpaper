@@ -1,25 +1,32 @@
 package com.joeblau.flashpaper.core.cloud
 
 import android.content.Context
+import android.os.Build
+import android.os.SystemClock
 import com.joeblau.flashpaper.core.crypto.PublicKeyCryptography
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhoneMembership.State.MEMBER
 import com.joeblau.flashpaper.core.model.senderDisplayName
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -47,6 +54,9 @@ internal fun isValidDriveFileId(id: String): Boolean {
     return id.all { c -> c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '_' || c == '-' }
 }
 
+internal fun canonicalTransferId(id: String): String = id.lowercase(Locale.ROOT)
+internal fun canonicalTransferId(id: UUID): String = id.toString().lowercase(Locale.ROOT)
+
 internal fun clampUtf8(value: String, limit: Int): String {
     val bytes = value.encodeToByteArray()
     if (bytes.size <= limit) return value.trim()
@@ -54,6 +64,9 @@ internal fun clampUtf8(value: String, limit: Int): String {
     while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
     return bytes.decodeToString(startIndex = 0, endIndex = end).trim()
 }
+
+private fun defaultMonotonicClockMs(): Long =
+    if (Build.VERSION.SDK_INT > 0) SystemClock.elapsedRealtime() else System.nanoTime() / 1_000_000L
 
 /**
  * Shared wire format with iOS `PhoneMedia.swift` (`FPD0`).
@@ -95,7 +108,7 @@ internal data class PeerDriveInfo(
             val buf = ByteBuffer.wrap(data)
             require(buf.int == MAGIC)
             val sentAt = buf.long
-            require(sentAt in now - 86_400..now + 300)
+            require(PeerPacketClock.isValidSeconds(sentAt, now))
             val id = UUID(buf.long, buf.long)
             val emailLen = buf.get().toInt() and 0xFF
             require(emailLen in 3..128 && data.size >= 30 + emailLen)
@@ -139,9 +152,10 @@ internal data class PeerDriveMedia(
 
     fun forwardingTargets(sender: PhoneMembership, members: List<PhoneMembership>): List<PhoneMembership> {
         if (!sender.owned || !matches(sender, true)) return emptyList()
+        val cutoff = if (sent <= Long.MAX_VALUE - DAY_MS) sent + DAY_MS else Long.MAX_VALUE
         return members.filter {
             it.owned && it.peer != sender.peer && it.group.equals(group, ignoreCase = true) &&
-                it.state == MEMBER && it.generation <= sent + DAY_MS
+                it.state == MEMBER && it.generation <= cutoff
         }
     }
 
@@ -151,7 +165,7 @@ internal data class PeerDriveMedia(
         val senderBytes = cleanSender.encodeToByteArray()
         require(
             type in 1..4 &&
-                generation > 0 &&
+                generation in 1L..PhoneMembership.MAX_GENERATION &&
                 size in 1..MAX_SIZE &&
                 contentKey.size == PublicKeyCryptography.KEY_SIZE_BYTES &&
                 fileBytes.size in 1..128 &&
@@ -183,6 +197,22 @@ internal data class PeerDriveMedia(
         val plain = PublicKeyCryptography.openSymmetric(ciphertext, contentKey, additionalData = blobAAD)
         require(plain.size == size)
         return plain
+    }
+
+    fun openFileToFile(ciphertextFile: File, plaintextFile: File) {
+        val expectedCipherSize = size.toLong() + PublicKeyCryptography.SEALED_BOX_OVERHEAD_BYTES
+        require(ciphertextFile.isFile && ciphertextFile.length() == expectedCipherSize) {
+            "Ciphertext length mismatch: expected $expectedCipherSize, got ${ciphertextFile.length()}."
+        }
+        val plainSize = PublicKeyCryptography.openSymmetricFileToFile(
+            inputFile = ciphertextFile,
+            destinationFile = plaintextFile,
+            symmetricKey = contentKey,
+            additionalData = blobAAD,
+        )
+        require(plainSize == size.toLong()) {
+            "Plaintext length mismatch: expected $size, got $plainSize."
+        }
     }
 
     override fun equals(other: Any?): Boolean {
@@ -244,6 +274,20 @@ internal data class PeerDriveMedia(
             return ciphertext to key
         }
 
+        fun sealFile(plaintextFile: File, ciphertextFile: File, group: String, type: Int, id: UUID): ByteArray {
+            val length = plaintextFile.length()
+            require(plaintextFile.isFile && length in 1L..MAX_SIZE.toLong())
+            val key = PublicKeyCryptography.generateSymmetricKey()
+            val aad = blobAAD(group = group, type = type, id = id, size = length.toInt())
+            PublicKeyCryptography.sealSymmetricFileToFile(
+                inputFile = plaintextFile,
+                outputFile = ciphertextFile,
+                symmetricKey = key,
+                additionalData = aad,
+            )
+            return key
+        }
+
         fun decode(data: ByteArray, now: Long = System.currentTimeMillis()): PeerDriveMedia {
             require(data.size >= 92)
             val buf = ByteBuffer.wrap(data)
@@ -256,7 +300,7 @@ internal data class PeerDriveMedia(
             require(flags in 0..1)
             val id = UUID(buf.long, buf.long)
             val sent = buf.long
-            require(generation > 0 && sent in now - DAY_MS..now + 300_000L)
+            require(generation in 1L..PhoneMembership.MAX_GENERATION && PeerPacketClock.isValidMilliseconds(sent, now))
             val sizeLong = buf.int.toLong() and 0xFFFF_FFFFL
             require(sizeLong in 1L..MAX_SIZE.toLong())
             val size = sizeLong.toInt()
@@ -315,7 +359,7 @@ internal data class PeerDriveAck(
             (row.owned == toOwner) == inbound
 
     fun encode(): ByteArray {
-        require(generation > 0)
+        require(generation in 1L..PhoneMembership.MAX_GENERATION)
         val g = UUID.fromString(group)
         return ByteBuffer.allocate(SIZE)
             .putInt(MAGIC)
@@ -348,7 +392,7 @@ internal data class PeerDriveAck(
             require(flags in 0..1)
             val id = UUID(buf.long, buf.long)
             val sent = buf.long
-            require(generation > 0 && sent in now - PeerDriveMedia.DAY_MS..now + 300_000L)
+            require(generation in 1L..PhoneMembership.MAX_GENERATION && PeerPacketClock.isValidMilliseconds(sent, now))
             return PeerDriveAck(
                 kind = kind,
                 group = group,
@@ -388,7 +432,7 @@ internal data class PeerDriveSnapshot(
         val fileBytes = fileId.encodeToByteArray()
         require(
             (kind == PROFILE_KIND || (kind == ROSTER_KIND && !toOwner)) &&
-                generation > 0 &&
+                generation in 1L..PhoneMembership.MAX_GENERATION &&
                 size in 1..PHONE_ROSTER_MAX_PAYLOAD_BYTES &&
                 contentKey.size == PublicKeyCryptography.KEY_SIZE_BYTES &&
                 fileBytes.size in 1..128 &&
@@ -486,7 +530,7 @@ internal data class PeerDriveSnapshot(
             require(flags in 0..1 && (kind == PROFILE_KIND || (kind == ROSTER_KIND && flags == 0)))
             val id = UUID(buf.long, buf.long)
             val sent = buf.long
-            require(generation > 0 && sent in now - PeerDriveMedia.DAY_MS..now + 300_000L)
+            require(generation in 1L..PhoneMembership.MAX_GENERATION && PeerPacketClock.isValidMilliseconds(sent, now))
             val sizeLong = buf.int.toLong() and 0xFFFF_FFFFL
             require(sizeLong in 1L..PHONE_ROSTER_MAX_PAYLOAD_BYTES.toLong())
             val size = sizeLong.toInt()
@@ -524,7 +568,20 @@ internal interface PeerDriveTransport {
         kind: String,
     ): String
 
+    suspend fun uploadFile(
+        uid: String,
+        recipients: Set<String>,
+        ciphertextFile: File,
+        transferId: String,
+        kind: String,
+    ): String = upload(uid, recipients, ciphertextFile.readBytes(), transferId, kind)
+
     suspend fun download(uid: String, fileId: String, limit: Long): ByteArray
+
+    suspend fun downloadToFile(uid: String, fileId: String, limit: Long, destinationFile: File) {
+        val bytes = download(uid, fileId, limit)
+        MediaStoragePaths.writeAtomically(destinationFile, bytes)
+    }
 
     suspend fun delete(uid: String, fileId: String)
 
@@ -549,9 +606,43 @@ internal class GoogleDrivePeerTransport(
         linkReader = true,
     )
 
+    override suspend fun uploadFile(
+        uid: String,
+        recipients: Set<String>,
+        ciphertextFile: File,
+        transferId: String,
+        kind: String,
+    ): String = driveAccess().files.deliverPeerFile(
+        uid = uid,
+        addresses = recipients,
+        ciphertextFile = ciphertextFile,
+        transferId = transferId,
+        kind = kind,
+        linkReader = true,
+    )
+
     override suspend fun download(uid: String, fileId: String, limit: Long): ByteArray =
-        if (fileId.startsWith("cks_") || fileId.startsWith("ck1_")) CloudKitDelivery.download(fileId, limit)
-        else driveAccess().files.download(uid, fileId, limit)
+        when (val backend = CloudKitDelivery.parseBackend(fileId)) {
+            is CloudKitDelivery.StorageBackend.Unsupported ->
+                throw UnsupportedDeliveryFormatException(backend.prefix)
+            is CloudKitDelivery.StorageBackend.CloudKitShare,
+            is CloudKitDelivery.StorageBackend.CloudKitPublic,
+            -> CloudKitDelivery.download(fileId, limit)
+            is CloudKitDelivery.StorageBackend.GoogleDrive ->
+                driveAccess().files.download(uid, fileId, limit)
+        }
+
+    override suspend fun downloadToFile(uid: String, fileId: String, limit: Long, destinationFile: File) {
+        when (val backend = CloudKitDelivery.parseBackend(fileId)) {
+            is CloudKitDelivery.StorageBackend.Unsupported ->
+                throw UnsupportedDeliveryFormatException(backend.prefix)
+            is CloudKitDelivery.StorageBackend.CloudKitShare,
+            is CloudKitDelivery.StorageBackend.CloudKitPublic,
+            -> CloudKitDelivery.downloadToFile(fileId, limit, destinationFile)
+            is CloudKitDelivery.StorageBackend.GoogleDrive ->
+                driveAccess().files.downloadToFile(uid, fileId, limit, destinationFile)
+        }
+    }
 
     override suspend fun delete(uid: String, fileId: String) {
         driveAccess().files.delete(uid, fileId)
@@ -563,7 +654,7 @@ internal class GoogleDrivePeerTransport(
 }
 
 @Serializable
-private data class StoredDriveMediaItem(
+internal data class StoredDriveMediaItem(
     val peer: String,
     val route: String,
     val type: Int,
@@ -576,6 +667,120 @@ private data class StoredDriveMediaItem(
     val contentKeyB64: String,
     val fileId: String,
     val senderName: String = "",
+    val committedToInbox: Boolean = false,
+    val forwardedToPeers: Boolean = false,
+    val bridgedToCloud: Boolean = false,
+    val firstSeenMs: Long = 0L,
+) {
+    val canonicalId: String get() = canonicalTransferId(id)
+
+    fun toPointer(): PeerDriveMedia? = runCatching {
+        PeerDriveMedia(
+            type = type,
+            group = group,
+            generation = generation,
+            toOwner = toOwner,
+            id = UUID.fromString(id),
+            sent = sent,
+            size = size,
+            contentKey = Base64.getUrlDecoder().decode(contentKeyB64),
+            fileId = fileId,
+            senderName = senderName,
+        )
+    }.getOrNull()
+
+    companion object {
+        fun from(peer: String, route: String, pointer: PeerDriveMedia, nowMs: Long) = StoredDriveMediaItem(
+            peer = peer,
+            route = route,
+            type = pointer.type,
+            group = membershipGroupId(pointer.group),
+            generation = pointer.generation,
+            toOwner = pointer.toOwner,
+            id = canonicalTransferId(pointer.id),
+            sent = pointer.sent,
+            size = pointer.size,
+            contentKeyB64 = pointer.contentKey.web64(),
+            fileId = pointer.fileId,
+            senderName = pointer.senderName,
+            firstSeenMs = nowMs,
+        )
+    }
+}
+
+@Serializable
+internal data class StoredDriveSnapshotItem(
+    val peer: String,
+    val route: String = "",
+    val kind: Int,
+    val group: String,
+    val generation: Long,
+    val toOwner: Boolean,
+    val id: String,
+    val sent: Long,
+    val size: Int,
+    val contentKeyB64: String,
+    val fileId: String,
+    val firstSeenMs: Long = 0L,
+) {
+    val canonicalId: String get() = canonicalTransferId(id)
+    val scopeKey: String get() = route.ifEmpty { peer }
+
+    fun toPointer(): PeerDriveSnapshot? = runCatching {
+        PeerDriveSnapshot(
+            kind = kind,
+            group = group,
+            generation = generation,
+            toOwner = toOwner,
+            id = UUID.fromString(id),
+            sent = sent,
+            size = size,
+            contentKey = Base64.getUrlDecoder().decode(contentKeyB64),
+            fileId = fileId,
+        )
+    }.getOrNull()
+
+    companion object {
+        fun from(peer: String, route: String, pointer: PeerDriveSnapshot, nowMs: Long) = StoredDriveSnapshotItem(
+            peer = peer,
+            route = route,
+            kind = pointer.kind,
+            group = membershipGroupId(pointer.group),
+            generation = pointer.generation,
+            toOwner = pointer.toOwner,
+            id = canonicalTransferId(pointer.id),
+            sent = pointer.sent,
+            size = pointer.size,
+            contentKeyB64 = pointer.contentKey.web64(),
+            fileId = pointer.fileId,
+            firstSeenMs = nowMs,
+        )
+    }
+}
+
+@Serializable
+internal data class TrackedDriveUpload(
+    val transferId: String,
+    val fileId: String,
+    val pendingPeers: Set<String>,
+    val createdAtMs: Long,
+)
+
+/** Durable retry entry for an undelivered per-recipient `FPD1` pointer after a partial multi-recipient send (F074). */
+@Serializable
+internal data class StoredOutboundPointer(
+    val fileId: String,
+    val peer: String,
+    val type: Int,
+    val group: String,
+    val generation: Long,
+    val toOwner: Boolean,
+    val id: String,
+    val sent: Long,
+    val size: Int,
+    val contentKeyB64: String,
+    val senderName: String = "",
+    val createdAtMs: Long,
 ) {
     fun toPointer(): PeerDriveMedia? = runCatching {
         PeerDriveMedia(
@@ -593,73 +798,22 @@ private data class StoredDriveMediaItem(
     }.getOrNull()
 
     companion object {
-        fun from(peer: String, route: String, pointer: PeerDriveMedia) = StoredDriveMediaItem(
-            peer = peer,
-            route = route,
-            type = pointer.type,
-            group = pointer.group,
-            generation = pointer.generation,
-            toOwner = pointer.toOwner,
-            id = pointer.id.toString(),
-            sent = pointer.sent,
-            size = pointer.size,
-            contentKeyB64 = pointer.contentKey.web64(),
-            fileId = pointer.fileId,
-            senderName = pointer.senderName,
-        )
-    }
-}
-
-@Serializable
-private data class StoredDriveSnapshotItem(
-    val peer: String,
-    val kind: Int,
-    val group: String,
-    val generation: Long,
-    val toOwner: Boolean,
-    val id: String,
-    val sent: Long,
-    val size: Int,
-    val contentKeyB64: String,
-    val fileId: String,
-) {
-    fun toPointer(): PeerDriveSnapshot? = runCatching {
-        PeerDriveSnapshot(
-            kind = kind,
-            group = group,
-            generation = generation,
-            toOwner = toOwner,
-            id = UUID.fromString(id),
-            sent = sent,
-            size = size,
-            contentKey = Base64.getUrlDecoder().decode(contentKeyB64),
+        fun from(fileId: String, peer: String, pointer: PeerDriveMedia, createdAtMs: Long) = StoredOutboundPointer(
             fileId = fileId,
-        )
-    }.getOrNull()
-
-    companion object {
-        fun from(peer: String, pointer: PeerDriveSnapshot) = StoredDriveSnapshotItem(
             peer = peer,
-            kind = pointer.kind,
-            group = pointer.group,
+            type = pointer.type,
+            group = membershipGroupId(pointer.group),
             generation = pointer.generation,
             toOwner = pointer.toOwner,
-            id = pointer.id.toString(),
+            id = canonicalTransferId(pointer.id),
             sent = pointer.sent,
             size = pointer.size,
             contentKeyB64 = pointer.contentKey.web64(),
-            fileId = pointer.fileId,
+            senderName = pointer.senderName,
+            createdAtMs = createdAtMs,
         )
     }
 }
-
-@Serializable
-private data class TrackedDriveUpload(
-    val transferId: String,
-    val fileId: String,
-    val pendingPeers: Set<String>,
-    val createdAtMs: Long,
-)
 
 /**
  * Encrypted delivery engine for cross-platform (iPhone ↔ Android) paired groups.
@@ -674,22 +828,37 @@ internal class PhoneMedia(
     private val uid: () -> String?,
     private val onInbox: (String) -> Unit,
     private val drive: PeerDriveTransport? = null,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val monotonicClockMs: () -> Long = ::defaultMonotonicClockMs,
+    private val bridgePeerMediaToCloud: (suspend (uid: String, groupId: String, mediaFile: File, type: Int, senderName: String?) -> Unit)? = null,
 ) {
     private val files = context.filesDir
     private val root = File(context.noBackupFilesDir, "peer-media")
+    private val stagingDir = File(context.cacheDir, "peer-media-staging")
     private val history = context.getSharedPreferences("peer_media_receipts", Context.MODE_PRIVATE)
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
     private val queueLock = Any()
     private val syncMutex = Mutex()
+    private val housekeepingMutex = Mutex()
+    private val syncGeneration = AtomicLong(0L)
     private val activeDownloads = MutableStateFlow(emptySet<String>())
     val isReceiving = activeDownloads.map { it.isNotEmpty() }.distinctUntilChanged()
+    private val inFlightDeletions = ConcurrentHashMap.newKeySet<String>()
     private val backgroundWaiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private val lastProfileDigest = ConcurrentHashMap<String, String>()
     private val lastRosterDigest = ConcurrentHashMap<String, String>()
     private val lastRosterRequestMs = ConcurrentHashMap<String, Long>()
+    private val lastDuplicateAckMs = ConcurrentHashMap<String, Long>()
     @Volatile
-    private var lastDrivePruneMs: Long = 0L
+    private var lastDrivePruneMonotonicMs: Long? = null
     @Volatile
     private var syncJob: Job? = null
+
+    private fun activeKey(route: String, kind: String, id: String): String =
+        "$route:$kind:${canonicalTransferId(id)}"
 
     fun foreground(value: Boolean) {
         if (value) refresh()
@@ -705,33 +874,45 @@ internal class PhoneMedia(
                 generation = row.generation,
                 toOwner = true,
                 id = UUID.randomUUID(),
-                sent = System.currentTimeMillis(),
+                sent = clockMs(),
             )
             runCatching { push.sendSilentControl(user, row.peer, ack.encode()) }
         }
     }
 
-    @Synchronized fun stop() {
+    @Synchronized
+    fun stop() {
+        syncGeneration.incrementAndGet()
         syncJob?.cancel()
         syncJob = null
     }
 
     @Synchronized
     fun onAccountTransition() {
+        syncGeneration.incrementAndGet()
         syncJob?.cancel()
         syncJob = null
         val waiters = backgroundWaiters.values.toList()
         backgroundWaiters.clear()
         waiters.forEach { it.cancel() }
+        inFlightDeletions.clear()
         lastProfileDigest.clear()
         lastRosterDigest.clear()
         lastRosterRequestMs.clear()
+        lastDuplicateAckMs.clear()
+        lastDrivePruneMonotonicMs = null
     }
 
+    /**
+     * Atomically clears all route receipts AND account-scoped pending/tracked Drive queues for [user]
+     * on account deletion or destructive key reset, returning tracked Drive file IDs for remote deletion (F078).
+     */
     @Synchronized
-    fun deleteAccountTransferData(routes: Set<String>) {
+    fun deleteAccountTransferData(user: String, routes: Set<String>): List<String> {
         onAccountTransition()
+        val trackedFileIds: List<String>
         synchronized(queueLock) {
+            trackedFileIds = loadTrackedUploadsLocked(user).map { it.fileId }.distinct()
             val editor = history.edit()
             for (route in routes) {
                 val directory = File(root, route)
@@ -740,23 +921,50 @@ internal class PhoneMedia(
                 }
                 editor.remove("ids.$route").remove(route).remove("updated.$route")
             }
+            val pMedia = pendingMediaKey(user)
+            val pSnaps = pendingSnapshotsKey(user)
+            val tUploads = trackedUploadsKey(user)
+            val oPointers = outboundPointersKey(user)
+            editor.remove(pMedia).remove(pSnaps).remove(tUploads).remove(oPointers)
             check(editor.commit()) { "Unable to delete account peer transfer receipts." }
+            check(
+                !history.contains(pMedia) &&
+                    !history.contains(pSnaps) &&
+                    !history.contains(tUploads) &&
+                    !history.contains(oPointers),
+            ) { "Account peer transfer queues were not cleared." }
         }
+        return trackedFileIds
     }
 
+    @Synchronized
     fun refresh() {
-        pruneRouteMetadata(System.currentTimeMillis())
+        pruneRouteMetadata(clockMs())
         val current = syncJob
         if (current?.isActive == true) return
+        val generation = syncGeneration.incrementAndGet()
         syncJob = scope.launch(Dispatchers.IO) {
             val user = uid() ?: return@launch
-            pruneExpiredLocalState(user)
-            syncPendingDownloads(user)
-            publishPendingProfilesAndRosters(user)
-            val now = System.currentTimeMillis()
-            if (drive != null && now - lastDrivePruneMs >= PRUNE_INTERVAL_MS) {
-                lastDrivePruneMs = now
-                runCatching { drive.pruneExpired(user) }
+            if (syncGeneration.get() != generation) return@launch
+            syncMutex.withLock {
+                if (syncGeneration.get() != generation || user != uid()) return@withLock
+                pruneExpiredLocalState(user)
+                retryPendingDeletions(user, generation)
+                retryPendingOutboundPointers(user, generation)
+                syncPendingDownloadsLocked(user, generation = generation)
+            }
+            if (syncGeneration.get() != generation || user != uid()) return@launch
+            housekeepingMutex.withLock {
+                if (syncGeneration.get() != generation || user != uid()) return@withLock
+                publishPendingProfilesAndRosters(user, generation)
+                val nowMono = monotonicClockMs()
+                val lastPrune = lastDrivePruneMonotonicMs
+                if (drive != null && (lastPrune == null || nowMono - lastPrune >= PRUNE_INTERVAL_MS)) {
+                    val pruned = runCatching { drive.pruneExpired(user) }.isSuccess
+                    if (pruned && syncGeneration.get() == generation && user == uid()) {
+                        lastDrivePruneMonotonicMs = monotonicClockMs()
+                    }
+                }
             }
         }
     }
@@ -765,36 +973,71 @@ internal class PhoneMedia(
         val ordered = LinkedHashSet<String>()
         val csv = history.getString("ids.$route", null)
         if (!csv.isNullOrEmpty()) {
-            csv.split(",").filterTo(ordered) { it.isNotEmpty() }
+            csv.split(",").filter { it.isNotEmpty() }.mapTo(ordered) { canonicalTransferId(it) }
         }
         runCatching { history.getStringSet(route, null) }.getOrNull()?.let { legacy ->
-            ordered.addAll(legacy)
+            legacy.mapTo(ordered) { canonicalTransferId(it) }
         }
         return ordered
     }
 
     fun alreadyReceived(route: String, id: String): Boolean = synchronized(queueLock) {
-        id in readOrderedReceipts(route)
+        canonicalTransferId(id) in readOrderedReceipts(route)
+    }
+
+    internal fun shouldSendDuplicateAck(route: String, kind: String, id: String): Boolean {
+        val key = activeKey(route, kind, id)
+        val nowMono = monotonicClockMs()
+        val prev = lastDuplicateAckMs[key]
+        if (prev != null && nowMono - prev < DUPLICATE_ACK_THROTTLE_MS) return false
+        lastDuplicateAckMs[key] = nowMono
+        return true
     }
 
     private fun recordReceipt(route: String, id: String) {
+        val canonical = canonicalTransferId(id)
         synchronized(queueLock) {
             val receipts = readOrderedReceipts(route)
-            receipts.add(id)
+            receipts.add(canonical)
             val trimmed = receipts.toList().takeLast(2048)
             history.edit()
                 .putString("ids.$route", trimmed.joinToString(","))
-                .putLong("updated.$route", System.currentTimeMillis())
+                .putLong("updated.$route", clockMs())
                 .remove(route)
                 .commit()
         }
     }
 
     internal fun retireRoute(route: String) {
+        val user = uid()
+        val discardedMediaIds = mutableListOf<String>()
         synchronized(queueLock) {
-            history.edit().remove("ids.$route").remove(route).remove("updated.$route").commit()
+            val editor = history.edit()
+                .remove("ids.$route")
+                .remove(route)
+                .remove("updated.$route")
+            if (user != null) {
+                val media = loadPendingMediaLocked(user)
+                val (dropping, keeping) = media.partition { it.route == route }
+                if (dropping.isNotEmpty()) {
+                    dropping.mapTo(discardedMediaIds) { it.canonicalId }
+                    writePendingMediaToEditor(editor, user, keeping)
+                }
+                val snaps = loadPendingSnapshotsLocked(user)
+                val keepingSnaps = snaps.filterNot { it.route == route }
+                if (keepingSnaps.size != snaps.size) {
+                    writePendingSnapshotsToEditor(editor, user, keepingSnaps)
+                }
+            }
+            editor.commit()
         }
         runCatching { File(root, route).deleteRecursively() }
+        if (user != null && discardedMediaIds.isNotEmpty()) {
+            for (mediaId in discardedMediaIds) {
+                push.markPendingPeerMediaResolved(user, mediaId, route = route)
+            }
+            push.notifyNotificationsChanged(user, alertNewArrival = false)
+        }
     }
 
     internal fun retireChannel(channel: PeerChannel) {
@@ -802,7 +1045,163 @@ internal class PhoneMedia(
         refresh()
     }
 
+    /**
+     * Prunes queued downloads, outbound pointer retries, and tracked upload expectations for an
+     * unpaired/removed peer, triggering blob deletion when a tracked upload's pendingPeers empties (F074, F166).
+     */
+    internal fun retirePeer(user: String, peer: String) {
+        val droppedMedia = mutableListOf<Pair<String, String>>()
+        val emptiedFileIds = mutableListOf<String>()
+        synchronized(queueLock) {
+            val editor = history.edit()
+            val media = loadPendingMediaLocked(user)
+            val (dropMedia, keepMedia) = media.partition { it.peer == peer }
+            if (dropMedia.isNotEmpty()) {
+                dropMedia.mapTo(droppedMedia) { it.route to it.canonicalId }
+                writePendingMediaToEditor(editor, user, keepMedia)
+            }
+            val snaps = loadPendingSnapshotsLocked(user)
+            val keepSnaps = snaps.filterNot { it.peer == peer }
+            if (keepSnaps.size != snaps.size) {
+                writePendingSnapshotsToEditor(editor, user, keepSnaps)
+            }
+            val outbound = loadOutboundPointersLocked(user)
+            val keepOutbound = outbound.filterNot { it.peer == peer }
+            if (keepOutbound.size != outbound.size) {
+                writeOutboundPointersToEditor(editor, user, keepOutbound)
+            }
+            val uploads = loadTrackedUploadsLocked(user)
+            var uploadsChanged = false
+            val nextUploads = uploads.map { upload ->
+                if (peer in upload.pendingPeers) {
+                    uploadsChanged = true
+                    val remaining = upload.pendingPeers - peer
+                    if (remaining.isEmpty()) emptiedFileIds += upload.fileId
+                    upload.copy(pendingPeers = remaining)
+                } else {
+                    upload
+                }
+            }
+            if (uploadsChanged) {
+                writeTrackedUploadsToEditor(editor, user, nextUploads)
+            }
+            editor.commit()
+        }
+        if (droppedMedia.isNotEmpty()) {
+            for ((route, mediaId) in droppedMedia) {
+                push.markPendingPeerMediaResolved(user, mediaId, route = route)
+            }
+            push.notifyNotificationsChanged(user, alertNewArrival = false)
+        }
+        for (fileId in emptiedFileIds) {
+            scope.launch(Dispatchers.IO) { deleteDelivery(user, fileId) }
+        }
+    }
+
+    /**
+     * Synchronously migrates receipts, pending media, pending snapshots, tracked upload pendingPeers,
+     * and outbound pointer retries across an FPK1/FPK2 key rotation BEFORE `PeerPush.store()` triggers `refresh()` (F015).
+     */
+    internal fun migrateChannel(
+        user: String,
+        oldPeer: String,
+        newPeer: String,
+        old: PeerChannel,
+        new: PeerChannel,
+        triggerRefresh: Boolean = true,
+    ) {
+        val routeChanged = old.incoming != new.incoming
+        val peerChanged = oldPeer.isNotEmpty() && newPeer.isNotEmpty() && oldPeer != newPeer
+        if (!routeChanged && !peerChanged) return
+        synchronized(queueLock) {
+            val change = history.edit()
+            if (routeChanged) {
+                val migrated = LinkedHashSet<String>()
+                migrated.addAll(readOrderedReceipts(old.incoming))
+                migrated.addAll(readOrderedReceipts(new.incoming))
+                change.putString("ids.${new.incoming}", migrated.toList().takeLast(2048).joinToString(","))
+                    .remove("ids.${old.incoming}")
+                    .remove(old.incoming)
+                val updated = history.getLong("updated.${old.incoming}", 0L)
+                if (updated > history.getLong("updated.${new.incoming}", 0L)) {
+                    change.putLong("updated.${new.incoming}", updated)
+                }
+                change.remove("updated.${old.incoming}")
+            }
+
+            val media = loadPendingMediaLocked(user)
+            val migratedMedia = media.map { item ->
+                val matchesRoute = routeChanged && item.route == old.incoming
+                val matchesPeer = peerChanged && item.peer == oldPeer
+                if (!matchesRoute && !matchesPeer) {
+                    item
+                } else {
+                    item.copy(
+                        peer = if (matchesPeer) newPeer else item.peer,
+                        route = if (matchesRoute || (routeChanged && matchesPeer)) new.incoming else item.route,
+                    )
+                }
+            }
+            if (migratedMedia != media) {
+                writePendingMediaToEditor(change, user, migratedMedia)
+            }
+
+            val snaps = loadPendingSnapshotsLocked(user)
+            val migratedSnaps = snaps.map { item ->
+                val matchesRoute = routeChanged && item.route == old.incoming
+                val matchesPeer = peerChanged && item.peer == oldPeer
+                if (!matchesRoute && !matchesPeer) {
+                    item
+                } else {
+                    item.copy(
+                        peer = if (matchesPeer) newPeer else item.peer,
+                        route = if (matchesRoute || (routeChanged && matchesPeer) || (routeChanged && item.route.isEmpty() && item.peer == oldPeer)) {
+                            new.incoming
+                        } else {
+                            item.route
+                        },
+                    )
+                }
+            }
+            if (migratedSnaps != snaps) {
+                writePendingSnapshotsToEditor(change, user, migratedSnaps)
+            }
+
+            if (peerChanged) {
+                val uploads = loadTrackedUploadsLocked(user)
+                val migratedUploads = uploads.map { upload ->
+                    if (oldPeer in upload.pendingPeers) {
+                        upload.copy(pendingPeers = (upload.pendingPeers - oldPeer) + newPeer)
+                    } else {
+                        upload
+                    }
+                }
+                if (migratedUploads != uploads) {
+                    writeTrackedUploadsToEditor(change, user, migratedUploads)
+                }
+
+                val outbound = loadOutboundPointersLocked(user)
+                val migratedOutbound = outbound.map { ptr ->
+                    if (ptr.peer == oldPeer) ptr.copy(peer = newPeer) else ptr
+                }
+                if (migratedOutbound != outbound) {
+                    writeOutboundPointersToEditor(change, user, migratedOutbound)
+                }
+            }
+            check(change.commit())
+        }
+        if (routeChanged) {
+            runCatching { File(root, old.incoming).deleteRecursively() }
+        }
+        if (triggerRefresh) refresh()
+    }
+
     internal fun migrateChannel(old: PeerChannel, new: PeerChannel) {
+        val user = uid()
+        if (user != null) {
+            migrateChannel(user = user, oldPeer = "", newPeer = "", old = old, new = new, triggerRefresh = true)
+            return
+        }
         if (old.incoming == new.incoming) return
         synchronized(queueLock) {
             val migrated = LinkedHashSet<String>()
@@ -826,11 +1225,15 @@ internal class PhoneMedia(
             val changes = history.edit()
             val all = history.all
             for ((key, value) in all) {
-                if (key.startsWith("updated.") && value is Long && value < now - 2 * PeerDriveMedia.DAY_MS) {
-                    val route = key.removePrefix("updated.")
-                    changes.remove(key).remove("ids.$route").remove(route)
+                if (key.startsWith("updated.") && value is Long) {
+                    val effective = minOf(value, now)
+                    if (effective < now - 2 * PeerDriveMedia.DAY_MS) {
+                        val route = key.removePrefix("updated.")
+                        changes.remove(key).remove("ids.$route").remove(route)
+                    } else if (effective != value) {
+                        changes.putLong(key, effective)
+                    }
                 } else if (key.startsWith("ids.") || value is Set<*>) {
-                    // Histories written before route stamps existed start their retention now (#85 C0141).
                     val route = if (key.startsWith("ids.")) key.removePrefix("ids.") else key
                     if ("updated.$route" !in all) changes.putLong("updated.$route", now)
                 }
@@ -845,29 +1248,72 @@ internal class PhoneMedia(
     suspend fun syncInBackground(
         peerId: String?,
         expectedMediaId: String? = null,
-        timeoutMs: Long = 15_000L,
+        timeoutMs: Long = 90_000L,
     ): Boolean = withContext(Dispatchers.IO) {
         val user = uid() ?: return@withContext false
         if (drive == null) return@withContext false
+        val expectedCanonical = expectedMediaId?.let(::canonicalTransferId)
 
-        if (expectedMediaId != null) {
+        if (expectedCanonical != null) {
             val pending = loadPendingMedia(user)
-            val matching = pending.firstOrNull { it.id.equals(expectedMediaId, ignoreCase = true) }
-            if (matching != null && alreadyReceived(matching.route, matching.id)) {
-                removePendingMedia(user, matching.id)
+            val matching = pending.firstOrNull {
+                it.canonicalId == expectedCanonical && (peerId.isNullOrBlank() || it.peer == peerId)
+            }
+            if (matching != null && alreadyReceived(matching.route, matching.canonicalId)) {
+                discardPendingMedia(user, matching.route, matching.canonicalId)
                 return@withContext true
             }
         }
 
         val result = withTimeoutOrNull(timeoutMs) {
-            syncPendingDownloads(user, filterPeerId = peerId, expectedMediaId = expectedMediaId)
-            if (expectedMediaId == null) {
-                true
-            } else {
-                loadPendingMedia(user).none { it.id.equals(expectedMediaId, ignoreCase = true) }
+            syncMutex.withLock {
+                if (user != uid()) return@withLock false
+                if (expectedCanonical != null) {
+                    // Process the expected item first in its own slice so queued bursts cannot starve it (F113).
+                    val mediaItems = loadPendingMedia(user)
+                        .filter { peerId.isNullOrBlank() || it.peer == peerId }
+                    val expectedItem = mediaItems.firstOrNull { it.canonicalId == expectedCanonical }
+                    if (expectedItem != null) {
+                        downloadMediaItem(user, drive, expectedItem)
+                    }
+                    val remainingExpected = loadPendingMedia(user).any {
+                        it.canonicalId == expectedCanonical && (peerId.isNullOrBlank() || it.peer == peerId)
+                    }
+                    if (!remainingExpected) {
+                        // Also drain other queued items if budget remains without failing the completed item.
+                        for (other in mediaItems.filterNot { it.canonicalId == expectedCanonical }) {
+                            if (user != uid()) break
+                            downloadMediaItem(user, drive, other)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    syncPendingDownloadsLocked(user, filterPeerId = peerId, expectedMediaId = null)
+                    true
+                }
             }
         }
         result == true
+    }
+
+    /** Runs a bounded suspending snapshot sync (awaited inside FCM followUps; F075). */
+    internal suspend fun syncPendingSnapshots(
+        user: String,
+        filterPeerId: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        val transport = drive ?: return@withContext
+        syncMutex.withLock {
+            if (user != uid()) return@withLock
+            val snapshots = loadPendingSnapshots(user)
+                .filter { filterPeerId.isNullOrBlank() || it.peer == filterPeerId }
+            for (item in snapshots) {
+                coroutineContext.ensureActive()
+                if (user != uid()) return@withLock
+                downloadSnapshotItem(user, transport, item)
+            }
+        }
     }
 
     /**
@@ -878,54 +1324,183 @@ internal class PhoneMedia(
         type: Int,
         targets: List<PhoneMembership>,
         id: UUID = UUID.randomUUID(),
-        sent: Long = System.currentTimeMillis(),
+        sent: Long = clockMs(),
         sender: String? = null,
+        expectedUser: String? = null,
+        allowActiveSubset: Boolean = false,
     ) = withContext(Dispatchers.IO) {
         require(bytes.size in 1..PeerDriveMedia.MAX_SIZE && type in 1..4 && targets.isNotEmpty())
-        val user = requireNotNull(uid())
-        val transport = drive ?: throw CloudSyncError.PermissionDenied("Allow Google Drive access to share media.")
-        val current = push.memberships()
-        require(targets.all { it.state == MEMBER && it in current })
-
-        val byGroup = targets.groupBy { it.group.lowercase(Locale.ROOT) }
-        for ((index, groupTargets) in byGroup.values.withIndex()) {
-            val id = if (index == 0) id else UUID.randomUUID()
-            val groupId = groupTargets.first().group
-            val (ciphertext, contentKey) = PeerDriveMedia.seal(
-                plaintext = bytes,
-                group = groupId,
+        stagingDir.mkdirs()
+        val tempPlain = File(stagingDir, "plain-${UUID.randomUUID()}.bin")
+        try {
+            MediaStoragePaths.writeAtomically(tempPlain, bytes)
+            enqueueFile(
+                file = tempPlain,
                 type = type,
+                targets = targets,
                 id = id,
+                sent = sent,
+                sender = sender,
+                expectedUser = expectedUser,
+                allowActiveSubset = allowActiveSubset,
             )
-            val fileId = transport.upload(
-                uid = user,
-                recipients = emptySet(),
-                ciphertext = ciphertext,
-                transferId = id.toString(),
-                kind = if (type >= 3) "video" else "photo",
-            )
+        } finally {
+            tempPlain.delete()
+        }
+    }
 
+    /**
+     * Streaming file-backed peer media enqueue keeping 64 MiB video payloads off the JVM heap (F112),
+     * re-verifying account and membership across suspensions (F081), stamping upload clock (F176),
+     * and persisting durable outbound pointer retries for partial multi-recipient failures (F074).
+     */
+    suspend fun enqueueFile(
+        file: File,
+        type: Int,
+        targets: List<PhoneMembership>,
+        id: UUID = UUID.randomUUID(),
+        sent: Long = clockMs(),
+        sender: String? = null,
+        expectedUser: String? = null,
+        allowActiveSubset: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
+        val plainLength = file.length()
+        require(file.isFile && plainLength in 1L..PeerDriveMedia.MAX_SIZE.toLong() && type in 1..4 && targets.isNotEmpty())
+        val user = expectedUser ?: requireNotNull(uid())
+        if (uid() != user) throw CloudSyncError.AccountUnavailable("Signed-in account changed during peer media send.")
+        val transport = drive ?: throw CloudSyncError.PermissionDenied("Allow Google Drive access to share media.")
+        val initialMembers = push.memberships()
+        val validatedTargets = if (allowActiveSubset) {
+            targets.filter { it.state == MEMBER && it in initialMembers }.also {
+                if (it.isEmpty()) return@withContext
+            }
+        } else {
+            require(targets.all { it.state == MEMBER && it in initialMembers })
+            targets
+        }
+
+        val byGroup = validatedTargets.groupBy { membershipGroupId(it.group) }
+        val cleanSender = clampUtf8(FlashPreview.from(sender, type).sender, 64)
+        stagingDir.mkdirs()
+
+        for ((index, groupTargets) in byGroup.values.withIndex()) {
+            coroutineContext.ensureActive()
+            if (uid() != user) throw CloudSyncError.AccountUnavailable("Signed-in account changed during peer media send.")
+            val transferId = if (index == 0) id else UUID.randomUUID()
+            val canonicalId = canonicalTransferId(transferId)
+            val groupId = groupTargets.first().group
+            val cipherFile = File(stagingDir, "cipher-$canonicalId-${UUID.randomUUID()}.bin")
+            val contentKey: ByteArray
+            val fileId: String
+            try {
+                contentKey = PeerDriveMedia.sealFile(
+                    plaintextFile = file,
+                    ciphertextFile = cipherFile,
+                    group = groupId,
+                    type = type,
+                    id = transferId,
+                )
+                fileId = transport.uploadFile(
+                    uid = user,
+                    recipients = emptySet(),
+                    ciphertextFile = cipherFile,
+                    transferId = canonicalId,
+                    kind = if (type >= 3) "video" else "photo",
+                )
+            } finally {
+                cipherFile.delete()
+            }
+
+            // Re-verify active account and active memberships after upload suspension (F081).
+            if (uid() != user) {
+                withContext(NonCancellable) {
+                    recordTrackedUpload(
+                        user,
+                        TrackedDriveUpload(
+                            transferId = canonicalId,
+                            fileId = fileId,
+                            pendingPeers = emptySet(),
+                            createdAtMs = clockMs(),
+                        ),
+                    )
+                    deleteDelivery(user, fileId)
+                }
+                throw CloudSyncError.AccountUnavailable("Signed-in account changed during peer media send.")
+            }
+            val currentMembers = push.memberships()
+            val activeTargets = groupTargets.filter { it.state == MEMBER && it in currentMembers }
+            if (activeTargets.isEmpty()) {
+                withContext(NonCancellable) {
+                    recordTrackedUpload(
+                        user,
+                        TrackedDriveUpload(
+                            transferId = canonicalId,
+                            fileId = fileId,
+                            pendingPeers = emptySet(),
+                            createdAtMs = clockMs(),
+                        ),
+                    )
+                    deleteDelivery(user, fileId)
+                }
+                if (allowActiveSubset) continue
+                throw IllegalArgumentException("No active group members remain for peer delivery.")
+            }
+
+            // Always stamp TrackedDriveUpload.createdAtMs from current upload time, NEVER stale forwarded sent (F176).
+            val uploadNow = clockMs()
             recordTrackedUpload(
                 user,
                 TrackedDriveUpload(
-                    transferId = id.toString(),
+                    transferId = canonicalId,
                     fileId = fileId,
-                    pendingPeers = groupTargets.map { it.peer }.toSet(),
-                    createdAtMs = sent,
+                    pendingPeers = activeTargets.map { it.peer }.toSet(),
+                    createdAtMs = uploadNow,
                 ),
             )
 
             var sentCount = 0
-            val cleanSender = clampUtf8(FlashPreview.from(sender, type).sender, 64)
-            for (row in groupTargets) {
+            val permanentlyPrunedPeers = mutableSetOf<String>()
+            val retryablePointers = mutableListOf<StoredOutboundPointer>()
+
+            for ((rowIndex, row) in activeTargets.withIndex()) {
+                if (uid() != user) {
+                    withContext(NonCancellable) {
+                        if (sentCount > 0) {
+                            for (remaining in activeTargets.subList(rowIndex, activeTargets.size)) {
+                                val remPointer = PeerDriveMedia(
+                                    type = type,
+                                    group = remaining.group,
+                                    generation = remaining.generation,
+                                    toOwner = !remaining.owned,
+                                    id = transferId,
+                                    sent = sent,
+                                    size = plainLength.toInt(),
+                                    contentKey = contentKey,
+                                    fileId = fileId,
+                                    senderName = cleanSender,
+                                )
+                                retryablePointers += StoredOutboundPointer.from(fileId, remaining.peer, remPointer, uploadNow)
+                            }
+                            enqueueOutboundPointers(user, retryablePointers)
+                        } else {
+                            removeOutboundPointersForFile(user, fileId)
+                            deleteDelivery(user, fileId)
+                        }
+                    }
+                    throw CloudSyncError.AccountUnavailable("Signed-in account changed during peer media send.")
+                }
+                if (row !in push.memberships()) {
+                    permanentlyPrunedPeers += row.peer
+                    continue
+                }
                 val pointer = PeerDriveMedia(
                     type = type,
                     group = row.group,
                     generation = row.generation,
                     toOwner = !row.owned,
-                    id = id,
+                    id = transferId,
                     sent = sent,
-                    size = bytes.size,
+                    size = plainLength.toInt(),
                     contentKey = contentKey,
                     fileId = fileId,
                     senderName = cleanSender,
@@ -934,71 +1509,138 @@ internal class PhoneMedia(
                     push.sendMediaPointer(user, row.peer, pointer)
                     sentCount++
                 } catch (cancelled: CancellationException) {
+                    withContext(NonCancellable) {
+                        if (sentCount > 0) {
+                            retryablePointers += StoredOutboundPointer.from(fileId, row.peer, pointer, uploadNow)
+                            for (remaining in activeTargets.subList(rowIndex + 1, activeTargets.size)) {
+                                val remPointer = PeerDriveMedia(
+                                    type = type,
+                                    group = remaining.group,
+                                    generation = remaining.generation,
+                                    toOwner = !remaining.owned,
+                                    id = transferId,
+                                    sent = sent,
+                                    size = plainLength.toInt(),
+                                    contentKey = contentKey,
+                                    fileId = fileId,
+                                    senderName = cleanSender,
+                                )
+                                retryablePointers += StoredOutboundPointer.from(fileId, remaining.peer, remPointer, uploadNow)
+                            }
+                            enqueueOutboundPointers(user, retryablePointers)
+                        } else {
+                            removeOutboundPointersForFile(user, fileId)
+                            deleteDelivery(user, fileId)
+                        }
+                    }
                     throw cancelled
+                } catch (_: IllegalArgumentException) {
+                    permanentlyPrunedPeers += row.peer
+                } catch (_: NoSuchElementException) {
+                    permanentlyPrunedPeers += row.peer
                 } catch (_: Exception) {
-                    FirebaseRuntime.safeLogWarn("PeerMedia", "Peer media pointer delivery deferred for one recipient")
+                    FirebaseRuntime.safeLogWarn("PeerMedia", "Peer media pointer delivery queued for durable retry")
+                    retryablePointers += StoredOutboundPointer.from(fileId, row.peer, pointer, uploadNow)
                 }
             }
 
+            if (permanentlyPrunedPeers.isNotEmpty()) {
+                prunePendingPeersFromUpload(user, fileId, permanentlyPrunedPeers)
+            }
+
             if (sentCount == 0) {
-                removeTrackedUpload(user, id.toString())
-                runCatching { transport.delete(user, fileId) }
+                removeOutboundPointersForFile(user, fileId)
+                // Durable deletion: keep TrackedDriveUpload (with empty pendingPeers) until Drive delete succeeds (F163).
+                withContext(NonCancellable) { deleteDelivery(user, fileId) }
                 throw IOException("Couldn’t deliver this flash to any group member. Check your connection and try again.")
+            }
+
+            if (retryablePointers.isNotEmpty()) {
+                enqueueOutboundPointers(user, retryablePointers)
             }
         }
     }
 
     internal fun enqueuePendingMedia(user: String, peer: String, route: String, pointer: PeerDriveMedia) {
+        val canonicalId = canonicalTransferId(pointer.id)
         synchronized(queueLock) {
-            val list = loadPendingMediaLocked(user).filterNot { it.id.equals(pointer.id.toString(), ignoreCase = true) }
-            val next = (list + StoredDriveMediaItem.from(peer, route, pointer)).takeLast(128)
+            // Scope pending media deduplication by composite (route, canonicalId) so distinct peers never collide (F161).
+            val list = loadPendingMediaLocked(user).filterNot {
+                it.route == route && it.canonicalId == canonicalId
+            }
+            val next = (list + StoredDriveMediaItem.from(peer, route, pointer, clockMs())).takeLast(128)
             savePendingMediaLocked(user, next)
         }
     }
 
-    internal fun handleIncomingSnapshot(user: String, peer: String, pointer: PeerDriveSnapshot) {
+    internal fun enqueueIncomingSnapshot(user: String, peer: String, route: String, pointer: PeerDriveSnapshot) {
+        val canonicalId = canonicalTransferId(pointer.id)
+        val scope = route.ifEmpty { peer }
         synchronized(queueLock) {
-            val list = loadPendingSnapshotsLocked(user).filterNot { it.id.equals(pointer.id.toString(), ignoreCase = true) }
-            val next = (list + StoredDriveSnapshotItem.from(peer, pointer)).takeLast(64)
+            val list = loadPendingSnapshotsLocked(user).filterNot {
+                it.scopeKey == scope && it.kind == pointer.kind && it.canonicalId == canonicalId
+            }
+            val next = (list + StoredDriveSnapshotItem.from(peer, route, pointer, clockMs())).takeLast(64)
             savePendingSnapshotsLocked(user, next)
         }
+    }
+
+    internal fun handleIncomingSnapshot(user: String, peer: String, pointer: PeerDriveSnapshot, route: String = "") {
+        enqueueIncomingSnapshot(user, peer, route, pointer)
         refresh()
     }
 
-    internal fun handleAck(user: String, peer: String, ack: PeerDriveAck) {
-        scope.launch(Dispatchers.IO) {
-            if (user != uid()) return@launch
-            val row = push.memberships().firstOrNull { it.peer == peer && ack.matches(it, inbound = true) } ?: return@launch
-            if (ack.kind == PeerDriveAck.Kind.ROSTER_REQUEST) {
-                if (!row.owned) return@launch
-                val key = "${row.group}:${row.peer}"
-                val now = System.currentTimeMillis()
-                val prev = lastRosterRequestMs[key] ?: 0L
-                if (now - prev < 5_000L) return@launch
-                lastRosterRequestMs[key] = now
-                publishRoster(user, row, force = true)
-                return@launch
-            }
+    /**
+     * Structured suspend handler for `FPD2` delivery ACKs and `ROSTER_REQUEST`s awaited inside
+     * `FlashpaperMessagingService` followUps (F075), retaining `TrackedDriveUpload` until Drive delete succeeds (F163).
+     */
+    internal suspend fun handleAck(user: String, peer: String, ack: PeerDriveAck) = withContext(Dispatchers.IO) {
+        if (user != uid()) return@withContext
+        val row = push.memberships().firstOrNull { it.peer == peer && ack.matches(it, inbound = true) }
+            ?: return@withContext
+        if (ack.kind == PeerDriveAck.Kind.ROSTER_REQUEST) {
+            if (!row.owned) return@withContext
+            val key = "${membershipGroupId(row.group)}:${row.peer}"
+            // Monotonic 5-second throttle immune to backward wall-clock steps (F193).
+            val nowMono = monotonicClockMs()
+            val prev = lastRosterRequestMs[key]
+            if (prev != null && nowMono - prev < ROSTER_REQUEST_THROTTLE_MS) return@withContext
+            lastRosterRequestMs[key] = nowMono
+            publishRoster(user, row, force = true)
+            return@withContext
+        }
 
-            var fileToDelete: String? = null
-            synchronized(queueLock) {
-                val uploads = loadTrackedUploadsLocked(user).toMutableList()
-                val idx = uploads.indexOfFirst { it.transferId.equals(ack.id.toString(), ignoreCase = true) }
-                if (idx >= 0) {
-                    val item = uploads[idx]
+        val canonicalAckId = canonicalTransferId(ack.id)
+        val emptiedFileIds = mutableListOf<String>()
+        synchronized(queueLock) {
+            val uploads = loadTrackedUploadsLocked(user).toMutableList()
+            var changed = false
+            val outbound = loadOutboundPointersLocked(user).toMutableList()
+            var outboundChanged = false
+            for (idx in uploads.indices) {
+                val item = uploads[idx]
+                if (canonicalTransferId(item.transferId) == canonicalAckId && peer in item.pendingPeers) {
                     val remaining = item.pendingPeers - peer
-                    if (remaining.isEmpty()) {
-                        fileToDelete = item.fileId
-                        uploads.removeAt(idx)
-                    } else {
-                        uploads[idx] = item.copy(pendingPeers = remaining)
+                    // Keep the TrackedDriveUpload entry with empty pendingPeers until drive.delete succeeds (F163).
+                    uploads[idx] = item.copy(pendingPeers = remaining)
+                    changed = true
+                    if (outbound.removeAll { it.fileId == item.fileId && it.peer == peer }) {
+                        outboundChanged = true
                     }
-                    saveTrackedUploadsLocked(user, uploads)
+                    if (remaining.isEmpty()) {
+                        emptiedFileIds += item.fileId
+                    }
                 }
             }
-            if (fileToDelete != null) {
-                runCatching { drive?.delete(user, requireNotNull(fileToDelete)) }
+            if (changed || outboundChanged) {
+                val editor = history.edit()
+                if (changed) writeTrackedUploadsToEditor(editor, user, uploads)
+                if (outboundChanged) writeOutboundPointersToEditor(editor, user, outbound)
+                editor.commit()
             }
+        }
+        for (fileId in emptiedFileIds) {
+            deleteDelivery(user, fileId)
         }
     }
 
@@ -1009,30 +1651,150 @@ internal class PhoneMedia(
             generation = pointer.generation,
             toOwner = !pointer.toOwner,
             id = pointer.id,
-            sent = System.currentTimeMillis(),
+            sent = clockMs(),
         )
         runCatching { push.sendSilentControl(user, peer, ack.encode()) }
     }
 
-    private suspend fun syncPendingDownloads(
+    /**
+     * Marks `pendingPeers = emptySet()` durably, awaits `drive.delete(user, fileId)`, and removes
+     * the `TrackedDriveUpload` entry ONLY after deletion succeeds (F163).
+     */
+    private suspend fun deleteDelivery(user: String, fileId: String) {
+        val transport = drive ?: return
+        synchronized(queueLock) {
+            val uploads = loadTrackedUploadsLocked(user)
+            val updated = uploads.map { if (it.fileId == fileId) it.copy(pendingPeers = emptySet()) else it }
+            if (updated != uploads) saveTrackedUploadsLocked(user, updated)
+        }
+        if (!inFlightDeletions.add(fileId)) return
+        try {
+            transport.delete(user, fileId)
+            removeTrackedUploadByFileId(user, fileId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            FirebaseRuntime.safeLogWarn("PeerMedia", "Drive delivery deletion deferred for retry")
+        } finally {
+            inFlightDeletions.remove(fileId)
+        }
+    }
+
+    private suspend fun retryPendingDeletions(user: String, generation: Long) {
+        if (drive == null) return
+        val now = clockMs()
+        val pending = synchronized(queueLock) { loadTrackedUploadsLocked(user) }
+        for (entry in pending) {
+            coroutineContext.ensureActive()
+            if (syncGeneration.get() != generation || user != uid()) return
+            val elapsed = WallClock.elapsed(entry.createdAtMs, now)
+            if (elapsed >= MAX_DELETE_RETRY_AGE_MS) {
+                removeTrackedUploadByFileId(user, entry.fileId)
+                removeOutboundPointersForFile(user, entry.fileId)
+                continue
+            }
+            if (entry.pendingPeers.isEmpty() || elapsed >= PeerDriveMedia.DAY_MS) {
+                removeOutboundPointersForFile(user, entry.fileId)
+                deleteDelivery(user, entry.fileId)
+            }
+        }
+    }
+
+    private suspend fun retryPendingOutboundPointers(user: String, generation: Long) {
+        val now = clockMs()
+        val pending = synchronized(queueLock) { loadOutboundPointersLocked(user) }
+        if (pending.isEmpty()) return
+        for (item in pending) {
+            coroutineContext.ensureActive()
+            if (syncGeneration.get() != generation || user != uid()) return
+            if (WallClock.elapsed(item.createdAtMs, now) >= PeerDriveMedia.DAY_MS) {
+                removeOutboundPointer(user, item.fileId, item.peer)
+                continue
+            }
+            val uploadStillWaiting = synchronized(queueLock) {
+                loadTrackedUploadsLocked(user).any { it.fileId == item.fileId && item.peer in it.pendingPeers }
+            }
+            if (!uploadStillWaiting) {
+                removeOutboundPointer(user, item.fileId, item.peer)
+                continue
+            }
+            val pointer = item.toPointer()
+            val isStillMember = pointer != null && push.memberships().any {
+                it.peer == item.peer && pointer.matches(it, inbound = false)
+            }
+            if (pointer == null || !isStillMember) {
+                removeOutboundPointer(user, item.fileId, item.peer)
+                prunePendingPeersFromUpload(user, item.fileId, setOf(item.peer))
+                continue
+            }
+            try {
+                push.sendMediaPointer(user, item.peer, pointer)
+                removeOutboundPointer(user, item.fileId, item.peer)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: IllegalArgumentException) {
+                removeOutboundPointer(user, item.fileId, item.peer)
+                prunePendingPeersFromUpload(user, item.fileId, setOf(item.peer))
+            } catch (_: NoSuchElementException) {
+                removeOutboundPointer(user, item.fileId, item.peer)
+                prunePendingPeersFromUpload(user, item.fileId, setOf(item.peer))
+            } catch (_: Exception) {
+                FirebaseRuntime.safeLogWarn("PeerMedia", "Outbound peer media pointer retry deferred")
+            }
+        }
+    }
+
+    private suspend fun prunePendingPeersFromUpload(user: String, fileId: String, peersToRemove: Set<String>) {
+        if (peersToRemove.isEmpty()) return
+        var becameEmpty = false
+        synchronized(queueLock) {
+            val uploads = loadTrackedUploadsLocked(user).toMutableList()
+            val idx = uploads.indexOfFirst { it.fileId == fileId }
+            if (idx >= 0) {
+                val remaining = uploads[idx].pendingPeers - peersToRemove
+                if (remaining != uploads[idx].pendingPeers) {
+                    uploads[idx] = uploads[idx].copy(pendingPeers = remaining)
+                    saveTrackedUploadsLocked(user, uploads)
+                    if (remaining.isEmpty()) becameEmpty = true
+                }
+            }
+        }
+        if (becameEmpty) {
+            deleteDelivery(user, fileId)
+        }
+    }
+
+    private suspend fun syncPendingDownloadsLocked(
         user: String,
         filterPeerId: String? = null,
         expectedMediaId: String? = null,
-    ) = syncMutex.withLock {
-        val transport = drive ?: return@withLock
+        generation: Long? = null,
+    ) {
+        val transport = drive ?: return
+        val expectedCanonical = expectedMediaId?.let(::canonicalTransferId)
         val mediaItems = loadPendingMedia(user)
             .filter { filterPeerId.isNullOrBlank() || it.peer == filterPeerId }
-            .sortedByDescending { expectedMediaId != null && it.id.equals(expectedMediaId, ignoreCase = true) }
+            .sortedByDescending { expectedCanonical != null && it.canonicalId == expectedCanonical }
         for (item in mediaItems) {
-            if (user != uid()) return@withLock
+            coroutineContext.ensureActive()
+            if (user != uid() || (generation != null && syncGeneration.get() != generation)) return
             downloadMediaItem(user, transport, item)
         }
         val snapshots = loadPendingSnapshots(user)
             .filter { filterPeerId.isNullOrBlank() || it.peer == filterPeerId }
         for (item in snapshots) {
-            if (user != uid()) return@withLock
+            coroutineContext.ensureActive()
+            if (user != uid() || (generation != null && syncGeneration.get() != generation)) return
             downloadSnapshotItem(user, transport, item)
         }
+    }
+
+    /** Single discard helper ensuring `pending.media.<uid>` and notification badges always stay in sync (F015, F166). */
+    private fun discardPendingMedia(user: String, route: String, id: String) {
+        val canonical = canonicalTransferId(id)
+        removePendingMedia(user, route, canonical)
+        push.markPendingPeerMediaResolved(user, canonical, route = route)
+        push.notifyNotificationsChanged(user, alertNewArrival = false)
     }
 
     private suspend fun downloadMediaItem(
@@ -1040,66 +1802,152 @@ internal class PhoneMedia(
         transport: PeerDriveTransport,
         item: StoredDriveMediaItem,
     ) {
+        val canonicalId = item.canonicalId
         val pointer = item.toPointer()
         if (pointer == null) {
-            removePendingMedia(user, item.id)
+            discardPendingMedia(user, item.route, canonicalId)
             return
         }
         val members = push.memberships()
         val sender = members.firstOrNull { it.peer == item.peer && pointer.matches(it, inbound = true) }
         if (sender == null) {
-            removePendingMedia(user, item.id)
+            discardPendingMedia(user, item.route, canonicalId)
             return
         }
-        if (alreadyReceived(item.route, item.id)) {
-            removePendingMedia(user, item.id)
-            sendMediaAck(user, item.peer, pointer)
+        if (alreadyReceived(item.route, canonicalId)) {
+            discardPendingMedia(user, item.route, canonicalId)
+            if (shouldSendDuplicateAck(item.route, "media", canonicalId)) {
+                sendMediaAck(user, item.peer, pointer)
+            }
             return
         }
 
-        activeDownloads.update { it + item.id }
+        val key = activeKey(item.route, "media", canonicalId)
+        if (key in activeDownloads.value) return
+        activeDownloads.update { it + key }
+        stagingDir.mkdirs()
+        val cipherFile = File(stagingDir, "dl-cipher-$canonicalId-${UUID.randomUUID()}.bin")
+        val plainFile = File(stagingDir, "dl-plain-$canonicalId-${UUID.randomUUID()}.bin")
+        var mutableItem = item
         try {
-            val ciphertext = transport.download(
+            // Stream ciphertext to disk & decrypt file-to-file to stay well within JVM heap ceiling (F112).
+            transport.downloadToFile(
                 uid = user,
                 fileId = pointer.fileId,
                 limit = pointer.size.toLong() + PublicKeyCryptography.SEALED_BOX_OVERHEAD_BYTES,
+                destinationFile = cipherFile,
             )
-            val plaintext = pointer.open(ciphertext)
+            pointer.openFileToFile(cipherFile, plainFile)
+            cipherFile.delete()
 
-            val others = pointer.forwardingTargets(sender, members)
-            if (sender.owned && others.isNotEmpty()) {
-                val verifiedSender = push.labelForPeer(user, item.peer) ?: pointer.senderName.ifBlank { null }
-                runCatching {
-                    enqueue(plaintext, pointer.type, others, pointer.id, pointer.sent, sender = verifiedSender)
-                }.onFailure {
-                    FirebaseRuntime.safeLogWarn("PeerMedia", "Forwarding member flash to other paired peers deferred")
+            // Re-verify active account and sender membership post-download BEFORE inbox commit or forwarding (F081).
+            coroutineContext.ensureActive()
+            if (user != uid()) return
+            val postMembers = push.memberships()
+            val postSender = postMembers.firstOrNull { it.peer == item.peer && pointer.matches(it, inbound = true) }
+            if (postSender == null) {
+                discardPendingMedia(user, item.route, canonicalId)
+                return
+            }
+
+            if (!mutableItem.committedToInbox) {
+                // Once downloaded and verified, persist the local inbox copy atomically under NonCancellable (F113)
+                // so timeout right after download does not discard bytes or write duplicates on forwarding retry (F022).
+                withContext(NonCancellable) {
+                    if (user != uid()) return@withContext
+                    val inbox = MediaStoragePaths.inboxDirectory(files, user).apply { mkdirs() }
+                    val ext = PeerDriveMedia.EXTENSIONS[pointer.type]
+                    val target = File(inbox, "${MediaStoragePaths.sortableTimestampUuid()}.$ext")
+                    val tempInbox = File(inbox, ".${target.name}.${UUID.randomUUID()}.tmp")
+                    try {
+                        plainFile.copyTo(tempInbox, overwrite = true)
+                        try {
+                            Files.move(
+                                tempInbox.toPath(),
+                                target.toPath(),
+                                StandardCopyOption.ATOMIC_MOVE,
+                                StandardCopyOption.REPLACE_EXISTING,
+                            )
+                        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                            Files.move(tempInbox.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                        }
+                    } finally {
+                        tempInbox.delete()
+                    }
+                    mutableItem = mutableItem.copy(committedToInbox = true)
+                    updatePendingMediaItem(user, mutableItem)
+                    val wasPending = push.markPendingPeerMediaResolved(user, canonicalId, route = item.route)
+                    onInbox(user)
+                    push.notifyNotificationsChanged(user, alertNewArrival = !wasPending)
                 }
             }
 
-            if (user != uid() || sender !in push.memberships()) return
-            val inbox = MediaStoragePaths.inboxDirectory(files, user).apply { mkdirs() }
-            val ext = PeerDriveMedia.EXTENSIONS[pointer.type]
-            val target = File(inbox, "${MediaStoragePaths.sortableTimestampUuid()}.$ext")
-            MediaStoragePaths.writeAtomically(target, plaintext)
+            // Owner-to-member forwarding (cross-platform peers + native cloud recipients) MUST succeed
+            // before marking received, deleting pendingMedia, and sending FPD2 ACK (F022, F045, F081).
+            if (postSender.owned) {
+                coroutineContext.ensureActive()
+                if (user != uid()) return
+                val currentMembers = push.memberships()
+                val currentSender = currentMembers.firstOrNull {
+                    it.peer == item.peer && pointer.matches(it, inbound = true)
+                } ?: return
+                // Use published profile name or verified senderName — NEVER private local nickname (F076).
+                val verifiedSender = push.publishedProfileName(user, currentSender) ?: pointer.senderName.ifBlank { null }
 
-            recordReceipt(item.route, item.id)
-            removePendingMedia(user, item.id)
+                if (!mutableItem.forwardedToPeers) {
+                    val others = pointer.forwardingTargets(currentSender, currentMembers)
+                    if (others.isNotEmpty()) {
+                        // Fresh local UUID (F161) and fresh local clock (F176); never swallow errors or CancellationException (F022).
+                        enqueueFile(
+                            file = plainFile,
+                            type = pointer.type,
+                            targets = others,
+                            id = UUID.randomUUID(),
+                            sent = clockMs(),
+                            sender = verifiedSender,
+                            expectedUser = user,
+                            allowActiveSubset = true,
+                        )
+                    }
+                    mutableItem = mutableItem.copy(forwardedToPeers = true)
+                    updatePendingMediaItem(user, mutableItem)
+                }
 
-            val wasPending = push.markPendingPeerMediaResolved(user, item.id)
-            onInbox(user)
-            push.notifyNotificationsChanged(user, alertNewArrival = !wasPending)
+                if (!mutableItem.bridgedToCloud) {
+                    coroutineContext.ensureActive()
+                    if (user != uid()) return
+                    bridgePeerMediaToCloud?.invoke(user, pointer.group, plainFile, pointer.type, verifiedSender)
+                    mutableItem = mutableItem.copy(bridgedToCloud = true)
+                    updatePendingMediaItem(user, mutableItem)
+                }
+            }
 
+            coroutineContext.ensureActive()
+            if (user != uid()) return
+
+            recordReceipt(item.route, canonicalId)
+            removePendingMedia(user, item.route, canonicalId)
             sendMediaAck(user, item.peer, pointer)
-            backgroundWaiters.remove(item.id)?.complete(Unit)
-        } catch (_: DriveFileNotFoundException) {
-            removePendingMedia(user, item.id)
-            push.markPendingPeerMediaResolved(user, item.id)
+            backgroundWaiters.remove(key)?.complete(Unit)
         } catch (cancelled: CancellationException) {
+            // Never swallow cancellation into a premature ACK; keep pendingMedia intact for retry (F022).
             throw cancelled
+        } catch (_: UnsupportedDeliveryFormatException) {
+            FirebaseRuntime.safeLogWarn("PeerMedia", "Peer media uses an unsupported delivery format; waiting for app update")
+            push.markPendingPeerMediaResolved(user, canonicalId, route = item.route)
+            push.notifyNotificationsChanged(user, alertNewArrival = false)
+        } catch (_: CloudKitEnvironmentMismatchException) {
+            FirebaseRuntime.safeLogWarn("PeerMedia", "Peer media CloudKit environment mismatch; keeping pending")
+            push.markPendingPeerMediaResolved(user, canonicalId, route = item.route)
+            push.notifyNotificationsChanged(user, alertNewArrival = false)
+        } catch (_: DriveFileNotFoundException) {
+            discardPendingMedia(user, item.route, canonicalId)
         } catch (_: Exception) {
-            FirebaseRuntime.safeLogWarn("PeerMedia", "Drive media download deferred")
+            FirebaseRuntime.safeLogWarn("PeerMedia", "Drive media download or forwarding deferred")
         } finally {
-            activeDownloads.update { it - item.id }
+            cipherFile.delete()
+            plainFile.delete()
+            activeDownloads.update { it - key }
         }
     }
 
@@ -1108,18 +1956,22 @@ internal class PhoneMedia(
         transport: PeerDriveTransport,
         item: StoredDriveSnapshotItem,
     ) {
+        val canonicalId = item.canonicalId
         val pointer = item.toPointer()
         if (pointer == null) {
-            removePendingSnapshot(user, item.id)
+            removePendingSnapshot(user, item.scopeKey, item.kind, canonicalId)
             return
         }
         val row = push.memberships().firstOrNull { it.peer == item.peer && pointer.matches(it, inbound = true) }
         if (row == null) {
-            removePendingSnapshot(user, item.id)
+            removePendingSnapshot(user, item.scopeKey, item.kind, canonicalId)
             return
         }
 
-        activeDownloads.update { it + item.id }
+        val kindTag = if (pointer.kind == PeerDriveSnapshot.ROSTER_KIND) "roster" else "profile"
+        val key = activeKey(item.scopeKey, kindTag, canonicalId)
+        if (key in activeDownloads.value) return
+        activeDownloads.update { it + key }
         try {
             val ciphertext = transport.download(
                 uid = user,
@@ -1127,34 +1979,76 @@ internal class PhoneMedia(
                 limit = pointer.size.toLong() + PublicKeyCryptography.SEALED_BOX_OVERHEAD_BYTES,
             )
             val plaintext = pointer.open(ciphertext)
-            if (pointer.kind == PeerDriveSnapshot.ROSTER_KIND && !row.owned) {
-                push.storeRoster(user, row, pointer.sent, plaintext)
+            coroutineContext.ensureActive()
+            if (user != uid()) return
+
+            if (pointer.kind == PeerDriveSnapshot.ROSTER_KIND) {
+                if (row.owned || !push.storeRoster(user, row, pointer.sent, plaintext)) {
+                    // Reject corrupt roster payloads explicitly instead of silently ACKing them (F168).
+                    FirebaseRuntime.safeLogWarn("PeerMedia", "Rejected corrupt FPD3 roster snapshot")
+                    removePendingSnapshot(user, item.scopeKey, item.kind, canonicalId)
+                    return
+                }
             } else if (pointer.kind == PeerDriveSnapshot.PROFILE_KIND) {
-                push.storePeerProfileSnapshot(user, row, plaintext)
-                if (row.owned) publishRoster(user, row, force = false)
+                val decoded = decodePeerProfile(plaintext, pointer.sent)
+                if (decoded == null) {
+                    FirebaseRuntime.safeLogWarn("PeerMedia", "Rejected corrupt FPD3 profile snapshot")
+                    removePendingSnapshot(user, item.scopeKey, item.kind, canonicalId)
+                    return
+                }
+                push.storePeerProfile(user, row, decoded)
+                if (row.owned) {
+                    // Fan out updated roster to ALL OTHER active cross-platform members of this group (F167).
+                    fanOutRoster(user, row.group, excludingPeer = row.peer)
+                }
+            } else {
+                removePendingSnapshot(user, item.scopeKey, item.kind, canonicalId)
+                return
             }
-            removePendingSnapshot(user, item.id)
+
+            if (item.route.isNotEmpty()) {
+                recordReceipt(item.route, "snap:$canonicalId")
+            }
+            removePendingSnapshot(user, item.scopeKey, item.kind, canonicalId)
             val ack = PeerDriveAck(
                 kind = if (pointer.kind == PeerDriveSnapshot.ROSTER_KIND) PeerDriveAck.Kind.ROSTER else PeerDriveAck.Kind.PROFILE,
                 group = pointer.group,
                 generation = pointer.generation,
                 toOwner = !pointer.toOwner,
                 id = pointer.id,
-                sent = System.currentTimeMillis(),
+                sent = clockMs(),
             )
             runCatching { push.sendSilentControl(user, item.peer, ack.encode()) }
-        } catch (_: DriveFileNotFoundException) {
-            removePendingSnapshot(user, item.id)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: UnsupportedDeliveryFormatException) {
+            FirebaseRuntime.safeLogWarn("PeerMedia", "Peer snapshot uses an unsupported delivery format; waiting for app update")
+        } catch (_: CloudKitEnvironmentMismatchException) {
+            FirebaseRuntime.safeLogWarn("PeerMedia", "Peer snapshot CloudKit environment mismatch; keeping pending")
+        } catch (_: DriveFileNotFoundException) {
+            removePendingSnapshot(user, item.scopeKey, item.kind, canonicalId)
         } catch (_: Exception) {
             FirebaseRuntime.safeLogWarn("PeerMedia", "Drive snapshot download deferred")
         } finally {
-            activeDownloads.update { it - item.id }
+            activeDownloads.update { it - key }
         }
     }
 
-    private suspend fun publishPendingProfilesAndRosters(user: String) {
+    private suspend fun fanOutRoster(user: String, groupId: String, excludingPeer: String) {
+        val canonicalGroup = membershipGroupId(groupId)
+        val siblings = push.memberships().filter {
+            it.owned && it.state == MEMBER &&
+                membershipGroupId(it.group) == canonicalGroup &&
+                it.peer != excludingPeer
+        }
+        for (sibling in siblings) {
+            coroutineContext.ensureActive()
+            if (user != uid()) return
+            publishRoster(user, sibling, force = false)
+        }
+    }
+
+    private suspend fun publishPendingProfilesAndRosters(user: String, generation: Long? = null) {
         val transport = drive ?: return
         val profile = (push.authState.value as? AuthState.SignedIn)
             ?.takeIf { !it.needsProfileSetup && it.user.uid == user }
@@ -1167,8 +2061,9 @@ internal class PhoneMedia(
         val digest = sha256Hex(profilePayload)
 
         for (row in push.memberships()) {
-            if (row.state != MEMBER || user != uid()) continue
-            val key = "${row.group}:${row.peer}:${row.owned}:${row.generation}"
+            coroutineContext.ensureActive()
+            if (row.state != MEMBER || user != uid() || (generation != null && syncGeneration.get() != generation)) continue
+            val key = "${membershipGroupId(row.group)}:${row.peer}:${row.owned}:${row.generation}"
             if (lastProfileDigest[key] != digest) {
                 if (uploadAndSendSnapshot(
                         user = user,
@@ -1179,21 +2074,30 @@ internal class PhoneMedia(
                         toOwner = !row.owned,
                     )
                 ) {
-                    lastProfileDigest[key] = digest
+                    if (generation == null || syncGeneration.get() == generation) {
+                        lastProfileDigest[key] = digest
+                    }
                 }
             }
             if (row.owned) {
-                publishRoster(user, row, force = false)
+                publishRoster(user, row, force = false, generation = generation)
             }
         }
     }
 
-    private suspend fun publishRoster(user: String, row: PhoneMembership, force: Boolean) {
+    private suspend fun publishRoster(
+        user: String,
+        row: PhoneMembership,
+        force: Boolean,
+        generation: Long? = null,
+    ) {
         if (!row.owned || row.state != MEMBER || user != uid()) return
         val transport = drive ?: return
-        val snapshot = buildOwnerRosterPayload(user, row) ?: return
+        // Single canonical encoder preserving showMembers style, member avatars, exact count header, and published names only (F076, F168).
+        val snapshot = push.rosterSnapshot(user, row) ?: return
+        if (generation != null && syncGeneration.get() != generation) return
         val digest = sha256Hex(snapshot)
-        val key = "${row.group}:${row.peer}:${row.generation}"
+        val key = "${membershipGroupId(row.group)}:${row.peer}:${row.generation}"
         if (!force && lastRosterDigest[key] == digest) return
         if (uploadAndSendSnapshot(
                 user = user,
@@ -1204,55 +2108,10 @@ internal class PhoneMedia(
                 toOwner = false,
             )
         ) {
-            lastRosterDigest[key] = digest
-        }
-    }
-
-    private suspend fun buildOwnerRosterPayload(user: String, viewer: PhoneMembership): ByteArray? {
-        val owner = (push.authState.value as? AuthState.SignedIn)
-            ?.takeIf { it.user.uid == user }
-            ?.user ?: return null
-        val ownerPhoto = runCatching { owner.profileJPEG(context) }.getOrNull()?.takeIf { it.size <= 32_768 } ?: byteArrayOf()
-        val people = mutableListOf<Pair<String, ByteArray>>()
-        people += clampUtf8(FlashPreview.from(owner.displayName, 1).sender.senderDisplayName().orEmpty(), 109) to ownerPhoto
-
-        val group = push.ownedGroupSnapshot(viewer.group)
-        if (group != null) {
-            for (member in group.members) {
-                if (member.isOwner || !member.isAccepted || member.uid == user) continue
-                val clean = clampUtf8(FlashPreview.from(member.displayName, 1).sender.senderDisplayName().orEmpty(), 109)
-                people += clean to byteArrayOf()
+            if (generation == null || syncGeneration.get() == generation) {
+                lastRosterDigest[key] = digest
             }
         }
-        for (other in push.memberships()) {
-            if (!other.owned || !other.group.equals(viewer.group, ignoreCase = true) ||
-                other.state != MEMBER || other.peer == viewer.peer
-            ) continue
-            val name = push.labelForPeer(user, other.peer) ?: "Member"
-            val clean = clampUtf8(FlashPreview.from(name, 1).sender.senderDisplayName().orEmpty(), 109)
-            people += clean to byteArrayOf()
-        }
-
-        val capped = people.take(1024)
-        val out = ByteArrayOutputStream()
-        out.write(0) // style = 0
-        out.write((capped.size ushr 8) and 0xFF)
-        out.write(capped.size and 0xFF)
-        for ((name, jpeg) in capped) {
-            val nameBytes = name.encodeToByteArray()
-            val photoBytes = if (out.size() + 3 + nameBytes.size + jpeg.size <= PHONE_ROSTER_MAX_PAYLOAD_BYTES) {
-                jpeg
-            } else {
-                byteArrayOf()
-            }
-            if (out.size() + 3 + nameBytes.size + photoBytes.size > PHONE_ROSTER_MAX_PAYLOAD_BYTES) break
-            out.write(nameBytes.size and 0xFF)
-            out.write(nameBytes)
-            out.write((photoBytes.size ushr 8) and 0xFF)
-            out.write(photoBytes.size and 0xFF)
-            out.write(photoBytes)
-        }
-        return out.toByteArray().takeIf { it.size in 6..PHONE_ROSTER_MAX_PAYLOAD_BYTES }
     }
 
     private suspend fun uploadAndSendSnapshot(
@@ -1264,7 +2123,8 @@ internal class PhoneMedia(
         toOwner: Boolean,
     ): Boolean {
         val id = UUID.randomUUID()
-        val now = System.currentTimeMillis()
+        val canonicalId = canonicalTransferId(id)
+        val now = clockMs()
         var uploadedFileId: String? = null
         return try {
             val (ciphertext, key) = PeerDriveSnapshot.seal(
@@ -1277,14 +2137,14 @@ internal class PhoneMedia(
                 uid = user,
                 recipients = emptySet(),
                 ciphertext = ciphertext,
-                transferId = id.toString(),
+                transferId = canonicalId,
                 kind = if (kind == PeerDriveSnapshot.ROSTER_KIND) "roster" else "profile",
             )
             uploadedFileId = fileId
             recordTrackedUpload(
                 user,
                 TrackedDriveUpload(
-                    transferId = id.toString(),
+                    transferId = canonicalId,
                     fileId = fileId,
                     pendingPeers = setOf(row.peer),
                     createdAtMs = now,
@@ -1304,111 +2164,244 @@ internal class PhoneMedia(
             push.sendSilentControl(user, row.peer, pointer.encode())
             true
         } catch (cancelled: CancellationException) {
+            if (uploadedFileId != null) {
+                withContext(NonCancellable) { deleteDelivery(user, requireNotNull(uploadedFileId)) }
+            }
             throw cancelled
         } catch (_: Exception) {
             if (uploadedFileId != null) {
-                removeTrackedUpload(user, id.toString())
-                runCatching { transport.delete(user, requireNotNull(uploadedFileId)) }
+                // Keep TrackedDriveUpload (with empty pendingPeers) until Drive deletion succeeds (F163).
+                deleteDelivery(user, requireNotNull(uploadedFileId))
             }
             false
         }
     }
 
     private fun pruneExpiredLocalState(user: String) {
-        val cutoff = System.currentTimeMillis() - PeerDriveMedia.DAY_MS
-        val expiredFiles = mutableListOf<String>()
+        if (user != uid()) return
+        val now = clockMs()
+        val cutoff = now - PeerDriveMedia.DAY_MS
+        val expiredMedia = mutableListOf<Pair<String, String>>()
         synchronized(queueLock) {
-            val validMedia = loadPendingMediaLocked(user).filter { it.sent >= cutoff }
-            savePendingMediaLocked(user, validMedia)
-
-            val validSnaps = loadPendingSnapshotsLocked(user).filter { it.sent >= cutoff }
-            savePendingSnapshotsLocked(user, validSnaps)
-
-            val (expired, active) = loadTrackedUploadsLocked(user).partition { it.createdAtMs < cutoff }
-            if (expired.isNotEmpty()) {
-                saveTrackedUploadsLocked(user, active)
-                expired.mapTo(expiredFiles) { it.fileId }
+            val editor = history.edit()
+            val media = loadPendingMediaLocked(user)
+            val (validMedia, staleMedia) = media.partition { item ->
+                val seenAt = minOf(if (item.firstSeenMs > 0L) item.firstSeenMs else item.sent, now)
+                seenAt >= cutoff
             }
+            if (staleMedia.isNotEmpty()) {
+                staleMedia.mapTo(expiredMedia) { it.route to it.canonicalId }
+                writePendingMediaToEditor(editor, user, validMedia)
+            }
+
+            val snaps = loadPendingSnapshotsLocked(user)
+            val validSnaps = snaps.filter { item ->
+                val seenAt = minOf(if (item.firstSeenMs > 0L) item.firstSeenMs else item.sent, now)
+                seenAt >= cutoff
+            }
+            if (validSnaps.size != snaps.size) {
+                writePendingSnapshotsToEditor(editor, user, validSnaps)
+            }
+
+            val outbound = loadOutboundPointersLocked(user)
+            val validOutbound = outbound.filter { minOf(it.createdAtMs, now) >= cutoff }
+            if (validOutbound.size != outbound.size) {
+                writeOutboundPointersToEditor(editor, user, validOutbound)
+            }
+
+            // Never drop expired TrackedDriveUploads before remote Drive delete succeeds; retryPendingDeletions deletes them (F163).
+            val uploads = loadTrackedUploadsLocked(user)
+            val updatedUploads = uploads.map { upload ->
+                if (WallClock.elapsed(upload.createdAtMs, now) >= PeerDriveMedia.DAY_MS && upload.pendingPeers.isNotEmpty()) {
+                    upload.copy(pendingPeers = emptySet())
+                } else {
+                    upload
+                }
+            }
+            if (updatedUploads != uploads) {
+                writeTrackedUploadsToEditor(editor, user, updatedUploads)
+            }
+            editor.commit()
         }
-        for (fileId in expiredFiles) {
-            scope.launch(Dispatchers.IO) { runCatching { drive?.delete(user, fileId) } }
+        if (expiredMedia.isNotEmpty()) {
+            for ((route, mediaId) in expiredMedia) {
+                push.markPendingPeerMediaResolved(user, mediaId, route = route)
+            }
+            push.notifyNotificationsChanged(user, alertNewArrival = false)
         }
     }
 
-    private fun pendingMediaKey(user: String) = "drive.pending.media.$user"
-    private fun pendingSnapshotsKey(user: String) = "drive.pending.snapshots.$user"
-    private fun trackedUploadsKey(user: String) = "drive.tracked.uploads.$user"
+    internal fun pendingMediaKey(user: String) = "drive.pending.media.$user"
+    internal fun pendingSnapshotsKey(user: String) = "drive.pending.snapshots.$user"
+    internal fun trackedUploadsKey(user: String) = "drive.tracked.uploads.$user"
+    internal fun outboundPointersKey(user: String) = "drive.outbound.pointers.$user"
 
-    private fun loadPendingMedia(user: String): List<StoredDriveMediaItem> =
+    internal fun loadPendingMedia(user: String): List<StoredDriveMediaItem> =
         synchronized(queueLock) { loadPendingMediaLocked(user) }
 
     private fun loadPendingMediaLocked(user: String): List<StoredDriveMediaItem> {
         val raw = history.getString(pendingMediaKey(user), null) ?: return emptyList()
-        return runCatching { Json.decodeFromString<List<StoredDriveMediaItem>>(raw) }.getOrDefault(emptyList())
+        return runCatching { json.decodeFromString<List<StoredDriveMediaItem>>(raw) }.getOrDefault(emptyList())
+    }
+
+    private fun writePendingMediaToEditor(
+        editor: android.content.SharedPreferences.Editor,
+        user: String,
+        items: List<StoredDriveMediaItem>,
+    ) {
+        if (items.isEmpty()) editor.remove(pendingMediaKey(user))
+        else editor.putString(pendingMediaKey(user), json.encodeToString(items))
     }
 
     private fun savePendingMediaLocked(user: String, items: List<StoredDriveMediaItem>) {
-        if (items.isEmpty()) {
-            history.edit().remove(pendingMediaKey(user)).commit()
-        } else {
-            history.edit().putString(pendingMediaKey(user), Json.encodeToString(items)).commit()
+        val editor = history.edit()
+        writePendingMediaToEditor(editor, user, items)
+        editor.commit()
+    }
+
+    private fun updatePendingMediaItem(user: String, updated: StoredDriveMediaItem) {
+        synchronized(queueLock) {
+            val current = loadPendingMediaLocked(user)
+            val next = current.map {
+                if (it.route == updated.route && it.canonicalId == updated.canonicalId) updated else it
+            }
+            savePendingMediaLocked(user, next)
         }
     }
 
-    private fun removePendingMedia(user: String, id: String) {
+    private fun removePendingMedia(user: String, route: String, id: String) {
+        val canonical = canonicalTransferId(id)
         synchronized(queueLock) {
-            val remaining = loadPendingMediaLocked(user).filterNot { it.id.equals(id, ignoreCase = true) }
+            val remaining = loadPendingMediaLocked(user).filterNot {
+                it.route == route && it.canonicalId == canonical
+            }
             savePendingMediaLocked(user, remaining)
         }
     }
 
-    private fun loadPendingSnapshots(user: String): List<StoredDriveSnapshotItem> =
+    internal fun loadPendingSnapshots(user: String): List<StoredDriveSnapshotItem> =
         synchronized(queueLock) { loadPendingSnapshotsLocked(user) }
 
     private fun loadPendingSnapshotsLocked(user: String): List<StoredDriveSnapshotItem> {
         val raw = history.getString(pendingSnapshotsKey(user), null) ?: return emptyList()
-        return runCatching { Json.decodeFromString<List<StoredDriveSnapshotItem>>(raw) }.getOrDefault(emptyList())
+        return runCatching { json.decodeFromString<List<StoredDriveSnapshotItem>>(raw) }.getOrDefault(emptyList())
+    }
+
+    private fun writePendingSnapshotsToEditor(
+        editor: android.content.SharedPreferences.Editor,
+        user: String,
+        items: List<StoredDriveSnapshotItem>,
+    ) {
+        if (items.isEmpty()) editor.remove(pendingSnapshotsKey(user))
+        else editor.putString(pendingSnapshotsKey(user), json.encodeToString(items))
     }
 
     private fun savePendingSnapshotsLocked(user: String, items: List<StoredDriveSnapshotItem>) {
-        if (items.isEmpty()) {
-            history.edit().remove(pendingSnapshotsKey(user)).commit()
-        } else {
-            history.edit().putString(pendingSnapshotsKey(user), Json.encodeToString(items)).commit()
-        }
+        val editor = history.edit()
+        writePendingSnapshotsToEditor(editor, user, items)
+        editor.commit()
     }
 
-    private fun removePendingSnapshot(user: String, id: String) {
+    private fun removePendingSnapshot(user: String, scopeKey: String, kind: Int, id: String) {
+        val canonical = canonicalTransferId(id)
         synchronized(queueLock) {
-            val remaining = loadPendingSnapshotsLocked(user).filterNot { it.id.equals(id, ignoreCase = true) }
+            val remaining = loadPendingSnapshotsLocked(user).filterNot {
+                it.scopeKey == scopeKey && it.kind == kind && it.canonicalId == canonical
+            }
             savePendingSnapshotsLocked(user, remaining)
         }
     }
 
+    internal fun loadTrackedUploads(user: String): List<TrackedDriveUpload> =
+        synchronized(queueLock) { loadTrackedUploadsLocked(user) }
+
     private fun loadTrackedUploadsLocked(user: String): List<TrackedDriveUpload> {
         val raw = history.getString(trackedUploadsKey(user), null) ?: return emptyList()
-        return runCatching { Json.decodeFromString<List<TrackedDriveUpload>>(raw) }.getOrDefault(emptyList())
+        return runCatching { json.decodeFromString<List<TrackedDriveUpload>>(raw) }.getOrDefault(emptyList())
+    }
+
+    private fun writeTrackedUploadsToEditor(
+        editor: android.content.SharedPreferences.Editor,
+        user: String,
+        items: List<TrackedDriveUpload>,
+    ) {
+        if (items.isEmpty()) editor.remove(trackedUploadsKey(user))
+        else editor.putString(trackedUploadsKey(user), json.encodeToString(items.takeLast(256)))
     }
 
     private fun saveTrackedUploadsLocked(user: String, items: List<TrackedDriveUpload>) {
-        if (items.isEmpty()) {
-            history.edit().remove(trackedUploadsKey(user)).commit()
-        } else {
-            history.edit().putString(trackedUploadsKey(user), Json.encodeToString(items.takeLast(256))).commit()
-        }
+        val editor = history.edit()
+        writeTrackedUploadsToEditor(editor, user, items)
+        editor.commit()
     }
 
     private fun recordTrackedUpload(user: String, upload: TrackedDriveUpload) {
         synchronized(queueLock) {
-            val existing = loadTrackedUploadsLocked(user).filterNot { it.transferId == upload.transferId }
+            // Key TrackedDriveUpload by fileId so colliding transferIds can never overwrite an unrelated upload (F161).
+            val existing = loadTrackedUploadsLocked(user).filterNot { it.fileId == upload.fileId }
             saveTrackedUploadsLocked(user, existing + upload)
         }
     }
 
-    private fun removeTrackedUpload(user: String, transferId: String) {
+    private fun removeTrackedUploadByFileId(user: String, fileId: String) {
         synchronized(queueLock) {
-            val remaining = loadTrackedUploadsLocked(user).filterNot { it.transferId == transferId }
+            val remaining = loadTrackedUploadsLocked(user).filterNot { it.fileId == fileId }
             saveTrackedUploadsLocked(user, remaining)
+        }
+    }
+
+    internal fun loadOutboundPointers(user: String): List<StoredOutboundPointer> =
+        synchronized(queueLock) { loadOutboundPointersLocked(user) }
+
+    private fun loadOutboundPointersLocked(user: String): List<StoredOutboundPointer> {
+        val raw = history.getString(outboundPointersKey(user), null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<StoredOutboundPointer>>(raw) }.getOrDefault(emptyList())
+    }
+
+    private fun writeOutboundPointersToEditor(
+        editor: android.content.SharedPreferences.Editor,
+        user: String,
+        items: List<StoredOutboundPointer>,
+    ) {
+        if (items.isEmpty()) editor.remove(outboundPointersKey(user))
+        else editor.putString(outboundPointersKey(user), json.encodeToString(items.takeLast(256)))
+    }
+
+    private fun enqueueOutboundPointers(user: String, additions: List<StoredOutboundPointer>) {
+        if (additions.isEmpty()) return
+        synchronized(queueLock) {
+            val existing = loadOutboundPointersLocked(user).toMutableList()
+            for (addition in additions) {
+                existing.removeAll { it.fileId == addition.fileId && it.peer == addition.peer }
+                existing.add(addition)
+            }
+            val editor = history.edit()
+            writeOutboundPointersToEditor(editor, user, existing)
+            editor.commit()
+        }
+    }
+
+    private fun removeOutboundPointer(user: String, fileId: String, peer: String) {
+        synchronized(queueLock) {
+            val existing = loadOutboundPointersLocked(user)
+            val remaining = existing.filterNot { it.fileId == fileId && it.peer == peer }
+            if (remaining.size != existing.size) {
+                val editor = history.edit()
+                writeOutboundPointersToEditor(editor, user, remaining)
+                editor.commit()
+            }
+        }
+    }
+
+    private fun removeOutboundPointersForFile(user: String, fileId: String) {
+        synchronized(queueLock) {
+            val existing = loadOutboundPointersLocked(user)
+            val remaining = existing.filterNot { it.fileId == fileId }
+            if (remaining.size != existing.size) {
+                val editor = history.edit()
+                writeOutboundPointersToEditor(editor, user, remaining)
+                editor.commit()
+            }
         }
     }
 
@@ -1417,5 +2410,8 @@ internal class PhoneMedia(
 
     companion object {
         private const val PRUNE_INTERVAL_MS: Long = 6L * 3_600_000L
+        private const val ROSTER_REQUEST_THROTTLE_MS: Long = 5_000L
+        private const val DUPLICATE_ACK_THROTTLE_MS: Long = 5_000L
+        private const val MAX_DELETE_RETRY_AGE_MS: Long = 7L * 86_400_000L
     }
 }

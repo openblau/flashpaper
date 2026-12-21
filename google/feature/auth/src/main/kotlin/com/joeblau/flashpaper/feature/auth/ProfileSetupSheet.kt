@@ -48,9 +48,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedTextField
+import com.joeblau.flashpaper.core.design.FlashpaperModalBottomSheet
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
@@ -88,12 +88,17 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.design.FlashpaperTheme
+import com.joeblau.flashpaper.core.model.AvatarUrlSecurity
 import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
+import com.joeblau.flashpaper.core.model.ProfileAvatarProcessor
+import com.joeblau.flashpaper.core.model.ProfileName
 import com.joeblau.flashpaper.core.model.UserRepository
 import com.joeblau.flashpaper.core.model.profileAvatarCacheKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -108,48 +113,6 @@ import com.joeblau.flashpaper.core.design.R as DesignR
 enum class ProfileSetupMode {
     SETUP,
     EDIT,
-}
-
-/**
- * 1:1 port of `ProfileName` from `apple/Flashpaper/Types/World/CloudKit/CKContainer+User.swift`.
- */
-object ProfileName {
-    const val PLACEHOLDER: String = "Flashpaper User"
-
-    private val DISALLOWED_NAMES: Set<String> = setOf(
-        PLACEHOLDER.lowercase(),
-        "iphone",
-        "ipad",
-        "android",
-    )
-
-    /**
-     * Trims leading/trailing whitespace & newlines and rejects blank or default placeholder names
-     * case-insensitively while preserving Unicode and emoji.
-     */
-    fun usable(raw: String?): String? {
-        val trimmed = raw?.trim() ?: return null
-        if (trimmed.isEmpty()) return null
-        if (trimmed.lowercase() in DISALLOWED_NAMES) return null
-        return trimmed
-    }
-
-    /**
-     * Extracts up to two uppercase grapheme/code-point initials for the avatar gradient badge.
-     */
-    fun initials(raw: String?): String {
-        val clean = usable(raw) ?: return ""
-        return clean
-            .split(Regex("\\s+"))
-            .filter { it.isNotEmpty() }
-            .take(2)
-            .map { token ->
-                val cp = token.codePointAt(0)
-                String(Character.toChars(cp))
-            }
-            .joinToString(separator = "")
-            .uppercase()
-    }
 }
 
 /**
@@ -172,228 +135,65 @@ object ProfileSetupPolicy {
     }
 }
 
-/**
- * Center-square crop coordinates for 1:1 avatar framing across profile, map pins, and media artwork.
- */
-data class SquareCropRect(
-    val srcLeft: Int,
-    val srcTop: Int,
-    val srcSize: Int,
-    val outputSize: Int,
-)
+typealias SquareCropRect = com.joeblau.flashpaper.core.model.SquareCropRect
 
 /**
- * 1:1 Android implementation of Apple `UIImage.profilePhotoData()` (`UIImage+Extensions.swift:8-26`):
- * - Center-crops to a square aspect-fill frame scaled to at most `256x256` (`Constants.AVATAR_MAX_DIMENSION_PX`).
- * - Iteratively compresses JPEG quality (`82, 65, 45, 25` + low-quality/dimension fallbacks) until
- *   encoded bytes are strictly `<= 32 KiB` (`Constants.AVATAR_MAX_BYTES = 32_768`).
+ * Delegates directly to [ProfileAvatarProcessor] so UI photo selection and cloud profile upload
+ * enforce identical EXIF orientation normalization, `<= 256×256` sizing (without upscaling),
+ * and `<= 32_000`-byte JPEG budgets.
  */
 object AvatarCompressor {
-    const val MAX_DIMENSION_PX: Int = Constants.AVATAR_MAX_DIMENSION_PX // 256
-    const val MAX_BYTES: Int = Constants.AVATAR_MAX_BYTES // 32 * 1024 (32,768)
-    const val MIN_FALLBACK_DIMENSION_PX: Int = 64
+    const val MAX_DIMENSION_PX: Int = ProfileAvatarProcessor.MAX_DIMENSION_PX
+    const val MAX_BYTES: Int = ProfileAvatarProcessor.MAX_BYTES
+    const val MIN_FALLBACK_DIMENSION_PX: Int = ProfileAvatarProcessor.MIN_FALLBACK_DIMENSION_PX
 
-    val QUALITY_STEPS: List<Int> = listOf(82, 65, 45, 25, 15, 10)
-    val FALLBACK_DIMENSIONS: List<Int> = listOf(256, 192, 128, 96, 64)
+    val QUALITY_STEPS: List<Int> = ProfileAvatarProcessor.QUALITY_STEPS
+    val FALLBACK_DIMENSIONS: List<Int> = ProfileAvatarProcessor.FALLBACK_DIMENSIONS
 
-    /**
-     * Computes a center-square crop rectangle scaled to at most [targetSize] pixels per edge.
-     * Returns `null` for non-positive dimensions.
-     */
     fun computeCenterSquareCrop(
         sourceWidth: Int,
         sourceHeight: Int,
         targetSize: Int = MAX_DIMENSION_PX,
-    ): SquareCropRect? {
-        if (sourceWidth <= 0 || sourceHeight <= 0 || targetSize <= 0) return null
-        val cropSide = min(sourceWidth, sourceHeight)
-        val srcLeft = (sourceWidth - cropSide) / 2
-        val srcTop = (sourceHeight - cropSide) / 2
-        val outputSide = min(cropSide, targetSize)
-        return SquareCropRect(
-            srcLeft = srcLeft,
-            srcTop = srcTop,
-            srcSize = cropSide,
-            outputSize = outputSide,
-        )
-    }
+    ): SquareCropRect? = ProfileAvatarProcessor.computeCenterSquareCrop(sourceWidth, sourceHeight, targetSize)
 
-    /**
-     * Power-of-two `BitmapFactory.Options.inSampleSize` preventing OOM when decoding large gallery photos.
-     */
     fun computeInSampleSize(
         sourceWidth: Int,
         sourceHeight: Int,
         targetSize: Int = MAX_DIMENSION_PX,
-    ): Int {
-        if (sourceWidth <= 0 || sourceHeight <= 0 || targetSize <= 0) return 1
-        var inSampleSize = 1
-        val minEdge = min(sourceWidth, sourceHeight)
-        while ((minEdge / (inSampleSize * 2)) >= targetSize) {
-            inSampleSize *= 2
-        }
-        return inSampleSize
-    }
+    ): Int = ProfileAvatarProcessor.computeInSampleSize(sourceWidth, sourceHeight, targetSize)
 
-    /**
-     * Pure iterative quality selector enforcing strict `bytes.size <= maxBytes`.
-     */
     fun selectEncodedBytesWithinBudget(
         maxBytes: Int = MAX_BYTES,
         qualitySteps: List<Int> = QUALITY_STEPS,
         encoder: (quality: Int) -> ByteArray?,
-    ): ByteArray? {
-        if (maxBytes <= 0) return null
-        for (quality in qualitySteps) {
-            val clampedQuality = quality.coerceIn(1, 100)
-            val bytes = encoder(clampedQuality) ?: continue
-            if (bytes.isNotEmpty() && bytes.size <= maxBytes) {
-                return bytes
-            }
-        }
-        return null
-    }
+    ): ByteArray? = ProfileAvatarProcessor.selectEncodedBytesWithinBudget(maxBytes, qualitySteps, encoder)
 
-    private fun buildCandidateDimensions(
-        initialDimension: Int,
-        minDimension: Int,
-    ): List<Int> = buildList {
-        add(initialDimension)
-        for (dim in FALLBACK_DIMENSIONS) {
-            if (dim < initialDimension && dim >= minDimension) {
-                add(dim)
-            }
-        }
-        if (minDimension in 1 until initialDimension && !contains(minDimension)) {
-            add(minDimension)
-        }
-    }
-
-    /**
-     * Pure quality + downscale budget solver: tries [qualitySteps] at [initialDimension] first,
-     * then steps down square dimensions down to [minDimension] if an ultra-high-entropy image
-     * still exceeds [maxBytes]. Guarantees returned bytes are strictly `<= maxBytes`.
-     */
     fun selectWithDownscaleFallback(
         initialDimension: Int = MAX_DIMENSION_PX,
         minDimension: Int = MIN_FALLBACK_DIMENSION_PX,
         maxBytes: Int = MAX_BYTES,
         qualitySteps: List<Int> = QUALITY_STEPS,
         encoder: (dimensionPx: Int, quality: Int) -> ByteArray?,
-    ): ByteArray? {
-        if (initialDimension <= 0 || maxBytes <= 0) return null
-        val candidateDimensions = buildCandidateDimensions(initialDimension, minDimension)
-        for (dimension in candidateDimensions) {
-            val encoded = selectEncodedBytesWithinBudget(
-                maxBytes = maxBytes,
-                qualitySteps = qualitySteps,
-            ) { quality ->
-                encoder(dimension, quality)
-            }
-            if (encoded != null) return encoded
-        }
-        return null
-    }
+    ): ByteArray? = ProfileAvatarProcessor.selectWithDownscaleFallback(
+        initialDimension = initialDimension,
+        minDimension = minDimension,
+        maxBytes = maxBytes,
+        qualitySteps = qualitySteps,
+        encoder = encoder,
+    )
 
-    /**
-     * Scales and center-crops [bitmap] to at most [maxDimensionPx] (256px) and iteratively
-     * compresses JPEG bytes to strictly `<= maxBytes` (32 KiB).
-     *
-     * Allocates & draws the square target bitmap ONCE per candidate dimension (<= 5 total)
-     * rather than per quality step. Does not recycle the caller's [bitmap].
-     */
     fun compressToMax32Kb(
         bitmap: Bitmap,
         maxDimensionPx: Int = MAX_DIMENSION_PX,
         maxBytes: Int = MAX_BYTES,
-    ): ByteArray? {
-        if (maxBytes <= 0) return null
-        val initialCrop = computeCenterSquareCrop(
-            sourceWidth = bitmap.width,
-            sourceHeight = bitmap.height,
-            targetSize = maxDimensionPx,
-        ) ?: return null
+    ): ByteArray? = ProfileAvatarProcessor.compressBitmap(bitmap, maxDimensionPx, maxBytes)
 
-        val srcRect = Rect(
-            initialCrop.srcLeft,
-            initialCrop.srcTop,
-            initialCrop.srcLeft + initialCrop.srcSize,
-            initialCrop.srcTop + initialCrop.srcSize,
-        )
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val candidateDimensions = buildCandidateDimensions(
-            initialDimension = initialCrop.outputSize,
-            minDimension = min(MIN_FALLBACK_DIMENSION_PX, initialCrop.outputSize),
-        )
-        val out = ByteArrayOutputStream()
-
-        for (dimensionPx in candidateDimensions) {
-            val square = Bitmap.createBitmap(dimensionPx, dimensionPx, Bitmap.Config.ARGB_8888)
-            try {
-                val canvas = Canvas(square)
-                // Opaque backdrop matching iOS format.opaque = true so transparent PNGs encode cleanly to JPEG.
-                canvas.drawColor(AndroidColor.BLACK)
-                val dstRect = Rect(0, 0, dimensionPx, dimensionPx)
-                canvas.drawBitmap(bitmap, srcRect, dstRect, paint)
-                val encoded = selectEncodedBytesWithinBudget(
-                    maxBytes = maxBytes,
-                    qualitySteps = QUALITY_STEPS,
-                ) { quality ->
-                    out.reset()
-                    val ok = square.compress(Bitmap.CompressFormat.JPEG, quality, out)
-                    if (ok) out.toByteArray() else null
-                }
-                if (encoded != null) return encoded
-            } finally {
-                square.recycle()
-            }
-        }
-        return null
-    }
-
-    /**
-     * Safely decodes an image [uri] using bounds-precheck subsampling and compresses it to `<= 32 KiB`.
-     */
     fun decodeAndCompress(
         contentResolver: ContentResolver,
         uri: Uri,
         maxDimensionPx: Int = MAX_DIMENSION_PX,
         maxBytes: Int = MAX_BYTES,
-    ): ByteArray? {
-        val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        val hasUsableBounds = runCatching {
-            contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, boundsOptions)
-            }
-            boundsOptions.outWidth > 0 && boundsOptions.outHeight > 0
-        }.getOrDefault(false)
-        if (!hasUsableBounds) return null
-
-        val sampleSize = computeInSampleSize(
-            sourceWidth = boundsOptions.outWidth,
-            sourceHeight = boundsOptions.outHeight,
-            targetSize = maxDimensionPx,
-        )
-        val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = runCatching {
-            contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOptions)
-            }
-        }.getOrNull() ?: return null
-
-        return try {
-            compressToMax32Kb(
-                bitmap = decoded,
-                maxDimensionPx = maxDimensionPx,
-                maxBytes = maxBytes,
-            )
-        } finally {
-            decoded.recycle()
-        }
-    }
+    ): ByteArray? = ProfileAvatarProcessor.decodeAndCompress(contentResolver, uri, maxDimensionPx, maxBytes)
 }
 
 private data class PickedContactResult(
@@ -428,29 +228,7 @@ private fun readPickedContact(
             ContactsContract.Contacts.openContactPhotoInputStream(contentResolver, contactUri, true)
                 ?: ContactsContract.Contacts.openContactPhotoInputStream(contentResolver, contactUri, false)
 
-        val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        val hasBounds = openPhotoStream()?.use { input ->
-            BitmapFactory.decodeStream(input, null, boundsOptions)
-            boundsOptions.outWidth > 0 && boundsOptions.outHeight > 0
-        } ?: false
-        if (!hasBounds) return@runCatching null
-
-        val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = AvatarCompressor.computeInSampleSize(
-                sourceWidth = boundsOptions.outWidth,
-                sourceHeight = boundsOptions.outHeight,
-                targetSize = AvatarCompressor.MAX_DIMENSION_PX,
-            )
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        openPhotoStream()?.use { input ->
-            val bitmap = BitmapFactory.decodeStream(input, null, decodeOptions) ?: return@use null
-            try {
-                AvatarCompressor.compressToMax32Kb(bitmap)
-            } finally {
-                bitmap.recycle()
-            }
-        }
+        ProfileAvatarProcessor.decodeAndCompress(openStream = ::openPhotoStream)
     }.getOrNull()
 
     return PickedContactResult(
@@ -477,6 +255,8 @@ fun ProfileSetupSheet(
     onComplete: (FlashUser) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    onFinalizeSetup: (suspend (FlashUser) -> Boolean)? = null,
+    saveScope: CoroutineScope? = null,
 ) {
     FlashpaperTheme(followSystemTheme = true) {
         val sheetState = rememberModalBottomSheetState(
@@ -484,7 +264,7 @@ fun ProfileSetupSheet(
             confirmValueChange = { targetValue -> targetValue != SheetValue.Hidden },
         )
 
-        ModalBottomSheet(
+        FlashpaperModalBottomSheet(
             onDismissRequest = {
                 // Non-dismissible via drag/scrim (1:1 Apple isModalInPresentation = true).
                 // Users explicitly tap "Continue"/"Save" or "Not Now"/"Cancel".
@@ -493,6 +273,7 @@ fun ProfileSetupSheet(
             properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
             containerColor = MaterialTheme.colorScheme.background,
             contentColor = MaterialTheme.colorScheme.onBackground,
+            followSystemTheme = true,
             modifier = modifier,
         ) {
             ProfileSetupForm(
@@ -503,6 +284,8 @@ fun ProfileSetupSheet(
                 suggestedName = suggestedName,
                 onComplete = onComplete,
                 onDismiss = onDismiss,
+                onFinalizeSetup = onFinalizeSetup,
+                saveScope = saveScope,
             )
         }
     }
@@ -522,6 +305,8 @@ fun ProfileSetupContent(
     onComplete: (FlashUser) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    onFinalizeSetup: (suspend (FlashUser) -> Boolean)? = null,
+    saveScope: CoroutineScope? = null,
 ) {
     FlashpaperTheme(followSystemTheme = true) {
         ProfileSetupForm(
@@ -533,6 +318,8 @@ fun ProfileSetupContent(
             onComplete = onComplete,
             onDismiss = onDismiss,
             modifier = modifier,
+            onFinalizeSetup = onFinalizeSetup,
+            saveScope = saveScope,
         )
     }
 }
@@ -547,10 +334,13 @@ private fun ProfileSetupForm(
     onComplete: (FlashUser) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    onFinalizeSetup: (suspend (FlashUser) -> Boolean)? = null,
+    saveScope: CoroutineScope? = null,
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
+    val effectiveSaveScope = saveScope ?: scope
 
     val savedName = remember(user.uid, user.displayName) { ProfileName.usable(user.displayName) }
     var nameInput by remember(user.uid) { mutableStateOf(savedName.orEmpty()) }
@@ -563,6 +353,7 @@ private fun ProfileSetupForm(
 
     val busy = saving || loadingPhoto
     val usableName = ProfileName.usable(nameInput)
+    val nameValidationHint = remember(nameInput) { ProfileName.validationHint(nameInput) }
     val initialsText = remember(nameInput) { ProfileName.initials(nameInput) }
 
     val selectedBitmap by produceState<ImageBitmap?>(initialValue = null, selectedPhotoBytes) {
@@ -577,17 +368,18 @@ private fun ProfileSetupForm(
             }
         }
     }
+    val sanitizedRemoteAvatar = AvatarUrlSecurity.sanitizeRemoteAvatarUrl(user.avatarUrl)
     val existingAvatarModel: Any? by produceState<Any?>(
-        initialValue = user.avatarUrl?.takeIf { it.isNotBlank() },
+        initialValue = sanitizedRemoteAvatar,
         user.localAvatarPath,
-        user.avatarUrl,
+        sanitizedRemoteAvatar,
         user.updatedAtEpochMs,
     ) {
         value = withContext(Dispatchers.IO) {
             val localFile = user.localAvatarPath?.takeIf { it.isNotBlank() }?.let { File(it) }
             when {
                 localFile != null && localFile.exists() -> localFile
-                !user.avatarUrl.isNullOrBlank() -> user.avatarUrl
+                sanitizedRemoteAvatar != null -> sanitizedRemoteAvatar
                 else -> null
             }
         }
@@ -691,8 +483,34 @@ private fun ProfileSetupForm(
             focusManager.clearFocus()
 
             // No-op fast path matching Apple ProfileSetupViewController.swift:296.
+            // In SETUP mode with onFinalizeSetup wired, still persist profileSetupComplete.
             if (validName == savedName && selectedPhotoBytes == null) {
-                onComplete(user)
+                if (onFinalizeSetup != null) {
+                    haptics.play(HapticCue.TAP)
+                    saving = true
+                    errorMessage = null
+                    // Run profile finalization on a configuration-change-surviving scope when provided (F202).
+                    effectiveSaveScope.launch(Dispatchers.Main.immediate) {
+                        val finalized = try {
+                            onFinalizeSetup(user)
+                        } catch (cancelled: CancellationException) {
+                            saving = false
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        saving = false
+                        if (finalized) {
+                            haptics.play(HapticCue.SUCCESS)
+                            onComplete(user)
+                        } else {
+                            haptics.play(HapticCue.ERROR)
+                            errorMessage = "Couldn’t save your profile. Please try again."
+                        }
+                    }
+                } else {
+                    onComplete(user)
+                }
                 return
             }
 
@@ -700,18 +518,41 @@ private fun ProfileSetupForm(
             saving = true
             errorMessage = null
 
-            scope.launch {
-                val result = runCatching {
+            effectiveSaveScope.launch(Dispatchers.Main.immediate) {
+                val result = try {
                     userRepository.updateProfile(
                         displayName = validName,
                         avatarBytes = selectedPhotoBytes,
                     )
-                }.getOrElse { Result.failure(it) }
+                } catch (cancelled: CancellationException) {
+                    saving = false
+                    throw cancelled
+                } catch (error: Throwable) {
+                    Result.failure(error)
+                }
 
                 result.fold(
                     onSuccess = { updatedUser ->
-                        haptics.play(HapticCue.SUCCESS)
-                        onComplete(updatedUser)
+                        val finalized = if (onFinalizeSetup != null) {
+                            try {
+                                onFinalizeSetup(updatedUser)
+                            } catch (cancelled: CancellationException) {
+                                saving = false
+                                throw cancelled
+                            } catch (_: Throwable) {
+                                false
+                            }
+                        } else {
+                            true
+                        }
+                        saving = false
+                        if (finalized) {
+                            haptics.play(HapticCue.SUCCESS)
+                            onComplete(updatedUser)
+                        } else {
+                            haptics.play(HapticCue.ERROR)
+                            errorMessage = "Couldn’t save your profile. Please try again."
+                        }
                     },
                     onFailure = {
                         saving = false
@@ -903,6 +744,18 @@ private fun ProfileSetupForm(
                 },
                 enabled = !busy,
                 singleLine = true,
+                isError = nameValidationHint != null,
+                supportingText = nameValidationHint?.let { hint ->
+                    {
+                        Text(
+                            text = hint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = FlashpaperColors.RecordCrimson,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                },
                 placeholder = {
                     Text(
                         text = "Display name",

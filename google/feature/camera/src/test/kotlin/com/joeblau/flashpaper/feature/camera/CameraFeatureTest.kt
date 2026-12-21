@@ -640,6 +640,8 @@ class CameraFeatureTest {
             withTimeoutOrNull(1_000L) { env.viewModel.effects.first() },
         )
 
+        // Denying the OS prompt consumes the single-use pending enable so an unrelated later grant
+        // never silently turns on sharing for the group (F033).
         access = SensorAccess.DENIED
         env.viewModel.onPermissionResultChanged()
         runCurrent()
@@ -647,6 +649,11 @@ class CameraFeatureTest {
 
         access = SensorAccess.AUTHORIZED
         env.viewModel.onPermissionResultChanged()
+        runCurrent()
+        assertFalse(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
+
+        // Re-tapping once authorized enables the group explicitly.
+        env.viewModel.onSensorControlTapped(SensorSetting.MOTION, group)
         runCurrent()
         assertTrue(env.viewModel.uiState.value.sensorPreferences.isEnabled(group.id, SensorSetting.MOTION))
     }
@@ -1242,15 +1249,23 @@ class CameraFeatureTest {
         val env = createEnvironment(this)
         val controller = FakeVideoCaptureController()
         val group = sampleGroup("g1", "Friends")
+        env.viewModel.updateCaptionText("Keep me")
         env.viewModel.onCameraForegroundChanged(true)
         assertTrue(startVideo(env, group, controller))
 
+        // Stopping before outbox setup / hardware capture starts must abort cleanly without
+        // clearing edits, starting a cancel-send countdown, or firing RECORDING_STOPPED (F247).
         env.viewModel.stopVideoRecording(controller)
+        assertEquals("Keep me", env.viewModel.uiState.value.editState.text.text)
+        assertNull(env.viewModel.uiState.value.cancelSendWindow)
+        assertFalse(HapticCue.RECORDING_STOPPED in env.haptics.playedCues)
+
         advanceTimeBy(Constants.CANCEL_SEND_DURATION_MS + 500L)
         runCurrent()
         env.viewModel.onCameraForegroundChanged(false)
 
         assertTrue(controller.startedFiles.isEmpty())
+        assertEquals("Keep me", env.viewModel.uiState.value.editState.text.text)
         assertNull(env.viewModel.uiState.value.cancelSendWindow)
         assertFalse(env.viewModel.uiState.value.isUploading)
         assertTrue(env.messages.sentCalls.isEmpty())

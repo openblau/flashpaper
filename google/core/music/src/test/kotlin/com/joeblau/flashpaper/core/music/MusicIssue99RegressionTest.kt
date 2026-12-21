@@ -752,8 +752,9 @@ private class Issue99SpotifyRemote(
 
     override fun watchPreview(onEnd: () -> Unit) {}
 
-    override fun pauseAndDisconnect(ifPlaying: SpotifyTrackId) {
+    override fun pauseAndDisconnect(ifPlaying: SpotifyTrackId): Boolean {
         stop()
+        return true
     }
 
     fun emit(event: SpotifyAppRemoteBridge.Event) {

@@ -361,16 +361,29 @@ final class FlashpaperLaunchView: UIView {
 /// never shows through and AVPlayerLayer can keep displaying its last frame.
 final class FlashpaperCardDissolve {
     static let duration = 0.52
+
+    private enum State {
+        case idle(suspended: Bool)
+        case running(start: CFTimeInterval)
+        case paused(elapsed: CFTimeInterval)
+    }
+
     private let reveal = CAMetalLayer()
     private let flames = CAMetalLayer()
+    private let now: () -> CFTimeInterval
     private var renderer: FlashpaperRenderer?
     private var link: CADisplayLink?
     private weak var stack: UIView?
-    private var start: CFTimeInterval = 0
     private var completion: (() -> Void)?
-    private var suspendedAt: CFTimeInterval?
+    private var state: State = .idle(suspended: false)
 
-    var isRenderingSuspended: Bool { suspendedAt != nil }
+    var isRenderingSuspended: Bool {
+        switch state {
+        case let .idle(suspended): suspended
+        case .running: false
+        case .paused: true
+        }
+    }
     var isDisplayLinkPaused: Bool? { link?.isPaused }
     var hasPreparedRenderer: Bool { renderer != nil }
 
@@ -378,7 +391,8 @@ final class FlashpaperCardDissolve {
         !UIAccessibility.isReduceMotionEnabled && !MADimFlashingLightsEnabled()
     }
 
-    init() {
+    init(now: @escaping () -> CFTimeInterval = CACurrentMediaTime) {
+        self.now = now
         NotificationCenter.default.addObserver(self, selector: #selector(suspendForBackground),
                                                name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(suspendForBackground),
@@ -393,18 +407,33 @@ final class FlashpaperCardDissolve {
         }
     }
 
+    isolated deinit {
+        link?.invalidate()
+        NotificationCenter.default.removeObserver(self)
+    }
+
     @objc func suspendForBackground() {
-        guard suspendedAt == nil else { return }
-        suspendedAt = CACurrentMediaTime()
-        link?.isPaused = true
+        switch state {
+        case .idle(suspended: true), .paused:
+            return
+        case .idle(suspended: false):
+            state = .idle(suspended: true)
+        case let .running(start):
+            state = .paused(elapsed: max(0, now() - start))
+            link?.isPaused = true
+        }
     }
 
     @objc func resumeFromBackground() {
-        guard let suspendedAt else { return }
-        self.suspendedAt = nil
-        guard let link else { return }
-        start += CACurrentMediaTime() - suspendedAt
-        link.isPaused = false
+        switch state {
+        case .idle(suspended: false), .running:
+            return
+        case .idle(suspended: true):
+            state = .idle(suspended: false)
+        case let .paused(elapsed):
+            state = .running(start: now() - max(0, elapsed))
+            link?.isPaused = false
+        }
     }
 
     func run(on stack: UIView, completion: @escaping () -> Void) {
@@ -419,6 +448,7 @@ final class FlashpaperCardDissolve {
             return
         }
 
+        link?.invalidate()
         self.stack = stack
         self.completion = completion
         let scale = min(stack.traitCollection.displayScale, 1400 / max(stack.bounds.width, stack.bounds.height))
@@ -431,16 +461,22 @@ final class FlashpaperCardDissolve {
             layer.presentsWithTransaction = true
         }
         host.layer.addSublayer(flames)
-        start = CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(draw(_:)))
         self.link = link
-        link.isPaused = suspendedAt != nil
+        switch state {
+        case .idle(suspended: true), .paused:
+            state = .paused(elapsed: 0)
+            link.isPaused = true
+        case .idle(suspended: false), .running:
+            state = .running(start: now())
+            link.isPaused = false
+        }
         link.add(to: .main, forMode: .common)
     }
 
     @objc private func draw(_ link: CADisplayLink) {
-        guard suspendedAt == nil else { return }
-        let progress = (link.targetTimestamp - start) / Self.duration
+        guard case let .running(start) = state else { return }
+        let progress = max(0, (link.targetTimestamp - start) / Self.duration)
         guard progress < 1, let stack, stack.window != nil, let renderer else {
             finish()
             return
@@ -463,7 +499,7 @@ final class FlashpaperCardDissolve {
     private func finish() {
         link?.invalidate()
         link = nil
-        suspendedAt = nil
+        state = .idle(suspended: false)
         stack?.isHidden = true
         stack?.layer.mask = nil
         flames.removeFromSuperlayer()

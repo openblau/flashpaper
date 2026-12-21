@@ -14,6 +14,7 @@ import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
@@ -35,6 +36,9 @@ data class AgreementKeyPair(
         }
         require(publicKey.size == PublicKeyCryptography.KEY_SIZE_BYTES) {
             "X25519 public key must be ${PublicKeyCryptography.KEY_SIZE_BYTES} bytes, got ${publicKey.size}."
+        }
+        require(PublicKeyCryptography.deriveAgreementPublicKey(privateKey).contentEquals(publicKey)) {
+            "X25519 public key must match the key derived from privateKey."
         }
     }
 
@@ -72,6 +76,9 @@ data class SigningKeyPair(
         }
         require(publicKey.size == PublicKeyCryptography.KEY_SIZE_BYTES) {
             "Ed25519 public key must be ${PublicKeyCryptography.KEY_SIZE_BYTES} bytes, got ${publicKey.size}."
+        }
+        require(PublicKeyCryptography.deriveSigningPublicKey(privateKey).contentEquals(publicKey)) {
+            "Ed25519 public key must match the key derived from privateKey."
         }
     }
 
@@ -264,12 +271,20 @@ class PublicKeyCryptography(
         return try {
             val aad = additionalData?.takeIf { it.isNotEmpty() }
             val ciphertext = sealSymmetric(plaintext, symmetricKey, nonce, secureRandom, aad)
-            val authenticatedData = if (aad == null) {
-                concat(ciphertext, ephemeralPublicKey, recipientAgreementPublicKey)
+            // Feed segments piecewise to Ed25519Signer without allocating a duplicate ciphertext buffer (F112).
+            val signature = if (aad == null) {
+                signSegments(senderSigningPrivateKey, ciphertext, ephemeralPublicKey, recipientAgreementPublicKey)
             } else {
-                concat(AAD_SIGNATURE_DOMAIN, salt, aad, ciphertext, ephemeralPublicKey, recipientAgreementPublicKey)
+                signSegments(
+                    senderSigningPrivateKey,
+                    AAD_SIGNATURE_DOMAIN,
+                    salt,
+                    aad,
+                    ciphertext,
+                    ephemeralPublicKey,
+                    recipientAgreementPublicKey,
+                )
             }
-            val signature = sign(authenticatedData, senderSigningPrivateKey)
             SealedPayload(
                 ephemeralPublicKey = ephemeralPublicKey,
                 ciphertext = ciphertext,
@@ -302,14 +317,29 @@ class PublicKeyCryptography(
 
         val recipientPublicKey = deriveAgreementPublicKey(recipientAgreementPrivateKey)
         val aad = additionalData?.takeIf { it.isNotEmpty() }
-        val authenticatedData = if (aad == null) {
-            concat(payload.ciphertext, payload.ephemeralPublicKey, recipientPublicKey)
-        } else {
-            concat(AAD_SIGNATURE_DOMAIN, salt, aad, payload.ciphertext, payload.ephemeralPublicKey, recipientPublicKey)
-        }
 
-        // Verify-before-decrypt: reject forged or substituted payloads before touching X25519 or AEAD.
-        if (!verify(payload.signature, authenticatedData, senderSigningPublicKey)) {
+        // Verify-before-decrypt piecewise without duplicating ciphertext in memory (F112).
+        val verified = if (aad == null) {
+            verifySegments(
+                payload.signature,
+                senderSigningPublicKey,
+                payload.ciphertext,
+                payload.ephemeralPublicKey,
+                recipientPublicKey,
+            )
+        } else {
+            verifySegments(
+                payload.signature,
+                senderSigningPublicKey,
+                AAD_SIGNATURE_DOMAIN,
+                salt,
+                aad,
+                payload.ciphertext,
+                payload.ephemeralPublicKey,
+                recipientPublicKey,
+            )
+        }
+        if (!verified) {
             throw DecryptionException.AuthenticationError("Ed25519 signature verification failed.")
         }
 
@@ -690,15 +720,185 @@ class PublicKeyCryptography(
         }
 
         /**
+         * Streaming file-to-file ChaCha20-Poly1305 seal producing exact CryptoKit combined format
+         * (`nonce (12B) || ciphertext || tag (16B)`) with O(1) JVM heap allocation (F112).
+         * Returns the exact total ciphertext byte count written to [outputFile].
+         */
+        @Throws(IOException::class)
+        fun sealSymmetricFileToFile(
+            inputFile: File,
+            outputFile: File,
+            symmetricKey: ByteArray,
+            nonce: ByteArray? = null,
+            secureRandom: SecureRandom = SecureRandom(),
+            additionalData: ByteArray? = null,
+        ): Long {
+            require(symmetricKey.size == KEY_SIZE_BYTES) {
+                "ChaCha20-Poly1305 key must be $KEY_SIZE_BYTES bytes."
+            }
+            val iv = if (nonce != null) {
+                require(nonce.size == NONCE_SIZE_BYTES) {
+                    "ChaCha20-Poly1305 nonce must be $NONCE_SIZE_BYTES bytes."
+                }
+                nonce.copyOf()
+            } else {
+                ByteArray(NONCE_SIZE_BYTES).also { secureRandom.nextBytes(it) }
+            }
+            val parent = outputFile.parentFile ?: throw IOException("Target file has no parent directory")
+            if (!parent.exists() && !parent.mkdirs()) {
+                throw IOException("Unable to create parent directory: ${parent.path}")
+            }
+            val temp = File(parent, ".${outputFile.name}.${UUID.randomUUID()}.tmp")
+            val cipher = ChaCha20Poly1305()
+            cipher.init(
+                true,
+                AEADParameters(KeyParameter(symmetricKey), TAG_SIZE_BYTES * 8, iv, additionalData?.takeIf { it.isNotEmpty() }),
+            )
+            val inBuf = ByteArray(128 * 1024)
+            val outBuf = ByteArray(128 * 1024 + 64)
+            var totalWritten = 0L
+            try {
+                FileInputStream(inputFile).use { input ->
+                    FileOutputStream(temp).use { output ->
+                        output.write(iv)
+                        totalWritten += iv.size
+                        while (true) {
+                            val read = input.read(inBuf)
+                            if (read <= 0) break
+                            val written = cipher.processBytes(inBuf, 0, read, outBuf, 0)
+                            if (written > 0) {
+                                output.write(outBuf, 0, written)
+                                totalWritten += written
+                            }
+                        }
+                        val finalBytes = cipher.doFinal(outBuf, 0)
+                        if (finalBytes > 0) {
+                            output.write(outBuf, 0, finalBytes)
+                            totalWritten += finalBytes
+                        }
+                        output.flush()
+                        try { output.fd.sync() } catch (_: IOException) {}
+                    }
+                }
+                try {
+                    Files.move(
+                        temp.toPath(),
+                        outputFile.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                    Files.move(temp.toPath(), outputFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                return totalWritten
+            } finally {
+                inBuf.fill(0)
+                outBuf.fill(0)
+                temp.delete()
+            }
+        }
+
+        /**
+         * Streaming file-to-file ChaCha20-Poly1305 decryption with O(1) JVM heap allocation (F112).
+         * Guarantees [destinationFile] is never created or modified if authentication fails.
+         * Returns the exact plaintext byte count written to [destinationFile].
+         */
+        @Throws(DecryptionException::class, IOException::class)
+        fun openSymmetricFileToFile(
+            inputFile: File,
+            destinationFile: File,
+            symmetricKey: ByteArray,
+            additionalData: ByteArray? = null,
+        ): Long {
+            require(symmetricKey.size == KEY_SIZE_BYTES) {
+                "ChaCha20-Poly1305 key must be $KEY_SIZE_BYTES bytes."
+            }
+            if (!inputFile.isFile || inputFile.length() < SEALED_BOX_OVERHEAD_BYTES) {
+                throw DecryptionException.InvalidCiphertext(
+                    "Ciphertext too short (${inputFile.length()} bytes; minimum $SEALED_BOX_OVERHEAD_BYTES bytes).",
+                )
+            }
+            val parent = destinationFile.parentFile ?: throw IOException("Target file has no parent directory")
+            if (!parent.exists() && !parent.mkdirs()) {
+                throw IOException("Unable to create parent directory: ${parent.path}")
+            }
+            val temp = File(parent, ".${destinationFile.name}.${UUID.randomUUID()}.tmp")
+            val inBuf = ByteArray(128 * 1024)
+            val outBuf = ByteArray(128 * 1024 + 64)
+            var totalPlain = 0L
+            try {
+                FileInputStream(inputFile).use { input ->
+                    val nonce = ByteArray(NONCE_SIZE_BYTES)
+                    var nonceRead = 0
+                    while (nonceRead < NONCE_SIZE_BYTES) {
+                        val n = input.read(nonce, nonceRead, NONCE_SIZE_BYTES - nonceRead)
+                        if (n <= 0) throw DecryptionException.InvalidCiphertext()
+                        nonceRead += n
+                    }
+                    val cipher = ChaCha20Poly1305()
+                    cipher.init(
+                        false,
+                        AEADParameters(
+                            KeyParameter(symmetricKey),
+                            TAG_SIZE_BYTES * 8,
+                            nonce,
+                            additionalData?.takeIf { it.isNotEmpty() },
+                        ),
+                    )
+                    FileOutputStream(temp).use { output ->
+                        while (true) {
+                            val read = input.read(inBuf)
+                            if (read <= 0) break
+                            val written = cipher.processBytes(inBuf, 0, read, outBuf, 0)
+                            if (written > 0) {
+                                output.write(outBuf, 0, written)
+                                totalPlain += written
+                            }
+                        }
+                        val finalBytes = cipher.doFinal(outBuf, 0)
+                        if (finalBytes > 0) {
+                            output.write(outBuf, 0, finalBytes)
+                            totalPlain += finalBytes
+                        }
+                        output.flush()
+                        try { output.fd.sync() } catch (_: IOException) {}
+                    }
+                }
+                try {
+                    Files.move(
+                        temp.toPath(),
+                        destinationFile.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                    Files.move(temp.toPath(), destinationFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                return totalPlain
+            } catch (error: InvalidCipherTextException) {
+                throw DecryptionException.AuthenticationError("ChaCha20-Poly1305 authentication failed.", error)
+            } finally {
+                inBuf.fill(0)
+                outBuf.fill(0)
+                temp.delete()
+            }
+        }
+
+        /**
          * Computes a 64-byte RFC 8032 PureEdDSA Ed25519 signature over [data].
          */
-        fun sign(data: ByteArray, signingPrivateKey: ByteArray): ByteArray {
+        fun sign(data: ByteArray, signingPrivateKey: ByteArray): ByteArray =
+            signSegments(signingPrivateKey, data)
+
+        internal fun signSegments(signingPrivateKey: ByteArray, vararg segments: ByteArray): ByteArray {
             require(signingPrivateKey.size == KEY_SIZE_BYTES) {
                 "Ed25519 private key must be $KEY_SIZE_BYTES bytes."
             }
             val signer = Ed25519Signer()
             signer.init(true, Ed25519PrivateKeyParameters(signingPrivateKey))
-            signer.update(data, 0, data.size)
+            for (segment in segments) {
+                if (segment.isNotEmpty()) signer.update(segment, 0, segment.size)
+            }
             return signer.generateSignature()
         }
 
@@ -710,6 +910,12 @@ class PublicKeyCryptography(
             signature: ByteArray,
             data: ByteArray,
             signingPublicKey: ByteArray,
+        ): Boolean = verifySegments(signature, signingPublicKey, data)
+
+        internal fun verifySegments(
+            signature: ByteArray,
+            signingPublicKey: ByteArray,
+            vararg segments: ByteArray,
         ): Boolean {
             if (signature.size != SIGNATURE_SIZE_BYTES || signingPublicKey.size != KEY_SIZE_BYTES) {
                 return false
@@ -717,7 +923,9 @@ class PublicKeyCryptography(
             return try {
                 val verifier = Ed25519Signer()
                 verifier.init(false, Ed25519PublicKeyParameters(signingPublicKey))
-                verifier.update(data, 0, data.size)
+                for (segment in segments) {
+                    if (segment.isNotEmpty()) verifier.update(segment, 0, segment.size)
+                }
                 verifier.verifySignature(signature)
             } catch (_: RuntimeException) {
                 false

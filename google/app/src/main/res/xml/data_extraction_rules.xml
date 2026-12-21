@@ -17,6 +17,8 @@
         <exclude domain="sharedpref" path="peer_push_v1.xml" />
         <exclude domain="sharedpref" path="paired_phones.xml" />
         <exclude domain="sharedpref" path="peer_media_receipts.xml" />
+        <exclude domain="sharedpref" path="sensor_permission_requests.xml" />
+        <exclude domain="sharedpref" path="pending_phone_links.xml" />
         <exclude domain="sharedpref" path="MainActivity.xml" />
     </cloud-backup>
 
@@ -37,6 +39,8 @@
         <exclude domain="sharedpref" path="peer_push_v1.xml" />
         <exclude domain="sharedpref" path="paired_phones.xml" />
         <exclude domain="sharedpref" path="peer_media_receipts.xml" />
+        <exclude domain="sharedpref" path="sensor_permission_requests.xml" />
+        <exclude domain="sharedpref" path="pending_phone_links.xml" />
         <exclude domain="sharedpref" path="MainActivity.xml" />
     </device-transfer>
 </data-extraction-rules>

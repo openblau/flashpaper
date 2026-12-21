@@ -50,13 +50,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.request.addLastModifiedToFileCacheKey
 import com.joeblau.flashpaper.core.metadata.GroupIconCodec
 import com.joeblau.flashpaper.core.metadata.GroupMemberGridLayout
+import com.joeblau.flashpaper.core.model.AvatarUrlSecurity
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.GroupIconMark
 import com.joeblau.flashpaper.core.model.GroupIconSpec
 import com.joeblau.flashpaper.core.model.GroupIconTint
 import com.joeblau.flashpaper.core.model.GroupMember
+import com.joeblau.flashpaper.core.model.groupIconCacheKey
 import kotlin.math.ceil
 
 /**
@@ -308,12 +311,13 @@ private fun MemberPortraitCell(
             )
         }
 
-        val avatarUrl = member.avatarUrl
+        val avatarUrl = AvatarUrlSecurity.sanitizeRemoteOrInlineAvatarUrl(member.avatarUrl)
         if (!avatarUrl.isNullOrBlank()) {
             val imageRequest = remember(context, avatarUrl, avatarWidthPx, avatarHeightPx) {
                 ImageRequest.Builder(context)
                     .data(avatarUrl)
                     .size(avatarWidthPx, avatarHeightPx)
+                    .addLastModifiedToFileCacheKey(true)
                     .build()
             }
             AsyncImage(
@@ -344,6 +348,7 @@ fun GroupAvatarTile(
         members = group.members,
         currentUserUid = currentUserUid,
         customPhotoUrl = group.iconUrl,
+        customPhotoCacheKey = groupIconCacheKey(group),
         customPhotoBitmap = null,
         isThumbnail = isThumbnail,
         shape = shape,
@@ -365,6 +370,7 @@ fun GroupIconTile(
     isThumbnail: Boolean = false,
     shape: Shape = RoundedCornerShape(if (isThumbnail) 12.dp else 32.dp),
     modifier: Modifier = Modifier,
+    customPhotoCacheKey: String? = null,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -398,6 +404,7 @@ fun GroupIconTile(
                         tint = Color.White.copy(alpha = 0.85f),
                         modifier = Modifier.size((sideDp * 0.42f).coerceIn(18.dp, 64.dp)),
                     )
+                    val sanitizedCustomPhotoUrl = AvatarUrlSecurity.sanitizeDisplayAvatarModel(customPhotoUrl)
                     when {
                         customPhotoBitmap != null -> {
                             val imageBitmap = remember(customPhotoBitmap) {
@@ -410,11 +417,18 @@ fun GroupIconTile(
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
-                        !customPhotoUrl.isNullOrBlank() -> {
-                            val imageRequest = remember(context, customPhotoUrl, sidePx) {
+                        !sanitizedCustomPhotoUrl.isNullOrBlank() -> {
+                            val imageRequest = remember(context, sanitizedCustomPhotoUrl, customPhotoCacheKey, sidePx) {
                                 ImageRequest.Builder(context)
-                                    .data(customPhotoUrl)
+                                    .data(sanitizedCustomPhotoUrl)
                                     .size(sidePx, sidePx)
+                                    .addLastModifiedToFileCacheKey(true)
+                                    .apply {
+                                        if (!customPhotoCacheKey.isNullOrBlank()) {
+                                            memoryCacheKey(customPhotoCacheKey)
+                                            diskCacheKey(customPhotoCacheKey)
+                                        }
+                                    }
                                     .build()
                             }
                             AsyncImage(

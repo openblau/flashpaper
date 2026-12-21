@@ -15,13 +15,32 @@ final class PlayerLooper {
     private var player: AVQueuePlayer?
     private var playerLayer: AVPlayerLayer?
     private var playerLooper: AVPlayerLooper?
+    private weak var parentLayer: CALayer?
     private var prepareTask: Task<PreparedPlayback?, Never>?
     private var startTask: Task<Void, Never>?
+    private var resumeTask: Task<Void, Never>?
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private var statusObservation: NSKeyValueObservation?
+    private var hasStartedPlayback = false
     private let videoURL: URL
+    private let notificationCenter: NotificationCenter
+    private let prepareAudio: @Sendable () async -> Bool
+
+    var activePlayer: AVQueuePlayer? { player }
+    var onPausedStateChange: ((Bool) -> Void)?
 
     var isPaused = false {
         didSet {
-            if isPaused { player?.pause() } else { player?.play() }
+            guard isPaused != oldValue else { return }
+            if isPaused {
+                resumeTask?.cancel()
+                resumeTask = nil
+                player?.pause()
+                onPausedStateChange?(true)
+            } else {
+                onPausedStateChange?(false)
+                resumePlaybackIfNeeded()
+            }
         }
     }
 
@@ -30,8 +49,17 @@ final class PlayerLooper {
         let loopRange: CMTimeRange
     }
 
-    init(videoURL: URL, loopCount _: Int = 0) {
+    init(videoURL: URL,
+         loopCount _: Int = 0,
+         notificationCenter: NotificationCenter = .default,
+         prepareAudio: @escaping @Sendable () async -> Bool = { await CameraAudio.preparePlayback() }) {
         self.videoURL = videoURL
+        self.notificationCenter = notificationCenter
+        self.prepareAudio = prepareAudio
+    }
+
+    isolated deinit {
+        stop()
     }
 
     /// Builds a zero-copy in-memory repeated composition of the exact video∩audio intersection
@@ -127,8 +155,23 @@ final class PlayerLooper {
         }
     }
 
+    /// Toggles user pause state; if the player is externally paused while `!isPaused`
+    /// (for example after an audio interruption), resumes in one tap instead of flipping to user-paused (F111).
+    @discardableResult
+    func togglePlayback() -> Bool {
+        if !isPaused, hasStartedPlayback, let player,
+           player.timeControlStatus == .paused, player.rate == 0 {
+            resumePlaybackIfNeeded()
+            onPausedStateChange?(false)
+            return false
+        }
+        isPaused.toggle()
+        return isPaused
+    }
+
     func start(in parentLayer: CALayer) {
         stopPlaybackOnly()
+        self.parentLayer = parentLayer
         prepare()
 
         let queuePlayer = AVQueuePlayer()
@@ -141,23 +184,29 @@ final class PlayerLooper {
 
         player = queuePlayer
         playerLayer = layer
+        observeLifecycle(for: queuePlayer)
 
         let pendingPrepare = prepareTask
-        startTask = Task { [weak self] in
+        let prepareAudio = self.prepareAudio
+        startTask = Task { [weak self, weak queuePlayer] in
             let prepared = await pendingPrepare?.value
             guard !Task.isCancelled, let prepared else { return }
-            let audioAvailable = await CameraAudio.preparePlayback()
-            guard !Task.isCancelled, let self, let activePlayer = self.player else { return }
-            activePlayer.isMuted = !audioAvailable
+            let audioAvailable = await prepareAudio()
+            guard !Task.isCancelled, let self, let queuePlayer, self.player === queuePlayer else { return }
+            queuePlayer.isMuted = !audioAvailable
             let templateItem = AVPlayerItem(asset: prepared.asset)
             templateItem.preferredForwardBufferDuration = 2.0
             self.playerLooper = AVPlayerLooper(
-                player: activePlayer,
+                player: queuePlayer,
                 templateItem: templateItem,
                 timeRange: prepared.loopRange
             )
+            self.hasStartedPlayback = true
             if !self.isPaused {
-                activePlayer.play()
+                queuePlayer.play()
+                self.onPausedStateChange?(false)
+            } else {
+                self.onPausedStateChange?(true)
             }
         }
     }
@@ -172,9 +221,110 @@ final class PlayerLooper {
         prepareTask = nil
     }
 
+    private func observeLifecycle(for queuePlayer: AVQueuePlayer) {
+        statusObservation = queuePlayer.observe(\.timeControlStatus, options: [.new]) { [weak self, weak queuePlayer] _, _ in
+            Task { @MainActor [weak self, weak queuePlayer] in
+                guard let self, let queuePlayer, self.player === queuePlayer, self.hasStartedPlayback else { return }
+                let effectivelyPaused = self.isPaused || (queuePlayer.timeControlStatus == .paused && queuePlayer.rate == 0)
+                self.onPausedStateChange?(effectivelyPaused)
+            }
+        }
+
+        let center = notificationCenter
+        lifecycleObservers = [
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleForegroundActivation(scene: nil)
+                }
+            },
+            center.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { [weak self] note in
+                let scene = note.object as? UIScene
+                Task { @MainActor [weak self] in
+                    self?.handleForegroundActivation(scene: scene)
+                }
+            },
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                let rawType = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+                Task { @MainActor [weak self] in
+                    self?.handleAudioInterruption(rawType: rawType)
+                }
+            },
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleMediaServicesReset()
+                }
+            },
+        ]
+    }
+
+    private func handleForegroundActivation(scene: UIScene?) {
+        if let scene, let hostScene = hostWindowScene(), scene !== hostScene {
+            return
+        }
+        guard !isPaused else { return }
+        resumePlaybackIfNeeded()
+    }
+
+    private func handleAudioInterruption(rawType: UInt?) {
+        guard let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+        switch type {
+        case .began:
+            if hasStartedPlayback, !isPaused {
+                onPausedStateChange?(true)
+            }
+        case .ended:
+            guard !isPaused else { return }
+            resumePlaybackIfNeeded()
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleMediaServicesReset() {
+        guard let layer = parentLayer else { return }
+        start(in: layer)
+    }
+
+    private func hostWindowScene() -> UIWindowScene? {
+        var cursor: CALayer? = parentLayer
+        while let layer = cursor {
+            if let view = layer.delegate as? UIView {
+                return view.window?.windowScene
+            }
+            cursor = layer.superlayer
+        }
+        return nil
+    }
+
+    private func resumePlaybackIfNeeded() {
+        guard !isPaused, let activePlayer = player, playerLooper != nil else { return }
+        guard activePlayer.timeControlStatus != .playing || activePlayer.rate == 0 else { return }
+        resumeTask?.cancel()
+        let prepareAudio = self.prepareAudio
+        resumeTask = Task { [weak self, weak activePlayer] in
+            let audioAvailable = await prepareAudio()
+            guard !Task.isCancelled, let self, let activePlayer,
+                  self.player === activePlayer, !self.isPaused else { return }
+            activePlayer.isMuted = !audioAvailable
+            activePlayer.play()
+            self.onPausedStateChange?(false)
+        }
+    }
+
     private func stopPlaybackOnly() {
+        for observer in lifecycleObservers {
+            notificationCenter.removeObserver(observer)
+        }
+        lifecycleObservers.removeAll()
+        statusObservation?.invalidate()
+        statusObservation = nil
+        hasStartedPlayback = false
+        parentLayer = nil
+
         startTask?.cancel()
         startTask = nil
+        resumeTask?.cancel()
+        resumeTask = nil
 
         player?.pause()
         playerLooper?.disableLooping()

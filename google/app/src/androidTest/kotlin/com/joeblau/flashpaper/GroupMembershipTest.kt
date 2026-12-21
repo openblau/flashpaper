@@ -145,6 +145,28 @@ class GroupMembershipTest {
     }
 
     @Test
+    fun phoneGroupSheetCannotDismissWhileJoinIsInFlight() {
+        val gate = CompletableDeferred<Unit>()
+        phones.joinGate = gate
+        phones.rows = listOf(PhoneMembership("invite-1", "Road Trip", "sam", false, 1, State.INVITED))
+        openGroups()
+        compose.onNodeWithText("Road Trip").performClick()
+        compose.onNodeWithText("Join Group").performClick()
+
+        pressBack()
+
+        // F095: On API 33+, BusyModalBottomSheet must block predictive Back and re-show if dismissed
+        // while busy so the sheet never slides hidden while keeping a touch-blocking window mounted.
+        compose.onNodeWithText("Road Trip").assertIsDisplayed()
+        compose.onNodeWithText("Decline Invitation").assertIsNotEnabled()
+        compose.runOnIdle { gate.complete(Unit) }
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.onAllNodesWithText("Send Group Tap").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Send Group Tap").assertIsDisplayed()
+    }
+
+    @Test
     fun leavingAGroupClosesTheShareSheetBeforeTheGroupDisappears() {
         groups.leaveResult = Result.success(Unit)
         val left = mutableListOf<String>()
@@ -405,6 +427,7 @@ class GroupMembershipTest {
         )
         var phoneLinks = 0
         var linkGate: CompletableDeferred<Unit>? = null
+        var joinGate: CompletableDeferred<Unit>? = null
         override suspend fun createPhoneLink(group: FlashGroup): String {
             linkGate?.await()
             // The preview labels must survive sharing; canonicalPhoneLink is only a validity gate.
@@ -434,7 +457,11 @@ class GroupMembershipTest {
         override suspend fun tapGroup(membership: PhoneMembership) = error("tap")
         override suspend fun nearbyOffer(group: FlashGroup, peer: ByteArray) = error("offer")
         override suspend fun receiveOffer(bytes: ByteArray, peer: ByteArray) = error("receive")
-        override suspend fun joinGroup(membership: PhoneMembership) = error("join")
+        override suspend fun joinGroup(membership: PhoneMembership) {
+            joinGate?.await()
+            rows = rows.map { if (it == membership) it.copy(state = State.MEMBER) else it }
+            groupChanges.value++
+        }
         override suspend fun saveList(name: String, selection: Set<String>) = error("list")
         override suspend fun renamePhone(id: String, name: String) = error("rename")
         override suspend fun unpair(id: String) = error("unpair")

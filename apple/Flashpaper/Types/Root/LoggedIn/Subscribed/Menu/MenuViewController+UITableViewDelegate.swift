@@ -26,14 +26,14 @@ extension MenuViewController: UITableViewDelegate {
             nav.modalPresentationStyle = .pageSheet
             present(nav, animated: true)
         case .autoSave:
-            var autoSave = UserDefaults.standard.bool(forKey: Constant.settingAutoSave)
+            var autoSave = AccountPreferences.autoSave()
             autoSave.toggle()
-            UserDefaults.standard.set(autoSave, forKey: Constant.settingAutoSave)
+            AccountPreferences.setAutoSave(autoSave)
             tableView.reloadRows(at: [indexPath], with: .automatic)
         case .visualizer:
             var visualizer = Current.showTouchVisuzlierSubject.value
             visualizer.toggle()
-            UserDefaults.standard.set(visualizer, forKey: Constant.showVisualizer)
+            AccountPreferences.setShowVisualizer(visualizer)
             Current.showTouchVisuzlierSubject.send(visualizer)
             tableView.reloadRows(at: [indexPath], with: .automatic)
         case .music:

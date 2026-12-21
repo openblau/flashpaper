@@ -203,6 +203,7 @@ fun FlashpaperLaunchBurnOverlay(
     followSystemAppearance: Boolean = true,
     darkSheetOverride: Boolean? = null,
     reduceMotionOverride: Boolean? = null,
+    fadeAudioForCameraHandoff: Boolean = false,
     bitmapLoader: suspend (Context, String) -> Bitmap? = ::loadAssetBitmap,
     onInteractionReady: () -> Unit = {},
     onFinished: () -> Unit,
@@ -234,7 +235,7 @@ fun FlashpaperLaunchBurnOverlay(
     }
     var assetsPrepared by remember(systemDark, reduceMotion) { mutableStateOf(false) }
     var firstBurnFrameRendered by remember(systemDark, reduceMotion) { mutableStateOf(false) }
-    val burnTimeState = remember(systemDark) { mutableFloatStateOf(0f) }
+    val burnTimeState = remember { mutableFloatStateOf(0f) }
     val fallbackAlphaState = remember(systemDark) { mutableFloatStateOf(1f) }
     var runningFadeFallback by remember(systemDark, reduceMotion) { mutableStateOf(reduceMotion) }
     var interactionHandedOff by remember(systemDark, reduceMotion) { mutableStateOf(reduceMotion) }
@@ -304,6 +305,12 @@ fun FlashpaperLaunchBurnOverlay(
     // (for example on a theme change that rebuilds the clocks) must not finish a reused engine.
     DisposableEffect(ownedAudioEngine) {
         onDispose { ownedAudioEngine?.finish() }
+    }
+
+    LaunchedEffect(ownedAudioEngine, fadeAudioForCameraHandoff) {
+        if (fadeAudioForCameraHandoff) {
+            ownedAudioEngine?.setFadeOutBeforeInteraction(true)
+        }
     }
 
     // Active wall-clock safety deadline (1650ms) so cold GPU driver init can never trap the user.
@@ -428,7 +435,7 @@ fun FlashpaperLaunchBurnOverlay(
     }
 
     val paperImageBitmap = remember(paperBitmap) { paperBitmap?.asImageBitmap() }
-    val burnTimeProvider: () -> Float = remember { { burnTimeState.floatValue } }
+    val burnTimeProvider: () -> Float = remember(burnTimeState) { { burnTimeState.floatValue } }
 
     Box(
         modifier = modifier

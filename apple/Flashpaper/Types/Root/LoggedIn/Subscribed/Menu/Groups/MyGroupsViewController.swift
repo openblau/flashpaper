@@ -177,13 +177,7 @@ extension MyGroupsViewController: ViewBootstrappable {
                 self.emptyLabel.text = "Tap + to create a group or use Tap to Pair to join one."
                 self.emptyLabel.isHidden = !groups.isEmpty || !pending.isEmpty
                 self.emptyPairButton.isHidden = self.emptyLabel.isHidden
-                var pages = GroupPages.snapshot(groups)
-                if !pending.isEmpty {
-                    if let first = pages.sectionIdentifiers.first { pages.insertSections([-1], beforeSection: first) }
-                    else { pages.appendSections([-1]) }
-                    pages.appendItems(pending.map { GroupValue(record: $0.displayRecord) }, toSection: -1)
-                }
-                pages.reconfigureItems(pages.itemIdentifiers.filter { $0.record?.recordType == "PhoneGroup" })
+                let pages = MyGroupsDiffableDataSource.snapshot(groups: groups, pending: pending)
                 list.groupsDataSource.apply(pages, animatingDifferences: list.window != nil)
             }
             .store(in: &cancellables)

@@ -155,7 +155,11 @@ struct PhoneGroupsView: View {
                 }
                 for await groups in Current.cloudKitGroupsSubject.values {
                     guard !Task.isCancelled else { return }
-                    group = GroupInvitation.ownedGroups(groups ?? [], restrictedTo: id).first
+                    guard let groups else {
+                        awaitingSnapshot = true
+                        continue
+                    }
+                    group = GroupInvitation.ownedGroups(groups, restrictedTo: id).first
                     awaitingSnapshot = false
                     if group == nil {
                         pairing = false

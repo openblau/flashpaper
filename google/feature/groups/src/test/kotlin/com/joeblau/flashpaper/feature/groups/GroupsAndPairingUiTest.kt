@@ -549,10 +549,10 @@ class GroupsAndPairingUiTest {
         assertNotNull(membersPng)
         assertEquals(GroupIconSpec(GroupIconMark.Members, GroupIconTint.BLUE), GroupIconCodec.readGroupIconSpec(membersPng!!))
 
-        // Saving invokes repository.createGroup and plays TAP + SUCCESS
-        var created: FlashGroup? = null
-        vm.save { created = it }
+        // Saving invokes repository.createGroup, emits GroupEditorOutcome.Saved, and plays TAP + SUCCESS
+        vm.save()
         advanceUntilIdle()
+        val created = (vm.uiState.value.outcome as? GroupEditorOutcome.Saved)?.group
         assertNotNull(created)
         assertEquals("Road Trip", created!!.name)
         assertEquals(HapticCue.SUCCESS, haptics.lastCue)
@@ -571,7 +571,7 @@ class GroupsAndPairingUiTest {
         vm.updateName("Snapshot Name")
         assertTrue(vm.selectEmoji("🔥"))
 
-        vm.save { }
+        vm.save()
         runCurrent()
         vm.updateName("Later Mutation")
         assertTrue(vm.selectEmoji("🎉"))

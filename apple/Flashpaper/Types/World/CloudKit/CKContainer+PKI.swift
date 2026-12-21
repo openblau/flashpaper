@@ -29,26 +29,28 @@ nonisolated struct IdentityKeySet: Equatable, Sendable {
     }
 
     static func load(from store: IdentityKeyStore, update: UUID? = nil) throws -> IdentityKeySet? {
-        let encryption: Curve25519.KeyAgreement.PrivateKey? = if let update {
-            try store.readStagedKey(Constant.privateEncryptionKey, update: update)
-        } else {
-            try store.readKey(Constant.privateEncryptionKey)
+        if let bundle = try store.readIdentityBundle(update: update) {
+            return IdentityKeySet(encryption: bundle.encryption, signing: bundle.signing)
         }
-        let signing: Curve25519.Signing.PrivateKey? = if let update {
-            try store.readStagedKey(Constant.privateSigningKey, update: update)
-        } else {
-            try store.readKey(Constant.privateSigningKey)
+        let encryptionSlot = update.map { store.stagedAccount(Constant.privateEncryptionKey, update: $0) }
+            ?? store.account(Constant.privateEncryptionKey)
+        let signingSlot = update.map { store.stagedAccount(Constant.privateSigningKey, update: $0) }
+            ?? store.account(Constant.privateSigningKey)
+        let encryptionData = try store.passwords.readData(account: encryptionSlot)
+        let signingData = try store.passwords.readData(account: signingSlot)
+        if encryptionData == nil, signingData == nil { return nil }
+        guard let encryptionData, let signingData else { throw CloudKitSyncError.incompleteLocalIdentity }
+        do {
+            let encryption = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: encryptionData)
+            let signing = try Curve25519.Signing.PrivateKey(rawRepresentation: signingData)
+            return IdentityKeySet(encryption: encryption, signing: signing)
+        } catch {
+            throw CloudKitSyncError.incompleteLocalIdentity
         }
-        if encryption == nil, signing == nil { return nil }
-        guard let encryption, let signing else { throw CloudKitSyncError.incompleteLocalIdentity }
-        return IdentityKeySet(encryption: encryption, signing: signing)
     }
 
     func stage(in store: IdentityKeyStore, update: UUID) async throws {
-        try store.storeStagedKey(encryption, base: Constant.privateEncryptionKey, update: update)
-        try store.storeStagedKey(publicEncryption, base: Constant.publicEncryptionKey, update: update)
-        try store.storeStagedKey(signing, base: Constant.privateSigningKey, update: update)
-        try store.storeStagedKey(publicSigning, base: Constant.publicSigningKey, update: update)
+        try store.storeIdentityBundle(encryption: encryption, signing: signing, update: update)
         guard try IdentityKeySet.load(from: store, update: update) == self else {
             throw CloudKitSyncError.identityPublicationMismatch
         }
@@ -149,6 +151,11 @@ nonisolated enum LegacyKeyGrace {
     }
 }
 
+nonisolated struct LocalDecryptionKey: Sendable {
+    let privateKey: Curve25519.KeyAgreement.PrivateKey
+    let allowsLegacyUnboundAAD: Bool
+}
+
 nonisolated extension CKContainer {
     static let currentCryptoProtocolVersion = 2
     static let currentKeyGeneration = 2
@@ -156,11 +163,20 @@ nonisolated extension CKContainer {
     static let legacyKeyMaxGraceSeconds: TimeInterval = 30 * 86_400
 
     @MainActor private static let keyRefresh = RefreshCoordinator()
+    @MainActor private static var keyRefreshAccount: String?
+    @MainActor private static var pendingKeyReset = false
 
     @MainActor
-    func bootstrapKeys(reset: Bool = false) async {
-        await Self.keyRefresh.request(afterChange: reset) {
-            await self.syncKeys(reset: reset)
+    func bootstrapKeys(reset: Bool = false, afterChange: Bool = false) async {
+        let account = AccountScope.current()?.recordName
+        let accountChanged = Self.keyRefreshAccount != account
+        Self.keyRefreshAccount = account
+        if accountChanged { Self.pendingKeyReset = false }
+        if reset { Self.pendingKeyReset = true }
+        await Self.keyRefresh.request(afterChange: reset || afterChange || accountChanged) {
+            let shouldReset = Self.pendingKeyReset
+            Self.pendingKeyReset = false
+            await self.syncKeys(reset: shouldReset)
         }.value
         Current.identityConflictSubject.send(IdentityKeyStore.current()?.hasIdentityConflict ?? false)
         if reset { await subscribeToInbox(forceRefresh: true) }
@@ -219,7 +235,12 @@ nonisolated extension CKContainer {
     }
 
     func localDecryptionKeys() async -> [Curve25519.KeyAgreement.PrivateKey] {
+        await localDecryptionKeyEntries().map(\.privateKey)
+    }
+
+    func localDecryptionKeyEntries() async -> [LocalDecryptionKey] {
         guard let current = await localEncryptionKey(), let store = IdentityKeyStore.current() else { return [] }
+        var entries = [LocalDecryptionKey(privateKey: current, allowsLegacyUnboundAAD: false)]
         do {
             if let legacy: Curve25519.KeyAgreement.PrivateKey = try store.readKey(Constant.legacyPrivateEncryptionKey),
                LegacyKeyGrace.includesLegacyKey(
@@ -227,12 +248,15 @@ nonisolated extension CKContainer {
                    now: Date().timeIntervalSince1970,
                    maximum: Self.legacyKeyMaxGraceSeconds
                ) {
-                return [current, legacy]
+                let version = store.legacyEncryptionKeyCryptoVersion
+                // Versions 0 (untracked v1->v2 upgrade) and 1 were advertised without context AAD support.
+                let allowsLegacyUnbound = version < Self.currentCryptoProtocolVersion
+                entries.append(LocalDecryptionKey(privateKey: legacy, allowsLegacyUnboundAAD: allowsLegacyUnbound))
             }
         } catch {
             AppLogger.cryptoKit.error("Unable to read grace decryption key: \(error.localizedDescription, privacy: .private)")
         }
-        return [current]
+        return entries
     }
 
     func decrypt(sealed message: SealedMessage,
@@ -242,20 +266,21 @@ nonisolated extension CKContainer {
                  allowLegacyUnboundFallback: Bool = false,
                  deduplicationID: String? = nil) async -> URL? {
         guard let account = AccountScope.current()?.recordName else { return nil }
-        let keys = await localDecryptionKeys()
+        let keys = await localDecryptionKeyEntries()
         guard !keys.isEmpty else {
             AppLogger.cryptoKit.error("Missing private encryption key; cannot decrypt message")
             return nil
         }
 
         let pki = PublicKeyCryptography()
-        let aadCandidates: [Data] = (!additionalData.isEmpty && allowLegacyUnboundFallback)
-            ? [additionalData, Data()]
-            : [additionalData]
-
-        for aad in aadCandidates {
-            for privateKey in keys {
-                if let decryptedData = try? pki.decrypt(message, using: privateKey, from: signing, authenticating: aad) {
+        for entry in keys {
+            let aadCandidates = MessageCryptoPolicy.aadCandidates(
+                contextAAD: additionalData,
+                allowLegacyUnboundForSender: allowLegacyUnboundFallback,
+                keyAllowsLegacyUnbound: entry.allowsLegacyUnboundAAD
+            )
+            for aad in aadCandidates {
+                if let decryptedData = try? pki.decrypt(message, using: entry.privateKey, from: signing, authenticating: aad) {
                     do {
                         guard account == AccountScope.current()?.recordName else { return nil }
                         let fileExtension: FileExtension = Self.isImageData(decryptedData) ? .heic : .mov
@@ -425,7 +450,7 @@ nonisolated struct IdentitySynchronizer {
     private var userID: CKRecord.ID { creatorReference.recordID }
 
     func sync(reset: Bool) async throws {
-        try store.migrateLegacyStorage()
+        try await migrateLegacyStorageIfOwned()
         if reset {
             try await resetIdentity()
             return
@@ -463,7 +488,10 @@ nonisolated struct IdentitySynchronizer {
                 rotatedAt: now(),
                 reset: false
             )
+            let archivedVersion = (existing?[CryptoKey.cryptoVersion] as? NSNumber)?.intValue
+                ?? (store.keyGeneration < 2 ? 1 : CKContainer.currentCryptoProtocolVersion)
             try store.storeKey(local.encryption, base: Constant.legacyPrivateEncryptionKey)
+            store.setLegacyEncryptionKeyCryptoVersion(archivedVersion)
             try await performUpdate(journal, keys: keys, over: existing)
             await hooks.purgeLegacyPrivateKeys()
             await hooks.identityChanged()
@@ -489,8 +517,35 @@ nonisolated struct IdentitySynchronizer {
             if legacy != nil { await hooks.revokeLegacyRoutes() }
             try store.deleteKey(Constant.legacyPrivateEncryptionKey)
             store.setRotatedAt(nil)
+            store.setLegacyEncryptionKeyCryptoVersion(nil)
         }
         await hooks.purgeLegacyPrivateKeys()
+    }
+
+    /// Migrates unscoped legacy Keychain keys and PKI metadata only when ownership is proven
+    /// either by a persisted legacy owner tag or by matching this account's published CloudKit PublicKey.
+    private func migrateLegacyStorageIfOwned() async throws {
+        guard try store.hasUnscopedLegacyStorage() else { return }
+        if let pinnedOwner = store.defaults.string(forKey: Constant.legacyPKIOwnerRecordName) {
+            guard pinnedOwner == userID.recordName else { return }
+            try store.migrateLegacyStorage()
+            return
+        }
+        if let unscopedKeys = try store.readUnscopedLegacyIdentity() {
+            let existing = try await directory.ownedRecord(for: userID)
+            guard let existing, unscopedKeys.matches(
+                encryption: existing[CryptoKey.encryption] as? Data ?? Data(),
+                signing: existing[CryptoKey.signing] as? Data ?? Data()
+            ) else {
+                return
+            }
+            try store.migrateLegacyStorage()
+            return
+        }
+        // Only stray unscoped UserDefaults metadata (no unscoped keypair): adopt strictly for established owner.
+        if CKContainer.establishedAccount(defaults: store.defaults) == userID.recordName {
+            try store.migrateLegacyStorage()
+        }
     }
 
     /// A device with no keys (a new or restored phone) publishes a fresh identity. The replaced signer stays
@@ -514,12 +569,50 @@ nonisolated struct IdentitySynchronizer {
     }
 
     private func resetIdentity() async throws {
-        let oldKeys = try IdentityKeySet.load(from: store)
-        let legacy: Curve25519.KeyAgreement.PrivateKey? = try store.readKey(Constant.legacyPrivateEncryptionKey)
-        if let journal = readJournal() {
-            clearStagedKeys(journal)
+        // Tolerate missing/corrupt signing keys so Reset Keys can recover partial Keychain state,
+        // while still propagating KeyStoreError (locked Keychain).
+        let oldEncryption = try store.readEncryptionKeyBestEffort()
+        let legacy = try store.readLegacyEncryptionKeyBestEffort()
+
+        // Fetch remote state BEFORE touching any prior journal or its staged private keys.
+        let existing = try await directory.ownedRecord(for: userID)
+        let previousJournal = readJournal()
+        var oldIdentities = [Curve25519.KeyAgreement.PrivateKey]()
+        var seenOldPublicKeys = Set<Data>()
+        func appendOldIdentity(_ key: Curve25519.KeyAgreement.PrivateKey?) {
+            guard let key, seenOldPublicKeys.insert(key.publicKey.rawRepresentation).inserted else { return }
+            oldIdentities.append(key)
         }
-        saveJournal(nil)
+        appendOldIdentity(oldEncryption)
+        appendOldIdentity(legacy)
+
+        var unmergedPreviousJournal: IdentityUpdateJournal?
+        if let previousJournal {
+            let stagedPrevious: IdentityKeySet?
+            do {
+                stagedPrevious = try IdentityKeySet.load(from: store, update: previousJournal.id)
+            } catch CloudKitSyncError.incompleteLocalIdentity {
+                stagedPrevious = nil
+            }
+            appendOldIdentity(stagedPrevious?.encryption)
+            for stagedOld in try store.readResetRevocationKeys(update: previousJournal.id) {
+                appendOldIdentity(stagedOld)
+            }
+            if let existing, stagedPrevious != nil,
+               IdentityRemoteReconciliation.matches(
+                   localEncryption: previousJournal.encryption,
+                   localSigning: previousJournal.signing,
+                   encryption: existing[CryptoKey.encryption] as? Data,
+                   signing: existing[CryptoKey.signing] as? Data
+               ) {
+                // The prior journal already published to CloudKit; durably commit it locally first so
+                // an offline or failing reset publish never strands those published keys.
+                try commitKeys(previousJournal)
+                unmergedPreviousJournal = previousJournal
+            } else {
+                unmergedPreviousJournal = previousJournal
+            }
+        }
 
         let keys = IdentityKeySet()
         let journal = IdentityUpdateJournal(
@@ -529,33 +622,49 @@ nonisolated struct IdentitySynchronizer {
             rotatedAt: nil,
             reset: true
         )
-        let existing = try await directory.ownedRecord(for: userID)
-        try await performUpdate(journal, keys: keys, over: existing)
-        store.setIdentityConflict(false)
-        try store.deleteKey(Constant.legacyPrivateEncryptionKey)
-        store.setRotatedAt(nil)
-        var oldIdentities = oldKeys.map { [$0.encryption] } ?? []
-        if let legacy, legacy.rawRepresentation != oldKeys?.encryption.rawRepresentation {
-            oldIdentities.append(legacy)
+        // Stage pre-reset revocation keys under this journal BEFORE saving/publishing so an
+        // interruption or crash after commitKeys() never loses revocation credentials.
+        try store.storeResetRevocationKeys(oldIdentities, update: journal.id)
+        try await performUpdate(journal, keys: keys, over: existing, additionalOldIdentities: oldIdentities)
+        if let unmergedPreviousJournal {
+            clearStagedKeys(unmergedPreviousJournal)
         }
-        await hooks.revokeAllForKeyReset(oldIdentities)
         await hooks.purgeLegacyPrivateKeys()
         await hooks.identityChanged()
     }
 
-    /// Stage, journal, publish conditionally against the record that was checked, then commit locally.
-    private func performUpdate(_ journal: IdentityUpdateJournal, keys: IdentityKeySet, over existing: CKRecord?) async throws {
+    /// Stage, journal, publish conditionally against the record that was checked, commit locally,
+    /// and finalize (including idempotent reset cleanup) before removing the journal.
+    private func performUpdate(
+        _ journal: IdentityUpdateJournal,
+        keys: IdentityKeySet,
+        over existing: CKRecord?,
+        additionalOldIdentities: [Curve25519.KeyAgreement.PrivateKey] = []
+    ) async throws {
         try await keys.stage(in: store, update: journal.id)
         saveJournal(journal)
         _ = try await publish(journal, over: existing)
-        try commit(journal)
+        try commitKeys(journal)
+        try await finalizeUpdate(journal, additionalOldIdentities: additionalOldIdentities)
     }
 
     func recoverInterruptedUpdate() async throws -> Recovery {
         guard let journal = readJournal() else { return .none }
         let existing = try await directory.ownedRecord(for: userID)
-        // A locked keychain throws here; it must never look like a missing identity and discard the update.
-        let active = try IdentityKeySet.load(from: store)
+        // A locked keychain throws KeyStoreError here; it must never look like a missing identity and discard the update.
+        // Partial or corrupt active Keychain bytes (incompleteLocalIdentity) are treated as nil so recovery can commit staged keys.
+        let active: IdentityKeySet?
+        do {
+            active = try IdentityKeySet.load(from: store)
+        } catch CloudKitSyncError.incompleteLocalIdentity {
+            active = nil
+        }
+        let preRecoveryOldEncryption = if let existingEncryption = active?.encryption {
+            existingEncryption
+        } else {
+            try store.readEncryptionKeyBestEffort()
+        }
+        let preRecoveryLegacy = try store.readLegacyEncryptionKeyBestEffort()
         let decision = IdentityRemoteReconciliation.recovery(
             for: journal,
             remoteEncryption: existing?[CryptoKey.encryption] as? Data,
@@ -580,11 +689,15 @@ nonisolated struct IdentitySynchronizer {
                 // The local commit landed before the interruption; only the journal was left behind.
                 store.setKeyGeneration(journal.generation)
                 store.setRotatedAt(journal.rotatedAt)
+                if journal.reset {
+                    try await performResetCleanup(for: journal, additionalOldIdentities: [preRecoveryLegacy].compactMap { $0 })
+                }
             } else if let active,
-                      let legacy: Curve25519.KeyAgreement.PrivateKey = try store.readKey(Constant.legacyPrivateEncryptionKey),
+                      let legacy = try store.readLegacyEncryptionKeyBestEffort(),
                       legacy.rawRepresentation == active.encryption.rawRepresentation {
                 // An abandoned upgrade copied the still-active key; it must not later retire current routes.
                 try store.deleteKey(Constant.legacyPrivateEncryptionKey)
+                store.setLegacyEncryptionKeyCryptoVersion(nil)
             }
             clearStagedKeys(journal)
             saveJournal(nil)
@@ -593,30 +706,71 @@ nonisolated struct IdentitySynchronizer {
         if let active, active.matches(encryption: journal.encryption, signing: journal.signing) {
             store.setKeyGeneration(journal.generation)
             store.setRotatedAt(journal.rotatedAt)
-            clearStagedKeys(journal)
-            saveJournal(nil)
         } else {
-            try commit(journal)
+            try commitKeys(journal)
         }
-        store.setIdentityConflict(false)
+        let fallbackOldIdentities = [preRecoveryOldEncryption, preRecoveryLegacy].compactMap { $0 }
+        try await finalizeUpdate(journal, additionalOldIdentities: fallbackOldIdentities)
         return .completed
     }
 
-    /// Generation metadata is written only after all four keys are stored and read back.
-    private func commit(_ journal: IdentityUpdateJournal) throws {
+    /// Commits both private identity keys atomically in one Keychain item and updates metadata,
+    /// leaving the journal alive until `finalizeUpdate(_:)` finishes reset/post-commit cleanup.
+    private func commitKeys(_ journal: IdentityUpdateJournal) throws {
         guard let keys = try IdentityKeySet.load(from: store, update: journal.id),
               keys.matches(encryption: journal.encryption, signing: journal.signing) else {
             throw CloudKitSyncError.incompleteLocalIdentity
         }
-        try store.storeKey(keys.encryption, base: Constant.privateEncryptionKey)
-        try store.storeKey(keys.publicEncryption, base: Constant.publicEncryptionKey)
-        try store.storeKey(keys.signing, base: Constant.privateSigningKey)
-        try store.storeKey(keys.publicSigning, base: Constant.publicSigningKey)
+        try store.storeIdentityBundle(encryption: keys.encryption, signing: keys.signing)
         guard let saved = try IdentityKeySet.load(from: store), saved == keys else {
             throw CloudKitSyncError.incompleteLocalIdentity
         }
+        // Clean up any pre-atomic individual private key slots so partial legacy state cannot linger.
+        try? store.deleteKey(Constant.privateEncryptionKey)
+        try? store.deleteKey(Constant.privateSigningKey)
+        try? keys.repairCachedPublicKeys(in: store)
         store.setKeyGeneration(journal.generation)
         store.setRotatedAt(journal.rotatedAt)
+    }
+
+    private func performResetCleanup(
+        for journal: IdentityUpdateJournal,
+        additionalOldIdentities: [Curve25519.KeyAgreement.PrivateKey]
+    ) async throws {
+        var oldIdentities = [Curve25519.KeyAgreement.PrivateKey]()
+        var seen = Set<Data>()
+        func append(_ key: Curve25519.KeyAgreement.PrivateKey?) {
+            guard let key,
+                  key.publicKey.rawRepresentation != journal.encryption,
+                  seen.insert(key.publicKey.rawRepresentation).inserted else { return }
+            oldIdentities.append(key)
+        }
+        for staged in try store.readResetRevocationKeys(update: journal.id) {
+            append(staged)
+        }
+        for extra in additionalOldIdentities {
+            append(extra)
+        }
+        append(try store.readLegacyEncryptionKeyBestEffort())
+
+        try store.deleteKey(Constant.legacyPrivateEncryptionKey)
+        store.setRotatedAt(nil)
+        store.setLegacyEncryptionKeyCryptoVersion(nil)
+        if !oldIdentities.isEmpty {
+            await hooks.revokeAllForKeyReset(oldIdentities)
+        }
+    }
+
+    /// Idempotent post-commit finalizer shared by `performUpdate` and `recoverInterruptedUpdate`.
+    /// Keeps the journal on disk until reset cleanup finishes, then deletes staged keys and journal.
+    private func finalizeUpdate(
+        _ journal: IdentityUpdateJournal,
+        additionalOldIdentities: [Curve25519.KeyAgreement.PrivateKey] = []
+    ) async throws {
+        store.setIdentityConflict(false)
+        if journal.reset {
+            try await performResetCleanup(for: journal, additionalOldIdentities: additionalOldIdentities)
+        }
         clearStagedKeys(journal)
         saveJournal(nil)
     }
@@ -688,6 +842,8 @@ nonisolated struct IdentitySynchronizer {
     }
 
     private func clearStagedKeys(_ journal: IdentityUpdateJournal) {
+        try? store.deleteIdentityBundle(update: journal.id)
+        try? store.deleteResetRevocationKeys(update: journal.id)
         for base in [Constant.privateEncryptionKey, Constant.publicEncryptionKey,
                      Constant.privateSigningKey, Constant.publicSigningKey] {
             try? store.deleteStagedKey(base, update: journal.id)

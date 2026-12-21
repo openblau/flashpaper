@@ -29,6 +29,50 @@ nonisolated struct AccountScope: Hashable, Sendable {
     }
 }
 
+nonisolated enum AccountPreferences {
+    static func autoSave(account: AccountScope? = nil, defaults: UserDefaults = .standard) -> Bool {
+        guard let scope = account ?? AccountScope.current(defaults: defaults) else { return false }
+        return defaults.bool(forKey: scope.key(Constant.settingAutoSave))
+    }
+
+    static func setAutoSave(_ enabled: Bool, account: AccountScope? = nil, defaults: UserDefaults = .standard) {
+        guard let scope = account ?? AccountScope.current(defaults: defaults) else { return }
+        defaults.set(enabled, forKey: scope.key(Constant.settingAutoSave))
+    }
+
+    static func showVisualizer(account: AccountScope? = nil, defaults: UserDefaults = .standard) -> Bool {
+        guard let scope = account ?? AccountScope.current(defaults: defaults) else { return false }
+        return defaults.bool(forKey: scope.key(Constant.showVisualizer))
+    }
+
+    static func setShowVisualizer(_ enabled: Bool, account: AccountScope? = nil, defaults: UserDefaults = .standard) {
+        guard let scope = account ?? AccountScope.current(defaults: defaults) else { return }
+        defaults.set(enabled, forKey: scope.key(Constant.showVisualizer))
+    }
+
+    /// One-time migration binding pre-existing bare global keys strictly to `establishedAccount`
+    /// and removing the bare global keys so no subsequent account can inherit them.
+    static func migrateLegacy(for account: String?, defaults: UserDefaults = .standard) {
+        let legacyKeys = [
+            Constant.settingAutoSave,
+            Constant.showVisualizer,
+            Constant.autoFlushServerMessages,
+            Constant.lastAutoFlushDate,
+        ]
+        if let scope = AccountScope(recordName: account) {
+            for base in legacyKeys {
+                let scoped = scope.key(base)
+                if defaults.object(forKey: scoped) == nil, let value = defaults.object(forKey: base) {
+                    defaults.set(value, forKey: scoped)
+                }
+            }
+        }
+        for base in legacyKeys {
+            defaults.removeObject(forKey: base)
+        }
+    }
+}
+
 nonisolated struct ConstantsKeys: Sendable {
     func profileSetupKey(for recordName: String) -> String { "profile_setup.\(recordName)" }
 
@@ -37,11 +81,15 @@ nonisolated struct ConstantsKeys: Sendable {
     let currentUserRecordName = "current_user_cloudkit_record_name"
     let previousUserRecordName = "previous_user_cloudkit_record_name"
 
+    let identityKeyBundle = "identity_key_bundle_v1"
+    let resetRevocationKeys = "reset_revocation_keys_v1"
     let privateEncryptionKey = "private_encryption_key"
     let publicEncryptionKey = "public_encryption_key"
     let privateSigningKey = "private_signing_key"
     let publicSigningKey = "public_signing_key"
     let legacyPrivateEncryptionKey = "legacy_private_encryption_key"
+    let legacyPrivateEncryptionKeyVersion = "pki_legacy_encryption_key_crypto_version"
+    let legacyPKIOwnerRecordName = "pki_legacy_owner_record_name"
     let pkiKeyGeneration = "pki_key_generation"
     let legacyEncryptionKeyRotatedAt = "pki_legacy_encryption_key_rotated_at"
 

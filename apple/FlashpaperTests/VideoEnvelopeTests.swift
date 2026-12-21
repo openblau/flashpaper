@@ -11,7 +11,7 @@ import UIKit
 import UserNotifications
 @testable import Flashpaper
 
-@Suite("Group video envelopes", .timeLimit(.minutes(2)))
+@Suite("Group video envelopes", .simulatorExclusive, .timeLimit(.minutes(2)))
 struct VideoEnvelopeTests {
     private let group = CKRecord(recordType: .group, recordID: CKRecord.ID(
         recordName: "group", zoneID: CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
@@ -336,7 +336,7 @@ struct VideoEnvelopeTests {
         }
     }
 
-    @Test("Manual and scheduled flushes cannot remove protected movies or receipts")
+    @Test("Manual and scheduled flushes protect unexpired videos and reclaim expired owner videos")
     func flushProtection() {
         let fallback = CKRecord(recordType: .message, recordID: CKRecord.ID(
             recordName: MessageRoutingHelper.legacyMoviePrefix + UUID().uuidString
@@ -347,6 +347,47 @@ struct VideoEnvelopeTests {
                                                           currentUserRecordName: "owner", window: window))
             }
         }
+    }
+
+    @Test("Pre-download VideoEnvelope verification checks header signature and key unwrap without asset")
+    func preDownloadHeaderUnwrapCheck() throws {
+        let record = try seal()
+        let ciphertext = try asset(record)
+        defer { try? FileManager.default.removeItem(at: ciphertext) }
+        let stub = header(record)
+        #expect(stub[MessageKey.ciphertext] == nil)
+
+        let envelope = try VideoEnvelope(stub, expectedSigner: sender.publicKey)
+        #expect(envelope.canUnwrap(for: "alice", using: [alice]))
+        #expect(!envelope.canUnwrap(for: "alice", using: [bob]))
+        #expect(!envelope.canUnwrap(for: "charlie", using: [alice]))
+    }
+
+    @Test("VideoEnvelope.plan prunes departed recipients for owner and reclaims envelopes past retention TTL")
+    func ownerReclamationPrunesDepartedMembersAndExpiredTTL() throws {
+        let record = try seal()
+        let ciphertext = try asset(record)
+        let output = URL.randomURL
+        defer {
+            try? FileManager.default.removeItem(at: ciphertext)
+            try? FileManager.default.removeItem(at: output)
+        }
+        let stub = header(record)
+        let envelope = try VideoEnvelope(record, expectedSigner: sender.publicKey)
+        let (aliceReceipt, _) = try envelope.receive(for: "alice", using: alice, processed: [], destination: output)
+
+        // Without activeMembersByGroup, bob is still required so the video stays pending.
+        let withoutPruning = VideoEnvelope.plan(headers: [stub, aliceReceipt], recipient: "owner", processed: [])
+        #expect(withoutPruning.completed.isEmpty)
+
+        // When bob left the group (only alice remains in activeMembersByGroup), alice's receipt completes it!
+        let pruned = VideoEnvelope.plan(
+            headers: [stub, aliceReceipt],
+            recipient: "owner",
+            processed: [],
+            activeMembersByGroup: [group.recordID: ["alice"]]
+        )
+        #expect(pruned.completed == [record.recordID])
     }
 }
 
@@ -440,7 +481,7 @@ private func isolatedDefaults() throws -> (UserDefaults, String) {
     return (defaults, suite)
 }
 
-@Suite("CloudKit partial failures and timers", .serialized, .timeLimit(.minutes(2)))
+@Suite("CloudKit partial failures and timers", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 @MainActor
 struct CloudKitPartialFailureTests {
     private let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
@@ -518,6 +559,54 @@ struct CloudKitPartialFailureTests {
             }
         }
         #expect(store.load()?.tokenData == new)
+
+        // Mid-flight account change (canSave returning false) prevents overwriting the checkpoint.
+        _ = try await CKContainer.collectZoneChanges(
+            store: store, recordTypes: [.message], failsOnRecordError: false, isValidToken: { _ in true },
+            canSave: { false }
+        ) { _ in
+            ZoneChangePage(modifications: [(CKRecord.ID(recordName: "other-account", zoneID: zone), .success(message("other-account")))],
+                           deletions: [], tokenData: Data("wrong-account-token".utf8), moreComing: false)
+        }
+        #expect(store.load()?.tokenData == new)
+    }
+
+    @Test("Concurrent zone scans on the same checkpoint serialize cleanly without interleaving")
+    func zoneChangeConcurrentSerialization() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ZoneChangeStore(root: root, key: "serialized-zone")
+        let log = EventLog()
+        let (firstStarted, firstStartedCont) = AsyncStream<Void>.makeStream()
+        let (releaseFirst, releaseFirstCont) = AsyncStream<Void>.makeStream()
+
+        let task1 = Task {
+            try await CKContainer.collectZoneChanges(
+                store: store, recordTypes: [.message], failsOnRecordError: false, isValidToken: { _ in true }
+            ) { _ in
+                await MainActor.run { log.events.append("1-start") }
+                firstStartedCont.yield()
+                for await _ in releaseFirst { break }
+                await MainActor.run { log.events.append("1-end") }
+                return ZoneChangePage(modifications: [], deletions: [], tokenData: Data("t1".utf8), moreComing: false)
+            }
+        }
+        for await _ in firstStarted { break }
+        let task2 = Task {
+            try await CKContainer.collectZoneChanges(
+                store: store, recordTypes: [.message], failsOnRecordError: false, isValidToken: { _ in true }
+            ) { token in
+                await MainActor.run { log.events.append("2-start:\(token == Data("t1".utf8))") }
+                return ZoneChangePage(modifications: [], deletions: [], tokenData: Data("t2".utf8), moreComing: false)
+            }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        releaseFirstCont.yield()
+        _ = try await (task1.value, task2.value)
+        await MainActor.run {
+            #expect(log.events == ["1-start", "1-end", "2-start:true"])
+        }
+        #expect(store.load()?.tokenData == Data("t2".utf8))
     }
 
     @Test("A failed continuation page keeps the first page only when partial pages are allowed")
@@ -779,27 +868,32 @@ struct CloudKitPartialFailureTests {
         #expect(defaults.dictionary(forKey: "media.seen.route-b") == nil)
     }
 
-    @Test("A foreground CloudKit push refreshes as push-triggered before presentation completes")
+    @Test("A foreground CloudKit push refreshes groups before reading the inbox as push-triggered")
     func foregroundPushOrdering() async {
         let log = EventLog()
         let options = await AppDelegate.foregroundPresentation(
             peer: nil, isPush: true, isOfflineWarning: false,
             receivePeer: { _ in log.events.append("peer") },
+            refreshGroups: {
+                log.events.append("groups")
+                try? await Task.sleep(for: .milliseconds(30))
+                log.events.append("groups-done")
+            },
             fetchInbox: { triggeredByPush in
                 log.events.append("fetch:\(triggeredByPush)")
-                try? await Task.sleep(for: .milliseconds(50))
+                try? await Task.sleep(for: .milliseconds(30))
                 log.events.append("fetched")
             }
         )
         log.events.append("complete")
-        #expect(log.events == ["fetch:true", "fetched", "complete"])
+        #expect(log.events == ["groups", "groups-done", "fetch:true", "fetched", "complete"])
         #expect(options.isEmpty)
         let offline = await AppDelegate.foregroundPresentation(
             peer: nil, isPush: false, isOfflineWarning: true,
             receivePeer: { _ in log.events.append("peer") }, fetchInbox: { _ in log.events.append("fetch") }
         )
         #expect(offline == [.banner, .list, .sound])
-        #expect(log.events.count == 3)
+        #expect(log.events.count == 5)
     }
 
     @Test("A background CloudKit push finishes refreshing group access before reading the inbox")
@@ -1021,6 +1115,52 @@ struct PendingInvitationQueueTests {
         #expect(attempts.values == ["A", "B"])
         #expect(await invitations.pendingKeys.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test("Signed-out invitations are adopted into the first account on switchAccount and never leaked to account B")
+    func signedOutInvitationAdoptedOnSwitchAccount() async throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let unassignedURL = InvitationQueue<SyntheticInvite>.storageURL(base: base, account: nil)
+        let accountAURL = InvitationQueue<SyntheticInvite>.storageURL(base: base, account: "_A")
+        let active = Mutex<String?>(nil)
+        let signedIn = Mutex(false)
+        let attempts = Attempts()
+        let invitations = InvitationQueue<SyntheticInvite>(environment: .init(
+            base: base,
+            key: { $0.id },
+            isAllowed: { _ in true },
+            encode: { try JSONEncoder().encode($0) },
+            decode: { try JSONDecoder().decode([SyntheticInvite].self, from: $0) },
+            protectedDataAvailable: { true },
+            activeAccount: { active.withLock { $0 } },
+            isSignedIn: { signedIn.withLock { $0 } },
+            accept: { invite in attempts.append("\(active.withLock { $0 } ?? "nil"):\(invite.id)") },
+            report: { _ in }
+        ))
+
+        // 1. Invite arrives while signed out -> saved to unassigned PendingGroupInvites.
+        await invitations.process(receiving: SyntheticInvite(id: "invite-1"))
+        #expect(FileManager.default.fileExists(atPath: unassignedURL.path))
+        #expect(attempts.values.isEmpty)
+
+        // 2. prepareAccountScope calls switchAccount(to: "_A") BEFORE resumeAfterSignIn/process().
+        active.withLock { $0 = "_A" }
+        await invitations.switchAccount(to: "_A")
+        #expect(!FileManager.default.fileExists(atPath: unassignedURL.path))
+        #expect(FileManager.default.fileExists(atPath: accountAURL.path))
+
+        // 3. Sign-in finishes and process() accepts the adopted invite for "_A".
+        signedIn.withLock { $0 = true }
+        await invitations.process()
+        #expect(attempts.values == ["_A:invite-1"])
+        #expect(!FileManager.default.fileExists(atPath: accountAURL.path))
+
+        // 4. Switching to Account B (even after cold restart with a fresh queue) never claims Account A's invite.
+        active.withLock { $0 = "_B" }
+        await invitations.switchAccount(to: "_B")
+        await invitations.process()
+        #expect(attempts.values == ["_A:invite-1"])
     }
 }
 

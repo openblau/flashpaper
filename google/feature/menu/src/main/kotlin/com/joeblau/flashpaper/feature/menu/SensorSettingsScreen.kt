@@ -1,6 +1,7 @@
 package com.joeblau.flashpaper.feature.menu
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.Sensor
@@ -57,11 +58,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.design.findActivity
 import com.joeblau.flashpaper.core.model.AppPreferencesRepository
 import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.GlobalSensorPauses
@@ -165,9 +168,14 @@ class AppPreferencesSensorGlobalSharingStore(
 class GroupPreferencesSensorGlobalSharingStore(
     private val store: GroupCapturePreferencesStore,
     scope: CoroutineScope,
+    private val accountUid: String,
     initial: GlobalSensorPauses = GlobalSensorPauses(),
-    private val accountUid: String = "local",
 ) : SensorGlobalSharingStore {
+    init {
+        require(GroupCapturePreferencesStore.isEligibleLegacyOwnerUid(accountUid)) {
+            "Sensor global sharing store requires a real authenticated account UID."
+        }
+    }
     private val _globalPauses = MutableStateFlow(initial)
     override val globalPauses: StateFlow<GlobalSensorPauses> = _globalPauses.asStateFlow()
 
@@ -449,6 +457,7 @@ fun resolveAndroidSensorAccess(
     context: Context,
     setting: SensorSetting,
     hasRequestedBefore: Boolean = false,
+    activity: Activity? = context.findActivity(),
 ): SensorAccess {
     val appContext = context.applicationContext
     return when (setting) {
@@ -468,10 +477,20 @@ fun resolveAndroidSensorAccess(
                 ) == PackageManager.PERMISSION_GRANTED
             ) {
                 SensorAccess.AUTHORIZED
-            } else if (hasRequestedBefore) {
-                SensorAccess.DENIED
             } else {
-                SensorAccess.NOT_DETERMINED
+                val showRationale = activity?.let {
+                    runCatching {
+                        ActivityCompat.shouldShowRequestPermissionRationale(
+                            it,
+                            Manifest.permission.ACTIVITY_RECOGNITION,
+                        )
+                    }.getOrDefault(false)
+                } ?: false
+                if (hasRequestedBefore && !showRationale) {
+                    SensorAccess.DENIED
+                } else {
+                    SensorAccess.NOT_DETERMINED
+                }
             }
         }
         SensorSetting.WEATHER, SensorSetting.LOCATION -> {
@@ -483,9 +502,20 @@ fun resolveAndroidSensorAccess(
                 appContext,
                 Manifest.permission.ACCESS_COARSE_LOCATION,
             ) == PackageManager.PERMISSION_GRANTED
+            val showRationale = activity?.let {
+                runCatching {
+                    ActivityCompat.shouldShowRequestPermissionRationale(
+                        it,
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                    ) || ActivityCompat.shouldShowRequestPermissionRationale(
+                        it,
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                    )
+                }.getOrDefault(false)
+            } ?: false
             when {
                 hasFine || hasCoarse -> SensorAccess.AUTHORIZED
-                hasRequestedBefore -> SensorAccess.DENIED
+                hasRequestedBefore && !showRationale -> SensorAccess.DENIED
                 else -> SensorAccess.NOT_DETERMINED
             }
         }

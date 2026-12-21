@@ -507,13 +507,18 @@ class SensorsAndWeatherTest {
             timestampEpochMs = nowMs,
         )
         val backend = FakeLocationBackend(permitted = true, currentFixProvider = { sf.copy(timestampEpochMs = nowMs) })
-        val geocoder = FakeLocationGeocoder { _, _ -> "San Francisco, CA" }
+        var geocodeCalls = 0
+        val geocoder = FakeLocationGeocoder { _, _ ->
+            geocodeCalls += 1
+            "San Francisco, CA"
+        }
         val sensor = LocationSensor(backend = backend, geocoder = geocoder, clockMs = { nowMs })
 
-        // First call with missing fix refreshes and reverse-geocodes.
+        // First call with missing fix refreshes coarse weather location without reverse-geocoding (F233).
         assertTrue(sensor.refreshWeatherLocationIfStale(nowMs))
         assertEquals(1, backend.currentLocationRequests)
-        assertEquals("San Francisco, CA", sensor.lastKnownPlaceName.value)
+        assertEquals(0, geocodeCalls)
+        assertNull(sensor.lastKnownPlaceName.value)
         assertEquals(WeatherArea(37.75, -122.38229093464511), sensor.resolveWeatherArea(nowMs))
 
         // At 4m 59.999s (299_999 ms < 300s), fix is NOT stale -> skip refresh.

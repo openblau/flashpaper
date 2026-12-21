@@ -36,6 +36,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     private let originalName: String
     private let originalIcon: GroupIcon?
     private let onCreated: ((CKRecord) -> Void)?
+    var onDismiss: (() -> Void)?
     private let availableSymbols: [(String, String)]
     private var icon: GroupIcon?
     private var photo: UIImage?
@@ -60,6 +61,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
     private let deleteButton = UIButton()
     private var inviteCrossPlatform = false
     var loadInviteURL: (CKRecord) async throws -> URL = { try await CKContainer.flashpaper.createOrReuseInvitationURL(for: $0) }
+    var upgradeInviteURL: (CKRecord) async throws -> URL = { try await CKContainer.flashpaper.createOrReuseInvitationURL(for: $0, allowPublicUpgrade: true) }
     var loadCrossPlatformInviteURL: (CKRecord) async throws -> URL = { try await PeerPush.shared.createLink(for: $0) }
     var deleteGroup: (CKRecord.ID) async -> Bool = { await CKContainer.flashpaper.removeGroup(recordID: $0) }
     /// Pairing starts from `onCreated`, so it must see a group the save already finished writing.
@@ -96,7 +98,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         originalName = group?[GroupKey.name] as? String ?? ""
         self.onCreated = onCreated
         availableSymbols = symbols
-        if let url = (group?[GroupKey.avatar] as? CKAsset)?.fileURL, let data = try? Data(contentsOf: url) {
+        if let group, let data = GroupAvatarCache.avatarData(for: group) {
             icon = GroupIcon.read(from: data)
             if icon == nil { photo = UIImage(data: data) }
         }
@@ -297,6 +299,13 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         refresh()
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || navigationController?.isBeingDismissed == true {
+            onDismiss?()
+        }
+    }
+
     private func row(_ buttons: [UIButton], spacing: CGFloat) -> UIStackView {
         let stack = UIStackView(arrangedSubviews: buttons)
         stack.spacing = spacing
@@ -350,7 +359,7 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         present(alert, animated: true)
     }
 
-    private func invite(to group: CKRecord, crossPlatform: Bool) {
+    private func invite(to group: CKRecord, crossPlatform: Bool, allowPublicUpgrade: Bool = false) {
         guard inviteButton.isEnabled, phoneLinkButton.isEnabled else { return }
         view.endEditing(true)
         Haptics.play(.tap)
@@ -358,14 +367,21 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
         inviteCrossPlatform = crossPlatform
         let source = crossPlatform ? phoneLinkButton : inviteButton
         refresh()
-        Task { [weak self, loadInviteURL, loadCrossPlatformInviteURL] in
+        Task { [weak self, loadInviteURL, upgradeInviteURL, loadCrossPlatformInviteURL] in
             defer {
                 self?.inviteInFlight = false
                 self?.inviteCrossPlatform = false
                 self?.refresh()
             }
             do {
-                let url = try await (crossPlatform ? loadCrossPlatformInviteURL(group) : loadInviteURL(group))
+                let url: URL
+                if crossPlatform {
+                    url = try await loadCrossPlatformInviteURL(group)
+                } else if allowPublicUpgrade {
+                    url = try await upgradeInviteURL(group)
+                } else {
+                    url = try await loadInviteURL(group)
+                }
                 guard let self, canPresentGroupShare else { return }
                 let detail: String
                 if crossPlatform {
@@ -395,6 +411,18 @@ final class GroupEditorViewController: UIViewController, UITextFieldDelegate, PH
                 options.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
                 options.popoverPresentationController?.sourceView = source
                 present(options, animated: true)
+            } catch CloudKitSyncError.shareLinkNotPublic where !crossPlatform && !allowPublicUpgrade {
+                guard let self, canPresentGroupShare else { return }
+                let confirm = UIAlertController(
+                    title: "Enable Public Invite Link?",
+                    message: "“\(GroupInvitation.name(of: group))” is currently shared privately. Enabling an iCloud invite link lets anyone on iPhone with the link join and send taps.",
+                    preferredStyle: .alert
+                )
+                confirm.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+                confirm.addAction(UIAlertAction(title: "Enable Link", style: .default) { [weak self] _ in
+                    self?.invite(to: group, crossPlatform: false, allowPublicUpgrade: true)
+                })
+                present(confirm, animated: true)
             } catch {
                 guard let self, canPresentGroupShare else { return }
                 showError(crossPlatform

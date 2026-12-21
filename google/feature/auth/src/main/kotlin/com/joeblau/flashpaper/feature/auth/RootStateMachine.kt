@@ -161,10 +161,39 @@ object SignInRetryPolicy {
 enum class LoggedInBootstrapStage {
     IDLE,
     BOOTSTRAPPING_KEYS,
+    LOCAL_ONLY_READY,
     SYNCING_GROUPS,
     SYNCING_INBOX,
     READY,
     FAILED,
+}
+
+/**
+ * Sealed representation of the post-login bootstrap pipeline (F116, F203).
+ * Only post-PKI phases ([LocalOnlyReady], [SyncingGroups], [SyncingInbox], [Ready]) expose [keysReadyUid];
+ * [Idle], [BootstrappingKeys], and [Failed] cannot represent ready E2EE keys.
+ */
+sealed interface LoggedInBootstrapPhase {
+    val keysReadyUid: String? get() = null
+
+    data object Idle : LoggedInBootstrapPhase
+    data class BootstrappingKeys(val uid: String) : LoggedInBootstrapPhase
+    data class LocalOnlyReady(override val keysReadyUid: String) : LoggedInBootstrapPhase
+    data class SyncingGroups(override val keysReadyUid: String) : LoggedInBootstrapPhase
+    data class SyncingInbox(
+        override val keysReadyUid: String,
+        val processedInvitesCount: Int = 0,
+    ) : LoggedInBootstrapPhase
+    data class Ready(
+        override val keysReadyUid: String,
+        val flushedExpiredCount: Int = 0,
+        val processedInvitesCount: Int = 0,
+    ) : LoggedInBootstrapPhase
+    data class Failed(
+        val uid: String?,
+        val lastError: String?,
+        val processedInvitesCount: Int = 0,
+    ) : LoggedInBootstrapPhase
 }
 
 data class LoggedInBootstrapState(
@@ -173,7 +202,39 @@ data class LoggedInBootstrapState(
     val flushedExpiredCount: Int = 0,
     val processedInvitesCount: Int = 0,
     val lastError: String? = null,
-)
+) {
+    /**
+     * Sealed phase where only post-PKI stages ([LoggedInBootstrapPhase.SyncingGroups],
+     * [LoggedInBootstrapPhase.SyncingInbox], [LoggedInBootstrapPhase.Ready]) expose a non-null
+     * [LoggedInBootstrapPhase.keysReadyUid] (F116).
+     */
+    val phase: LoggedInBootstrapPhase
+        get() = when (stage) {
+            LoggedInBootstrapStage.IDLE -> LoggedInBootstrapPhase.Idle
+            LoggedInBootstrapStage.BOOTSTRAPPING_KEYS ->
+                bootstrappedUid?.let { LoggedInBootstrapPhase.BootstrappingKeys(it) } ?: LoggedInBootstrapPhase.Idle
+            LoggedInBootstrapStage.LOCAL_ONLY_READY ->
+                bootstrappedUid?.let { LoggedInBootstrapPhase.LocalOnlyReady(it) } ?: LoggedInBootstrapPhase.Idle
+            LoggedInBootstrapStage.SYNCING_GROUPS ->
+                bootstrappedUid?.let { LoggedInBootstrapPhase.SyncingGroups(it) } ?: LoggedInBootstrapPhase.Idle
+            LoggedInBootstrapStage.SYNCING_INBOX ->
+                bootstrappedUid?.let { LoggedInBootstrapPhase.SyncingInbox(it, processedInvitesCount) }
+                    ?: LoggedInBootstrapPhase.Idle
+            LoggedInBootstrapStage.READY ->
+                bootstrappedUid?.let {
+                    LoggedInBootstrapPhase.Ready(it, flushedExpiredCount, processedInvitesCount)
+                } ?: LoggedInBootstrapPhase.Idle
+            LoggedInBootstrapStage.FAILED ->
+                LoggedInBootstrapPhase.Failed(bootstrappedUid, lastError, processedInvitesCount)
+        }
+
+    /**
+     * Non-null ONLY after [PkiRepository.ensureKeysBootstrapped] has succeeded for this UID
+     * (never in [LoggedInBootstrapStage.BOOTSTRAPPING_KEYS] or [LoggedInBootstrapStage.FAILED]).
+     */
+    val keysReadyUid: String?
+        get() = phase.keysReadyUid
+}
 
 /**
  * Orchestrates the strict post-login bootstrap sequence (1:1 `LoggedInViewController.swift:31-39`):
@@ -190,12 +251,14 @@ class LoggedInBootstrapCoordinator(
     private val pkiRepository: PkiRepository,
     private val groupRepository: GroupRepository,
     private val messageRepository: MessageRepository,
+    private val activeUidProvider: (() -> String?)? = null,
 ) {
     private val mutex = Mutex()
     private val transitionLock = Any()
     private var attemptVersion = 0L
     private var resetVersion = 0L
     private var activeJob: Job? = null
+    private var activeTargetUid: String? = null
     private val _state = MutableStateFlow(LoggedInBootstrapState())
     val state: StateFlow<LoggedInBootstrapState> = _state.asStateFlow()
 
@@ -203,103 +266,278 @@ class LoggedInBootstrapCoordinator(
         uid: String,
         forceRefresh: Boolean = false,
     ): Result<LoggedInBootstrapState> {
-        val requestedResetVersion = synchronized(transitionLock) { resetVersion }
+        ensureUidStillActive(uid)
+        val (requestedResetVersion, staleJobToCancel) = synchronized(transitionLock) {
+            val existingJob = activeJob
+            val existingUid = activeTargetUid
+            val currentActiveUid = activeUidProvider?.invoke()
+            val shouldCancelExisting = existingJob != null && (
+                existingUid != uid || (currentActiveUid != null && existingUid != currentActiveUid)
+            )
+            if (shouldCancelExisting) {
+                attemptVersion += 1
+                activeJob = null
+                activeTargetUid = null
+                resetVersion to existingJob
+            } else {
+                resetVersion to null
+            }
+        }
+        staleJobToCancel?.cancel()
+
         return mutex.withLock {
             val job = currentCoroutineContext()[Job] ?: error("Bootstrap requires a coroutine Job")
             val attempt = synchronized(transitionLock) {
                 if (requestedResetVersion != resetVersion) {
                     throw CancellationException("Bootstrap was reset before starting")
                 }
+                ensureUidStillActive(uid)
                 attemptVersion += 1
                 activeJob = job
+                activeTargetUid = uid
                 attemptVersion
             }
 
-        try {
-            job.ensureActive()
-            val current = _state.value
-            if (!forceRefresh && current.stage == LoggedInBootstrapStage.READY && current.bootstrappedUid == uid) {
+            try {
                 job.ensureActive()
-                return@withLock Result.success(current)
-            }
+                ensureUidStillActive(uid)
+                val current = _state.value
+                if (!forceRefresh && current.stage == LoggedInBootstrapStage.READY && current.bootstrappedUid == uid) {
+                    job.ensureActive()
+                    ensureUidStillActive(uid)
+                    return@withLock Result.success(current)
+                }
 
-            publish(
-                attempt,
-                LoggedInBootstrapState(
-                    stage = LoggedInBootstrapStage.BOOTSTRAPPING_KEYS,
-                    bootstrappedUid = uid,
-                ),
-            )
-
-            // Step 1: E2EE keys MUST be ready before unread messages are fetched/decrypted.
-            val keyResult = runCatchingCancellable { pkiRepository.ensureKeysBootstrapped().getOrThrow() }
-            if (keyResult.isFailure) {
-                val errorMessage = SignInRetryPolicy.sanitizeErrorMessage(keyResult.exceptionOrNull())
                 publish(
-                    attempt,
-                    LoggedInBootstrapState(
-                        stage = LoggedInBootstrapStage.FAILED,
+                    attempt = attempt,
+                    expectedUid = uid,
+                    state = LoggedInBootstrapState(
+                        stage = LoggedInBootstrapStage.BOOTSTRAPPING_KEYS,
                         bootstrappedUid = uid,
-                        lastError = errorMessage,
                     ),
                 )
-                return@withLock Result.failure(keyResult.exceptionOrNull() ?: IllegalStateException(errorMessage))
-            }
 
-            // Step 2: Fetch groups and replay pending invites in parallel.
-            publish(attempt, _state.value.copy(stage = LoggedInBootstrapStage.SYNCING_GROUPS))
-            val processedInvites = coroutineScope {
-                val groupsJob = async { runCatchingCancellable { groupRepository.fetchAllGroups() } }
-                val invitesJob = async {
-                    runCatchingCancellable { groupRepository.processPendingInvites() }.getOrDefault(0)
+                // Step 1: E2EE keys MUST be ready before unread messages are fetched/decrypted.
+                val keyResult = runCatchingCancellable { pkiRepository.ensureKeysBootstrapped().getOrThrow() }
+                ensureUidStillActive(uid)
+                if (keyResult.isFailure) {
+                    val errorMessage = SignInRetryPolicy.sanitizeErrorMessage(keyResult.exceptionOrNull())
+                    publish(
+                        attempt = attempt,
+                        expectedUid = uid,
+                        state = LoggedInBootstrapState(
+                            stage = LoggedInBootstrapStage.FAILED,
+                            bootstrappedUid = uid,
+                            lastError = errorMessage,
+                        ),
+                    )
+                    return@withLock Result.failure(keyResult.exceptionOrNull() ?: IllegalStateException(errorMessage))
                 }
-                groupsJob.await()
-                invitesJob.await()
-            }
 
-            // Step 3: Fetch unread inbox messages now that keys and groups are synchronized.
-            publish(
-                attempt,
-                _state.value.copy(
-                    stage = LoggedInBootstrapStage.SYNCING_INBOX,
+                // Step 2: Fetch groups and replay pending invites in parallel.
+                publish(
+                    attempt = attempt,
+                    expectedUid = uid,
+                    state = _state.value.copy(stage = LoggedInBootstrapStage.SYNCING_GROUPS),
+                )
+                val (groupsResult, processedInvites) = coroutineScope {
+                    val groupsJob = async { runCatchingCancellable { groupRepository.fetchAllGroups().getOrThrow() } }
+                    val invitesJob = async {
+                        runCatchingCancellable { groupRepository.processPendingInvites() }.getOrDefault(0)
+                    }
+                    groupsJob.await() to invitesJob.await()
+                }
+                ensureUidStillActive(uid)
+                if (groupsResult.isFailure) {
+                    val error = groupsResult.exceptionOrNull()
+                    val errorMessage = SignInRetryPolicy.sanitizeErrorMessage(error)
+                    publish(
+                        attempt = attempt,
+                        expectedUid = uid,
+                        state = LoggedInBootstrapState(
+                            stage = LoggedInBootstrapStage.FAILED,
+                            bootstrappedUid = uid,
+                            processedInvitesCount = processedInvites,
+                            lastError = errorMessage,
+                        ),
+                    )
+                    return@withLock Result.failure(error ?: IllegalStateException(errorMessage))
+                }
+
+                // Step 3: Fetch unread inbox messages now that keys and groups are synchronized.
+                publish(
+                    attempt = attempt,
+                    expectedUid = uid,
+                    state = _state.value.copy(
+                        stage = LoggedInBootstrapStage.SYNCING_INBOX,
+                        processedInvitesCount = processedInvites,
+                    ),
+                )
+                val inboxResult = runCatchingCancellable { messageRepository.syncInbox().getOrThrow() }
+                ensureUidStillActive(uid)
+                if (inboxResult.isFailure) {
+                    val error = inboxResult.exceptionOrNull()
+                    val errorMessage = SignInRetryPolicy.sanitizeErrorMessage(error)
+                    publish(
+                        attempt = attempt,
+                        expectedUid = uid,
+                        state = LoggedInBootstrapState(
+                            stage = LoggedInBootstrapStage.FAILED,
+                            bootstrappedUid = uid,
+                            processedInvitesCount = processedInvites,
+                            lastError = errorMessage,
+                        ),
+                    )
+                    return@withLock Result.failure(error ?: IllegalStateException(errorMessage))
+                }
+
+                // Step 4: Auto-flush expired undownloaded messages (non-manual background pass).
+                val flushedCount = runCatchingCancellable {
+                    messageRepository.flushUndownloadedMessages(manual = false).getOrDefault(0)
+                }.getOrDefault(0)
+                ensureUidStillActive(uid)
+
+                val ready = LoggedInBootstrapState(
+                    stage = LoggedInBootstrapStage.READY,
+                    bootstrappedUid = uid,
+                    flushedExpiredCount = flushedCount,
                     processedInvitesCount = processedInvites,
-                ),
-            )
-            runCatchingCancellable { messageRepository.syncInbox() }
-
-            // Step 4: Auto-flush expired undownloaded messages (non-manual background pass).
-            val flushedCount = runCatchingCancellable {
-                messageRepository.flushUndownloadedMessages(manual = false).getOrDefault(0)
-            }.getOrDefault(0)
-
-            val ready = LoggedInBootstrapState(
-                stage = LoggedInBootstrapStage.READY,
-                bootstrappedUid = uid,
-                flushedExpiredCount = flushedCount,
-                processedInvitesCount = processedInvites,
-            )
-            publish(attempt, ready)
-            job.ensureActive()
-            Result.success(ready)
-        } catch (cancelled: CancellationException) {
-            synchronized(transitionLock) {
-                if (attemptVersion == attempt) {
-                    attemptVersion += 1
-                    _state.value = LoggedInBootstrapState()
+                )
+                publish(attempt = attempt, expectedUid = uid, state = ready)
+                job.ensureActive()
+                ensureUidStillActive(uid)
+                Result.success(ready)
+            } catch (cancelled: CancellationException) {
+                synchronized(transitionLock) {
+                    if (attemptVersion == attempt) {
+                        attemptVersion += 1
+                        _state.value = LoggedInBootstrapState()
+                    }
+                }
+                throw cancelled
+            } finally {
+                synchronized(transitionLock) {
+                    if (activeJob === job) {
+                        activeJob = null
+                        activeTargetUid = null
+                    }
                 }
             }
-            throw cancelled
-        } finally {
-            synchronized(transitionLock) {
-                if (activeJob === job) activeJob = null
-            }
-        }
         }
     }
 
-    private fun publish(attempt: Long, state: LoggedInBootstrapState) {
+    /**
+     * Runs PKI-only local bootstrap when the user defers Google Drive consent ("Later") so E2EE
+     * keys exist and non-Drive features like cross-platform `PhoneLinkDialog` still work (F203).
+     */
+    suspend fun bootstrapLocalOnlyForUser(uid: String): Result<LoggedInBootstrapState> {
+        ensureUidStillActive(uid)
+        val (requestedResetVersion, staleJobToCancel) = synchronized(transitionLock) {
+            val existingJob = activeJob
+            val existingUid = activeTargetUid
+            val currentActiveUid = activeUidProvider?.invoke()
+            val shouldCancelExisting = existingJob != null && (
+                existingUid != uid || (currentActiveUid != null && existingUid != currentActiveUid)
+            )
+            if (shouldCancelExisting) {
+                attemptVersion += 1
+                activeJob = null
+                activeTargetUid = null
+                resetVersion to existingJob
+            } else {
+                resetVersion to null
+            }
+        }
+        staleJobToCancel?.cancel()
+
+        return mutex.withLock {
+            val job = currentCoroutineContext()[Job] ?: error("Bootstrap requires a coroutine Job")
+            val attempt = synchronized(transitionLock) {
+                if (requestedResetVersion != resetVersion) {
+                    throw CancellationException("Bootstrap was reset before starting")
+                }
+                ensureUidStillActive(uid)
+                attemptVersion += 1
+                activeJob = job
+                activeTargetUid = uid
+                attemptVersion
+            }
+
+            try {
+                job.ensureActive()
+                ensureUidStillActive(uid)
+                val current = _state.value
+                if (current.bootstrappedUid == uid && (
+                        current.stage == LoggedInBootstrapStage.READY ||
+                            current.stage == LoggedInBootstrapStage.LOCAL_ONLY_READY
+                        )
+                ) {
+                    return@withLock Result.success(current)
+                }
+
+                publish(
+                    attempt = attempt,
+                    expectedUid = uid,
+                    state = LoggedInBootstrapState(
+                        stage = LoggedInBootstrapStage.BOOTSTRAPPING_KEYS,
+                        bootstrappedUid = uid,
+                    ),
+                )
+
+                val keyResult = runCatchingCancellable { pkiRepository.ensureKeysBootstrapped().getOrThrow() }
+                ensureUidStillActive(uid)
+                if (keyResult.isFailure) {
+                    val errorMessage = SignInRetryPolicy.sanitizeErrorMessage(keyResult.exceptionOrNull())
+                    publish(
+                        attempt = attempt,
+                        expectedUid = uid,
+                        state = LoggedInBootstrapState(
+                            stage = LoggedInBootstrapStage.FAILED,
+                            bootstrappedUid = uid,
+                            lastError = errorMessage,
+                        ),
+                    )
+                    return@withLock Result.failure(keyResult.exceptionOrNull() ?: IllegalStateException(errorMessage))
+                }
+
+                val localReady = LoggedInBootstrapState(
+                    stage = LoggedInBootstrapStage.LOCAL_ONLY_READY,
+                    bootstrappedUid = uid,
+                )
+                publish(attempt = attempt, expectedUid = uid, state = localReady)
+                job.ensureActive()
+                ensureUidStillActive(uid)
+                Result.success(localReady)
+            } catch (cancelled: CancellationException) {
+                synchronized(transitionLock) {
+                    if (attemptVersion == attempt) {
+                        attemptVersion += 1
+                        _state.value = LoggedInBootstrapState()
+                    }
+                }
+                throw cancelled
+            } finally {
+                synchronized(transitionLock) {
+                    if (activeJob === job) {
+                        activeJob = null
+                        activeTargetUid = null
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ensureUidStillActive(expectedUid: String) {
+        val provider = activeUidProvider ?: return
+        if (provider() != expectedUid) {
+            throw CancellationException("Active account changed during bootstrap")
+        }
+    }
+
+    private fun publish(attempt: Long, expectedUid: String, state: LoggedInBootstrapState) {
         synchronized(transitionLock) {
             if (attemptVersion != attempt) throw CancellationException("Bootstrap was reset")
+            ensureUidStillActive(expectedUid)
             _state.value = state
         }
     }
@@ -309,6 +547,7 @@ class LoggedInBootstrapCoordinator(
             attemptVersion += 1
             resetVersion += 1
             _state.value = LoggedInBootstrapState()
+            activeTargetUid = null
             activeJob.also { activeJob = null }
         }
         job?.cancel()

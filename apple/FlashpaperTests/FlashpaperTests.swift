@@ -396,7 +396,7 @@ nonisolated private final class FakeSubscriptionServer: @unchecked Sendable {
 
 // MARK: - CloudKit Identity and Account Transitions
 
-@Suite("CloudKit Identity and Account Transitions", .timeLimit(.minutes(3)))
+@Suite("CloudKit Identity and Account Transitions", .serialized, .simulatorExclusive, .timeLimit(.minutes(3)))
 struct CloudKitIdentityTransitionTests {
     @Test func `account namespaces isolate keys inbox invitations and processed deliveries`() throws {
         let a = try #require(AccountScope(recordName: "_accountA"))
@@ -1049,8 +1049,8 @@ struct CloudKitIdentityTransitionTests {
         try phone.store.storeKey(old.signing, base: Constant.privateSigningKey)
         phone.store.setKeyGeneration(1)
 
-        // The active signing key can't be replaced, so the commit stops after the encryption key.
-        phone.keychain.failWrites(to: [phone.store.account(Constant.privateSigningKey)])
+        // The atomic active identity bundle can't be written, so the commit fails cleanly.
+        phone.keychain.failWrites(to: [phone.store.account(Constant.identityKeyBundle)])
         #expect(await phone.syncIgnoringError() is KeyStoreError)
         #expect(phone.store.keyGeneration == 1)
         #expect(phone.store.hasPendingIdentityUpdate)
@@ -1064,6 +1064,261 @@ struct CloudKitIdentityTransitionTests {
         #expect(phone.store.keyGeneration == CKContainer.currentKeyGeneration)
         #expect(phone.publishedMatches(directory.published))
         #expect(phone.keys != old)
+    }
+
+    @Test func `partial or corrupt keychain identity recovers via journal and manual reset`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let phone = try IdentityDevice(account: "_A", directory: directory)
+        defer { phone.remove() }
+
+        // Seed partial legacy state: encryption key exists without signing key (interrupted pre-atomic commit).
+        let partialEncryption = Curve25519.KeyAgreement.PrivateKey()
+        try phone.store.storeKey(partialEncryption, base: Constant.privateEncryptionKey)
+        #expect(throws: CloudKitSyncError.incompleteLocalIdentity) {
+            _ = try IdentityKeySet.load(from: phone.store)
+        }
+
+        // Case 1: With a valid staged journal already published remotely, recoverInterruptedUpdate() finishes commit.
+        let staged = IdentityKeySet()
+        let journal = IdentityUpdateJournal(
+            keys: staged, previousSigning: nil, generation: CKContainer.currentKeyGeneration,
+            rotatedAt: nil, reset: false
+        )
+        try await staged.stage(in: phone.store, update: journal.id)
+        phone.defaults.set(try JSONEncoder().encode(journal), forKey: phone.store.account(IdentitySynchronizer.journalKey))
+        _ = try await directory.saveIfUnchanged({
+            let record = CKRecord(recordType: .publicKey, recordID: CKContainer.publicKeyRecordID(for: .init(recordName: "_A")))
+            record[CryptoKey.encryption] = staged.publicEncryption.rawRepresentation
+            record[CryptoKey.signing] = staged.publicSigning.rawRepresentation
+            record[CryptoKey.cryptoVersion] = NSNumber(value: CKContainer.currentCryptoProtocolVersion)
+            record[CryptoKey.videoEnvelopeVersion] = NSNumber(value: VideoEnvelope.version)
+            return record
+        }(), owner: .init(recordName: "_A"))
+
+        try await phone.sync()
+        #expect(phone.keys == staged)
+        #expect(!phone.store.hasPendingIdentityUpdate)
+
+        // Case 2: Corrupt atomic bundle without a journal is still recoverable via manual Reset Keys (reset: true).
+        try phone.store.passwords.storeData(Data([0xff, 0x00, 0x01]), account: phone.store.account(Constant.identityKeyBundle))
+        #expect(throws: CloudKitSyncError.incompleteLocalIdentity) {
+            _ = try IdentityKeySet.load(from: phone.store)
+        }
+        try await phone.sync(reset: true)
+        #expect(phone.keys != nil)
+        #expect(phone.publishedMatches(directory.published))
+    }
+
+    @Test func `legacy storage migration deletes unscoped metadata and rejects unowned accounts`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = InMemoryKeychain()
+        let passwords = GenericPasswordStore(client: keychain.client)
+
+        let keysA = IdentityKeySet()
+        try passwords.storeKey(keysA.encryption, account: Constant.privateEncryptionKey)
+        try passwords.storeKey(keysA.signing, account: Constant.privateSigningKey)
+        defaults.set(1, forKey: Constant.pkiKeyGeneration)
+        defaults.set(1_700_000_000.0, forKey: Constant.legacyEncryptionKeyRotatedAt)
+        _ = try await directory.saveIfUnchanged({
+            let record = CKRecord(recordType: .publicKey, recordID: CKContainer.publicKeyRecordID(for: .init(recordName: "_A")))
+            record[CryptoKey.encryption] = keysA.publicEncryption.rawRepresentation
+            record[CryptoKey.signing] = keysA.publicSigning.rawRepresentation
+            return record
+        }(), owner: .init(recordName: "_A"))
+
+        // Account B signing in after reinstall (no legacyPKIOwnerRecordName) must NOT adopt Account A's unscoped keys.
+        let storeB = try #require(IdentityKeyStore(recordName: "_B", defaults: defaults, passwords: passwords))
+        let syncB = IdentitySynchronizer(
+            store: storeB, directory: FakePublicKeyDirectory(),
+            creatorReference: CKRecord.Reference(recordID: .init(recordName: "_B"), action: .none)
+        )
+        try await syncB.sync(reset: false)
+        let loadedB = try #require(try IdentityKeySet.load(from: storeB))
+        #expect(loadedB != keysA)
+        #expect(storeB.rotatedAt == 0)
+        // Account A's unscoped keys remain intact for Account A.
+        #expect(try passwords.readData(account: Constant.privateEncryptionKey) != nil)
+
+        // Account A proves ownership via CloudKit PublicKey, migrates keys + metadata, and deletes unscoped entries.
+        let storeA = try #require(IdentityKeyStore(recordName: "_A", defaults: defaults, passwords: passwords))
+        let syncA = IdentitySynchronizer(
+            store: storeA, directory: directory,
+            creatorReference: CKRecord.Reference(recordID: .init(recordName: "_A"), action: .none)
+        )
+        try await syncA.sync(reset: false)
+        #expect(try passwords.readData(account: Constant.privateEncryptionKey) == nil)
+        #expect(try passwords.readData(account: Constant.privateSigningKey) == nil)
+        #expect(defaults.object(forKey: Constant.pkiKeyGeneration) == nil)
+        #expect(defaults.object(forKey: Constant.legacyEncryptionKeyRotatedAt) == nil)
+    }
+
+    @Test func `failed reset retains prior published journal and never revokes peer push routes early`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let phone = try IdentityDevice(account: "_A", directory: directory)
+        defer { phone.remove() }
+        try await phone.sync()
+        let initial = try #require(phone.keys)
+
+        // Simulate an interrupted update whose new keys (E1, S1) already landed in CloudKit but haven't committed locally.
+        let publishedNotCommitted = IdentityKeySet()
+        let journal1 = IdentityUpdateJournal(
+            keys: publishedNotCommitted, previousSigning: initial.publicSigning,
+            generation: CKContainer.currentKeyGeneration, rotatedAt: 100, reset: false
+        )
+        try await publishedNotCommitted.stage(in: phone.store, update: journal1.id)
+        phone.defaults.set(try JSONEncoder().encode(journal1), forKey: phone.store.account(IdentitySynchronizer.journalKey))
+        let currentRecord = try #require(await directory.ownedRecord(for: .init(recordName: "_A")))
+        currentRecord[CryptoKey.encryption] = publishedNotCommitted.publicEncryption.rawRepresentation
+        currentRecord[CryptoKey.signing] = publishedNotCommitted.publicSigning.rawRepresentation
+        currentRecord[CryptoKey.previousSigning] = initial.publicSigning.rawRepresentation
+        currentRecord[CryptoKey.cryptoVersion] = NSNumber(value: CKContainer.currentCryptoProtocolVersion)
+        currentRecord[CryptoKey.videoEnvelopeVersion] = NSNumber(value: VideoEnvelope.version)
+        _ = try await directory.saveIfUnchanged(currentRecord, owner: .init(recordName: "_A"))
+
+        var revokedCount = 0
+        var revokedPublicKeys = [Data]()
+        var resetSync = phone.synchronizer
+        resetSync.hooks.revokeAllForKeyReset = { keys in
+            revokedCount += 1
+            revokedPublicKeys.append(contentsOf: keys.map(\.publicKey.rawRepresentation))
+        }
+
+        // Offline/failing reset publish must NOT destroy (E1, S1) or invoke revokeAllForKeyReset.
+        directory.failNextSave(with: CKError(.networkFailure))
+        await #expect(throws: CKError.self) {
+            try await resetSync.sync(reset: true)
+        }
+        #expect(revokedCount == 0)
+        // (E1, S1) was durably committed before staging the new reset journal, so it is never lost.
+        #expect(phone.keys == publishedNotCommitted)
+
+        // When online again, reset completes and revokes all prior keys including initial and E1.
+        try await resetSync.sync(reset: true)
+        #expect(revokedCount == 1)
+        #expect(revokedPublicKeys.contains(publishedNotCommitted.publicEncryption.rawRepresentation))
+        #expect(phone.publishedMatches(directory.published))
+    }
+
+    @Test func `v2 sender to v1 recipient message stays readable under archived v1 key after v2 upgrade`() throws {
+        let pki = PublicKeyCryptography()
+        let aliceV2 = IdentityKeySet()
+        let bobV1 = IdentityKeySet()
+        let bobV2 = IdentityKeySet()
+        let plaintext = Data("unread tap sent before upgrade".utf8)
+        let contextAAD = CKContainer.messageContextAAD(groupRecordName: "group-1", recipientRecordName: "_bob")
+
+        // Alice (v2) encrypts unbound because Bob advertised cryptoVersion == 1.
+        let sendAAD = MessageCryptoPolicy.aad(
+            recipientCryptoVersion: 1, scope: .shared, groupRecordName: "group-1", recipientRecordName: "_bob"
+        )
+        #expect(sendAAD.isEmpty)
+        let sealed = try pki.encrypt(plaintext, to: bobV1.publicEncryption, signedBy: aliceV2.signing, authenticating: sendAAD)
+
+        // After Bob upgrades to v2, Alice advertises v2 + current signing key -> sender policy disallows unbound on active v2 key.
+        let allowForSender = MessageCryptoPolicy.allowsLegacyUnbound(senderCryptoVersion: 2, usedPreviousSigning: false)
+        #expect(!allowForSender)
+
+        // Active v2 key requires bound AAD (no downgrade).
+        let activeCandidates = MessageCryptoPolicy.aadCandidates(
+            contextAAD: contextAAD, allowLegacyUnboundForSender: allowForSender, keyAllowsLegacyUnbound: false
+        )
+        #expect(activeCandidates == [contextAAD])
+        #expect(throws: (any Error).self) {
+            _ = try pki.decrypt(sealed, using: bobV2.encryption, from: aliceV2.publicSigning, authenticating: contextAAD)
+        }
+
+        // Archived v1 legacy key permits unbound AAD fallback and decrypts Alice's unread tap.
+        let legacyV1Candidates = MessageCryptoPolicy.aadCandidates(
+            contextAAD: contextAAD, allowLegacyUnboundForSender: allowForSender, keyAllowsLegacyUnbound: true
+        )
+        #expect(legacyV1Candidates == [contextAAD, Data()])
+        var opened: Data?
+        for aad in legacyV1Candidates {
+            if let data = try? pki.decrypt(sealed, using: bobV1.encryption, from: aliceV2.publicSigning, authenticating: aad) {
+                opened = data
+                break
+            }
+        }
+        #expect(opened == plaintext)
+    }
+
+    @Test func `migrateLegacyInbox merges files idempotently even after scoped inbox exists`() throws {
+        let base = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let account = "_accountUpgrade"
+        let legacy = base.appendingPathComponent("inbox", isDirectory: true)
+        let destination = URL.inboxURL(base: base, account: account)
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try Data("tap-1".utf8).write(to: legacy.appendingPathComponent("tap1.heic"))
+        try Data("dup-legacy".utf8).write(to: legacy.appendingPathComponent("dup.heic"))
+
+        // Simulate AppDelegate creating the scoped inbox directory BEFORE migration runs.
+        URL.ensureDirectoryExists(destination)
+        try Data("dup-new".utf8).write(to: destination.appendingPathComponent("dup.heic"))
+
+        try URL.migrateLegacyInbox(base: base, account: account)
+        #expect(!FileManager.default.fileExists(atPath: legacy.path))
+        #expect(try Data(contentsOf: destination.appendingPathComponent("tap1.heic")) == Data("tap-1".utf8))
+        #expect(try Data(contentsOf: destination.appendingPathComponent("dup.heic")) == Data("dup-new".utf8))
+        #expect(try destination.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+    }
+
+    @Test func `explicit readOnly participant permission overrides publicPermission readWrite`() {
+        #expect(!MessageRoutingHelper.canWriteToGroupZone(
+            isOwnedByCurrentUser: false, participantPermission: .readOnly, publicPermission: .readWrite
+        ))
+        #expect(MessageRoutingHelper.canWriteToGroupZone(
+            isOwnedByCurrentUser: false,
+            participantPermission: CKShare.ParticipantPermission.none,
+            publicPermission: .readWrite
+        ))
+        #expect(MessageRoutingHelper.canWriteToGroupZone(
+            isOwnedByCurrentUser: false, participantPermission: nil, publicPermission: .readWrite
+        ))
+        #expect(MessageRoutingHelper.canWriteToGroupZone(
+            isOwnedByCurrentUser: false, participantPermission: .readWrite, publicPermission: .none
+        ))
+        #expect(MessageRoutingHelper.canWriteToGroupZone(
+            isOwnedByCurrentUser: true, participantPermission: .readOnly, publicPermission: .none
+        ))
+    }
+
+    @Test func `account preferences isolate autoSave visualizer and autoFlush and clear legacy global keys`() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let scopeA = try #require(AccountScope(recordName: "_A"))
+        let scopeB = try #require(AccountScope(recordName: "_B"))
+
+        // Legacy bare global preferences migrate strictly to Account A and are deleted.
+        defaults.set(true, forKey: Constant.settingAutoSave)
+        defaults.set(true, forKey: Constant.showVisualizer)
+        defaults.set(AutoFlushPolicy.oneWeek.rawValue, forKey: Constant.autoFlushServerMessages)
+        let flushDate = Date(timeIntervalSince1970: 1_750_000_000)
+        defaults.set(flushDate, forKey: Constant.lastAutoFlushDate)
+
+        AccountPreferences.migrateLegacy(for: "_A", defaults: defaults)
+        #expect(defaults.object(forKey: Constant.settingAutoSave) == nil)
+        #expect(defaults.object(forKey: Constant.showVisualizer) == nil)
+        #expect(defaults.object(forKey: Constant.autoFlushServerMessages) == nil)
+        #expect(defaults.object(forKey: Constant.lastAutoFlushDate) == nil)
+
+        #expect(AccountPreferences.autoSave(account: scopeA, defaults: defaults))
+        #expect(AccountPreferences.showVisualizer(account: scopeA, defaults: defaults))
+        #expect(AutoFlushPolicy.current(account: scopeA, defaults: defaults) == .oneWeek)
+        #expect(AutoFlushPolicy.lastAutoFlushDate(account: scopeA, defaults: defaults) == flushDate)
+
+        // Account B and signed-out nil scope never inherit Account A's destructive or UI preferences.
+        #expect(!AccountPreferences.autoSave(account: scopeB, defaults: defaults))
+        #expect(!AccountPreferences.showVisualizer(account: scopeB, defaults: defaults))
+        #expect(AutoFlushPolicy.current(account: scopeB, defaults: defaults) == .off)
+        #expect(AutoFlushPolicy.lastAutoFlushDate(account: scopeB, defaults: defaults) == nil)
+        #expect(!AccountPreferences.autoSave(defaults: defaults))
+        #expect(AutoFlushPolicy.current(defaults: defaults) == .off)
     }
 
     @Test func `interrupted update resumes only for the same remote identity`() {
@@ -1133,6 +1388,95 @@ struct CloudKitIdentityTransitionTests {
         #expect(reconciler.totalBadgeCount(unreadInboxCount: 0) == 0)
         await reconciler.switchAccount(to: "A")
         #expect(reconciler.pendingPeerMediaIDs() == ["account-a-media"])
+    }
+
+    @Test func `interrupted key reset recovered via sync(reset: false) deletes legacy key and revokes pre-reset and legacy identities`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let phone = try IdentityDevice(account: "_reset_recover", directory: directory)
+        defer { phone.remove() }
+        // Start at generation 1 so upgrading to v2 archives E1 as legacyPrivateEncryptionKey and makes E2 active.
+        let v1 = IdentityKeySet()
+        try phone.store.storeIdentityBundle(encryption: v1.encryption, signing: v1.signing)
+        try v1.repairCachedPublicKeys(in: phone.store)
+        phone.store.setKeyGeneration(1)
+        let v1Record = try await directory.newRecord(for: .init(recordName: "_reset_recover"))
+        v1Record[CryptoKey.encryption] = v1.publicEncryption.rawRepresentation
+        v1Record[CryptoKey.signing] = v1.publicSigning.rawRepresentation
+        v1Record[CryptoKey.creator] = CKRecord.Reference(recordID: .init(recordName: "_reset_recover"), action: .none)
+        v1Record[CryptoKey.cryptoVersion] = NSNumber(value: 1)
+        v1Record[CryptoKey.videoEnvelopeVersion] = NSNumber(value: VideoEnvelope.version)
+        _ = try await directory.saveIfUnchanged(v1Record, owner: .init(recordName: "_reset_recover"))
+
+        try await phone.sync()
+        let v2 = try #require(phone.keys)
+        #expect(v2 != v1)
+        #expect(try phone.store.readLegacyEncryptionKeyBestEffort()?.publicKey.rawRepresentation == v1.publicEncryption.rawRepresentation)
+        #expect(phone.store.rotatedAt > 0)
+
+        var revokedPubs = [Data]()
+        var sync = phone.synchronizer
+        sync.hooks.revokeAllForKeyReset = { keys in
+            revokedPubs.append(contentsOf: keys.map(\.publicKey.rawRepresentation))
+        }
+
+        // Offline/failing reset publish leaves reset journal + staged revocation keys on disk.
+        directory.failNextSave(with: CKError(.networkFailure))
+        await #expect(throws: CKError.self) {
+            try await sync.sync(reset: true)
+        }
+        #expect(revokedPubs.isEmpty)
+        #expect(try #require(sync.readJournal()).reset == true)
+
+        // Foreground recovery runs sync(reset: false) -> must complete reset cleanup instead of resurrecting legacy key (F005).
+        try await sync.sync(reset: false)
+        #expect(sync.readJournal() == nil)
+        #expect(try phone.store.readLegacyEncryptionKeyBestEffort() == nil)
+        #expect(phone.store.rotatedAt == 0)
+        #expect(phone.store.legacyEncryptionKeyCryptoVersion == 0)
+        #expect(revokedPubs.contains(v1.publicEncryption.rawRepresentation))
+        #expect(revokedPubs.contains(v2.publicEncryption.rawRepresentation))
+        let v3 = try #require(phone.keys)
+        #expect(v3 != v2 && v3 != v1)
+        #expect(!revokedPubs.contains(v3.publicEncryption.rawRepresentation))
+    }
+
+    @Test func `crash between reset commit and revocation still revokes pre-reset active key on recovery`() async throws {
+        let directory = FakePublicKeyDirectory()
+        let phone = try IdentityDevice(account: "_reset_crash", directory: directory)
+        defer { phone.remove() }
+        try await phone.sync()
+        let oldActive = try #require(phone.keys)
+        let oldLegacy = Curve25519.KeyAgreement.PrivateKey()
+        try phone.store.storeKey(oldLegacy, base: Constant.legacyPrivateEncryptionKey)
+        phone.store.setRotatedAt(100)
+
+        // Simulate reset having published and overwritten the active bundle in Keychain, then crashing before cleanup.
+        let replacement = IdentityKeySet()
+        let journal = IdentityUpdateJournal(
+            keys: replacement, previousSigning: nil,
+            generation: CKContainer.currentKeyGeneration, rotatedAt: nil, reset: true
+        )
+        try await replacement.stage(in: phone.store, update: journal.id)
+        try phone.store.storeResetRevocationKeys([oldActive.encryption, oldLegacy], update: journal.id)
+        phone.defaults.set(try JSONEncoder().encode(journal), forKey: phone.store.account(IdentitySynchronizer.journalKey))
+        let remote = try #require(await directory.ownedRecord(for: .init(recordName: "_reset_crash")))
+        remote[CryptoKey.encryption] = replacement.publicEncryption.rawRepresentation
+        remote[CryptoKey.signing] = replacement.publicSigning.rawRepresentation
+        remote[CryptoKey.previousSigning] = nil
+        _ = try await directory.saveIfUnchanged(remote, owner: .init(recordName: "_reset_crash"))
+        try phone.store.storeIdentityBundle(encryption: replacement.encryption, signing: replacement.signing)
+
+        var revokedPubs = [Data]()
+        var sync = phone.synchronizer
+        sync.hooks.revokeAllForKeyReset = { keys in
+            revokedPubs.append(contentsOf: keys.map(\.publicKey.rawRepresentation))
+        }
+
+        try await sync.sync(reset: false)
+        #expect(sync.readJournal() == nil)
+        #expect(try phone.store.readLegacyEncryptionKeyBestEffort() == nil)
+        #expect(try phone.store.readResetRevocationKeys(update: journal.id).isEmpty)
+        #expect(Set(revokedPubs) == Set([oldActive.publicEncryption.rawRepresentation, oldLegacy.publicKey.rawRepresentation]))
     }
 }
 
@@ -1360,6 +1704,131 @@ struct TimestampAndMetadataTests {
         #expect(prepared.data.playbackMetadata?.sharedLocation == nil)
     }
 
+    @Test("Photo metadata strips camera lens, serial, owner, local OffsetTime and ExifAux on JPEG and HEIC, and encodes EXIF UserComment as UNDEFINED (F195, F229)")
+    func photoMetadataStripsAllCameraExifAndEncodesUserCommentAsUndefined() async throws {
+        let image = makeSolidImage(size: CGSize(width: 48, height: 32), color: .systemTeal)
+        let cgImage = try #require(image.cgImage)
+
+        func makeSourceWithHardwareMetadata(uti: CFString) throws -> Data {
+            let bytes = NSMutableData()
+            let destination = try #require(CGImageDestinationCreateWithData(bytes, uti, 1, nil))
+            let sourceProps: [String: Any] = [
+                kCGImagePropertyOrientation as String: 6,
+                kCGImagePropertyTIFFDictionary as String: [
+                    kCGImagePropertyTIFFMake as String: "Apple",
+                    kCGImagePropertyTIFFModel as String: "iPhone 17 Pro",
+                    kCGImagePropertyTIFFSoftware as String: "26.0",
+                    kCGImagePropertyTIFFOrientation as String: 6,
+                ],
+                kCGImagePropertyExifDictionary as String: [
+                    kCGImagePropertyExifLensMake as String: "Apple",
+                    kCGImagePropertyExifLensModel as String: "iPhone 17 Pro back triple camera",
+                    kCGImagePropertyExifLensSpecification as String: [2.2, 12.0, 1.78, 2.8],
+                    kCGImagePropertyExifBodySerialNumber as String: "BODY-SERIAL-999",
+                    kCGImagePropertyExifCameraOwnerName as String: "Private Owner",
+                    kCGImagePropertyExifOffsetTime as String: "-07:00",
+                    kCGImagePropertyExifOffsetTimeOriginal as String: "-07:00",
+                    kCGImagePropertyExifOffsetTimeDigitized as String: "-07:00",
+                ],
+                kCGImagePropertyExifAuxDictionary as String: [
+                    kCGImagePropertyExifAuxLensModel as String: "Aux Lens Model",
+                    kCGImagePropertyExifAuxSerialNumber as String: "AUX-SERIAL-999",
+                ],
+                kCGImagePropertyGPSDictionary as String: [
+                    kCGImagePropertyGPSLatitudeRef as String: "N",
+                    kCGImagePropertyGPSLatitude as String: 37.7749,
+                    kCGImagePropertyGPSLongitudeRef as String: "W",
+                    kCGImagePropertyGPSLongitude as String: 122.4194,
+                ],
+            ]
+            CGImageDestinationAddImage(destination, cgImage, sourceProps as CFDictionary)
+            try #require(CGImageDestinationFinalize(destination))
+            return bytes as Data
+        }
+
+        func inspectUserCommentTag(in jpeg: Data) -> (type: UInt16, prefix: [UInt8])? {
+            let bytes = [UInt8](jpeg)
+            var i = 2
+            while i + 4 < bytes.count, bytes[i] == 0xFF {
+                let marker = bytes[i + 1]
+                if marker == 0xDA { break }
+                let len = (Int(bytes[i + 2]) << 8) | Int(bytes[i + 3])
+                if marker == 0xE1, i + 10 < bytes.count,
+                   String(bytes: bytes[(i + 4) ..< (i + 10)], encoding: .ascii) == "Exif\0\0" {
+                    let tiffStart = i + 10
+                    let littleEndian = bytes[tiffStart] == 0x49
+                    func u16(_ o: Int) -> UInt16 {
+                        littleEndian ? (UInt16(bytes[o]) | (UInt16(bytes[o + 1]) << 8))
+                            : ((UInt16(bytes[o]) << 8) | UInt16(bytes[o + 1]))
+                    }
+                    func u32(_ o: Int) -> UInt32 {
+                        littleEndian
+                            ? (UInt32(bytes[o]) | (UInt32(bytes[o + 1]) << 8) | (UInt32(bytes[o + 2]) << 16) | (UInt32(bytes[o + 3]) << 24))
+                            : ((UInt32(bytes[o]) << 24) | (UInt32(bytes[o + 1]) << 16) | (UInt32(bytes[o + 2]) << 8) | UInt32(bytes[o + 3]))
+                    }
+                    let ifd0 = tiffStart + Int(u32(tiffStart + 4))
+                    let n0 = Int(u16(ifd0))
+                    for e in 0 ..< n0 {
+                        let off = ifd0 + 2 + e * 12
+                        if u16(off) == 0x8769 {
+                            let exifIfd = tiffStart + Int(u32(off + 8))
+                            let ne = Int(u16(exifIfd))
+                            for k in 0 ..< ne {
+                                let eoff = exifIfd + 2 + k * 12
+                                if u16(eoff) == 0x9286 {
+                                    let type = u16(eoff + 2)
+                                    let valOff = tiffStart + Int(u32(eoff + 8))
+                                    guard valOff + 8 <= bytes.count else { return nil }
+                                    return (type, Array(bytes[valOff ..< (valOff + 8)]))
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 2 + len
+            }
+            return nil
+        }
+
+        for uti in ["public.jpeg" as CFString, "public.heic" as CFString] {
+            let raw = try makeSourceWithHardwareMetadata(uti: uti)
+            let prepared = try await PhotoCompositor.prepare(
+                raw,
+                watermark: nil,
+                group: "Crew",
+                sensors: CaptureSensors()
+            )
+            let source = try #require(CGImageSourceCreateWithData(prepared.data as CFData, nil))
+            let props = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any])
+            #expect(props[kCGImagePropertyOrientation as String] as? Int == 6)
+            #expect(props[kCGImagePropertyExifAuxDictionary as String] == nil)
+            #expect(props[kCGImagePropertyMakerAppleDictionary as String] == nil)
+            #expect(props[kCGImagePropertyGPSDictionary as String] == nil)
+            if let tiff = props[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
+                #expect(tiff[kCGImagePropertyTIFFMake as String] == nil)
+                #expect(tiff[kCGImagePropertyTIFFModel as String] == nil)
+                #expect(tiff[kCGImagePropertyTIFFSoftware as String] == nil)
+            }
+            let exif = try #require(props[kCGImagePropertyExifDictionary as String] as? [String: Any])
+            #expect(exif[kCGImagePropertyExifLensMake as String] == nil)
+            #expect(exif[kCGImagePropertyExifLensModel as String] == nil)
+            #expect(exif[kCGImagePropertyExifLensSpecification as String] == nil)
+            #expect(exif[kCGImagePropertyExifBodySerialNumber as String] == nil)
+            #expect(exif[kCGImagePropertyExifCameraOwnerName as String] == nil)
+            #expect(exif[kCGImagePropertyExifOffsetTime as String] == nil)
+            #expect(exif[kCGImagePropertyExifOffsetTimeOriginal as String] as? String == "+00:00")
+            #expect(exif[kCGImagePropertyExifOffsetTimeDigitized as String] as? String == "+00:00")
+            #expect(exif[kCGImagePropertyExifUserComment as String] is String)
+            #expect(prepared.data.playbackMetadata?.group == "Crew")
+
+            if (uti as String) == "public.jpeg" {
+                let tag = try #require(inspectUserCommentTag(in: prepared.data))
+                #expect(tag.type == 7) // TIFF UNDEFINED
+                #expect(tag.prefix == [0x41, 0x53, 0x43, 0x49, 0x49, 0x00, 0x00, 0x00]) // "ASCII\0\0\0"
+            }
+        }
+    }
+
     @Test func `photo watermark then metadata round-trip preserves EXIF, GPS, timestamp and avatar without music`() throws {
         let baseImage = makeSolidImage(size: CGSize(width: 240, height: 320), color: .systemBlue)
         let watermark = makeSolidImage(size: CGSize(width: 240, height: 80), color: .systemYellow)
@@ -1489,7 +1958,7 @@ struct TimestampAndMetadataTests {
 
 // MARK: - CloudKit Sharing, Routing & Deduplication
 
-@Suite("CloudKit Routing & Sync", .timeLimit(.minutes(2)))
+@Suite("CloudKit Routing & Sync", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct CloudKitRoutingTests {
     @Test("Inbox downloads only unprocessed taps addressed to the current user")
     func selectiveInboxDownload() async throws {
@@ -1680,18 +2149,52 @@ struct CloudKitRoutingTests {
         store.clear()
         #expect(ZoneChangeStore(root: root, key: "checkpoint").load() == nil)
 
+        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
+        func key(for account: String) throws -> String {
+            let scope = try #require(AccountScope(recordName: account))
+            return ZoneChangeStore.make(
+                zoneID: zone, in: CKContainer.flashpaper.privateCloudDatabase,
+                recordType: .message, including: [.videoEnvelope], desiredKeys: ["recipientRecordName"], account: scope
+            ).key
+        }
+        #expect(try key(for: "account-a") != key(for: "account-b"))
+
+        // Legacy records file without a matching token file is rejected rather than seeding stale ghost records.
+        let orphanStore = ZoneChangeStore(root: root, key: "orphan")
+        let orphanDir = root.appendingPathComponent("orphan", isDirectory: true)
+        try FileManager.default.createDirectory(at: orphanDir, withIntermediateDirectories: true)
+        let archivedRecords = try NSKeyedArchiver.archivedData(withRootObject: [record], requiringSecureCoding: true)
+        try archivedRecords.write(to: orphanDir.appendingPathComponent("records"))
+        #expect(orphanStore.load() == nil)
+    }
+
+    @Test("ProcessedMessageStore partitions by zone in an account-scoped file and prunes each zone independently")
+    func partitionedFileBackedProcessedStore() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let zone = CKRecordZone.ID(zoneName: "SharedZone", ownerName: CKCurrentUserDefaultName)
-        func key(for account: String) -> String {
-            defaults.set(account, forKey: Constant.currentUserRecordName)
-            return ZoneChangeStore.make(
-                zoneID: zone, in: CKContainer.flashpaper.privateCloudDatabase,
-                recordType: .message, including: [.videoEnvelope], desiredKeys: ["recipientRecordName"], defaults: defaults
-            ).key
-        }
-        #expect(key(for: "account-a") != key(for: "account-b"))
+
+        let account = "_account-partition"
+        // Seed legacy UserDefaults entry to verify automatic one-time file migration.
+        defaults.set(["legacy-1"], forKey: AccountScope.key(Constant.processedMessageRecordNames, account: account))
+        let store = ProcessedMessageStore(account: account, base: base)
+        #expect(store.contains("legacy-1", defaults: defaults))
+        #expect(defaults.object(forKey: AccountScope.key(Constant.processedMessageRecordNames, account: account)) == nil)
+
+        let zoneA = InboxSourcePartition.sharedZone(ownerName: "_ownerA", zoneName: "SharedZone")
+        let zoneB = InboxSourcePartition.sharedZone(ownerName: "_ownerB", zoneName: "SharedZone")
+        store.markProcessed(["msg-priv"], in: .privateZone, defaults: defaults)
+        store.markProcessed(["msg-a-gone", "msg-a-keep"], in: zoneA, defaults: defaults)
+        store.markProcessed(["msg-b-stay"], in: zoneB, defaults: defaults)
+
+        // Pruning zoneA independently removes msg-a-gone without touching zoneB (which may have failed).
+        store.retainOnly(presentRecordNames: ["msg-a-keep"], in: zoneA, recipient: account, defaults: defaults)
+        #expect(!store.contains("msg-a-gone", defaults: defaults))
+        #expect(store.contains("msg-a-keep", defaults: defaults))
+        #expect(store.contains("msg-b-stay", defaults: defaults))
+        #expect(store.contains("msg-priv", defaults: defaults))
     }
 
     @Test("Asset reads reject oversized files and inbox names are idempotent and excluded from backup")
@@ -2589,6 +3092,84 @@ struct CloudKitBootstrapAndOnboardingTests {
         #expect(signedIn.dismissalsDuringSheetDismissal == 0)
     }
 
+    @Test("Root dismissal settles without looping when outgoing root auto-presents a fullScreen child in viewDidAppear (F102)")
+    @MainActor
+    func rootDismissalBreaksFullScreenAutoPresentLoop() async throws {
+        final class AutoPresentingScreen: UIViewController {
+            let destination: RootDestination
+            var childPresentations = 0
+            private lazy var child: UIViewController = {
+                let vc = UIViewController()
+                vc.modalPresentationStyle = .fullScreen
+                return vc
+            }()
+
+            init(_ destination: RootDestination) {
+                self.destination = destination
+                super.init(nibName: nil, bundle: nil)
+            }
+
+            @available(*, unavailable)
+            required init?(coder _: NSCoder) { nil }
+
+            override func viewDidAppear(_ animated: Bool) {
+                super.viewDidAppear(animated)
+                guard case .loggedIn = destination,
+                      viewIfLoaded?.window != nil, !isBeingDismissed, presentedViewController == nil else { return }
+                childPresentations += 1
+                present(child, animated: false)
+            }
+        }
+
+        let root = RootViewController()
+        root.makeRootController = { AutoPresentingScreen($0) }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = root
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        func shown() -> RootDestination? { (root.presentedViewController as? AutoPresentingScreen)?.destination }
+        func waitUntil(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        root.requestRoot(.loggedIn(account: "account-a"))
+        try await waitUntil {
+            !root.isSettlingRoot &&
+                (root.presentedViewController as? AutoPresentingScreen)?.presentedViewController != nil
+        }
+        let outgoing = try #require(root.presentedViewController as? AutoPresentingScreen)
+        #expect(outgoing.childPresentations == 1)
+        #expect(outgoing.presentedViewController != nil)
+
+        // Signing out must dismiss the entire stack atomically without re-triggering viewDidAppear on outgoing.
+        root.requestRoot(.loggedOut)
+        try await waitUntil {
+            !root.isSettlingRoot && shown() == .loggedOut
+        }
+        #expect(shown() == .loggedOut)
+        #expect(outgoing.childPresentations == 1)
+
+        // Switching accounts must also settle cleanly.
+        root.requestRoot(.loggedIn(account: "account-b"))
+        try await waitUntil {
+            !root.isSettlingRoot &&
+                (root.presentedViewController as? AutoPresentingScreen)?.destination == .loggedIn(account: "account-b") &&
+                root.presentedViewController?.presentedViewController != nil
+        }
+        let secondOutgoing = try #require(root.presentedViewController as? AutoPresentingScreen)
+        root.requestRoot(.loggedIn(account: "account-c"))
+        try await waitUntil {
+            !root.isSettlingRoot && shown() == .loggedIn(account: "account-c")
+        }
+        #expect(shown() == .loggedIn(account: "account-c"))
+        #expect(secondOutgoing.childPresentations == 1)
+    }
+
     @Test("Profile aliases resolve to a stable creator account")
     func stableAccountIdentity() throws {
         let creator = CKRecord.ID(recordName: "_stable-user")
@@ -2989,7 +3570,7 @@ struct SyntheticMovieFixtureTests {
 
 // MARK: - Inbox Notification Stacking & Badge Reconciliation
 
-@Suite("Inbox Notification Stacking & Badge Reconciliation", .timeLimit(.minutes(2)))
+@Suite("Inbox Notification Stacking & Badge Reconciliation", .serialized, .simulatorExclusive, .timeLimit(.minutes(2)))
 struct InboxNotificationReconcilerTests {
     private final class MockNotificationCenter {
         var addedRequests = [UNNotificationRequest]()

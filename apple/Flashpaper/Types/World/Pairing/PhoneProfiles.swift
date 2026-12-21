@@ -5,6 +5,15 @@ import CryptoKit
 import ImageIO
 import UIKit
 
+nonisolated enum PhoneProfileUpdate: Equatable, Sendable {
+    /// Authenticated explicit `FPD3` profile snapshot; supersedes cached state in arrival order
+    /// (never locked out by backward wall-clock jumps) and may intentionally clear name or photo (F169, F175).
+    case explicit(PhoneProfile)
+    /// Legacy partial metadata hint (`FPD0` displayName or `FPG1 .sendMedia` preview);
+    /// fills missing fields only when no explicit `FPD3` profile exists and never wipes a cached JPEG (F169).
+    case hint(name: String?, jpeg: Data? = nil)
+}
+
 nonisolated struct PhoneProfile: Codable, Equatable, Sendable {
     let name: String?
     let jpeg: Data?
@@ -13,6 +22,12 @@ nonisolated struct PhoneProfile: Codable, Equatable, Sendable {
     init(name: String?, jpeg: Data? = nil, sent: Int64 = 0) {
         self.name = ProfileName.sender(FlashPreview(sender: name, type: 1).sender)
         self.jpeg = jpeg.flatMap(Self.validated)
+        self.sent = sent
+    }
+
+    private init(sanitizedName: String?, sanitizedJPEG: Data?, sent: Int64) {
+        self.name = sanitizedName
+        self.jpeg = sanitizedJPEG
         self.sent = sent
     }
 
@@ -48,15 +63,64 @@ nonisolated struct PhoneProfile: Codable, Equatable, Sendable {
         .init(name: name, photo: jpeg.flatMap { UIImage(data: $0) })
     }
 
-    // Older phones can supply a name or photo on a direct flash. A delayed
-    // flash must never replace a newer explicit profile.
-    func merging(_ old: Self?) -> Self? {
-        guard let old else { return self }
-        guard sent >= old.sent else { return nil }
-        if sent > 0 { return self == old ? nil : self }
+    /// Merges an explicit `FPD3` profile or legacy metadata hint against cached state without
+    /// relying on monotonic sender wall clocks (F169, F175).
+    static func applying(_ update: PhoneProfileUpdate, to old: Self?) -> Self? {
+        switch update {
+        case let .explicit(profile):
+            let explicitSent = profile.sent > 0 ? profile.sent : 1
+            let candidate = Self(sanitizedName: profile.name, sanitizedJPEG: profile.jpeg, sent: explicitSent)
+            guard let old else { return candidate }
+            if old.sent > 0 && old.name == candidate.name && old.jpeg == candidate.jpeg {
+                return nil
+            }
+            return candidate
+        case let .hint(rawName, rawJPEG):
+            let hint = Self(name: rawName, jpeg: rawJPEG, sent: 0)
+            return hint.mergingHint(old)
+        }
+    }
+
+    private func mergingHint(_ old: Self?) -> Self? {
         guard name != nil || jpeg != nil else { return nil }
-        let next = Self(name: old.name ?? name, jpeg: old.jpeg ?? jpeg, sent: sent)
-        return next == old ? nil : next
+        guard let old else {
+            return Self(sanitizedName: name, sanitizedJPEG: jpeg, sent: 0)
+        }
+        // Never overwrite an explicit FPD3 profile (or its cached avatar JPEG) with a legacy hint (F169).
+        guard old.sent == 0 else { return nil }
+        let next = Self(sanitizedName: old.name ?? name, sanitizedJPEG: old.jpeg ?? jpeg, sent: 0)
+        return next.name == old.name && next.jpeg == old.jpeg ? nil : next
+    }
+
+    // Older phones can supply a name or photo on a direct flash. A legacy hint
+    // must never replace an explicit FPD3 profile, while authenticated explicit FPD3
+    // profiles always apply in arrival order even across wall-clock rollbacks (F169, F175).
+    func merging(_ old: Self?) -> Self? {
+        if sent > 0 {
+            return Self.applying(.explicit(self), to: old)
+        }
+        return mergingHint(old)
+    }
+}
+
+/// Shared cache-file identity used by both `PhoneProfileCache` and `PhoneGroups.store` so
+/// mutable group titles never trigger profile/roster cache eviction (F077).
+nonisolated struct ProfileCacheKey: Hashable, Sendable {
+    let local: Data
+    let cameraID: String
+    let owned: Bool
+    let generation: Int64
+
+    init(row: PhoneMembership, local: Data) {
+        self.local = local
+        self.cameraID = row.cameraID
+        self.owned = row.owned
+        self.generation = row.generation
+    }
+
+    var fileName: String {
+        let key = "\(local.pushBase64).\(cameraID).\(owned).\(generation)"
+        return Data(SHA256.hash(data: Data(key.utf8))).pushBase64
     }
 }
 
@@ -65,13 +129,28 @@ struct PhoneProfileCache {
     var directory = URL.cachesDirectory.appendingPathComponent("phone-profiles", isDirectory: true)
 
     private func url(_ row: PhoneMembership, local: Data) -> URL {
-        let key = "\(local.pushBase64).\(row.cameraID).\(row.owned).\(row.generation)"
-        return directory.appendingPathComponent(Data(SHA256.hash(data: Data(key.utf8))).pushBase64)
+        url(for: ProfileCacheKey(row: row, local: local))
+    }
+
+    private func url(for key: ProfileCacheKey) -> URL {
+        directory.appendingPathComponent(key.fileName)
     }
 
     func read(_ row: PhoneMembership, local: Data) -> PhoneProfile? {
         guard row.state == .member, let bytes = try? Data(contentsOf: url(row, local: local)) else { return nil }
         return try? PropertyListDecoder().decode(PhoneProfile.self, from: bytes)
+    }
+
+    func update(_ update: PhoneProfileUpdate, row: PhoneMembership, local: Data) -> Bool {
+        guard row.state == .member else { return false }
+        let old = read(row, local: local)
+        guard let next = PhoneProfile.applying(update, to: old) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try PropertyListEncoder().encode(next).write(to: url(row, local: local),
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return next.name != old?.name || next.jpeg != old?.jpeg
+        } catch { return false }
     }
 
     func update(_ profile: PhoneProfile, row: PhoneMembership, local: Data) -> Bool {
@@ -95,7 +174,10 @@ struct PhoneProfileCache {
     func update(_ next: PhoneRoster, row: PhoneMembership, local: Data) -> Bool {
         guard !row.owned, row.state == .member else { return false }
         let old = roster(row, local: local)
-        guard next.sent > (old?.sent ?? 0) else { return false }
+        // Accept authenticated FPD3 rosters in arrival order rather than gating on sender wall clocks (F175).
+        if let old, next.showMembers == old.showMembers && next.people == old.people {
+            return false
+        }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try PropertyListEncoder().encode(next).write(to: url(row, local: local).appendingPathExtension("roster"),
@@ -116,8 +198,13 @@ struct PhoneProfileCache {
     }
 
     func remove(_ row: PhoneMembership, local: Data) {
-        try? FileManager.default.removeItem(at: url(row, local: local))
-        try? FileManager.default.removeItem(at: url(row, local: local).appendingPathExtension("roster"))
+        remove(key: ProfileCacheKey(row: row, local: local))
+    }
+
+    func remove(key: ProfileCacheKey) {
+        let base = url(for: key)
+        try? FileManager.default.removeItem(at: base)
+        try? FileManager.default.removeItem(at: base.appendingPathExtension("roster"))
     }
 }
 
@@ -150,6 +237,12 @@ extension PeerPush {
     func requestPhoneRoster(_ row: PhoneMembership) {
         guard !row.owned, row.state == .member, memberships().contains(row) else { return }
         Task { await PhoneMedia.shared.requestRoster(row) }
+    }
+
+    func remember(_ update: PhoneProfileUpdate, for row: PhoneMembership, local: Data) {
+        guard local == localKey(for: row)?.publicKey.rawRepresentation, memberships().contains(row),
+              profiles.update(update, row: row, local: local) else { return }
+        groupChanges.send()
     }
 
     func remember(_ profile: PhoneProfile, for row: PhoneMembership, local: Data) {
@@ -242,7 +335,7 @@ nonisolated struct PhoneRoster: Codable, Sendable, Equatable {
     }
 
     @concurrent private static func encode(group: CKRecord, owner: CKRecord, people: [Portrait]) async -> Data? {
-        let icon = (group[GroupKey.avatar] as? CKAsset)?.fileURL.flatMap { try? Data(contentsOf: $0) }
+        let icon = GroupAvatarCache.avatarData(for: group)
         return encode([publishedPortrait(owner)] + people, showMembers: icon.flatMap { GroupIcon.read(from: $0) }?.mark == .members)
     }
 
@@ -261,22 +354,32 @@ nonisolated struct PhoneRoster: Codable, Sendable, Equatable {
         return jpeg.count <= min(budget, 32_768) ? jpeg : Data()
     }
 
-    // One bounded snapshot. Reserve space for every name before adding JPEGs.
+    // One bounded snapshot. Reserve space for every name before adding JPEGs, and verify
+    // the serialized entry count and total byte size before returning (F076, F168).
     static func encode(_ people: [Portrait], showMembers: Bool) -> Data? {
         guard (1...1024).contains(people.count) else { return nil }
-        var data = Data([showMembers ? 1 : 0, UInt8(people.count >> 8), UInt8(truncatingIfNeeded: people.count)])
         let names = people.map { Data(FlashPreview(sender: ProfileName.sender($0.name), type: 1).sender.utf8) }
-        var remaining = Self.maxPayloadBytes - data.count - names.reduce(0) { $0 + 3 + $1.count }
+        let headerAndNamesBytes = 3 + names.reduce(0) { $0 + 3 + $1.count }
+        guard headerAndNamesBytes <= Self.maxPayloadBytes else { return nil }
+        var remaining = Self.maxPayloadBytes - headerAndNamesBytes
+        var body = Data()
+        body.reserveCapacity(min(Self.maxPayloadBytes, headerAndNamesBytes + 4096))
+        var writtenCount = 0
         for (person, name) in zip(people, names) {
             if Task.isCancelled { return nil }
-            data.append(UInt8(name.count))
-            data.append(name)
+            guard name.count <= 109 else { return nil }
+            body.append(UInt8(name.count))
+            body.append(name)
             let photo = thumbnail(person.photo, budget: remaining)
-            data.append(UInt8(photo.count >> 8))
-            data.append(UInt8(truncatingIfNeeded: photo.count))
-            data.append(photo)
+            body.append(UInt8(photo.count >> 8))
+            body.append(UInt8(truncatingIfNeeded: photo.count))
+            body.append(photo)
             remaining -= photo.count
+            writtenCount += 1
         }
+        guard writtenCount == people.count, 3 + body.count <= Self.maxPayloadBytes else { return nil }
+        var data = Data([showMembers ? 1 : 0, UInt8(writtenCount >> 8), UInt8(truncatingIfNeeded: writtenCount)])
+        data.append(body)
         return data
     }
 }

@@ -164,11 +164,16 @@ data class TextOverlayState(
     val rotationDegrees: Float = 0f,
     val colorArgb: Long = EditorSwatchColors.WHITE,
     val fontSizeSp: Float = CAMERA_FONT_SIZE_SP,
+    val maxLines: Int = Int.MAX_VALUE,
+    val editRevision: Long = 0L,
 ) {
     val hasText: Boolean
         get() = text.trim().isNotEmpty()
 
-    fun withText(newText: String): TextOverlayState = copy(text = newText)
+    fun withText(
+        newText: String,
+        editRevision: Long = this.editRevision,
+    ): TextOverlayState = copy(text = newText, editRevision = editRevision)
 
     fun withTransform(
         deltaNormalizedX: Float = 0f,
@@ -203,15 +208,17 @@ data class TextOverlayState(
         scale = if (scale.isFinite()) scale.coerceIn(MIN_SCALE, MAX_SCALE) else 1f,
         rotationDegrees = if (rotationDegrees.isFinite()) normalizeRotationDegrees(rotationDegrees) else 0f,
         fontSizeSp = if (fontSizeSp.isFinite()) fontSizeSp.coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP) else CAMERA_FONT_SIZE_SP,
+        maxLines = if (maxLines > 0) maxLines else Int.MAX_VALUE,
     )
 
-    /** Resets text and transform back to centered identity while preserving fontSizeSp & colorArgb. */
+    /** Resets text and transform back to centered identity while preserving fontSizeSp, colorArgb & maxLines. */
     fun cleared(): TextOverlayState = copy(
         text = "",
         normalizedX = DEFAULT_NORMALIZED_X,
         normalizedY = DEFAULT_NORMALIZED_Y,
         scale = 1f,
         rotationDegrees = 0f,
+        editRevision = 0L,
     )
 
     companion object {

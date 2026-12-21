@@ -155,6 +155,8 @@ final class PlaybackViewController: UIViewController {
     }()
 
     var looper: PlayerLooper?
+    var savePhotoLibraryAsset: @Sendable (PhotoLibraryAsset) async throws -> Bool = { try await $0.save() }
+    private weak var pauseButton: UIButton?
     private var didDeleteAfterViewing = false
 
     // MARK: - Lifecycle
@@ -193,6 +195,9 @@ final class PlaybackViewController: UIViewController {
             applyPlaybackMetadata(playbackMetadata)
         case let .movie(url):
             let movieLooper = PlayerLooper(videoURL: url, loopCount: 0)
+            movieLooper.onPausedStateChange = { [weak self] paused in
+                self?.syncPauseButton(paused: paused)
+            }
             movieLooper.prepare()
             looper = movieLooper
             Task { [weak self] in
@@ -298,22 +303,47 @@ final class PlaybackViewController: UIViewController {
         Current.presentViewContollersSubject.send(.camera)
     }
 
+    private struct StagedPhotoLibraryExport: Sendable {
+        let asset: PhotoLibraryAsset
+        let temporaryURL: URL?
+
+        func cleanUp() {
+            if let temporaryURL {
+                try? FileManager.default.removeItem(at: temporaryURL)
+            }
+        }
+    }
+
     @objc func saveTapAction() {
-        guard saveButton.isEnabled, !cardStack.isAdvancing else { return }
+        guard saveButton.isEnabled, !cardStack.isAdvancing, !didDeleteAfterViewing else { return }
         Haptics.play(.tap)
         saveButton.isEnabled = false
-        Task {
+        // Secure an independent hard-linked/copied snapshot synchronously BEFORE spawning
+        // async work so an immediate Back/Next tap cannot unlink the ephemeral inbox file (F030).
+        let staged: StagedPhotoLibraryExport
+        do {
+            staged = try stagePhotoLibraryExport()
+        } catch {
+            AppLogger.photoLibrary.error("Failed staging received tap for Photos: \(error.localizedDescription, privacy: .public)")
+            showSaveError(error.localizedDescription)
+            return
+        }
+        let saveAsset = savePhotoLibraryAsset
+        Task { [weak self] in
+            defer { staged.cleanUp() }
             do {
-                guard try await saveToPhotos() else {
-                    showSaveError("Allow Flashpaper to add photos and videos in Settings, then try again.")
+                let saved = try await saveAsset(staged.asset)
+                guard let self else { return }
+                guard saved else {
+                    self.showSaveError("Allow Flashpaper to add photos and videos in Settings, then try again.")
                     return
                 }
-                saveButton.configuration?.image = UIImage(systemName: "checkmark.circle.fill")?.withTintColor(.systemGreen, renderingMode: .alwaysOriginal)
-                saveButton.accessibilityLabel = "Saved to Photos"
+                self.saveButton.configuration?.image = UIImage(systemName: "checkmark.circle.fill")?.withTintColor(.systemGreen, renderingMode: .alwaysOriginal)
+                self.saveButton.accessibilityLabel = "Saved to Photos"
                 Haptics.play(.success)
             } catch {
                 AppLogger.photoLibrary.error("Failed saving received tap to Photos: \(error.localizedDescription, privacy: .public)")
-                showSaveError(error.localizedDescription)
+                self?.showSaveError(error.localizedDescription)
             }
         }
     }
@@ -327,17 +357,30 @@ final class PlaybackViewController: UIViewController {
         present(alert, animated: true)
     }
 
-    private func saveToPhotos() async throws -> Bool {
+    private func stagePhotoLibraryExport() throws -> StagedPhotoLibraryExport {
         switch mediaCapture {
         case let .photo(url):
             let data = try photoImageData ?? Data(contentsOf: url)
-            return try await PhotoLibraryAsset.photo(data.removingLegacyPhotoMusic()).save()
+            return StagedPhotoLibraryExport(
+                asset: .photo(try data.removingLegacyPhotoMusic()),
+                temporaryURL: nil
+            )
         case let .movie(url):
-            // Keep the video available to Photos if the user advances during the save.
-            let temporaryURL = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
-            try FileManager.default.linkItem(at: url, to: temporaryURL)
-            defer { try? FileManager.default.removeItem(at: temporaryURL) }
-            return try await PhotoLibraryAsset.video(temporaryURL).save()
+            // Keep the video available to Photos if the user advances during the save,
+            // preserving the source container extension and explicit UTType (.mp4 vs .mov) (F108, F030).
+            let format = PhotoLibraryAsset.videoContainerFormat(for: url)
+            let temporaryURL = URL.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension(format.pathExtension)
+            do {
+                try FileManager.default.linkItem(at: url, to: temporaryURL)
+            } catch {
+                try FileManager.default.copyItem(at: url, to: temporaryURL)
+            }
+            return StagedPhotoLibraryExport(
+                asset: .video(temporaryURL, uniformTypeIdentifier: format.uniformTypeIdentifier),
+                temporaryURL: temporaryURL
+            )
         }
     }
 
@@ -380,9 +423,13 @@ final class PlaybackViewController: UIViewController {
     @objc private func toggleMovie(_ button: UIButton) {
         guard let looper else { return }
         Haptics.play(.tap)
-        looper.isPaused.toggle()
-        button.isSelected = looper.isPaused
-        button.accessibilityLabel = looper.isPaused ? "Play video" : "Pause video"
+        let paused = looper.togglePlayback()
+        syncPauseButton(paused: paused)
+    }
+
+    private func syncPauseButton(paused: Bool) {
+        pauseButton?.isSelected = paused
+        pauseButton?.accessibilityLabel = paused ? "Play video" : "Pause video"
     }
 
     @objc private func openSong() {
@@ -477,6 +524,7 @@ extension PlaybackViewController: ViewBootstrappable {
                 pause.setImage(UIImage(systemName: "play.circle.fill", withConfiguration:
                     UIImage.SymbolConfiguration(pointSize: 58)), for: .selected)
                 pause.addTarget(self, action: #selector(toggleMovie), for: .touchUpInside)
+                pauseButton = pause
                 card.addSubview(pause)
             }
         } else {

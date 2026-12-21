@@ -208,7 +208,7 @@ class AccountIdentityTransitionTest {
         accounts["bob-token"] = FirebaseIdentity("bob", null)
         profiles["alice"] = mutableMapOf(
             CloudSchema.UserAliasKey.NAME.rawValue to "Alice",
-            CloudSchema.UserAliasKey.AVATAR.rawValue to "https://example.com/alice.jpg",
+            CloudSchema.UserAliasKey.AVATAR.rawValue to "https://lh3.googleusercontent.com/a/alice",
             "updatedAtEpochMs" to 1L,
         )
         profiles["bob"] = mutableMapOf(CloudSchema.UserAliasKey.NAME.rawValue to "Bob")
@@ -246,7 +246,7 @@ class AccountIdentityTransitionTest {
         val firebase = fakeFirebase()
         val cloud = auth(scope, firebase)
         val alice = cloud.signInWithGoogle("alice-token", "Alice", "alice@example.com", null).getOrThrow()
-        assertEquals("https://example.com/alice.jpg", alice.avatarUrl)
+        assertEquals("https://lh3.googleusercontent.com/a/alice", alice.avatarUrl)
         assertTrue(cloud.updateCachedUser(alice.copy(localAvatarPath = "/private/avatars/alice.jpg")))
 
         val bob = cloud.signInWithGoogle(
@@ -489,7 +489,10 @@ class AccountIdentityTransitionTest {
         assertArrayEquals(oldAvatar, localAvatar.readBytes())
         assertArrayEquals(oldAvatar, drive.files["alice-avatar"])
         assertEquals("Alice", firebase.profiles.getValue("alice")[name])
-        assertEquals("https://example.com/alice.jpg", firebase.profiles.getValue("alice")[CloudSchema.UserAliasKey.AVATAR.rawValue])
+        assertEquals(
+            "https://lh3.googleusercontent.com/a/alice",
+            firebase.profiles.getValue("alice")[CloudSchema.UserAliasKey.AVATAR.rawValue],
+        )
     }
 
     // C0296: a profile without a published avatar drops the stale private copy.
@@ -515,8 +518,9 @@ class AccountIdentityTransitionTest {
 
         drive.files["alice-avatar"] = byteArrayOf(4, 5, 6)
         users.restorePrivateAvatar("alice")
-        assertArrayEquals(byteArrayOf(4, 5, 6), localAvatar.readBytes())
-        assertEquals(localAvatar.absolutePath, cloud.currentUserOrNull()?.localAvatarPath)
+        val restoredPath = requireNotNull(cloud.currentUserOrNull()?.localAvatarPath)
+        assertArrayEquals(byteArrayOf(4, 5, 6), File(restoredPath).readBytes())
+        assertTrue("Restored avatar is stored in a revisioned per-account path", restoredPath != localAvatar.absolutePath)
     }
 
     private suspend fun seedGroups(dataStore: DataStore<Preferences>, uid: String, groups: List<FlashGroup>) {
@@ -656,6 +660,7 @@ class AccountIdentityTransitionTest {
         val keyStore = InMemorySecretKeyStore()
         val agreement = PublicKeyCryptography.generateAgreementKeyPair()
         keyStore.storeAgreementKeyPair(agreement)
+        keyStore.storeKey("pairing.alice", agreement.publicKey)
         val container = FlashpaperCloudContainer(
             context = app,
             secretKeyStore = keyStore,
@@ -706,6 +711,7 @@ class AccountIdentityTransitionTest {
         val keyStore = InMemorySecretKeyStore()
         val agreement = PublicKeyCryptography.generateAgreementKeyPair()
         keyStore.storeAgreementKeyPair(agreement)
+        keyStore.storeKey("pairing.alice", agreement.publicKey)
         val container = FlashpaperCloudContainer(
             context = app,
             secretKeyStore = keyStore,
@@ -877,16 +883,28 @@ class AccountIdentityTransitionTest {
         assertEquals(false, DriveAccess.consentResult("alice", "alice", approved = true) { error("Scope missing") })
     }
 
-    // C0288: the upload-side compressor rejects unreadable input and empty encoder output.
+    // C0288 + F071: the upload-side compressor rejects unreadable input and empty encoder output,
+    // does not upscale sub-256px inputs, and scales larger inputs down to 256x256.
     @Test
     fun profileAvatarCompressionRejectsUndecodableInputAndEmptyOutput() {
         assertNull(AvatarImageProcessor.compressProfileAvatar(byteArrayOf(1, 2, 3)))
         assertNull(AvatarImageProcessor.compressProfileAvatar(ByteArray(0)))
-        val jpeg = requireNotNull(AvatarImageProcessor.compressProfileAvatar(pngBytes()))
-        assertTrue(jpeg.isNotEmpty() && jpeg.size <= AvatarImageProcessor.APPLE_EXIF_SAFE_AVATAR_MAX_BYTES)
-        val decoded = requireNotNull(BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size))
-        assertEquals(AvatarImageProcessor.AVATAR_SIDE_PX, decoded.width)
-        assertEquals(AvatarImageProcessor.AVATAR_SIDE_PX, decoded.height)
+        val smallJpeg = requireNotNull(AvatarImageProcessor.compressProfileAvatar(pngBytes()))
+        assertTrue(smallJpeg.isNotEmpty() && smallJpeg.size <= AvatarImageProcessor.APPLE_EXIF_SAFE_AVATAR_MAX_BYTES)
+        val decodedSmall = requireNotNull(BitmapFactory.decodeByteArray(smallJpeg, 0, smallJpeg.size))
+        assertEquals(48, decodedSmall.width)
+        assertEquals(48, decodedSmall.height)
+
+        val largePng = ByteArrayOutputStream().also { out ->
+            Bitmap.createBitmap(640, 320, Bitmap.Config.ARGB_8888)
+                .apply { eraseColor(0xFF228844.toInt()) }
+                .compress(Bitmap.CompressFormat.PNG, 100, out)
+        }.toByteArray()
+        val largeJpeg = requireNotNull(AvatarImageProcessor.compressProfileAvatar(largePng))
+        assertTrue(largeJpeg.isNotEmpty() && largeJpeg.size <= AvatarImageProcessor.APPLE_EXIF_SAFE_AVATAR_MAX_BYTES)
+        val decodedLarge = requireNotNull(BitmapFactory.decodeByteArray(largeJpeg, 0, largeJpeg.size))
+        assertEquals(AvatarImageProcessor.AVATAR_SIDE_PX, decodedLarge.width)
+        assertEquals(AvatarImageProcessor.AVATAR_SIDE_PX, decodedLarge.height)
 
         assertNull(AvatarImageProcessor.firstAvatarJpegWithinBudget { ByteArray(0) })
         assertNull(AvatarImageProcessor.firstAvatarJpegWithinBudget { null })

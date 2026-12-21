@@ -59,7 +59,9 @@ test("the renderer serves every page asset from its own release under the templa
   }
 
   const version = await assetVersion();
-  const html = await servedPage();
+  const pageReply = await serve("/join/invite?group=Crew");
+  const html = pageReply.body;
+  assert.equal(pageReply.headers["cache-control"], "no-cache, no-store, must-revalidate");
   assert.equal(JSON.parse(await read("../art/assets.json")).version, version);
   assert.ok(html.includes(`<script type="module" src="/join/assets/${version}/open.js"></script>`));
   assert.equal(html.split(`/join/assets/${version}/`).length - 1, urls.length);

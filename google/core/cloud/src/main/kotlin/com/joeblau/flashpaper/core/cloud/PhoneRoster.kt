@@ -40,31 +40,39 @@ internal data class PeerProfile(val name: String?, val jpeg: ByteArray?, val sen
 
 internal fun decodePeerProfile(payload: ByteArray, sent: Long): PeerProfile? {
     if (payload.isEmpty()) return null
-    val length = payload[0].toInt()
+    val length = payload[0].toInt() and 0xFF
     if (length !in 0..109 || payload.size !in 1 + length..1 + length + 32_768) return null
     val name = runCatching { payload.decodeToString(1, 1 + length, throwOnInvalidSequence = true) }.getOrNull() ?: return null
     val usable = FlashPreview.from(name, 1).sender.senderDisplayName()
-    val jpeg = payload.copyOfRange(1 + length, payload.size).takeIf { it.isNotEmpty() && it.validatedJPEG() != null }
+    val rawPhoto = payload.copyOfRange(1 + length, payload.size)
+    // Reject trailing non-JPEG garbage while permitting photo-only profiles (length == 0 + valid JPEG) (F076, F168).
+    val jpeg = if (rawPhoto.isEmpty()) null else rawPhoto.takeIf { it.validatedJPEG() != null } ?: return null
+    if (usable == null && jpeg == null) return null
     return PeerProfile(usable, jpeg, sent)
 }
 
 internal fun encodePhoneRoster(snapshot: PhoneRoster): ByteArray? {
-    if (snapshot.people.size !in 1..1024) return null
-    val names = snapshot.people.map {
+    if (snapshot.people.isEmpty()) return null
+    val capped = snapshot.people.take(1024)
+    val names = capped.map {
         FlashPreview.from(it.displayName.senderDisplayName(), 1).sender.encodeToByteArray()
     }
     var remaining = PHONE_ROSTER_MAX_PAYLOAD_BYTES - 3 - names.sumOf { it.size + 3 }
     if (remaining < 0) return null
     val output = ByteBuffer.allocate(PHONE_ROSTER_MAX_PAYLOAD_BYTES)
-    output.put(if (snapshot.showMembers) 1 else 0).putShort(snapshot.people.size.toShort())
-    for ((person, name) in snapshot.people.zip(names)) {
+    output.put(if (snapshot.showMembers) 1 else 0).putShort(capped.size.toShort())
+    var writtenCount = 0
+    for ((person, name) in capped.zip(names)) {
         output.put(name.size.toByte()).put(name)
         val decoded = person.avatarUrl?.takeIf { it.startsWith("data:image/jpeg;base64,") }
             ?.let { runCatching { Base64.getDecoder().decode(it.removePrefix("data:image/jpeg;base64,")) }.getOrNull() }
         val photo = decoded?.takeIf { it.validatedJPEG() != null && it.size <= minOf(remaining, 32_768) } ?: byteArrayOf()
         output.putShort(photo.size.toShort()).put(photo)
         remaining -= photo.size
+        writtenCount += 1
     }
+    // Guarantee the 2-byte count header always equals the exact number of serialized entries (F168).
+    output.putShort(1, writtenCount.toShort())
     return ByteArray(output.position()).also { output.flip(); output.get(it) }
 }
 

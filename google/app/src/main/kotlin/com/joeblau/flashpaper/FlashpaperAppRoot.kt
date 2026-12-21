@@ -6,9 +6,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -20,9 +27,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
@@ -31,14 +41,15 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.joeblau.flashpaper.core.camera.FlashCameraController
+import com.joeblau.flashpaper.core.camera.VideoSoundtrack
 import com.joeblau.flashpaper.core.cloud.AutoFlushPolicy as CloudAutoFlushPolicy
 import com.joeblau.flashpaper.core.cloud.CloudMessageRepository
 import com.joeblau.flashpaper.core.cloud.DriveAccess
 import com.joeblau.flashpaper.core.cloud.MediaStoragePaths
 import com.joeblau.flashpaper.core.cloud.MessageFlushWindow as CloudMessageFlushWindow
 import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.fx.FlashpaperLaunchAudioEngine
 import com.joeblau.flashpaper.core.model.AuthState
-import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.SensorSetting
@@ -58,6 +69,7 @@ import com.joeblau.flashpaper.feature.camera.AndroidSensorAccessProvider
 import com.joeblau.flashpaper.feature.camera.CameraScreen
 import com.joeblau.flashpaper.feature.camera.CameraViewModel
 import com.joeblau.flashpaper.feature.groups.ContactSearchScreen
+import com.joeblau.flashpaper.feature.groups.GroupEditorMode
 import com.joeblau.flashpaper.feature.groups.GroupEditorScreen
 import com.joeblau.flashpaper.feature.groups.MyGroupsScreen
 import com.joeblau.flashpaper.feature.groups.ProximityPairingScreen
@@ -88,7 +100,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.net.URLDecoder
 import java.net.URLEncoder
 
 /**
@@ -102,6 +113,7 @@ object AppRoutes {
     const val GROUP_EDITOR = "group_editor"
     const val GROUP_EDITOR_ARG = "group_editor/{groupId}"
     const val PROXIMITY_PAIRING = "proximity_pairing"
+    const val PROXIMITY_PAIRING_ARG = "proximity_pairing/{groupId}"
     const val CONTACT_SEARCH = "contact_search"
     const val SAVED_TAPS = "saved_taps"
     const val SENSOR_SETTINGS = "sensor_settings"
@@ -116,6 +128,23 @@ object AppRoutes {
         val encoded = URLEncoder.encode(groupId, Charsets.UTF_8.name()).replace("+", "%20")
         return "group_editor/$encoded"
     }
+
+    fun proximityPairingRoute(groupId: String?): String {
+        if (groupId.isNullOrBlank()) return PROXIMITY_PAIRING
+        val encoded = URLEncoder.encode(groupId, Charsets.UTF_8.name()).replace("+", "%20")
+        return "proximity_pairing/$encoded"
+    }
+}
+
+/**
+ * Explicit state machine for Google Drive authorization in [FlashpaperAppRoot] (F203).
+ * Deferring Drive consent transitions to [DeferredLocalOnly] which still runs local PKI bootstrap
+ * and exposes an in-app retry banner instead of leaving the session unbootstrapped.
+ */
+internal sealed interface DriveAuthorizationState {
+    data object Checking : DriveAuthorizationState
+    data object Granted : DriveAuthorizationState
+    data class DeferredLocalOnly(val showPrompt: Boolean) : DriveAuthorizationState
 }
 
 /**
@@ -128,6 +157,7 @@ fun FlashpaperAppRoot(
     container: FlashpaperAppContainer,
     modifier: Modifier = Modifier,
     openInboxRequestCount: Int = 0,
+    onConsumeOpenInboxRequest: () -> Unit = {},
     phoneLink: String? = null,
     onDismissPhoneLink: (String) -> Unit = {},
 ) {
@@ -161,11 +191,20 @@ fun FlashpaperAppRoot(
         return
     }
 
-    var driveReady by remember(signedInUid) { mutableStateOf(false) }
-    var driveError by remember(signedInUid) { mutableStateOf(false) }
+    var driveAuthState by remember(signedInUid) {
+        mutableStateOf<DriveAuthorizationState>(
+            if (signedInUid != null) DriveAuthorizationState.Checking
+            else DriveAuthorizationState.DeferredLocalOnly(showPrompt = false),
+        )
+    }
+    val driveReady = driveAuthState is DriveAuthorizationState.Granted
     var driveAttempt by remember(signedInUid) { mutableStateOf(0) }
-    var checkingDrive by remember(signedInUid, driveAttempt) { mutableStateOf(signedInUid != null) }
+    var hiddenPhoneLink by remember(phoneLink) { mutableStateOf<String?>(null) }
     val bootstrap by container.bootstrapCoordinator.state.collectAsStateWithLifecycle()
+    val isOnline by container.cloud.reachabilityMonitor.isOnline.collectAsStateWithLifecycle()
+    val pendingLegacyConfirmationUrls by container.cloud.groupRepository.invitationInbox
+        .pendingConfirmationUrls.collectAsStateWithLifecycle()
+    var lastObservedRootUid by remember { mutableStateOf<String?>(null) }
     var pendingDriveUid by rememberSaveable(signedInUid) { mutableStateOf<String?>(null) }
     val driveConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val uid = pendingDriveUid
@@ -175,21 +214,35 @@ fun FlashpaperAppRoot(
             currentUid = auth.currentUidOrNull(),
             approved = result.resultCode == android.app.Activity.RESULT_OK,
         ) { initiating -> auth.driveAccess.finishConsent(initiating, result.data) }?.let { ready ->
-            driveReady = ready
-            driveError = !ready
+            driveAuthState = if (ready) {
+                DriveAuthorizationState.Granted
+            } else {
+                DriveAuthorizationState.DeferredLocalOnly(showPrompt = true)
+            }
         }
+    }
+
+    LaunchedEffect(signedInUid) {
+        if (signedInUid == null || (lastObservedRootUid != null && lastObservedRootUid != signedInUid)) {
+            container.bootstrapCoordinator.reset()
+        }
+        lastObservedRootUid = signedInUid
+    }
+    LaunchedEffect(signedInUid, driveReady) {
+        container.setDriveConsentReady(signedInUid, driveReady)
     }
 
     LaunchedEffect(signedInUid, driveAttempt) {
         if (signedInUid == null) {
             container.bootstrapCoordinator.reset()
         } else if (auth.isDemoSession()) {
-            driveReady = true
+            driveAuthState = DriveAuthorizationState.Granted
         } else if (pendingDriveUid != signedInUid) {
+            driveAuthState = DriveAuthorizationState.Checking
             try {
                 val consent = auth.driveAccess.consent(signedInUid)
                 if (consent == null) {
-                    driveReady = true
+                    driveAuthState = DriveAuthorizationState.Granted
                 } else {
                     pendingDriveUid = signedInUid
                     driveConsent.launch(IntentSenderRequest.Builder(consent.intentSender).build())
@@ -198,29 +251,47 @@ fun FlashpaperAppRoot(
                 throw e
             } catch (_: Exception) {
                 pendingDriveUid = null
-                driveError = true
-            }
-        }
-        checkingDrive = false
-    }
-    LaunchedEffect(signedInUid, driveReady) {
-        if (signedInUid != null && driveReady) {
-            container.bootstrapCoordinator.bootstrapForUser(signedInUid)
-            if (!auth.isDemoSession()) {
-                runCatching { container.cloud.userRepository.restorePrivateAvatar(signedInUid) }
-                runCatching { container.cloud.messageRepository.collectDeliveredFiles(signedInUid) }
+                driveAuthState = DriveAuthorizationState.DeferredLocalOnly(showPrompt = true)
             }
         }
     }
-    if (driveError) {
+    LaunchedEffect(signedInUid, driveAuthState, isOnline) {
+        when (val state = driveAuthState) {
+            is DriveAuthorizationState.Granted -> if (signedInUid != null) {
+                val currentBootstrap = container.bootstrapCoordinator.state.value
+                val needsBootstrap = currentBootstrap.bootstrappedUid != signedInUid ||
+                    currentBootstrap.stage != LoggedInBootstrapStage.READY
+                if (needsBootstrap) {
+                    runCatching { container.bootstrapCoordinator.bootstrapForUser(signedInUid, forceRefresh = true) }
+                }
+                if (!auth.isDemoSession()) {
+                    runCatching { container.cloud.userRepository.restorePrivateAvatar(signedInUid) }
+                    runCatching { container.cloud.messageRepository.collectDeliveredFiles(signedInUid) }
+                }
+            }
+            is DriveAuthorizationState.DeferredLocalOnly -> if (signedInUid != null && !state.showPrompt) {
+                // Still bootstrap PKI keys locally when Drive consent is deferred so PhoneLinkDialog works (F203).
+                val currentBootstrap = container.bootstrapCoordinator.state.value
+                if (currentBootstrap.keysReadyUid != signedInUid) {
+                    runCatching { container.bootstrapCoordinator.bootstrapLocalOnlyForUser(signedInUid) }
+                }
+            }
+            DriveAuthorizationState.Checking -> Unit
+        }
+    }
+    if ((driveAuthState as? DriveAuthorizationState.DeferredLocalOnly)?.showPrompt == true) {
         AlertDialog(
-            onDismissRequest = { driveError = false },
+            onDismissRequest = { driveAuthState = DriveAuthorizationState.DeferredLocalOnly(showPrompt = false) },
             title = { Text("Google Drive sync is off") },
             text = { Text("Allow Flashpaper to save private data and encrypted media in your Google Drive. You can still use files already on this phone.") },
             confirmButton = {
-                TextButton(onClick = { driveError = false; driveAttempt++ }) { Text("Try Again") }
+                TextButton(onClick = { driveAuthState = DriveAuthorizationState.Checking; driveAttempt++ }) { Text("Try Again") }
             },
-            dismissButton = { TextButton(onClick = { driveError = false }) { Text("Later") } },
+            dismissButton = {
+                TextButton(onClick = { driveAuthState = DriveAuthorizationState.DeferredLocalOnly(showPrompt = false) }) {
+                    Text("Later")
+                }
+            },
         )
     }
 
@@ -274,13 +345,13 @@ fun FlashpaperAppRoot(
                 onProfileSetupSkipped = { user ->
                     persistOnboardingProfileSkip(container.cloud.authRepository, user)
                 },
+                onProfileSetupCompleted = { user ->
+                    persistOnboardingProfileSkip(container.cloud.authRepository, user)
+                },
+                profileSaveScope = container.profileSaveScope,
                 onSensorPermissionLaunched = { setting, permissions ->
-                    SensorPermissionRequestTracker(
-                        context.applicationContext.getSharedPreferences(
-                            SensorPermissionRequestTracker.PREFERENCES_NAME,
-                            Context.MODE_PRIVATE,
-                        ),
-                    ).recordLaunch(setting, permissions)
+                    SensorPermissionRequestTracker.forContext(context)
+                        .recordLaunch(setting, permissions)
                 },
                 groupCapturePreferencesStore = container.sensorPreferencesStore,
                 requestGoogleSignIn = requestGoogleSignIn,
@@ -313,6 +384,12 @@ fun FlashpaperAppRoot(
                         haptics = container.haptics,
                         mode = ProfileSetupMode.SETUP,
                         suggestedName = container.cloud.authRepository.suggestedProfileName(),
+                        onFinalizeSetup = { completedUser ->
+                            container.cloud.authRepository.updateCachedUser(
+                                user = completedUser,
+                                markProfileSetupComplete = true,
+                            )
+                        },
                         onComplete = {},
                         onDismiss = {
                             scope.launch {
@@ -322,6 +399,7 @@ fun FlashpaperAppRoot(
                                 )
                             }
                         },
+                        saveScope = container.profileSaveScope,
                     )
                 }
             }
@@ -330,25 +408,86 @@ fun FlashpaperAppRoot(
         RootDestination.MAIN_CAMERA -> {
             val user = signedInState?.user
             if (user != null) {
-                if (phoneLink != null && bootstrap.bootstrappedUid == user.uid) {
+                if (phoneLink != null &&
+                    hiddenPhoneLink != phoneLink &&
+                    bootstrap.keysReadyUid == user.uid
+                ) {
                     PhoneLinkDialog(
                         text = phoneLink,
                         previewPhoneLink = container.cloud.peerPush::previewPhoneLink,
                         joinPhoneLink = container.cloud.peerPush::joinPhoneLink,
                         dismiss = { onDismissPhoneLink(phoneLink) },
+                        onCloseWithoutClearing = { hiddenPhoneLink = phoneLink },
+                    )
+                } else if (pendingLegacyConfirmationUrls.isNotEmpty() &&
+                    driveReady &&
+                    bootstrap.keysReadyUid == user.uid &&
+                    !auth.isDemoSession()
+                ) {
+                    val inviteUrl = pendingLegacyConfirmationUrls.first()
+                    LegacyInviteConfirmationDialog(
+                        inviteUrl = inviteUrl,
+                        previewGroupName = container.cloud.groupRepository::previewInviteGroupName,
+                        onConfirm = {
+                            container.cloud.groupRepository.invitationInbox.confirmPendingInvite(inviteUrl)
+                            container.cloud.groupRepository.processPendingInvites()
+                        },
+                        onDismiss = {
+                            container.cloud.groupRepository.invitationInbox.dismissPendingInvite(inviteUrl)
+                        },
                     )
                 }
-                FlashpaperMainNavHost(
-                    container = container,
-                    signedInUser = user,
-                    loadingGroups = checkingDrive || pendingDriveUid == user.uid || (driveReady && (
-                        bootstrap.bootstrappedUid != user.uid ||
-                            bootstrap.stage == LoggedInBootstrapStage.BOOTSTRAPPING_KEYS ||
-                            bootstrap.stage == LoggedInBootstrapStage.SYNCING_GROUPS
-                        )),
-                    openInboxRequestCount = openInboxRequestCount,
-                    modifier = modifier,
-                )
+                Box(modifier = modifier.fillMaxSize()) {
+                    FlashpaperMainNavHost(
+                        container = container,
+                        signedInUser = user,
+                        loadingGroups = (driveAuthState is DriveAuthorizationState.Checking) ||
+                            pendingDriveUid == user.uid ||
+                            (driveReady && (
+                                bootstrap.bootstrappedUid != user.uid ||
+                                    bootstrap.stage == LoggedInBootstrapStage.BOOTSTRAPPING_KEYS ||
+                                    bootstrap.stage == LoggedInBootstrapStage.SYNCING_GROUPS
+                                )),
+                        openInboxRequestCount = openInboxRequestCount,
+                        onConsumeOpenInboxRequest = onConsumeOpenInboxRequest,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (!auth.isDemoSession() &&
+                        driveAuthState == DriveAuthorizationState.DeferredLocalOnly(showPrompt = false)
+                    ) {
+                        Surface(
+                            color = FlashpaperColors.SurfaceDark.copy(alpha = 0.94f),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .statusBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 10.dp)
+                                .fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Google Drive sync is off",
+                                    color = Color.White,
+                                    fontSize = 13.sp,
+                                )
+                                TextButton(
+                                    onClick = {
+                                        driveAuthState = DriveAuthorizationState.Checking
+                                        driveAttempt++
+                                    },
+                                ) {
+                                    Text(text = "Enable", color = FlashpaperColors.SelectionBlue)
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 Box(
                     modifier = modifier
@@ -366,6 +505,7 @@ private fun FlashpaperMainNavHost(
     signedInUser: FlashUser,
     loadingGroups: Boolean,
     openInboxRequestCount: Int,
+    onConsumeOpenInboxRequest: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -377,6 +517,7 @@ private fun FlashpaperMainNavHost(
         FlashCameraController(
             context = appContext,
             haptics = container.haptics,
+            onBeforeStartRecording = { FlashpaperLaunchAudioEngine.current?.finish() },
         )
     }
     DisposableEffect(cameraController) {
@@ -392,14 +533,19 @@ private fun FlashpaperMainNavHost(
     var menuVisible by rememberSaveable(signedInUser.uid) { mutableStateOf(false) }
 
     val sensorPermissionRequests = remember(appContext) {
-        SensorPermissionRequestTracker(
-            appContext.getSharedPreferences(SensorPermissionRequestTracker.PREFERENCES_NAME, Context.MODE_PRIVATE),
+        SensorPermissionRequestTracker.forContext(appContext)
+    }
+    var requestedSensorPermissionGroups by rememberSaveable(signedInUser.uid) {
+        mutableStateOf(
+            SensorSetting.entries
+                .filter(sensorPermissionRequests::hasRequested)
+                .mapNotNull(SensorPermissionRequestTracker::permissionGroupKey)
+                .distinct(),
         )
     }
-    var requestedSensorPermissions by rememberSaveable(signedInUser.uid) {
-        mutableStateOf(
-            SensorSetting.entries.filter(sensorPermissionRequests::hasRequested).map { it.name },
-        )
+    val hasRequestedSensorPermission: (SensorSetting) -> Boolean = { setting ->
+        val groupKey = SensorPermissionRequestTracker.permissionGroupKey(setting)
+        groupKey != null && (groupKey in requestedSensorPermissionGroups || sensorPermissionRequests.hasRequested(setting))
     }
     var pendingPermissionCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
 
@@ -419,7 +565,8 @@ private fun FlashpaperMainNavHost(
             pendingPermissionCallback = onResult
             try {
                 sensorPermissionRequests.launchAndRecord(setting, permissions, sensorPermissionLauncher::launch)
-                requestedSensorPermissions = (requestedSensorPermissions + setting.name).distinct()
+                val newGroups = SensorPermissionRequestTracker.permissionGroupKeysFor(setting, permissions)
+                requestedSensorPermissionGroups = (requestedSensorPermissionGroups + newGroups).distinct()
             } catch (error: Exception) {
                 pendingPermissionCallback = null
                 throw error
@@ -428,16 +575,27 @@ private fun FlashpaperMainNavHost(
     }
 
     // Handle deep links from incoming tap notifications to open the Playback deck.
-    LaunchedEffect(openInboxRequestCount) {
+    LaunchedEffect(openInboxRequestCount, signedInUser.uid) {
         if (openInboxRequestCount <= 0) return@LaunchedEffect
-        if (container.cloud.reachabilityMonitor.isOnline.value) {
-            runCatching { container.cloud.messageRepository.syncInbox(silent = true, triggeredByPush = false) }
-        }
-        if (container.cloud.messageRepository.inboxTaps.value.isNotEmpty()) {
-            menuVisible = false
-            cameraController.detachMicrophoneForPlayback()
-            navController.navigate(AppRoutes.PLAYBACK) {
-                launchSingleTop = true
+        val targetUid = signedInUser.uid
+        onConsumeOpenInboxRequest()
+        scope.launch {
+            runCatching { container.cloud.messageRepository.ensureLocalInboxLoaded(targetUid) }
+            if (container.cloud.reachabilityMonitor.isOnline.value) {
+                runCatching { container.cloud.messageRepository.syncInbox(silent = true, triggeredByPush = false) }
+            }
+            if (container.cloud.authRepository.currentUidOrNull() != targetUid) return@launch
+            if (container.cloud.messageRepository.inboxTaps.value.isNotEmpty()) {
+                val menuLocked = container.isDeletingAccount.value ||
+                    container.cloud.pkiRepository.isResettingKeys.value ||
+                    container.cloud.authRepository.isSigningOut.value
+                if (!menuLocked) {
+                    menuVisible = false
+                }
+                cameraController.detachMicrophoneForPlayback()
+                navController.navigate(AppRoutes.PLAYBACK) {
+                    launchSingleTop = true
+                }
             }
         }
     }
@@ -473,7 +631,8 @@ private fun FlashpaperMainNavHost(
                                 context = appContext,
                                 motionSensor = container.motionSensor,
                                 locationSensor = container.locationSensor,
-                                hasRequestedBefore = { it.name in requestedSensorPermissions },
+                                hasRequestedBefore = hasRequestedSensorPermission,
+                                activityProvider = { container.currentForegroundActivity() },
                             ),
                             mediaProcessor = AndroidCaptureMediaProcessor(context = appContext),
                             autoSaver = AndroidCaptureAutoSaver(
@@ -481,6 +640,8 @@ private fun FlashpaperMainNavHost(
                                 savedTapRepository = savedTapStore,
                             ),
                             tempDirectory = MediaStoragePaths.outboxDirectory(appContext.filesDir, signedInUser.uid),
+                            initialAccountUid = signedInUser.uid,
+                            onReleaseSoundtrackLease = { uri -> VideoSoundtrack.releaseExportUse(appContext, uri) },
                         )
                     },
                 )
@@ -552,6 +713,7 @@ private fun FlashpaperMainNavHost(
                             userRepository = container.cloud.userRepository,
                             viewerLocationFlow = container.locationSensor.lastKnownLocation,
                             groups = container.cloud.groupRepository.groups,
+                            persistenceScope = container.playbackPersistenceScope,
                         )
                     },
                 )
@@ -575,7 +737,7 @@ private fun FlashpaperMainNavHost(
                 container = container,
                 signedInUser = signedInUser,
                 savedTapStore = savedTapStore,
-                hasRequestedPermission = { it.name in requestedSensorPermissions },
+                hasRequestedPermission = hasRequestedSensorPermission,
                 requestSensorPermission = requestSensorPermission,
                 onDismiss = { menuVisible = false },
             )
@@ -601,10 +763,17 @@ private fun FlashpaperMenu(
     val appContext = container.appContext
     val navController = rememberNavController()
     var showEditProfileSheet by remember { mutableStateOf(false) }
-    var pairingInitialGroup by remember { mutableStateOf<FlashGroup?>(null) }
-    var createdGroupId by remember(signedInUser.uid) { mutableStateOf<String?>(null) }
+    var createdGroupId by rememberSaveable(signedInUser.uid) { mutableStateOf<String?>(null) }
+    var isGroupEditorBusy by remember(signedInUser.uid) { mutableStateOf(false) }
+    var isSavedTapsDeleting by remember(signedInUser.uid) { mutableStateOf(false) }
+
+    val isResettingKeys by container.cloud.pkiRepository.isResettingKeys.collectAsStateWithLifecycle()
+    val isDeletingAccount by container.isDeletingAccount.collectAsStateWithLifecycle()
+    val isSigningOut by container.cloud.authRepository.isSigningOut.collectAsStateWithLifecycle()
+    val menuDismissible = !isResettingKeys && !isDeletingAccount && !isSigningOut && !isGroupEditorBusy && !isSavedTapsDeleting
 
     CameraMenuSheet(
+        dismissible = menuDismissible,
         onDismiss = {
             // Release any child destinations (including active pairing) when dragged away.
             navController.popBackStack(AppRoutes.MENU, inclusive = true)
@@ -636,9 +805,8 @@ private fun FlashpaperMenu(
                             initialValue = container.cloud.messageRepository.autoFlushPolicy.value.toMenuAutoFlushPolicy(),
                         )
                 }
-                val hostActivity = remember(context) { context.findHostActivity() }
                 val googleWebClientId = remember(context) { resolveGoogleWebClientId(context) }
-                val menuController = remember(container, resolvedMusicProviderFlow, autoFlushPolicyFlow, menuScope, hostActivity, googleWebClientId) {
+                val menuController = remember(container, resolvedMusicProviderFlow, autoFlushPolicyFlow, menuScope, googleWebClientId) {
                     MenuController(
                         createInviteLink = container.cloud.peerPush::createPhoneLink,
                         appPreferences = container.cloud.preferencesRepository,
@@ -660,19 +828,9 @@ private fun FlashpaperMenu(
                             container.cloud.messageRepository.flushForMenu(window)
                         },
                         onDeleteAccount = {
-                            val reauth: (suspend () -> Result<Unit>)? =
-                                if (hostActivity != null && !googleWebClientId.isNullOrBlank()) {
-                                    {
-                                        container.cloud.authRepository.reauthenticateWithCredentialManager(
-                                            activityContext = hostActivity,
-                                            serverClientId = googleWebClientId,
-                                        )
-                                    }
-                                } else {
-                                    null
-                                }
-                            container.deleteAccount(reauthenticate = reauth)
+                            container.deleteAccount(googleWebClientId = googleWebClientId)
                         },
+                        externalDeletingAccountFlow = container.isDeletingAccount,
                         scope = menuScope,
                     )
                 }
@@ -688,8 +846,7 @@ private fun FlashpaperMenu(
                         navController.navigate(AppRoutes.SAVED_TAPS) { launchSingleTop = true }
                     },
                     onNavigateTapToPair = {
-                        pairingInitialGroup = null
-                        navController.navigate(AppRoutes.PROXIMITY_PAIRING) { launchSingleTop = true }
+                        navController.navigate(AppRoutes.proximityPairingRoute(null)) { launchSingleTop = true }
                     },
                     onNavigateSearchContacts = {
                         navController.navigate(AppRoutes.CONTACT_SEARCH) { launchSingleTop = true }
@@ -731,8 +888,9 @@ private fun FlashpaperMenu(
                         }
                     },
                     onOpenPairing = { group ->
-                        pairingInitialGroup = group
-                        navController.navigate(AppRoutes.PROXIMITY_PAIRING) { launchSingleTop = true }
+                        navController.navigate(AppRoutes.proximityPairingRoute(group?.id)) {
+                            launchSingleTop = true
+                        }
                     },
                 )
             }
@@ -741,6 +899,7 @@ private fun FlashpaperMenu(
                 GroupEditorScreen(
                     groupRepository = container.cloud.groupRepository,
                     existingGroup = null,
+                    mode = GroupEditorMode.Create,
                     haptics = container.haptics,
                     currentUserUid = signedInUser.uid,
                     onDismiss = { navController.popBackStack() },
@@ -749,6 +908,7 @@ private fun FlashpaperMenu(
                         navController.popBackStack()
                     },
                     onDeleted = { navController.popBackStack() },
+                    onBusyChanged = { isGroupEditorBusy = it },
                 )
             }
 
@@ -760,32 +920,30 @@ private fun FlashpaperMenu(
                     },
                 ),
             ) { backStackEntry ->
-                val rawGroupId = backStackEntry.arguments?.getString(AppRoutes.GROUP_ID_ARG)
-                val decodedGroupId = rawGroupId?.let { encoded ->
-                    runCatching { URLDecoder.decode(encoded, Charsets.UTF_8.name()) }.getOrDefault(encoded)
+                // NavType.StringType already URI-decodes route arguments once; never double-decode.
+                val groupId = backStackEntry.arguments?.getString(AppRoutes.GROUP_ID_ARG)
+                if (groupId.isNullOrBlank()) {
+                    LaunchedEffect(Unit) { navController.popBackStack() }
+                    return@composable
                 }
                 val groups by container.cloud.groupRepository.groups.collectAsStateWithLifecycle()
-                val existingGroup = groups.firstOrNull { it.id == decodedGroupId }
+                val existingGroup = groups.firstOrNull { it.id == groupId }
 
                 GroupEditorScreen(
                     groupRepository = container.cloud.groupRepository,
                     existingGroup = existingGroup,
+                    mode = GroupEditorMode.Edit(groupId),
                     peerNotifications = container.cloud.peerPush,
                     haptics = container.haptics,
                     currentUserUid = signedInUser.uid,
                     onDismiss = { navController.popBackStack() },
                     onSaved = { navController.popBackStack() },
                     onDeleted = { navController.popBackStack() },
+                    onBusyChanged = { isGroupEditorBusy = it },
                 )
             }
 
             composable(AppRoutes.PROXIMITY_PAIRING) {
-                DisposableEffect(Unit) {
-                    onDispose {
-                        pairingInitialGroup = null
-                    }
-                }
-
                 ProximityPairingScreen(
                     pairingCloudRepository = container.cloud.groupRepository,
                     groupRepository = container.cloud.groupRepository,
@@ -795,11 +953,40 @@ private fun FlashpaperMenu(
                     userRepository = container.cloud.userRepository,
                     messageRepository = container.cloud.messageRepository,
                     currentUserUid = signedInUser.uid,
-                    initialGroup = pairingInitialGroup,
-                    onDismiss = {
-                        pairingInitialGroup = null
-                        navController.popBackStack()
+                    initialGroup = null,
+                    initialGroupId = null,
+                    onDismiss = { navController.popBackStack() },
+                )
+            }
+
+            composable(
+                route = AppRoutes.PROXIMITY_PAIRING_ARG,
+                arguments = listOf(
+                    navArgument(AppRoutes.GROUP_ID_ARG) {
+                        type = NavType.StringType
                     },
+                ),
+            ) { backStackEntry ->
+                val groupId = backStackEntry.arguments?.getString(AppRoutes.GROUP_ID_ARG)
+                if (groupId.isNullOrBlank()) {
+                    LaunchedEffect(Unit) { navController.popBackStack() }
+                    return@composable
+                }
+                val initialGroup = remember(groupId) {
+                    container.cloud.groupRepository.groups.value.firstOrNull { it.id == groupId }
+                }
+                ProximityPairingScreen(
+                    pairingCloudRepository = container.cloud.groupRepository,
+                    groupRepository = container.cloud.groupRepository,
+                    haptics = container.haptics,
+                    pkiRepository = container.cloud.pkiRepository,
+                    peerNotifications = container.cloud.peerPush,
+                    userRepository = container.cloud.userRepository,
+                    messageRepository = container.cloud.messageRepository,
+                    currentUserUid = signedInUser.uid,
+                    initialGroup = initialGroup,
+                    initialGroupId = groupId,
+                    onDismiss = { navController.popBackStack() },
                 )
             }
 
@@ -828,6 +1015,8 @@ private fun FlashpaperMenu(
                     weatherRepository = container.weatherClient,
                     viewerLocation = viewerLocation,
                     onOpenMusicUrl = { url -> openExternalUrl(context, url) },
+                    exportScope = container.savedTapExportScope,
+                    onBusyChanged = { isSavedTapsDeleting = it },
                 )
             }
 
@@ -850,6 +1039,7 @@ private fun FlashpaperMenu(
                                 context = context,
                                 setting = setting,
                                 hasRequestedBefore = hasRequestedPermission(setting),
+                                activity = container.currentForegroundActivity() ?: context.findHostActivity(),
                             )
                         },
                         haptics = container.haptics,
@@ -978,6 +1168,7 @@ private fun EditProfileOverlay(
         suggestedName = container.cloud.authRepository.suggestedProfileName(),
         onComplete = { onDismiss() },
         onDismiss = onDismiss,
+        saveScope = container.profileSaveScope,
     )
 }
 
@@ -1061,45 +1252,159 @@ private fun MenuAutoFlushPolicy.toCloudAutoFlushPolicy(): CloudAutoFlushPolicy =
 }
 
 @Composable
+internal fun LegacyInviteConfirmationDialog(
+    inviteUrl: String,
+    previewGroupName: suspend (String) -> String?,
+    onConfirm: suspend () -> Unit,
+    onDismiss: suspend () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var groupName by remember(inviteUrl) { mutableStateOf<String?>(null) }
+    var loadingPreview by remember(inviteUrl) { mutableStateOf(true) }
+    var busy by remember(inviteUrl) { mutableStateOf(false) }
+
+    LaunchedEffect(inviteUrl) {
+        loadingPreview = true
+        groupName = runCatching { previewGroupName(inviteUrl) }.getOrNull()
+        loadingPreview = false
+    }
+
+    val title = groupName?.takeIf { it.isNotBlank() }?.let { "Join “$it”?" } ?: "Join Group?"
+    AlertDialog(
+        onDismissRequest = {
+            if (!busy) {
+                busy = true
+                scope.launch {
+                    try {
+                        onDismiss()
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+        },
+        containerColor = FlashpaperColors.SurfaceDark,
+        titleContentColor = Color.White,
+        textContentColor = Color.White.copy(alpha = 0.85f),
+        title = { Text(title) },
+        text = {
+            Text(
+                if (loadingPreview) {
+                    "Checking group invitation…"
+                } else {
+                    "Only join if you trust the person who sent you this link. Members can see your name and profile photo."
+                },
+            )
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !busy,
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        try {
+                            onDismiss()
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+            ) {
+                Text("Cancel", color = Color.White)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy,
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        try {
+                            onConfirm()
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+            ) {
+                Text(
+                    text = if (busy) "Joining…" else "Join Group",
+                    color = FlashpaperColors.SelectionBlue,
+                )
+            }
+        },
+    )
+}
+
+@Composable
 internal fun PhoneLinkDialog(
     text: String,
     previewPhoneLink: (String) -> String?,
     joinPhoneLink: suspend (String) -> Unit,
     dismiss: () -> Unit,
+    onCloseWithoutClearing: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val title = remember(text, previewPhoneLink) { previewPhoneLink(text) }
     var busy by remember(text) { mutableStateOf(false) }
     var result by remember(text) { mutableStateOf<String?>(null) }
     val canJoin = title != null && result == null
+    val hasTransientError = title != null && result != null
+    fun attemptJoin() {
+        busy = true
+        result = null
+        scope.launch {
+            try {
+                joinPhoneLink(text)
+                dismiss()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                result = "Couldn’t join. Check your connection or ask for a fresh link."
+            } finally {
+                busy = false
+            }
+        }
+    }
     AlertDialog(
-        onDismissRequest = { if (!busy) dismiss() },
+        onDismissRequest = {
+            if (!busy) {
+                if (hasTransientError) onCloseWithoutClearing() else dismiss()
+            }
+        },
         title = { Text(if (canJoin) "Join “$title”?" else "Group Invitation") },
         text = {
-            Text(result ?: if (title == null) "This link is invalid or expired. Ask for a new invitation."
-                else "Only join if you trust the sender. Keep both phones online to finish connecting.")
+            Text(
+                result ?: if (title == null) {
+                    "This link is invalid or expired. Ask for a new invitation."
+                } else {
+                    "Only join if you trust the sender. Keep both phones online to finish connecting."
+                },
+            )
         },
         dismissButton = {
-            if (canJoin) TextButton(onClick = dismiss, enabled = !busy) { Text("Cancel") }
+            if (canJoin) {
+                TextButton(onClick = dismiss, enabled = !busy) { Text("Cancel") }
+            } else if (hasTransientError) {
+                TextButton(onClick = onCloseWithoutClearing, enabled = !busy) { Text("OK") }
+            }
         },
         confirmButton = {
             TextButton(enabled = !busy, onClick = {
-                if (!canJoin) dismiss() else {
-                    busy = true
-                    scope.launch {
-                        try {
-                            joinPhoneLink(text)
-                            dismiss()
-                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            result = "Couldn’t join. Check your connection or ask for a fresh link."
-                        } finally {
-                            busy = false
-                        }
-                    }
+                when {
+                    canJoin || hasTransientError -> attemptJoin()
+                    else -> dismiss()
                 }
-            }) { Text(if (busy) "Joining…" else if (canJoin) "Join Group" else "OK") }
+            }) {
+                Text(
+                    when {
+                        busy -> "Joining…"
+                        canJoin -> "Join Group"
+                        hasTransientError -> "Try Again"
+                        else -> "OK"
+                    },
+                )
+            }
         },
     )
 }

@@ -55,7 +55,7 @@ test('every short-lived peer routing collection is cleaned up by a Firestore TTL
 test('Firestore triggers run as the project-specific push identity that Terraform provisions', async () => {
   const triggers = await import('../dist/index.js');
   const names = ['onMessageCreated', 'onPublicMessageCreated', 'onVideoEnvelopeCreated',
-    'onVideoReceiptCreated', 'onNestedVideoReceiptCreated', 'onGroupDeleted'];
+    'onVideoReceiptCreated', 'onNestedVideoReceiptCreated', 'onGroupUpdated', 'onGroupDeleted'];
   const expected = peerPush.__endpoint.serviceAccountEmail.toCEL();
   for (const name of names) {
     const endpoint = triggers[name].__endpoint;

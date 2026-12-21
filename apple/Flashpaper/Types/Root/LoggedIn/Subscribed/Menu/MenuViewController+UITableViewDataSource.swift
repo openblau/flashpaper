@@ -31,14 +31,14 @@ extension MenuViewController: UITableViewDataSource {
             let cell = tableView.dequeueReusableCell(withIdentifier: ToggleTableViewCell.id, for: indexPath)
             (cell as? ToggleTableViewCell)?.configure(
                 menuItem: menuItem,
-                enabled: UserDefaults.standard.bool(forKey: Constant.settingAutoSave)
+                enabled: AccountPreferences.autoSave()
             )
             return cell
         case .visualizer:
             let cell = tableView.dequeueReusableCell(withIdentifier: ToggleTableViewCell.id, for: indexPath)
             (cell as? ToggleTableViewCell)?.configure(
                 menuItem: menuItem,
-                enabled: UserDefaults.standard.bool(forKey: Constant.showVisualizer)
+                enabled: AccountPreferences.showVisualizer()
             )
             return cell
         case .music:

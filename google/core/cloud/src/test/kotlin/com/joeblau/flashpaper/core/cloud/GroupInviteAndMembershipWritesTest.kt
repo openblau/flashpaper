@@ -50,6 +50,8 @@ class GroupInviteAndMembershipWritesTest {
             inviteToken = token,
             invalidateTokens = listOf("old_token_123456", token, "old_token_123456"),
             nowEpochMs = 5_000L,
+            groupExists = true,
+            inviteEpoch = 3L,
         )
         val invite = writes.filterIsInstance<GroupWrite.Set>().single { it.path == "invites/$token" }
         assertFalse("A new invitation is a full create, never a merge.", invite.merge)
@@ -61,18 +63,21 @@ class GroupInviteAndMembershipWritesTest {
         assertEquals("owner", invite.data["ownerUid"])
         assertEquals("group-1", invite.data["groupId"])
         assertEquals(false, invite.data["revoked"])
-        assertEquals(
-            listOf(GroupWrite.Delete("invites/old_token_123456")),
-            writes.filterIsInstance<GroupWrite.Delete>(),
-        )
+        assertEquals(3L, invite.data["inviteEpoch"])
+        assertTrue("Invites are permanently tombstoned via Update, never deleted.", writes.none { it is GroupWrite.Delete })
+        val revoked = writes.filterIsInstance<GroupWrite.Update>().single { it.path == "invites/old_token_123456" }
+        assertEquals(true, revoked.data["revoked"])
+        assertEquals(5_000L, revoked.data["updatedAtEpochMs"])
+        assertEquals(FieldValue.delete(), revoked.data["groupName"])
+        assertEquals(FieldValue.delete(), revoked.data["shareUrl"])
     }
 
     @Test
     fun metadataEditsNeverWriteInvitations() {
-        val writes = GroupFirestoreWrites.metadataEdit(group, groupPayload)
+        val writes = GroupFirestoreWrites.metadataEdit(group, groupPayload, groupExists = true)
         assertEquals(listOf("groups/group-1"), writes.map { it.path })
         assertTrue(writes.none { it.path.startsWith("invites/") })
-        assertEquals(true, (writes.single() as GroupWrite.Set).merge)
+        assertTrue(writes.single() is GroupWrite.Update)
     }
 
     @Test
@@ -126,8 +131,24 @@ class GroupInviteAndMembershipWritesTest {
 
     @Test
     fun deletingAnOwnedGroupWithJoinedMembersIsOneRulePassingBatch() {
-        val writes = GroupFirestoreWrites.ownedGroupDeletion("group-1", liveInviteToken = token)
-        assertEquals(listOf(GroupWrite.Delete("invites/$token"), GroupWrite.Delete("groups/group-1")), writes)
+        val writes = GroupFirestoreWrites.ownedGroupDeletion(
+            groupId = "group-1",
+            ownerUid = "owner",
+            liveInviteToken = token,
+            nowEpochMs = 9_000L,
+        )
+        assertEquals(
+            listOf(
+                GroupWrite.Update("invites/$token", GroupFirestoreWrites.inviteRevocationPayload(9_000L)),
+                GroupWrite.Set(
+                    path = "deletedGroups/group-1",
+                    data = mapOf("groupId" to "group-1", "ownerUid" to "owner"),
+                    merge = false,
+                ),
+                GroupWrite.Delete("groups/group-1"),
+            ),
+            writes,
+        )
         assertEquals(emptyList<String>(), deniedMemberDeletes(writes))
 
         // The client-side cascade this replaces deleted a joined member's row without a roster update.
@@ -138,10 +159,26 @@ class GroupInviteAndMembershipWritesTest {
         assertEquals(listOf("groups/group-1/members/alice"), deniedMemberDeletes(clientCascade))
 
         // A stale or foreign token is left to the server cleanup instead of failing the batch.
-        assertEquals(listOf(GroupWrite.Delete("groups/group-1")), GroupFirestoreWrites.ownedGroupDeletion("group-1", null))
         assertEquals(
-            listOf(GroupWrite.Delete("invites/$token")),
-            GroupFirestoreWrites.ownedGroupDeletion("group-1", token, groupExists = false),
+            listOf(
+                GroupWrite.Set(
+                    path = "deletedGroups/group-1",
+                    data = mapOf("groupId" to "group-1", "ownerUid" to "owner"),
+                    merge = false,
+                ),
+                GroupWrite.Delete("groups/group-1"),
+            ),
+            GroupFirestoreWrites.ownedGroupDeletion("group-1", ownerUid = "owner", liveInviteToken = null),
+        )
+        assertEquals(
+            listOf(GroupWrite.Update("invites/$token", GroupFirestoreWrites.inviteRevocationPayload(9_000L))),
+            GroupFirestoreWrites.ownedGroupDeletion(
+                groupId = "group-1",
+                ownerUid = "owner",
+                liveInviteToken = token,
+                groupExists = false,
+                nowEpochMs = 9_000L,
+            ),
         )
     }
 

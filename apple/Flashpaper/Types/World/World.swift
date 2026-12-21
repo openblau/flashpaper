@@ -108,9 +108,10 @@ struct World {
 
     let musicSyncSubject = CurrentValueSubject<Bool, Never>(false)
     let inboxURLsSubject = CurrentValueSubject<InboxRequestState, Never>(.idle)
+    let isFetchingRemoteInboxSubject = CurrentValueSubject<Bool, Never>(false)
     let outboxRecordsSubject = CurrentValueSubject<[CKRecord]?, Never>(nil)
 
-    let showTouchVisuzlierSubject = CurrentValueSubject<Bool, Never>(UserDefaults.standard.bool(forKey: Constant.showVisualizer))
+    let showTouchVisuzlierSubject = CurrentValueSubject<Bool, Never>(AccountPreferences.showVisualizer())
 
     let currentLocationAuthorizationSubject = CurrentValueSubject<CLAuthorizationStatus, Never>(.notDetermined)
 
@@ -160,6 +161,7 @@ struct World {
     let cloudKitFriendsSubject = CurrentValueSubject<[FriendContact]?, Never>(nil)
     /// True while another device holds this account's published identity and this one can't send.
     let identityConflictSubject = CurrentValueSubject<Bool, Never>(false)
+    let identityConflictPromptRequested = PassthroughSubject<Void, Never>()
     let cloudKitSelectedGroupSubject = CurrentValueSubject<CKRecord?, Never>(nil)
 }
 

@@ -16,10 +16,11 @@ class MessagesViewController: MSMessagesAppViewController {
     private var operation: Task<Void, Never>?
     private var requestID = UUID()
     private var selectedID: UUID?
-    private var staged: [UUID: FlashFiles] = [:]
+    var draftRegistry: FlashDraftRegistry = .shared
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        draftRegistry.sweep()
         view.backgroundColor = .black
         camera.frame = view.bounds
         camera.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -126,8 +127,9 @@ class MessagesViewController: MSMessagesAppViewController {
         operation = Task { [weak self] in
             guard let self, self.requestID == id, !Task.isCancelled else { return }
             let messageID = UUID()
+            let registry = self.draftRegistry
             do {
-                let prepared = try await media.applying(watermark)
+                let prepared = try await media.applying(watermark, draftRoot: registry.root)
                 guard self.requestID == id, !Task.isCancelled else { return }
                 guard let conversation = self.activeConversation, FlashThread(conversation) == thread else {
                     self.newFlash()
@@ -135,8 +137,13 @@ class MessagesViewController: MSMessagesAppViewController {
                     return
                 }
                 try await conversation.insert(FlashMessage.make(prepared, id: messageID))
+                // Commit ownership immediately upon insert succeeding — even if a concurrent
+                // clearDraft() mutated requestID while awaiting insert — so FlashFiles.deinit
+                // never deletes an already-inserted draft (F109).
+                if case let .video(files) = prepared {
+                    files.commit(for: messageID, registry: registry)
+                }
                 guard self.requestID == id else { return }
-                if case let .video(files) = prepared { self.staged[messageID] = files }
                 self.clearDraft()
                 Haptics.play(.success)
                 self.dismiss()
@@ -162,12 +169,17 @@ class MessagesViewController: MSMessagesAppViewController {
 
     override func didStartSending(_ message: MSMessage, conversation: MSConversation) {
         super.didStartSending(message, conversation: conversation)
-        // Sending can outlive this callback. Keep the local movie readable while Messages uploads it.
+        // Keep the local movie readable for a bounded upload grace window while Messages uploads it (F109).
+        if let id = FlashMessage.identifier(message) {
+            draftRegistry.markSending(messageID: id)
+        }
     }
 
     override func didCancelSending(_ message: MSMessage, conversation: MSConversation) {
         super.didCancelSending(message, conversation: conversation)
-        if let id = FlashMessage.identifier(message) { staged.removeValue(forKey: id) }
+        if let id = FlashMessage.identifier(message) {
+            draftRegistry.cancel(messageID: id)
+        }
     }
 
     override func didSelect(_ message: MSMessage, conversation: MSConversation) {

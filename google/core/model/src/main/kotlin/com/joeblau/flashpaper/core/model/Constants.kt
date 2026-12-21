@@ -31,9 +31,12 @@ object Constants {
     const val GROUP_GRID_ROWS = 2
     const val GROUP_PAGE_CAPACITY = GROUP_GRID_COLUMNS * GROUP_GRID_ROWS
 
-    // Profile avatar compression limits
+    // Profile avatar & group icon compression limits
     const val AVATAR_MAX_DIMENSION_PX = 256
     const val AVATAR_MAX_BYTES = 32 * 1024
+    const val AVATAR_EXIF_SAFE_MAX_BYTES = 32_000
+    const val GROUP_ICON_MAX_DIMENSION_PX = 512
+    const val GROUP_ICON_MAX_BYTES = 512 * 1024
 
     // Crypto & protocol versions
     const val VIDEO_ENVELOPE_VERSION = 1

@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
+import com.joeblau.flashpaper.core.model.AvatarUrlSecurity
 import com.joeblau.flashpaper.core.model.senderDisplayName
 import com.joeblau.flashpaper.core.model.CaptureMediaType
 import com.joeblau.flashpaper.core.model.FlashUser
@@ -19,20 +20,30 @@ import com.joeblau.flashpaper.core.model.SavedTap
 import com.joeblau.flashpaper.core.model.SavedTapRepository
 import com.joeblau.flashpaper.core.model.UserRepository
 import com.joeblau.flashpaper.core.model.WeatherRepository
+import com.joeblau.flashpaper.core.model.profileAvatarCacheKey
 import com.joeblau.flashpaper.core.music.PlaybackSong
 import com.joeblau.flashpaper.core.sensors.LocationFix
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Dual playback mode matching Apple's `PlaybackViewController.Source`:
@@ -74,6 +85,7 @@ data class PlaybackCardItem(
     val mediaType: CaptureMediaType,
     val metadata: PlaybackMetadata,
     val senderAvatarUrl: String? = null,
+    val senderAvatarCacheKey: String? = null,
 ) {
     /** Exact Apple `"Author · Group"` header composition, omitting empty and `"-"` values. */
     val headerTitle: String
@@ -251,6 +263,7 @@ class PlaybackViewModel(
     private val metadataReader: (File, CaptureMediaType) -> PlaybackMetadata? = DEFAULT_METADATA_READER,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val groups: StateFlow<List<FlashGroup>>? = null,
+    private val persistenceScope: CoroutineScope? = null,
 ) : ViewModel() {
 
     private val sessionQueue = PlaybackSessionQueue()
@@ -267,17 +280,21 @@ class PlaybackViewModel(
 
     private var weatherLookupJob: Job? = null
     private var favoriteCheckJob: Job? = null
+    private val favoriteMutationMutex = Mutex()
+    private val favoriteRevision = AtomicLong(0L)
     private var previewHydrationJob: Job? = null
     private var galleryHydrationJob: Job? = null
-    private val exportingCardIds = mutableSetOf<String>()
-    private val exportedCardIds = mutableSetOf<String>()
+    private val exportingCardIds = ConcurrentHashMap.newKeySet<String>()
+    private val exportedCardIds = ConcurrentHashMap.newKeySet<String>()
+    private val activeRetentionGates = ConcurrentHashMap<String, CopyOnWriteArrayList<CompletableDeferred<Unit>>>()
     private val galleryTapsById = mutableMapOf<String, SavedTap>()
 
     private val _uiState = MutableStateFlow(
         PlaybackUiState(
             source = source,
             isMapVisible = source == PlaybackSource.INBOX,
-            isLoading = source == PlaybackSource.GALLERY && initialGalleryTaps.isNotEmpty(),
+            isLoading = (source == PlaybackSource.INBOX && messageRepository != null) ||
+                (source == PlaybackSource.GALLERY && initialGalleryTaps.isNotEmpty()),
         ),
     )
     val uiState: StateFlow<PlaybackUiState> = _uiState.asStateFlow()
@@ -308,7 +325,8 @@ class PlaybackViewModel(
         val member = roster.firstOrNull { it.id == metadata.groupId }?.members
             ?.firstOrNull { it.uid == metadata.senderUid && (it.isAccepted || it.isOwner) } ?: return this
         val name = member.displayName.senderDisplayName() ?: return this
-        return copy(metadata = metadata.copy(senderName = name), senderAvatarUrl = senderAvatarUrl ?: member.avatarUrl)
+        val sanitizedAvatar = AvatarUrlSecurity.sanitizeRemoteAvatarUrl(member.avatarUrl)
+        return copy(metadata = metadata.copy(senderName = name), senderAvatarUrl = senderAvatarUrl ?: sanitizedAvatar)
     }
 
     private fun observeInbox() {
@@ -343,8 +361,29 @@ class PlaybackViewModel(
                 val activeChanged = nextActive?.id != prevActiveId
                 val previewChanged = nextPreview?.id != prevPreviewId
 
-                if (activeChanged || previewChanged) {
+                if (activeChanged) {
                     val activeCard = nextActive?.let { resolveInboxCard(it) }
+                    if (sessionQueue.isReturningToCamera || sessionQueue.activeTap?.id != nextActive?.id) {
+                        return@collect
+                    }
+                    _uiState.update { state ->
+                        state.copy(
+                            activeCard = activeCard,
+                            previewCard = if (previewChanged) null else state.previewCard,
+                            isHearted = false,
+                            exportStatus = exportStatusFor(nextActive?.id),
+                            isVideoPaused = false,
+                            isLoading = false,
+                            activeWeather = null,
+                            mapControls = state.mapControls.resetForNextCard(),
+                        )
+                    }
+                    onActiveCardChanged(activeCard)
+                } else if (_uiState.value.isLoading) {
+                    _uiState.update { it.copy(isLoading = false) }
+                }
+
+                if (previewChanged || (activeChanged && nextPreview != null)) {
                     val previewCard = nextPreview?.let { resolveInboxCard(it) }
                     if (sessionQueue.isReturningToCamera ||
                         sessionQueue.activeTap?.id != nextActive?.id ||
@@ -353,18 +392,11 @@ class PlaybackViewModel(
                         return@collect
                     }
                     _uiState.update { state ->
-                        state.copy(
-                            activeCard = activeCard,
-                            previewCard = previewCard,
-                            exportStatus = if (activeChanged) exportStatusFor(nextActive?.id) else state.exportStatus,
-                            isVideoPaused = if (activeChanged) false else state.isVideoPaused,
-                            isLoading = false,
-                            activeWeather = if (activeChanged) null else state.activeWeather,
-                            mapControls = if (activeChanged) state.mapControls.resetForNextCard() else state.mapControls,
-                        )
-                    }
-                    if (activeChanged) {
-                        onActiveCardChanged(activeCard)
+                        if (state.activeCard?.id == nextActive?.id && !state.isReturningToCamera) {
+                            state.copy(previewCard = previewCard)
+                        } else {
+                            state
+                        }
                     }
                 }
             }
@@ -416,7 +448,8 @@ class PlaybackViewModel(
      */
     fun onCardSwipedAway() {
         if (source != PlaybackSource.INBOX || sessionQueue.isReturningToCamera) return
-        val dismissed = sessionQueue.activeTap ?: return
+        val displayedId = _uiState.value.activeCard?.id ?: return
+        val dismissed = sessionQueue.activeTap?.takeIf { it.id == displayedId } ?: return
         consumeTapOnce(dismissed.id)
         previewHydrationJob?.cancel()
         previewHydrationJob = null
@@ -425,11 +458,15 @@ class PlaybackViewModel(
         previewHydrationJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var nextTap = sessionQueue.promotePreviewToActive(fileExistsChecker)
             if (nextTap == null) {
+                favoriteCheckJob?.cancel()
+                favoriteCheckJob = null
+                favoriteRevision.incrementAndGet()
                 _uiState.update {
                     it.copy(
                         activeCard = null,
                         previewCard = null,
                         activeWeather = null,
+                        isHearted = false,
                         isLoading = true,
                     )
                 }
@@ -440,11 +477,15 @@ class PlaybackViewModel(
             if (currentTap == null) {
                 weatherLookupJob?.cancel()
                 weatherLookupJob = null
+                favoriteCheckJob?.cancel()
+                favoriteCheckJob = null
+                favoriteRevision.incrementAndGet()
                 _uiState.update {
                     it.copy(
                         activeCard = null,
                         previewCard = null,
                         activeWeather = null,
+                        isHearted = false,
                         isLoading = false,
                         shouldExitSession = true,
                     )
@@ -454,7 +495,23 @@ class PlaybackViewModel(
 
             val cachedActive = getCachedCard(currentTap.id)
                 ?: renderedPreview?.takeIf { it.id == currentTap.id }
-            val activeCard = cachedActive ?: resolveInboxCard(currentTap)
+            val activeCard = if (cachedActive != null) {
+                cachedActive
+            } else {
+                favoriteCheckJob?.cancel()
+                favoriteCheckJob = null
+                favoriteRevision.incrementAndGet()
+                _uiState.update {
+                    it.copy(
+                        activeCard = null,
+                        previewCard = null,
+                        activeWeather = null,
+                        isHearted = false,
+                        isLoading = true,
+                    )
+                }
+                resolveInboxCard(currentTap)
+            }
             if (sessionQueue.isReturningToCamera || sessionQueue.activeTap?.id != currentTap.id) {
                 return@launch
             }
@@ -463,6 +520,7 @@ class PlaybackViewModel(
                     activeCard = activeCard,
                     previewCard = null,
                     activeWeather = null,
+                    isHearted = false,
                     exportStatus = exportStatusFor(currentTap.id),
                     isVideoPaused = false,
                     isLoading = false,
@@ -550,9 +608,9 @@ class PlaybackViewModel(
         previewHydrationJob?.cancel()
         previewHydrationJob = null
 
-        val activeId = sessionQueue.activeTap?.id
-        if (activeId != null) {
-            consumeTapOnce(activeId)
+        val displayedId = _uiState.value.activeCard?.id
+        if (displayedId != null && sessionQueue.activeTap?.id == displayedId) {
+            consumeTapOnce(displayedId)
         }
 
         _uiState.update {
@@ -639,11 +697,24 @@ class PlaybackViewModel(
 
     private fun setFavorite(favorite: Boolean, card: PlaybackCardItem) {
         val repo = savedTapRepository ?: return
+        favoriteCheckJob?.cancel()
+        favoriteCheckJob = null
+        val mutationRevision = favoriteRevision.incrementAndGet()
         val sourceFile = File(card.filePath)
+        val retainInboxFile = favorite && source == PlaybackSource.INBOX
+        val releaseRetention = if (retainInboxFile) acquireInboxTapRetention(card.id) else null
+        val targetScope = if (retainInboxFile) (persistenceScope ?: viewModelScope) else viewModelScope
 
-        viewModelScope.launch {
-            val result = withContext(ioDispatcher) {
-                if (favorite) repo.save(sourceFile) else repo.remove(sourceFile)
+        targetScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val result = try {
+                favoriteMutationMutex.withLock {
+                    val context = if (retainInboxFile) NonCancellable + ioDispatcher else ioDispatcher
+                    withContext(context) {
+                        if (favorite) repo.save(sourceFile) else repo.remove(sourceFile)
+                    }
+                }
+            } finally {
+                releaseRetention?.invoke()
             }
             if (result.isSuccess) {
                 haptics?.play(if (favorite) HapticCue.HEART_SAVED else HapticCue.SELECTION)
@@ -689,7 +760,11 @@ class PlaybackViewModel(
                     }
                 } else {
                     _uiState.update { cur ->
-                        if (cur.activeCard?.id == card.id) cur.copy(isHearted = favorite) else cur
+                        if (cur.activeCard?.id == card.id && favoriteRevision.get() == mutationRevision) {
+                            cur.copy(isHearted = favorite)
+                        } else {
+                            cur
+                        }
                     }
                 }
             } else {
@@ -723,8 +798,21 @@ class PlaybackViewModel(
         _uiState.update { it.copy(exportStatus = ExportStatus.EXPORTING) }
 
         val targetCardId = card.id
-        viewModelScope.launch {
-            val outcome = exporter.export(File(card.filePath), card.mediaType)
+        val retainInboxFile = source == PlaybackSource.INBOX
+        val releaseRetention = if (retainInboxFile) acquireInboxTapRetention(targetCardId) else null
+        val targetScope = if (retainInboxFile) (persistenceScope ?: viewModelScope) else viewModelScope
+        targetScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val outcome = try {
+                val context = if (retainInboxFile) NonCancellable + ioDispatcher else ioDispatcher
+                withContext(context) {
+                    exporter.export(File(card.filePath), card.mediaType)
+                }
+            } catch (cancelled: CancellationException) {
+                exportingCardIds.remove(targetCardId)
+                throw cancelled
+            } finally {
+                releaseRetention?.invoke()
+            }
             exportingCardIds.remove(targetCardId)
             when (outcome) {
                 is ExportResult.Success -> {
@@ -828,6 +916,7 @@ class PlaybackViewModel(
         weatherLookupJob = null
         favoriteCheckJob?.cancel()
         favoriteCheckJob = null
+        val checkRevision = favoriteRevision.incrementAndGet()
 
         if (card == null) {
             _uiState.update { it.copy(activeWeather = null, isHearted = false) }
@@ -842,7 +931,11 @@ class PlaybackViewModel(
                     runCatching { savedRepo.contains(File(card.filePath)) }.getOrDefault(false)
                 }
                 _uiState.update { cur ->
-                    if (cur.activeCard?.id == card.id) cur.copy(isHearted = contains) else cur
+                    if (cur.activeCard?.id == card.id && favoriteRevision.get() == checkRevision) {
+                        cur.copy(isHearted = contains)
+                    } else {
+                        cur
+                    }
                 }
             }
         }
@@ -867,13 +960,54 @@ class PlaybackViewModel(
         }
     }
 
+    private fun acquireInboxTapRetention(tapId: String): () -> Unit {
+        val repoRelease = messageRepository?.retainLocalTapFile(tapId) ?: {}
+        val gate = CompletableDeferred<Unit>()
+        val list = activeRetentionGates.computeIfAbsent(tapId) { CopyOnWriteArrayList() }
+        list.add(gate)
+        val released = AtomicBoolean(false)
+        return {
+            if (released.compareAndSet(false, true)) {
+                try {
+                    repoRelease()
+                } finally {
+                    gate.complete(Unit)
+                    list.remove(gate)
+                    activeRetentionGates.compute(tapId) { _, existing ->
+                        if (existing == null || existing.isEmpty()) null else existing
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun awaitLocalRetentionGates(tapId: String) {
+        while (true) {
+            val snapshot = activeRetentionGates[tapId]?.toList().orEmpty()
+            if (snapshot.isEmpty()) return
+            snapshot.forEach { it.await() }
+        }
+    }
+
     private fun consumeTapOnce(tapId: String) {
         if (source != PlaybackSource.INBOX) return
         if (!consumedTapIds.add(tapId)) return
         evictCachedCard(tapId)
         val repo = messageRepository ?: return
-        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            runCatching { repo.consumeLocalTap(tapId) }
+        val targetScope = persistenceScope ?: viewModelScope
+        targetScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                withContext(NonCancellable) {
+                    if (!repo.supportsFileRetention) {
+                        awaitLocalRetentionGates(tapId)
+                    }
+                    repo.consumeLocalTap(tapId)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // Best-effort consumption; next inbox reconciliation cleans up any residual file.
+            }
         }
     }
 
@@ -922,7 +1056,7 @@ class PlaybackViewModel(
             capturedAtEpochMs = savedTap.savedAtEpochMs.takeIf { it > 0L }
                 ?: System.currentTimeMillis(),
         )
-        val avatarUrl = resolveAvatarUrl(
+        val (avatarUrl, avatarCacheKey) = resolveAvatar(
             senderUid = null,
             senderName = savedTap.senderName.senderDisplayName(),
             friends = userRepository?.friends?.value.orEmpty(),
@@ -935,6 +1069,7 @@ class PlaybackViewModel(
             mediaType = savedTap.mediaType,
             metadata = base,
             senderAvatarUrl = avatarUrl,
+            senderAvatarCacheKey = avatarCacheKey,
         )
     }
 
@@ -974,7 +1109,7 @@ class PlaybackViewModel(
                 fallbackGroupId = tap.groupId,
                 fallbackCapturedAtEpochMs = tap.receivedAtEpochMs,
             ).withSenderName(friends, currentUser)
-            val avatarUrl = resolveAvatarUrl(
+            val (avatarUrl, avatarCacheKey) = resolveAvatar(
                 senderUid = merged.senderUid ?: tap.senderUid,
                 senderName = merged.senderName,
                 friends = friends,
@@ -987,6 +1122,7 @@ class PlaybackViewModel(
                 mediaType = tap.mediaType,
                 metadata = merged,
                 senderAvatarUrl = avatarUrl,
+                senderAvatarCacheKey = avatarCacheKey,
             )
         }
 
@@ -1011,7 +1147,7 @@ class PlaybackViewModel(
                 fallbackGroupId = null,
                 fallbackCapturedAtEpochMs = base.capturedAtEpochMs,
             ).withSenderName(friends, currentUser)
-            val avatarUrl = resolveAvatarUrl(
+            val (avatarUrl, avatarCacheKey) = resolveAvatar(
                 senderUid = merged.senderUid,
                 senderName = merged.senderName,
                 friends = friends,
@@ -1024,6 +1160,7 @@ class PlaybackViewModel(
                 mediaType = savedTap.mediaType,
                 metadata = merged,
                 senderAvatarUrl = avatarUrl,
+                senderAvatarCacheKey = avatarCacheKey,
             )
         }
 
@@ -1087,13 +1224,13 @@ class PlaybackViewModel(
             }
         }
 
-        private fun resolveAvatarUrl(
+        private fun resolveAvatar(
             senderUid: String?,
             senderName: String?,
             friends: List<FlashUser>,
             currentUser: FlashUser?,
             localAvatarExists: (String) -> Boolean = { path -> File(path).isFile },
-        ): String? {
+        ): Pair<String?, String?> {
             val allUsers = (if (currentUser != null) friends + currentUser else friends).distinctBy { it.uid }
             val byUid = senderUid?.let { uid -> allUsers.firstOrNull { it.uid == uid } }
             val normalizedName = senderName.senderDisplayName()
@@ -1105,7 +1242,9 @@ class PlaybackViewModel(
             val localPath = matched?.localAvatarPath?.takeIf { path ->
                 path.isNotBlank() && runCatching { localAvatarExists(path) }.getOrDefault(false)
             }
-            return localPath ?: matched?.avatarUrl?.takeIf { it.isNotBlank() }
+            val url = localPath ?: AvatarUrlSecurity.sanitizeRemoteAvatarUrl(matched?.avatarUrl)
+            val cacheKey = if (url != null && matched != null) profileAvatarCacheKey(matched) else null
+            return url to cacheKey
         }
 
         /**
@@ -1123,6 +1262,7 @@ class PlaybackViewModel(
             initialGalleryTaps: List<SavedTap> = emptyList(),
             initialGalleryIndex: Int = 0,
             groups: StateFlow<List<FlashGroup>>? = null,
+            persistenceScope: CoroutineScope? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1141,6 +1281,7 @@ class PlaybackViewModel(
                     initialGalleryTaps = initialGalleryTaps,
                     initialGalleryIndex = initialGalleryIndex,
                     groups = groups,
+                    persistenceScope = persistenceScope,
                 ) as T
             }
         }

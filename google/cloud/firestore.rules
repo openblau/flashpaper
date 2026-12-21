@@ -41,6 +41,10 @@ service cloud.firestore {
       return /databases/$(database)/documents/groups/$(groupId)/members/$(uid)/inviteProof/current;
     }
 
+    function deletedGroupPath(groupId) {
+      return /databases/$(database)/documents/deletedGroups/$(groupId);
+    }
+
     function invitePath(token) {
       return /databases/$(database)/documents/invites/$(token);
     }
@@ -49,8 +53,12 @@ service cloud.firestore {
       return /databases/$(database)/documents/groups/$(groupId)/videoEnvelopes/$(envelopeId);
     }
 
+    function validGroupId(groupId) {
+      return groupId.matches('^[A-Za-z0-9_-]{1,128}$') && groupId != 'public';
+    }
+
     function hasActiveGroup(groupId) {
-      return exists(groupPath(groupId));
+      return validGroupId(groupId) && exists(groupPath(groupId));
     }
 
     function isGroupOwner(groupId) {
@@ -61,9 +69,13 @@ service cloud.firestore {
 
     function isGroupOwnerNowOrAfter(groupId) {
       return isSignedIn()
+        && validGroupId(groupId)
         && (
           (hasActiveGroup(groupId) && groupDoc(groupId).data.ownerUid == request.auth.uid)
-          || (existsAfter(groupPath(groupId)) && getAfter(groupPath(groupId)).data.ownerUid == request.auth.uid)
+          || (
+            existsAfter(groupPath(groupId))
+            && getAfter(groupPath(groupId)).data.ownerUid == request.auth.uid
+          )
         );
     }
 
@@ -94,21 +106,28 @@ service cloud.firestore {
       return isGroupOwner(groupId) || isAcceptedMember(groupId);
     }
 
+    function validGroupPermissions(data) {
+      return data.isReadOnly is bool
+        && data.publicPermission in ['readOnly', 'readWrite']
+        && data.isReadOnly == (data.publicPermission == 'readOnly');
+    }
+
     function canWriteGroup(groupId) {
       return isGroupOwner(groupId)
         || (
           isAcceptedMember(groupId)
-          && (
-            get(memberPath(groupId, request.auth.uid)).data.permission == 'readWrite'
-            || groupDoc(groupId).data.publicPermission == 'readWrite'
-            || groupDoc(groupId).data.isReadOnly == false
-          )
+          && groupDoc(groupId).data.get('isReadOnly', false) == false
+          && groupDoc(groupId).data.get('publicPermission', 'readOnly') == 'readWrite'
+          && get(memberPath(groupId, request.auth.uid)).data.get('permission', 'readOnly') == 'readWrite'
         );
     }
 
     function isInviteActiveForGroup(inviteData, groupId) {
-      return inviteData.groupId == groupId
+      return hasActiveGroup(groupId)
+        && inviteData.groupId == groupId
         && (!('revoked' in inviteData) || inviteData.revoked != true)
+        && groupDoc(groupId).data.get('hasActiveInvite', true) == true
+        && inviteData.get('inviteEpoch', 0) == groupDoc(groupId).data.get('inviteEpoch', 0)
         && (
           (
             'createdAt' in inviteData
@@ -161,8 +180,11 @@ service cloud.firestore {
     }
 
     function matchesCreator(data, uid) {
-      return ('creatorUid' in data && data.creatorUid == uid)
-        || ('creator' in data && data.creator == uid);
+      return (
+        ('creatorUid' in data || 'creator' in data)
+        && (!('creatorUid' in data) || data.creatorUid == uid)
+        && (!('creator' in data) || data.creator == uid)
+      );
     }
 
     function messageRecipientUid(data) {
@@ -172,11 +194,18 @@ service cloud.firestore {
     }
 
     function isMessageRecipient(data) {
-      return isSignedIn() && messageRecipientUid(data) == request.auth.uid;
+      return isSignedIn()
+        && (
+          ('recipientUid' in data && data.recipientUid == request.auth.uid)
+          || ('recipientRecordName' in data && data.recipientRecordName == request.auth.uid)
+        );
     }
 
-    function hasNonEmptyRecipient(data) {
-      return messageRecipientUid(data).size() > 0;
+    function hasConsistentNonEmptyRecipient(data) {
+      return messageRecipientUid(data).size() > 0
+        && (!('recipientUid' in data) || (data.recipientUid is string && data.recipientUid.size() > 0))
+        && (!('recipientRecordName' in data) || (data.recipientRecordName is string && data.recipientRecordName.size() > 0))
+        && (!('recipientUid' in data) || !('recipientRecordName' in data) || data.recipientUid == data.recipientRecordName);
     }
 
     function hasSenderSigningKey(data) {
@@ -184,9 +213,35 @@ service cloud.firestore {
         || ('senderSigningKeyBase64' in data && data.senderSigningKeyBase64 is string);
     }
 
-    function hasCiphertextPath(data) {
-      return ('ciphertextPath' in data && data.ciphertextPath is string && data.ciphertextPath.size() > 0)
-        || ('ciphertextStoragePath' in data && data.ciphertextStoragePath is string && data.ciphertextStoragePath.size() > 0);
+    function validDriveCiphertextPath(path) {
+      return path is string && path.matches('^drive:[A-Za-z0-9_-]{1,200}$');
+    }
+
+    function validScopedGroupMessagePath(path, groupId, messageId) {
+      return validDriveCiphertextPath(path)
+        || (
+          path is string
+          && path.matches('^groups/' + groupId + '/messages/' + messageId + '/[^/]+$')
+          && !path.matches('.*\\.\\..*')
+        );
+    }
+
+    function hasScopedGroupMessageCiphertextPath(data, groupId, messageId) {
+      return (
+        ('ciphertextPath' in data || 'ciphertextStoragePath' in data)
+        && (!('ciphertextPath' in data) || validScopedGroupMessagePath(data.ciphertextPath, groupId, messageId))
+        && (!('ciphertextStoragePath' in data) || validScopedGroupMessagePath(data.ciphertextStoragePath, groupId, messageId))
+        && (!('ciphertextPath' in data) || !('ciphertextStoragePath' in data) || data.ciphertextPath == data.ciphertextStoragePath)
+      );
+    }
+
+    function hasScopedPublicMessageCiphertextPath(data, messageId) {
+      return (
+        ('ciphertextPath' in data || 'ciphertextStoragePath' in data)
+        && (!('ciphertextPath' in data) || validDriveCiphertextPath(data.ciphertextPath))
+        && (!('ciphertextStoragePath' in data) || validDriveCiphertextPath(data.ciphertextStoragePath))
+        && (!('ciphertextPath' in data) || !('ciphertextStoragePath' in data) || data.ciphertextPath == data.ciphertextStoragePath)
+      );
     }
 
     function receiptEnvelopeId(data) {
@@ -197,23 +252,22 @@ service cloud.firestore {
             : (('videoReference' in data && data.videoReference is string) ? data.videoReference : ''));
     }
 
+    function validVideoCiphertextPathValue(path, groupId, envelopeId) {
+      return path is string
+        && !path.matches('.*\\.\\..*')
+        && (
+          validDriveCiphertextPath(path)
+          || path == 'groups/' + groupId + '/videoEnvelopes/' + envelopeId + '.bin'
+          || path.matches('^groups/' + groupId + '/video-envelopes/' + envelopeId + '/[^/]+$')
+        );
+    }
+
     function hasVideoCiphertextPath(data, groupId, envelopeId) {
       return (
-        'ciphertextStoragePath' in data
-        && data.ciphertextStoragePath is string
-        && (
-          data.ciphertextStoragePath.matches('^drive:.+')
-          || data.ciphertextStoragePath == 'groups/' + groupId + '/videoEnvelopes/' + envelopeId + '.bin'
-          || data.ciphertextStoragePath.matches('^groups/' + groupId + '/video-envelopes/' + envelopeId + '/.+$')
-        )
-      ) || (
-        'ciphertextPath' in data
-        && data.ciphertextPath is string
-        && (
-          data.ciphertextPath.matches('^drive:.+')
-          || data.ciphertextPath == 'groups/' + groupId + '/videoEnvelopes/' + envelopeId + '.bin'
-          || data.ciphertextPath.matches('^groups/' + groupId + '/video-envelopes/' + envelopeId + '/.+$')
-        )
+        ('ciphertextStoragePath' in data || 'ciphertextPath' in data)
+        && (!('ciphertextStoragePath' in data) || validVideoCiphertextPathValue(data.ciphertextStoragePath, groupId, envelopeId))
+        && (!('ciphertextPath' in data) || validVideoCiphertextPathValue(data.ciphertextPath, groupId, envelopeId))
+        && (!('ciphertextStoragePath' in data) || !('ciphertextPath' in data) || data.ciphertextStoragePath == data.ciphertextPath)
       );
     }
 
@@ -229,15 +283,25 @@ service cloud.firestore {
       return values is list && values.size() == values.toSet().size();
     }
 
+    function validRosterEntry(entry, uid, owner) {
+      return entry is map
+        && entry.keys().hasOnly(['uid', 'displayName', 'avatarUrl', 'isOwner', 'isAccepted'])
+        && entry.uid == uid
+        && entry.isOwner == owner
+        && entry.isAccepted == true
+        && entry.displayName is string
+        && entry.displayName.size() > 0
+        && entry.displayName.size() <= 120
+        && (!('avatarUrl' in entry) || entry.avatarUrl == null || (entry.avatarUrl is string && entry.avatarUrl.size() > 0));
+    }
+
     function hasInitialRoster(data) {
       return data.memberUids is list
         && data.memberUids.size() == 1
         && data.memberUids[0] == data.ownerUid
         && data.members is list
         && data.members.size() == 1
-        && data.members[0].uid == data.ownerUid
-        && data.members[0].isOwner == true
-        && data.members[0].isAccepted == true
+        && validRosterEntry(data.members[0], data.ownerUid, true)
         && data.userCount == 1;
     }
 
@@ -252,9 +316,7 @@ service cloud.firestore {
     function addedOneRosterEntry(before, after, uid) {
       return before.removeAll(after).size() == 0
         && after.removeAll(before).size() == 1
-        && after.removeAll(before)[0].uid == uid
-        && after.removeAll(before)[0].isOwner == false
-        && after.removeAll(before)[0].isAccepted == true;
+        && validRosterEntry(after.removeAll(before)[0], uid, false);
     }
 
     function removedOneRosterEntry(before, after, uid) {
@@ -318,7 +380,8 @@ service cloud.firestore {
       allow create, update: if isSignedIn()
         && isOwnedPublicKeyDoc(docId, request.auth.uid)
         && matchesCreator(request.resource.data, request.auth.uid)
-        && (!('ownerUid' in request.resource.data) || request.resource.data.ownerUid == request.auth.uid)
+        && request.resource.data.creator == request.auth.uid
+        && request.resource.data.ownerUid == request.auth.uid
         && (
           ('encryptionKey' in request.resource.data && request.resource.data.encryptionKey is string && request.resource.data.encryptionKey.size() > 0)
           || ('encryptionKeyBase64' in request.resource.data && request.resource.data.encryptionKeyBase64 is string && request.resource.data.encryptionKeyBase64.size() > 0)
@@ -329,6 +392,11 @@ service cloud.firestore {
           || ('signingKeyBase64' in request.resource.data && request.resource.data.signingKeyBase64 is string && request.resource.data.signingKeyBase64.size() > 0)
           || ('signing' in request.resource.data && request.resource.data.signing is bytes && request.resource.data.signing.size() > 0)
         )
+        && (!('encryption' in request.resource.data) || (request.resource.data.encryption is bytes && request.resource.data.encryption.size() > 0))
+        && (!('signing' in request.resource.data) || (request.resource.data.signing is bytes && request.resource.data.signing.size() > 0))
+        && (!('previousSigning' in request.resource.data) || request.resource.data.previousSigning == null || request.resource.data.previousSigning is bytes)
+        && (!('cryptoVersion' in request.resource.data) || request.resource.data.cryptoVersion is int)
+        && (!('updatedAtEpochMs' in request.resource.data) || request.resource.data.updatedAtEpochMs is int)
         && request.resource.data.videoEnvelopeVersion is int
         && request.resource.data.videoEnvelopeVersion >= 1;
       allow delete: if isSignedIn()
@@ -340,27 +408,47 @@ service cloud.firestore {
       allow create, update: if false;
     }
 
+    // Permanent tombstones for deleted group IDs so a deleted ID can never be recreated or
+    // collide with retrying asynchronous onGroupDeleted cleanup.
+    match /deletedGroups/{groupId} {
+      allow read: if false;
+      allow create: if isGroupOwner(groupId)
+        && validGroupId(groupId)
+        && !existsAfter(groupPath(groupId))
+        && request.resource.data.groupId == groupId
+        && request.resource.data.ownerUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
     // -------------------------------------------------------------------------
     // Groups & Shared Zone Collections (mirrors CloudKit SharedZone)
     // -------------------------------------------------------------------------
     match /groups/{groupId} {
       allow read: if isSignedIn()
+        && resource != null
         && (resource.data.ownerUid == request.auth.uid || isAcceptedMember(groupId));
 
       allow create: if isSignedIn()
-        && groupId.matches('^[A-Za-z0-9_-]{1,128}$')
+        && validGroupId(groupId)
+        && !exists(deletedGroupPath(groupId))
+        && request.resource.data.id == groupId
         && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.creator == request.auth.uid
+        && request.resource.data.createdAtEpochMs is int
         && validGroupName(request.resource.data)
+        && validGroupPermissions(request.resource.data)
         && hasInitialRoster(request.resource.data)
         && boundDeliveryEmail(request.resource.data, 'ownerDriveEmail', null)
-        && (!('hasActiveInvite' in request.resource.data) || request.resource.data.hasActiveInvite is bool);
+        && (!('hasActiveInvite' in request.resource.data) || request.resource.data.hasActiveInvite is bool)
+        && (!('inviteEpoch' in request.resource.data) || (request.resource.data.inviteEpoch is int && request.resource.data.inviteEpoch >= 0));
 
       allow update: if isSignedIn() && (
-        // Metadata edits cannot rewrite the roster or invitation lifecycle fields.
+        // Metadata edits cannot rewrite the roster or invitation epoch fields.
         (
           isGroupOwner(groupId)
           && request.resource.data.ownerUid == resource.data.ownerUid
           && validGroupName(request.resource.data)
+          && validGroupPermissions(request.resource.data)
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'name', 'avatar', 'iconSpecJson', 'isReadOnly', 'publicPermission',
             'ownerDriveEmail', 'updatedAtEpochMs', 'hasActiveInvite'
@@ -368,7 +456,8 @@ service cloud.firestore {
           && boundDeliveryEmail(request.resource.data, 'ownerDriveEmail', resource.data.get('ownerDriveEmail', null))
           && (!('hasActiveInvite' in request.resource.data) || request.resource.data.hasActiveInvite is bool)
         )
-        // The owner removes exactly one non-owner, its private proof, and its roster entries atomically.
+        // The owner removes exactly one non-owner, its private proof, its roster entries,
+        // and atomically advances inviteEpoch while clearing hasActiveInvite.
         || (
           isGroupOwner(groupId)
           && request.resource.data.ownerUid == resource.data.ownerUid
@@ -378,8 +467,11 @@ service cloud.firestore {
           && get(memberPath(groupId, request.resource.data.rosterChangeUid)).data.isOwner != true
           && !existsAfter(memberPath(groupId, request.resource.data.rosterChangeUid))
           && !existsAfter(inviteProofPath(groupId, request.resource.data.rosterChangeUid))
+          && request.resource.data.hasActiveInvite == false
+          && request.resource.data.inviteEpoch is int
+          && request.resource.data.inviteEpoch == resource.data.get('inviteEpoch', 0) + 1
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'memberUids', 'members', 'userCount', 'updatedAtEpochMs', 'rosterChangeUid', 'hasActiveInvite'
+            'memberUids', 'members', 'userCount', 'updatedAtEpochMs', 'rosterChangeUid', 'hasActiveInvite', 'inviteEpoch'
           ])
           && hasConsistentRosterSize(request.resource.data)
           && removedOneMemberId(resource.data.memberUids, request.resource.data.memberUids, request.resource.data.rosterChangeUid)
@@ -419,7 +511,8 @@ service cloud.firestore {
         )
       );
 
-      allow delete: if isGroupOwner(groupId);
+      allow delete: if isGroupOwner(groupId)
+        && existsAfter(deletedGroupPath(groupId));
 
       match /members/{memberUid} {
         // Legacy rows containing an invite bearer token are private to that member and the owner.
@@ -447,10 +540,18 @@ service cloud.firestore {
           && boundDeliveryEmail(request.resource.data, 'driveEmail', null)
           && existsAfter(inviteProofPath(groupId, memberUid))
           && hasValidInviteForGroup(getAfter(inviteProofPath(groupId, memberUid)).data.inviteToken, groupId)
+          && existsAfter(groupPath(groupId))
+          && memberUid != getAfter(groupPath(groupId)).data.ownerUid
           && getAfter(groupPath(groupId)).data.rosterChangeUid == memberUid
+          && getAfter(groupPath(groupId)).data.memberUids is list
+          && memberUid in getAfter(groupPath(groupId)).data.memberUids
           && (
             request.resource.data.permission == 'readOnly'
-            || (request.resource.data.permission == 'readWrite' && groupDoc(groupId).data.publicPermission == 'readWrite')
+            || (
+              request.resource.data.permission == 'readWrite'
+              && groupDoc(groupId).data.get('isReadOnly', false) == false
+              && groupDoc(groupId).data.publicPermission == 'readWrite'
+            )
           )
         );
 
@@ -459,6 +560,7 @@ service cloud.firestore {
           && request.resource.data.uid == resource.data.uid
           && request.resource.data.isOwner == resource.data.isOwner
           && request.resource.data.isAccepted == resource.data.isAccepted
+          && (!('permission' in request.resource.data) || request.resource.data.permission in ['readOnly', 'readWrite'])
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'permission', 'displayName', 'avatarUrl', 'updatedAtEpochMs'
           ])
@@ -475,7 +577,8 @@ service cloud.firestore {
           && boundDeliveryEmail(request.resource.data, 'driveEmail', resource.data.get('driveEmail', null))
         );
 
-        allow delete: if resource.data.isOwner != true
+        allow delete: if resource != null
+          && resource.data.isOwner != true
           && !existsAfter(inviteProofPath(groupId, memberUid))
           && existsAfter(groupPath(groupId))
           && getAfter(groupPath(groupId)).data.rosterChangeUid == memberUid
@@ -494,7 +597,11 @@ service cloud.firestore {
             && existsAfter(memberPath(groupId, memberUid))
             && getAfter(memberPath(groupId, memberUid)).data.uid == memberUid
             && getAfter(memberPath(groupId, memberUid)).data.isAccepted == true
-            && getAfter(groupPath(groupId)).data.rosterChangeUid == memberUid;
+            && existsAfter(groupPath(groupId))
+            && memberUid != getAfter(groupPath(groupId)).data.ownerUid
+            && getAfter(groupPath(groupId)).data.rosterChangeUid == memberUid
+            && getAfter(groupPath(groupId)).data.memberUids is list
+            && memberUid in getAfter(groupPath(groupId)).data.memberUids;
           allow update: if false;
           allow delete: if (isGroupOwner(groupId) || isOwner(memberUid))
             && !existsAfter(memberPath(groupId, memberUid));
@@ -503,16 +610,16 @@ service cloud.firestore {
 
       match /messages/{messageId} {
         allow read: if canReadGroup(groupId)
-          || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
+          || (isSignedIn() && resource != null && resource.data.creatorUid == request.auth.uid);
         allow create: if canWriteGroup(groupId)
           && request.resource.data.creatorUid == request.auth.uid
           && request.resource.data.groupId == groupId
-          && hasNonEmptyRecipient(request.resource.data)
+          && hasConsistentNonEmptyRecipient(request.resource.data)
           && isGroupParticipant(groupId, messageRecipientUid(request.resource.data))
           && hasSenderSigningKey(request.resource.data)
-          && hasCiphertextPath(request.resource.data);
+          && hasScopedGroupMessageCiphertextPath(request.resource.data, groupId, messageId);
         allow update: if false;
-        allow delete: if isSignedIn() && (
+        allow delete: if isSignedIn() && resource != null && (
           isMessageRecipient(resource.data)
           || (
             !messageId.matches('^movie-.*')
@@ -523,20 +630,36 @@ service cloud.firestore {
 
       match /videoEnvelopes/{envelopeId} {
         allow read: if canReadGroup(groupId)
-          || (isSignedIn() && resource.data.creatorUid == request.auth.uid);
+          || (isSignedIn() && resource != null && resource.data.creatorUid == request.auth.uid);
         allow create: if canWriteGroup(groupId)
           && envelopeId.matches('^video-[0-9a-f]{64}$')
           && request.resource.data.creatorUid == request.auth.uid
           && request.resource.data.groupId == groupId
           && (!('version' in request.resource.data) || request.resource.data.version == 1)
           && (
-            ('videoManifest' in request.resource.data && (request.resource.data.videoManifest is bytes || request.resource.data.videoManifest is string))
-            || ('videoManifestBase64' in request.resource.data && request.resource.data.videoManifestBase64 is string)
+            (
+              'videoManifest' in request.resource.data
+              && (
+                (request.resource.data.videoManifest is bytes && request.resource.data.videoManifest.size() > 0 && request.resource.data.videoManifest.size() <= 262144)
+                || (request.resource.data.videoManifest is string && request.resource.data.videoManifest.size() > 0 && request.resource.data.videoManifest.size() <= 350000)
+              )
+            )
+            || (
+              'videoManifestBase64' in request.resource.data
+              && request.resource.data.videoManifestBase64 is string
+              && request.resource.data.videoManifestBase64.size() > 0
+              && request.resource.data.videoManifestBase64.size() <= 350000
+            )
           )
           && (
             ('manifestSignature' in request.resource.data && (request.resource.data.manifestSignature is bytes || request.resource.data.manifestSignature is string))
             || ('manifestSignatureBase64' in request.resource.data && request.resource.data.manifestSignatureBase64 is string)
           )
+          && (!('expiresAt' in request.resource.data) || (
+            request.resource.data.expiresAt is timestamp
+            && request.resource.data.expiresAt > request.time
+            && request.resource.data.expiresAt <= request.time + duration.value(35, 'd')
+          ))
           && hasVideoCiphertextPath(request.resource.data, groupId, envelopeId)
           && (
             (
@@ -591,20 +714,25 @@ service cloud.firestore {
     // Read-only group fallback still requires current sender and recipient membership.
     match /publicMessages/{messageId} {
       allow read: if isSignedIn()
-        && (isMessageRecipient(resource.data) || resource.data.creatorUid == request.auth.uid);
+        && resource != null
+        && (
+          resource.data.creatorUid == request.auth.uid
+          || resource.data.recipientUid == request.auth.uid
+          || resource.data.recipientRecordName == request.auth.uid
+        );
       allow create: if isSignedIn()
         && request.resource.data.creatorUid == request.auth.uid
         && request.resource.data.groupId is string
-        && request.resource.data.groupId.size() > 0
+        && validGroupId(request.resource.data.groupId)
         && isGroupParticipant(request.resource.data.groupId, request.auth.uid)
-        && hasNonEmptyRecipient(request.resource.data)
+        && hasConsistentNonEmptyRecipient(request.resource.data)
         && isGroupParticipant(request.resource.data.groupId, messageRecipientUid(request.resource.data))
         && hasSenderSigningKey(request.resource.data)
-        && hasCiphertextPath(request.resource.data);
+        && hasScopedPublicMessageCiphertextPath(request.resource.data, messageId);
       allow update: if false;
-      allow delete: if isSignedIn() && (
+      allow delete: if isSignedIn() && resource != null && (
         isMessageRecipient(resource.data)
-        || (!messageId.matches('^movie-.*' ) && resource.data.creatorUid == request.auth.uid)
+        || (!messageId.matches('^movie-.*') && resource.data.creatorUid == request.auth.uid)
       );
     }
 
@@ -614,10 +742,12 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && token.matches('^[A-Za-z0-9_-]{6,128}$')
         && request.resource.data.groupId is string
+        && validGroupId(request.resource.data.groupId)
         && isGroupOwnerNowOrAfter(request.resource.data.groupId)
         && existsAfter(groupPath(request.resource.data.groupId))
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.ownerUid == getAfter(groupPath(request.resource.data.groupId)).data.ownerUid
+        && request.resource.data.get('inviteEpoch', 0) == getAfter(groupPath(request.resource.data.groupId)).data.get('inviteEpoch', 0)
         && (!('revoked' in request.resource.data) || request.resource.data.revoked != true)
         && (
           (
@@ -636,17 +766,20 @@ service cloud.firestore {
           )
         );
 
-      // Invitations are one-way revocable. Metadata edits cannot extend expiry or resurrect them.
+      // Invitations are permanently tombstoned via one-way revocation; deletion is forbidden
+      // so invalidated tokens can never be recreated or rebound to another group.
       allow update: if isSignedIn()
+        && resource != null
         && resource.data.ownerUid == request.auth.uid
         && request.resource.data.ownerUid == resource.data.ownerUid
         && request.resource.data.groupId == resource.data.groupId
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['revoked', 'updatedAtEpochMs'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['revoked', 'updatedAtEpochMs', 'groupName', 'shareUrl'])
+        && (!('groupName' in request.resource.data) || request.resource.data.groupName == resource.data.get('groupName', null))
+        && (!('shareUrl' in request.resource.data) || request.resource.data.shareUrl == resource.data.get('shareUrl', null))
         && (!('revoked' in resource.data) || resource.data.revoked != true)
         && request.resource.data.revoked == true;
 
-      allow delete: if isSignedIn()
-        && resource.data.ownerUid == request.auth.uid;
+      allow delete: if false;
     }
 
     match /{document=**} {

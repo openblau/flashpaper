@@ -13,7 +13,8 @@
     ],
     "ignore": [
       "firebase.json",
-      "**/node_modules/**"
+      "**/node_modules/**",
+      "**/.DS_Store"
     ],
     "redirects": [
       { "source": "/join/invite-31.jpg", "destination": "/join/card.jpg", "type": 301 }
@@ -53,7 +54,9 @@
         "node_modules",
         ".git",
         "test",
-        "*.log"
+        "*.log",
+        ".DS_Store",
+        "**/.DS_Store"
       ],
       "predeploy": [
         "npm --prefix \"$RESOURCE_DIR\" run build"
@@ -63,7 +66,7 @@
       "source": "invites",
       "codebase": "invites",
       "runtime": "nodejs22",
-      "ignore": ["node_modules", ".git", "test", "*.log"],
+      "ignore": ["node_modules", ".git", "test", "*.log", ".DS_Store", "**/.DS_Store"],
       "predeploy": [
         "npm --prefix \"$RESOURCE_DIR\" run build"
       ]

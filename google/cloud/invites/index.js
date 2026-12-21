@@ -115,7 +115,9 @@ export async function handleInvitePreview(req, res, render = renderCard) {
     const jpeg = await render(group || "A GROUP", admin);
     res.send(jpeg);
   } else if (["/join", "/join/", "/join/invite"].includes(pathname)) {
-    res.set("Cache-Control", "public, max-age=60, s-maxage=300").type("html").send(page(group, admin, base));
+    // Never cache the HTML shell on shared CDN across releases so /join/assets/<fingerprint>/
+    // always matches the live invitePreview instance serving the assets.
+    res.set("Cache-Control", "no-cache, no-store, must-revalidate").type("html").send(page(group, admin, base));
   } else {
     res.sendStatus(404);
   }

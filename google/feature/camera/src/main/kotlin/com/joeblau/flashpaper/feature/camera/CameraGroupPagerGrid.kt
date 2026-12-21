@@ -66,6 +66,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -77,14 +78,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.addLastModifiedToFileCacheKey
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.design.GroupLoadingPlaceholder
 import com.joeblau.flashpaper.core.metadata.GroupIconCodec
 import com.joeblau.flashpaper.core.metadata.GroupMemberGridLayout
+import com.joeblau.flashpaper.core.model.AvatarUrlSecurity
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.GroupIconMark
 import com.joeblau.flashpaper.core.model.GroupIconTint
 import com.joeblau.flashpaper.core.model.GroupPages
+import com.joeblau.flashpaper.core.model.groupIconCacheKey
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -542,13 +547,23 @@ private fun GroupTileArtwork(
     currentUserUid: String?,
     modifier: Modifier = Modifier,
 ) {
-    val iconUrl = group.iconUrl?.takeIf { it.isNotBlank() }
+    val iconUrl = AvatarUrlSecurity.sanitizeDisplayAvatarModel(group.iconUrl)
     if (iconUrl != null) {
+        val context = LocalContext.current
+        val iconCacheKey = groupIconCacheKey(group)
+        val imageRequest = remember(context, iconUrl, iconCacheKey) {
+            ImageRequest.Builder(context)
+                .data(iconUrl)
+                .memoryCacheKey(iconCacheKey)
+                .diskCacheKey(iconCacheKey)
+                .addLastModifiedToFileCacheKey(true)
+                .build()
+        }
         // Lightweight hoisted tint placeholder behind opaque group icon; avoids secretly
         // composing & network-fetching all member avatars underneath.
         Box(modifier = modifier.background(tintGradientBrushFor(group.iconSpec.tint))) {
             AsyncImage(
-                model = iconUrl,
+                model = imageRequest,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
@@ -642,7 +657,7 @@ private fun GroupSpecFallbackArtwork(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     if (member != null) {
-                                        val avatar = member.avatarUrl?.takeIf { it.isNotBlank() }
+                                        val avatar = AvatarUrlSecurity.sanitizeRemoteOrInlineAvatarUrl(member.avatarUrl)
                                         if (avatar != null) {
                                             AsyncImage(
                                                 model = avatar,

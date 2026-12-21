@@ -44,7 +44,7 @@ final class MenuViewController: UIViewController {
                                  subtitleText: "Delete unopened messages from iCloud"),
                         MenuItem(action: .autoFlushPolicy, systemName: "clock.arrow.circlepath",
                                  titleText: "Auto-Flush Server Messages",
-                                 subtitleText: AutoFlushPolicy.current().subtitle),
+                                 subtitleText: AutoFlushPolicy.off.subtitle),
                     ]),
         SectionItem(header: "Security",
                     menuItems: [
@@ -224,14 +224,32 @@ final class MenuViewController: UIViewController {
         present(sheet, animated: true)
     }
 
-    private func prepareInvitation(to group: CKRecord, crossPlatform: Bool) async {
+    private func prepareInvitation(to group: CKRecord, crossPlatform: Bool, allowPublicUpgrade: Bool = false) async {
         inviteButton.title = "Preparing…"
         do {
             let url = crossPlatform
                 ? try await PeerPush.shared.createLink(for: group)
-                : try await CKContainer.flashpaper.createOrReuseInvitationURL(for: group)
+                : try await CKContainer.flashpaper.createOrReuseInvitationURL(for: group, allowPublicUpgrade: allowPublicUpgrade)
             guard !Task.isCancelled, canPresentGroupShare else { return }
             shareInvitation(GroupInvitation(group: (GroupInvitation.name(of: group), url)))
+        } catch CloudKitSyncError.shareLinkNotPublic where !crossPlatform && !allowPublicUpgrade {
+            guard !Task.isCancelled, canPresentGroupShare else { return }
+            let alert = UIAlertController(
+                title: "Enable Public Invite Link?",
+                message: "“\(GroupInvitation.name(of: group))” is currently shared privately. Enabling an iCloud invite link lets anyone on iPhone with the link join and send taps.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: L10n.titleCancel, style: .cancel))
+            alert.addAction(UIAlertAction(title: "Enable Link", style: .default) { [weak self] _ in
+                guard let self else { return }
+                self.inviteTask = Task { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    self.inviteButton.isEnabled = false
+                    defer { if !Task.isCancelled { self.finishInvite() } }
+                    await self.prepareInvitation(to: group, crossPlatform: false, allowPublicUpgrade: true)
+                }
+            })
+            present(alert, animated: true)
         } catch {
             guard !Task.isCancelled, canPresentGroupShare else { return }
             Haptics.play(.error)
@@ -333,7 +351,7 @@ final class MenuViewController: UIViewController {
             sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
                 Haptics.play(.selection)
                 AutoFlushPolicy.setCurrent(policy)
-                UserDefaults.standard.removeObject(forKey: Constant.lastAutoFlushDate)
+                AutoFlushPolicy.setLastAutoFlushDate(nil)
                 self?.reloadRows(for: [.autoFlushPolicy], with: .automatic)
                 if policy != .off {
                     Task {

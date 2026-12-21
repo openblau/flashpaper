@@ -40,8 +40,18 @@ class SavedSongDestinationTest {
         )
         assertEquals("https://music.apple.com/song/1440857781", resolve("1440857781"))
         assertEquals(
-            "https://music.youtube.com/search?q=Track+Artist",
+            "https://music.youtube.com/search?q=Track%20Artist",
             resolve(null, MusicProviderType.YOUTUBE_MUSIC),
+        )
+        // F222: legacy saved YouTube Music taps containing a validated search URL rebuild cleanly,
+        // and Spotify search path segments percent-encode spaces as %20 instead of '+'.
+        assertEquals(
+            "https://music.youtube.com/search?q=Track%20Artist",
+            resolve("https://music.youtube.com/search?q=Track%20Artist", MusicProviderType.YOUTUBE_MUSIC),
+        )
+        assertEquals(
+            "https://open.spotify.com/search/Track%20Artist",
+            resolve(null, MusicProviderType.SPOTIFY),
         )
     }
 }

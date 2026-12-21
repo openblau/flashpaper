@@ -177,9 +177,24 @@ final class SpotifyClient {
     private let session: URLSession
     private let clientID: String
     private let store = GenericPasswordStore()
-    private var key: String { "com.joeblau.flashpaper.spotify.refresh." + clientID }
+    private let monotonicNow: () -> ContinuousClock.Instant
+    private var accountScope: AccountScope?
+
+    nonisolated static func refreshTokenKey(clientID: String, account: AccountScope) -> String {
+        "com.joeblau.flashpaper.spotify.refresh.\(clientID).\(account.identifier)"
+    }
+
+    nonisolated static func legacyRefreshTokenKey(clientID: String) -> String {
+        "com.joeblau.flashpaper.spotify.refresh." + clientID
+    }
+
+    private var key: String? {
+        guard let accountScope else { return nil }
+        return Self.refreshTokenKey(clientID: clientID, account: accountScope)
+    }
+
     private var refresh: String?
-    private var access: (token: String, expires: Date)?
+    private var access: (token: String, expires: ContinuousClock.Instant)?
     private var login: (any SpotifyWebLogin)?
     // Kept so cancellation resumes the caller even if the session never calls back.
     private var loginAttempt: SpotifyLoginAttempt?
@@ -195,28 +210,83 @@ final class SpotifyClient {
     private var previewPhone: SpotifyPhonePlayer?
     private var pendingPause: Task<Void, Never>?
     private var refreshing: Task<Void, Error>?
-    private var retryAfter = Date.distantPast
+    private var retryAfter: ContinuousClock.Instant?
     // Account authorization is independent of whether there is an active player.
     let connectionChanged = PassthroughSubject<Void, Never>()
     private(set) var isConnecting = false
     var isConfigured: Bool { clientID.count == 32 && clientID.allSatisfy(\.isHexDigit) }
-    var isConnected: Bool { isConfigured && refresh != nil }
+    var isConnected: Bool { isConfigured && accountScope != nil && refresh != nil }
 
     init(clientID: String = Bundle.main.object(forInfoDictionaryKey: "SpotifyClientID") as? String ?? "",
-         configuration: URLSessionConfiguration = .ephemeral) {
+         configuration: URLSessionConfiguration = .ephemeral,
+         accountScope: AccountScope? = AccountScope.current(),
+         monotonicNow: @escaping () -> ContinuousClock.Instant = { .now }) {
         self.clientID = clientID
+        self.accountScope = accountScope
+        self.monotonicNow = monotonicNow
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 18
         session = URLSession(configuration: configuration)
-        if isConfigured {
-            let stored: SpotifyRefreshToken? = try? store.readKey(account: key)
-            if let value = stored?.value, !value.isEmpty { refresh = value }
+        loadStoredRefreshToken()
+    }
+
+    private func loadStoredRefreshToken() {
+        refresh = nil
+        guard isConfigured, let key else { return }
+        let stored: SpotifyRefreshToken? = try? store.readKey(account: key)
+        if let value = stored?.value, !value.isEmpty { refresh = value }
+    }
+
+    /// Migrates a pre-scoping Spotify refresh token strictly to the established iCloud account
+    /// and deletes the unscoped Keychain item so no other account can inherit it.
+    func migrateLegacyToken(for account: AccountScope?) {
+        guard isConfigured else { return }
+        let legacyKey = Self.legacyRefreshTokenKey(clientID: clientID)
+        guard let stored: SpotifyRefreshToken = try? store.readKey(account: legacyKey),
+              !stored.value.isEmpty else {
+            try? store.deleteKey(account: legacyKey)
+            return
+        }
+        if let account {
+            let scopedKey = Self.refreshTokenKey(clientID: clientID, account: account)
+            if (try? store.readData(account: scopedKey)) == nil {
+                do {
+                    try store.storeKey(stored, account: scopedKey)
+                } catch {
+                    return
+                }
+            }
+            if accountScope == account, refresh == nil {
+                refresh = stored.value
+                connectionChanged.send()
+            }
+        }
+        try? store.deleteKey(account: legacyKey)
+    }
+
+    /// Re-scopes the live Spotify session and persisted Keychain lookup to `recordName` (or signs out when `nil`).
+    func switchAccount(to recordName: String?) {
+        let nextScope = AccountScope(recordName: recordName)
+        let scopeChanged = accountScope != nextScope
+        releasePreview()
+        refreshing?.cancel()
+        refreshing = nil
+        generation += 1
+        cancelWebLogin()
+        phoneLogin.cancel()
+        retryAfter = nil
+        access = nil
+        if MusicProvider.attachedSpotify != nil { MusicProvider.clearAttachment() }
+        accountScope = nextScope
+        loadStoredRefreshToken()
+        if scopeChanged || refresh == nil {
+            connectionChanged.send()
         }
     }
 
     func connect(from window: UIWindow, starting track: SpotifyTrackID? = nil) async throws {
         guard !isConnected else { return }
-        guard isConfigured, !isConnecting else { throw SpotifyError.signIn }
+        guard isConfigured, accountScope != nil, !isConnecting else { throw SpotifyError.signIn }
         isConnecting = true
         connectionChanged.send()
         defer {
@@ -228,7 +298,8 @@ final class SpotifyClient {
             let result = try await phoneLogin.authorize(clientID: clientID, starting: track)
             guard current == generation else { throw CancellationError() }
             try saveRefreshToken(result.refresh)
-            access = (result.access, result.expiration.addingTimeInterval(-60))
+            let remaining = max(0, result.expiration.timeIntervalSinceNow - 60)
+            access = (result.access, monotonicNow() + .seconds(remaining))
             return
         }
         let auth = SpotifyAuthorization(clientID: clientID)
@@ -273,8 +344,10 @@ final class SpotifyClient {
         generation += 1
         cancelWebLogin()
         phoneLogin.cancel()
-        retryAfter = .distantPast
-        try store.deleteKey(account: key)
+        retryAfter = nil
+        if let key {
+            try store.deleteKey(account: key)
+        }
         refresh = nil
         access = nil
         if MusicProvider.attachedSpotify != nil { MusicProvider.clearAttachment() }
@@ -299,18 +372,20 @@ final class SpotifyClient {
         let token = try JSONDecoder().decode(Token.self, from: data)
         if let rotated = token.refresh_token { try saveRefreshToken(rotated) }
         guard refresh != nil else { throw SpotifyError.signIn }
-        access = (token.access_token, Date().addingTimeInterval(TimeInterval(token.expires_in) - 60))
+        let lifetime = max(0, TimeInterval(token.expires_in) - 60)
+        access = (token.access_token, monotonicNow() + .seconds(lifetime))
     }
 
     private func saveRefreshToken(_ token: String) throws {
-        guard !token.isEmpty else { throw SpotifyError.signIn }
+        guard !token.isEmpty, let key else { throw SpotifyError.signIn }
         try store.storeKey(SpotifyRefreshToken(rawRepresentation: Data(token.utf8)), account: key)
         refresh = token
     }
 
     private func accessToken() async throws -> String {
-        guard let refresh else { throw SpotifyError.signIn }
-        if (access?.expires ?? .distantPast) <= Date() {
+        guard let refresh, accountScope != nil else { throw SpotifyError.signIn }
+        let expired = access.map { $0.expires <= monotonicNow() } ?? true
+        if expired {
             // The catalog and the player can request the same rotating token.
             if let refreshing {
                 try await refreshing.value
@@ -400,7 +475,7 @@ final class SpotifyClient {
     }
 
     private func request(_ url: URL, command: Command? = nil, retry: Bool = true) async throws -> Data? {
-        guard retryAfter <= Date() else { throw SpotifyError.busy }
+        if let retryAfter, monotonicNow() < retryAfter { throw SpotifyError.busy }
         let current = generation
         let token = try await accessToken()
         try Task.checkCancellation()
@@ -427,7 +502,8 @@ final class SpotifyClient {
         case 403: throw SpotifyError.restricted
         case 404: throw SpotifyError.noDevice
         case 429:
-            retryAfter = Date().addingTimeInterval(SpotifyRetryPolicy.delay(from: http.value(forHTTPHeaderField: "Retry-After")))
+            let delay = SpotifyRetryPolicy.delay(from: http.value(forHTTPHeaderField: "Retry-After"))
+            retryAfter = monotonicNow() + .seconds(delay)
             throw SpotifyError.busy
         default: throw SpotifyError.unavailable
         }

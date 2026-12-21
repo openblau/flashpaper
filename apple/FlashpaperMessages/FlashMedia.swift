@@ -3,34 +3,227 @@
 
 import AVFoundation
 import ImageIO
+import Synchronization
 import UIKit
 #if FLASH_TEST_HOST
 @testable import Flashpaper
 #endif
 
+/// Tracks committed video drafts independently of `MessagesViewController` lifetime so
+/// Messages can upload across view controller teardown and screen lock, while bounded
+/// cleanup releases sent or abandoned temp directories (F109).
+nonisolated final class FlashDraftRegistry: Sendable {
+    static let defaultRoot = FileManager.default.temporaryDirectory
+        .appending(path: "FlashpaperDrafts", directoryHint: .isDirectory)
+    static let shared = FlashDraftRegistry()
+    static let defaultSendingGrace: TimeInterval = 600
+    static let defaultStaleGrace: TimeInterval = 86_400
+
+    private struct Entry: Codable, Sendable {
+        let directoryName: String
+        let directoryPath: String
+        let insertedAt: Date
+        var sendingStartedAt: Date?
+    }
+
+    private struct State: Sendable {
+        var entries: [String: Entry] = [:]
+        var cleanupTasks: [String: Task<Void, Never>] = [:]
+        var loaded = false
+    }
+
+    let root: URL
+    let sendingGrace: TimeInterval
+    let staleGrace: TimeInterval
+    private let state = Mutex<State>(State())
+
+    private var indexURL: URL { root.appending(path: "draft-registry.json") }
+
+    init(root: URL = FlashDraftRegistry.defaultRoot,
+         sendingGrace: TimeInterval = FlashDraftRegistry.defaultSendingGrace,
+         staleGrace: TimeInterval = FlashDraftRegistry.defaultStaleGrace) {
+        self.root = root
+        self.sendingGrace = max(0, sendingGrace)
+        self.staleGrace = max(0, staleGrace)
+    }
+
+    func register(messageID: UUID, directory: URL, now: Date = Date()) {
+        let key = messageID.uuidString
+        let entry = Entry(
+            directoryName: directory.lastPathComponent,
+            directoryPath: directory.path,
+            insertedAt: now,
+            sendingStartedAt: nil
+        )
+        let expired = state.withLock { s -> [URL] in
+            ensureLoadedLocked(&s)
+            s.entries[key] = entry
+            let removed = pruneExpiredLocked(&s, now: now, excludingKey: key)
+            persistLocked(s)
+            return removed
+        }
+        for url in expired { try? FileManager.default.removeItem(at: url) }
+    }
+
+    func markSending(messageID: UUID, now: Date = Date()) {
+        let key = messageID.uuidString
+        let grace = sendingGrace
+        let expired = state.withLock { s -> [URL] in
+            ensureLoadedLocked(&s)
+            guard var entry = s.entries[key] else {
+                return pruneExpiredLocked(&s, now: now, excludingKey: nil)
+            }
+            entry.sendingStartedAt = now
+            s.entries[key] = entry
+            s.cleanupTasks[key]?.cancel()
+            if grace > 0 {
+                s.cleanupTasks[key] = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(grace))
+                    guard !Task.isCancelled else { return }
+                    self?.sweep()
+                }
+            } else {
+                s.cleanupTasks[key] = nil
+            }
+            let removed = pruneExpiredLocked(&s, now: now, excludingKey: nil)
+            persistLocked(s)
+            return removed
+        }
+        for url in expired { try? FileManager.default.removeItem(at: url) }
+    }
+
+    func cancel(messageID: UUID) {
+        let key = messageID.uuidString
+        let removedURL = state.withLock { s -> URL? in
+            ensureLoadedLocked(&s)
+            s.cleanupTasks.removeValue(forKey: key)?.cancel()
+            guard let entry = s.entries.removeValue(forKey: key) else { return nil }
+            persistLocked(s)
+            return directoryURL(for: entry)
+        }
+        if let removedURL {
+            try? FileManager.default.removeItem(at: removedURL)
+        }
+    }
+
+    func contains(messageID: UUID) -> Bool {
+        state.withLock { s in
+            ensureLoadedLocked(&s)
+            return s.entries[messageID.uuidString] != nil
+        }
+    }
+
+    func sweep(now: Date = Date(), excluding excludedDirectoryName: String? = nil) {
+        let (expired, protectedNames) = state.withLock { s -> ([URL], Set<String>) in
+            ensureLoadedLocked(&s)
+            let removed = pruneExpiredLocked(&s, now: now, excludingKey: nil)
+            if !removed.isEmpty { persistLocked(s) }
+            let active = Set(s.entries.values.map(\.directoryName))
+            return (removed, active)
+        }
+        for url in expired { try? FileManager.default.removeItem(at: url) }
+
+        let indexName = indexURL.lastPathComponent
+        let items = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.creationDateKey]
+        )
+        for draft in items ?? [] {
+            let name = draft.lastPathComponent
+            if name == indexName || name == excludedDirectoryName || protectedNames.contains(name) {
+                continue
+            }
+            if let date = try? draft.resourceValues(forKeys: [.creationDateKey]).creationDate,
+               now.timeIntervalSince(date) >= staleGrace {
+                try? FileManager.default.removeItem(at: draft)
+            }
+        }
+    }
+
+    private func directoryURL(for entry: Entry) -> URL {
+        let candidate = root.appending(path: entry.directoryName, directoryHint: .isDirectory)
+        if FileManager.default.fileExists(atPath: candidate.path) {
+            return candidate
+        }
+        return URL(fileURLWithPath: entry.directoryPath, isDirectory: true)
+    }
+
+    private func ensureLoadedLocked(_ s: inout State) {
+        guard !s.loaded else { return }
+        s.loaded = true
+        guard let data = try? Data(contentsOf: indexURL),
+              let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else { return }
+        s.entries = decoded
+    }
+
+    private func pruneExpiredLocked(_ s: inout State, now: Date, excludingKey: String?) -> [URL] {
+        var expiredKeys: [String] = []
+        var removedURLs: [URL] = []
+        for (key, entry) in s.entries where key != excludingKey {
+            let sendingExpired = entry.sendingStartedAt.map { now.timeIntervalSince($0) >= sendingGrace } ?? false
+            let staleExpired = now.timeIntervalSince(entry.insertedAt) >= staleGrace
+            if sendingExpired || staleExpired {
+                expiredKeys.append(key)
+                removedURLs.append(directoryURL(for: entry))
+            }
+        }
+        for key in expiredKeys {
+            s.entries.removeValue(forKey: key)
+            s.cleanupTasks.removeValue(forKey: key)?.cancel()
+        }
+        return removedURLs
+    }
+
+    private func persistLocked(_ s: State) {
+        try? FileManager.default.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
+        guard let data = try? JSONEncoder().encode(s.entries) else { return }
+        try? data.write(to: indexURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+}
+
 /// Keep a captured movie alive until Messages sends or discards its draft.
 nonisolated final class FlashFiles: Sendable {
     let directory: URL
+    private let committed = Mutex<Bool>(false)
 
-    init() throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "FlashpaperDrafts", directoryHint: .isDirectory)
+    init(root: URL = FlashDraftRegistry.defaultRoot) throws {
         directory = root.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.protectionKey: FileProtectionType.complete])
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
         // An extension process may be killed without a final lifecycle callback.
-        let previous = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey])
-        for draft in previous ?? [] where draft != directory {
-            if let date = try? draft.resourceValues(forKeys: [.creationDateKey]).creationDate,
-               date.timeIntervalSinceNow < -86_400 {
-                try? FileManager.default.removeItem(at: draft)
-            }
+        if root.standardizedFileURL == FlashDraftRegistry.shared.root.standardizedFileURL {
+            FlashDraftRegistry.shared.sweep(excluding: directory.lastPathComponent)
+        } else {
+            FlashDraftRegistry(root: root).sweep(excluding: directory.lastPathComponent)
         }
     }
 
     /// Each capture or edited movie has its own protected directory.
     var recording: URL { directory.appending(path: "capture.mov") }
 
-    deinit { try? FileManager.default.removeItem(at: directory) }
+    /// Transfers directory ownership to the persistent draft registry once inserted into Messages,
+    /// disarming `deinit` deletion so dismissal or concurrent draft resets never unlink an active draft (F109).
+    func commit(for messageID: UUID, registry: FlashDraftRegistry = .shared) {
+        let alreadyCommitted = committed.withLock { flag -> Bool in
+            let previous = flag
+            flag = true
+            return previous
+        }
+        guard !alreadyCommitted else { return }
+        registry.register(messageID: messageID, directory: directory)
+    }
+
+    deinit {
+        guard !committed.withLock({ $0 }) else { return }
+        try? FileManager.default.removeItem(at: directory)
+    }
 }
 
 nonisolated enum FlashMedia: Sendable {
@@ -48,7 +241,8 @@ nonisolated enum FlashMedia: Sendable {
     }
 
     /// Flatten only the user-selected edits. Preserve the original for an insertion retry.
-    @concurrent func applying(_ watermark: UIImage?) async throws -> FlashMedia {
+    @concurrent func applying(_ watermark: UIImage?,
+                              draftRoot: URL = FlashDraftRegistry.defaultRoot) async throws -> FlashMedia {
         guard let watermark, let pixels = watermark.cgImage else { return self }
         switch self {
         case let .photo(image):
@@ -66,7 +260,7 @@ nonisolated enum FlashMedia: Sendable {
             return .photo(result)
         case let .video(source):
             let movie = AVURLAsset(url: source.recording)
-            let output = try FlashFiles()
+            let output = try FlashFiles(root: draftRoot)
             guard let session = AVAssetExportSession(asset: movie, presetName: AVAssetExportPresetHighestQuality) else {
                 throw Failure.unreadable
             }

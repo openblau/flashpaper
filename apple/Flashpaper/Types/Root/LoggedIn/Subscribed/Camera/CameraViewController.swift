@@ -9,6 +9,7 @@ import MediaPlayer
 import os
 import PencilKit
 import SwiftUI
+import Synchronization
 import UIKit
 
 extension MovieMetadataSnapshot {
@@ -257,6 +258,8 @@ final class CameraViewController: UIViewController {
     var cancellables = Set<AnyCancellable>()
 
     var photoCaptures = [Int64: PhotoCapture]()
+    let queuedPhotoCaptures = Mutex<[Int64: PhotoCaptureBox]>([:])
+    var pendingPhotoSubmissions = 0
     var captureSendSteps = CaptureSendSteps.live
     private var recording: (sendID: UUID, syncMusic: Bool, monitorPlayer: AVAudioPlayer?)?
     private let cancelProgressView = CancelSendProgressView(frame: .zero)
@@ -487,7 +490,7 @@ final class CameraViewController: UIViewController {
 
     private var needsPreviewRepair: Bool {
         guard viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
-              playbackViewController == nil, recording == nil, photoCaptures.isEmpty,
+              playbackViewController == nil, recording == nil, photoCaptures.isEmpty, pendingPhotoSubmissions == 0,
               !previewView.isFlipBlurVisible, AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
               let layer = previewView.previewLayer, !layer.isPreviewing else { return false }
         if case .primeVideo = Current.mediaActionSubject.value { return false }
@@ -630,23 +633,6 @@ final class CameraViewController: UIViewController {
 
     // MARK: - Capture & Send Coordination
 
-    func makePhotoSettings() -> AVCapturePhotoSettings {
-        let settings: AVCapturePhotoSettings
-        if cameraSession.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
-            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
-        } else {
-            settings = AVCapturePhotoSettings()
-        }
-        settings.maxPhotoDimensions = cameraSession.photoOutput.maxPhotoDimensions
-        settings.photoQualityPrioritization = .speed
-        if let firstPreviewPixelFormat = settings.availablePreviewPhotoPixelFormatTypes.first {
-            settings.previewPhotoFormat = [
-                kCVPixelBufferPixelFormatTypeKey as String: firstPreviewPixelFormat,
-            ]
-        }
-        return settings
-    }
-
     // The temporary movie can be removed before the cancel window closes.
     // Keep background time tied to the send, including overlapping captures.
     private func beginBackgroundSend(_ id: UUID) {
@@ -666,6 +652,7 @@ final class CameraViewController: UIViewController {
         captureFlight.cancel(id)
         if let unsent = sendStateMachine.finish(id) {
             CKContainer.flashpaper.cleanUpAssetFiles(for: unsent.records)
+            unsent.autoSaveMedia?.cleanUp()
         }
         updateSendProgress()
         endBackgroundSend(id)
@@ -707,7 +694,10 @@ final class CameraViewController: UIViewController {
 
     func handlePreparedMessages(_ result: SendPreparationResult, for sendID: UUID) {
         guard sendStateMachine.contains(sendID) else {
-            if case let .ready(batch) = result { CKContainer.flashpaper.cleanUpAssetFiles(for: batch.records) }
+            if case let .ready(batch) = result {
+                CKContainer.flashpaper.cleanUpAssetFiles(for: batch.records)
+                batch.autoSaveMedia?.cleanUp()
+            }
             return
         }
 
@@ -728,12 +718,22 @@ final class CameraViewController: UIViewController {
     }
 
     private func uploadBatch(_ batch: OutgoingMessageBatch, for sendID: UUID) async {
-        defer { finishSend(sendID) }
+        defer {
+            batch.autoSaveMedia?.cleanUp()
+            finishSend(sendID)
+        }
         if !batch.records.isEmpty || batch.phonePayload != nil { Haptics.play(.send) }
-        switch await CKContainer.flashpaper.sendMessages(batch) {
+        switch await captureSendSteps.sendMessages(batch) {
         case let .sent(count, _):
             guard count > 0 else { return }
             Haptics.play(.success)
+            if let media = batch.autoSaveMedia {
+                do {
+                    try await captureSendSteps.saveAutoSavedMedia(media)
+                } catch {
+                    AppLogger.photoLibrary.error("Failed auto-saving media to Photos: \(error.localizedDescription, privacy: .public)")
+                }
+            }
         case let .partial(deliveredCount, expectedCount, _, message):
             Haptics.play(.warning)
             showSendError("Delivered to \(deliveredCount) of \(expectedCount) recipients. \(message)", feedback: .warning)
@@ -1040,21 +1040,35 @@ extension CameraViewController: ViewBootstrappable {
                     self.contactsCollectionView.isScrollEnabled = true
                 case .capturePhoto:
                     self.cameraSession.discardPrimedRecording()
-                    guard self.cameraSession.hasActivePhotoConnection else {
+                    let sendID = UUID()
+                    let group = Current.cloudKitSelectedGroupSubject.value
+                    let capture = self.previewView.prepareCapture(for: group)
+                    let pending = PhotoCaptureBox(PhotoCapture(
+                        sendID: sendID, group: group, watermark: capture.watermark, sensors: capture.sensors
+                    ))
+                    let submitted = self.cameraSession.capturePhoto(
+                        options: .camera,
+                        delegate: self,
+                        onAccepted: { [weak self] uniqueID in
+                            self?.queuedPhotoCaptures.withLock { $0[uniqueID] = pending }
+                            Task { @MainActor [weak self] in
+                                self?.registerAcceptedPhoto(id: uniqueID)
+                            }
+                        },
+                        onUnavailable: { [weak self] in
+                            guard let self else { return }
+                            self.pendingPhotoSubmissions = max(0, self.pendingPhotoSubmissions - 1)
+                            self.handlePreparedMessages(.failed("Camera was busy. Try again."), for: sendID)
+                        }
+                    )
+                    guard submitted else {
                         Haptics.play(.error)
                         AppLogger.avFoundation.notice("No active video camera connection available for photo capture")
                         return
                     }
-                    let sendID = UUID()
+                    self.pendingPhotoSubmissions += 1
                     self.beginBackgroundSend(sendID)
-                    let settings = self.makePhotoSettings()
-                    let group = Current.cloudKitSelectedGroupSubject.value
-                    let capture = self.previewView.prepareCapture(for: group)
-                    self.photoCaptures[settings.uniqueID] = PhotoCapture(
-                        sendID: sendID, group: group, watermark: capture.watermark, sensors: capture.sensors
-                    )
                     self.previewView.clearEdits()
-                    self.cameraSession.photoOutput.capturePhoto(with: settings, delegate: self)
                     self.cameraSession.resetZoomToDefault(animated: !UIAccessibility.isReduceMotionEnabled)
                     Haptics.play(.shutter)
                     self.previewView.flash()
@@ -1183,9 +1197,14 @@ extension CameraViewController: ViewBootstrappable {
 
         Current.inboxURLsSubject
             .removeDuplicates()
-            .combineLatest(InboxNotificationReconciler.shared.$isDownloadingMedia)
+            .combineLatest(
+                InboxNotificationReconciler.shared.$isDownloadingMedia,
+                Current.isFetchingRemoteInboxSubject.removeDuplicates()
+            )
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] state, downloading in self?.updateInbox(state, downloading: downloading) }
+            .sink { [weak self] state, downloading, fetchingRemote in
+                self?.updateInbox(state, downloading: downloading || fetchingRemote)
+            }
             .store(in: &cancellables)
 
         Current.reachability

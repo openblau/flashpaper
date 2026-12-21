@@ -2,7 +2,9 @@ package com.joeblau.flashpaper.feature.messages
 
 import android.Manifest
 import android.app.Activity
+import android.app.ComponentCaller
 import android.content.ClipData
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -28,6 +31,7 @@ import com.joeblau.flashpaper.core.music.YouTubeMusicController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.security.SecureRandom
 import java.util.UUID
 
 /**
@@ -60,8 +64,10 @@ class FlashMessagesActivity : ComponentActivity() {
     private var hasPromptedAudioPermission: Boolean = false
     private val localDeviceThreadId: UUID = UUID.randomUUID()
     private var anonymousIntentId: UUID = UUID.randomUUID()
-    /** True only while the current intent is the initial launch and it came from Flashpaper itself. */
+    /** True when the current intent is authenticated as an internal Flashpaper launch (F258). */
     private var currentIntentLaunchedBySelf: Boolean = false
+    private var pendingNewIntentCallerPackage: String? = null
+    private var pendingNewIntentCallerUid: Int? = null
 
     private val cameraAndAudioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -102,16 +108,24 @@ class FlashMessagesActivity : ComponentActivity() {
         window.decorView.setBackgroundColor(AndroidColor.BLACK)
         requestHighestRefreshRate()
 
+        val initialCallerPackage = resolveInitialCallerPackage()
+        val initialRoute = FlashIncomingIntentRouter.resolve(intent, initialCallerPackage)
+        if (forwardUnparseableWebIntentToBrowserIfPossible(intent, initialRoute)) {
+            finish()
+            return
+        }
+
         hapticsEngine = AndroidHapticsEngine(context = this, scope = lifecycleScope)
         cameraController = FlashCameraController(
             context = this,
             haptics = hapticsEngine,
-            scope = lifecycleScope,
         )
 
-        currentIntentLaunchedBySelf = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
-            launchedFromUid == Process.myUid()
-        val initialRoute = FlashIncomingIntentRouter.resolve(intent, callingPackage)
+        val initialMediaUri = (initialRoute as? FlashIncomingRoute.OpenReceivedFlash)?.mediaUriString
+        val trustedByNonce = InternalViewerLaunchTokens.consume(intent, initialMediaUri)
+        val trustedByPlatform = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            runCatching { launchedFromUid == Process.myUid() }.getOrDefault(false)
+        currentIntentLaunchedBySelf = trustedByNonce || trustedByPlatform
         activeRoute = initialRoute
 
         val initialFilter = when (initialRoute) {
@@ -137,7 +151,7 @@ class FlashMessagesActivity : ComponentActivity() {
             },
         )
 
-        applyIncomingRoute(initialRoute)
+        applyIncomingRoute(initialRoute, verifiedCallerPackage = initialCallerPackage)
 
         setContent {
             FlashpaperTheme(followSystemTheme = false) {
@@ -168,19 +182,48 @@ class FlashMessagesActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent, caller: ComponentCaller) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            pendingNewIntentCallerPackage = runCatching { caller.`package` }.getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            pendingNewIntentCallerUid = runCatching { caller.uid }.getOrNull()
+        } else {
+            pendingNewIntentCallerPackage = null
+            pendingNewIntentCallerUid = null
+        }
+        try {
+            super.onNewIntent(intent, caller)
+        } finally {
+            pendingNewIntentCallerPackage = null
+            pendingNewIntentCallerUid = null
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        // launchedFromUid describes the original launch, not this new intent.
-        currentIntentLaunchedBySelf = false
+        // On API < 35 Activity.callingPackage and launchedFromUid stay bound to the initial launch,
+        // never this new intent, so leave verifiedCallerPackage null unless ComponentCaller supplied it (F218).
+        val verifiedCallerPackage = pendingNewIntentCallerPackage
+        val verifiedCallerUid = pendingNewIntentCallerUid
         anonymousIntentId = UUID.randomUUID()
-        val nextRoute = FlashIncomingIntentRouter.resolve(intent, callingPackage)
+        val nextRoute = FlashIncomingIntentRouter.resolve(intent, verifiedCallerPackage)
+        if (forwardUnparseableWebIntentToBrowserIfPossible(intent, nextRoute)) {
+            finish()
+            return
+        }
+        val nextMediaUri = (nextRoute as? FlashIncomingRoute.OpenReceivedFlash)?.mediaUriString
+        val trustedByNonce = InternalViewerLaunchTokens.consume(intent, nextMediaUri)
+        val trustedByCallerUid = verifiedCallerUid != null && verifiedCallerUid == Process.myUid()
+        currentIntentLaunchedBySelf = trustedByNonce || trustedByCallerUid
         activeRoute = nextRoute
-        applyIncomingRoute(nextRoute)
+        applyIncomingRoute(nextRoute, verifiedCallerPackage = verifiedCallerPackage)
     }
 
     override fun onResume() {
         super.onResume()
+        if (!::coordinator.isInitialized) return
         hapticsEngine.setForegroundActive(true)
         coordinator.didBecomeActive(
             hasCameraHardware = hasCameraHardware(),
@@ -191,34 +234,77 @@ class FlashMessagesActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        hapticsEngine.setForegroundActive(false)
-        cameraController.stopRecording()
-        coordinator.willResignActive()
-        cameraController.unbind()
+        if (::hapticsEngine.isInitialized) {
+            hapticsEngine.setForegroundActive(false)
+        }
+        if (::cameraController.isInitialized) {
+            cameraController.stopRecording()
+        }
+        if (::coordinator.isInitialized) {
+            coordinator.willResignActive()
+        }
+        if (::cameraController.isInitialized) {
+            cameraController.unbind()
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
-        coordinator.didResignActive()
-        cameraController.release()
-        hapticsEngine.close()
+        if (::coordinator.isInitialized) {
+            coordinator.didResignActive()
+        }
+        if (::cameraController.isInitialized) {
+            cameraController.release()
+        }
+        if (::hapticsEngine.isInitialized) {
+            hapticsEngine.close()
+        }
         super.onDestroy()
     }
 
     // MARK: - Incoming Route & Viewer Activation
 
-    private fun applyIncomingRoute(route: FlashIncomingRoute) {
+    private fun resolveInitialCallerPackage(): String? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            runCatching { initialCaller.`package` }.getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { return it }
+        }
+        return callingPackage?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun forwardUnparseableWebIntentToBrowserIfPossible(
+        incomingIntent: Intent?,
+        route: FlashIncomingRoute,
+    ): Boolean {
+        val fallbackUrl = FlashIncomingIntentRouter.browserFallbackUrl(
+            action = incomingIntent?.action,
+            dataUriString = incomingIntent?.dataString,
+            resolvedRoute = route,
+        ) ?: return false
+        val browserIntent = buildExternalBrowserFallbackIntent(this, Uri.parse(fallbackUrl)) ?: return false
+        return runCatching {
+            startActivity(browserIntent)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun applyIncomingRoute(
+        route: FlashIncomingRoute,
+        verifiedCallerPackage: String?,
+    ) {
         cameraController.stopRecording()
         val threadKey = when (route) {
             is FlashIncomingRoute.AttachmentPicker -> FlashConversationIdentity.key(
                 routeKind = "picker",
-                callingPackage = callingPackage,
+                callingPackage = verifiedCallerPackage,
                 suppliedConversationKey = route.threadKey,
                 anonymousIntentId = anonymousIntentId,
             )
             is FlashIncomingRoute.DirectCompose -> FlashConversationIdentity.key(
                 routeKind = "compose",
-                callingPackage = callingPackage,
+                callingPackage = verifiedCallerPackage,
                 suppliedConversationKey = route.threadKey,
                 anonymousIntentId = anonymousIntentId,
             )
@@ -261,44 +347,52 @@ class FlashMessagesActivity : ComponentActivity() {
     }
 
     private fun openIncomingFlashAsync(route: FlashIncomingRoute.OpenReceivedFlash) {
-        val mediaUri = route.mediaUriString
         val linkUrl = route.link?.canonicalAppLink
-        if (mediaUri == null || !FlashReceivedMediaAccess.hasAuthorizedReadAccess(
-                context = this,
-                intent = intent,
-                uriString = mediaUri,
-                trustedInternalLaunch = currentIntentLaunchedBySelf,
-            )
-        ) {
+        // Pure synchronous intent/flag/authority validation; never runs Binder IPC on Main (F219).
+        val allowedUri = FlashReceivedMediaAccess.hasAuthorizedIntentGrant(
+            context = this,
+            intent = intent,
+            uriString = route.mediaUriString,
+            trustedInternalLaunch = currentIntentLaunchedBySelf,
+        )
+        if (allowedUri == null) {
             coordinator.replyInConversation()
-            return
-        }
-
-        if (route.mediaTypeHint == CaptureMediaType.PHOTO) {
-            coordinator.openReceivedFlash(
-                linkUrl = linkUrl,
-                mediaUriString = mediaUri,
-                mediaType = CaptureMediaType.PHOTO,
-                shouldExpire = route.shouldExpire,
-                isPending = false,
-                isMediaReadable = true,
-            )
             return
         }
 
         coordinator.beginValidatingReceivedMedia()
         val validationRequestId = coordinator.currentRequestId
         lifecycleScope.launch {
+            val isReadable = FlashReceivedMediaAccess.probeReadableContentUri(
+                context = this@FlashMessagesActivity,
+                allowedUri = allowedUri,
+            )
+            if (coordinator.currentRequestId != validationRequestId) return@launch
+            if (!isReadable) {
+                coordinator.replyInConversation()
+                return@launch
+            }
+            if (route.mediaTypeHint == CaptureMediaType.PHOTO) {
+                coordinator.openReceivedFlash(
+                    linkUrl = linkUrl,
+                    mediaUriString = allowedUri,
+                    mediaType = CaptureMediaType.PHOTO,
+                    shouldExpire = route.shouldExpire,
+                    isPending = false,
+                    isMediaReadable = true,
+                )
+                return@launch
+            }
             val inferredType = route.mediaTypeHint ?: withContext(Dispatchers.IO) {
-                inferMediaTypeFromUriOrResolver(mediaUri)
+                inferMediaTypeFromUriOrResolver(allowedUri)
             }
             if (coordinator.currentRequestId != validationRequestId) return@launch
             if (inferredType == CaptureMediaType.VIDEO) {
-                val isValid = FlashVideoValidator.validateLocalVideo(this@FlashMessagesActivity, mediaUri)
+                val isValid = FlashVideoValidator.validateLocalVideo(this@FlashMessagesActivity, allowedUri)
                 if (coordinator.currentRequestId != validationRequestId) return@launch
                 coordinator.openReceivedFlash(
                     linkUrl = linkUrl,
-                    mediaUriString = mediaUri,
+                    mediaUriString = allowedUri,
                     mediaType = CaptureMediaType.VIDEO,
                     shouldExpire = route.shouldExpire,
                     isPending = false,
@@ -307,7 +401,7 @@ class FlashMessagesActivity : ComponentActivity() {
             } else {
                 coordinator.openReceivedFlash(
                     linkUrl = linkUrl,
-                    mediaUriString = mediaUri,
+                    mediaUriString = allowedUri,
                     mediaType = CaptureMediaType.PHOTO,
                     shouldExpire = route.shouldExpire,
                     isPending = false,
@@ -494,8 +588,49 @@ class FlashMessagesActivity : ComponentActivity() {
             if (!flashLink.isNullOrBlank()) {
                 putExtra(FlashMessageLink.EXTRA_FLASH_LINK, flashLink)
             }
+            putExtra(
+                InternalViewerLaunchTokens.EXTRA_INTERNAL_VIEWER_NONCE,
+                InternalViewerLaunchTokens.issue(mediaUri.toString()),
+            )
             clipData = ClipData.newUri(context.contentResolver, "Received flash", mediaUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        /**
+         * Resolves an external `CATEGORY_BROWSABLE` activity for [uri], strictly excluding this
+         * app's own [Context.getPackageName] so non-flash web URLs fall back cleanly to a browser
+         * instead of looping back into [FlashMessagesActivity] (F125).
+         */
+        internal fun buildExternalBrowserFallbackIntent(
+            context: Context,
+            uri: Uri,
+        ): Intent? {
+            val probeIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            val candidates = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.packageManager.queryIntentActivities(
+                        probeIntent,
+                        PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.packageManager.queryIntentActivities(probeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                }
+            }.getOrDefault(emptyList())
+
+            val externalActivity = candidates
+                .mapNotNull { it.activityInfo }
+                .firstOrNull { info ->
+                    info.exported && !info.packageName.equals(context.packageName, ignoreCase = true)
+                } ?: return null
+
+            return Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                component = ComponentName(externalActivity.packageName, externalActivity.name)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
 
         /**
@@ -539,4 +674,76 @@ class FlashMessagesActivity : ComponentActivity() {
             }
         }
     }
+}
+
+/**
+ * In-process, unforgeable one-time launch token store binding internal
+ * [FlashMessagesActivity.createViewerIntent] launches to a specific target `Uri` (F258).
+ * Works uniformly across minSdk 29+ and both `onCreate` and `singleTop` `onNewIntent` deliveries.
+ */
+internal object InternalViewerLaunchTokens {
+    const val EXTRA_INTERNAL_VIEWER_NONCE: String = "com.joeblau.flashpaper.extra.INTERNAL_VIEWER_NONCE"
+    private const val NONCE_BYTES: Int = 32
+    private const val MAX_PENDING_TOKENS: Int = 64
+    private const val TOKEN_TTL_MS: Long = 60_000L
+
+    private data class PendingToken(
+        val uriString: String,
+        val expiresAtMs: Long,
+    )
+
+    private val secureRandom = SecureRandom()
+    private val pending = LinkedHashMap<String, PendingToken>()
+
+    @Synchronized
+    fun issue(
+        uriString: String,
+        nowMs: Long = defaultClockMs(),
+    ): String {
+        pruneExpiredLocked(nowMs)
+        val raw = ByteArray(NONCE_BYTES)
+        secureRandom.nextBytes(raw)
+        val token = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
+        pending[token] = PendingToken(uriString = uriString, expiresAtMs = nowMs + TOKEN_TTL_MS)
+        while (pending.size > MAX_PENDING_TOKENS) {
+            val eldestKey = pending.entries.firstOrNull()?.key ?: break
+            pending.remove(eldestKey)
+        }
+        return token
+    }
+
+    @Synchronized
+    fun consume(
+        intent: Intent?,
+        expectedUriString: String?,
+        nowMs: Long = defaultClockMs(),
+    ): Boolean {
+        val token = intent?.getStringExtra(EXTRA_INTERNAL_VIEWER_NONCE)
+        intent?.removeExtra(EXTRA_INTERNAL_VIEWER_NONCE)
+        if (token.isNullOrBlank() || expectedUriString.isNullOrBlank()) return false
+        pruneExpiredLocked(nowMs)
+        val entry = pending[token] ?: return false
+        if (entry.uriString != expectedUriString) return false
+        pending.remove(token)
+        return true
+    }
+
+    @Synchronized
+    internal fun clearForTests() {
+        pending.clear()
+    }
+
+    private fun pruneExpiredLocked(nowMs: Long) {
+        val iterator = pending.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next().value
+            if (nowMs > entry.expiresAtMs) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun defaultClockMs(): Long = runCatching {
+        SystemClock.elapsedRealtime()
+    }.getOrElse { System.nanoTime() / 1_000_000L }
 }

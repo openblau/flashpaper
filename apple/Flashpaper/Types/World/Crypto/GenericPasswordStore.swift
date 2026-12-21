@@ -117,6 +117,8 @@ nonisolated struct IdentityKeyStore {
         Constant.publicSigningKey,
         Constant.legacyPrivateEncryptionKey,
     ]
+    private static let identityBundleVersion: UInt8 = 1
+    private static let identityBundleByteCount = 65
 
     let scope: AccountScope
     let defaults: UserDefaults
@@ -164,8 +166,116 @@ nonisolated struct IdentityKeyStore {
         try passwords.deleteKey(account: stagedAccount(base, update: update))
     }
 
+    /// Stores both private identity keys together in a single atomic Keychain item so an
+    /// interrupted commit can never leave an encryption key without its signing key.
+    func storeIdentityBundle(encryption: Curve25519.KeyAgreement.PrivateKey,
+                             signing: Curve25519.Signing.PrivateKey,
+                             update: UUID? = nil) throws {
+        var payload = Data(capacity: Self.identityBundleByteCount)
+        payload.append(Self.identityBundleVersion)
+        payload.append(encryption.rawRepresentation)
+        payload.append(signing.rawRepresentation)
+        guard payload.count == Self.identityBundleByteCount else {
+            throw CloudKitSyncError.incompleteLocalIdentity
+        }
+        let slot = update.map { stagedAccount(Constant.identityKeyBundle, update: $0) } ?? account(Constant.identityKeyBundle)
+        try passwords.storeData(payload, account: slot)
+    }
+
+    /// Reads the atomic single-item Keychain identity bundle.
+    /// Propagates `KeyStoreError` (e.g. locked Keychain) and throws `incompleteLocalIdentity` for corrupt bytes.
+    func readIdentityBundle(update: UUID? = nil) throws -> (encryption: Curve25519.KeyAgreement.PrivateKey, signing: Curve25519.Signing.PrivateKey)? {
+        let slot = update.map { stagedAccount(Constant.identityKeyBundle, update: $0) } ?? account(Constant.identityKeyBundle)
+        guard let payload = try passwords.readData(account: slot) else { return nil }
+        guard payload.count == Self.identityBundleByteCount, payload[0] == Self.identityBundleVersion else {
+            throw CloudKitSyncError.incompleteLocalIdentity
+        }
+        do {
+            let encryption = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: payload[1 ..< 33])
+            let signing = try Curve25519.Signing.PrivateKey(rawRepresentation: payload[33 ..< 65])
+            return (encryption, signing)
+        } catch {
+            throw CloudKitSyncError.incompleteLocalIdentity
+        }
+    }
+
+    func deleteIdentityBundle(update: UUID? = nil) throws {
+        let slot = update.map { stagedAccount(Constant.identityKeyBundle, update: $0) } ?? account(Constant.identityKeyBundle)
+        try passwords.deleteKey(account: slot)
+    }
+
+    /// Stages pre-reset private encryption keys under a journal-scoped Keychain slot so that
+    /// committing the replacement identity never loses credentials needed to revoke old peerPush routes.
+    func storeResetRevocationKeys(_ keys: [Curve25519.KeyAgreement.PrivateKey], update: UUID) throws {
+        var unique = [Curve25519.KeyAgreement.PrivateKey]()
+        var seen = Set<Data>()
+        for key in keys where seen.insert(key.publicKey.rawRepresentation).inserted {
+            unique.append(key)
+        }
+        let slot = stagedAccount(Constant.resetRevocationKeys, update: update)
+        guard !unique.isEmpty else {
+            try passwords.deleteKey(account: slot)
+            return
+        }
+        var payload = Data(capacity: 1 + unique.count * 32)
+        payload.append(Self.identityBundleVersion)
+        for key in unique {
+            payload.append(key.rawRepresentation)
+        }
+        try passwords.storeData(payload, account: slot)
+    }
+
+    /// Reads any journal-scoped pre-reset private encryption keys staged for revocation cleanup.
+    func readResetRevocationKeys(update: UUID) throws -> [Curve25519.KeyAgreement.PrivateKey] {
+        let slot = stagedAccount(Constant.resetRevocationKeys, update: update)
+        guard let payload = try passwords.readData(account: slot),
+              payload.count >= 33,
+              payload[0] == Self.identityBundleVersion,
+              (payload.count - 1) % 32 == 0 else { return [] }
+        var keys = [Curve25519.KeyAgreement.PrivateKey]()
+        var offset = 1
+        while offset + 32 <= payload.count {
+            if let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: payload[offset ..< offset + 32]) {
+                keys.append(key)
+            }
+            offset += 32
+        }
+        return keys
+    }
+
+    func deleteResetRevocationKeys(update: UUID) throws {
+        try passwords.deleteKey(account: stagedAccount(Constant.resetRevocationKeys, update: update))
+    }
+
+    /// Reads the active private encryption key while tolerating a missing/corrupt signing key.
+    /// Still propagates `KeyStoreError` (locked Keychain).
+    func readEncryptionKeyBestEffort() throws -> Curve25519.KeyAgreement.PrivateKey? {
+        let bundleSlot = account(Constant.identityKeyBundle)
+        if let payload = try passwords.readData(account: bundleSlot) {
+            if payload.count == Self.identityBundleByteCount, payload[0] == Self.identityBundleVersion,
+               let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: payload[1 ..< 33]) {
+                return key
+            }
+        }
+        guard let raw = try passwords.readData(account: account(Constant.privateEncryptionKey)) else { return nil }
+        return try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw)
+    }
+
+    /// Reads the archived legacy encryption key while tolerating corrupt bytes.
+    /// Still propagates `KeyStoreError` (locked Keychain).
+    func readLegacyEncryptionKeyBestEffort() throws -> Curve25519.KeyAgreement.PrivateKey? {
+        guard let raw = try passwords.readData(account: account(Constant.legacyPrivateEncryptionKey)) else { return nil }
+        return try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw)
+    }
+
     var keyGeneration: Int { defaults.integer(forKey: account(Constant.pkiKeyGeneration)) }
     var rotatedAt: TimeInterval { defaults.double(forKey: account(Constant.legacyEncryptionKeyRotatedAt)) }
+    /// The crypto protocol version that was advertised when `legacyPrivateEncryptionKey` was active.
+    /// Returns `0` when unset (legacy rotations before version tracking were always v1 -> v2).
+    var legacyEncryptionKeyCryptoVersion: Int {
+        defaults.integer(forKey: account(Constant.legacyPrivateEncryptionKeyVersion))
+    }
+
     var hasPendingIdentityUpdate: Bool {
         defaults.data(forKey: account("identity_update_journal_v1")) != nil
     }
@@ -188,7 +298,7 @@ nonisolated struct IdentityKeyStore {
     func activeSigningKeyForSending() throws -> Curve25519.Signing.PrivateKey? {
         guard !hasPendingIdentityUpdate else { throw CloudKitSyncError.incompleteLocalIdentity }
         guard !hasIdentityConflict else { throw CloudKitSyncError.identityActiveOnAnotherDevice }
-        return try readKey(Constant.privateSigningKey)
+        return try IdentityKeySet.load(from: self)?.signing
     }
 
     func setKeyGeneration(_ generation: Int) {
@@ -203,26 +313,69 @@ nonisolated struct IdentityKeyStore {
         }
     }
 
-    /// Copies the old unscoped identity only to its already established owner. All copies
-    /// complete before any unscoped item is removed, so an interrupted migration is retryable.
+    func setLegacyEncryptionKeyCryptoVersion(_ version: Int?) {
+        if let version {
+            defaults.set(version, forKey: account(Constant.legacyPrivateEncryptionKeyVersion))
+        } else {
+            defaults.removeObject(forKey: account(Constant.legacyPrivateEncryptionKeyVersion))
+        }
+    }
+
+    func hasUnscopedLegacyStorage() throws -> Bool {
+        for base in Self.storageBases {
+            if try passwords.readData(account: base) != nil { return true }
+        }
+        for base in [Constant.pkiKeyGeneration, Constant.legacyEncryptionKeyRotatedAt] {
+            if defaults.object(forKey: base) != nil { return true }
+        }
+        return false
+    }
+
+    /// Reads any unscoped legacy Keychain private keypair so callers can verify ownership
+    /// against CloudKit before adopting it. Propagates `KeyStoreError` on locked Keychain.
+    func readUnscopedLegacyIdentity() throws -> IdentityKeySet? {
+        let encData = try passwords.readData(account: Constant.privateEncryptionKey)
+        let sigData = try passwords.readData(account: Constant.privateSigningKey)
+        guard let encData, let sigData else { return nil }
+        guard let enc = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: encData),
+              let sig = try? Curve25519.Signing.PrivateKey(rawRepresentation: sigData) else { return nil }
+        return IdentityKeySet(encryption: enc, signing: sig)
+    }
+
+    /// Copies the old unscoped identity only to its verified owner. All copies complete before any
+    /// unscoped item is removed, and retries delete all present unscoped keys once every item is
+    /// verified in the owner's scoped slot.
     func migrateLegacyStorage() throws {
-        var copiedAccounts = [String]()
+        var presentKeychainBases = [String]()
         for base in Self.storageBases {
             let scopedAccount = account(base)
-            if try passwords.readData(account: scopedAccount) == nil,
-               let data = try passwords.readData(account: base) {
-                try passwords.storeData(data, account: scopedAccount)
-                copiedAccounts.append(base)
+            if let data = try passwords.readData(account: base) {
+                presentKeychainBases.append(base)
+                if try passwords.readData(account: scopedAccount) == nil {
+                    try passwords.storeData(data, account: scopedAccount)
+                }
             }
+        }
+        // Consolidate migrated individual keys into the atomic identity bundle when both are valid.
+        if try passwords.readData(account: account(Constant.identityKeyBundle)) == nil,
+           let encData = try passwords.readData(account: account(Constant.privateEncryptionKey)),
+           let sigData = try passwords.readData(account: account(Constant.privateSigningKey)),
+           let enc = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: encData),
+           let sig = try? Curve25519.Signing.PrivateKey(rawRepresentation: sigData) {
+            try storeIdentityBundle(encryption: enc, signing: sig)
         }
         for base in [Constant.pkiKeyGeneration, Constant.legacyEncryptionKeyRotatedAt] {
             let scopedKey = account(base)
             if defaults.object(forKey: scopedKey) == nil, let value = defaults.object(forKey: base) {
                 defaults.set(value, forKey: scopedKey)
             }
+            defaults.removeObject(forKey: base)
         }
-        for base in copiedAccounts {
+        for base in presentKeychainBases {
             try passwords.deleteKey(account: base)
+        }
+        if defaults.string(forKey: Constant.legacyPKIOwnerRecordName) == scope.recordName {
+            defaults.removeObject(forKey: Constant.legacyPKIOwnerRecordName)
         }
     }
 }

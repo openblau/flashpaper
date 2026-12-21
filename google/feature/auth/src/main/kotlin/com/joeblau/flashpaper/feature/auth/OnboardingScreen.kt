@@ -91,6 +91,7 @@ import com.joeblau.flashpaper.core.model.AppPreferencesRepository
 import com.joeblau.flashpaper.core.model.AuthState
 import com.joeblau.flashpaper.core.model.AuthRepository
 import com.joeblau.flashpaper.core.model.FlashUser
+import com.joeblau.flashpaper.core.model.GlobalSensorPauses
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.SensorSetting
@@ -98,6 +99,7 @@ import com.joeblau.flashpaper.core.model.UserRepository
 import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
 import com.joeblau.flashpaper.core.sensors.SensorAccess
 import com.joeblau.flashpaper.core.sensors.SensorSharingPrompt
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlin.math.min
 import com.joeblau.flashpaper.core.design.R as DesignR
@@ -434,6 +436,38 @@ private val PromptedPermissionsSaver = Saver<Set<String>, ArrayList<String>>(
  * CRITICAL: Wrapped in `FlashpaperTheme(followSystemTheme = true)` so Onboarding dynamically
  * follows system Light/Dark mode (matching Apple's `AppDelegate.swift:56-57` split).
  */
+/**
+ * Account-tagged sensor decision snapshot hydrated for onboarding step planning (F154).
+ * Ensures stale decisions from a previous account or unhydrated default `false` flags never drive
+ * [OnboardingFlowPlanner.nextStepAfter].
+ */
+internal data class AccountOnboardingSensorState(
+    val accountUid: String?,
+    val globalPauses: GlobalSensorPauses = GlobalSensorPauses(),
+    val hasWeatherDecision: Boolean = globalPauses.hasWeatherConsent || globalPauses.weatherPaused,
+)
+
+internal suspend fun loadOnboardingSensorStateForAccount(
+    accountUid: String?,
+    preferencesRepository: AppPreferencesRepository,
+    groupCapturePreferencesStore: GroupCapturePreferencesStore?,
+): AccountOnboardingSensorState {
+    if (accountUid == null) {
+        return AccountOnboardingSensorState(
+            accountUid = null,
+            globalPauses = GlobalSensorPauses(),
+            hasWeatherDecision = false,
+        )
+    }
+    val pauses = preferencesRepository.readGlobalSensorPausesForAccount(accountUid)
+    val storeDecision = groupCapturePreferencesStore?.hasWeatherDecision(accountUid) ?: false
+    return AccountOnboardingSensorState(
+        accountUid = accountUid,
+        globalPauses = pauses,
+        hasWeatherDecision = storeDecision || pauses.hasWeatherConsent || pauses.weatherPaused,
+    )
+}
+
 @Composable
 fun OnboardingScreen(
     authRepository: AuthRepository,
@@ -444,6 +478,8 @@ fun OnboardingScreen(
     modifier: Modifier = Modifier,
     suggestedProfileName: () -> String? = { null },
     onProfileSetupSkipped: suspend (FlashUser) -> Unit = {},
+    onProfileSetupCompleted: suspend (FlashUser) -> Unit = onProfileSetupSkipped,
+    profileSaveScope: CoroutineScope? = null,
     profileSetupContent: @Composable (
         user: FlashUser,
         suggestedName: String?,
@@ -458,6 +494,7 @@ fun OnboardingScreen(
             suggestedName = suggestedName,
             onComplete = onComplete,
             onDismiss = onDismiss,
+            saveScope = profileSaveScope,
         )
     },
     groupCapturePreferencesStore: GroupCapturePreferencesStore? = null,
@@ -481,8 +518,10 @@ fun OnboardingScreen(
         val reduceMotion = reduceMotionOverride ?: remember(context) { isSystemReduceMotionEnabled(context) }
         val slideOffsetPx = remember(density) { with(density) { 24.dp.roundToPx() } }
         val latestEnvironmentOverride by rememberUpdatedState(environmentOverride)
+        val authState by authRepository.authState.collectAsStateWithLifecycle()
         val globalSensorPauses by preferencesRepository.globalSensorPauses.collectAsStateWithLifecycle()
         val onboardingUser by userRepository.currentUser.collectAsStateWithLifecycle()
+        val onboardingAccountUid = onboardingUser?.uid ?: (authState as? AuthState.SignedIn)?.user?.uid
 
         var currentStep by rememberSaveable(initialStep) { mutableStateOf(initialStep) }
         var isLoading by remember { mutableStateOf(false) }
@@ -491,7 +530,10 @@ fun OnboardingScreen(
             mutableStateOf(emptySet<String>())
         }
         var awaitingSettingsReturnForStep by rememberSaveable { mutableStateOf<OnboardingStep?>(null) }
-        var weatherDecisionMade by rememberSaveable { mutableStateOf(false) }
+        var weatherDecisionMade by rememberSaveable(onboardingAccountUid) { mutableStateOf(false) }
+        var hydratedSensorState by remember(onboardingAccountUid) {
+            mutableStateOf<AccountOnboardingSensorState?>(null)
+        }
         var showWeatherConsentDialog by rememberSaveable { mutableStateOf(false) }
         var pendingProfileUser by rememberSaveable(stateSaver = PendingProfileUserSaver) {
             mutableStateOf<FlashUser?>(null)
@@ -501,12 +543,21 @@ fun OnboardingScreen(
         var completionTriggered by remember { mutableStateOf(false) }
         var resumeRefreshTick by rememberSaveable { mutableIntStateOf(0) }
 
+        val activeSensorPauses = remember(onboardingAccountUid, hydratedSensorState, globalSensorPauses) {
+            val hydrated = hydratedSensorState
+            when {
+                onboardingAccountUid == null -> globalSensorPauses
+                hydrated != null && hydrated.accountUid == onboardingAccountUid -> hydrated.globalPauses
+                else -> GlobalSensorPauses()
+            }
+        }
+
         val liveEnv = remember(
             environmentOverride,
             currentStep,
             promptedPermissions,
             weatherDecisionMade,
-            globalSensorPauses,
+            activeSensorPauses,
             resumeRefreshTick,
         ) {
             environmentOverride ?: inspectOnboardingEnvironment(
@@ -514,33 +565,37 @@ fun OnboardingScreen(
                 promptedPermissions = promptedPermissions,
                 hasWeatherDecision = weatherDecisionMade,
             ).copy(
-                hasLocationDecision = globalSensorPauses.hasLocationConsent || globalSensorPauses.locationPaused,
-                hasMotionDecision = globalSensorPauses.hasMotionConsent || globalSensorPauses.motionPaused,
+                hasLocationDecision = activeSensorPauses.hasLocationConsent || activeSensorPauses.locationPaused,
+                hasMotionDecision = activeSensorPauses.hasMotionConsent || activeSensorPauses.motionPaused,
             )
         }
 
-        LaunchedEffect(groupCapturePreferencesStore, preferencesRepository, onboardingUser?.uid) {
-            // #101: re-evaluate when the onboarding account changes. #95: no account, no stored decision.
-            val accountUid = onboardingUser?.uid
-                ?: (authRepository.authState.value as? AuthState.SignedIn)?.user?.uid
-            val storeDecision = if (accountUid == null) {
-                false
-            } else {
-                groupCapturePreferencesStore?.hasWeatherDecision(accountUid) ?: false
-            }
-            val pauses = preferencesRepository.globalSensorPauses.value
-            if (storeDecision || pauses.hasWeatherConsent || pauses.weatherPaused) {
-                weatherDecisionMade = true
-            }
+        LaunchedEffect(groupCapturePreferencesStore, preferencesRepository, onboardingAccountUid) {
+            // #101 / F154: unconditionally re-evaluate and reset when the onboarding account changes.
+            // #95: no account, no stored decision.
+            val hydrated = loadOnboardingSensorStateForAccount(
+                accountUid = onboardingAccountUid,
+                preferencesRepository = preferencesRepository,
+                groupCapturePreferencesStore = groupCapturePreferencesStore,
+            )
+            hydratedSensorState = hydrated
+            weatherDecisionMade = hydrated.hasWeatherDecision
         }
 
-        fun currentEnvironment(): OnboardingEnvironment {
+        fun currentEnvironment(
+            pausesOverride: GlobalSensorPauses? = null,
+            weatherDecisionOverride: Boolean? = null,
+        ): OnboardingEnvironment {
             latestEnvironmentOverride?.let { return it }
-            val pauses = preferencesRepository.globalSensorPauses.value
+            val pauses = pausesOverride ?: when {
+                onboardingAccountUid == null -> preferencesRepository.globalSensorPauses.value
+                hydratedSensorState?.accountUid == onboardingAccountUid -> hydratedSensorState!!.globalPauses
+                else -> GlobalSensorPauses()
+            }
             return inspectOnboardingEnvironment(
                 context = context,
                 promptedPermissions = promptedPermissions,
-                hasWeatherDecision = weatherDecisionMade,
+                hasWeatherDecision = weatherDecisionOverride ?: weatherDecisionMade,
             ).copy(
                 hasLocationDecision = pauses.hasLocationConsent || pauses.locationPaused,
                 hasMotionDecision = pauses.hasMotionConsent || pauses.motionPaused,
@@ -575,10 +630,17 @@ fun OnboardingScreen(
             }
         }
 
-        fun advanceAfter(step: OnboardingStep) {
+        fun advanceAfter(
+            step: OnboardingStep,
+            pausesOverride: GlobalSensorPauses? = null,
+            weatherDecisionOverride: Boolean? = null,
+        ) {
             errorMessage = null
             isLoading = false
-            val env = currentEnvironment()
+            val env = currentEnvironment(
+                pausesOverride = pausesOverride,
+                weatherDecisionOverride = weatherDecisionOverride,
+            )
             val next = OnboardingFlowPlanner.nextStepAfter(step, env)
             if (next != null) {
                 currentStep = next
@@ -605,8 +667,33 @@ fun OnboardingScreen(
                             else -> error("Unexpected sharing step: $step")
                         }
                     }
-                    if (step == OnboardingStep.WEATHER) weatherDecisionMade = true
-                    advanceAfter(step)
+                    val activeUid = onboardingUser?.uid
+                        ?: (authRepository.authState.value as? AuthState.SignedIn)?.user?.uid
+                    val refreshed = if (activeUid != null) {
+                        loadOnboardingSensorStateForAccount(
+                            accountUid = activeUid,
+                            preferencesRepository = preferencesRepository,
+                            groupCapturePreferencesStore = groupCapturePreferencesStore,
+                        )
+                    } else {
+                        val pauses = preferencesRepository.globalSensorPauses.value
+                        AccountOnboardingSensorState(
+                            accountUid = null,
+                            globalPauses = pauses,
+                            hasWeatherDecision = weatherDecisionMade ||
+                                step == OnboardingStep.WEATHER ||
+                                pauses.hasWeatherConsent ||
+                                pauses.weatherPaused,
+                        )
+                    }
+                    hydratedSensorState = refreshed
+                    val nextWeatherDecision = refreshed.hasWeatherDecision || step == OnboardingStep.WEATHER
+                    weatherDecisionMade = nextWeatherDecision
+                    advanceAfter(
+                        step = step,
+                        pausesOverride = refreshed.globalPauses,
+                        weatherDecisionOverride = nextWeatherDecision,
+                    )
                 } catch (_: java.io.IOException) {
                     isLoading = false
                     showError("Couldn’t save your sharing choice. Please try again.")
@@ -735,15 +822,27 @@ fun OnboardingScreen(
 
         suspend fun handleSignedInUser(user: FlashUser) {
             haptics.play(HapticCue.SELECTION)
+            val hydrated = loadOnboardingSensorStateForAccount(
+                accountUid = user.uid,
+                preferencesRepository = preferencesRepository,
+                groupCapturePreferencesStore = groupCapturePreferencesStore,
+            )
+            hydratedSensorState = hydrated
+            weatherDecisionMade = hydrated.hasWeatherDecision
             val needsSetup = ProfileSetupPolicy.shouldPresent(
                 user = user,
                 duringOnboarding = true,
                 hasCompletedProfileSetup = authRepository.hasCompletedProfileSetup(user.uid),
             )
             if (needsSetup) {
+                isLoading = false
                 pendingProfileUser = user
             } else {
-                advanceAfter(OnboardingStep.GOOGLE_ACCOUNT)
+                advanceAfter(
+                    step = OnboardingStep.GOOGLE_ACCOUNT,
+                    pausesOverride = hydrated.globalPauses,
+                    weatherDecisionOverride = hydrated.hasWeatherDecision,
+                )
             }
         }
 
@@ -751,20 +850,25 @@ fun OnboardingScreen(
             errorMessage = null
             isLoading = true
             scope.launch {
-                val result = SignInRetryPolicy.executeWithSingleRetry {
-                    runCatching {
-                        requestGoogleSignIn?.invoke() ?: Result.failure(
-                            IllegalStateException("Google Sign-In is unavailable on this device."),
-                        )
-                    }.getOrElse { Result.failure(it) }
+                try {
+                    val result = SignInRetryPolicy.executeWithSingleRetry {
+                        runCatching {
+                            requestGoogleSignIn?.invoke() ?: Result.failure(
+                                IllegalStateException("Google Sign-In is unavailable on this device."),
+                            )
+                        }.getOrElse { Result.failure(it) }
+                    }
+                    result.fold(
+                        onSuccess = { user -> handleSignedInUser(user) },
+                        onFailure = { error ->
+                            isLoading = false
+                            showError(SignInRetryPolicy.sanitizeErrorMessage(error))
+                        },
+                    )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    isLoading = false
+                    throw cancelled
                 }
-                isLoading = false
-                result.fold(
-                    onSuccess = { user -> handleSignedInUser(user) },
-                    onFailure = { error ->
-                        showError(SignInRetryPolicy.sanitizeErrorMessage(error))
-                    },
-                )
             }
         }
 
@@ -773,15 +877,20 @@ fun OnboardingScreen(
             errorMessage = null
             isLoading = true
             scope.launch {
-                val result = runCatching { authRepository.signInDemoOffline() }
-                    .getOrElse { Result.failure(it) }
-                isLoading = false
-                result.fold(
-                    onSuccess = { user -> handleSignedInUser(user) },
-                    onFailure = { error ->
-                        showError(SignInRetryPolicy.sanitizeErrorMessage(error))
-                    },
-                )
+                try {
+                    val result = runCatching { authRepository.signInDemoOffline() }
+                        .getOrElse { Result.failure(it) }
+                    result.fold(
+                        onSuccess = { user -> handleSignedInUser(user) },
+                        onFailure = { error ->
+                            isLoading = false
+                            showError(SignInRetryPolicy.sanitizeErrorMessage(error))
+                        },
+                    )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    isLoading = false
+                    throw cancelled
+                }
             }
         }
 
@@ -941,9 +1050,34 @@ fun OnboardingScreen(
             profileSetupContent(
                 signedInUser,
                 suggestedProfileName(),
-                {
-                    pendingProfileUser = null
-                    advanceAfter(OnboardingStep.GOOGLE_ACCOUNT)
+                { completedUser ->
+                    if (!isLoading) {
+                        isLoading = true
+                        scope.launch {
+                            try {
+                                onProfileSetupCompleted(completedUser)
+                                val hydrated = loadOnboardingSensorStateForAccount(
+                                    accountUid = completedUser.uid,
+                                    preferencesRepository = preferencesRepository,
+                                    groupCapturePreferencesStore = groupCapturePreferencesStore,
+                                )
+                                hydratedSensorState = hydrated
+                                weatherDecisionMade = hydrated.hasWeatherDecision
+                                pendingProfileUser = null
+                                advanceAfter(
+                                    step = OnboardingStep.GOOGLE_ACCOUNT,
+                                    pausesOverride = hydrated.globalPauses,
+                                    weatherDecisionOverride = hydrated.hasWeatherDecision,
+                                )
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                isLoading = false
+                                throw cancelled
+                            } catch (_: java.io.IOException) {
+                                isLoading = false
+                                showError("Couldn’t save your profile choice. Please try again.")
+                            }
+                        }
+                    }
                 },
                 {
                     if (!isLoading) {
@@ -951,8 +1085,22 @@ fun OnboardingScreen(
                         scope.launch {
                             try {
                                 onProfileSetupSkipped(signedInUser)
+                                val hydrated = loadOnboardingSensorStateForAccount(
+                                    accountUid = signedInUser.uid,
+                                    preferencesRepository = preferencesRepository,
+                                    groupCapturePreferencesStore = groupCapturePreferencesStore,
+                                )
+                                hydratedSensorState = hydrated
+                                weatherDecisionMade = hydrated.hasWeatherDecision
                                 pendingProfileUser = null
-                                advanceAfter(OnboardingStep.GOOGLE_ACCOUNT)
+                                advanceAfter(
+                                    step = OnboardingStep.GOOGLE_ACCOUNT,
+                                    pausesOverride = hydrated.globalPauses,
+                                    weatherDecisionOverride = hydrated.hasWeatherDecision,
+                                )
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                isLoading = false
+                                throw cancelled
                             } catch (_: java.io.IOException) {
                                 isLoading = false
                                 showError("Couldn’t save your profile choice. Please try again.")

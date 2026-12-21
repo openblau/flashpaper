@@ -11,15 +11,22 @@ import java.util.Base64
 /** Same wire format as PhoneGroupLink.swift. The ID stays in the URL fragment
  * and in the encrypted request. A route digest alone cannot redeem a link. */
 internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
+    internal val bytes: ByteArray
+    val url: String
+    val route: String
+
     init {
         require(owner.size == 32 && offer.action == GroupSignal.Action.INVITE)
         require(offer.generation / 1000 == offer.sentAt)
         require(offer.title == normalizeGroupTitle(offer.title))
+        require(offer.title.encodeToByteArray().size <= MAX_NORMALIZED_GROUP_TITLE_BYTES)
+        val encoded = owner + offer.encode()
+        val token = encoded.web64()
+        require(encoded.size in 86..MAX_RAW_LINK_BYTES && token.length <= MAX_LINK_TOKEN_CHARS)
+        bytes = encoded
+        url = WEB + token
+        route = MessageDigest.getInstance("SHA-256").digest(encoded).web64()
     }
-
-    internal val bytes = owner + offer.encode()
-    val url = WEB + bytes.web64()
-    val route = MessageDigest.getInstance("SHA-256").digest(bytes).web64()
 
     // The separate path lets older Android apps open the browser fallback for query links.
     fun sharingUrl(admin: String?): String {
@@ -106,6 +113,8 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
     )
 
     companion object {
+        internal const val MAX_RAW_LINK_BYTES = 194
+        internal const val MAX_LINK_TOKEN_CHARS = 259
         private const val LANDING = "https://flashpaper-app.web.app/join/"
         const val WEB = LANDING + "#"
         const val APP = "com.joeblau.flashpaper.join://group/#"
@@ -116,7 +125,7 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
         fun canonicalUrl(text: String): String? {
             if (text.length > 1024) return null
             val token = text.substringAfter('#', "")
-            if (token.length !in 115..259) return null
+            if (token.length !in 115..MAX_LINK_TOKEN_CHARS) return null
             val path = text.substringBefore('#').substringBefore('?')
             if (path != LANDING && path != LANDING + "invite" && !text.startsWith(APP)) return null
             return WEB + token
@@ -130,7 +139,7 @@ internal class PhoneGroupLink(val owner: ByteArray, val offer: GroupSignal) {
         fun parse(text: String, now: Long = System.currentTimeMillis(), ownerMinted: Boolean = false): PhoneGroupLink {
             val token = requireNotNull(canonicalUrl(text)).removePrefix(WEB)
             val raw = Base64.getUrlDecoder().decode(token)
-            require(raw.size > 85 && raw.web64() == token)
+            require(raw.size in 86..MAX_RAW_LINK_BYTES && raw.web64() == token)
             val body = raw.copyOfRange(32, raw.size)
             val clock = if (ownerMinted) maxOf(now / 1000, java.nio.ByteBuffer.wrap(body, 5, 8).long) else now / 1000
             val signal = GroupSignal.decode(body, clock)

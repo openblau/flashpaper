@@ -38,7 +38,7 @@ class LaunchAudioEngineAndroidTest {
         val tracks = mutableListOf<FakeLaunchAudioTrack>()
         val engine = createEngine(tracks)
         var completions = 0
-        engine.onFinish = { completions += 1 }
+        engine.attachOnFinish { completions += 1 }
 
         engine.prepare()
         assertEquals(1, tracks.size)

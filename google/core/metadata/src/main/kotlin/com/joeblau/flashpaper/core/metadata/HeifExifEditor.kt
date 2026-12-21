@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets
 internal object HeifExifEditor {
     const val TAG_USER_COMMENT = 0x9286
     private const val TAG_EXIF_IFD_POINTER = 0x8769
+    private val VALID_ILOC_SIZES = setOf(0, 4, 8)
 
     fun isIsoBmffImage(bytes: ByteArray): Boolean =
         bytes.size >= 12 && String(bytes, 4, 4, StandardCharsets.US_ASCII) == "ftyp"
@@ -28,7 +29,7 @@ internal object HeifExifEditor {
         bytes: ByteArray,
         removeTags: Set<Int>,
         rewriteUserComment: ((ByteArray) -> ByteArray?)?,
-    ): ByteArray? = runCatching {
+    ): ByteArray? = try {
         val range = locateExifTiff(bytes) ?: return null
         val out = bytes.copyOf()
         val tiff = Tiff(out, range.first, range.last + 1)
@@ -43,23 +44,31 @@ internal object HeifExifEditor {
             }
         }
         if (changed) out else bytes
-    }.getOrNull()
+    } catch (_: Exception) {
+        null
+    }
 
     /** Absolute byte range of the TIFF header and IFDs inside the HEIF `Exif` item. */
     internal fun locateExifTiff(bytes: ByteArray): IntRange? {
         if (!isIsoBmffImage(bytes)) return null
         val meta = boxes(bytes, 0, bytes.size).firstOrNull { it.type == "meta" } ?: return null
+        if (meta.body + 4 > meta.end) return null
         val metaChildren = boxes(bytes, meta.body + 4, meta.end)
         val iinf = metaChildren.firstOrNull { it.type == "iinf" } ?: return null
         val iloc = metaChildren.firstOrNull { it.type == "iloc" } ?: return null
         val idat = metaChildren.firstOrNull { it.type == "idat" }
 
+        if (iinf.body + 4 > iinf.end) return null
         val iinfVersion = bytes[iinf.body].toInt() and 0xff
         val infeStart = iinf.body + 4 + if (iinfVersion == 0) 2 else 4
+        if (infeStart > iinf.end) return null
         val exifItems = boxes(bytes, infeStart, iinf.end).filter { it.type == "infe" }.mapNotNull { infe ->
+            if (infe.body + 4 > infe.end) return@mapNotNull null
             val version = bytes[infe.body].toInt() and 0xff
             if (version < 2) return@mapNotNull null
             var pos = infe.body + 4
+            val idBytes = if (version == 2) 2 else 4
+            if (pos + idBytes + 6 > infe.end) return@mapNotNull null
             val id = if (version == 2) u16(bytes, pos).also { pos += 2 }.toLong() else u32(bytes, pos).also { pos += 4 }
             pos += 2 // item_protection_index
             if (pos + 4 > infe.end) return@mapNotNull null
@@ -67,40 +76,61 @@ internal object HeifExifEditor {
         }.toSet()
         if (exifItems.isEmpty()) return null
 
+        if (iloc.body + 6 > iloc.end) return null
         val version = bytes[iloc.body].toInt() and 0xff
+        if (version !in 0..2) return null
         var pos = iloc.body + 4
         val offsetSize = (bytes[pos].toInt() shr 4) and 0xf
         val lengthSize = bytes[pos].toInt() and 0xf
         val baseOffsetSize = (bytes[pos + 1].toInt() shr 4) and 0xf
         val indexSize = if (version == 1 || version == 2) bytes[pos + 1].toInt() and 0xf else 0
+        if (offsetSize !in VALID_ILOC_SIZES ||
+            lengthSize !in VALID_ILOC_SIZES ||
+            baseOffsetSize !in VALID_ILOC_SIZES ||
+            indexSize !in VALID_ILOC_SIZES
+        ) return null
         pos += 2
+        val itemCountBytes = if (version < 2) 2 else 4
+        if (pos + itemCountBytes > iloc.end) return null
         val itemCount = if (version < 2) u16(bytes, pos).toLong().also { pos += 2 } else u32(bytes, pos).also { pos += 4 }
+        val itemIdBytes = if (version < 2) 2 else 4
+        val constructionBytes = if (version == 1 || version == 2) 2 else 0
+        val fixedItemHeaderBytes = itemIdBytes + constructionBytes + 2 + baseOffsetSize + 2
+        if (itemCount > (iloc.end - pos).toLong() / fixedItemHeaderBytes.toLong()) return null
+        val extentStride = indexSize + offsetSize + lengthSize
+
         for (i in 0 until itemCount) {
+            if (iloc.end - pos < fixedItemHeaderBytes) return null
             val itemId = if (version < 2) u16(bytes, pos).toLong().also { pos += 2 } else u32(bytes, pos).also { pos += 4 }
             val construction = if (version == 1 || version == 2) (u16(bytes, pos) and 0xf).also { pos += 2 } else 0
             val dataReference = u16(bytes, pos).also { pos += 2 }
             val baseOffset = uN(bytes, pos, baseOffsetSize).also { pos += baseOffsetSize }
             val extentCount = u16(bytes, pos).also { pos += 2 }
-            val extents = List(extentCount) {
-                pos += indexSize
-                val extentOffset = uN(bytes, pos, offsetSize).also { pos += offsetSize }
-                val extentLength = uN(bytes, pos, lengthSize).also { pos += lengthSize }
-                extentOffset to extentLength
+            if (extentCount > 0) {
+                if (extentStride <= 0) return null
+                val extentBytes = extentCount.toLong() * extentStride.toLong()
+                if (extentBytes > (iloc.end - pos).toLong()) return null
             }
-            if (pos > iloc.end) return null
-            if (itemId !in exifItems) continue
-            if (dataReference != 0 || extents.size != 1) return null
-            val (extentOffset, extentLength) = extents.single()
+            if (itemId !in exifItems) {
+                pos += (extentCount.toLong() * extentStride.toLong()).toInt()
+                continue
+            }
+            if (dataReference != 0 || extentCount != 1) return null
+            pos += indexSize
+            val extentOffset = uN(bytes, pos, offsetSize).also { pos += offsetSize }
+            val extentLength = uN(bytes, pos, lengthSize).also { pos += lengthSize }
             val origin = when (construction) {
                 0 -> 0L
                 1 -> (idat ?: return null).body.toLong()
                 else -> return null
             }
+            if (baseOffset > bytes.size || extentOffset > bytes.size || extentLength > bytes.size) return null
             val start = origin + baseOffset + extentOffset
             val end = start + extentLength
-            if (extentLength < 4 || start < 0 || end > bytes.size) return null
-            val tiffStart = start + 4 + u32(bytes, start.toInt())
-            if (tiffStart + 8 > end) return null
+            if (extentLength < 4 || start < 0 || end < start || end > bytes.size) return null
+            val tiffOffsetInItem = u32(bytes, start.toInt())
+            val tiffStart = start + 4L + tiffOffsetInItem
+            if (tiffStart < start + 4L || tiffStart + 8L > end) return null
             return tiffStart.toInt() until end.toInt()
         }
         return null

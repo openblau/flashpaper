@@ -71,6 +71,7 @@ class GroupRepositoryFirestoreCallSiteTest {
             val groups = CloudGroupRepository(dataStore, tempFolder.newFolder(), auth, scope = scope).apply {
                 groupBatchCommitter = { writes -> batches += writes }
                 ownerDriveEmailLookup = { "alice@example.com" }
+                serverGroupOwnerLookup = { ServerGroupOwner("alice", 0L) }
             }
             block(Harness(groups, drive, batches))
         } finally {
@@ -96,11 +97,24 @@ class GroupRepositoryFirestoreCallSiteTest {
             val batch = h.batches.single()
             assertEquals(listOf("groups/${shared.id}"), batch.map { it.path })
             assertTrue("Every write must stay off invites/*: $batch", batch.none { it.path.startsWith("invites/") })
-            val groupWrite = batch.single() as GroupWrite.Set
-            assertTrue("The edit merges into the group document.", groupWrite.merge)
+            val groupWrite = batch.single() as GroupWrite.Update
             assertEquals("Renamed", groupWrite.data[CloudSchema.GroupKey.NAME.rawValue])
-            for (key in listOf("shareUrl", "activeInviteToken", "inviteToken", "expiresAtEpochMs", "createdAt")) {
-                assertFalse("The group edit must not carry invite field $key.", key in groupWrite.data)
+            val allowedMetadataKeys = setOf(
+                "name",
+                "avatar",
+                "iconSpecJson",
+                "isReadOnly",
+                "publicPermission",
+                "ownerDriveEmail",
+                "updatedAtEpochMs",
+                "hasActiveInvite",
+            )
+            assertTrue(
+                "Metadata update keys must stay within firestore.rules allowlist: ${groupWrite.data.keys}",
+                groupWrite.data.keys.all { it in allowedMetadataKeys },
+            )
+            for (key in listOf("id", "creator", "ownerUid", "createdAtEpochMs", "members", "memberUids", "userCount", "shareUrl", "activeInviteToken", "inviteToken", "expiresAtEpochMs", "createdAt")) {
+                assertFalse("The group edit must not carry non-metadata field $key.", key in groupWrite.data)
             }
         }
     }
@@ -127,7 +141,19 @@ class GroupRepositoryFirestoreCallSiteTest {
             h.groups.deleteGroup(emptied.id).getOrThrow()
 
             assertEquals(listOf(emptied.id), lookups)
-            assertEquals(listOf(listOf<GroupWrite>(GroupWrite.Delete("groups/${emptied.id}"))), h.batches.toList())
+            assertEquals(
+                listOf(
+                    listOf<GroupWrite>(
+                        GroupWrite.Set(
+                            path = "deletedGroups/${emptied.id}",
+                            data = mapOf("groupId" to emptied.id, "ownerUid" to "alice"),
+                            merge = false,
+                        ),
+                        GroupWrite.Delete("groups/${emptied.id}"),
+                    ),
+                ),
+                h.batches.toList(),
+            )
             assertTrue(h.groups.groups.value.isEmpty())
             assertNull(h.drive.files["alice-group-${emptied.id}"])
         }

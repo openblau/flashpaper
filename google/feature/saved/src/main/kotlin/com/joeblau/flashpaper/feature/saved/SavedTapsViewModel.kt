@@ -8,7 +8,9 @@ import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.SavedTapRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -148,6 +150,7 @@ class SavedTapsViewModel(
     private val store: SavedTapRepository,
     private val haptics: HapticsEngine,
     private val customScope: CoroutineScope? = null,
+    private val deletionScope: CoroutineScope? = null,
 ) : ViewModel() {
 
     private val scope: CoroutineScope
@@ -384,7 +387,13 @@ class SavedTapsViewModel(
             )
         }
         try {
-            val result = store.removeAll(files)
+            val result = if (deletionScope != null) {
+                deletionScope.async(start = CoroutineStart.UNDISPATCHED) {
+                    store.removeAll(files)
+                }.await()
+            } else {
+                store.removeAll(files)
+            }
             if (result.isSuccess) {
                 haptics.play(HapticCue.SUCCESS)
             } else {
@@ -434,11 +443,16 @@ class SavedTapsViewModel(
         fun factory(
             store: SavedTapRepository,
             haptics: HapticsEngine,
+            deletionScope: CoroutineScope? = null,
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 if (modelClass.isAssignableFrom(SavedTapsViewModel::class.java)) {
-                    return SavedTapsViewModel(store = store, haptics = haptics) as T
+                    return SavedTapsViewModel(
+                        store = store,
+                        haptics = haptics,
+                        deletionScope = deletionScope,
+                    ) as T
                 }
                 throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
             }

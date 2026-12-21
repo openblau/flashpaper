@@ -9,6 +9,7 @@ import Foundation
 nonisolated struct VideoEnvelope: Sendable {
     static let version = 1
     static let maximumMovieBytes = 64 * 1024 * 1024
+    static let retentionTTLSeconds: TimeInterval = 30 * 86_400
     static let routingKeys = [MessageKey.videoManifest, .manifestSignature, .videoReference].map(\.rawValue)
     private static let domain = Data("Flashpaper/video-manifest/v1".utf8)
     private static let wrapper = PublicKeyCryptography(protocolSalt: Data("Flashpaper/video-key/v1".utf8))
@@ -134,11 +135,8 @@ nonisolated struct VideoEnvelope: Sendable {
         "\(recipient)/\(record.recordID.recordName)"
     }
 
-    /// A retry unwraps only the small packet. A new delivery must authenticate and atomically
-    /// persist the full movie before the receipt can leave the device.
-    /// Supports passing `[currentKey, legacyKey]` during graceful key rotation.
-    func receive(for recipient: String, using privateKeys: [Curve25519.KeyAgreement.PrivateKey],
-                 processed: Set<String>, destination: URL? = nil) throws -> (receipt: CKRecord, outputURL: URL?) {
+    private func unwrapKeyMaterial(for recipient: String,
+                                   using privateKeys: [Curve25519.KeyAgreement.PrivateKey]) throws -> KeyMaterial {
         guard let packet = manifest.packets[recipient], !privateKeys.isEmpty else {
             throw PublicKeyCryptography.DecryptionErrors.authenticationError
         }
@@ -158,6 +156,22 @@ nonisolated struct VideoEnvelope: Sendable {
         guard material.key.count == 32, Self.digest(Data(material.receiptName.utf8)) == packet.receiptHash else {
             throw PublicKeyCryptography.DecryptionErrors.authenticationError
         }
+        return material
+    }
+
+    /// Confirms that one of `privateKeys` can unwrap `recipient`'s key packet from the already-fetched
+    /// manifest header before downloading up to 64 MiB of ciphertext.
+    func canUnwrap(for recipient: String, using privateKeys: [Curve25519.KeyAgreement.PrivateKey]) -> Bool {
+        (try? unwrapKeyMaterial(for: recipient, using: privateKeys)) != nil
+    }
+
+    /// A retry unwraps only the small packet. A new delivery must authenticate and atomically
+    /// persist the full movie before the receipt can leave the device.
+    /// Supports passing `[currentKey, legacyKey]` during graceful key rotation.
+    func receive(for recipient: String, using privateKeys: [Curve25519.KeyAgreement.PrivateKey],
+                 processed: Set<String>, destination: URL? = nil) throws -> (receipt: CKRecord, outputURL: URL?) {
+        let material = try unwrapKeyMaterial(for: recipient, using: privateKeys)
+        let aad = manifest.aadBound == true ? (Self.domain + Data(manifest.group.utf8)) : Data()
         var writtenURL: URL?
         if !processed.contains(processedID(for: recipient)) {
             guard let url = (record[MessageKey.ciphertext] as? CKAsset)?.fileURL,
@@ -202,13 +216,20 @@ nonisolated struct VideoEnvelope: Sendable {
 
     struct InboxPlan: Sendable {
         var downloads = [CKRecord.ID]()
+        var downloadHeaders = [CKRecord]()
         var receiptRetries = [CKRecord]()
         var completed = [CKRecord.ID]()
     }
 
     /// Each device writes an independent, idempotent receipt. Delete only when a zone scan
-    /// contains every distinct proof for this specific video, including offline recipients.
-    static func plan(headers: [CKRecord], recipient: String, processed: Set<String>) -> InboxPlan {
+    /// contains every distinct proof for this specific video (pruning departed members when the
+    /// owner supplies the authoritative active participant set, or after the retention TTL expires).
+    static func plan(headers: [CKRecord],
+                     recipient: String,
+                     processed: Set<String>,
+                     activeMembersByGroup: [CKRecord.ID: Set<String>]? = nil,
+                     now: Date? = nil,
+                     retentionTTL: TimeInterval = retentionTTLSeconds) -> InboxPlan {
         var proofs = [CKRecord.ID: Set<Data>]()
         for receipt in headers where receipt.recordType == .videoReceipt {
             guard let video = receipt[MessageKey.videoReference] as? CKRecord.Reference,
@@ -220,15 +241,29 @@ nonisolated struct VideoEnvelope: Sendable {
         var plan = InboxPlan()
         for record in headers where record.recordType == .videoEnvelope {
             guard let envelope = try? VideoEnvelope(record) else { continue }
+            if let now, let created = record.creationDate,
+               WallClock.elapsed(since: created.timeIntervalSince1970, now: now.timeIntervalSince1970) >= retentionTTL {
+                plan.completed.append(record.recordID)
+                continue
+            }
             let packets = envelope.manifest.packets
             let delivered = proofs[record.recordID] ?? []
-            if packets.values.allSatisfy({ delivered.contains($0.receiptHash) }) {
+            let requiredPackets: [Packet]
+            if let activeMembersByGroup,
+               let groupID = record.parent?.recordID,
+               let activeMembers = activeMembersByGroup[groupID] {
+                requiredPackets = packets.filter { activeMembers.contains($0.key) }.map(\.value)
+            } else {
+                requiredPackets = Array(packets.values)
+            }
+            if requiredPackets.allSatisfy({ delivered.contains($0.receiptHash) }) {
                 plan.completed.append(record.recordID)
             } else if let packet = packets[recipient], !delivered.contains(packet.receiptHash) {
                 if processed.contains(envelope.processedID(for: recipient)) {
                     plan.receiptRetries.append(record)
                 } else {
                     plan.downloads.append(record.recordID)
+                    plan.downloadHeaders.append(record)
                 }
             }
         }

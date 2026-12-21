@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper.core.pairing
 
+import android.os.SystemClock
 import com.joeblau.flashpaper.core.model.Constants
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -103,6 +104,10 @@ data class ProximityReading(
     val didStepUpHapticZone: Boolean = false,
 )
 
+internal fun monotonicElapsedMs(): Long =
+    runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L).takeIf { it > 0L }
+        ?: (System.nanoTime() / 1_000_000L)
+
 /**
  * Pure, deterministic proximity state machine translating UWB distance samples into
  * continuous closeness (`0f..1f`), multi-zone haptic step-ups, and a debounced physical
@@ -150,10 +155,10 @@ class ProximityTapDetector(
     private var lastNearTimestampMs: Long? = null
 
     /**
-     * Records a distance sample in meters at [timestampMs] (epoch or monotonic milliseconds)
-     * and returns the updated [ProximityReading].
+     * Records a distance sample in meters at [timestampMs] (monotonic elapsed milliseconds,
+     * immune to wall-clock NTP/NITZ jumps; F194) and returns the updated [ProximityReading].
      */
-    fun record(distanceMeters: Float, timestampMs: Long = System.currentTimeMillis()): ProximityReading {
+    fun record(distanceMeters: Float, timestampMs: Long = monotonicElapsedMs()): ProximityReading {
         if (!distanceMeters.isFinite() || distanceMeters <= 0f) {
             return ProximityReading(
                 distanceMeters = 0f,

@@ -17,38 +17,25 @@ service firebase.storage {
       return /databases/(default)/documents/groups/$(groupId)/members/$(uid);
     }
 
+    function isActiveGroup(groupId) {
+      return groupId != 'public'
+        && firestore.exists(groupPath(groupId))
+        && (!('deleted' in firestore.get(groupPath(groupId)).data) || firestore.get(groupPath(groupId)).data.deleted != true);
+    }
+
     function isGroupOwner(groupId) {
       return isSignedIn()
-        && firestore.exists(groupPath(groupId))
+        && isActiveGroup(groupId)
         && firestore.get(groupPath(groupId)).data.ownerUid == request.auth.uid;
     }
 
     function isAcceptedMember(groupId) {
       return isSignedIn()
-        && firestore.exists(groupPath(groupId))
+        && isActiveGroup(groupId)
         && firestore.exists(memberPath(groupId, request.auth.uid))
         && firestore.get(memberPath(groupId, request.auth.uid)).data.isAccepted == true
         && firestore.get(groupPath(groupId)).data.memberUids is list
         && request.auth.uid in firestore.get(groupPath(groupId)).data.memberUids;
-    }
-
-    function canWriteGroup(groupId) {
-      return isGroupOwner(groupId)
-        || (
-          isAcceptedMember(groupId)
-          && (
-            (firestore.exists(memberPath(groupId, request.auth.uid))
-              && 'permission' in firestore.get(memberPath(groupId, request.auth.uid)).data
-              && firestore.get(memberPath(groupId, request.auth.uid)).data.permission == 'readWrite')
-            || (firestore.exists(groupPath(groupId))
-              && (
-                ('publicPermission' in firestore.get(groupPath(groupId)).data
-                  && firestore.get(groupPath(groupId)).data.publicPermission == 'readWrite')
-                || ('isReadOnly' in firestore.get(groupPath(groupId)).data
-                  && firestore.get(groupPath(groupId)).data.isReadOnly == false)
-              ))
-          )
-        );
     }
 
     // Legacy User Profile Avatars: writes disabled (avatars live in private Drive appDataFolder).

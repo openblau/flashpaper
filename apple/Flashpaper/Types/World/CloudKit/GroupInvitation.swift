@@ -54,7 +54,7 @@ actor GroupInvitationInbox {
                 let id = metadata.share.recordID
                 return "\(id.zoneID.ownerName)/\(id.zoneID.zoneName)/\(id.recordName)"
             },
-            isAllowed: { $0.containerIdentifier == CKContainer.flashpaperContainerIdentifier },
+            isAllowed: { CKContainer.isAllowedGroupShareMetadata($0) },
             encode: { try NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: true) },
             decode: { data in
                 guard let shares = try NSKeyedUnarchiver.unarchivedArrayOfObjects(ofClass: CKShare.Metadata.self, from: data) else {
@@ -82,7 +82,7 @@ actor GroupInvitationInbox {
     }
 
     nonisolated func receive(_ metadata: CKShare.Metadata) {
-        guard metadata.containerIdentifier == CKContainer.flashpaperContainerIdentifier else { return }
+        guard CKContainer.isAllowedGroupShareMetadata(metadata) else { return }
         Task { await queue.process(receiving: metadata) }
     }
 
@@ -131,9 +131,11 @@ actor InvitationQueue<Invite: Sendable> {
     private let env: Environment
     private var account: String?
     private var file: URL { Self.storageURL(base: env.base, account: account) }
+    private var unassignedFile: URL { Self.storageURL(base: env.base, account: nil) }
     private var pending: [Invite] = []
     private var restored = false
     private var processing = false
+    private var hasPendingUnassignedAdoption = false
     private var generation = 0
 
     init(environment: Environment) {
@@ -201,13 +203,103 @@ actor InvitationQueue<Invite: Sendable> {
         AppLogger.cloudKit.error("Set aside an unreadable pending group invitation file")
     }
 
-    func switchAccount(to account: String?) async {
-        guard self.account != account else { return }
+    /// Reads and decodes invites at `url`. Returns `nil` only while protected data is unavailable.
+    private func loadInvites(at url: URL) async -> [Invite]? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let data: Data
+        do {
+            data = try env.readFile(url)
+        } catch {
+            let available = await env.protectedDataAvailable()
+            guard available else {
+                AppLogger.cloudKit.notice("Pending group invitations are still protected")
+                return nil
+            }
+            quarantine(url)
+            return []
+        }
+        do {
+            return try env.decode(data).filter(env.isAllowed)
+        } catch {
+            quarantine(url)
+            return []
+        }
+    }
+
+    func switchAccount(to newAccount: String?) async {
+        guard self.account != newAccount else { return }
+        let previousAccount = self.account
+
+        // Transitioning from signed-out (`nil`) into a verified account claims any invitations
+        // received while signed out and removes the unassigned file so no later account can inherit them.
+        if previousAccount == nil, let target = newAccount {
+            let inMemoryUnassigned = pending
+            var diskUnassigned: [Invite] = []
+            var unassignedLocked = false
+            if !restored {
+                if let loaded = await loadInvites(at: unassignedFile) {
+                    diskUnassigned = loaded
+                } else {
+                    unassignedLocked = true
+                }
+            }
+            // Re-check that another concurrent switch didn't supersede this transition across await.
+            guard self.account == nil else { return }
+
+            generation += 1
+            self.account = target
+            pending = []
+            restored = false
+            processing = false
+            hasPendingUnassignedAdoption = unassignedLocked
+            await env.report(nil)
+
+            var unassigned: [Invite] = []
+            var seen = Set<String>()
+            for invite in diskUnassigned + inMemoryUnassigned {
+                let key = env.key(invite)
+                if seen.insert(key).inserted { unassigned.append(invite) }
+            }
+
+            if unassignedLocked {
+                for invite in unassigned { add(invite) }
+                return
+            }
+
+            let hasUnassignedFile = FileManager.default.fileExists(atPath: unassignedFile.path)
+            if !unassigned.isEmpty || hasUnassignedFile {
+                guard await restoreIfNeeded() else {
+                    for invite in unassigned { add(invite) }
+                    hasPendingUnassignedAdoption = true
+                    return
+                }
+                for invite in unassigned { add(invite) }
+                if !unassigned.isEmpty {
+                    if persist() {
+                        try? FileManager.default.removeItem(at: unassignedFile)
+                        hasPendingUnassignedAdoption = false
+                    } else {
+                        hasPendingUnassignedAdoption = true
+                    }
+                } else {
+                    try? FileManager.default.removeItem(at: unassignedFile)
+                    hasPendingUnassignedAdoption = false
+                }
+            }
+            return
+        }
+
+        // Switching away from an authenticated account (sign-out or account switch) discards any
+        // stranded unassigned file so another account can never claim it.
         generation += 1
-        self.account = account
+        self.account = newAccount
         pending = []
         restored = false
         processing = false
+        hasPendingUnassignedAdoption = false
+        if previousAccount != nil {
+            try? FileManager.default.removeItem(at: unassignedFile)
+        }
         await env.report(nil)
     }
 
@@ -230,9 +322,20 @@ actor InvitationQueue<Invite: Sendable> {
                 return
             }
             for invite in unassigned { add(invite) }
-            if !unassigned.isEmpty {
+            if !unassigned.isEmpty || FileManager.default.fileExists(atPath: unassignedFile.path) {
                 guard persist() else { return }
-                try? FileManager.default.removeItem(at: Self.storageURL(base: env.base, account: nil))
+                try? FileManager.default.removeItem(at: unassignedFile)
+            }
+            hasPendingUnassignedAdoption = false
+        } else if account == activeAccount, activeAccount != nil, hasPendingUnassignedAdoption {
+            guard let diskUnassigned = await loadInvites(at: unassignedFile) else { return }
+            guard account == activeAccount else { return }
+            for invite in diskUnassigned { add(invite) }
+            if persist() {
+                try? FileManager.default.removeItem(at: unassignedFile)
+                hasPendingUnassignedAdoption = false
+            } else {
+                return
             }
         } else if account != activeAccount {
             return

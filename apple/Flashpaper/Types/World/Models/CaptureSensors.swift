@@ -127,12 +127,32 @@ nonisolated struct LocationSnapshot: Sendable {
     }
 
     func fresh(at now: Date = Date()) -> Self? {
-        abs(location.timestamp.timeIntervalSince(now)) <= Self.maximumAge ? self : nil
+        guard CLLocationCoordinate2DIsValid(location.coordinate),
+              location.horizontalAccuracy >= 0,
+              abs(location.timestamp.timeIntervalSince(now)) <= Self.maximumAge else {
+            return nil
+        }
+        return self
     }
 }
 
 struct LocationSnapshotTracker {
     private(set) var current: LocationSnapshot?
+
+    /// Immediately commits a valid, fresh GPS fix without blocking on reverse geocoding,
+    /// rejecting invalid coordinates, negative horizontal accuracy, stale fixes, or
+    /// out-of-order older fixes (F129, F231).
+    mutating func accept(_ location: CLLocation, now: Date = Date()) -> LocationSnapshot? {
+        guard CLLocationCoordinate2DIsValid(location.coordinate),
+              location.horizontalAccuracy >= 0,
+              abs(location.timestamp.timeIntervalSince(now)) <= LocationSnapshot.maximumAge else {
+            return nil
+        }
+        if let existing = current, existing.location.timestamp > location.timestamp {
+            return nil
+        }
+        return update(location)
+    }
 
     mutating func update(_ location: CLLocation) -> LocationSnapshot {
         let snapshot = LocationSnapshot(location: location, address: nil)
@@ -145,6 +165,10 @@ struct LocationSnapshotTracker {
         let snapshot = LocationSnapshot(location: location, address: address)
         current = snapshot
         return snapshot
+    }
+
+    mutating func clear() {
+        current = nil
     }
 }
 
@@ -175,24 +199,28 @@ struct GroupCapturePreferences {
         "camera.sharing.\(setting.rawValue)"
     }
 
-    private func sharingKey(_ setting: Setting) -> String {
-        guard let account else { return legacySharingKey(setting) }
+    private func sharingKey(_ setting: Setting) -> String? {
+        guard let account, !account.isEmpty else { return nil }
         return "camera.sharing.\(account).\(setting.rawValue)"
     }
 
     func migrateLegacySharing() {
         guard account != nil else { return }
         for setting in Setting.allCases {
+            guard let scoped = sharingKey(setting) else { continue }
             let legacy = legacySharingKey(setting)
             guard let value = defaults.object(forKey: legacy) else { continue }
-            if defaults.object(forKey: sharingKey(setting)) == nil {
-                defaults.set(value, forKey: sharingKey(setting))
+            if defaults.object(forKey: scoped) == nil {
+                defaults.set(value, forKey: scoped)
             }
             defaults.removeObject(forKey: legacy)
         }
     }
 
-    var hasWeatherDecision: Bool { defaults.object(forKey: sharingKey(.weather)) != nil }
+    var hasWeatherDecision: Bool {
+        guard let key = sharingKey(.weather) else { return false }
+        return defaults.object(forKey: key) != nil
+    }
 
     // A system location grant can be for weather alone. Only an explicit
     // onboarding choice sets the default for this account's groups.
@@ -257,16 +285,18 @@ struct GroupCapturePreferences {
     // explicit consent to send the approximate area independently of the map.
     subscript(sharing setting: Setting) -> Bool {
         get {
-            defaults.object(forKey: sharingKey(setting)) as? Bool ?? (setting != .weather)
+            guard let key = sharingKey(setting) else { return false }
+            return defaults.object(forKey: key) as? Bool ?? (setting != .weather)
         }
         nonmutating set {
-            defaults.set(newValue, forKey: sharingKey(setting))
+            guard let key = sharingKey(setting) else { return }
+            defaults.set(newValue, forKey: key)
             NotificationCenter.default.post(name: Self.sharingDidChange, object: defaults)
         }
     }
 
     func reconcileLocationAuthorization(_ status: CLAuthorizationStatus) {
-        guard status == .denied || status == .restricted else { return }
+        guard account != nil, status == .denied || status == .restricted else { return }
         if self[sharing: .location] { self[sharing: .location] = false }
         if self[sharing: .weather] { self[sharing: .weather] = false }
     }

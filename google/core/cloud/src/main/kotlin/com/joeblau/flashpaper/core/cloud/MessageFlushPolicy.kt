@@ -206,9 +206,14 @@ object MessageRoutingHelper {
         window: MessageFlushWindow,
         nowEpochMs: Long = System.currentTimeMillis(),
         zoneId: ZoneId = ZoneOffset.UTC,
+        includeIncomingLegacyMoviesForAccountDeletion: Boolean = false,
     ): Boolean {
         if (record.recordType != CloudRecordType.MESSAGE) return false
-        if (record.recordId.startsWith(LEGACY_MOVIE_PREFIX)) return false
+        if (record.recordId.startsWith(LEGACY_MOVIE_PREFIX)) {
+            if (!includeIncomingLegacyMoviesForAccountDeletion || record.recipientUid != currentUserUid) {
+                return false
+            }
+        }
 
         return shouldFlush(
             createdAtEpochMs = record.createdAtEpochMs,

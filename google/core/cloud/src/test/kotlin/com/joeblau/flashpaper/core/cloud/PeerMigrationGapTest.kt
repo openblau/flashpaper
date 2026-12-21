@@ -555,7 +555,7 @@ class PeerMigrationGapTest {
             val channelFromPeer = PeerChannel(peer, local.publicKey)
 
             val firstBox = channelFromPeer.sealBytes(
-                PeerDriveInfo(email = "iphone@example.com", sentAt = System.currentTimeMillis() / 1000).encode(),
+                PeerDriveInfo(email = "iphone@example.com", sentAt = nowMs / 1000).encode(),
             )
             val first = push.receive(mapOf("route" to channelFromPeer.destination, "box" to firstBox))
             assertTrue(first.handled)
@@ -564,7 +564,7 @@ class PeerMigrationGapTest {
             assertEquals(0, requests.count { it["action"] == "silent" })
             nowMs += 31_000L
             val nudgeBox = channelFromPeer.sealBytes(
-                PeerDriveInfo(email = "iphone@example.com", sentAt = System.currentTimeMillis() / 1000).encode(),
+                PeerDriveInfo(email = "iphone@example.com", sentAt = nowMs / 1000).encode(),
             )
             val nudge = push.receive(mapOf("route" to channelFromPeer.destination, "box" to nudgeBox))
             assertTrue(nudge.handled)

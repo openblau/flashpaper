@@ -86,15 +86,6 @@ extension Data {
             return nil
         }
 
-        // Build a clean allowlisted metadata dictionary instead of copying camera Make/Model/Lens/MakerNote.
-        var metadata = [String: Any]()
-        if let orientation = copiedMetadata[kCGImagePropertyOrientation as String] {
-            metadata[kCGImagePropertyOrientation as String] = orientation
-        }
-        metadata[kCGImagePropertyTIFFDictionary as String] = kCFNull
-        metadata[kCGImagePropertyMakerAppleDictionary as String] = kCFNull
-        var exif = [String: Any]()
-
         let exifProperties = EXIFProperties(
             address: address,
             group: name,
@@ -104,36 +95,136 @@ extension Data {
             activity: activity?.rawValue,
             weatherArea: weatherArea?.encoded
         )
+        let exifCommentString = try? JSONEncoder().encode(exifProperties).base64EncodedString()
+        let formattedDate = Formatter.exifDateString(from: date)
+        let orientationNumber: NSNumber? = {
+            guard let raw = copiedMetadata[kCGImagePropertyOrientation as String] as? NSNumber,
+                  raw.intValue != 1 else { return nil }
+            return raw
+        }()
 
-        if let exifCommentString = try? JSONEncoder().encode(exifProperties).base64EncodedString() {
-            exif[kCGImagePropertyExifUserComment as String] = exifCommentString
+        // Build a fresh allowlisted CGImageMetadata (replace, never merge) so camera hardware,
+        // lens, serial, owner, local OffsetTime, {ExifAux}, and {MakerApple} are stripped
+        // losslessly without recompression on JPEG/HEIC (F195), while ImageIO writes EXIF
+        // UserComment (0x9286) as TIFF UNDEFINED (7) with the 8-byte ASCII\0\0\0 prefix (F229).
+        let imageTypeString = imageType as String
+        let supportsLosslessCopy = imageTypeString == "public.jpeg"
+            || imageTypeString == "public.heic"
+            || imageTypeString == "public.heif"
+
+        if supportsLosslessCopy {
+            let cleanMetadata = CGImageMetadataCreateMutable()
+            if let orientationNumber {
+                _ = CGImageMetadataSetValueMatchingImageProperty(
+                    cleanMetadata,
+                    kCGImagePropertyTIFFDictionary,
+                    kCGImagePropertyTIFFOrientation,
+                    orientationNumber
+                )
+            }
+            if let exifCommentString {
+                guard CGImageMetadataSetValueMatchingImageProperty(
+                    cleanMetadata,
+                    kCGImagePropertyExifDictionary,
+                    kCGImagePropertyExifUserComment,
+                    exifCommentString as CFString
+                ) else { return nil }
+            }
+            _ = CGImageMetadataSetValueMatchingImageProperty(
+                cleanMetadata,
+                kCGImagePropertyExifDictionary,
+                kCGImagePropertyExifDateTimeDigitized,
+                formattedDate as CFString
+            )
+            _ = CGImageMetadataSetValueMatchingImageProperty(
+                cleanMetadata,
+                kCGImagePropertyExifDictionary,
+                kCGImagePropertyExifDateTimeOriginal,
+                formattedDate as CFString
+            )
+            _ = CGImageMetadataSetValueMatchingImageProperty(
+                cleanMetadata,
+                kCGImagePropertyExifDictionary,
+                kCGImagePropertyExifOffsetTimeDigitized,
+                "+00:00" as CFString
+            )
+            _ = CGImageMetadataSetValueMatchingImageProperty(
+                cleanMetadata,
+                kCGImagePropertyExifDictionary,
+                kCGImagePropertyExifOffsetTimeOriginal,
+                "+00:00" as CFString
+            )
+
+            if let currentLocation = location, CLLocationCoordinate2DIsValid(currentLocation.coordinate) {
+                _ = CGImageMetadataSetValueMatchingImageProperty(
+                    cleanMetadata,
+                    kCGImagePropertyGPSDictionary,
+                    kCGImagePropertyGPSLatitudeRef,
+                    (currentLocation.coordinate.latitude < 0 ? "S" : "N") as CFString
+                )
+                _ = CGImageMetadataSetValueMatchingImageProperty(
+                    cleanMetadata,
+                    kCGImagePropertyGPSDictionary,
+                    kCGImagePropertyGPSLatitude,
+                    NSNumber(value: abs(currentLocation.coordinate.latitude))
+                )
+                _ = CGImageMetadataSetValueMatchingImageProperty(
+                    cleanMetadata,
+                    kCGImagePropertyGPSDictionary,
+                    kCGImagePropertyGPSLongitudeRef,
+                    (currentLocation.coordinate.longitude < 0 ? "W" : "E") as CFString
+                )
+                _ = CGImageMetadataSetValueMatchingImageProperty(
+                    cleanMetadata,
+                    kCGImagePropertyGPSDictionary,
+                    kCGImagePropertyGPSLongitude,
+                    NSNumber(value: abs(currentLocation.coordinate.longitude))
+                )
+            }
+
+            let destinationData = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(destinationData, imageType, 1, nil) else {
+                return nil
+            }
+            let copyOptions: [CFString: Any] = [
+                kCGImageDestinationMetadata: cleanMetadata,
+                kCGImageDestinationMergeMetadata: false,
+            ]
+            if CGImageDestinationCopyImageSource(destination, source, copyOptions as CFDictionary, nil) {
+                return destinationData as Data
+            }
         }
 
-        let formattedDate = Formatter.exifDateString(from: date)
+        // Fallback for non-JPEG/HEIC formats (e.g. PNG): re-emit from CGImage with allowlisted metadata only.
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        var metadata = [String: Any]()
+        if let orientationNumber {
+            metadata[kCGImagePropertyOrientation as String] = orientationNumber
+        }
+        var exif = [String: Any]()
+        if let exifCommentString {
+            exif[kCGImagePropertyExifUserComment as String] = exifCommentString
+        }
         exif[kCGImagePropertyExifDateTimeDigitized as String] = formattedDate
         exif[kCGImagePropertyExifDateTimeOriginal as String] = formattedDate
         exif[kCGImagePropertyExifOffsetTimeDigitized as String] = "+00:00"
         exif[kCGImagePropertyExifOffsetTimeOriginal as String] = "+00:00"
         metadata[kCGImagePropertyExifDictionary as String] = exif
 
-        if let currentLocation = location {
+        if let currentLocation = location, CLLocationCoordinate2DIsValid(currentLocation.coordinate) {
             metadata[kCGImagePropertyGPSDictionary as String] = [
                 kCGImagePropertyGPSLatitudeRef as String: currentLocation.coordinate.latitude < 0 ? "S" : "N",
                 kCGImagePropertyGPSLatitude as String: abs(currentLocation.coordinate.latitude),
                 kCGImagePropertyGPSLongitudeRef as String: currentLocation.coordinate.longitude < 0 ? "W" : "E",
                 kCGImagePropertyGPSLongitude as String: abs(currentLocation.coordinate.longitude),
             ]
-        } else {
-            // ImageIO otherwise inherits GPS properties from the source.
-            metadata[kCGImagePropertyGPSDictionary as String] = kCFNull
         }
 
         let destinationData = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(destinationData, imageType, 1, nil) else {
             return nil
         }
-
-        CGImageDestinationAddImageFromSource(destination, source, 0, metadata as CFDictionary)
+        CGImageDestinationAddImage(destination, cgImage, metadata as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             return nil
         }

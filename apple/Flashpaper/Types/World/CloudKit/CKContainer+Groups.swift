@@ -2,8 +2,163 @@
 // Copyright (c) 2020 Flashpaper, LLC
 
 import CloudKit
+import Combine
+import CryptoKit
 import os
 import UIKit
+
+/// Account-scoped durable local cache for `Group` record avatar bytes so avatars and `GroupIcon`
+/// metadata survive CloudKit cache purges and app sandbox UUID rotations across `ZoneChangeStore`
+/// lifetimes (F048).
+nonisolated enum GroupAvatarCache {
+    static func directory(base: URL? = nil, account: AccountScope) -> URL {
+        let root = base
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return root
+            .appendingPathComponent("accounts/\(account.identifier)/group-avatars", isDirectory: true)
+    }
+
+    private static func recordPrefix(for recordID: CKRecord.ID, scope: CKDatabase.Scope) -> String {
+        let identity = "\(scope.rawValue)|\(recordID.zoneID.ownerName)|\(recordID.zoneID.zoneName)|\(recordID.recordName)"
+        return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func tagHash(for changeTag: String?) -> String {
+        guard let changeTag, !changeTag.isEmpty else { return "notag" }
+        return SHA256.hash(data: Data(changeTag.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func fileURL(
+        for record: CKRecord,
+        scope: CKDatabase.Scope,
+        account: AccountScope,
+        base: URL? = nil
+    ) -> URL {
+        let prefix = recordPrefix(for: record.recordID, scope: scope)
+        let tag = tagHash(for: record.recordChangeTag)
+        return directory(base: base, account: account).appendingPathComponent("\(prefix)-\(tag).bin")
+    }
+
+    static func store(
+        _ data: Data,
+        for record: CKRecord,
+        scope: CKDatabase.Scope,
+        account: AccountScope,
+        base: URL? = nil
+    ) {
+        guard !data.isEmpty else { return }
+        let dir = directory(base: base, account: account)
+        URL.ensureDirectoryExists(dir)
+        let target = fileURL(for: record, scope: scope, account: account, base: base)
+        do {
+            try data.write(to: target, options: [.atomic, PeerDataProtection.writingOption])
+            let prefix = recordPrefix(for: record.recordID, scope: scope) + "-"
+            let existing = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            for item in existing where item.lastPathComponent.hasPrefix(prefix) && item.lastPathComponent != target.lastPathComponent {
+                try? FileManager.default.removeItem(at: item)
+            }
+        } catch {
+            AppLogger.fileManager.error("Failed caching group avatar: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    static func read(
+        for record: CKRecord,
+        scope: CKDatabase.Scope,
+        account: AccountScope,
+        base: URL? = nil
+    ) -> Data? {
+        let url = fileURL(for: record, scope: scope, account: account, base: base)
+        guard FileManager.default.isReadableFile(atPath: url.path) else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    static func avatarData(
+        for record: CKRecord,
+        scope: CKDatabase.Scope? = nil,
+        account: AccountScope? = nil,
+        base: URL? = nil
+    ) -> Data? {
+        guard let asset = record[GroupKey.avatar] as? CKAsset else { return nil }
+        let resolvedScope = scope ?? ScopedCloudKitRecordID(record: record).scope
+        let resolvedAccount = account ?? AccountScope.current()
+        if let url = asset.fileURL,
+           FileManager.default.isReadableFile(atPath: url.path),
+           let data = try? Data(contentsOf: url), !data.isEmpty {
+            if let resolvedAccount {
+                let target = fileURL(for: record, scope: resolvedScope, account: resolvedAccount, base: base)
+                if !FileManager.default.isReadableFile(atPath: target.path) {
+                    store(data, for: record, scope: resolvedScope, account: resolvedAccount, base: base)
+                }
+            }
+            return data
+        }
+        guard let resolvedAccount else { return nil }
+        return read(for: record, scope: resolvedScope, account: resolvedAccount, base: base)
+    }
+
+    static func hasReadableAvatar(
+        for record: CKRecord,
+        scope: CKDatabase.Scope,
+        account: AccountScope,
+        base: URL? = nil
+    ) -> Bool {
+        guard let asset = record[GroupKey.avatar] as? CKAsset else { return true }
+        if let url = asset.fileURL, FileManager.default.isReadableFile(atPath: url.path) {
+            return true
+        }
+        let target = fileURL(for: record, scope: scope, account: account, base: base)
+        return FileManager.default.isReadableFile(atPath: target.path)
+    }
+
+    static func cacheReadableAvatars(
+        for records: [CKRecord],
+        scope: CKDatabase.Scope,
+        account: AccountScope,
+        base: URL? = nil
+    ) {
+        for record in records {
+            guard let asset = record[GroupKey.avatar] as? CKAsset,
+                  let url = asset.fileURL,
+                  FileManager.default.isReadableFile(atPath: url.path) else { continue }
+            let target = fileURL(for: record, scope: scope, account: account, base: base)
+            if FileManager.default.isReadableFile(atPath: target.path) { continue }
+            if let data = try? Data(contentsOf: url), !data.isEmpty {
+                store(data, for: record, scope: scope, account: account, base: base)
+            }
+        }
+    }
+
+    static func recordsNeedingAvatarRefetch(
+        in records: [CKRecord],
+        scope: CKDatabase.Scope,
+        account: AccountScope,
+        base: URL? = nil
+    ) -> [CKRecord.ID] {
+        records
+            .filter { $0[GroupKey.avatar] is CKAsset && !hasReadableAvatar(for: $0, scope: scope, account: account, base: base) }
+            .map(\.recordID)
+    }
+
+    static func prune(
+        retaining records: [CKRecord],
+        scopes: [CKDatabase.Scope],
+        account: AccountScope,
+        base: URL? = nil
+    ) {
+        let dir = directory(base: base, account: account)
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        var keep = Set<String>()
+        for (index, record) in records.enumerated() where record[GroupKey.avatar] is CKAsset {
+            let scope = scopes.indices.contains(index) ? scopes[index] : ScopedCloudKitRecordID(record: record).scope
+            keep.insert(fileURL(for: record, scope: scope, account: account, base: base).lastPathComponent)
+        }
+        for file in files where !keep.contains(file.lastPathComponent) {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+}
 
 nonisolated enum GroupJoinOutcome: Equatable, Sendable {
     case joined(groupName: String?)
@@ -12,7 +167,7 @@ nonisolated enum GroupJoinOutcome: Equatable, Sendable {
 
 nonisolated enum GroupName {
     static func usable(_ name: String?) -> String? {
-        guard let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let trimmed = name.map(trimTitleEdges),
               !trimmed.isEmpty, trimmed.utf16.count <= 120 else { return nil }
         return trimmed
     }
@@ -23,6 +178,13 @@ extension CKContainer {
     private static var groupRefreshAccount: CKRecord.ID?
     private static var groupSnapshotAccount: CKRecord.ID?
 
+    @MainActor
+    static func cancelActiveGroupRefreshForAccountTransition() {
+        groupRefresh.cancelAndReset()
+        groupRefreshAccount = nil
+        groupSnapshotAccount = nil
+    }
+
     private func verifyGroupOwnership(_ group: CKRecord) async throws -> Bool {
         try await group.hasVerifiedOwnership(currentUserID: userRecordID())
     }
@@ -30,12 +192,13 @@ extension CKContainer {
     /// New groups stay private. Keep existing iCloud memberships when editing older groups.
     func saveGroup(recordID: CKRecord.ID?, name: String, avatar: Data?) async throws -> CKRecord {
         guard let title = GroupName.usable(name) else { throw CocoaError(.validationMissingMandatoryProperty) }
+        let (currentUserID, accountScope) = try await verifiedLiveAccountScope()
 
         let group: CKRecord
         let share: CKShare?
         if let recordID {
             group = try await privateCloudDatabase.record(for: recordID)
-            guard try await verifyGroupOwnership(group) else { throw CKError(.permissionFailure) }
+            guard group.hasVerifiedOwnership(currentUserID: currentUserID) else { throw CKError(.permissionFailure) }
             if let shareID = group.share?.recordID {
                 share = try await privateCloudDatabase.record(for: shareID) as? CKShare
             } else {
@@ -43,7 +206,7 @@ extension CKContainer {
             }
         } else {
             try await ensureSharedZoneExists()
-            let creator = try await currentUserReference()
+            let creator = CKRecord.Reference(recordID: currentUserID, action: .none)
             let id = CKRecord.ID(recordName: UUID().uuidString, zoneID: sharedZoneID)
             group = CKRecord(recordType: .group, recordID: id)
             group[GroupKey.userCount] = 1
@@ -61,36 +224,76 @@ extension CKContainer {
             share?[CKShare.SystemFieldKey.thumbnailImageData] = groupThumbnail(from: avatar)
         }
 
+        guard AccountScope.current() == accountScope else { throw CloudKitSyncError.remoteIdentityChanged }
         let records: [CKRecord] = [group, share].compactMap { $0 }
         let result = try await privateCloudDatabase.modifyRecords(saving: records, deleting: [], atomically: true)
         for saved in result.saveResults.values { _ = try saved.get() }
         guard let saved = try result.saveResults[group.recordID]?.get() else {
             throw CloudKitSyncError.missingShareReference
         }
+        if let avatar {
+            GroupAvatarCache.store(avatar, for: saved, scope: .private, account: accountScope)
+        }
         await fetchAllGroups(afterChange: true)
+        if let published = Current.cloudKitGroupsSubject.value?.first(where: { $0.recordID == saved.recordID }),
+           (published.modificationDate ?? .distantPast) >= (saved.modificationDate ?? .distantPast),
+           (published[GroupKey.name] as? String) == (saved[GroupKey.name] as? String) {
+            return published
+        }
+        if AccountScope.current() == accountScope {
+            Self.mergeSavedGroupIntoSnapshot(saved, account: Current.cloudKitUserSubject.value?.recordID)
+        }
         return Current.cloudKitGroupsSubject.value?.first { $0.recordID == saved.recordID } ?? saved
     }
 
-    // Preparing a share sheet must not change who can access a group.
-    func invitationURL(for group: CKRecord) async throws -> URL {
-        guard group.isOwnedByCurrentUser, let shareID = group.share?.recordID,
-              let share = try await privateCloudDatabase.record(for: shareID) as? CKShare else {
-            throw CloudKitSyncError.missingShareReference
-        }
-        guard share.publicPermission == .readWrite, let url = share.url else {
-            throw CloudKitSyncError.missingShareURL
-        }
-        return url
+    /// Merges a freshly saved owned group into the in-memory group snapshot whenever a post-save
+    /// CloudKit refresh fails or lags, so downstream consumers immediately observe it (F107).
+    @MainActor
+    static func mergeSavedGroupIntoSnapshot(
+        _ saved: CKRecord,
+        account: CKRecord.ID?,
+        subject: CurrentValueSubject<[CKRecord]?, Never> = Current.cloudKitGroupsSubject
+    ) {
+        let existing = Self.previousGroups(subject.value, for: account, loadedAccount: Self.groupSnapshotAccount)
+        let merged = Self.deduplicatedSortedGroups(existing + [saved])
+        Self.groupSnapshotAccount = account
+        subject.send(merged)
     }
 
-    /// Only an explicit owner action can create a new iCloud link for a previously unshared group.
-    func createOrReuseInvitationURL(for group: CKRecord) async throws -> URL {
+    nonisolated static func requiresPublicLinkUpgrade(for share: CKShare) -> Bool {
+        share.publicPermission != .readWrite
+    }
+
+    /// Only an explicit owner action can create or expose a publicly joinable iCloud invite link.
+    /// Existing private or read-only shares throw `shareLinkNotPublic` unless the owner explicitly confirms upgrading.
+    func createOrReuseInvitationURL(for group: CKRecord, allowPublicUpgrade: Bool = false) async throws -> URL {
         guard group.recordType == .group, group.isOwnedByCurrentUser else {
             throw CloudKitSyncError.missingShareReference
         }
+        let (currentUserID, _) = try await verifiedLiveAccountScope()
         // The editor can outlive a revoked link. Use the saved record, never unsaved edits.
         let saved = try await privateCloudDatabase.record(for: group.recordID)
-        if saved.share != nil { return try await ensureShareURL(for: saved) }
+        guard saved.hasVerifiedOwnership(currentUserID: currentUserID) else {
+            throw CKError(.permissionFailure)
+        }
+        if let shareID = saved.share?.recordID {
+            guard var share = try await privateCloudDatabase.record(for: shareID) as? CKShare else {
+                throw CloudKitSyncError.missingShareReference
+            }
+            var changed = Self.applyMetadata(to: share, group: saved)
+            if Self.requiresPublicLinkUpgrade(for: share) {
+                guard allowPublicUpgrade else { throw CloudKitSyncError.shareLinkNotPublic }
+                share.publicPermission = .readWrite
+                changed = true
+            }
+            if changed, let updated = try await privateCloudDatabase.save(share) as? CKShare {
+                share = updated
+            }
+            guard share.publicPermission == .readWrite, let url = share.url else {
+                throw CloudKitSyncError.missingShareURL
+            }
+            return url
+        }
 
         let share = CKShare(rootRecord: saved)
         share.publicPermission = .readWrite
@@ -101,6 +304,7 @@ extension CKContainer {
         let result = try await privateCloudDatabase.modifyRecords(saving: [saved, share], deleting: [], atomically: true)
         for value in result.saveResults.values { _ = try value.get() }
         guard let created = try result.saveResults[share.recordID]?.get() as? CKShare,
+              created.publicPermission == .readWrite,
               let url = created.url else { throw CloudKitSyncError.missingShareURL }
         Task { await fetchAllGroups(afterChange: true) }
         return url
@@ -150,20 +354,91 @@ extension CKContainer {
         return true
     }
 
-    /// Accepts a CloudKit group share strictly within Flashpaper's pinned CloudKit container.
+    nonisolated static let sharedZoneName = "SharedZone"
+
+    /// Restricts accepted CloudKit shares strictly to `Group` records in `SharedZone` inside Flashpaper's
+    /// container, rejecting ephemeral `PhoneDelivery` shares in `PhoneDeliveries` (F036).
+    nonisolated static func isAllowedGroupShare(
+        containerIdentifier: String,
+        zoneName: String,
+        rootRecordType: CKRecord.RecordType?
+    ) -> Bool {
+        guard containerIdentifier == flashpaperContainerIdentifier,
+              zoneName == sharedZoneName else {
+            return false
+        }
+        if let rootRecordType {
+            return rootRecordType == .group
+        }
+        return true
+    }
+
+    nonisolated static func isAllowedGroupShareMetadata(_ metadata: CKShare.Metadata) -> Bool {
+        isAllowedGroupShare(
+            containerIdentifier: metadata.containerIdentifier,
+            zoneName: metadata.share.recordID.zoneID.zoneName,
+            rootRecordType: metadata.rootRecord?.recordType
+        )
+    }
+
+    private func fetchGroupShareMetadata(for shareURL: URL) async throws -> CKShare.Metadata {
+        let operation = CKFetchShareMetadataOperation(shareURLs: [shareURL])
+        operation.shouldFetchRootRecord = true
+        operation.rootRecordDesiredKeys = [GroupKey.name.rawValue]
+        let (stream, continuation) = AsyncThrowingStream<CKShare.Metadata, Error>.makeStream()
+        operation.perShareMetadataResultBlock = { _, result in
+            switch result {
+            case let .success(metadata):
+                continuation.yield(metadata)
+            case let .failure(error):
+                continuation.finish(throwing: error)
+            }
+        }
+        operation.fetchShareMetadataResultBlock = { result in
+            if case let .failure(error) = result {
+                continuation.finish(throwing: error)
+            } else {
+                continuation.finish()
+            }
+        }
+        add(operation)
+        var iterator = stream.makeAsyncIterator()
+        guard let metadata = try await iterator.next() else {
+            throw CloudKitSyncError.missingShareReference
+        }
+        return metadata
+    }
+
+    /// Accepts a CloudKit group share strictly within Flashpaper's pinned CloudKit container,
+    /// `SharedZone`, and `Group` root record type (F036).
     func acceptGroupShare(from shareURL: URL,
                           expectedContainerIdentifier: String? = nil) async throws -> GroupJoinOutcome {
         if let expectedContainerIdentifier, expectedContainerIdentifier != Self.flashpaperContainerIdentifier {
             throw CloudKitSyncError.missingShareReference
         }
-        let metadata = try await shareMetadata(for: shareURL)
-        guard metadata.containerIdentifier == Self.flashpaperContainerIdentifier else {
+        let metadata = try await fetchGroupShareMetadata(for: shareURL)
+        guard Self.isAllowedGroupShareMetadata(metadata),
+              metadata.rootRecord?.recordType == .group else {
             throw CloudKitSyncError.missingShareReference
         }
         return try await acceptGroupShare(metadata)
     }
 
     func acceptGroupShare(_ metadata: CKShare.Metadata) async throws -> GroupJoinOutcome {
+        guard Self.isAllowedGroupShareMetadata(metadata) else {
+            throw CloudKitSyncError.missingShareReference
+        }
+        if let rootRecord = metadata.rootRecord {
+            guard rootRecord.recordType == .group else {
+                throw CloudKitSyncError.missingShareReference
+            }
+        } else if let shareURL = metadata.share.url {
+            let verified = try await fetchGroupShareMetadata(for: shareURL)
+            guard Self.isAllowedGroupShareMetadata(verified),
+                  verified.rootRecord?.recordType == .group else {
+                throw CloudKitSyncError.missingShareReference
+            }
+        }
         let metadataTitle = metadata.share[CKShare.SystemFieldKey.title] as? String
 
         if metadata.participantRole == .owner || metadata.participantStatus == .accepted {
@@ -206,8 +481,9 @@ extension CKContainer {
     @discardableResult
     func removeGroup(recordID: CKRecord.ID) async -> Bool {
         do {
+            let (currentUserID, accountScope) = try await verifiedLiveAccountScope()
             let group = try await privateCloudDatabase.record(for: recordID)
-            guard try await verifyGroupOwnership(group) else { return false }
+            guard group.hasVerifiedOwnership(currentUserID: currentUserID) else { return false }
             try await Self.deleteGroupAfterChildren(fetchChildIDs: {
                 let zoneRecords = try await self.fetchAllRecordsInZone(
                     zoneID: recordID.zoneID,
@@ -215,6 +491,7 @@ extension CKContainer {
                     recordType: .message,
                     including: [.videoEnvelope, .videoReceipt],
                     desiredKeys: [MessageKey.videoReference.rawValue],
+                    account: accountScope,
                     allowsPartialRecordFailures: false
                 )
                 return Self.groupChildDeletionPlan(records: zoneRecords, groupID: recordID)
@@ -334,7 +611,7 @@ extension CKContainer {
             coordinator.currentThumbnailData = thumbnailData
 
             let controller = UICloudSharingController(share: share, container: self)
-            controller.availablePermissions = [.allowPrivate, .allowReadWrite]
+            controller.availablePermissions = [.allowPublic, .allowPrivate, .allowReadWrite]
             controller.delegate = coordinator
             configurePopover(for: controller, sourceView: sender.view)
 
@@ -348,6 +625,7 @@ extension CKContainer {
 
     func fetchAllGroups(afterChange: Bool = false) async {
         let account = Current.cloudKitUserSubject.value?.recordID
+        let expectedScope = AccountScope.current()
         let accountChanged = Self.groupRefreshAccount != account
         Self.groupRefreshAccount = account
         if accountChanged { Current.cloudKitGroupsSubject.send(nil) }
@@ -364,8 +642,12 @@ extension CKContainer {
             let previous = Self.previousGroups(
                 Current.cloudKitGroupsSubject.value, for: account, loadedAccount: Self.groupSnapshotAccount
             )
-            guard let (groups, ownedZoneLoaded) = await self.loadGroups(previous: previous),
+            guard let (groups, ownedZoneLoaded, verifiedScope) = await self.loadGroups(
+                previous: previous,
+                expectedScope: expectedScope
+            ),
                   !Self.groupRefresh.hasPendingRefresh,
+                  AccountScope.current() == verifiedScope,
                   account == Current.cloudKitUserSubject.value?.recordID else { return }
             for removed in Self.removedOwnedGroups(previous: previous, current: groups) {
                 PeerPush.shared.deletedGroup(removed.recordID.recordName)
@@ -381,10 +663,11 @@ extension CKContainer {
     }
 
     @concurrent
-    private func loadGroups(previous: [CKRecord]) async -> (groups: [CKRecord], ownedZoneLoaded: Bool)? {
+    private func loadGroups(previous: [CKRecord],
+                            expectedScope: AccountScope?) async -> (groups: [CKRecord], ownedZoneLoaded: Bool, scope: AccountScope)? {
         do {
-            let status = try await accountStatus()
-            guard status == .available else { return nil }
+            let (currentUserID, accountScope) = try await verifiedLiveAccountScope()
+            if let expectedScope, expectedScope != accountScope { return nil }
 
             // Group records share a zone with messages. Exclude all message assets.
             let groupKeys = GroupKey.allCases.map(\.rawValue)
@@ -396,13 +679,25 @@ extension CKContainer {
             // Fetch groups owned by the current user from privateCloudDatabase using zone changes (no query index needed).
             do {
                 try await ensureSharedZoneExists()
-                let currentUserID = try await userRecordID()
-                let ownedGroups = try await fetchAllRecordsInZone(
+                var ownedGroups = try await fetchAllRecordsInZone(
                     zoneID: sharedZoneID,
                     in: privateCloudDatabase,
                     recordType: .group,
-                    desiredKeys: groupKeys
+                    desiredKeys: groupKeys,
+                    account: accountScope
                 ).filter { $0.hasVerifiedOwnership(currentUserID: currentUserID) }
+                GroupAvatarCache.cacheReadableAvatars(for: ownedGroups, scope: .private, account: accountScope)
+                let missingOwnedAvatars = GroupAvatarCache.recordsNeedingAvatarRefetch(
+                    in: ownedGroups,
+                    scope: .private,
+                    account: accountScope
+                )
+                if !missingOwnedAvatars.isEmpty,
+                   let refetched = try? await fetchRecordsIfPresent(for: missingOwnedAvatars, in: privateCloudDatabase) {
+                    let validRefetched = refetched.values.filter { $0.hasVerifiedOwnership(currentUserID: currentUserID) }
+                    GroupAvatarCache.cacheReadableAvatars(for: Array(validRefetched), scope: .private, account: accountScope)
+                    ownedGroups = ownedGroups.map { refetched[$0.recordID] ?? $0 }
+                }
                 groups += ownedGroups
                 groupScopes.append(contentsOf: repeatElement(.private, count: ownedGroups.count))
                 loadedAnyZone = true
@@ -420,17 +715,30 @@ extension CKContainer {
                 AppLogger.cloudKit.error("Failed fetching owned groups: \(error.localizedDescription, privacy: .public)")
             }
 
-            // Fetch groups shared with the current user from sharedCloudDatabase across all shared zones.
+            // Fetch groups shared with the current user from sharedCloudDatabase strictly across SharedZone zones (F036).
             do {
                 let zones = try await sharedCloudDatabase.allRecordZones()
+                    .filter { $0.zoneID.zoneName == sharedZoneID.zoneName }
                 for zone in zones {
                     do {
-                        let sharedGroups = try await fetchAllRecordsInZone(
+                        var sharedGroups = try await fetchAllRecordsInZone(
                             zoneID: zone.zoneID,
                             in: sharedCloudDatabase,
                             recordType: .group,
-                            desiredKeys: groupKeys
+                            desiredKeys: groupKeys,
+                            account: accountScope
                         )
+                        GroupAvatarCache.cacheReadableAvatars(for: sharedGroups, scope: .shared, account: accountScope)
+                        let missingSharedAvatars = GroupAvatarCache.recordsNeedingAvatarRefetch(
+                            in: sharedGroups,
+                            scope: .shared,
+                            account: accountScope
+                        )
+                        if !missingSharedAvatars.isEmpty,
+                           let refetched = try? await fetchRecordsIfPresent(for: missingSharedAvatars, in: sharedCloudDatabase) {
+                            GroupAvatarCache.cacheReadableAvatars(for: Array(refetched.values), scope: .shared, account: accountScope)
+                            sharedGroups = sharedGroups.map { refetched[$0.recordID] ?? $0 }
+                        }
                         groups += sharedGroups
                         groupScopes.append(contentsOf: repeatElement(.shared, count: sharedGroups.count))
                         loadedAnyZone = true
@@ -446,9 +754,17 @@ extension CKContainer {
                 AppLogger.cloudKit.error("Failed listing shared zones: \(error.localizedDescription, privacy: .public)")
             }
 
+            guard AccountScope.current() == accountScope else { return nil }
             guard loadedAnyZone || !previous.isEmpty else { return nil }
             let merged = Self.mergedGroups(groups, scopes: groupScopes, previous: previous, failedZones: failedZones)
-            return (merged, !failedZones.contains(sharedZoneID))
+            if failedZones.isEmpty {
+                GroupAvatarCache.prune(
+                    retaining: merged,
+                    scopes: merged.map { ScopedCloudKitRecordID(record: $0).scope },
+                    account: accountScope
+                )
+            }
+            return (merged, !failedZones.contains(sharedZoneID), accountScope)
         } catch {
             AppLogger.cloudKit.error("Failed fetching groups: \(error.localizedDescription, privacy: .public)")
             return nil
@@ -516,9 +832,7 @@ extension CKContainer {
 
     @concurrent
     private func loadGroupThumbnailData(from record: CKRecord) async -> Data? {
-        if let asset = record[GroupKey.avatar] as? CKAsset,
-           let url = asset.fileURL,
-           let data = try? Data(contentsOf: url) {
+        if let data = GroupAvatarCache.avatarData(for: record) {
             return groupThumbnail(from: data)
         }
         return UIImage(systemName: "person.2.fill",

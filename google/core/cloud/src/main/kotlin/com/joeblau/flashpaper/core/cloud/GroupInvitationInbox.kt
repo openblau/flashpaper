@@ -155,6 +155,7 @@ private data class PendingInviteEntry(
     val receivedAtEpochMs: Long,
     val opened: Boolean = false,
     val accountUid: String? = null,
+    val requiresConfirmation: Boolean = false,
 )
 
 /**
@@ -175,6 +176,7 @@ class GroupInvitationInbox(
     private val secretKeyStore: SecretKeyStore,
     private val isSignedIn: () -> Boolean,
     private val currentAccountUid: () -> String? = { null },
+    private val canProcess: () -> Boolean = { true },
     private val acceptInvite: suspend (canonicalInviteUrl: String) -> Result<GroupInvitationOutcome>,
     private val hapticsEngine: HapticsEngine? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
@@ -201,8 +203,11 @@ class GroupInvitationInbox(
     private val _hasOpenedInvite = MutableStateFlow(false)
     val hasOpenedInvite: StateFlow<Boolean> = _hasOpenedInvite.asStateFlow()
 
+    private val _pendingConfirmationUrls = MutableStateFlow<List<String>>(emptyList())
+    val pendingConfirmationUrls: StateFlow<List<String>> = _pendingConfirmationUrls.asStateFlow()
+
     private fun isVisibleLocked(entry: PendingInviteEntry): Boolean {
-        val accountUid = currentAccountUid()
+        val accountUid = if (isSignedIn()) currentAccountUid() else null
         return entry.accountUid == null || entry.accountUid == accountUid ||
             (accountUid == null && entry.accountUid == LEGACY_TEST_ACCOUNT_UID && isSignedIn())
     }
@@ -211,6 +216,7 @@ class GroupInvitationInbox(
         val visible = pending.filter(::isVisibleLocked)
         _pendingUrls.value = visible.map { it.canonicalUrl }
         _hasOpenedInvite.value = visible.any { it.opened }
+        _pendingConfirmationUrls.value = visible.filter { it.requiresConfirmation }.map { it.canonicalUrl }
     }
 
     private fun eligibleAccountUid(): String? {
@@ -230,13 +236,18 @@ class GroupInvitationInbox(
      * Validates, deduplicates, and atomically persists an incoming invite URL.
      * Returns `true` if the URL was a valid Flashpaper App Link (whether newly queued or already queued).
      */
-    suspend fun enqueue(inviteUrl: String, opened: Boolean = false): Boolean {
+    suspend fun enqueue(
+        inviteUrl: String,
+        opened: Boolean = false,
+        requireConfirmation: Boolean = false,
+    ): Boolean {
         val token = InviteLinkParser.parseInviteToken(inviteUrl) ?: return false
         val canonical = InviteLinkParser.buildInviteUrl(token)
         withContext(ioDispatcher) {
             queueMutex.withLock {
                 ensureLoadedLocked()
-                val accountUid = currentAccountUid()
+                // Signed-out and demo sessions must never bind pending invites to a non-cloud UID.
+                val accountUid = if (isSignedIn()) currentAccountUid() else null
                 val index = pending.indexOfFirst {
                     it.token == token && (it.accountUid == accountUid || it.accountUid == null)
                 }
@@ -248,6 +259,7 @@ class GroupInvitationInbox(
                             receivedAtEpochMs = clockMs(),
                             opened = opened,
                             accountUid = accountUid,
+                            requiresConfirmation = requireConfirmation,
                         ),
                     )
                 } else {
@@ -255,6 +267,7 @@ class GroupInvitationInbox(
                     val updated = existing.copy(
                         opened = existing.opened || opened,
                         accountUid = existing.accountUid ?: accountUid,
+                        requiresConfirmation = existing.requiresConfirmation && requireConfirmation,
                     )
                     if (updated == existing) return@withLock
                     pending[index] = updated
@@ -266,13 +279,60 @@ class GroupInvitationInbox(
         return true
     }
 
+    /** Marks a pending externally opened invite URL as explicitly confirmed by the user so [processPending] will join it. */
+    suspend fun confirmPendingInvite(inviteUrl: String): Boolean {
+        val token = InviteLinkParser.parseInviteToken(inviteUrl) ?: return false
+        var found = false
+        withContext(ioDispatcher) {
+            queueMutex.withLock {
+                ensureLoadedLocked()
+                val accountUid = if (isSignedIn()) currentAccountUid() else null
+                for (index in pending.indices) {
+                    val entry = pending[index]
+                    if (entry.token == token && (entry.accountUid == null || entry.accountUid == accountUid)) {
+                        pending[index] = entry.copy(
+                            requiresConfirmation = false,
+                            accountUid = entry.accountUid ?: accountUid,
+                        )
+                        found = true
+                    }
+                }
+                if (found) {
+                    persistLocked()
+                    publishPendingLocked()
+                }
+            }
+        }
+        return found
+    }
+
+    /** Dismisses an unconfirmed externally opened invite URL without joining the group. */
+    suspend fun dismissPendingInvite(inviteUrl: String) {
+        val token = InviteLinkParser.parseInviteToken(inviteUrl) ?: return
+        withContext(ioDispatcher) {
+            queueMutex.withLock {
+                ensureLoadedLocked()
+                val accountUid = if (isSignedIn()) currentAccountUid() else null
+                val removed = pending.removeAll { entry ->
+                    entry.token == token && (entry.accountUid == null || entry.accountUid == accountUid)
+                }
+                if (removed) {
+                    persistLocked()
+                    publishPendingLocked()
+                }
+            }
+        }
+    }
+
     /**
      * Processes all pending invites in FIFO order if a user is currently signed in.
      * Returns the number of invites that succeeded (`Joined` or `AlreadyMember`) in this pass.
      */
     suspend fun processPending(): Int {
         val initialUid = eligibleAccountUid() ?: return 0
+        if (!canProcess()) return 0
         return processMutex.withLock {
+            if (!canProcess()) return@withLock 0
             withContext(ioDispatcher) {
                 queueMutex.withLock {
                     ensureLoadedLocked()
@@ -292,10 +352,12 @@ class GroupInvitationInbox(
             var acceptedCount = 0
             val attempted = HashSet<String>()
 
-            while (eligibleAccountUid() == initialUid) {
+            while (eligibleAccountUid() == initialUid && canProcess()) {
                 val nextEntry = queueMutex.withLock {
                     pending.firstOrNull {
-                        it.accountUid == initialUid && "${it.accountUid}:${it.token}" !in attempted
+                        it.accountUid == initialUid &&
+                            !it.requiresConfirmation &&
+                            "${it.accountUid}:${it.token}" !in attempted
                     }
                 } ?: break
 
@@ -389,8 +451,18 @@ class GroupInvitationInbox(
                 .filter { InviteLinkParser.parseInviteToken(it.canonicalUrl) == it.token }
         }.getOrNull() ?: return
 
+        var normalized = false
+        val repaired = loaded.map { entry ->
+            if (entry.accountUid == GoogleAuthRepository.DEFAULT_DEMO_UID) {
+                normalized = true
+                entry.copy(accountUid = null)
+            } else {
+                entry
+            }
+        }
         pending.clear()
-        pending.addAll(loaded)
+        pending.addAll(repaired)
+        if (normalized) persistLocked()
         publishPendingLocked()
     }
 
@@ -450,6 +522,7 @@ class GroupInvitationInbox(
             }
             is CloudSyncError.NetworkError,
             is CloudSyncError.AccountUnavailable,
+            is CloudSyncError.DriveConsentRequired,
             is IOException,
             is CancellationException,
             -> true

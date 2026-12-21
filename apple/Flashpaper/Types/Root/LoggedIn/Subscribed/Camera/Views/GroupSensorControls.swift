@@ -69,12 +69,14 @@ final class GroupSensorControls {
         NotificationCenter.default.publisher(for: GroupCapturePreferences.sharingDidChange, object: preferences.defaults)
             .sink { [weak self] _ in
                 self?.refresh()
-                self?.refreshWeatherLocation()
+                self?.refreshCaptureLocation()
             }.store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
-                self?.refresh()
-                self?.refreshWeatherLocation()
+                guard let self else { return }
+                self.preferences.reconcileLocationAuthorization(self.locationStatus())
+                self.refresh()
+                self.refreshCaptureLocation()
             }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
@@ -99,19 +101,22 @@ final class GroupSensorControls {
         if !preferences.hasWeatherDecision, targets.contains(where: { preferences[.weather, $0.key] }) {
             preferences[sharing: .weather] = true
         }
+        preferences.reconcileLocationAuthorization(locationStatus())
         refresh()
-        refreshWeatherLocation()
+        refreshCaptureLocation()
     }
 
     func setActive(_ active: Bool) {
         self.active = active
         refresh()
-        refreshWeatherLocation()
+        refreshCaptureLocation()
     }
 
-    private func refreshWeatherLocation() {
-        guard active, allowed(.weather), targets.contains(where: { preferences[.weather, $0.key] }) else { return }
-        if let fix = Current.currentLocationSubject.value, abs(fix.timestamp.timeIntervalSinceNow) < 300 { return }
+    private func refreshCaptureLocation() {
+        let needsLocation = (allowed(.weather) && targets.contains(where: { preferences[.weather, $0.key] }))
+            || (allowed(.location) && targets.contains(where: { preferences[.location, $0.key] }))
+        guard active, needsLocation else { return }
+        if Current.currentLocationSnapshotSubject.value?.fresh() != nil { return }
         Current.locationManager.requestLocation()
     }
 
@@ -126,7 +131,9 @@ final class GroupSensorControls {
         guard let group, let target = targets.first(where: { $0.id == group.recordID }) else {
             return CaptureSensors()
         }
-        if preferences[.weather, target.key] { refreshWeatherLocation() }
+        if preferences[.weather, target.key] || preferences[.location, target.key] {
+            refreshCaptureLocation()
+        }
         let current = Current.currentLocationSnapshotSubject.value
         return preferences.snapshot(for: target.key,
                                     location: hasLocationAccess ? current?.location : nil,
@@ -157,7 +164,7 @@ final class GroupSensorControls {
         switch setting {
         case .weather:
             enable(.weather, for: target)
-            refreshWeatherLocation()
+            refreshCaptureLocation()
             return
         case .location:
             switch locationStatus() {

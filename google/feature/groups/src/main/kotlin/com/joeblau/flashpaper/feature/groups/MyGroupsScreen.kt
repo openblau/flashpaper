@@ -215,24 +215,45 @@ class MyGroupsViewModel(
                 groupRepository.groups,
                 groupRepository.groupOrderIds,
             ) { groups, orderIds ->
-                val ordered = GroupOrderController.orderedGroups(groups, orderIds)
-                val pages = ordered.chunked(GroupPages.CAPACITY)
-                val (owned, member) = ordered.partition { it.isOwned }
-                Triple(ordered, pages, owned to member)
-            }.collect { (ordered, pages, partitioned) ->
-                _uiState.update { current ->
-                    current.copy(
-                        // The first emission can be an empty cache while the account is syncing.
-                        isLoading = current.isLoading && ordered.isEmpty(),
-                        orderedGroups = ordered,
-                        pages = pages,
-                        ownedGroups = partitioned.first,
-                        memberGroups = partitioned.second,
-                    )
-                }
+                groups to orderIds
+            }.collect { (groups, orderIds) ->
+                applyGroupsToUiState(groups, orderIds)
             }
         }
         refreshGroups(initial = true)
+    }
+
+    private fun applyGroupsToUiState(groups: List<FlashGroup>, orderIds: List<String>) {
+        val ordered = GroupOrderController.orderedGroups(groups, orderIds)
+        val pages = ordered.chunked(GroupPages.CAPACITY)
+        val (owned, member) = ordered.partition { it.isOwned }
+        _uiState.update { current ->
+            current.copy(
+                // The first emission can be an empty cache while the account is syncing.
+                isLoading = current.isLoading && ordered.isEmpty(),
+                orderedGroups = ordered,
+                pages = pages,
+                ownedGroups = owned,
+                memberGroups = member,
+            )
+        }
+    }
+
+    private fun mergeReorderedIds(
+        reorderedVisibleIds: List<String>,
+        liveGroups: List<FlashGroup>,
+        savedOrderIds: List<String>,
+    ): List<String> {
+        val liveIds = liveGroups.mapTo(HashSet()) { it.id }
+        val draggedLiveIds = reorderedVisibleIds.distinct().filter { it in liveIds }
+        val draggedLiveSet = draggedLiveIds.toHashSet()
+        val newlyAppearedLiveIds = GroupOrderController.orderedGroups(liveGroups, savedOrderIds)
+            .map { it.id }
+            .filter { it !in draggedLiveSet }
+        val visibleOrder = draggedLiveIds + newlyAppearedLiveIds
+        val visibleSet = visibleOrder.toHashSet()
+        val trailingPreserved = savedOrderIds.filter { it !in visibleSet }
+        return if (trailingPreserved.isEmpty()) visibleOrder else visibleOrder + trailingPreserved
     }
 
     fun refreshGroups(initial: Boolean = false) {
@@ -302,37 +323,39 @@ class MyGroupsViewModel(
 
     /**
      * Persists a completed drag-reorder sequence ONCE at `onDragEnd`, preserving any
-     * temporarily missing saved IDs (partial-fetch invariant) and updating UI state immediately
-     * so releasing the dragged row never snaps back for a frame.
+     * temporarily missing saved IDs (partial-fetch invariant), deriving UI state strictly from
+     * live `groupRepository.groups` (never a drag-start `FlashGroup` snapshot), and reconciling
+     * under [groupOrderMutex] even when `MutableStateFlow` conflates an equal saved order (F215).
      */
-    fun commitReorderedGroups(reorderedVisible: List<FlashGroup>) {
-        val visibleIds = reorderedVisible.map { it.id }
+    fun commitReorderedGroups(reorderedVisibleIds: List<String>) {
+        val liveGroups = groupRepository.groups.value
         val savedOrder = groupRepository.groupOrderIds.value
-        val visibleSet = visibleIds.toHashSet()
-        val trailingPreserved = savedOrder.filter { it !in visibleSet }
-        val mergedIds = if (trailingPreserved.isEmpty()) visibleIds else visibleIds + trailingPreserved
+        val mergedIds = mergeReorderedIds(
+            reorderedVisibleIds = reorderedVisibleIds,
+            liveGroups = liveGroups,
+            savedOrderIds = savedOrder,
+        )
         val currentVisibleIds = _uiState.value.orderedGroups.map { it.id }
-        if (visibleIds == currentVisibleIds && mergedIds == savedOrder) return
-        val pages = reorderedVisible.chunked(GroupPages.CAPACITY)
-        val (owned, member) = reorderedVisible.partition { it.isOwned }
-        _uiState.update { current ->
-            current.copy(
-                orderedGroups = reorderedVisible,
-                pages = pages,
-                ownedGroups = owned,
-                memberGroups = member,
-            )
+        val nextVisibleIds = GroupOrderController.orderedGroups(liveGroups, mergedIds).map { it.id }
+        if (nextVisibleIds == currentVisibleIds && mergedIds == savedOrder) {
+            applyGroupsToUiState(liveGroups, savedOrder)
+            return
         }
+        applyGroupsToUiState(liveGroups, mergedIds)
         viewModelScope.launch {
             groupOrderMutex.withLock {
+                val latestGroups = groupRepository.groups.value
                 val latestSavedOrder = groupRepository.groupOrderIds.value
-                val latestTrailingPreserved = latestSavedOrder.filter { it !in visibleSet }
-                val latestMergedIds = if (latestTrailingPreserved.isEmpty()) {
-                    visibleIds
-                } else {
-                    visibleIds + latestTrailingPreserved
-                }
+                val latestMergedIds = mergeReorderedIds(
+                    reorderedVisibleIds = reorderedVisibleIds,
+                    liveGroups = latestGroups,
+                    savedOrderIds = latestSavedOrder,
+                )
                 groupRepository.saveGroupOrder(latestMergedIds)
+                applyGroupsToUiState(
+                    groups = groupRepository.groups.value,
+                    orderIds = groupRepository.groupOrderIds.value,
+                )
             }
         }
     }
@@ -593,10 +616,13 @@ fun MyGroupsScreen(
                         val density = LocalDensity.current
                         val rowStepPx = remember(density) { with(density) { 68.dp.toPx() } }
                         var draggedGroupId by remember { mutableStateOf<String?>(null) }
-                        var transientOrderedGroups by remember { mutableStateOf<List<FlashGroup>?>(null) }
+                        var transientOrderIds by remember { mutableStateOf<List<String>?>(null) }
                         val dragOffsetY = remember { mutableFloatStateOf(0f) }
 
-                        val displayOrderedGroups = transientOrderedGroups ?: state.orderedGroups
+                        val displayOrderedGroups = remember(state.orderedGroups, transientOrderIds) {
+                            val orderIds = transientOrderIds ?: return@remember state.orderedGroups
+                            GroupOrderController.orderedGroups(state.orderedGroups, orderIds)
+                        }
                         val displayPages = remember(displayOrderedGroups) {
                             displayOrderedGroups.chunked(GroupPages.CAPACITY)
                         }
@@ -604,8 +630,25 @@ fun MyGroupsScreen(
                         LaunchedEffect(state.viewMode) {
                             if (state.viewMode != MyGroupsViewMode.CAMERA_PAGES) {
                                 draggedGroupId = null
-                                transientOrderedGroups = null
+                                transientOrderIds = null
                                 dragOffsetY.floatValue = 0f
+                            }
+                        }
+                        LaunchedEffect(state.orderedGroups) {
+                            val activeDragId = draggedGroupId ?: return@LaunchedEffect
+                            val liveIds = state.orderedGroups.map { it.id }
+                            if (activeDragId !in liveIds) {
+                                draggedGroupId = null
+                                transientOrderIds = null
+                                dragOffsetY.floatValue = 0f
+                            } else {
+                                val currentIds = transientOrderIds
+                                if (currentIds != null && currentIds.toSet() != liveIds.toSet()) {
+                                    transientOrderIds = GroupOrderController.orderedGroups(
+                                        state.orderedGroups,
+                                        currentIds,
+                                    ).map { it.id }
+                                }
                             }
                         }
 
@@ -674,18 +717,22 @@ fun MyGroupsScreen(
                                             onMoveDown = { viewModel.moveGroupDown(flatIndex) },
                                             onDragStart = {
                                                 draggedGroupId = group.id
-                                                transientOrderedGroups = state.orderedGroups
+                                                transientOrderIds = state.orderedGroups.map { it.id }
                                                 dragOffsetY.floatValue = 0f
                                             },
                                             onDragDelta = { dragAmount ->
-                                                val currentList = transientOrderedGroups ?: return@MyGroupRow
-                                                val currentIdx = currentList.indexOfFirst { it.id == group.id }
+                                                val currentIds = transientOrderIds ?: return@MyGroupRow
+                                                val liveOrderedIds = GroupOrderController.orderedGroups(
+                                                    state.orderedGroups,
+                                                    currentIds,
+                                                ).map { it.id }
+                                                val currentIdx = liveOrderedIds.indexOf(group.id)
                                                 if (currentIdx < 0) return@MyGroupRow
                                                 var nextOffset = dragOffsetY.floatValue + dragAmount
-                                                var workingList = currentList
+                                                var workingIds = liveOrderedIds
                                                 var idx = currentIdx
-                                                while (nextOffset >= rowStepPx && idx < workingList.lastIndex) {
-                                                    workingList = workingList.toMutableList().apply {
+                                                while (nextOffset >= rowStepPx && idx < workingIds.lastIndex) {
+                                                    workingIds = workingIds.toMutableList().apply {
                                                         add(idx + 1, removeAt(idx))
                                                     }
                                                     idx += 1
@@ -693,7 +740,7 @@ fun MyGroupsScreen(
                                                     haptics?.play(HapticCue.SELECTION)
                                                 }
                                                 while (nextOffset <= -rowStepPx && idx > 0) {
-                                                    workingList = workingList.toMutableList().apply {
+                                                    workingIds = workingIds.toMutableList().apply {
                                                         add(idx - 1, removeAt(idx))
                                                     }
                                                     idx -= 1
@@ -701,23 +748,23 @@ fun MyGroupsScreen(
                                                     haptics?.play(HapticCue.SELECTION)
                                                 }
                                                 dragOffsetY.floatValue = nextOffset
-                                                if (workingList !== currentList) {
-                                                    transientOrderedGroups = workingList
+                                                if (workingIds != currentIds) {
+                                                    transientOrderIds = workingIds
                                                 }
                                             },
                                             onDragEnd = {
-                                                val finalOrder = transientOrderedGroups
+                                                val finalOrderIds = transientOrderIds
                                                 draggedGroupId = null
                                                 dragOffsetY.floatValue = 0f
-                                                transientOrderedGroups = null
-                                                if (finalOrder != null) {
-                                                    viewModel.commitReorderedGroups(finalOrder)
+                                                transientOrderIds = null
+                                                if (finalOrderIds != null) {
+                                                    viewModel.commitReorderedGroups(finalOrderIds)
                                                 }
                                             },
                                             onDragCancel = {
                                                 draggedGroupId = null
                                                 dragOffsetY.floatValue = 0f
-                                                transientOrderedGroups = null
+                                                transientOrderIds = null
                                             },
                                             modifier = if (isDragging) Modifier else Modifier.animateItem(),
                                         )

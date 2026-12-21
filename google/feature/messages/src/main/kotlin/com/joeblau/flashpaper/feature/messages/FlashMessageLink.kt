@@ -94,10 +94,16 @@ object FlashConversationIdentity {
         suppliedConversationKey: String?,
         anonymousIntentId: UUID,
     ): String {
-        val host = callingPackage?.trim()?.takeIf { it.isNotEmpty() } ?: "unknown-host"
+        val verifiedHost = callingPackage?.trim()?.takeIf { it.isNotEmpty() }
+        if (verifiedHost == null) {
+            val suppliedSuffix = suppliedConversationKey?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { ":$it" }
+                .orEmpty()
+            return "$routeKind:unverified-$anonymousIntentId$suppliedSuffix"
+        }
         val conversation = suppliedConversationKey?.trim()?.takeIf { it.isNotEmpty() }
             ?: "anonymous-$anonymousIntentId"
-        return "$routeKind:$host:$conversation"
+        return "$routeKind:$verifiedHost:$conversation"
     }
 }
 
@@ -419,6 +425,28 @@ object FlashIncomingIntentRouter {
     }
 
     fun isAllowedLocalMediaUri(uriString: String?): Boolean = allowedLocalMediaUri(uriString) != null
+
+    /**
+     * Returns the external `https://` URI to forward back to a browser when an `ACTION_VIEW`
+     * intent arrived with a web URL that is NOT a valid ephemeral Flash link or local media URI
+     * (e.g., `https://flashpaper.joeblau.com/` or `https://flashpaper.app/privacy`).
+     */
+    fun browserFallbackUrl(
+        action: String?,
+        dataUriString: String?,
+        resolvedRoute: FlashIncomingRoute,
+    ): String? {
+        if (action != Intent.ACTION_VIEW) return null
+        if (resolvedRoute !is FlashIncomingRoute.DirectCompose || resolvedRoute.initialErrorMessage == null) return null
+        val candidate = dataUriString?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val uri = try {
+            URI(candidate)
+        } catch (_: Throwable) {
+            return null
+        }
+        if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank()) return null
+        return candidate
+    }
 
     private fun parseMediaTypeHint(extra: String?, mimeType: String?): CaptureMediaType? {
         if (!extra.isNullOrBlank()) {
@@ -791,12 +819,18 @@ object FlashMediaCompositor {
 
     /**
      * Normalizes a CameraX-captured photo file into an upright, metadata-stripped JPEG capped at
-     * the requested pixel dimension (1920px by default).
+     * the requested pixel dimension (1920px by default). When [cropCanvasWidthPx] and
+     * [cropCanvasHeightPx] are positive, center-crops the upright sensor image once to match the
+     * live preview aspect ratio (`FlashMediaGeometry.computeCropPlacement`) before downscaling,
+     * keeping framing 1:1 with the preview across Compact/Expanded and IME resizes without
+     * relying on bind-time CameraX `ViewPort`.
      */
     suspend fun normalizePhotoFile(
         sourceFile: File,
         destination: File,
         maxPixelSize: Int = FlashMediaGeometry.PHOTO_MAX_PIXEL_DIMENSION,
+        cropCanvasWidthPx: Int = 0,
+        cropCanvasHeightPx: Int = 0,
     ): Result<File> = withContext(Dispatchers.IO) {
         if (!sourceFile.exists() || sourceFile.length() <= 0L) {
             return@withContext Result.failure(
@@ -825,15 +859,55 @@ object FlashMediaCompositor {
             val decoded = BitmapFactory.decodeFile(sourceFile.absolutePath, decodeOptions)
                 ?: throw FlashMediaException(FlashMediaFailure.UNREADABLE, "Could not decode captured photo.")
             val upright = applyExifOrientation(decoded, orientation)
-            val scaled = downscaleIfNeeded(upright, maxPixelSize)
+            val cropped = if (cropCanvasWidthPx > 0 && cropCanvasHeightPx > 0) {
+                cropPhotoToCanvasAspect(
+                    sourcePhoto = upright,
+                    canvasWidth = cropCanvasWidthPx.toFloat(),
+                    canvasHeight = cropCanvasHeightPx.toFloat(),
+                )
+            } else {
+                upright
+            }
+            val scaled = downscaleIfNeeded(cropped, maxPixelSize)
             try {
                 writeCleanJpeg(scaled, destination)
             } finally {
-                if (scaled !== upright) scaled.recycle()
+                if (scaled !== cropped) scaled.recycle()
+                if (cropped !== upright) cropped.recycle()
                 if (upright !== decoded) upright.recycle()
                 decoded.recycle()
             }
         }
+    }
+
+    /** Center-crops [sourcePhoto] once to match [canvasWidth] x [canvasHeight] aspect ratio. */
+    fun cropPhotoToCanvasAspect(
+        sourcePhoto: Bitmap,
+        canvasWidth: Float,
+        canvasHeight: Float,
+    ): Bitmap {
+        val placement = FlashMediaGeometry.computeCropPlacement(
+            canvasWidth = canvasWidth,
+            canvasHeight = canvasHeight,
+            sourceWidth = sourcePhoto.width,
+            sourceHeight = sourcePhoto.height,
+        )
+        if (placement.targetWidth == sourcePhoto.width &&
+            placement.targetHeight == sourcePhoto.height &&
+            placement.sourceOriginX == 0f &&
+            placement.sourceOriginY == 0f
+        ) {
+            return sourcePhoto
+        }
+        val output = Bitmap.createBitmap(
+            placement.targetWidth,
+            placement.targetHeight,
+            Bitmap.Config.ARGB_8888,
+        )
+        val canvas = Canvas(output)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(sourcePhoto, placement.sourceOriginX, placement.sourceOriginY, paint)
+        return output
     }
 
     /**

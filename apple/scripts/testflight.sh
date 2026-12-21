@@ -40,8 +40,24 @@ check_bundle() {
         exit 1
     fi
 }
+check_drive_download_key() {
+    local plist="$1/GoogleService-Info.plist"
+    if [[ ! -f "$plist" ]]; then
+        echo "Missing GoogleService-Info.plist in $1." >&2
+        exit 1
+    fi
+    local key
+    key=$(plutil -extract DRIVE_DOWNLOAD_KEY raw "$plist" 2>/dev/null || true)
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    if [[ -z "$key" ]]; then
+        echo "Missing or empty DRIVE_DOWNLOAD_KEY in $plist." >&2
+        exit 1
+    fi
+}
 check_bundle "$app" com.joeblau.flashpaper
 check_bundle "$app/PlugIns/FlashpaperMessages.appex" com.joeblau.flashpaper.MessagesExtension
+check_drive_download_key "$app"
 echo "Verified Flashpaper $version ($build) at $archive"
 if [[ $1 == archive || $1 == verify ]]; then
     exit 0
@@ -99,6 +115,7 @@ ditto -x -k "$ipa" "$work/export"
 signed_app="$work/export/Payload/Flashpaper.app"
 check_bundle "$signed_app" com.joeblau.flashpaper
 check_bundle "$signed_app/PlugIns/FlashpaperMessages.appex" com.joeblau.flashpaper.MessagesExtension
+check_drive_download_key "$signed_app"
 # A linker-generated identifier can pass the signature's own requirement
 # while failing App Store validation (90035). Check against Info.plist.
 for bundle in "$signed_app" "$signed_app"/PlugIns/*.appex "$signed_app"/Frameworks/*.framework; do

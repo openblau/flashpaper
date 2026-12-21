@@ -289,6 +289,7 @@ class BurnRenderFallbackComposeTest {
         val context = RuntimeEnvironment.getApplication()
         (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager).ringerMode =
             AudioManager.RINGER_MODE_NORMAL
+        val probe = RecordingProbe()
         val tracks = mutableListOf<RecordingTrack>()
         val engine = FlashpaperLaunchAudioEngine(
             context = context,
@@ -296,21 +297,27 @@ class BurnRenderFallbackComposeTest {
             trackFactory = LaunchAudioTrackFactory { _, _ -> RecordingTrack().also(tracks::add) },
         )
         var engineCompletions = 0
-        engine.onFinish = { engineCompletions += 1 }
+        engine.attachOnFinish { engineCompletions += 1 }
         var darkSheet by mutableStateOf(false)
         var interactionReady = false
         var finishes = 0
         val paper = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
         compose.mainClock.autoAdvance = false
         compose.setContent {
-            FlashpaperLaunchBurnOverlay(
-                audioEngine = engine,
-                darkSheetOverride = darkSheet,
-                reduceMotionOverride = false,
-                bitmapLoader = { _, _ -> paper },
-                onInteractionReady = { interactionReady = true },
-                onFinished = { finishes += 1 },
-            )
+            CompositionLocalProvider(
+                LocalBurnFxRenderEnvironment provides BurnFxRenderEnvironment(
+                    frameProbe = probe,
+                ),
+            ) {
+                FlashpaperLaunchBurnOverlay(
+                    audioEngine = engine,
+                    darkSheetOverride = darkSheet,
+                    reduceMotionOverride = false,
+                    bitmapLoader = { _, _ -> paper },
+                    onInteractionReady = { interactionReady = true },
+                    onFinished = { finishes += 1 },
+                )
+            }
         }
         pumpFrames(2)
 
@@ -330,6 +337,11 @@ class BurnRenderFallbackComposeTest {
         assertTrue(interactionReady)
         assertEquals("engine finishes exactly once, at handoff", 1, engineCompletions)
         assertEquals(0, finishes)
+        val renderedTimes = probe.shader(BurnRenderPath.LAUNCH_AGSL) + probe.shader(BurnRenderPath.LAUNCH_CANVAS)
+        assertTrue(
+            "Burn shader time must advance past 0f after in-place theme change, got $renderedTimes",
+            renderedTimes.any { it > 0.25f },
+        )
     }
 
     // -------------------------------------------------------------------------

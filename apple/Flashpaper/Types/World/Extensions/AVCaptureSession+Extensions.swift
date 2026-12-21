@@ -222,12 +222,38 @@ private final class CameraRotationBridge {
 
     /// Measuring the next sensor must not mutate the still-visible preview.
     func portraitAngle(for device: AVCaptureDevice) -> CGFloat {
-        let rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        let raw: CGFloat
         if #available(iOS 27.0, *) {
-            return CameraOrientationPolicy.normalizedAngle(rotation.videoRotationAngleRelative(toDeviceOrientation: .portrait))
+            let rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+            raw = rotation.videoRotationAngleRelative(toDeviceOrientation: .portrait)
+        } else if let previewLayer {
+            let rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+            let orientation = Self.interfaceOrientation(for: previewLayer)
+            raw = CameraOrientationPolicy.portraitAngle(
+                fromPreviewAngle: rotation.videoRotationAngleForHorizonLevelPreview,
+                interfaceOrientation: orientation,
+                position: device.position
+            )
+        } else {
+            raw = 90
         }
-        // On iOS 26 the attached iPhone preview is locked to portrait.
-        return CameraOrientationPolicy.normalizedAngle(rotation.videoRotationAngleForHorizonLevelPreview)
+        let dimensions = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        return CameraOrientationPolicy.resolvedPortraitAngle(
+            candidateAngle: raw,
+            sensorWidth: Int(dimensions.width),
+            sensorHeight: Int(dimensions.height)
+        )
+    }
+
+    private static func interfaceOrientation(for previewLayer: AVCaptureVideoPreviewLayer) -> UIInterfaceOrientation {
+        var cursor: CALayer? = previewLayer
+        while let layer = cursor {
+            if let view = layer.delegate as? UIView, let scene = view.window?.windowScene {
+                return scene.effectiveGeometry.interfaceOrientation
+            }
+            cursor = layer.superlayer
+        }
+        return .portrait
     }
 
     /// Bind after commit, including when a rejected switch restored the original input.
@@ -299,22 +325,60 @@ nonisolated extension AVCaptureDevice: ZoomableCaptureDevice {
 /// Session configuration, lens switching, orientation syncing, and smooth zoom are coordinated safely
 /// across the serial capture queue and the `@MainActor` rotation bridge.
 nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegate, @unchecked Sendable {
+    struct PhotoCaptureOptions: Sendable {
+        let preferHEVC: Bool
+        let prioritizeSpeed: Bool
+        let includePreviewFormat: Bool
+        let applyMaxDimensions: Bool
+
+        static let camera = Self(preferHEVC: true, prioritizeSpeed: true, includePreviewFormat: true, applyMaxDimensions: true)
+        static let messages = Self(preferHEVC: false, prioritizeSpeed: false, includePreviewFormat: false, applyMaxDimensions: true)
+    }
+
     let session = AVCaptureSession()
     // Rebuilding video connections must never suspend or renegotiate the microphone.
     let microphoneSession = AVCaptureSession()
-    let photoOutput = AVCapturePhotoOutput()
+    private let photoOutput = AVCapturePhotoOutput()
     private let recorder = CameraMovieRecorder()
+    private let photoConnectionReady = Mutex<Bool>(false)
+    private let photoVideoConnectionPresent = Mutex<Bool>(false)
+    private let microphoneDesired = Mutex<Bool>(false)
+
+    var hasPhotoVideoConnection: Bool {
+        photoVideoConnectionPresent.withLock { $0 }
+    }
 
     var hasActivePhotoConnection: Bool {
-        let connection = photoOutput.connection(with: .video)
-        return Self.isPhotoConnectionReady(interrupted: session.isInterrupted,
-                                           enabled: connection?.isEnabled, active: connection?.isActive)
+        !session.isInterrupted && photoConnectionReady.withLock { $0 }
+    }
+
+    var isMicrophoneEnabled: Bool {
+        microphoneDesired.withLock { $0 }
     }
 
     /// `capturePhoto(with:delegate:)` raises unless the video connection exists,
     /// is enabled and is active, and an interrupted session never delivers a photo.
     static func isPhotoConnectionReady(interrupted: Bool, enabled: Bool?, active: Bool?) -> Bool {
         !interrupted && enabled == true && active == true
+    }
+
+    /// Clamps requested photo dimensions to both `photoOutput.maxPhotoDimensions` and the
+    /// active format's supported dimensions so lens switches never trigger `NSInvalidArgumentException` (F104).
+    static func clampedPhotoDimensions(
+        outputMax: CMVideoDimensions,
+        formatSupported: [CMVideoDimensions]
+    ) -> CMVideoDimensions {
+        let validSupported = formatSupported.filter { $0.width > 0 && $0.height > 0 }
+        guard !validSupported.isEmpty else { return outputMax }
+        if outputMax.width > 0, outputMax.height > 0 {
+            let fitting = validSupported.filter {
+                $0.width <= outputMax.width && $0.height <= outputMax.height
+            }
+            if let best = fitting.max(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) {
+                return best
+            }
+        }
+        return validSupported.min(by: { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }) ?? outputMax
     }
 
     private let queue = DispatchQueue(label: "app.flashpaper.camera.session", qos: .userInitiated)
@@ -367,14 +431,22 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
     @MainActor
     func refreshOrientation() {
         rotationBridge.refresh()
+        if #available(iOS 27.0, *) { return }
+        queue.async { [weak self] in
+            guard let self, let current = self.current else { return }
+            self.reconcilePortraitAngle(for: current)
+        }
     }
 
     func bootstrap(includeMicrophone: Bool = true) {
+        microphoneDesired.withLock { $0 = includeMicrophone }
         #if targetEnvironment(simulator)
+        queue.async { [self] in wantsMicrophone = includeMicrophone }
         return
         #else
         queue.async { [self] in
             wantsMicrophone = includeMicrophone
+            photoConnectionReady.withLock { $0 = false }
             for capture in [session, microphoneSession] {
                 capture.automaticallyConfiguresApplicationAudioSession = false
                 capture.configuresApplicationAudioSessionToMixWithOthers = true
@@ -396,18 +468,23 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             if let current {
                 configureActiveInput(current)
                 refreshZoomProfile(for: current.device)
+                reconcilePortraitAngle(for: current)
                 Task { @MainActor [weak self] in self?.refreshOrientation() }
             }
+            updatePhotoConnectionState()
         }
         #endif
     }
 
     func stopRunning() {
+        photoConnectionReady.withLock { $0 = false }
         // An interrupted start can resume automatically even while isRunning is false.
         queue.async { [self] in
             wantsRunning = false
+            photoConnectionReady.withLock { $0 = false }
             microphoneSession.stopRunning()
             session.stopRunning()
+            updatePhotoConnectionState()
         }
     }
 
@@ -423,6 +500,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
                 // A running session can still have a stale camera connection after
                 // switching apps. Reconnect only video, preserving the mic and outputs.
                 let position = current?.device.position ?? requestedPosition.withLock { $0 }
+                photoConnectionReady.withLock { $0 = false }
                 if session.isRunning { session.stopRunning() }
                 recorder.suspendVideo()
                 session.beginConfiguration()
@@ -435,14 +513,17 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
                 if let current {
                     configureActiveInput(current)
                     refreshZoomProfile(for: current.device)
+                    reconcilePortraitAngle(for: current)
                 }
             }
             if session.isRunning {
                 updateMicrophoneCapture()
+                updatePhotoConnectionState()
                 return
             }
             session.startRunning()
             updateMicrophoneCapture()
+            updatePhotoConnectionState()
             resetZoom(animated: false)
             Task { @MainActor [weak self] in self?.refreshOrientation() }
             // Pre-warm the opposite lens off the critical startup path.
@@ -450,6 +531,76 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             _ = prepareInput(other)
         }
         #endif
+    }
+
+    /// Serializes photo connection readiness checks, `AVCapturePhotoSettings` construction,
+    /// capture ID registration, and `capturePhoto(with:delegate:)` on `queue` (F104).
+    @discardableResult
+    func capturePhoto(
+        options: PhotoCaptureOptions = .camera,
+        delegate: any AVCapturePhotoCaptureDelegate,
+        onAccepted: @escaping @Sendable (Int64) -> Void,
+        onUnavailable: @escaping @MainActor @Sendable () -> Void
+    ) -> Bool {
+        guard hasActivePhotoConnection else { return false }
+        nonisolated(unsafe) let captureDelegate = delegate
+        queue.async { [self] in
+            recorder.discardPreroll()
+            configurePhotoDimensions()
+            updatePhotoConnectionState()
+            guard current != nil, hasActivePhotoConnection else {
+                Task { @MainActor in onUnavailable() }
+                return
+            }
+            let settings = makePhotoSettingsOnQueue(options: options)
+            onAccepted(settings.uniqueID)
+            photoOutput.capturePhoto(with: settings, delegate: captureDelegate)
+        }
+        return true
+    }
+
+    private func makePhotoSettingsOnQueue(options: PhotoCaptureOptions) -> AVCapturePhotoSettings {
+        let settings: AVCapturePhotoSettings
+        if options.preferHEVC, photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+        } else {
+            settings = AVCapturePhotoSettings()
+        }
+        if options.applyMaxDimensions {
+            let formatSupported = current?.device.activeFormat.supportedMaxPhotoDimensions ?? []
+            let clamped = Self.clampedPhotoDimensions(
+                outputMax: photoOutput.maxPhotoDimensions,
+                formatSupported: formatSupported
+            )
+            if clamped.width > 0, clamped.height > 0 {
+                let outputMax = photoOutput.maxPhotoDimensions
+                if clamped.width > outputMax.width || clamped.height > outputMax.height {
+                    photoOutput.maxPhotoDimensions = clamped
+                }
+                settings.maxPhotoDimensions = clamped
+            }
+        }
+        if options.prioritizeSpeed {
+            settings.photoQualityPrioritization = .speed
+        }
+        if options.includePreviewFormat,
+           let firstPreviewPixelFormat = settings.availablePreviewPhotoPixelFormatTypes.first {
+            settings.previewPhotoFormat = [
+                kCVPixelBufferPixelFormatTypeKey as String: firstPreviewPixelFormat,
+            ]
+        }
+        return settings
+    }
+
+    private func updatePhotoConnectionState() {
+        let connection = photoOutput.connection(with: .video)
+        photoVideoConnectionPresent.withLock { $0 = connection != nil }
+        let ready = current != nil && Self.isPhotoConnectionReady(
+            interrupted: session.isInterrupted,
+            enabled: connection?.isEnabled,
+            active: connection?.isActive
+        )
+        photoConnectionReady.withLock { $0 = ready }
     }
 
     // The movie, touch boundaries and microphone samples all use the video clock.
@@ -559,6 +710,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
                     return
                 }
 
+                photoConnectionReady.withLock { $0 = false }
                 recorder.suspendVideo()
                 session.beginConfiguration()
                 let previous = current
@@ -583,6 +735,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
                 } else {
                     ready.finish()
                 }
+                updatePhotoConnectionState()
                 continuation.resume(returning: current?.device.position ?? .unspecified)
             }
         }
@@ -611,13 +764,47 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             guard let input = prepareInput(position), session.canAddInput(input) else { continue }
             session.addInput(input)
             current = input
+            let dimensions = CMVideoFormatDescriptionGetDimensions(input.device.activeFormat.formatDescription)
             if #available(iOS 27.0, *) {
                 let rotation = AVCaptureDevice.RotationCoordinator(device: input.device, previewLayer: nil)
-                activePortraitAngle = CameraOrientationPolicy.normalizedAngle(
-                    rotation.videoRotationAngleRelative(toDeviceOrientation: .portrait)
+                let candidate = rotation.videoRotationAngleRelative(toDeviceOrientation: .portrait)
+                activePortraitAngle = CameraOrientationPolicy.resolvedPortraitAngle(
+                    candidateAngle: candidate,
+                    sensorWidth: Int(dimensions.width),
+                    sensorHeight: Int(dimensions.height)
+                )
+            } else {
+                // Immediately guarantee a portrait-producing angle for the installed sensor on iOS 26;
+                // `reconcilePortraitAngle(for:)` refines exact upright orientation via the preview scene.
+                activePortraitAngle = CameraOrientationPolicy.resolvedPortraitAngle(
+                    candidateAngle: activePortraitAngle,
+                    sensorWidth: Int(dimensions.width),
+                    sensorHeight: Int(dimensions.height)
                 )
             }
             return
+        }
+    }
+
+    private func reconcilePortraitAngle(for input: AVCaptureDeviceInput) {
+        if #available(iOS 27.0, *) { return }
+        nonisolated(unsafe) let targetInput = input
+        nonisolated(unsafe) let targetDevice = input.device
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let measured = self.rotationBridge.portraitAngle(for: targetDevice)
+            self.queue.async { [weak self] in
+                guard let self, self.current === targetInput else { return }
+                let dimensions = CMVideoFormatDescriptionGetDimensions(targetDevice.activeFormat.formatDescription)
+                let validated = CameraOrientationPolicy.resolvedPortraitAngle(
+                    candidateAngle: measured,
+                    sensorWidth: Int(dimensions.width),
+                    sensorHeight: Int(dimensions.height)
+                )
+                guard validated != self.activePortraitAngle else { return }
+                self.activePortraitAngle = validated
+                self.configureActiveInput(targetInput)
+            }
         }
     }
 
@@ -702,6 +889,12 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
 
     private func configureActiveInput(_ input: AVCaptureDeviceInput,
                                       firstFrame: AsyncStream<Void>.Continuation? = nil) {
+        let dimensions = CMVideoFormatDescriptionGetDimensions(input.device.activeFormat.formatDescription)
+        activePortraitAngle = CameraOrientationPolicy.resolvedPortraitAngle(
+            candidateAngle: activePortraitAngle,
+            sensorWidth: Int(dimensions.width),
+            sensorHeight: Int(dimensions.height)
+        )
         configureDynamicAspectRatio(for: input.device, portraitAngle: activePortraitAngle)
         configureConnections(for: input.device, captureAngle: activePortraitAngle)
         configurePhotoDimensions()
@@ -892,6 +1085,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
     }
 
     func detachMicrophoneForPlayback() {
+        microphoneDesired.withLock { $0 = false }
         queue.async { [self] in
             wantsMicrophone = false
             refreshAudio()
@@ -899,7 +1093,22 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
     }
 
     func restoreMicrophone() {
+        microphoneDesired.withLock { $0 = true }
         queue.async { [self] in
+            wantsMicrophone = true
+            refreshAudio()
+        }
+    }
+
+    /// Idempotently reconciles microphone capture when `.audio` authorization becomes `.authorized`
+    /// after initial camera configuration (e.g. Settings grant or prompt reactivation) (F110).
+    func enableMicrophoneIfNeeded() {
+        microphoneDesired.withLock { $0 = true }
+        queue.async { [self] in
+            guard !wantsMicrophone || microphoneSession.currentAudioInputDevice == nil else {
+                updateMicrophoneCapture()
+                return
+            }
             wantsMicrophone = true
             refreshAudio()
         }

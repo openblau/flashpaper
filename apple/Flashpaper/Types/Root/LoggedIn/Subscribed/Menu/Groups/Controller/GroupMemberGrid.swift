@@ -308,9 +308,9 @@ final class GroupAvatarView: UIImageView {
             }
             return
         }
-        guard let asset = record[GroupKey.avatar] as? CKAsset else { return }
+        guard record[GroupKey.avatar] is CKAsset else { return }
         avatarTask = Task { [weak self, isThumbnail] in
-            guard let avatar = await Self.readAvatar(asset, thumbnail: isThumbnail),
+            guard let avatar = await Self.readAvatar(for: record, thumbnail: isThumbnail),
                   !Task.isCancelled, let self else { return }
             switch avatar {
             case .members: self.showMembers(of: record)
@@ -327,8 +327,8 @@ final class GroupAvatarView: UIImageView {
     }
 
     @concurrent
-    private static func readAvatar(_ asset: CKAsset, thumbnail: Bool) async -> Avatar? {
-        guard !Task.isCancelled, let url = asset.fileURL, let data = try? Data(contentsOf: url) else { return nil }
+    private static func readAvatar(for record: CKRecord, thumbnail: Bool) async -> Avatar? {
+        guard !Task.isCancelled, let data = GroupAvatarCache.avatarData(for: record) else { return nil }
         if let icon = GroupIcon.read(from: data) {
             if icon.mark == .members { return .members }
             if thumbnail { return .photo(icon.image(thumbnail: true)) }

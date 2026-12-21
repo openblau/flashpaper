@@ -243,9 +243,9 @@ class GroupCapturePreferencesStore(
         setting: SensorSetting,
         enabled: Boolean,
     ): GroupCapturePreferences {
-        migrateLegacyGlobalPausesIfNeeded(accountUid)
         var result = GroupCapturePreferences(accountUid = accountUid)
         dataStore.edit { prefs ->
+            applyLegacyGlobalPausesMigration(prefs, accountUid)
             val current = prefs.toGroupCapturePreferences(accountUid)
             val updated = current.set(groupId, setting, enabled)
             writeGroupBitmasks(prefs, accountUid, updated.groupBitmasks)
@@ -260,9 +260,9 @@ class GroupCapturePreferencesStore(
         groupId: String,
         setting: SensorSetting,
     ): GroupCapturePreferences {
-        migrateLegacyGlobalPausesIfNeeded(accountUid)
         var result = GroupCapturePreferences(accountUid = accountUid)
         dataStore.edit { prefs ->
+            applyLegacyGlobalPausesMigration(prefs, accountUid)
             val current = prefs.toGroupCapturePreferences(accountUid)
             val updated = current.toggle(groupId, setting)
             writeGroupBitmasks(prefs, accountUid, updated.groupBitmasks)
@@ -284,9 +284,9 @@ class GroupCapturePreferencesStore(
         enabled: Boolean,
     ): GlobalSensorPauses {
         if (setting == SensorSetting.LOCK) return readGlobalPauses(accountUid)
-        if (accountUid != null) migrateLegacyGlobalPausesIfNeeded(accountUid)
         var updated = GlobalSensorPauses()
         dataStore.edit { prefs ->
+            if (accountUid != null) applyLegacyGlobalPausesMigration(prefs, accountUid)
             val current = prefs.toGlobalSensorPauses(accountUid)
             updated = when (setting) {
                 SensorSetting.MOTION -> current.copy(
@@ -326,9 +326,9 @@ class GroupCapturePreferencesStore(
         accountUid: String? = null,
         transform: (GlobalSensorPauses) -> GlobalSensorPauses,
     ): GlobalSensorPauses {
-        if (accountUid != null) migrateLegacyGlobalPausesIfNeeded(accountUid)
         var updated = GlobalSensorPauses()
         dataStore.edit { prefs ->
+            if (accountUid != null) applyLegacyGlobalPausesMigration(prefs, accountUid)
             val current = prefs.toGlobalSensorPauses(accountUid)
             updated = transform(current)
             writeGlobalPauses(prefs, accountUid, updated)
@@ -349,9 +349,9 @@ class GroupCapturePreferencesStore(
         accountUid: String,
         groupIds: Collection<String>? = null,
     ): Boolean {
-        migrateLegacyGlobalPausesIfNeeded(accountUid)
         var migrated = false
         dataStore.edit { prefs ->
+            applyLegacyGlobalPausesMigration(prefs, accountUid)
             val current = prefs.toGroupCapturePreferences(accountUid)
             val next = current.applyLegacyWeatherMigration(groupIds)
             if (next.globalPauses.hasWeatherConsent && !current.globalPauses.hasWeatherConsent) {
@@ -447,23 +447,52 @@ class GroupCapturePreferencesStore(
         prefs[locationConsentKey(accountUid)] = pauses.hasLocationConsent
     }
 
-    private suspend fun migrateLegacyGlobalPausesIfNeeded(accountUid: String) {
-        dataStore.edit { prefs ->
-            val migrationKey = accountMigrationKey(accountUid)
-            if (prefs[migrationKey] == true) return@edit
-            if (prefs[KEY_LEGACY_GLOBAL_OWNER] == null) {
-                writeGlobalPauses(prefs, accountUid, prefs.toGlobalSensorPauses(null))
-                prefs[weatherDecisionKey(accountUid)] = prefs.readHasWeatherDecision(null)
-                prefs[KEY_LEGACY_GLOBAL_OWNER] = accountUid
+    private fun Preferences.hasAnyGlobalSensorPreference(accountUid: String?): Boolean =
+        globalSensorKeys(accountUid).any { this[it] != null } || this[weatherDecisionKey(accountUid)] != null
+
+    private fun applyLegacyGlobalPausesMigration(prefs: MutablePreferences, accountUid: String) {
+        if (!isEligibleLegacyOwnerUid(accountUid)) return
+        val migrationKey = accountMigrationKey(accountUid)
+        if (prefs[migrationKey] == true) return
+        val currentOwner = prefs[KEY_LEGACY_GLOBAL_OWNER]
+        if (currentOwner == null || !isEligibleLegacyOwnerUid(currentOwner)) {
+            // Repair installs where a prior build let the synthetic "local" placeholder claim
+            // legacy ownership: reclaim saved legacy/local global pauses for this real account.
+            val sourceUid = if (currentOwner == SYNTHETIC_LOCAL_ACCOUNT_UID &&
+                prefs.hasAnyGlobalSensorPreference(SYNTHETIC_LOCAL_ACCOUNT_UID)
+            ) {
+                SYNTHETIC_LOCAL_ACCOUNT_UID
+            } else {
+                null
             }
-            prefs[migrationKey] = true
+            writeGlobalPauses(prefs, accountUid, prefs.toGlobalSensorPauses(sourceUid))
+            prefs[weatherDecisionKey(accountUid)] = prefs.readHasWeatherDecision(sourceUid)
+            prefs[KEY_LEGACY_GLOBAL_OWNER] = accountUid
+        }
+        prefs[migrationKey] = true
+    }
+
+    private suspend fun migrateLegacyGlobalPausesIfNeeded(accountUid: String) {
+        if (!isEligibleLegacyOwnerUid(accountUid)) return
+        dataStore.edit { prefs ->
+            applyLegacyGlobalPausesMigration(prefs, accountUid)
         }
     }
 
     companion object {
         const val DATASTORE_FILE_NAME = "flashpaper_group_sensors"
         const val ACCOUNT_KEY_PREFIX = "camera.groupSensors."
+        internal const val SYNTHETIC_LOCAL_ACCOUNT_UID = "local"
         private const val GLOBAL_KEY_PREFIX = "camera.sharing."
+
+        /** Rejects blank and synthetic placeholder UIDs (`"local"`, `"."`, `".."`) from claiming legacy global settings. */
+        fun isEligibleLegacyOwnerUid(accountUid: String?): Boolean {
+            val trimmed = accountUid?.trim() ?: return false
+            return trimmed.isNotEmpty() &&
+                !trimmed.equals(SYNTHETIC_LOCAL_ACCOUNT_UID, ignoreCase = true) &&
+                trimmed != "." &&
+                trimmed != ".."
+        }
 
         private val sharedStores = ConcurrentHashMap<String, GroupCapturePreferencesStore>()
 
@@ -488,7 +517,7 @@ class GroupCapturePreferencesStore(
         private fun locationConsentKey(accountUid: String?) = globalKey(accountUid, "hasLocationConsent")
         private fun weatherDecisionKey(accountUid: String?) = globalKey(accountUid, "hasWeatherDecision")
 
-        private fun globalSensorKeys(accountUid: String): Set<Preferences.Key<Boolean>> = setOf(
+        private fun globalSensorKeys(accountUid: String?): Set<Preferences.Key<Boolean>> = setOf(
             motionPausedKey(accountUid),
             weatherPausedKey(accountUid),
             locationPausedKey(accountUid),

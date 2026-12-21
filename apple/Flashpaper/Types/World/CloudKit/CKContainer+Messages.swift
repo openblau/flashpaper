@@ -37,6 +37,19 @@ nonisolated enum MessageCryptoPolicy {
         senderCryptoVersion < CKContainer.currentCryptoProtocolVersion || usedPreviousSigning
     }
 
+    /// Selects the AAD candidates allowed for a single local decryption key.
+    /// Active v2 keys require bound context AAD unless the sender advertised v1 or signed with its grace key.
+    /// An archived pre-v2 legacy encryption key also permits unbound AAD so v2-sender -> v1-recipient
+    /// messages remain readable after the recipient upgrades to v2.
+    static func aadCandidates(contextAAD: Data,
+                              allowLegacyUnboundForSender: Bool,
+                              keyAllowsLegacyUnbound: Bool) -> [Data] {
+        guard !contextAAD.isEmpty, allowLegacyUnboundForSender || keyAllowsLegacyUnbound else {
+            return [contextAAD]
+        }
+        return [contextAAD, Data()]
+    }
+
     static func hasValidParent(_ message: CKRecord, group: CKRecord, scope: CKDatabase.Scope) -> Bool {
         guard scope == .private || scope == .shared,
               scope == (group.isOwnedByCurrentUser ? CKDatabase.Scope.private : CKDatabase.Scope.shared) else { return false }
@@ -89,11 +102,30 @@ nonisolated struct MessageRecipients: Sendable {
     }
 }
 
+nonisolated enum AutoSaveMedia: Sendable {
+    case photo(data: Data, uniformTypeIdentifier: String)
+    case video(URL)
+
+    var asset: PhotoLibraryAsset {
+        switch self {
+        case let .photo(data, identifier): .photo(data, uniformTypeIdentifier: identifier)
+        case let .video(url): .video(url)
+        }
+    }
+
+    func cleanUp() {
+        if case let .video(url) = self {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
 nonisolated struct OutgoingMessageBatch: Sendable {
     let records: [CKRecord]
     let databaseScope: CKDatabase.Scope
     let groupName: String
     var phonePayload: PhonePayload? = nil
+    var autoSaveMedia: AutoSaveMedia? = nil
 }
 
 nonisolated enum SendPreparationResult: Sendable {
@@ -190,16 +222,33 @@ nonisolated enum AutoFlushPolicy: String, CaseIterable, Sendable {
         }
     }
 
-    static func current(defaults: UserDefaults = .standard) -> AutoFlushPolicy {
-        guard let raw = defaults.string(forKey: Constant.autoFlushServerMessages),
+    static func current(account: AccountScope? = nil, defaults: UserDefaults = .standard) -> AutoFlushPolicy {
+        guard let scope = account ?? AccountScope.current(defaults: defaults),
+              let raw = defaults.string(forKey: scope.key(Constant.autoFlushServerMessages)),
               let policy = AutoFlushPolicy(rawValue: raw) else {
             return .off
         }
         return policy
     }
 
-    static func setCurrent(_ policy: AutoFlushPolicy, defaults: UserDefaults = .standard) {
-        defaults.set(policy.rawValue, forKey: Constant.autoFlushServerMessages)
+    static func setCurrent(_ policy: AutoFlushPolicy, account: AccountScope? = nil, defaults: UserDefaults = .standard) {
+        guard let scope = account ?? AccountScope.current(defaults: defaults) else { return }
+        defaults.set(policy.rawValue, forKey: scope.key(Constant.autoFlushServerMessages))
+    }
+
+    static func lastAutoFlushDate(account: AccountScope? = nil, defaults: UserDefaults = .standard) -> Date? {
+        guard let scope = account ?? AccountScope.current(defaults: defaults) else { return nil }
+        return defaults.object(forKey: scope.key(Constant.lastAutoFlushDate)) as? Date
+    }
+
+    static func setLastAutoFlushDate(_ date: Date?, account: AccountScope? = nil, defaults: UserDefaults = .standard) {
+        guard let scope = account ?? AccountScope.current(defaults: defaults) else { return }
+        let key = scope.key(Constant.lastAutoFlushDate)
+        if let date {
+            defaults.set(date, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
     }
 }
 
@@ -210,43 +259,160 @@ nonisolated struct MessageFlushReport: Equatable, Sendable {
     let failedCount: Int
 }
 
+nonisolated enum InboxSourcePartition: Hashable, Sendable {
+    case privateZone
+    case sharedZone(ownerName: String, zoneName: String)
+    case publicDatabase
+    case legacy
+
+    var key: String {
+        switch self {
+        case .privateZone: "private"
+        case let .sharedZone(ownerName, zoneName): "shared|\(ownerName)|\(zoneName)"
+        case .publicDatabase: "public"
+        case .legacy: "legacy"
+        }
+    }
+}
+
 /// Tracks already-downloaded CloudKit message record names locally so messages are never duplicated
 /// even if deleting a received record from the public database fails due to permissions or network loss.
+/// Entries are partitioned by source/zone and stored in an account-scoped file in Application Support
+/// so growth cannot impact iOS's UserDefaults quota and one failing zone cannot block pruning others.
 nonisolated struct ProcessedMessageStore: Sendable {
+    static let maxEntriesPerPartition = 2_000
+
     private let key: String
+    private let accountScope: AccountScope?
+    private let explicitBase: URL?
 
     init(key: String) {
         self.key = key
+        accountScope = nil
+        explicitBase = nil
     }
 
-    init(account: String?) {
+    init(account: String?, base: URL? = nil) {
+        accountScope = AccountScope(recordName: account)
         key = AccountScope.key(Constant.processedMessageRecordNames, account: account)
+        explicitBase = base
+    }
+
+    static func storageURL(base: URL? = nil, account: AccountScope) -> URL {
+        let root = base
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return root
+            .appendingPathComponent("accounts/\(account.identifier)", isDirectory: true)
+            .appendingPathComponent("processed-messages.json")
+    }
+
+    private func fileURL(defaults: UserDefaults) -> URL? {
+        guard let accountScope else { return nil }
+        guard explicitBase != nil || defaults === UserDefaults.standard else { return nil }
+        return Self.storageURL(base: explicitBase, account: accountScope)
+    }
+
+    private func loadPartitions(defaults: UserDefaults) -> [String: [String]] {
+        if let url = fileURL(defaults: defaults) {
+            if let data = try? Data(contentsOf: url),
+               let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+                return decoded
+            }
+            // One-time migration from legacy UserDefaults array into the account-scoped file.
+            if let legacy = defaults.stringArray(forKey: key), !legacy.isEmpty {
+                let migrated = [InboxSourcePartition.legacy.key: legacy]
+                savePartitions(migrated, defaults: defaults)
+                defaults.removeObject(forKey: key)
+                return migrated
+            }
+            return [:]
+        }
+        if let data = defaults.data(forKey: key),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            return decoded
+        }
+        if let legacy = defaults.stringArray(forKey: key), !legacy.isEmpty {
+            return [InboxSourcePartition.legacy.key: legacy]
+        }
+        return [:]
+    }
+
+    private func savePartitions(_ partitions: [String: [String]], defaults: UserDefaults) {
+        let cleaned = partitions.compactMapValues { values -> [String]? in
+            guard !values.isEmpty else { return nil }
+            return values.count > Self.maxEntriesPerPartition
+                ? Array(values.suffix(Self.maxEntriesPerPartition))
+                : values
+        }
+        if let url = fileURL(defaults: defaults) {
+            if cleaned.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+            } else {
+                do {
+                    let directory = url.deletingLastPathComponent()
+                    URL.ensureDirectoryExists(directory)
+                    let data = try JSONEncoder().encode(cleaned)
+                    try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    var localURL = url
+                    var flags = URLResourceValues()
+                    flags.isExcludedFromBackup = true
+                    try? localURL.setResourceValues(flags)
+                } catch {
+                    AppLogger.fileManager.error("Failed persisting processed message store: \(error.localizedDescription, privacy: .private)")
+                }
+            }
+            defaults.removeObject(forKey: key)
+            return
+        }
+        if cleaned.isEmpty {
+            defaults.removeObject(forKey: key)
+        } else if let data = try? JSONEncoder().encode(cleaned) {
+            defaults.set(data, forKey: key)
+        }
     }
 
     func recordNames(defaults: UserDefaults = .standard) -> Set<String> {
-        Set(defaults.stringArray(forKey: key) ?? [])
+        loadPartitions(defaults: defaults).values.reduce(into: Set<String>()) { $0.formUnion($1) }
+    }
+
+    func recordNames(in partition: InboxSourcePartition, defaults: UserDefaults = .standard) -> Set<String> {
+        Set(loadPartitions(defaults: defaults)[partition.key] ?? [])
     }
 
     func contains(_ recordName: String, defaults: UserDefaults = .standard) -> Bool {
-        let existing = defaults.stringArray(forKey: key) ?? []
-        return existing.contains(recordName)
+        recordNames(defaults: defaults).contains(recordName)
     }
 
-    func markProcessed(_ recordNames: [String], defaults: UserDefaults = .standard) {
+    func markProcessed(_ recordNames: [String],
+                       in partition: InboxSourcePartition = .legacy,
+                       defaults: UserDefaults = .standard) {
         guard !recordNames.isEmpty else { return }
-        var existing = defaults.stringArray(forKey: key) ?? []
+        var partitions = loadPartitions(defaults: defaults)
+        var existing = partitions[partition.key] ?? []
         var seen = Set(existing)
         for name in recordNames where seen.insert(name).inserted {
             existing.append(name)
         }
-        defaults.set(existing, forKey: key)
+        partitions[partition.key] = existing
+        savePartitions(partitions, defaults: defaults)
     }
 
     func markCleanedUp(_ recordNames: [String], defaults: UserDefaults = .standard) {
         let removed = Set(recordNames)
         guard !removed.isEmpty else { return }
-        let existing = defaults.stringArray(forKey: key) ?? []
-        defaults.set(existing.filter { !removed.contains($0) }, forKey: key)
+        var partitions = loadPartitions(defaults: defaults)
+        var changed = false
+        for (bucket, entries) in partitions {
+            let filtered = entries.filter { !removed.contains($0) }
+            if filtered.count != entries.count {
+                partitions[bucket] = filtered
+                changed = true
+            }
+        }
+        if changed {
+            savePartitions(partitions, defaults: defaults)
+        }
     }
 
     /// Clears IDs whose remote record is gone. A failed delete keeps the ID so the record is not
@@ -267,20 +433,47 @@ nonisolated struct ProcessedMessageStore: Sendable {
         markCleanedUp(cleaned, defaults: defaults)
     }
 
-    /// Keeps only IDs whose record a complete inbox scan still saw. Call this only after every
-    /// source was read without failures; a partial scan is not evidence of deletion.
-    func retainOnly(presentRecordNames: Set<String>, recipient: String, defaults: UserDefaults = .standard) {
-        let existing = defaults.stringArray(forKey: key) ?? []
+    /// Prunes entries in a single completed source/zone partition without waiting for unrelated zones.
+    func retainOnly(presentRecordNames: Set<String>,
+                    in partition: InboxSourcePartition,
+                    recipient: String,
+                    defaults: UserDefaults = .standard) {
+        var partitions = loadPartitions(defaults: defaults)
+        guard let existing = partitions[partition.key], !existing.isEmpty else { return }
         let prefix = recipient + "/"
         let retained = existing.filter { name in
             if presentRecordNames.contains(name) { return true }
             return name.hasPrefix(prefix) && presentRecordNames.contains(String(name.dropFirst(prefix.count)))
         }
         guard retained.count != existing.count else { return }
-        defaults.set(retained, forKey: key)
+        partitions[partition.key] = retained
+        savePartitions(partitions, defaults: defaults)
+    }
+
+    /// Keeps only IDs across all partitions whose record a complete inbox scan still saw.
+    func retainOnly(presentRecordNames: Set<String>, recipient: String, defaults: UserDefaults = .standard) {
+        var partitions = loadPartitions(defaults: defaults)
+        let prefix = recipient + "/"
+        var changed = false
+        for (bucket, existing) in partitions {
+            let retained = existing.filter { name in
+                if presentRecordNames.contains(name) { return true }
+                return name.hasPrefix(prefix) && presentRecordNames.contains(String(name.dropFirst(prefix.count)))
+            }
+            if retained.count != existing.count {
+                partitions[bucket] = retained
+                changed = true
+            }
+        }
+        if changed {
+            savePartitions(partitions, defaults: defaults)
+        }
     }
 
     func clear(defaults: UserDefaults = .standard) {
+        if let url = fileURL(defaults: defaults) {
+            try? FileManager.default.removeItem(at: url)
+        }
         defaults.removeObject(forKey: key)
     }
 }
@@ -365,18 +558,42 @@ nonisolated enum MessageRoutingHelper {
         }
     }
 
-    /// Determines whether an undownloaded server `Message` record should be flushed for `window`.
+    /// Explicit per-participant `.readOnly` permission takes precedence over `share.publicPermission == .readWrite`.
+    static func canWriteToGroupZone(isOwnedByCurrentUser: Bool,
+                                    participantPermission: CKShare.ParticipantPermission?,
+                                    publicPermission: CKShare.ParticipantPermission) -> Bool {
+        if isOwnedByCurrentUser { return true }
+        let myPermission = participantPermission ?? .none
+        return myPermission == .readWrite || (myPermission == .none && publicPermission == .readWrite)
+    }
+
+    /// Determines whether an undownloaded server `Message` or expired owned `VideoEnvelope` should be flushed for `window`.
     /// - In `privateCloudDatabase` (groups owned by the current user), every expired undownloaded message
-    ///   uses the owner's iCloud storage and is eligible for cleanup.
-    /// - In `sharedCloudDatabase` / `publicCloudDatabase`, only messages sent by or addressed to the
-    ///   current user are eligible so other members' messages are never deleted.
+    ///   uses the owner's iCloud storage and is eligible for cleanup. Owned `VideoEnvelope` and legacy `movie-*`
+    ///   records become reclaimable once they exceed the conservative 30-day retention window.
+    /// - In `sharedCloudDatabase` / `publicCloudDatabase`, only non-video messages sent by or addressed to the
+    ///   current user are eligible so other members' messages and videos are never deleted.
     static func shouldFlush(record: CKRecord,
                             scope: CKDatabase.Scope,
                             currentUserRecordName: String,
                             window: MessageFlushWindow,
                             now: Date = Date(),
                             calendar: Calendar = Calendar(identifier: .gregorian)) -> Bool {
-        guard record.recordType == .message, !record.recordID.recordName.hasPrefix(legacyMoviePrefix) else { return false }
+        if record.recordType == .videoReceipt { return false }
+        let isProtectedVideo = record.recordType == .videoEnvelope
+            || (record.recordType == .message && record.recordID.recordName.hasPrefix(legacyMoviePrefix))
+        if isProtectedVideo {
+            guard scope == .private, let createdAt = record.creationDate,
+                  WallClock.elapsed(since: createdAt.timeIntervalSince1970, now: now.timeIntervalSince1970)
+                      >= VideoEnvelope.retentionTTLSeconds else {
+                return false
+            }
+            if let cutoff = window.cutoffDate(relativeTo: now, calendar: calendar) {
+                return createdAt <= cutoff
+            }
+            return true
+        }
+        guard record.recordType == .message else { return false }
         return shouldFlush(
             creationDate: record.creationDate,
             recipientRecordName: targetRecipientRecordName(for: record),
@@ -414,6 +631,47 @@ nonisolated enum MessageRoutingHelper {
             return false
         }
     }
+
+    /// Evaluates whether an ephemeral cross-platform `PhoneDelivery` record in the sender's private
+    /// `PhoneDeliveries` zone matches the requested server-message flush window (F138).
+    static func shouldFlushPhoneDelivery(creationDate: Date?,
+                                         window: MessageFlushWindow,
+                                         now: Date = Date(),
+                                         calendar: Calendar = Calendar(identifier: .gregorian)) -> Bool {
+        if let cutoff = window.cutoffDate(relativeTo: now, calendar: calendar) {
+            guard let createdAt = creationDate, createdAt <= cutoff else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Returns active owned cross-platform peers that should receive a bridged copy of a native
+    /// CloudKit member flash in `groupID` (F045).
+    static func bridgeTargetMemberships(for groupID: UUID,
+                                        createdAtMS: Int64,
+                                        in memberships: [PhoneMembership]) -> [PhoneMembership] {
+        let cutoff = createdAtMS <= Int64.max - PeerDriveMedia.dayMS ? createdAtMS + PeerDriveMedia.dayMS : Int64.max
+        return memberships.filter {
+            $0.owned && $0.group == groupID && $0.state == .member && $0.generation <= cutoff
+        }
+    }
+
+    /// Deterministic transfer UUID for owner-hub CloudKit -> PhoneMedia bridging so retries never
+    /// collide across groups or records (F045, F161).
+    static func deterministicBridgeTransferID(groupID: UUID, recordName: String) -> UUID {
+        let seed = Data("Flashpaper/cloud-to-phone-bridge/v1\0\(groupID.uuidString.lowercased())\0\(recordName)".utf8)
+        var digest = Array(SHA256.hash(data: seed).prefix(16))
+        digest[6] = (digest[6] & 0x0F) | 0x50
+        digest[8] = (digest[8] & 0x3F) | 0x80
+        let tuple: uuid_t = (
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5], digest[6], digest[7],
+            digest[8], digest[9], digest[10], digest[11],
+            digest[12], digest[13], digest[14], digest[15]
+        )
+        return UUID(uuid: tuple)
+    }
 }
 
 /// A push can arrive after an active foreground poll has already scanned its zone.
@@ -440,6 +698,12 @@ final class InboxRefreshCoordinator {
         }
         active = task
         return task
+    }
+
+    func cancelAndReset() {
+        needsRefresh = false
+        active?.cancel()
+        active = nil
     }
 }
 
@@ -492,6 +756,13 @@ extension CKContainer {
     private static let inboxLoadState = InboxLoadState()
     private static let cloudFlush = CloudFlushCoordinator()
 
+    @MainActor
+    static func cancelActiveCloudScansForAccountTransition() {
+        cancelActiveGroupRefreshForAccountTransition()
+        inboxRefresh.cancelAndReset()
+        localInboxRefresh.cancelAndReset()
+    }
+
     nonisolated static func subscriptionIsRequired(_ id: String, existing: Set<String>) -> Bool {
         !existing.contains(id)
     }
@@ -529,9 +800,11 @@ extension CKContainer {
             )
 
             // Prefer writing directly into the group's shared CloudKit zone (zero indexes required on receiver).
-            let canWriteToGroupZone = group.isOwnedByCurrentUser
-                || share.currentUserParticipant?.permission == .readWrite
-                || share.publicPermission == .readWrite
+            let canWriteToGroupZone = MessageRoutingHelper.canWriteToGroupZone(
+                isOwnedByCurrentUser: group.isOwnedByCurrentUser,
+                participantPermission: share.currentUserParticipant?.permission,
+                publicPermission: share.publicPermission
+            )
 
             let targetScope: CKDatabase.Scope
             if canWriteToGroupZone {
@@ -578,6 +851,12 @@ extension CKContainer {
                 return .ready(OutgoingMessageBatch(records: records, databaseScope: recipients.scope, groupName: recipients.groupName, phonePayload: payload))
             }, cleanUp: cleanUpAssetFiles)
         } catch {
+            if let syncError = error as? CloudKitSyncError, syncError == .identityActiveOnAnotherDevice {
+                await MainActor.run {
+                    Current.identityConflictSubject.send(true)
+                    Current.identityConflictPromptRequested.send()
+                }
+            }
             AppLogger.cloudKit.error("Failed preparing messages for group: \(error.localizedDescription, privacy: .public)")
             return .failed(error.localizedDescription)
         }
@@ -680,27 +959,92 @@ extension CKContainer {
                         groupName: batch.groupName, error: firstError)
     }
 
+    /// Bridges a verified non-owner cross-platform (`FPD1`) flash to native CloudKit participants
+    /// in an owned mixed-platform group without echoing back to `PhoneMedia` (F045).
+    func bridgePeerMediaToCloud(
+        groupID: UUID,
+        plaintext: Data,
+        type: UInt8,
+        expectedAccount: String
+    ) async throws {
+        guard (1...4).contains(type), (1...PeerDriveMedia.maximum).contains(plaintext.count) else {
+            throw PushError.invalid
+        }
+        let (_, accountScope) = try await verifiedLiveAccountScope()
+        guard accountScope.recordName == expectedAccount else {
+            throw CloudKitSyncError.remoteIdentityChanged
+        }
+        let ownedGroup = await MainActor.run {
+            Current.cloudKitGroupsSubject.value?.first {
+                $0.recordType == .group && $0.isOwnedByCurrentUser && UUID(uuidString: $0.recordID.recordName) == groupID
+            }
+        }
+        // Only groups with a CloudKit share can have native iCloud participants.
+        guard let group = ownedGroup, group.share != nil else { return }
+
+        let recipients = try await resolveRecipients(for: group).get()
+        guard recipients.expectedCount > 0 else { return }
+        guard recipients.encryptionKeys != nil else {
+            throw PeerDriveError.deliveryFailed
+        }
+
+        let ext = PeerDriveMedia.extensions[Int(type)]
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bridge-\(UUID().uuidString)")
+            .appendingPathExtension(ext)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        try plaintext.write(to: tempURL, options: .atomic)
+
+        let capture: MediaCapture = (type == 3 || type == 4) ? .movie(tempURL) : .photo(tempURL)
+        let records = try await buildEncryptedMessages(for: recipients, with: capture)
+        guard !records.isEmpty else {
+            throw PeerDriveError.deliveryFailed
+        }
+        // phonePayload: nil guarantees native CloudKit delivery ONLY (zero PhoneMedia echo loop).
+        let outcome = await sendMessages(OutgoingMessageBatch(
+            records: records,
+            databaseScope: recipients.scope,
+            groupName: recipients.groupName,
+            phonePayload: nil
+        ))
+        guard case .sent = outcome else {
+            throw PeerDriveError.deliveryFailed
+        }
+    }
+
     @discardableResult
     func fetchUnreadMessages(silent: Bool = false, triggeredByPush: Bool = false) async -> UIBackgroundFetchResult {
         let showFetching = !silent || triggeredByPush
         if showFetching {
             Self.inboxLoadState.beginRemoteRefresh()
-            Current.inboxURLsSubject.send(.fetching)
+            Current.isFetchingRemoteInboxSubject.send(true)
+            if case .idle = Current.inboxURLsSubject.value {
+                Current.inboxURLsSubject.send(.fetching)
+            }
         }
         let result = await Self.inboxRefresh.request(triggeredByPush: triggeredByPush) {
             await self.syncInbox()
         }.value
-        if showFetching { Self.inboxLoadState.endRemoteRefresh() }
+        if showFetching {
+            Self.inboxLoadState.endRemoteRefresh()
+            Current.isFetchingRemoteInboxSubject.send(!Self.inboxLoadState.canPublishLocalSnapshot)
+        }
         await loadInbox().value
         return result
     }
 
     nonisolated private struct InboxScan: Sendable {
         var messages = [CKRecord]()
-        var completedVideos = [CKRecord.ID]()
+        var videoHeaders = [CKRecord]()
         /// Every record name the scan saw. Meaningful only when `isComplete` is true.
         var recordNames = Set<String>()
         var isComplete = true
+    }
+
+    nonisolated private struct PartitionedInboxScan: Sendable {
+        let scope: CKDatabase.Scope
+        let partition: InboxSourcePartition
+        let scan: InboxScan
     }
 
     nonisolated static func messageContextAAD(groupRecordName: String?, recipientRecordName: String) -> Data {
@@ -727,15 +1071,26 @@ extension CKContainer {
     }
 
     @concurrent
-    private func loadAuthorizedGroupMembers(currentUserID: CKRecord.ID) async -> (byGroup: [ScopedCloudKitRecordID: Set<String>], allMembers: Set<String>) {
+    private func loadAuthorizedGroupMembers(currentUserID: CKRecord.ID,
+                                            forceRefreshGroups: Bool = false) async -> (
+        byGroup: [ScopedCloudKitRecordID: Set<String>],
+        allMembers: Set<String>,
+        ownedActiveMembers: [CKRecord.ID: Set<String>],
+        groups: [CKRecord],
+        refreshedGroups: Bool
+    ) {
         var byGroup = [ScopedCloudKitRecordID: Set<String>]()
         var allMembers = Set<String>()
+        var ownedActiveMembers = [CKRecord.ID: Set<String>]()
         var groups = await MainActor.run { Current.cloudKitGroupsSubject.value }
-        if groups == nil || groups?.isEmpty == true {
+        var refreshedGroups = false
+        if forceRefreshGroups || groups == nil || groups?.isEmpty == true {
             await fetchAllGroups(afterChange: true)
             groups = await MainActor.run { Current.cloudKitGroupsSubject.value }
+            refreshedGroups = true
         }
-        for group in (groups ?? []) where group.recordType == .group {
+        let resolvedGroups = groups ?? []
+        for group in resolvedGroups where group.recordType == .group {
             var members = Set<String>()
             // For joined groups in sharedCloudDatabase, the zone owner is always the group owner.
             if !group.isOwnedByCurrentUser {
@@ -745,22 +1100,28 @@ extension CKContainer {
                     allMembers.insert(ownerName)
                 }
             }
-            if let shareID = group.share?.recordID,
-               let share = try? await database(for: group).record(for: shareID) as? CKShare {
-                for participant in share.participants {
-                    guard participant.role == .owner || participant.acceptanceStatus == .accepted,
-                          let userID = participant.userIdentity.userRecordID,
-                          userID.recordName != currentUserID.recordName,
-                          userID.recordName != CKCurrentUserDefaultName else { continue }
-                    members.insert(userID.recordName)
-                    allMembers.insert(userID.recordName)
+            if let shareID = group.share?.recordID {
+                if let share = try? await database(for: group).record(for: shareID) as? CKShare {
+                    for participant in share.participants {
+                        guard participant.role == .owner || participant.acceptanceStatus == .accepted,
+                              let userID = participant.userIdentity.userRecordID,
+                              userID.recordName != currentUserID.recordName,
+                              userID.recordName != CKCurrentUserDefaultName else { continue }
+                        members.insert(userID.recordName)
+                        allMembers.insert(userID.recordName)
+                    }
+                    if group.isOwnedByCurrentUser {
+                        ownedActiveMembers[group.recordID] = members
+                    }
                 }
+            } else if group.isOwnedByCurrentUser {
+                ownedActiveMembers[group.recordID] = []
             }
             if !members.isEmpty {
                 byGroup[ScopedCloudKitRecordID(record: group)] = members
             }
         }
-        return (byGroup, allMembers)
+        return (byGroup, allMembers, ownedActiveMembers, resolvedGroups, refreshedGroups)
     }
 
     nonisolated private struct AuthoritativeSender: Sendable {
@@ -808,10 +1169,11 @@ extension CKContainer {
         let keys = await localDecryptionKeys()
         guard !keys.isEmpty else { throw CloudKitSyncError.missingEncryptionKey }
         guard recipient == AccountScope.current()?.recordName else { throw CloudKitSyncError.remoteIdentityChanged }
-        let destination = URL.randomInboxSaveURL(
-            fileExtension: .mov,
-            date: record.creationDate ?? Date(),
-            account: recipient
+        let destination = URL.inboxSaveURL(
+            in: URL.inboxURL(account: recipient),
+            deduplicationID: "video/\(record.recordID.zoneID.ownerName)/\(record.recordID.zoneID.zoneName)/\(record.recordID.recordName)",
+            pathExtension: FileExtension.mov.rawValue,
+            date: record.creationDate ?? Date()
         )
         let (receipt, outputURL) = try envelope.receive(
             for: recipient,
@@ -886,59 +1248,214 @@ extension CKContainer {
 
     private func syncInbox() async -> UIBackgroundFetchResult {
         do {
-            let status = try await accountStatus()
-            guard status == .available else { return .noData }
-
-            let currentUserID = try await resolveUserRecordID()
+            let (currentUserID, accountScope) = try await verifiedLiveAccountScope()
             let myRecordName = currentUserID.recordName
 
             let processedStore = ProcessedMessageStore(account: myRecordName)
             let processed = processedStore.recordNames()
-            async let owned = inboxMessages(in: privateCloudDatabase, zoneID: sharedZoneID, for: myRecordName, processed: processed)
-            async let joined = sharedInboxMessages(for: myRecordName, processed: processed)
+            async let owned = inboxMessages(
+                in: privateCloudDatabase, zoneID: sharedZoneID,
+                for: myRecordName, account: accountScope, processed: processed
+            )
+            async let joined = sharedInboxMessages(for: myRecordName, account: accountScope, processed: processed)
             async let legacy = legacyInboxScan(for: currentUserID)
 
-            var candidates: [(record: CKRecord, scope: CKDatabase.Scope)] = []
-            var seen = Set<ScopedCloudKitRecordID>()
-            var idsToDeleteByScope: [CKDatabase.Scope: [CKRecord.ID]] = [:]
-            var receipts: [CKDatabase.Scope: [CKRecord]] = [:]
-            let sources: [(CKDatabase.Scope, InboxScan)] = await [
-                (.private, owned), (.shared, joined), (.public, legacy)
-            ]
-            // Remote records this device never deletes (another member removed a completed envelope,
-            // or the sender removed a Message we could not delete) leave the inbox through zone
-            // deletions. Forget their processed IDs once every source was read completely.
-            if sources.allSatisfy(\.1.isComplete) {
+            let ownedScan = await owned
+            let joinedScans = await joined
+            let legacyScan = await legacy
+
+            // Verify account scope AND live iCloud identity BEFORE pruning ProcessedMessageStore or mutating local state.
+            guard AccountScope.current() == accountScope,
+                  (try? await userRecordID()) == currentUserID else { return .noData }
+
+            let partitionedSources: [PartitionedInboxScan] =
+                [PartitionedInboxScan(scope: .private, partition: .privateZone, scan: ownedScan)]
+                + joinedScans
+                + [PartitionedInboxScan(scope: .public, partition: .publicDatabase, scan: legacyScan)]
+
+            // Prune each completed source/zone partition independently so one failing zone never blocks others.
+            for source in partitionedSources where source.scan.isComplete {
                 processedStore.retainOnly(
-                    presentRecordNames: sources.reduce(into: Set<String>()) { $0.formUnion($1.1.recordNames) },
+                    presentRecordNames: source.scan.recordNames,
+                    in: source.partition,
                     recipient: myRecordName
                 )
             }
-            for (scope, scan) in sources {
-                idsToDeleteByScope[scope] = scan.completedVideos
-                for record in scan.messages where seen.insert(ScopedCloudKitRecordID(scope: scope, recordID: record.recordID)).inserted {
-                    candidates.append((record, scope))
-                }
+            if partitionedSources.allSatisfy(\.scan.isComplete) {
+                let allPresent = partitionedSources.reduce(into: Set<String>()) { $0.formUnion($1.scan.recordNames) }
+                processedStore.retainOnly(presentRecordNames: allPresent, in: .legacy, recipient: myRecordName)
             }
-            guard myRecordName == AccountScope.current()?.recordName else { return .noData }
-            var newlyProcessedRecordNames = [String]()
-            var deliveredTaps = [DeliveredTapNotification]()
 
-            let authorized = await loadAuthorizedGroupMembers(currentUserID: currentUserID)
-            let groups = Current.cloudKitGroupsSubject.value ?? []
-            var groupsByID = [ScopedCloudKitRecordID: CKRecord]()
-            var groupNamesByID = [ScopedCloudKitRecordID: String]()
-            for group in groups {
-                let id = ScopedCloudKitRecordID(record: group)
-                groupsByID[id] = group
-                if let name = group[GroupKey.name] as? String, !name.isEmpty {
-                    groupNamesByID[id] = name
+            var authorized = await loadAuthorizedGroupMembers(currentUserID: currentUserID)
+            guard AccountScope.current() == accountScope else { return .noData }
+
+            func buildGroupMaps(from groups: [CKRecord]) -> (byID: [ScopedCloudKitRecordID: CKRecord], names: [ScopedCloudKitRecordID: String]) {
+                var byID = [ScopedCloudKitRecordID: CKRecord]()
+                var names = [ScopedCloudKitRecordID: String]()
+                for group in groups {
+                    let id = ScopedCloudKitRecordID(record: group)
+                    byID[id] = group
+                    if let name = group[GroupKey.name] as? String, !name.isEmpty {
+                        names[id] = name
+                    }
+                }
+                return (byID, names)
+            }
+
+            var groupMaps = buildGroupMaps(from: authorized.groups)
+
+            // Plan VideoEnvelopes using owner's active share participants and bounded retention TTL for private zone.
+            let syncNow = Date()
+            var idsToDeleteByScope: [CKDatabase.Scope: [CKRecord.ID]] = [:]
+            var messageCandidates: [(record: CKRecord, scope: CKDatabase.Scope, partition: InboxSourcePartition)] = []
+            var videoRetryCandidates: [(record: CKRecord, scope: CKDatabase.Scope, partition: InboxSourcePartition)] = []
+            var videoDownloadHeaders: [(header: CKRecord, scope: CKDatabase.Scope, partition: InboxSourcePartition)] = []
+            var seenMessages = Set<ScopedCloudKitRecordID>()
+            var seenVideos = Set<ScopedCloudKitRecordID>()
+
+            for source in partitionedSources {
+                for record in source.scan.messages where seenMessages.insert(ScopedCloudKitRecordID(scope: source.scope, recordID: record.recordID)).inserted {
+                    messageCandidates.append((record, source.scope, source.partition))
+                }
+                guard !source.scan.videoHeaders.isEmpty else { continue }
+                let plan = VideoEnvelope.plan(
+                    headers: source.scan.videoHeaders,
+                    recipient: myRecordName,
+                    processed: processed,
+                    activeMembersByGroup: source.scope == .private ? authorized.ownedActiveMembers : nil,
+                    now: source.scope == .private ? syncNow : nil
+                )
+                idsToDeleteByScope[source.scope, default: []].append(contentsOf: plan.completed)
+                for retry in plan.receiptRetries where seenVideos.insert(ScopedCloudKitRecordID(scope: source.scope, recordID: retry.recordID)).inserted {
+                    videoRetryCandidates.append((retry, source.scope, source.partition))
+                }
+                for header in plan.downloadHeaders where seenVideos.insert(ScopedCloudKitRecordID(scope: source.scope, recordID: header.recordID)).inserted {
+                    videoDownloadHeaders.append((header, source.scope, source.partition))
                 }
             }
-            let candidateSenders = Set(candidates.compactMap { $0.record.creatorUserRecordID?.recordName })
+
+            func isAuthorized(_ record: CKRecord, scope: CKDatabase.Scope) -> Bool {
+                guard let senderName = record.creatorUserRecordID?.recordName else { return false }
+                if scope == .public {
+                    return authorized.allMembers.contains(senderName)
+                }
+                let parentID = ScopedCloudKitRecordID(scope: scope, recordID: record.parent?.recordID ?? record.recordID)
+                guard let group = groupMaps.byID[parentID],
+                      MessageCryptoPolicy.hasValidParent(record, group: group, scope: scope),
+                      let members = authorized.byGroup[parentID] else { return false }
+                return members.contains(senderName)
+            }
+
+            // If any incoming record came from an unrecognized group or sender while we used a cached
+            // group list, refresh group access once before rejecting it.
+            let allIncoming = messageCandidates.map { ($0.record, $0.scope) }
+                + videoRetryCandidates.map { ($0.record, $0.scope) }
+                + videoDownloadHeaders.map { ($0.header, $0.scope) }
+            if !authorized.refreshedGroups,
+               allIncoming.contains(where: { !isAuthorized($0.0, scope: $0.1) }) {
+                authorized = await loadAuthorizedGroupMembers(currentUserID: currentUserID, forceRefreshGroups: true)
+                guard AccountScope.current() == accountScope else { return .noData }
+                groupMaps = buildGroupMaps(from: authorized.groups)
+            }
+
+            let candidateSenders = Set(allIncoming.compactMap { $0.0.creatorUserRecordID?.recordName })
             let verifiedSenders = await fetchAuthoritativeSenders(for: candidateSenders, currentUserID: currentUserID)
 
-            for (message, scope) in candidates {
+            // Verify VideoEnvelope headers (group membership, authoritative signing key, and local key unwrap)
+            // BEFORE downloading up to 64 MiB of ciphertext CKAssets.
+            var downloadedVideos = [(record: CKRecord, scope: CKDatabase.Scope, partition: InboxSourcePartition)]()
+            if !videoDownloadHeaders.isEmpty {
+                let localKeys = await localDecryptionKeys()
+                var eligibleIDsByScope = [CKDatabase.Scope: [CKRecord.ID]]()
+                var partitionByScopedID = [ScopedCloudKitRecordID: InboxSourcePartition]()
+                for (header, scope, partition) in videoDownloadHeaders {
+                    guard let senderName = header.creatorUserRecordID?.recordName,
+                          let verifiedSender = verifiedSenders[senderName],
+                          isAuthorized(header, scope: scope) else {
+                        AppLogger.cloudKit.error("Skipping VideoEnvelope download: unauthorized group or unverified sender")
+                        continue
+                    }
+                    guard let envelope = try? VideoEnvelope(header, expectedSigners: verifiedSender.validSigners),
+                          envelope.canUnwrap(for: myRecordName, using: localKeys) else {
+                        AppLogger.cloudKit.error("Skipping VideoEnvelope download: manifest signature or recipient key packet failed pre-download verification")
+                        continue
+                    }
+                    eligibleIDsByScope[scope, default: []].append(header.recordID)
+                    partitionByScopedID[ScopedCloudKitRecordID(scope: scope, recordID: header.recordID)] = partition
+                }
+                for (scope, recordIDs) in eligibleIDsByScope where !recordIDs.isEmpty {
+                    let fetched = (try? await fetchRecordsIfPresent(for: recordIDs, in: database(with: scope))) ?? [:]
+                    for record in fetched.values where record.recordType == .videoEnvelope {
+                        let scopedID = ScopedCloudKitRecordID(scope: scope, recordID: record.recordID)
+                        let partition = partitionByScopedID[scopedID] ?? .legacy
+                        downloadedVideos.append((record, scope, partition))
+                    }
+                }
+            }
+
+            let candidates = videoRetryCandidates + downloadedVideos + messageCandidates
+            var receipts: [CKDatabase.Scope: [CKRecord]] = [:]
+            var newlyProcessedByPartition = [InboxSourcePartition: [String]]()
+            var deliveredTaps = [DeliveredTapNotification]()
+
+            func bridgeNativeCloudMediaToPhonesIfNeeded(
+                record: CKRecord,
+                scope: CKDatabase.Scope,
+                senderName: String,
+                outputURL: URL?
+            ) async -> Bool {
+                guard scope == .private,
+                      senderName != myRecordName,
+                      senderName != CKCurrentUserDefaultName,
+                      let groupIDString = record.parent?.recordID.recordName,
+                      let groupUUID = UUID(uuidString: groupIDString) else {
+                    return true
+                }
+                let createdAtMS = Int64((record.creationDate ?? Date()).timeIntervalSince1970 * 1000)
+                let phoneTargets = await MainActor.run {
+                    MessageRoutingHelper.bridgeTargetMemberships(
+                        for: groupUUID,
+                        createdAtMS: createdAtMS,
+                        in: PeerPush.shared.memberships()
+                    )
+                }
+                guard !phoneTargets.isEmpty else { return true }
+                guard let outputURL else { return false }
+                do {
+                    let bytes = try Self.readAssetData(at: outputURL, maximumBytes: PeerDriveMedia.maximum)
+                    let ext = outputURL.pathExtension.lowercased()
+                    let mediaType: UInt8 = switch ext {
+                    case "mov": 4
+                    case "mp4": 3
+                    case "heic": 2
+                    default: 1
+                    }
+                    let extractedName = await PhonePayload.originalSender(file: outputURL, bytes: bytes, type: mediaType)?.name
+                    let senderDisplay: String
+                    if let extractedName, !extractedName.isEmpty {
+                        senderDisplay = extractedName
+                    } else {
+                        let aliases = await userAliases(for: [CKRecord.ID(recordName: senderName)])
+                        senderDisplay = ProfileName.sender(aliases[CKRecord.ID(recordName: senderName)]?[UserAliasKey.name] as? String) ?? ""
+                    }
+                    let transferID = MessageRoutingHelper.deterministicBridgeTransferID(
+                        groupID: groupUUID,
+                        recordName: record.recordID.recordName
+                    )
+                    try await PhoneMedia.shared.enqueue(
+                        PhonePayload(bytes: bytes, type: mediaType, targets: phoneTargets, sender: senderDisplay),
+                        id: transferID,
+                        expectedAccount: accountScope.recordName,
+                        allowActiveSubset: true
+                    )
+                    return true
+                } catch {
+                    AppLogger.cloudKit.error("Bridging native group media to cross-platform peers deferred: \(error.localizedDescription, privacy: .private)")
+                    return false
+                }
+            }
+
+            for (message, scope, partition) in candidates {
                 guard let senderName = message.creatorUserRecordID?.recordName,
                       let verifiedSender = verifiedSenders[senderName] else {
                     AppLogger.cloudKit.error("Ignoring incoming record with unverified sender signing key")
@@ -948,21 +1465,8 @@ extension CKContainer {
                     scope: scope,
                     recordID: message.parent?.recordID ?? message.recordID
                 )
-                let isAuthorizedSender: Bool
-                if scope == .public {
-                    isAuthorizedSender = authorized.allMembers.contains(senderName)
-                } else {
-                    let parentID = deliveryGroupID
-                    guard let group = groupsByID[parentID],
-                          MessageCryptoPolicy.hasValidParent(message, group: group, scope: scope),
-                          let members = authorized.byGroup[parentID] else {
-                        AppLogger.cloudKit.error("Ignoring nonpublic record without a verified group parent")
-                        continue
-                    }
-                    isAuthorizedSender = members.contains(senderName)
-                }
-                guard isAuthorizedSender else {
-                    AppLogger.cloudKit.error("Ignoring incoming record from non-member sender")
+                guard isAuthorized(message, scope: scope) else {
+                    AppLogger.cloudKit.error("Ignoring incoming record from non-member sender or unverified group parent")
                     continue
                 }
 
@@ -971,7 +1475,6 @@ extension CKContainer {
                         let delivery = try await receiveVideo(message, for: myRecordName,
                                                               sender: verifiedSender, processed: processed)
                         if let title = delivery.notification {
-                            processedStore.markProcessed([delivery.processedID])
                             let groupID = message.parent?.recordID.recordName
                             let tapID = delivery.outputURL?.lastPathComponent ?? delivery.processedID
                             deliveredTaps.append(
@@ -979,9 +1482,18 @@ extension CKContainer {
                                     tapID: tapID,
                                     title: title,
                                     groupID: groupID,
-                                    groupName: groupID == nil ? nil : groupNamesByID[deliveryGroupID]
+                                    groupName: groupID == nil ? nil : groupMaps.names[deliveryGroupID]
                                 )
                             )
+                            // Bridge to cross-platform peers in owned mixed groups BEFORE marking processed/uploading receipt (F045).
+                            let bridged = await bridgeNativeCloudMediaToPhonesIfNeeded(
+                                record: message,
+                                scope: scope,
+                                senderName: senderName,
+                                outputURL: delivery.outputURL
+                            )
+                            guard bridged else { continue }
+                            processedStore.markProcessed([delivery.processedID], in: partition)
                         }
                         receipts[scope, default: []].append(delivery.receipt)
                     } catch {
@@ -1004,16 +1516,26 @@ extension CKContainer {
                             tapID: received.outputURL.lastPathComponent,
                             title: received.title,
                             groupID: groupID,
-                            groupName: groupID == nil ? nil : groupNamesByID[deliveryGroupID]
+                            groupName: groupID == nil ? nil : groupMaps.names[deliveryGroupID]
                         )
                     )
+                    // Bridge to cross-platform peers in owned mixed groups BEFORE marking processed/deleting Message (F045).
+                    let bridged = await bridgeNativeCloudMediaToPhonesIfNeeded(
+                        record: message,
+                        scope: scope,
+                        senderName: senderName,
+                        outputURL: received.outputURL
+                    )
+                    guard bridged else { continue }
                     idsToDeleteByScope[scope, default: []].append(message.recordID)
-                    newlyProcessedRecordNames.append(recordName)
+                    newlyProcessedByPartition[partition, default: []].append(recordName)
                 }
             }
 
-            processedStore.markProcessed(newlyProcessedRecordNames)
-            guard myRecordName == AccountScope.current()?.recordName else { return .noData }
+            guard AccountScope.current() == accountScope else { return .noData }
+            for (partition, names) in newlyProcessedByPartition {
+                processedStore.markProcessed(names, in: partition)
+            }
 
             // Make newly decrypted taps available to an open viewer and reconcile badges/notifications
             // BEFORE server ack/delete round trips and before iOS can suspend the background wakeup.
@@ -1022,7 +1544,7 @@ extension CKContainer {
                 let unreadURLs: [URL] = if case let .completedFetching(urls) = Current.inboxURLsSubject.value {
                     urls ?? []
                 } else {
-                    await Self.readInbox()
+                    await Self.readInbox(account: myRecordName) ?? []
                 }
                 let unreadTaps = MessageRoutingHelper.unreadTaps(deliveredTaps, unreadURLs: unreadURLs)
                 if UIApplication.shared.applicationState == .background {
@@ -1075,24 +1597,25 @@ extension CKContainer {
 
     @concurrent
     private func inboxMessages(in database: CKDatabase, zoneID: CKRecordZone.ID,
-                               for recipient: String, processed: Set<String>) async -> InboxScan {
+                               for recipient: String, account: AccountScope, processed: Set<String>) async -> InboxScan {
         do {
             let zone = try await scanZone(
                 zoneID: zoneID, in: database, recordType: .message, including: [.videoEnvelope, .videoReceipt],
-                desiredKeys: MessageRoutingHelper.routingKeys + VideoEnvelope.routingKeys
+                desiredKeys: MessageRoutingHelper.routingKeys + VideoEnvelope.routingKeys,
+                account: account
             )
             let headers = zone.records
-            let videos = VideoEnvelope.plan(headers: headers, recipient: recipient, processed: processed)
-            var scan = InboxScan(messages: videos.receiptRetries, completedVideos: videos.completed,
-                                 recordNames: Set(headers.map(\.recordID.recordName)), isComplete: zone.isComplete)
+            let videoHeaders = headers.filter { $0.recordType == .videoEnvelope || $0.recordType == .videoReceipt }
             let legacy = headers.filter { $0.recordType == .message }
             let messages = try await MessageRoutingHelper.inboxMessages(from: legacy, for: recipient, processed: processed) { ids in
                 try await self.fetchRecordsIfPresent(for: ids, in: database)
             }
-            scan.messages.append(contentsOf: messages)
-            let movies = try await fetchRecordsIfPresent(for: videos.downloads, in: database)
-            scan.messages.append(contentsOf: movies.values.filter { $0.recordType == .videoEnvelope })
-            return scan
+            return InboxScan(
+                messages: messages,
+                videoHeaders: videoHeaders,
+                recordNames: Set(headers.map(\.recordID.recordName)),
+                isComplete: zone.isComplete
+            )
         } catch let error as CKError where error.code == .zoneNotFound || error.code == .userDeletedZone {
             return InboxScan()
         } catch {
@@ -1101,21 +1624,31 @@ extension CKContainer {
         }
     }
 
-    private func sharedInboxMessages(for recipient: String, processed: Set<String>) async -> InboxScan {
-        var result = InboxScan()
+    private func sharedInboxMessages(for recipient: String, account: AccountScope, processed: Set<String>) async -> [PartitionedInboxScan] {
         do {
-            for zone in try await sharedCloudDatabase.allRecordZones() {
-                let scan = await inboxMessages(in: sharedCloudDatabase, zoneID: zone.zoneID, for: recipient, processed: processed)
-                result.messages.append(contentsOf: scan.messages)
-                result.completedVideos.append(contentsOf: scan.completedVideos)
-                result.recordNames.formUnion(scan.recordNames)
-                result.isComplete = result.isComplete && scan.isComplete
+            let zones = try await sharedCloudDatabase.allRecordZones()
+                .filter { $0.zoneID.zoneName == sharedZoneID.zoneName }
+            var results = [PartitionedInboxScan]()
+            results.reserveCapacity(zones.count)
+            for zone in zones {
+                let scan = await inboxMessages(
+                    in: sharedCloudDatabase, zoneID: zone.zoneID,
+                    for: recipient, account: account, processed: processed
+                )
+                let partition = InboxSourcePartition.sharedZone(
+                    ownerName: zone.zoneID.ownerName, zoneName: zone.zoneID.zoneName
+                )
+                results.append(PartitionedInboxScan(scope: .shared, partition: partition, scan: scan))
             }
+            return results
         } catch {
-            result.isComplete = false
             AppLogger.cloudKit.error("Failed listing shared zones for inbox: \(error.localizedDescription, privacy: .public)")
+            return [PartitionedInboxScan(
+                scope: .shared,
+                partition: .sharedZone(ownerName: "*", zoneName: "*"),
+                scan: InboxScan(isComplete: false)
+            )]
         }
-        return result
     }
 
     private func legacyInboxScan(for userID: CKRecord.ID) async -> InboxScan {
@@ -1126,7 +1659,8 @@ extension CKContainer {
             return InboxScan(messages: scan.records, recordNames: Set(scan.records.map(\.recordID.recordName)),
                              isComplete: scan.isComplete)
         } catch where Self.isMissingSchemaOrIndexError(error) {
-            return InboxScan(isComplete: false)
+            // No Public DB Message.recipient index exists on this container schema, so zero legacy records are deliverable.
+            return InboxScan(isComplete: true)
         } catch {
             AppLogger.cloudKit.notice("Public DB fallback message fetch skipped: \(error.localizedDescription, privacy: .public)")
             return InboxScan(isComplete: false)
@@ -1144,12 +1678,7 @@ extension CKContainer {
 
     private func performFlushUndownloadedMessages(olderThan window: MessageFlushWindow,
                                                   now: Date) async throws -> MessageFlushReport {
-        let status = try await accountStatus()
-        guard status == .available else {
-            throw CloudKitSyncError.accountUnavailable(status)
-        }
-
-        let currentUserID = try await resolveUserRecordID()
+        let (currentUserID, accountScope) = try await verifiedLiveAccountScope()
         let myRecordName = currentUserID.recordName
 
         var scannedCount = 0
@@ -1173,28 +1702,35 @@ extension CKContainer {
         }
 
         // 1. Owned groups' SharedZone in privateCloudDatabase (counts against the user's iCloud storage).
+        // Include VideoEnvelope records so owner-side expired videos (>= 30 days) can be reclaimed;
+        // deleting a VideoEnvelope cascades its VideoReceipt children via `.deleteSelf`.
         do {
             let privateMessages = try await fetchAllRecordsInZone(
                 zoneID: sharedZoneID,
                 in: privateCloudDatabase,
                 recordType: .message,
-                desiredKeys: MessageRoutingHelper.routingKeys
+                including: [.videoEnvelope],
+                desiredKeys: MessageRoutingHelper.routingKeys,
+                account: accountScope
             )
             collect(privateMessages, scope: .private)
         } catch let ckError as CKError where ckError.code == .zoneNotFound || ckError.code == .userDeletedZone {
             // No owned SharedZone yet.
         }
 
-        // 2. Joined groups' zones in sharedCloudDatabase (only messages created by or addressed to this user).
+        // 2. Joined groups' zones in sharedCloudDatabase strictly in SharedZone (F036)
+        // (only messages created by or addressed to this user).
         do {
             let zones = try await sharedCloudDatabase.allRecordZones()
+                .filter { $0.zoneID.zoneName == sharedZoneID.zoneName }
             for zone in zones {
                 do {
                     let sharedMessages = try await fetchAllRecordsInZone(
                         zoneID: zone.zoneID,
                         in: sharedCloudDatabase,
                         recordType: .message,
-                        desiredKeys: MessageRoutingHelper.routingKeys
+                        desiredKeys: MessageRoutingHelper.routingKeys,
+                        account: accountScope
                     )
                     collect(sharedMessages, scope: .shared)
                 } catch {
@@ -1218,7 +1754,47 @@ extension CKContainer {
             AppLogger.cloudKit.notice("Skipping public DB fallback during flush: \(error.localizedDescription, privacy: .public)")
         }
 
-        guard myRecordName == AccountScope.current()?.recordName else { throw CloudKitSyncError.remoteIdentityChanged }
+        // 4. Cross-platform PhoneDelivery records and read-only CKShares in private PhoneDeliveries zone (F138).
+        var phoneDeliveryIDs = Set<CKRecord.ID>()
+        do {
+            var token: CKServerChangeToken?
+            while true {
+                try Task.checkCancellation()
+                let page = try await privateCloudDatabase.recordZoneChanges(
+                    inZoneWith: PeerStorage.deliveryZoneID,
+                    since: token,
+                    desiredKeys: []
+                )
+                for (_, modification) in page.modificationResultsByID {
+                    guard case let .success(change) = modification else { continue }
+                    let record = change.record
+                    guard record.recordType == PeerStorage.deliveryRecordType,
+                          seenRecords.insert(ScopedCloudKitRecordID(scope: .private, recordID: record.recordID)).inserted else {
+                        continue
+                    }
+                    scannedCount += 1
+                    if MessageRoutingHelper.shouldFlushPhoneDelivery(
+                        creationDate: record.creationDate,
+                        window: window,
+                        now: now
+                    ) {
+                        phoneDeliveryIDs.insert(record.recordID)
+                        idsToDeleteByScope[.private, default: []].append(record.recordID)
+                    }
+                }
+                token = page.changeToken
+                if !page.moreComing { break }
+            }
+        } catch let ckError as CKError where ckError.code == .zoneNotFound || ckError.code == .userDeletedZone {
+            // No PhoneDeliveries zone yet.
+        } catch {
+            AppLogger.cloudKit.notice("Skipping PhoneDeliveries zone during flush: \(error.localizedDescription, privacy: .public)")
+        }
+
+        guard AccountScope.current() == accountScope,
+              (try? await userRecordID()) == currentUserID else {
+            throw CloudKitSyncError.remoteIdentityChanged
+        }
         let matchedCount = idsToDeleteByScope.values.reduce(0) { $0 + $1.count }
         guard matchedCount > 0 else {
             return MessageFlushReport(scannedCount: scannedCount, matchedCount: 0, deletedCount: 0, failedCount: 0)
@@ -1226,6 +1802,7 @@ extension CKContainer {
 
         var deletedCount = 0
         var failedCount = 0
+        var deletedPhoneDeliveryNames = Set<String>()
 
         for (scope, recordIDs) in idsToDeleteByScope where !recordIDs.isEmpty {
             let db = database(with: scope)
@@ -1236,6 +1813,9 @@ extension CKContainer {
                         switch deleteResult {
                         case .success:
                             deletedCount += 1
+                            if scope == .private && phoneDeliveryIDs.contains(recordID) {
+                                deletedPhoneDeliveryNames.insert(recordID.recordName)
+                            }
                         case let .failure(error):
                             failedCount += 1
                             AppLogger.cloudKit.error("Failed flushing message \(recordID.recordName, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -1245,6 +1825,12 @@ extension CKContainer {
                     failedCount += chunk.count
                     AppLogger.cloudKit.error("Failed batch flush in scope \(scope.rawValue): \(error.localizedDescription, privacy: .public)")
                 }
+            }
+        }
+
+        if !deletedPhoneDeliveryNames.isEmpty {
+            await MainActor.run {
+                PhoneMedia.shared.didFlushDeliveryRecordNames(deletedPhoneDeliveryNames, account: accountScope.recordName)
             }
         }
 
@@ -1259,12 +1845,14 @@ extension CKContainer {
 
     /// Runs the user's configured automatic server-message expiration policy at most once every 6 hours.
     func autoFlushExpiredMessagesIfEnabled(now: Date = Date(), defaults: UserDefaults = .standard) async {
-        guard let window = AutoFlushPolicy.current(defaults: defaults).flushWindow else { return }
-        let lastRun = (defaults.object(forKey: Constant.lastAutoFlushDate) as? Date)?.timeIntervalSince1970
+        guard let scope = AccountScope.current(defaults: defaults) else { return }
+        guard let window = AutoFlushPolicy.current(account: scope, defaults: defaults).flushWindow else { return }
+        let lastRun = AutoFlushPolicy.lastAutoFlushDate(account: scope, defaults: defaults)?.timeIntervalSince1970
         guard WallClock.isDue(lastRun, now: now.timeIntervalSince1970, interval: 6 * 3600) else { return }
         do {
             _ = try await flushUndownloadedMessages(olderThan: window, now: now)
-            defaults.set(now, forKey: Constant.lastAutoFlushDate)
+            guard AccountScope.current(defaults: defaults) == scope else { return }
+            AutoFlushPolicy.setLastAutoFlushDate(now, account: scope, defaults: defaults)
         } catch {
             AppLogger.cloudKit.notice("Auto-flush skipped: \(error.localizedDescription, privacy: .public)")
         }
@@ -1274,20 +1862,29 @@ extension CKContainer {
 
     @discardableResult
     func loadInbox() -> Task<Void, Never> {
+        guard let account = AccountScope.current()?.recordName else {
+            return Task {}
+        }
         // A tap may have been viewed and removed while the directory was being read.
-        Self.localInboxRefresh.request(afterChange: true) {
-            let urls = await Self.readInbox()
-            guard !Self.localInboxRefresh.hasPendingRefresh, Self.inboxLoadState.canPublishLocalSnapshot else { return }
+        // Local inbox snapshots are never suppressed by an active remote refresh because
+        // `Current.isFetchingRemoteInboxSubject` tracks the spinner independently (F147).
+        return Self.localInboxRefresh.request(afterChange: true) {
+            guard AccountScope.current()?.recordName == account else { return }
+            guard let urls = await Self.readInbox(account: account) else { return }
+            guard AccountScope.current()?.recordName == account,
+                  !Self.localInboxRefresh.hasPendingRefresh else { return }
             Current.inboxURLsSubject.send(.completedFetching(urls))
         }
     }
 
     @concurrent
-    private static func readInbox() async -> [URL] {
+    private static func readInbox(account: String?) async -> [URL]? {
+        guard let account, AccountScope(recordName: account) != nil else { return nil }
         do {
-            URL.ensureDirectoryExists(URL.inboxURL)
+            let directory = URL.inboxURL(account: account)
+            URL.ensureDirectoryExists(directory)
             let messageURLs = try FileManager.default
-                .contentsOfDirectory(at: URL.inboxURL,
+                .contentsOfDirectory(at: directory,
                                      includingPropertiesForKeys: [.isRegularFileKey],
                                      options: [.skipsHiddenFiles])
                 .filter { url in
@@ -1304,23 +1901,26 @@ extension CKContainer {
     /// Reconciles both required subscriptions with CloudKit. Local flags are only diagnostics;
     /// a restored device, deleted subscription or stale flag cannot suppress the server check.
     func subscribeToInbox(forceRefresh: Bool = false) async {
-        var cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: AccountScope.current()?.recordName)
+        let accountScope: AccountScope
         do {
-            let status = try await accountStatus()
-            guard status == .available else { return }
-            let account = try await resolveUserRecordID().recordName
-            cacheKey = AccountScope.key(Constant.databaseSubscriptionsCached, account: account)
+            (_, accountScope) = try await verifiedLiveAccountScope()
         } catch {
-            UserDefaults.standard.removeObject(forKey: cacheKey)
+            if let currentScope = AccountScope.current() {
+                UserDefaults.standard.removeObject(forKey: currentScope.key(Constant.databaseSubscriptionsCached))
+            }
             AppLogger.cloudKit.error("Failed subscribing to database changes: \(error.localizedDescription, privacy: .public)")
             return
         }
+        let cacheKey = accountScope.key(Constant.databaseSubscriptionsCached)
         await Self.reconcileInboxSubscriptions(
             client: .live(self),
             forceRefresh: forceRefresh,
             defaults: .standard,
             cacheKey: cacheKey
         )
+        if AccountScope.current() != accountScope {
+            UserDefaults.standard.removeObject(forKey: cacheKey)
+        }
     }
 
     /// Reads both database subscriptions from the server, saves any that are missing (or all of them when

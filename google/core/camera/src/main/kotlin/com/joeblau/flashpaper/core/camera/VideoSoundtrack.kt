@@ -26,20 +26,106 @@ data class VideoSoundtrack(
     }
 
     companion object {
+        private const val GRANT_PREFS_NAME: String = "flashpaper_soundtrack_grants"
+        private const val KEY_OWNED_PERSISTED_URIS: String = "owned_persisted_uris"
+
+        private val grantLock = Any()
+        private val activeExportCounts = HashMap<String, Int>()
+        private val pendingReleaseUris = HashSet<String>()
+
         /** Only a user-selected audio document, never a streaming provider's track URL. */
         fun open(context: Context, uri: Uri): VideoSoundtrack =
-            open(context, uri, ContentResolverDocumentAccess(context.contentResolver))
+            open(
+                context = context,
+                uri = uri,
+                access = ContentResolverDocumentAccess(context.contentResolver),
+                ownershipStore = SharedPreferencesSoundtrackGrantStore(context),
+            )
 
         /**
-         * Drops the persisted read grant of a soundtrack the user removed. Any transient grant
-         * from the picker stays valid for a send that is still processing.
+         * Drops the persisted read grant of a soundtrack the user removed once no active export
+         * still references [uri]. Any non-soundtrack persisted grants held by the app are untouched.
          */
         fun releaseAccess(context: Context, uri: Uri) {
-            ContentResolverDocumentAccess(context.contentResolver).release(uri)
+            releaseAccess(
+                uri = uri,
+                access = ContentResolverDocumentAccess(context.contentResolver),
+                ownershipStore = SharedPreferencesSoundtrackGrantStore(context),
+            )
         }
 
-        internal fun open(context: Context, uri: Uri, access: SoundtrackDocumentAccess): VideoSoundtrack {
+        /** Marks [uri] as referenced by an in-flight soundtrack video export so replacement does not revoke it mid-export. */
+        fun acquireExportUse(uri: Uri) {
+            val key = uri.toString()
+            synchronized(grantLock) {
+                activeExportCounts[key] = (activeExportCounts[key] ?: 0) + 1
+            }
+        }
+
+        /** Releases an export reference for [uri], revoking any deferred soundtrack-owned grant when the count reaches zero. */
+        fun releaseExportUse(context: Context, uri: Uri) {
+            releaseExportUse(
+                uri = uri,
+                access = ContentResolverDocumentAccess(context.contentResolver),
+                ownershipStore = SharedPreferencesSoundtrackGrantStore(context),
+            )
+        }
+
+        internal fun releaseAccess(
+            uri: Uri,
+            access: SoundtrackDocumentAccess,
+            ownershipStore: SoundtrackGrantStore,
+        ) {
+            val key = uri.toString()
+            val shouldReleaseNow = synchronized(grantLock) {
+                if ((activeExportCounts[key] ?: 0) > 0) {
+                    pendingReleaseUris.add(key)
+                    false
+                } else {
+                    pendingReleaseUris.remove(key)
+                    ownershipStore.remove(key)
+                    true
+                }
+            }
+            if (shouldReleaseNow) {
+                access.release(uri)
+            }
+        }
+
+        internal fun releaseExportUse(
+            uri: Uri,
+            access: SoundtrackDocumentAccess,
+            ownershipStore: SoundtrackGrantStore,
+        ) {
+            val key = uri.toString()
+            val shouldReleaseDeferred = synchronized(grantLock) {
+                val remaining = (activeExportCounts[key] ?: 0) - 1
+                if (remaining > 0) {
+                    activeExportCounts[key] = remaining
+                    false
+                } else {
+                    activeExportCounts.remove(key)
+                    if (pendingReleaseUris.remove(key)) {
+                        ownershipStore.remove(key)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            if (shouldReleaseDeferred) {
+                access.release(uri)
+            }
+        }
+
+        internal fun open(
+            context: Context,
+            uri: Uri,
+            access: SoundtrackDocumentAccess,
+            ownershipStore: SoundtrackGrantStore = SharedPreferencesSoundtrackGrantStore(context),
+        ): VideoSoundtrack {
             require(uri.scheme == ContentResolver.SCHEME_CONTENT)
+            val key = uri.toString()
             val alreadyPersisted = uri in access.persisted()
             // A FileProvider URI or a picker result without FLAG_GRANT_PERSISTABLE_URI_PERMISSION
             // has no persistable grant; its transient grant still covers processing.
@@ -55,12 +141,37 @@ data class VideoSoundtrack(
                 if (persisted && !alreadyPersisted) access.release(uri)
                 throw error
             }
-            // Soundtracks are the only documents this app persists, so any other grant belongs
-            // to a song that has been replaced. Release it so grants don't pile up.
-            for (stale in access.persisted()) {
-                if (stale != uri) access.release(stale)
+            // Only release previously recorded soundtrack-owned persisted URIs once no active export
+            // references them — never sweep ContentResolver.persistedUriPermissions globally.
+            val staleToRelease = mutableListOf<Uri>()
+            synchronized(grantLock) {
+                val previouslyOwned = ownershipStore.ownedUris().toList()
+                if (persisted) {
+                    ownershipStore.add(key)
+                    pendingReleaseUris.remove(key)
+                }
+                for (ownedKey in previouslyOwned) {
+                    if (ownedKey == key) continue
+                    if ((activeExportCounts[ownedKey] ?: 0) > 0) {
+                        pendingReleaseUris.add(ownedKey)
+                    } else {
+                        pendingReleaseUris.remove(ownedKey)
+                        ownershipStore.remove(ownedKey)
+                        staleToRelease.add(Uri.parse(ownedKey))
+                    }
+                }
+            }
+            for (stale in staleToRelease) {
+                access.release(stale)
             }
             return soundtrack
+        }
+
+        internal fun resetExportTrackingForTest() {
+            synchronized(grantLock) {
+                activeExportCounts.clear()
+                pendingReleaseUris.clear()
+            }
         }
 
         private fun read(context: Context, uri: Uri): VideoSoundtrack =
@@ -107,6 +218,37 @@ data class VideoSoundtrack(
             EditedMediaItemSequence.Builder(camera).build(),
             EditedMediaItemSequence.Builder(song).build(),
         ).build()
+    }
+}
+
+internal interface SoundtrackGrantStore {
+    fun ownedUris(): Set<String>
+    fun add(uriString: String)
+    fun remove(uriString: String)
+}
+
+internal class SharedPreferencesSoundtrackGrantStore(context: Context) : SoundtrackGrantStore {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        "flashpaper_soundtrack_grants",
+        Context.MODE_PRIVATE,
+    )
+
+    override fun ownedUris(): Set<String> =
+        prefs.getStringSet(KEY_OWNED_URIS, emptySet())?.toSet().orEmpty()
+
+    override fun add(uriString: String) {
+        val updated = ownedUris() + uriString
+        prefs.edit().putStringSet(KEY_OWNED_URIS, updated).apply()
+    }
+
+    override fun remove(uriString: String) {
+        val current = ownedUris()
+        if (uriString !in current) return
+        prefs.edit().putStringSet(KEY_OWNED_URIS, current - uriString).apply()
+    }
+
+    companion object {
+        private const val KEY_OWNED_URIS = "owned_persisted_uris"
     }
 }
 

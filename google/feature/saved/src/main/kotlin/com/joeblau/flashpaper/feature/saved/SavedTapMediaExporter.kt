@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -14,12 +15,27 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Exports a saved Flashpaper photo or video into the device Photos / Gallery via MediaStore.
  */
 interface SavedTapMediaExporter {
     suspend fun exportToPhotos(file: File): Result<Unit>
+
+    /**
+     * Exports [file] to Photos and invokes [onSourceCaptured] as soon as the source file's bytes
+     * or hard-link/copy snapshot have been secured, so concurrent removal can safely unlink [file]
+     * without racing the in-flight MediaStore write (F201).
+     */
+    suspend fun exportToPhotos(
+        file: File,
+        onSourceCaptured: () -> Unit,
+    ): Result<Unit> = try {
+        exportToPhotos(file)
+    } finally {
+        onSourceCaptured()
+    }
 }
 
 internal object SavedTapExportSnapshots {
@@ -61,21 +77,42 @@ class AndroidMediaStoreExporter(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : SavedTapMediaExporter {
 
-    override suspend fun exportToPhotos(file: File): Result<Unit> = withContext(ioDispatcher) {
-        runCatching {
+    override suspend fun exportToPhotos(file: File): Result<Unit> =
+        exportToPhotos(file, onSourceCaptured = {})
+
+    override suspend fun exportToPhotos(
+        file: File,
+        onSourceCaptured: () -> Unit,
+    ): Result<Unit> = withContext(ioDispatcher) {
+        val capturedNotified = AtomicBoolean(false)
+        fun notifyCapturedOnce() {
+            if (capturedNotified.compareAndSet(false, true)) {
+                onSourceCaptured()
+            }
+        }
+        try {
             if (!file.exists() || !file.isFile) {
                 throw IOException("Saved tap file no longer exists.")
             }
             if (SavedTapMedia.isVideo(file)) {
-                exportVideo(file)
+                exportVideo(file, ::notifyCapturedOnce)
             } else {
-                exportPhoto(file)
+                exportPhoto(file, ::notifyCapturedOnce)
             }
+            Result.success(Unit)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            Result.failure(error)
+        } finally {
+            notifyCapturedOnce()
         }
     }
 
-    private fun exportPhoto(file: File) {
-        val cleanedBytes = FlashpaperMetadataCodec.stripPhotoMetadataForExport(file.readBytes())
+    private fun exportPhoto(file: File, onSourceCaptured: () -> Unit) {
+        val rawBytes = file.readBytes()
+        onSourceCaptured()
+        val cleanedBytes = FlashpaperMetadataCodec.stripPhotoMetadataForExport(rawBytes)
         val mimeType = SavedTapMedia.mimeType(file)
         val resolver = context.contentResolver
         val values = ContentValues().apply {
@@ -96,11 +133,12 @@ class AndroidMediaStoreExporter(
         }
     }
 
-    private fun exportVideo(file: File) {
+    private fun exportVideo(file: File, onSourceCaptured: () -> Unit) {
         val snapshot = SavedTapExportSnapshots.create(
             source = file,
             tempDirectory = File(context.cacheDir, "export_snapshots"),
         )
+        onSourceCaptured()
         try {
             val mimeType = SavedTapMedia.mimeType(file)
             val resolver = context.contentResolver
@@ -134,7 +172,10 @@ class AndroidMediaStoreExporter(
             val finalized = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
-            resolver.update(uri, finalized, null, null)
+            val updatedRows = resolver.update(uri, finalized, null, null)
+            if (updatedRows != 1) {
+                throw IOException("MediaStore did not confirm publication.")
+            }
         } catch (error: Throwable) {
             runCatching { resolver.delete(uri, null, null) }
             throw error

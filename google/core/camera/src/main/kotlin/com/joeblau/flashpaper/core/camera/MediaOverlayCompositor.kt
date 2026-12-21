@@ -23,11 +23,13 @@ import androidx.media3.effect.Presentation
 import androidx.media3.effect.StaticOverlaySettings
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
 import com.google.common.collect.ImmutableList
 import com.joeblau.flashpaper.core.metadata.FlashpaperMetadataCodec
 import com.joeblau.flashpaper.core.model.MusicTrack
@@ -315,7 +317,7 @@ object MediaOverlayCompositor {
         musicTrack: MusicTrack? = null,
         jpegQuality: Int = DEFAULT_JPEG_QUALITY,
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             require(inputFile.exists()) { "Input photo does not exist: ${inputFile.absolutePath}" }
             val editsPresent = hasEdits(drawingBitmap, textBitmap, musicBadgeBitmap, musicTrack)
             val orientation = runCatching {
@@ -334,7 +336,7 @@ object MediaOverlayCompositor {
                         inputFile.copyTo(tempFile, overwrite = true)
                     }
                 }
-                return@runCatching outputFile
+                return@withContext Result.success(outputFile)
             }
 
             // Decode upright & mutable so overlays draw in-place without holding 3 full-res ARGB_8888 bitmaps.
@@ -366,11 +368,15 @@ object MediaOverlayCompositor {
                         stream.fd.sync()
                     }
                 }
-                outputFile
+                Result.success(outputFile)
             } finally {
                 if (composited !== upright) composited.recycle()
                 upright.recycle()
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            Result.failure(error)
         }
     }
 
@@ -517,13 +523,27 @@ object MediaOverlayCompositor {
         var combinedOverlay: Bitmap? = null
         var outputTouched = false
         var succeeded = false
+        val soundtrackUri = soundtrack?.uri
+        if (soundtrackUri != null) {
+            VideoSoundtrack.acquireExportUse(soundtrackUri)
+        }
         return try {
             validateMovieExportPaths(inputVideoFile, outputVideoFile)
             val hasOverlay = hasEdits(drawingBitmap, textBitmap, musicBadgeBitmap, musicTrack)
             if (!hasOverlay && soundtrack == null) {
-                outputTouched = true
                 val fastPath = withContext(Dispatchers.IO) {
-                    runCatching { holdPictureThroughAudio(inputVideoFile, outputVideoFile) }
+                    val extended = runCatching { holdPictureThroughAudio(inputVideoFile, outputVideoFile) }
+                    if (extended.isSuccess) {
+                        val file = extended.getOrThrow()
+                        outputTouched = (file == outputVideoFile)
+                        Result.success(file)
+                    } else {
+                        // Optional freeze-frame extension failed; fall back cleanly to the already-valid input MP4.
+                        if (outputVideoFile.exists() && outputVideoFile != inputVideoFile) {
+                            runCatching { outputVideoFile.delete() }
+                        }
+                        Result.success(inputVideoFile)
+                    }
                 }
                 succeeded = fastPath.isSuccess
                 fastPath
@@ -585,13 +605,18 @@ object MediaOverlayCompositor {
                 }
                 val finalMovie = withContext(Dispatchers.IO) {
                     result.mapCatching { transformed ->
-                        holdPictureThroughAudio(transformed, outputVideoFile).also { movie ->
-                            if (inputMetadata != null &&
-                                FlashpaperMetadataCodec.readEmbeddedVideoMetadataOrNull(movie) == null
-                            ) {
-                                FlashpaperMetadataCodec.writeVideoMetadata(movie, inputMetadata)
-                            }
+                        val movie = runCatching {
+                            holdPictureThroughAudio(transformed, outputVideoFile)
+                        }.getOrElse {
+                            // Optional freeze-frame extension failed; keep the already-valid transformed MP4.
+                            transformed
                         }
+                        if (inputMetadata != null &&
+                            FlashpaperMetadataCodec.readEmbeddedVideoMetadataOrNull(movie) == null
+                        ) {
+                            FlashpaperMetadataCodec.writeVideoMetadata(movie, inputMetadata)
+                        }
+                        movie
                     }
                 }
                 succeeded = finalMovie.isSuccess
@@ -603,6 +628,11 @@ object MediaOverlayCompositor {
             Result.failure(error)
         } finally {
             combinedOverlay?.recycle()
+            if (soundtrackUri != null) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { VideoSoundtrack.releaseExportUse(context, soundtrackUri) }
+                }
+            }
             if (outputTouched && !succeeded) {
                 withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { if (outputVideoFile.exists()) outputVideoFile.delete() }
@@ -644,7 +674,15 @@ object MediaOverlayCompositor {
             .build()
         val exportResult = CompletableDeferred<Result<File>>()
 
+        val encoderFactory = DefaultEncoderFactory.Builder(context)
+            .setRequestedVideoEncoderSettings(
+                VideoEncoderSettings.Builder()
+                    .setBitrate(MAX_VIDEO_EXPORT_BITRATE_BPS)
+                    .build(),
+            )
+            .build()
         val transformer = Transformer.Builder(context)
+            .setEncoderFactory(encoderFactory)
             .addListener(
                 object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, result: ExportResult) {
@@ -880,3 +918,6 @@ internal fun validateMovieExportPaths(inputVideoFile: File, outputVideoFile: Fil
         "Movie export input and output must be different files."
     }
 }
+
+/** Bounds Media3 Transformer video export bitrate so 10-second clips stay well below the 64 MiB transport cap (F061). */
+internal const val MAX_VIDEO_EXPORT_BITRATE_BPS: Int = 8_000_000

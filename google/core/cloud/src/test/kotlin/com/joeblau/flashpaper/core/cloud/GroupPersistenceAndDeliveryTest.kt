@@ -413,12 +413,25 @@ class GroupPersistenceAndDeliveryTest {
     @Test
     fun groupDeletionLeavesRuleProtectedSubcollectionsToTheServer() {
         // Member, proof, envelope and receipt deletes are denied to clients; onGroupDeleted removes them.
-        val writes = GroupFirestoreWrites.ownedGroupDeletion("group-1", liveInviteToken = "InviteToken123")
-        assertTrue(writes.all { it is GroupWrite.Delete })
+        // Invites are permanently tombstoned via Update (allow delete: if false) and deletedGroups/{id}
+        // tombstones the groupId against reuse in the same batch.
+        val writes = GroupFirestoreWrites.ownedGroupDeletion(
+            groupId = "group-1",
+            ownerUid = "owner",
+            liveInviteToken = "InviteToken123",
+            nowEpochMs = 1_234L,
+        )
         assertEquals(
-            listOf(GroupFirestoreWrites.invitePath("InviteToken123"), GroupFirestoreWrites.groupPath("group-1")),
+            listOf(
+                GroupFirestoreWrites.invitePath("InviteToken123"),
+                GroupFirestoreWrites.deletedGroupPath("group-1"),
+                GroupFirestoreWrites.groupPath("group-1"),
+            ),
             writes.map { it.path },
         )
+        assertTrue(writes[0] is GroupWrite.Update)
+        assertTrue(writes[1] is GroupWrite.Set)
+        assertTrue(writes[2] is GroupWrite.Delete)
         for (sub in listOf("members", "inviteProof", "videoEnvelopes", "videoReceipts")) {
             assertFalse(writes.any { "/$sub" in it.path })
         }
@@ -548,25 +561,33 @@ class GroupPersistenceAndDeliveryTest {
     @Test
     fun deliveredFileCleanupRetriesAfterAccessChanges() = runBlocking {
         val now = 10_000_000L
+        val staleCreated = now - (DeliveredMediaCleanup.ORPHAN_DELIVERY_GRACE_MS + 60_000L)
         val delivered = PersonalDrive.Entry(
             id = "delivered-file",
             name = "Flashpaper encrypted message",
             properties = mapOf(
                 "sender" to "owner",
                 "folder" to "groups/group-1/messages",
-                "created" to (now - 120_000L).toString(),
+                "created" to staleCreated.toString(),
             ),
+            createdTimeEpochMs = staleCreated,
         )
         val live = delivered.copy(id = "live-file")
+        val withinGrace = delivered.copy(
+            id = "within-grace-file",
+            properties = delivered.properties + ("created" to (now - 120_000L).toString()),
+            createdTimeEpochMs = now - 120_000L,
+        )
         val recent = delivered.copy(
             id = "recent-file",
             properties = delivered.properties + ("created" to now.toString()),
+            createdTimeEpochMs = now,
         )
         val deleted = mutableListOf<String>()
         var livePaths: Set<String>? = null
 
         collectOrphanedDriveDeliveries(
-            deliveries = listOf(delivered, live, recent),
+            deliveries = listOf(delivered, live, withinGrace, recent),
             currentUid = "owner",
             nowEpochMs = now,
             liveStoragePaths = { livePaths },
@@ -576,7 +597,7 @@ class GroupPersistenceAndDeliveryTest {
 
         livePaths = setOf("drive:live-file")
         collectOrphanedDriveDeliveries(
-            deliveries = listOf(delivered, live, recent),
+            deliveries = listOf(delivered, live, withinGrace, recent),
             currentUid = "owner",
             nowEpochMs = now,
             liveStoragePaths = { livePaths },
@@ -587,24 +608,28 @@ class GroupPersistenceAndDeliveryTest {
 
     @Test
     fun denormalizedMembersRefreshNamesAndAvatars() {
+        val ownerAvatar = "https://lh3.googleusercontent.com/a/owner"
+        val oldAvatar = "https://lh3.googleusercontent.com/a/old-bob"
+        val carolAvatar = "https://lh3.googleusercontent.com/a/carol"
+        val newAvatar = "https://firebasestorage.googleapis.com/v0/b/flashpaper/o/carol.jpg?alt=media"
         val members = listOf(
-            GroupMember("owner", "Owner", "owner-avatar", isOwner = true),
-            GroupMember("bob", "Old Bob", "old-avatar"),
-            GroupMember("carol", "Carol", "carol-avatar"),
+            GroupMember("owner", "Owner", ownerAvatar, isOwner = true),
+            GroupMember("bob", "Old Bob", oldAvatar),
+            GroupMember("carol", "Carol", carolAvatar),
         )
         val refreshed = mergeDenormalizedGroupMembers(
             members,
             mapOf(
                 "bob" to GroupMemberProfile("New Bob", null),
-                "carol" to GroupMemberProfile("Flashpaper User", "new-avatar"),
+                "carol" to GroupMemberProfile("Flashpaper User", newAvatar),
             ),
         )
         assertEquals("Owner", refreshed[0].displayName)
-        assertEquals("owner-avatar", refreshed[0].avatarUrl)
+        assertEquals(ownerAvatar, refreshed[0].avatarUrl)
         assertEquals("New Bob", refreshed[1].displayName)
         assertNull(refreshed[1].avatarUrl)
         assertEquals("Carol", refreshed[2].displayName)
-        assertEquals("new-avatar", refreshed[2].avatarUrl)
+        assertEquals(newAvatar, refreshed[2].avatarUrl)
     }
 
     @Test

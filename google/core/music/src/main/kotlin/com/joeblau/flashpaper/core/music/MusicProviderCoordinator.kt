@@ -163,10 +163,12 @@ class MusicProviderCoordinator(
     private var stagedPositionMs: Long = 0L
 
     private var activeAppRemote: SpotifyAppRemoteBridge? = null
+    private var localRemoteHasResolvedTrack: Boolean = false
     private var tickerJob: Job? = null
     private var webPollJob: Job? = null
     private var spotifyObservationJob: Job? = null
     private var spotifyPrivacyRefreshJob: Job? = null
+    private var spotifyRefreshJob: Job? = null
     private val panelCommandJobs = mutableSetOf<Job>()
 
     @Volatile
@@ -311,12 +313,7 @@ class MusicProviderCoordinator(
         val commands = synchronized(this) {
             panelVisible = false
             stopTicker()
-            spotifyObservationJob?.cancel()
-            spotifyObservationJob = null
-            spotifyPrivacyRefreshJob?.cancel()
-            spotifyPrivacyRefreshJob = null
-            webPollJob?.cancel()
-            webPollJob = null
+            cancelSpotifyJobsLocked()
             stopSpotifyObservation(detachPreview = true)
             youtubeMusicController.stopObserving()
             publishState()
@@ -331,7 +328,9 @@ class MusicProviderCoordinator(
         errorMessage = null
         if (enabled) {
             val visibleTrack = currentVisibleTrack()
-            if (activeProvider == MusicProviderType.SPOTIFY && visibleTrack == null) {
+            if (activeProvider == MusicProviderType.SPOTIFY &&
+                (!isSpotifyPlaybackSessionActive() || visibleTrack == null)
+            ) {
                 syncEnabled = false
                 publishState()
                 return
@@ -354,23 +353,31 @@ class MusicProviderCoordinator(
         publishState()
     }
 
-    @Synchronized
     fun resetForAccountTransition() {
-        panelVisible = false
-        stopTicker()
-        webPollJob?.cancel()
-        webPollJob = null
-        stopSpotifyObservation(detachPreview = true)
-        youtubeMusicController.resetForAccountTransition()
-        spotifyClient.disconnect()
-        clearAttachmentInternal()
-        latestSpotifyPlayback = null
-        latestSpotifyCanSeek = true
-        latestSpotifyUpdateElapsedMs = 0L
-        isCheckingPlayback = false
-        _playbackPositionMs.value = 0L
-        activeProvider = computeCurrentProvider()
-        publishState()
+        resetForAccountTransition(disconnectSpotify = true)
+    }
+
+    fun resetForAccountTransition(disconnectSpotify: Boolean) {
+        val commands = synchronized(this) {
+            panelVisible = false
+            stopTicker()
+            cancelSpotifyJobsLocked()
+            stopSpotifyObservation(detachPreview = true)
+            youtubeMusicController.resetForAccountTransition()
+            if (disconnectSpotify) {
+                spotifyClient.disconnect()
+            }
+            clearAttachmentInternal()
+            latestSpotifyPlayback = null
+            latestSpotifyCanSeek = true
+            latestSpotifyUpdateElapsedMs = 0L
+            isCheckingPlayback = false
+            _playbackPositionMs.value = 0L
+            activeProvider = computeCurrentProvider()
+            publishState()
+            panelCommandJobs.toList().also { panelCommandJobs.clear() }
+        }
+        commands.forEach { it.cancel() }
     }
 
     @Synchronized
@@ -381,8 +388,11 @@ class MusicProviderCoordinator(
             val remote = activeAppRemote
             if (remote != null) {
                 remote.refreshState()
+                if (spotifyClient.isConnected && (!localRemoteHasResolvedTrack || latestSpotifyPlayback == null)) {
+                    launchTrackedSpotifyRefreshLocked()
+                }
             } else if (spotifyClient.isConnected) {
-                scope.launch { refreshSpotifyPlayback() }
+                launchTrackedSpotifyRefreshLocked()
             }
         } else {
             youtubeMusicController.refreshNowPlaying()
@@ -420,6 +430,7 @@ class MusicProviderCoordinator(
         val liveMatchesTrack = live?.track?.id == spotifyId
 
         if (!spotifyClient.isConnected) return false
+        val expectedSessionGen = spotifyClient.sessionGeneration
         if (liveMatchesTrack && live?.device?.isRestricted == true) {
             synchronized(this) {
                 errorMessage = SpotifyError.Restricted.message
@@ -438,7 +449,10 @@ class MusicProviderCoordinator(
                 currentCoroutineContext().ensureActive()
                 dispatchSpotifyCommand(SpotifyCommand.Pause)
                 synchronized(this) {
-                    if (latestSpotifyPlayback === live) {
+                    if (spotifyClient.isConnected &&
+                        spotifyClient.sessionGeneration == expectedSessionGen &&
+                        latestSpotifyPlayback === live
+                    ) {
                         latestSpotifyPlayback = live?.copy(
                             progressMs = pausedPositionMs,
                             isPlaying = false,
@@ -458,8 +472,15 @@ class MusicProviderCoordinator(
                 currentCoroutineContext().ensureActive()
                 dispatchSpotifyCommand(command)
                 synchronized(this) {
-                    if (activeProvider == MusicProviderType.SPOTIFY) {
-                        spotifyClient.beginPreview(spotifyId, live?.device?.id)
+                    if (activeProvider == MusicProviderType.SPOTIFY &&
+                        spotifyClient.isConnected &&
+                        spotifyClient.sessionGeneration == expectedSessionGen
+                    ) {
+                        spotifyClient.beginPreview(
+                            trackId = spotifyId,
+                            deviceId = live?.device?.id,
+                            expectedGeneration = expectedSessionGen,
+                        )
                         if (liveMatchesTrack && latestSpotifyPlayback === live) {
                             latestSpotifyPlayback = live?.copy(isPlaying = true)
                             latestSpotifyUpdateElapsedMs = elapsedRealtimeMs()
@@ -526,13 +547,22 @@ class MusicProviderCoordinator(
             }
         }
 
+        if (!spotifyClient.isConnected) return 0L
+        val expectedSessionGen = spotifyClient.sessionGeneration
         return try {
             currentCoroutineContext().ensureActive()
             dispatchSpotifyCommand(SpotifyCommand.Seek(clamped))
             synchronized(this) {
-                if (activeProvider == MusicProviderType.SPOTIFY) {
+                if (activeProvider == MusicProviderType.SPOTIFY &&
+                    spotifyClient.isConnected &&
+                    spotifyClient.sessionGeneration == expectedSessionGen
+                ) {
                     if (live?.isPlaying == true) {
-                        spotifyClient.beginPreview(spotifyId, live.device?.id)
+                        spotifyClient.beginPreview(
+                            trackId = spotifyId,
+                            deviceId = live.device?.id,
+                            expectedGeneration = expectedSessionGen,
+                        )
                     }
                     if (latestSpotifyPlayback === live) {
                         latestSpotifyPlayback = live?.copy(progressMs = clamped)
@@ -596,6 +626,14 @@ class MusicProviderCoordinator(
      */
     @Synchronized
     fun onSpotifyPlaybackUpdate(playback: SpotifyPlayback?, canSeek: Boolean = true) {
+        if (!isSpotifyPlaybackSessionActive()) {
+            latestSpotifyPlayback = null
+            if (attachedTrack?.provider == MusicProviderType.SPOTIFY) {
+                clearAttachmentInternal()
+            }
+            publishState()
+            return
+        }
         val song = playback?.track
         latestSpotifyPlayback = playback
         latestSpotifyCanSeek = canSeek
@@ -615,22 +653,30 @@ class MusicProviderCoordinator(
     }
 
     suspend fun refreshSpotifyPlayback() {
-        val shouldFetch = synchronized(this) {
+        val expectedSessionGen = synchronized(this) {
             if (!spotifyClient.isConnected) {
                 latestSpotifyPlayback = null
+                isCheckingPlayback = false
+                if (attachedTrack?.provider == MusicProviderType.SPOTIFY) {
+                    clearAttachmentInternal()
+                }
                 publishState()
-                false
+                null
             } else {
                 isCheckingPlayback = currentVisibleTrack() == null
                 publishState()
-                true
+                spotifyClient.sessionGeneration
             }
-        }
-        if (!shouldFetch) return
+        } ?: return
         try {
             val playback = spotifyClient.fetchPlayback()
             synchronized(this) {
                 isCheckingPlayback = false
+                if (!spotifyClient.isConnected || spotifyClient.sessionGeneration != expectedSessionGen) {
+                    latestSpotifyPlayback = null
+                    publishState()
+                    return
+                }
                 errorMessage = null
                 onSpotifyPlaybackUpdate(playback, canSeek = true)
             }
@@ -642,6 +688,10 @@ class MusicProviderCoordinator(
         } catch (t: Throwable) {
             synchronized(this) {
                 isCheckingPlayback = false
+                if (!spotifyClient.isConnected || spotifyClient.sessionGeneration != expectedSessionGen) {
+                    publishState()
+                    return
+                }
                 if (attachedTrack == null) {
                     errorMessage = (t as? SpotifyError)?.message ?: SpotifyError.Unavailable.message
                 }
@@ -666,10 +716,14 @@ class MusicProviderCoordinator(
                 musicProvider = null,
             )
         }
+        val canonicalMusicUrl = track.externalUrl?.let { raw ->
+            SpotifyTrackId.fromLink(raw)?.url
+                ?: YouTubeMusicTrackId.fromLink(raw)?.url
+        }
         return base.copy(
             musicTitle = track.title,
             musicArtist = track.artist.takeIf { it.isNotBlank() },
-            musicUrl = track.externalUrl,
+            musicUrl = canonicalMusicUrl,
             musicArtworkUrl = track.artworkUrl?.takeIf(MusicUrlSecurity::isAllowedArtworkUrl),
             musicProvider = track.provider,
         )
@@ -706,12 +760,7 @@ class MusicProviderCoordinator(
         if (providerChanged) {
             panelCommandJobs.toList().forEach { it.cancel() }
             panelCommandJobs.clear()
-            spotifyObservationJob?.cancel()
-            spotifyObservationJob = null
-            spotifyPrivacyRefreshJob?.cancel()
-            spotifyPrivacyRefreshJob = null
-            webPollJob?.cancel()
-            webPollJob = null
+            cancelSpotifyJobsLocked()
             when (previousProvider) {
                 MusicProviderType.SPOTIFY -> {
                     stopSpotifyObservation(detachPreview = false)
@@ -735,22 +784,47 @@ class MusicProviderCoordinator(
         publishState()
     }
 
-    @Synchronized
-    private fun onSpotifyConnectionChanged(connected: Boolean) {
-        if (!connected) {
-            spotifyObservationJob?.cancel()
-            spotifyObservationJob = null
-            spotifyPrivacyRefreshJob?.cancel()
-            spotifyPrivacyRefreshJob = null
-            webPollJob?.cancel()
-            webPollJob = null
-            stopSpotifyObservation(detachPreview = false)
-            latestSpotifyPlayback = null
-            if (attachedTrack?.provider == MusicProviderType.SPOTIFY) {
-                clearAttachmentInternal()
+    private fun cancelSpotifyJobsLocked() {
+        spotifyObservationJob?.cancel()
+        spotifyObservationJob = null
+        spotifyPrivacyRefreshJob?.cancel()
+        spotifyPrivacyRefreshJob = null
+        spotifyRefreshJob?.cancel()
+        spotifyRefreshJob = null
+        webPollJob?.cancel()
+        webPollJob = null
+    }
+
+    private fun launchTrackedSpotifyRefreshLocked(scheduleWebPollingAfter: Boolean = false) {
+        spotifyRefreshJob?.cancel()
+        spotifyRefreshJob = scope.launch {
+            refreshSpotifyPlayback()
+            if (scheduleWebPollingAfter) {
+                synchronized(this@MusicProviderCoordinator) {
+                    scheduleSpotifyWebPolling()
+                }
             }
         }
-        reconcileActiveProvider()
+    }
+
+    private fun onSpotifyConnectionChanged(connected: Boolean) {
+        val commands = synchronized(this) {
+            val toCancel = if (!connected) {
+                cancelSpotifyJobsLocked()
+                stopSpotifyObservation(detachPreview = false)
+                latestSpotifyPlayback = null
+                isCheckingPlayback = false
+                if (attachedTrack?.provider == MusicProviderType.SPOTIFY) {
+                    clearAttachmentInternal()
+                }
+                panelCommandJobs.toList().also { panelCommandJobs.clear() }
+            } else {
+                emptyList()
+            }
+            reconcileActiveProvider()
+            toCancel
+        }
+        commands.forEach { it.cancel() }
     }
 
     @Synchronized
@@ -825,7 +899,21 @@ class MusicProviderCoordinator(
 
     @Synchronized
     private fun onLocalSpotifyPlaybackUpdate(playback: SpotifyPlayback?, canSeek: Boolean) {
-        if (playback?.device?.isPrivateSession == null && playback?.item != null) {
+        if (playback?.item == null) {
+            // An idle or non-canonical local MediaController (e.g. Spotify Connect playing on
+            // another device) must not mask Spotify Web API playback or suppress Web API polling.
+            localRemoteHasResolvedTrack = false
+            if (spotifyClient.isConnected) {
+                launchTrackedSpotifyRefreshLocked(scheduleWebPollingAfter = true)
+            } else {
+                onSpotifyPlaybackUpdate(null, canSeek = canSeek)
+            }
+            return
+        }
+        localRemoteHasResolvedTrack = true
+        webPollJob?.cancel()
+        webPollJob = null
+        if (playback.device?.isPrivateSession == null) {
             // Local metadata cannot tell whether Spotify is in a private session. Reuse the last
             // Web API verdict only for the same track it covered (play, pause, seek); anything else
             // is held back, leaving the last verified state and the user's sync choice untouched,
@@ -853,19 +941,16 @@ class MusicProviderCoordinator(
     private fun onSpotifyRemoteUnavailable(remote: SpotifyAppRemoteBridge) {
         if (activeAppRemote !== remote) return
         activeAppRemote = null
+        localRemoteHasResolvedTrack = false
         remote.stop()
-        scope.launch {
-            refreshSpotifyPlayback()
-            synchronized(this@MusicProviderCoordinator) {
-                scheduleSpotifyWebPolling()
-            }
-        }
+        launchTrackedSpotifyRefreshLocked(scheduleWebPollingAfter = true)
     }
 
     @Synchronized
     private fun stopSpotifyObservation(detachPreview: Boolean) {
         val remote = activeAppRemote
         activeAppRemote = null
+        localRemoteHasResolvedTrack = false
         if (remote != null) {
             if (detachPreview) {
                 spotifyClient.detachAppRemote(remote)
@@ -879,11 +964,11 @@ class MusicProviderCoordinator(
     private fun scheduleSpotifyWebPolling() {
         webPollJob?.cancel()
         if (!panelVisible || activeProvider != MusicProviderType.SPOTIFY ||
-            !spotifyClient.isConnected || activeAppRemote != null
+            !spotifyClient.isConnected || (activeAppRemote != null && localRemoteHasResolvedTrack)
         ) return
         webPollJob = scope.launch {
             while (isActive && panelVisible && activeProvider == MusicProviderType.SPOTIFY &&
-                spotifyClient.isConnected && activeAppRemote == null
+                spotifyClient.isConnected && (activeAppRemote == null || !localRemoteHasResolvedTrack)
             ) {
                 delay(SPOTIFY_WEB_POLL_INTERVAL_MS)
                 refreshSpotifyPlayback()
@@ -917,10 +1002,14 @@ class MusicProviderCoordinator(
         errorMessage = null
     }
 
+    private fun isSpotifyPlaybackSessionActive(): Boolean =
+        spotifyClient.isConnected || (!spotifyClient.isConfigured && spotifyClient.sessionGeneration == 0)
+
     @Synchronized
     private fun currentVisibleTrack(): MusicTrack? {
         return when (activeProvider) {
             MusicProviderType.SPOTIFY -> {
+                if (!isSpotifyPlaybackSessionActive()) return null
                 latestSpotifyPlayback?.track?.toMusicTrack(
                     positionMs = currentSpotifyPositionMs(),
                 ) ?: attachedTrack?.takeIf { it.provider == MusicProviderType.SPOTIFY }

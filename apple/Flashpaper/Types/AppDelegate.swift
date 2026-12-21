@@ -4,6 +4,7 @@
 import CloudKit
 import Combine
 import CoreLocation
+import MapKit
 import os
 import PencilKit
 import UIKit
@@ -13,10 +14,27 @@ import UserNotifications
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     var locationSnapshots = LocationSnapshotTracker()
+    var reverseGeocodeTask: Task<Void, Never>?
+    var activeGeocodeRequest: MKReverseGeocodingRequest?
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        // Migrate legacy account-unscoped preferences, Spotify tokens, and inbox files BEFORE
+        // creating any account-scoped inbox directory on disk.
+        if !ProcessInfo.processInfo.isRunningUnitTests {
+            let established = CKContainer.establishedAccount()
+            AccountPreferences.migrateLegacy(for: established)
+            if let establishedScope = AccountScope(recordName: established) {
+                SpotifyClient.shared.migrateLegacyToken(for: establishedScope)
+            }
+            if let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+               let account = AccountScope.current()?.recordName ?? established {
+                try? URL.migrateLegacyInbox(base: base, account: account)
+            }
+        }
         // Local media directories
-        URL.ensureDirectoryExists(URL.inboxURL)
+        if AccountScope.current() != nil {
+            URL.ensureDirectoryExists(URL.inboxURL)
+        }
         do {
             try FileManager.default.createDirectory(at: URL.outboxURL, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: URL.encryptedOutboxURL, withIntermediateDirectories: true)
@@ -49,6 +67,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
            let record = try? CKRecord.unarchive(data: data),
            let owner = record[UserAliasKey.creator] as? CKRecord.Reference,
            owner.recordID.recordName == UserDefaults.standard.string(forKey: Constant.currentUserRecordName) {
+            Current.showTouchVisuzlierSubject.send(AccountPreferences.showVisualizer())
             Current.cloudKitUserSubject.send(record)
         }
 
@@ -88,6 +107,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             return await PeerPush.shared.receive(userInfo, systemAlert: hasAlert)
         }
         let container = CKContainer.flashpaper
+        guard await container.verifyLiveAccountSession() != nil else { return .noData }
         return await Self.handleCloudKitPush(refreshGroups: {
             await container.fetchAllGroups(afterChange: true)
         }, fetchInbox: {

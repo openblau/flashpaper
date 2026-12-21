@@ -96,8 +96,14 @@ import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.model.SavedTapRepository
 import com.joeblau.flashpaper.core.model.WeatherRepository
+import com.joeblau.flashpaper.core.music.MusicUrlSecurity
+import com.joeblau.flashpaper.core.music.PlaybackSong
 import com.joeblau.flashpaper.core.music.SpotifyTrackId
 import com.joeblau.flashpaper.core.music.YouTubeMusicTrackId
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,6 +115,8 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 private val TopVignetteBrush = Brush.verticalGradient(
     colors = listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent),
@@ -148,6 +156,7 @@ class SavedTapPagerController(
     private val store: SavedTapRepository,
     private val exporter: SavedTapMediaExporter,
     private val haptics: HapticsEngine,
+    private val exportScope: CoroutineScope? = null,
 ) {
     /** Immutable read-only snapshot independent of live inbox destructive swipes. */
     val snapshot: List<File> = items.toList()
@@ -159,6 +168,7 @@ class SavedTapPagerController(
     }
 
     private var lastSettledPage: Int = safeInitialIndex
+    private val pendingExportSnapshotGates = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
 
     private val _uiState = MutableStateFlow(SavedTapPagerUiState(currentPage = safeInitialIndex))
     val uiState: StateFlow<SavedTapPagerUiState> = _uiState.asStateFlow()
@@ -214,20 +224,62 @@ class SavedTapPagerController(
         }
     }
 
+    /**
+     * Launches [exportToPhotos] on the container-provided [exportScope] when present (so dismissing
+     * [SavedTapPagerScreen] or dragging away `CameraMenuSheet` cannot cancel a queued export),
+     * falling back to [fallbackScope] only when no application-scoped [exportScope] was supplied.
+     */
+    fun launchExportToPhotos(file: File, fallbackScope: CoroutineScope): Job {
+        val targetScope = exportScope ?: fallbackScope
+        return targetScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            exportToPhotos(file)
+        }
+    }
+
     suspend fun exportToPhotos(file: File): Boolean {
         val path = file.absolutePath
-        val currentState = _uiState.value.exportState(file)
-        if (currentState != SavedTapExportState.IDLE) return false
+        var accepted = false
+        _uiState.update { state ->
+            if (state.exportState(file) != SavedTapExportState.IDLE) {
+                state
+            } else {
+                accepted = true
+                state.copy(
+                    exportStates = state.exportStates + (path to SavedTapExportState.EXPORTING),
+                    exportErrorMessage = null,
+                )
+            }
+        }
+        if (!accepted) return false
 
         haptics.play(HapticCue.TAP)
-        _uiState.update { state ->
-            state.copy(
-                exportStates = state.exportStates + (path to SavedTapExportState.EXPORTING),
-                exportErrorMessage = null,
-            )
+
+        val snapshotGate = CompletableDeferred<Unit>()
+        pendingExportSnapshotGates[path] = snapshotGate
+        val storeGateRelease = (store as? SavedTapStore)?.acquireExportSnapshotGate(file)
+        val released = AtomicBoolean(false)
+        fun releaseSnapshotGate() {
+            if (!released.compareAndSet(false, true)) return
+            storeGateRelease?.invoke()
+            snapshotGate.complete(Unit)
+            pendingExportSnapshotGates.remove(path, snapshotGate)
         }
 
-        val result = exporter.exportToPhotos(file)
+        val runExport: suspend () -> Result<Unit> = {
+            try {
+                exporter.exportToPhotos(file, onSourceCaptured = ::releaseSnapshotGate)
+            } finally {
+                releaseSnapshotGate()
+            }
+        }
+
+        val result = if (exportScope != null) {
+            exportScope.async(start = CoroutineStart.UNDISPATCHED) {
+                runExport()
+            }.await()
+        } else {
+            runExport()
+        }
         return result.fold(
             onSuccess = {
                 _uiState.update { state ->
@@ -276,6 +328,10 @@ class SavedTapPagerController(
     suspend fun confirmRemove(): File? {
         val target = _uiState.value.pendingRemoveFile ?: return null
         _uiState.update { state -> state.copy(pendingRemoveFile = null) }
+
+        // Wait until any in-flight export for this tap has secured its bytes/hard-link snapshot
+        // before unlinking the saved copy (F201).
+        pendingExportSnapshotGates[target.absolutePath]?.await()
 
         val result = store.remove(target)
         return result.fold(
@@ -338,20 +394,30 @@ object SavedTapPagerFormatting {
         val rawUrl = metadata.musicUrl?.trim()?.takeIf { it.isNotEmpty() }
         if (rawUrl != null) {
             // musicUrl arrives from the sender's tap metadata: only canonical track destinations
-            // rebuilt from a validated ID are opened, never the raw string.
+            // rebuilt from a validated ID (or a validated legacy YouTube Music search URL rebuilt
+            // from title + artist) are opened, never the raw string.
             SpotifyTrackId.fromLink(rawUrl)?.let { return it.url }
             YouTubeMusicTrackId.fromLink(rawUrl)?.let { return it.url }
             val appleCatalogId = rawUrl.takeIf { id -> id.all { it in '0'..'9' } }?.toLongOrNull()
-            return appleCatalogId?.takeIf { it > 0L }?.let { "https://music.apple.com/song/$it" }
+            if (appleCatalogId != null && appleCatalogId > 0L) {
+                return "https://music.apple.com/song/$appleCatalogId"
+            }
+            if (MusicUrlSecurity.isAllowedYouTubeMusicDestinationUrl(rawUrl)) {
+                val title = metadata.musicTitle?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+                val artist = metadata.musicArtist?.trim()?.takeIf { it.isNotEmpty() }
+                return PlaybackSong.buildYouTubeMusicSearchUrl(title = title, artist = artist)
+            }
+            return null
         }
 
         val title = metadata.musicTitle?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val artist = metadata.musicArtist?.trim()?.takeIf { it.isNotEmpty() }
-        val query = listOfNotNull(title, artist).joinToString(" ")
-        val encoded = URLEncoder.encode(query, Charsets.UTF_8.name())
         return when (metadata.musicProvider) {
-            MusicProviderType.SPOTIFY -> "https://open.spotify.com/search/$encoded"
-            else -> "https://music.youtube.com/search?q=$encoded"
+            MusicProviderType.SPOTIFY -> {
+                val query = listOfNotNull(title, artist).joinToString(" ")
+                "https://open.spotify.com/search/${MusicUrlSecurity.percentEncodeQueryValue(query)}"
+            }
+            else -> PlaybackSong.buildYouTubeMusicSearchUrl(title = title, artist = artist)
         }
     }
 
@@ -423,6 +489,7 @@ fun SavedTapPagerScreen(
     viewerLocation: Pair<Double, Double>? = null,
     onOpenMusicUrl: ((String) -> Boolean)? = null,
     onRemoved: (File) -> Unit = {},
+    exportScope: CoroutineScope? = null,
 ) {
     val context = LocalContext.current
     val resolvedPreviewLoader = remember(previewLoader) {
@@ -432,13 +499,14 @@ fun SavedTapPagerScreen(
         mediaExporter ?: AndroidMediaStoreExporter(context.applicationContext)
     }
 
-    val controller = remember(items, initialIndex, store, resolvedExporter, haptics) {
+    val controller = remember(items, initialIndex, store, resolvedExporter, haptics, exportScope) {
         SavedTapPagerController(
             items = items,
             initialIndex = initialIndex,
             store = store,
             exporter = resolvedExporter,
             haptics = haptics,
+            exportScope = exportScope,
         )
     }
     val uiState by controller.uiState.collectAsStateWithLifecycle()
@@ -583,9 +651,7 @@ fun SavedTapPagerScreen(
                 },
                 onToggleVideoPause = { controller.toggleVideoPause(file) },
                 onExport = {
-                    coroutineScope.launch {
-                        controller.exportToPhotos(file)
-                    }
+                    controller.launchExportToPhotos(file, fallbackScope = coroutineScope)
                 },
                 onRequestRemove = { controller.requestRemove(file) },
                 onOpenMusic = { metadata ->
@@ -874,12 +940,15 @@ private fun SavedTapGalleryPage(
 
                 // Optional Current Song pill (videos only).
                 val currentMeta = metadata
+                val resolvedMusicUrl = remember(currentMeta) {
+                    currentMeta?.let(SavedTapPagerFormatting::resolveMusicDeepLinkUrl)
+                }
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 12.dp),
                 ) {
-                    if (isVideo && currentMeta != null && currentMeta.hasMusic) {
+                    if (isVideo && currentMeta != null && currentMeta.hasMusic && resolvedMusicUrl != null) {
                         SavedTapSongPill(
                             metadata = currentMeta,
                             onClick = { onOpenMusic(currentMeta) },

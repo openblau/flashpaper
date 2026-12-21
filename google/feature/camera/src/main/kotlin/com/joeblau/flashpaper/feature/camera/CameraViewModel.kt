@@ -1,15 +1,19 @@
 package com.joeblau.flashpaper.feature.camera
 
 import android.Manifest
+import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.compose.runtime.Immutable
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.joeblau.flashpaper.core.design.findActivity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -24,6 +28,7 @@ import com.joeblau.flashpaper.core.editor.CameraSensorControlState
 import com.joeblau.flashpaper.core.editor.DEFAULT_DRAWING_REFERENCE_WIDTH_DP
 import com.joeblau.flashpaper.core.editor.DrawingState
 import com.joeblau.flashpaper.core.editor.InkStroke
+import com.joeblau.flashpaper.core.editor.MAX_EDITOR_BITMAP_DIMENSION_PX
 import com.joeblau.flashpaper.core.editor.renderDrawingToBitmap
 import com.joeblau.flashpaper.core.editor.renderTextToBitmap
 import com.joeblau.flashpaper.core.editor.renderWatermarkToBitmap
@@ -46,6 +51,7 @@ import com.joeblau.flashpaper.core.model.PendingSend
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.model.ReachabilityMonitor
 import com.joeblau.flashpaper.core.model.SavedTapRepository
+import com.joeblau.flashpaper.core.model.SendMediaOutcome
 import com.joeblau.flashpaper.core.model.SensorSetting
 import com.joeblau.flashpaper.core.model.UserRepository
 import com.joeblau.flashpaper.core.music.MusicPanelUiState
@@ -74,11 +80,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -243,12 +252,39 @@ class CancelSendController(
     private val lock = Any()
     private val machine = PendingSendStateMachine<PreparedSendPayload>()
     private val countdownJobs = HashMap<String, Job>()
+    private val preparationJobs = HashMap<String, Job>()
     private val pendingMeta = LinkedHashMap<String, PendingSend>()
 
     private val _state = MutableStateFlow(CancelSendUiState())
     val state: StateFlow<CancelSendUiState> = _state.asStateFlow()
 
     fun isPending(sendId: String): Boolean = synchronized(lock) { machine.contains(sendId) }
+
+    fun attachPreparationJob(sendId: String, job: Job) {
+        val shouldCancel: Boolean
+        val previousJob: Job?
+        synchronized(lock) {
+            if (!machine.contains(sendId)) {
+                shouldCancel = true
+                previousJob = null
+            } else {
+                shouldCancel = false
+                previousJob = preparationJobs.put(sendId, job)
+            }
+        }
+        previousJob?.cancel()
+        if (shouldCancel) {
+            job.cancel()
+            return
+        }
+        job.invokeOnCompletion {
+            synchronized(lock) {
+                if (preparationJobs[sendId] === job) {
+                    preparationJobs.remove(sendId)
+                }
+            }
+        }
+    }
 
     fun beginCountdown(
         sendId: String,
@@ -327,6 +363,7 @@ class CancelSendController(
         val now = monotonicClockMs()
         val cancelledId: String?
         val unsentPayload: PreparedSendPayload?
+        val prepJob: Job?
         synchronized(lock) {
             val latest = machine.latestWindow
             if (latest == null || latest.isExpired(now)) {
@@ -334,10 +371,12 @@ class CancelSendController(
             }
             cancelledId = latest.sendId
             countdownJobs.remove(cancelledId)?.cancel()
+            prepJob = preparationJobs.remove(cancelledId)
             pendingMeta.remove(cancelledId)
             unsentPayload = machine.finish(cancelledId)
             publishLocked()
         }
+        prepJob?.cancel()
         if (unsentPayload != null) {
             onCleanupPayload(unsentPayload)
         }
@@ -349,26 +388,38 @@ class CancelSendController(
 
     /**
      * Aborts and removes a specific send (e.g. capture or encoding failure).
+     * Returns `true` iff [sendId] was still pending when failed.
      */
-    fun failSend(sendId: String) {
+    fun failSend(sendId: String): Boolean {
+        val wasPending: Boolean
         val unsentPayload: PreparedSendPayload?
+        val prepJob: Job?
         synchronized(lock) {
+            wasPending = machine.contains(sendId)
             countdownJobs.remove(sendId)?.cancel()
+            prepJob = preparationJobs.remove(sendId)
             pendingMeta.remove(sendId)
             unsentPayload = machine.finish(sendId)
             publishLocked()
         }
+        prepJob?.cancel()
         if (unsentPayload != null) {
             onCleanupPayload(unsentPayload)
         }
-        onSendFinished(sendId)
+        if (wasPending) {
+            onSendFinished(sendId)
+        }
+        return wasPending
     }
 
     fun cancelAll() {
         val unsentPayloads = mutableListOf<PreparedSendPayload>()
+        val prepJobs: List<Job>
         synchronized(lock) {
             countdownJobs.values.forEach { it.cancel() }
             countdownJobs.clear()
+            prepJobs = preparationJobs.values.toList()
+            preparationJobs.clear()
             val ids = pendingMeta.keys.toList()
             pendingMeta.clear()
             for (id in ids) {
@@ -376,6 +427,7 @@ class CancelSendController(
             }
             publishLocked()
         }
+        prepJobs.forEach { it.cancel() }
         unsentPayloads.forEach(onCleanupPayload)
     }
 
@@ -386,6 +438,7 @@ class CancelSendController(
             } finally {
                 synchronized(lock) {
                     countdownJobs.remove(payload.sendId)?.cancel()
+                    preparationJobs.remove(payload.sendId)
                     pendingMeta.remove(payload.sendId)
                     machine.finish(payload.sendId)
                     publishLocked()
@@ -512,7 +565,7 @@ class AndroidCaptureMediaProcessor(
         previewWidthDp: Float,
         metadata: PlaybackMetadata,
     ): Result<File> = withContext(ioDispatcher) {
-        runCatching {
+        try {
             val (safeWidth, safeHeight) = CameraViewModel.computeOffscreenWatermarkSize(previewWidthPx, previewHeightPx)
             val refWidthDp = if (previewWidthDp.isFinite() && previewWidthDp > 0f) {
                 previewWidthDp
@@ -547,11 +600,15 @@ class AndroidCaptureMediaProcessor(
                     jpegFile = composited,
                     metadata = FlashpaperMetadataCodec.stripPhotoMusicMetadata(metadata),
                 )
-                composited
+                Result.success(composited)
             } finally {
                 drawingBitmap?.recycle()
                 textBitmap?.recycle()
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            Result.failure(error)
         }
     }
 
@@ -567,7 +624,7 @@ class AndroidCaptureMediaProcessor(
         musicTrack: MusicTrack?,
         soundtrack: VideoSoundtrack?,
     ): Result<File> = withContext(ioDispatcher) {
-        runCatching {
+        try {
             val (safeWidth, safeHeight) = CameraViewModel.computeOffscreenWatermarkSize(previewWidthPx, previewHeightPx)
             val refWidthDp = if (previewWidthDp.isFinite() && previewWidthDp > 0f) {
                 previewWidthDp
@@ -604,11 +661,15 @@ class AndroidCaptureMediaProcessor(
                     mp4File = composited,
                     metadata = metadata,
                 )
-                composited
+                Result.success(composited)
             } finally {
                 drawingBitmap?.recycle()
                 textBitmap?.recycle()
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            Result.failure(error)
         }
     }
 }
@@ -698,14 +759,18 @@ interface SensorAccessProvider {
     fun isMotionHardwareAvailable(): Boolean
 }
 
-internal fun accessWithoutGrantedPermission(hasRequestedBefore: Boolean): SensorAccess =
-    if (hasRequestedBefore) SensorAccess.DENIED else SensorAccess.NOT_DETERMINED
+internal fun accessWithoutGrantedPermission(
+    hasRequestedBefore: Boolean,
+    showRationale: Boolean = false,
+): SensorAccess =
+    if (hasRequestedBefore && !showRationale) SensorAccess.DENIED else SensorAccess.NOT_DETERMINED
 
 class AndroidSensorAccessProvider(
     context: Context,
     private val motionSensor: MotionSensor? = null,
     private val locationSensor: LocationSensor? = null,
     private val hasRequestedBefore: (SensorSetting) -> Boolean = { false },
+    private val activityProvider: () -> Activity? = { context.findActivity() },
 ) : SensorAccessProvider {
     private val appContext: Context = context.applicationContext
 
@@ -724,7 +789,25 @@ class AndroidSensorAccessProvider(
                         Manifest.permission.ACCESS_COARSE_LOCATION,
                     ) == PackageManager.PERMISSION_GRANTED
                 )
-            if (granted) SensorAccess.AUTHORIZED else accessWithoutGrantedPermission(hasRequestedBefore(setting))
+            if (granted) {
+                SensorAccess.AUTHORIZED
+            } else {
+                val showRationale = activityProvider()?.let { activity ->
+                    runCatching {
+                        ActivityCompat.shouldShowRequestPermissionRationale(
+                            activity,
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                        ) || ActivityCompat.shouldShowRequestPermissionRationale(
+                            activity,
+                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                        )
+                    }.getOrDefault(false)
+                } ?: false
+                accessWithoutGrantedPermission(
+                    hasRequestedBefore = hasRequestedBefore(setting),
+                    showRationale = showRationale,
+                )
+            }
         }
         SensorSetting.MOTION -> {
             if (!isMotionHardwareAvailable()) {
@@ -738,7 +821,26 @@ class AndroidSensorAccessProvider(
                 } else {
                     true
                 }
-                if (granted) SensorAccess.AUTHORIZED else accessWithoutGrantedPermission(hasRequestedBefore(setting))
+                if (granted) {
+                    SensorAccess.AUTHORIZED
+                } else {
+                    val showRationale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        activityProvider()?.let { activity ->
+                            runCatching {
+                                ActivityCompat.shouldShowRequestPermissionRationale(
+                                    activity,
+                                    Manifest.permission.ACTIVITY_RECOGNITION,
+                                )
+                            }.getOrDefault(false)
+                        } ?: false
+                    } else {
+                        false
+                    }
+                    accessWithoutGrantedPermission(
+                        hasRequestedBefore = hasRequestedBefore(setting),
+                        showRationale = showRationale,
+                    )
+                }
             }
         }
     }
@@ -775,6 +877,14 @@ sealed interface CameraTransientEffect {
 }
 
 @Immutable
+sealed interface CameraInteractionMode {
+    data object Idle : CameraInteractionMode
+    data class Recording(val groupId: String) : CameraInteractionMode
+    data class Editing(val tool: CameraEditorTool) : CameraInteractionMode
+    data object SensorsSheet : CameraInteractionMode
+}
+
+@Immutable
 data class CameraUiState(
     val groups: List<FlashGroup> = emptyList(),
     val groupPages: List<List<FlashGroup>> = emptyList(),
@@ -795,10 +905,14 @@ data class CameraUiState(
     val isOnline: Boolean = true,
     val isRecordingVideo: Boolean = false,
     val recordingGroupId: String? = null,
+    val interactionMode: CameraInteractionMode = CameraInteractionMode.Idle,
     val statusToast: CameraStatusToastState? = null,
     val musicUiState: MusicPanelUiState = MusicPanelUiState(),
     val soundtrack: VideoSoundtrack? = null,
-)
+) {
+    val showSensorsSheet: Boolean
+        get() = interactionMode == CameraInteractionMode.SensorsSheet && !isRecordingVideo && !editState.isEditing
+}
 
 // -----------------------------------------------------------------------------
 // CameraViewModel
@@ -837,7 +951,15 @@ class CameraViewModel(
     private val epochClockMs: () -> Long = { System.currentTimeMillis() },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val cancelDurationMs: Long = Constants.CANCEL_SEND_DURATION_MS,
+    private val initialAccountUid: String? = null,
+    private val onAcquireSoundtrackLease: (Uri) -> Unit = VideoSoundtrack::acquireExportUse,
+    private val onReleaseSoundtrackLease: (Uri) -> Unit = {},
 ) : ViewModel() {
+
+    private sealed interface RecordingPhase {
+        data object PreparingOutbox : RecordingPhase
+        data class Capturing(val controller: VideoCaptureController) : RecordingPhase
+    }
 
     private data class ActiveRecordingSession(
         val sendId: String,
@@ -852,15 +974,29 @@ class CameraViewModel(
         val previewHeightPx: Int,
         val previewWidthDp: Float,
         val reduceMotion: Boolean,
-        var cameraController: VideoCaptureController? = null,
-        var hasStartedCapture: Boolean = false,
+        var phase: RecordingPhase = RecordingPhase.PreparingOutbox,
         var didFinishUiTransition: Boolean = false,
-    )
+        var didHandleFailure: Boolean = false,
+        var holdsSoundtrackLease: Boolean = false,
+    ) {
+        val hasStartedCapture: Boolean
+            get() = phase is RecordingPhase.Capturing
+
+        val cameraController: VideoCaptureController?
+            get() = (phase as? RecordingPhase.Capturing)?.controller
+    }
+
+    private enum class PendingSensorPromptKind {
+        RUNTIME_PERMISSION,
+        APP_SETTINGS,
+    }
 
     private data class PendingSensorEnable(
         val accountUid: String,
         val groupId: String,
         val setting: SensorSetting,
+        val kind: PendingSensorPromptKind,
+        var didPauseForHandoff: Boolean = false,
     )
 
     private val _uiState = MutableStateFlow(CameraUiState())
@@ -887,6 +1023,7 @@ class CameraViewModel(
     private var inboxSyncJob: Job? = null
     private var toastDismissJob: Job? = null
     private var sensorPrefsJob: Job? = null
+    private var sensorSyncJob: Job? = null
     private var localSensorPrefs: GroupCapturePreferences = GroupCapturePreferences()
     private var observedSensorAccountUid: String? = null
     private var sensorPreferencesRevision = 0L
@@ -895,6 +1032,7 @@ class CameraViewModel(
     // is recognised as possibly stale, and remembers to resync once in-flight writes finish.
     private var sensorWriteEpoch = 0L
     private var sensorSyncDeferred = false
+    private val sensorWriteMutex = Mutex()
     private var pendingSensorEnable: PendingSensorEnable? = null
     @Volatile
     private var outboxDirectoryReady: Boolean = false
@@ -920,11 +1058,25 @@ class CameraViewModel(
             startForegroundInboxSync()
         } else {
             cancelActiveFlight()
+            dismissSensorsSheet(clearPendingPermission = false)
+            pendingSensorEnable?.let { pending ->
+                if (pending.didPauseForHandoff) {
+                    pendingSensorEnable = null
+                } else {
+                    pending.didPauseForHandoff = true
+                }
+            }
             activeRecording?.takeIf { !it.hasStartedCapture }?.let(::abortRecordingBeforeStart)
             inboxSyncJob?.cancel()
             inboxSyncJob = null
+            sensorSyncJob?.cancel()
+            sensorSyncJob = null
             sensorCoordinator?.onCameraBackgrounded() ?: motionSensor?.stop()
         }
+    }
+
+    fun clearPendingSensorEnable() {
+        pendingSensorEnable = null
     }
 
     fun onPermissionResultChanged() {
@@ -949,6 +1101,7 @@ class CameraViewModel(
 
     fun onMenuTapped(): Boolean {
         haptics?.play(HapticCue.TAP)
+        dismissSensorsSheet(clearPendingPermission = true)
         if (_uiState.value.editState.isEditing) {
             dismissEditor(playHaptic = false)
         }
@@ -957,10 +1110,41 @@ class CameraViewModel(
 
     fun onUnreadTapsTapped(): Boolean {
         haptics?.play(HapticCue.TAP)
+        dismissSensorsSheet(clearPendingPermission = true)
         if (_uiState.value.editState.isEditing) {
             dismissEditor(playHaptic = false)
         }
         return _uiState.value.unreadCount > 0
+    }
+
+    fun openSensorsSheet() {
+        if (_uiState.value.isRecordingVideo || activeRecording != null) return
+        if (_uiState.value.editState.isEditing) return
+        cancelActiveFlight()
+        _uiState.update { state ->
+            if (state.isRecordingVideo || state.editState.isEditing) {
+                state
+            } else {
+                state.copy(interactionMode = CameraInteractionMode.SensorsSheet)
+            }
+        }
+    }
+
+    fun dismissSensorsSheet() {
+        dismissSensorsSheet(clearPendingPermission = true)
+    }
+
+    internal fun dismissSensorsSheet(clearPendingPermission: Boolean) {
+        if (clearPendingPermission) {
+            pendingSensorEnable = null
+        }
+        _uiState.update { state ->
+            if (state.interactionMode == CameraInteractionMode.SensorsSheet) {
+                state.copy(interactionMode = CameraInteractionMode.Idle)
+            } else {
+                state
+            }
+        }
     }
 
     fun openEditorTool(tool: CameraEditorTool) {
@@ -968,6 +1152,7 @@ class CameraViewModel(
             dismissEditor()
             return
         }
+        if (_uiState.value.isRecordingVideo || activeRecording != null) return
         cancelActiveFlight()
         val previousTool = _uiState.value.editState.activeTool
         if (previousTool == CameraEditorTool.MUSIC && tool != CameraEditorTool.MUSIC) {
@@ -982,6 +1167,7 @@ class CameraViewModel(
             state.copy(
                 editState = nextEdit,
                 topLeftNavMode = computeTopLeftNavMode(nextEdit, isActivelyDrawingStroke),
+                interactionMode = CameraInteractionMode.Editing(tool),
             )
         }
     }
@@ -999,6 +1185,11 @@ class CameraViewModel(
             state.copy(
                 editState = nextEdit,
                 topLeftNavMode = computeTopLeftNavMode(nextEdit, isActivelyDrawingStroke),
+                interactionMode = if (state.isRecordingVideo && state.recordingGroupId != null) {
+                    CameraInteractionMode.Recording(state.recordingGroupId)
+                } else {
+                    CameraInteractionMode.Idle
+                },
             )
         }
     }
@@ -1065,9 +1256,11 @@ class CameraViewModel(
         }
     }
 
-    fun updateCaptionText(text: String) {
+    fun updateCaptionText(text: String, editRevision: Long? = null) {
         _uiState.update { state ->
-            val nextEdit = state.editState.updateText { it.withText(text) }
+            val nextEdit = state.editState.updateText { current ->
+                current.withText(text, editRevision = editRevision ?: current.editRevision)
+            }
             state.copy(
                 editState = nextEdit,
                 topLeftNavMode = computeTopLeftNavMode(nextEdit, isActivelyDrawingStroke),
@@ -1209,7 +1402,7 @@ class CameraViewModel(
         _uiState.update { it.copy(pendingSensorConsent = null) }
         haptics?.play(HapticCue.SELECTION)
 
-        val accountUid = currentAccountUid()
+        val accountUid = currentAccountUid() ?: return
         viewModelScope.launch {
             if (currentAccountUid() != accountUid) return@launch
             recordSensorConsent(pending.setting, accountUid)
@@ -1295,7 +1488,7 @@ class CameraViewModel(
         previewWidthDp: Float,
         reduceMotion: Boolean,
     ) {
-        if (_uiState.value.isRecordingVideo) return
+        if (_uiState.value.isRecordingVideo || activeRecording != null || cameraController.state.value.isRecording) return
         cameraController.discardPrimedRecording()
         if (!cameraController.state.value.isBound) {
             showStatusToast("Couldn’t capture photo.", feedback = HapticCue.ERROR)
@@ -1357,6 +1550,11 @@ class CameraViewModel(
             state.copy(
                 editState = postCaptureEditState,
                 topLeftNavMode = computeTopLeftNavMode(postCaptureEditState, isActivelyDrawingStroke = false),
+                interactionMode = if (state.interactionMode == CameraInteractionMode.SensorsSheet) {
+                    CameraInteractionMode.Idle
+                } else {
+                    state.interactionMode
+                },
             )
         }
         haptics?.play(HapticCue.SHUTTER)
@@ -1368,15 +1566,17 @@ class CameraViewModel(
             localFilePath = finalFile.absolutePath,
         )
 
-        viewModelScope.launch {
+        val prepJob = viewModelScope.launch {
             var capturedFile: File? = null
             var preparedFile: File? = null
             var payloadTransferred = false
             var failureMessage = "Couldn’t capture photo."
             try {
                 ensureOutboxDirectory()
+                if (!cancelSendController.isPending(sendId)) return@launch
                 capturedFile = captureRawPhoto(rawFile).getOrThrow()
                 failureMessage = "Couldn’t save photo."
+                if (!cancelSendController.isPending(sendId)) return@launch
 
                 emitCaptureFlight(
                     sendId = sendId,
@@ -1394,6 +1594,7 @@ class CameraViewModel(
                 if (!cancelSendController.isPending(sendId)) return@launch
 
                 preparedFile = mediaProcessingLimiter.withPermit {
+                    if (!cancelSendController.isPending(sendId)) return@withPermit null
                     mediaProcessor.preparePhotoForSend(
                         rawPhotoFile = requireNotNull(capturedFile),
                         outputFile = finalFile,
@@ -1403,8 +1604,9 @@ class CameraViewModel(
                         previewHeightPx = previewHeightPx,
                         previewWidthDp = previewWidthDp,
                         metadata = photoMetadata,
-                    )
-                }.getOrThrow()
+                    ).getOrThrow()
+                }
+                if (preparedFile == null || !cancelSendController.isPending(sendId)) return@launch
 
                 cancelSendController.markPayloadReady(
                     PreparedSendPayload(
@@ -1421,8 +1623,10 @@ class CameraViewModel(
                 cancelSendController.failSend(sendId)
                 throw cancelled
             } catch (_: Throwable) {
-                cancelSendController.failSend(sendId)
-                showStatusToast(failureMessage, feedback = HapticCue.ERROR)
+                outboxDirectoryReady = false
+                if (cancelSendController.failSend(sendId)) {
+                    showStatusToast(failureMessage, feedback = HapticCue.ERROR)
+                }
             } finally {
                 val retainedPath = preparedFile?.absolutePath?.takeIf { payloadTransferred }
                 val temporaryFiles = listOfNotNull(rawFile, finalFile, capturedFile, preparedFile)
@@ -1431,6 +1635,7 @@ class CameraViewModel(
                 cleanupFiles(temporaryFiles)
             }
         }
+        cancelSendController.attachPreparationJob(sendId, prepJob)
         return sendId
     }
 
@@ -1474,7 +1679,7 @@ class CameraViewModel(
         reduceMotion: Boolean,
     ): Boolean {
         if (!isCameraForeground || !cameraController.state.value.isBound) return false
-        if (activeRecording != null || _uiState.value.isRecordingVideo) return false
+        if (activeRecording != null || _uiState.value.isRecordingVideo || cameraController.state.value.isRecording) return false
         cancelActiveFlight()
 
         val sendId = UUID.randomUUID().toString()
@@ -1510,16 +1715,21 @@ class CameraViewModel(
             previewWidthDp = previewWidthDp,
             reduceMotion = reduceMotion,
         )
+        if (soundtrack != null) {
+            runCatching { onAcquireSoundtrackLease(soundtrack.uri) }
+            session.holdsSoundtrackLease = true
+        }
         activeRecording = session
         _uiState.update { state ->
             state.copy(
                 editState = frozenEditState,
                 isRecordingVideo = true,
                 recordingGroupId = group.id,
+                interactionMode = CameraInteractionMode.Recording(group.id),
             )
         }
 
-        if (outboxDirectoryReady) {
+        if (outboxDirectoryReady && tempDirectory.isDirectory) {
             beginCameraControllerRecording(session, cameraController)
             return session.hasStartedCapture
         }
@@ -1528,14 +1738,17 @@ class CameraViewModel(
             try {
                 ensureOutboxDirectory()
             } catch (cancelled: CancellationException) {
+                releaseSoundtrackLease(session)
                 throw cancelled
             } catch (_: Throwable) {
+                outboxDirectoryReady = false
                 abortRecordingBeforeStart(session)
                 showStatusToast("Couldn’t record video.", feedback = HapticCue.ERROR)
                 return@launch
             }
             if (session.didFinishUiTransition || activeRecording?.sendId != session.sendId ||
-                !isCameraForeground || !cameraController.state.value.isBound
+                !isCameraForeground || !cameraController.state.value.isBound ||
+                cameraController.state.value.isRecording
             ) {
                 abortRecordingBeforeStart(session)
                 return@launch
@@ -1545,25 +1758,66 @@ class CameraViewModel(
         return true
     }
 
-    private fun abortRecordingBeforeStart(session: ActiveRecordingSession) {
-        val wasCurrent = activeRecording?.sendId == session.sendId
-        if (wasCurrent) {
-            activeRecording = null
-            _uiState.update { state ->
-                state.copy(isRecordingVideo = false, recordingGroupId = null)
-            }
+    private fun releaseSoundtrackLease(session: ActiveRecordingSession) {
+        if (!session.holdsSoundtrackLease) return
+        session.holdsSoundtrackLease = false
+        val uri = session.soundtrack?.uri ?: return
+        runCatching { onReleaseSoundtrackLease(uri) }
+    }
+
+    private fun clearActiveRecordingIfCurrent(session: ActiveRecordingSession): Boolean {
+        if (activeRecording?.sendId != session.sendId) return false
+        activeRecording = null
+        _uiState.update { state ->
+            state.copy(
+                isRecordingVideo = false,
+                recordingGroupId = null,
+                interactionMode = if (state.editState.isEditing) {
+                    CameraInteractionMode.Editing(state.editState.activeTool)
+                } else {
+                    CameraInteractionMode.Idle
+                },
+            )
         }
+        return true
+    }
+
+    private fun abortRecordingBeforeStart(session: ActiveRecordingSession) {
+        clearActiveRecordingIfCurrent(session)
         if (session.didFinishUiTransition) {
             cancelSendController.failSend(session.sendId)
         }
+        releaseSoundtrackLease(session)
         cleanupFiles(listOf(session.rawFile))
+    }
+
+    private fun handleRecordingFailureOnce(
+        session: ActiveRecordingSession,
+        shouldNotifyMusicFinished: Boolean,
+    ) {
+        if (session.didHandleFailure) return
+        session.didHandleFailure = true
+        outboxDirectoryReady = false
+        clearActiveRecordingIfCurrent(session)
+        if (shouldNotifyMusicFinished) {
+            viewModelScope.launch { musicCoordinator?.onRecordingFinished() }
+        }
+        val shouldShowToast = if (session.didFinishUiTransition) {
+            cancelSendController.failSend(session.sendId)
+        } else {
+            true
+        }
+        releaseSoundtrackLease(session)
+        cleanupFiles(listOf(session.rawFile))
+        if (shouldShowToast) {
+            showStatusToast("Couldn’t record video.", feedback = HapticCue.ERROR)
+        }
     }
 
     private fun beginCameraControllerRecording(
         session: ActiveRecordingSession,
         cameraController: VideoCaptureController,
     ) {
-        session.cameraController = cameraController
         val started = cameraController.startRecording(
             outputFile = session.rawFile,
             withAudio = true,
@@ -1573,16 +1827,12 @@ class CameraViewModel(
                 onVideoRecordingFinalized(session, result)
             },
         )
-        session.hasStartedCapture = started
         if (!started) {
-            if (activeRecording?.sendId == session.sendId) {
-                activeRecording = null
-            }
-            _uiState.update { it.copy(isRecordingVideo = false, recordingGroupId = null) }
-            cleanupFiles(listOf(session.rawFile))
-            showStatusToast("Couldn’t record video.", feedback = HapticCue.ERROR)
+            session.phase = RecordingPhase.PreparingOutbox
+            handleRecordingFailureOnce(session, shouldNotifyMusicFinished = false)
             return
         }
+        session.phase = RecordingPhase.Capturing(cameraController)
         if (activeRecording === session && !session.didFinishUiTransition) {
             musicCoordinator?.onRecordingStarted(session.musicTrack)
         }
@@ -1599,19 +1849,25 @@ class CameraViewModel(
     ) {
         val session = activeRecording ?: return
         if (groupId != null && session.group.id != groupId) return
+        if (session.phase !is RecordingPhase.Capturing) {
+            abortRecordingBeforeStart(session)
+            return
+        }
         finishRecordingUiTransition(session)
-        if (cameraController == null && session.hasStartedCapture) {
+        if (cameraController == null) {
             cancelSendController.failSend(session.sendId)
+            releaseSoundtrackLease(session)
             cleanupFiles(listOf(session.rawFile))
         } else {
-            cameraController?.stopRecording()
+            cameraController.stopRecording()
         }
     }
 
     private fun finishRecordingUiTransition(session: ActiveRecordingSession) {
         if (session.didFinishUiTransition) return
         session.didFinishUiTransition = true
-        if (activeRecording?.sendId == session.sendId) {
+        val wasCurrent = activeRecording?.sendId == session.sendId
+        if (wasCurrent) {
             activeRecording = null
         }
 
@@ -1620,13 +1876,26 @@ class CameraViewModel(
         _uiState.update { state ->
             val cleared = state.editState.clearEdits()
             val postCapture = if (session.soundtrack != null) cleared.withMusicSync(false) else cleared
-            state.copy(
-                soundtrack = null,
-                editState = postCapture,
-                topLeftNavMode = computeTopLeftNavMode(postCapture, isActivelyDrawingStroke = false),
-                isRecordingVideo = false,
-                recordingGroupId = null,
-            )
+            if (wasCurrent) {
+                state.copy(
+                    soundtrack = null,
+                    editState = postCapture,
+                    topLeftNavMode = computeTopLeftNavMode(postCapture, isActivelyDrawingStroke = false),
+                    isRecordingVideo = false,
+                    recordingGroupId = null,
+                    interactionMode = if (postCapture.isEditing) {
+                        CameraInteractionMode.Editing(postCapture.activeTool)
+                    } else {
+                        CameraInteractionMode.Idle
+                    },
+                )
+            } else {
+                state.copy(
+                    soundtrack = null,
+                    editState = postCapture,
+                    topLeftNavMode = computeTopLeftNavMode(postCapture, isActivelyDrawingStroke = false),
+                )
+            }
         }
 
         viewModelScope.launch {
@@ -1648,28 +1917,22 @@ class CameraViewModel(
     ) {
         val recorded = result.getOrNull()
         if (recorded == null) {
-            val wasStillActive = !session.didFinishUiTransition
-            if (activeRecording?.sendId == session.sendId) {
-                activeRecording = null
-            }
-            _uiState.update { it.copy(isRecordingVideo = false, recordingGroupId = null) }
-            if (wasStillActive) viewModelScope.launch { musicCoordinator?.onRecordingFinished() }
-            if (!wasStillActive) {
-                cancelSendController.failSend(session.sendId)
-            }
-            cleanupFiles(listOf(session.rawFile))
-            showStatusToast("Couldn’t record video.", feedback = HapticCue.ERROR)
+            handleRecordingFailureOnce(
+                session = session,
+                shouldNotifyMusicFinished = session.hasStartedCapture && !session.didFinishUiTransition,
+            )
             return
         }
 
         // Handles automatic 10-second duration cap stop where stopVideoRecording wasn't called by finger-up.
         finishRecordingUiTransition(session)
 
-        viewModelScope.launch {
+        val prepJob = viewModelScope.launch {
             var outputVideoFile: File? = null
             var preparedFile: File? = null
             var payloadTransferred = false
             try {
+                if (!cancelSendController.isPending(session.sendId)) return@launch
                 outputVideoFile = createOutboxFile(prefix = "video_out", extension = "mp4")
                 emitCaptureFlight(
                     sendId = session.sendId,
@@ -1691,6 +1954,7 @@ class CameraViewModel(
                 if (!cancelSendController.isPending(session.sendId)) return@launch
 
                 preparedFile = mediaProcessingLimiter.withPermit {
+                    if (!cancelSendController.isPending(session.sendId)) return@withPermit null
                     mediaProcessor.prepareVideoForSend(
                         rawVideoFile = recorded.file,
                         outputFile = requireNotNull(outputVideoFile),
@@ -1702,8 +1966,9 @@ class CameraViewModel(
                         metadata = session.metadata,
                         musicTrack = session.musicTrack,
                         soundtrack = session.soundtrack,
-                    )
-                }.getOrThrow()
+                    ).getOrThrow()
+                }
+                if (preparedFile == null || !cancelSendController.isPending(session.sendId)) return@launch
 
                 cancelSendController.markPayloadReady(
                     PreparedSendPayload(
@@ -1720,13 +1985,16 @@ class CameraViewModel(
                 cancelSendController.failSend(session.sendId)
                 throw cancelled
             } catch (_: Throwable) {
-                cancelSendController.failSend(session.sendId)
-                showStatusToast(
-                    if (session.soundtrack != null) "Couldn’t mix the audio file. Video wasn’t sent."
-                    else "Couldn’t prepare the video. Please record it again.",
-                    feedback = HapticCue.ERROR,
-                )
+                outboxDirectoryReady = false
+                if (cancelSendController.failSend(session.sendId)) {
+                    showStatusToast(
+                        if (session.soundtrack != null) "Couldn’t mix the audio file. Video wasn’t sent."
+                        else "Couldn’t prepare the video. Please record it again.",
+                        feedback = HapticCue.ERROR,
+                    )
+                }
             } finally {
+                releaseSoundtrackLease(session)
                 val retainedPath = preparedFile?.absolutePath?.takeIf { payloadTransferred }
                 val temporaryFiles = listOfNotNull(recorded.file, session.rawFile, outputVideoFile, preparedFile)
                     .distinctBy { it.absolutePath }
@@ -1734,6 +2002,7 @@ class CameraViewModel(
                 cleanupFiles(temporaryFiles)
             }
         }
+        cancelSendController.attachPreparationJob(session.sendId, prepJob)
     }
 
     // MARK: - Cancel Send & Upload Dispatch
@@ -1746,16 +2015,16 @@ class CameraViewModel(
     }
 
     private suspend fun dispatchPreparedSend(payload: PreparedSendPayload) {
-        val result = withContext(ioDispatcher) {
-            messageRepository.sendMedia(
+        val outcome = withContext(ioDispatcher) {
+            messageRepository.sendMediaWithOutcome(
                 file = payload.preparedFile,
                 mediaType = payload.mediaType,
                 group = payload.group,
                 metadata = payload.metadata,
+                transferId = payload.sendId,
             )
         }
-        result.onSuccess {
-            haptics?.play(HapticCue.SUCCESS)
+        suspend fun autoSaveIfEnabled() {
             if (appPreferencesRepository.autoSaveEnabled.value) {
                 if (autoSaver != null) {
                     autoSaver.autoSave(payload.preparedFile, payload.mediaType)
@@ -1765,9 +2034,21 @@ class CameraViewModel(
                     }
                 }
             }
-        }.onFailure { error ->
-            val reason = error.message?.takeIf { it.isNotBlank() } ?: "Please try again."
-            showStatusToast("Upload failed: $reason", feedback = HapticCue.ERROR)
+        }
+        when (outcome) {
+            SendMediaOutcome.Sent -> {
+                haptics?.play(HapticCue.SUCCESS)
+                autoSaveIfEnabled()
+            }
+            is SendMediaOutcome.Partial -> {
+                autoSaveIfEnabled()
+                val reason = outcome.failure.message?.takeIf { it.isNotBlank() } ?: "Some members couldn’t be reached."
+                showStatusToast("Sent to some members: $reason", feedback = HapticCue.ERROR)
+            }
+            is SendMediaOutcome.Failed -> {
+                val reason = outcome.failure.message?.takeIf { it.isNotBlank() } ?: "Please try again."
+                showStatusToast("Upload failed: $reason", feedback = HapticCue.ERROR)
+            }
         }
     }
 
@@ -1855,61 +2136,98 @@ class CameraViewModel(
 
     private fun observeGlobalPausesAndAccount() {
         viewModelScope.launch {
-            combine(
-                userRepository.currentUser,
-                appPreferencesRepository.globalSensorPauses,
-            ) { user, pauses ->
-                (user?.uid ?: DEFAULT_ACCOUNT_UID) to pauses
-            }.collectLatest { (accountUid, globalPauses) ->
-                val accountChanged = observedSensorAccountUid != accountUid
-                if (accountChanged) {
-                    observedSensorAccountUid = accountUid
-                    sensorPreferencesRevision++
-                    pendingSensorEnable = null
-                    localSensorPrefs = GroupCapturePreferences(
-                        accountUid = accountUid,
-                        globalPauses = globalPauses,
-                    )
-                    _uiState.update { it.copy(pendingSensorConsent = null) }
+            userRepository.currentUser
+                .map { user ->
+                    (user?.uid ?: initialAccountUid)
+                        ?.trim()
+                        ?.takeIf(GroupCapturePreferencesStore::isEligibleLegacyOwnerUid)
                 }
+                .distinctUntilChanged()
+                .collectLatest { accountUid ->
+                    val accountChanged = observedSensorAccountUid != accountUid
+                    val initialGlobalPauses = appPreferencesRepository.globalSensorPauses.value
+                    if (accountChanged) {
+                        sensorSyncJob?.cancel()
+                        sensorSyncJob = null
+                        observedSensorAccountUid = accountUid
+                        sensorPreferencesRevision++
+                        pendingSensorEnable = null
+                        localSensorPrefs = GroupCapturePreferences(
+                            accountUid = accountUid.orEmpty(),
+                            globalPauses = initialGlobalPauses,
+                            hasWeatherDecision = initialGlobalPauses.hasWeatherConsent ||
+                                initialGlobalPauses.weatherPaused,
+                        )
+                        _uiState.update { it.copy(pendingSensorConsent = null) }
+                        refreshSensorControls()
+                    }
 
-                val store = sensorPreferencesStore
-                if (store != null) {
+                    val store = sensorPreferencesStore
                     sensorPrefsJob?.cancel()
-                    sensorPrefsJob = viewModelScope.launch {
-                        store.observe(accountUid).collectLatest { persisted ->
-                            val groupBitmasks = if (pendingSensorWrites > 0 && localSensorPrefs.accountUid == accountUid) {
-                                localSensorPrefs.groupBitmasks
-                            } else {
-                                persisted.groupBitmasks
+                    if (store != null && accountUid != null) {
+                        sensorPrefsJob = viewModelScope.launch {
+                            combine(
+                                store.observe(accountUid),
+                                appPreferencesRepository.globalSensorPauses,
+                            ) { persisted, globalPauses ->
+                                persisted to globalPauses
+                            }.collectLatest { (persisted, globalPauses) ->
+                                val groupBitmasks = if (pendingSensorWrites > 0 && localSensorPrefs.accountUid == accountUid) {
+                                    localSensorPrefs.groupBitmasks
+                                } else {
+                                    persisted.groupBitmasks
+                                }
+                                val merged = persisted.copy(
+                                    groupBitmasks = groupBitmasks,
+                                    globalPauses = globalPauses,
+                                    hasWeatherDecision = persisted.hasWeatherDecision ||
+                                        globalPauses.hasWeatherConsent ||
+                                        globalPauses.weatherPaused,
+                                )
+                                val globalChanged = localSensorPrefs.globalPauses != globalPauses
+                                if (globalChanged) {
+                                    sensorPreferencesRevision++
+                                }
+                                pendingSensorEnable?.let { pending ->
+                                    if (isGloballyPaused(pending.setting, globalPauses)) {
+                                        pendingSensorEnable = null
+                                    }
+                                }
+                                localSensorPrefs = merged
+                                refreshSensorControls()
+                                if (globalChanged && isCameraForeground) {
+                                    syncSensorMonitoring(isForeground = true)
+                                }
                             }
-                            val merged = persisted.copy(
-                                groupBitmasks = groupBitmasks,
-                                globalPauses = globalPauses,
-                            )
-                            val globalChanged = localSensorPrefs.globalPauses != merged.globalPauses
-                            localSensorPrefs = merged
-                            refreshSensorControls()
-                            if (globalChanged && isCameraForeground) {
-                                syncSensorMonitoring(isForeground = true)
+                        }
+                    } else {
+                        sensorPrefsJob = viewModelScope.launch {
+                            appPreferencesRepository.globalSensorPauses.collectLatest { globalPauses ->
+                                val globalChanged = localSensorPrefs.globalPauses != globalPauses
+                                if (globalChanged) {
+                                    sensorPreferencesRevision++
+                                }
+                                pendingSensorEnable?.let { pending ->
+                                    if (isGloballyPaused(pending.setting, globalPauses)) {
+                                        pendingSensorEnable = null
+                                    }
+                                }
+                                localSensorPrefs = localSensorPrefs.copy(
+                                    accountUid = accountUid.orEmpty(),
+                                    globalPauses = globalPauses,
+                                    hasWeatherDecision = globalPauses.hasWeatherConsent || globalPauses.weatherPaused,
+                                )
+                                refreshSensorControls()
+                                if (globalChanged && isCameraForeground && accountUid != null) {
+                                    syncSensorMonitoring(isForeground = true)
+                                }
                             }
                         }
                     }
-                } else {
-                    localSensorPrefs = localSensorPrefs.copy(
-                        accountUid = accountUid,
-                        globalPauses = globalPauses,
-                        hasWeatherDecision = globalPauses.hasWeatherConsent || globalPauses.weatherPaused,
-                    )
-                    refreshSensorControls()
-                    if (!accountChanged && isCameraForeground) {
+                    if (accountChanged && isCameraForeground && accountUid != null) {
                         syncSensorMonitoring(isForeground = true)
                     }
                 }
-                if (accountChanged && isCameraForeground) {
-                    syncSensorMonitoring(isForeground = true)
-                }
-            }
         }
     }
 
@@ -1946,9 +2264,17 @@ class CameraViewModel(
         val writeEpoch = sensorWriteEpoch
         val startedDuringWrite = pendingSensorWrites > 0
         val groupIds = _uiState.value.groups.map { it.id }
-        viewModelScope.launch {
+        sensorSyncJob?.cancel()
+        if (!isForeground) {
+            sensorCoordinator?.onCameraBackgrounded() ?: motionSensor?.stop()
+        }
+        sensorSyncJob = viewModelScope.launch {
             val coordinator = sensorCoordinator
             if (coordinator != null) {
+                if (accountUid == null) {
+                    if (!isForeground) coordinator.onCameraBackgrounded()
+                    return@launch
+                }
                 val prefs = coordinator.onCameraForegroundChanged(
                     accountUid = accountUid,
                     activeGroupIds = groupIds,
@@ -1958,10 +2284,7 @@ class CameraViewModel(
                 val overlappedWrite = startedDuringWrite ||
                     pendingSensorWrites > 0 ||
                     sensorWriteEpoch != writeEpoch
-                if (!overlappedWrite && sensorPreferencesRevision == revision) {
-                    localSensorPrefs = prefs
-                    refreshSensorControls()
-                } else if (overlappedWrite) {
+                if (overlappedWrite) {
                     // The read may predate a group-setting write, so neither its preferences nor
                     // the monitoring it chose can be trusted: run again once writes have landed.
                     if (pendingSensorWrites > 0) {
@@ -1969,6 +2292,15 @@ class CameraViewModel(
                     } else {
                         syncSensorMonitoring(isForeground = isCameraForeground)
                     }
+                } else if (sensorPreferencesStore == null && sensorPreferencesRevision == revision) {
+                    val liveGlobalPauses = appPreferencesRepository.globalSensorPauses.value
+                    localSensorPrefs = prefs.copy(
+                        globalPauses = liveGlobalPauses,
+                        hasWeatherDecision = prefs.hasWeatherDecision ||
+                            liveGlobalPauses.hasWeatherConsent ||
+                            liveGlobalPauses.weatherPaused,
+                    )
+                    refreshSensorControls()
                 }
             } else {
                 val prefs = currentSensorPreferences()
@@ -1996,46 +2328,62 @@ class CameraViewModel(
         enabled: Boolean,
     ) {
         val accountUid = currentAccountUid()
+        if (accountUid == null && (sensorCoordinator != null || sensorPreferencesStore != null)) return
         val activeGroupIds = _uiState.value.groups.map { it.id }
         val revision = ++sensorPreferencesRevision
         pendingSensorWrites++
 
-        localSensorPrefs = localSensorPrefs.set(groupId, setting, enabled)
+        val liveGlobalPauses = appPreferencesRepository.globalSensorPauses.value
+        localSensorPrefs = localSensorPrefs.set(groupId, setting, enabled).copy(
+            globalPauses = liveGlobalPauses,
+            hasWeatherDecision = localSensorPrefs.hasWeatherDecision ||
+                liveGlobalPauses.hasWeatherConsent ||
+                liveGlobalPauses.weatherPaused,
+        )
         refreshSensorControls()
 
         viewModelScope.launch {
             try {
-                val coordinator = sensorCoordinator
-                val updated = when {
-                    coordinator != null -> coordinator.setGroupSetting(
-                        accountUid = accountUid,
-                        groupId = groupId,
-                        setting = setting,
-                        enabled = enabled,
-                        activeGroupIds = activeGroupIds,
-                        isForeground = isCameraForeground,
-                    )
-                    sensorPreferencesStore != null -> sensorPreferencesStore.setEnabled(
-                        accountUid = accountUid,
-                        groupId = groupId,
-                        setting = setting,
-                        enabled = enabled,
-                    )
-                    else -> null
+                val updated = sensorWriteMutex.withLock {
+                    val coordinator = sensorCoordinator
+                    when {
+                        coordinator != null && accountUid != null -> coordinator.setGroupSetting(
+                            accountUid = accountUid,
+                            groupId = groupId,
+                            setting = setting,
+                            enabled = enabled,
+                            activeGroupIds = activeGroupIds,
+                            isForeground = isCameraForeground,
+                        )
+                        sensorPreferencesStore != null && accountUid != null -> sensorPreferencesStore.setEnabled(
+                            accountUid = accountUid,
+                            groupId = groupId,
+                            setting = setting,
+                            enabled = enabled,
+                        )
+                        else -> null
+                    }
                 }
                 val isCurrent = currentAccountUid() == accountUid && sensorPreferencesRevision == revision
-                if (updated != null && isCurrent) {
-                    localSensorPrefs = updated
+                if (updated != null && isCurrent && sensorPreferencesStore == null) {
+                    val currentGlobalPauses = appPreferencesRepository.globalSensorPauses.value
+                    localSensorPrefs = updated.copy(
+                        globalPauses = currentGlobalPauses,
+                        hasWeatherDecision = updated.hasWeatherDecision ||
+                            currentGlobalPauses.hasWeatherConsent ||
+                            currentGlobalPauses.weatherPaused,
+                    )
                     refreshSensorControls()
                 }
-                if (isCurrent && isCameraForeground && coordinator == null) {
-                    val anyMotion = activeGroupIds.any { localSensorPrefs.isEnabled(it, SensorSetting.MOTION) }
+                if (isCurrent && isCameraForeground && sensorCoordinator == null) {
+                    val currentPrefs = currentSensorPreferences()
+                    val anyMotion = activeGroupIds.any { currentPrefs.isEnabled(it, SensorSetting.MOTION) }
                     motionSensor?.updateMonitoring(
                         isForeground = true,
-                        isGloballyAllowed = localSensorPrefs.isSharingAllowed(SensorSetting.MOTION),
+                        isGloballyAllowed = currentPrefs.isSharingAllowed(SensorSetting.MOTION),
                         hasEnabledTargetGroup = anyMotion,
                     )
-                    if (enabled && localSensorPrefs.isEffectiveEnabled(groupId, setting)) {
+                    if (enabled && currentPrefs.isEffectiveEnabled(groupId, setting)) {
                         when (setting) {
                             SensorSetting.WEATHER -> locationSensor?.refreshWeatherLocationIfStale(epochClockMs())
                             SensorSetting.LOCATION -> locationSensor?.refreshCurrentLocation(highAccuracy = true)
@@ -2046,9 +2394,30 @@ class CameraViewModel(
             } finally {
                 pendingSensorWrites--
                 sensorWriteEpoch++
-                if (pendingSensorWrites == 0 && sensorSyncDeferred) {
-                    sensorSyncDeferred = false
-                    syncSensorMonitoring(isForeground = isCameraForeground)
+                if (pendingSensorWrites == 0) {
+                    if (isActive && sensorPreferencesStore != null && accountUid != null && currentAccountUid() == accountUid) {
+                        val persisted = try {
+                            sensorPreferencesStore.read(accountUid)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (persisted != null && pendingSensorWrites == 0 && currentAccountUid() == accountUid) {
+                            val currentGlobalPauses = appPreferencesRepository.globalSensorPauses.value
+                            localSensorPrefs = persisted.copy(
+                                globalPauses = currentGlobalPauses,
+                                hasWeatherDecision = persisted.hasWeatherDecision ||
+                                    currentGlobalPauses.hasWeatherConsent ||
+                                    currentGlobalPauses.weatherPaused,
+                            )
+                            refreshSensorControls()
+                        }
+                    }
+                    if (sensorSyncDeferred) {
+                        sensorSyncDeferred = false
+                        syncSensorMonitoring(isForeground = isCameraForeground)
+                    }
                 }
             }
         }
@@ -2075,16 +2444,27 @@ class CameraViewModel(
     }
 
     private fun requestAccessAndEnable(setting: SensorSetting, groupId: String) {
+        val pauses = currentSensorPreferences().globalPauses
+        if (isGloballyPaused(setting, pauses) || !hasExplicitConsent(setting, pauses)) {
+            pendingSensorEnable = null
+            return
+        }
         when (val access = sensorAccessProvider.accessFor(setting)) {
             SensorAccess.AUTHORIZED -> {
                 pendingSensorEnable = null
                 applyGroupSettingChange(groupId, setting, enabled = true)
             }
             SensorAccess.NOT_DETERMINED, SensorAccess.DENIED -> {
+                val uid = currentAccountUid() ?: return
                 pendingSensorEnable = PendingSensorEnable(
-                    accountUid = currentAccountUid(),
+                    accountUid = uid,
                     groupId = groupId,
                     setting = setting,
+                    kind = if (access == SensorAccess.DENIED) {
+                        PendingSensorPromptKind.APP_SETTINGS
+                    } else {
+                        PendingSensorPromptKind.RUNTIME_PERMISSION
+                    },
                 )
                 _effects.trySend(
                     if (access == SensorAccess.DENIED) {
@@ -2100,14 +2480,17 @@ class CameraViewModel(
 
     private fun enablePendingSensorIfAuthorized() {
         val pending = pendingSensorEnable ?: return
+        // Single-use state: always consume on the first permission callback or settings-return resume.
+        pendingSensorEnable = null
         if (pending.accountUid != currentAccountUid() || _uiState.value.groups.none { it.id == pending.groupId }) {
-            pendingSensorEnable = null
             return
         }
-        when (sensorAccessProvider.accessFor(pending.setting)) {
-            SensorAccess.AUTHORIZED -> requestAccessAndEnable(pending.setting, pending.groupId)
-            SensorAccess.UNAVAILABLE -> pendingSensorEnable = null
-            SensorAccess.NOT_DETERMINED, SensorAccess.DENIED -> Unit
+        val pauses = currentSensorPreferences().globalPauses
+        if (isGloballyPaused(pending.setting, pauses) || !hasExplicitConsent(pending.setting, pauses)) {
+            return
+        }
+        if (sensorAccessProvider.accessFor(pending.setting) == SensorAccess.AUTHORIZED) {
+            applyGroupSettingChange(pending.groupId, pending.setting, enabled = true)
         }
     }
 
@@ -2156,19 +2539,20 @@ class CameraViewModel(
     }
 
     private fun freezeSensorResult(groupId: String, nowEpochMs: Long): CaptureSensorsResult {
+        val liveGlobalPauses = appPreferencesRepository.globalSensorPauses.value
         val prefs = currentSensorPreferences()
         val coordinator = sensorCoordinator
         if (coordinator != null) {
             return coordinator.createCaptureResult(
                 groupId = groupId,
                 preferences = prefs,
-                globalPauses = prefs.globalPauses,
+                globalPauses = liveGlobalPauses,
                 nowEpochMs = nowEpochMs,
             )
         }
-        val selection = prefs.snapshotFor(groupId, prefs.globalPauses)
+        val selection = prefs.snapshotFor(groupId, liveGlobalPauses)
         val activity = if (selection.includeMotion) motionSensor?.current else null
-        val reading = if (selection.includeLocation) locationSensor?.currentLocation() else null
+        val reading = if (selection.includeLocation) locationSensor?.freshLocation(nowEpochMs) else null
         val fix = reading?.fix
         val placeName = reading?.placeName?.trim()?.takeIf { it.isNotEmpty() }
         val weatherArea = if (selection.includeWeather) {
@@ -2297,18 +2681,20 @@ class CameraViewModel(
 
     @Synchronized
     private fun ensureOutboxDirectorySync() {
-        if (outboxDirectoryReady) return
-        if (!tempDirectory.exists() && !tempDirectory.mkdirs() && !tempDirectory.isDirectory) {
-            throw IOException("Could not create capture outbox directory.")
+        if (!tempDirectory.isDirectory) {
+            outboxDirectoryReady = false
+            if (!tempDirectory.mkdirs() && !tempDirectory.isDirectory) {
+                throw IOException("Could not create capture outbox directory.")
+            }
         }
         if (!tempDirectory.isDirectory || !tempDirectory.canWrite()) {
+            outboxDirectoryReady = false
             throw IOException("Capture outbox directory is unavailable.")
         }
         outboxDirectoryReady = true
     }
 
     private suspend fun ensureOutboxDirectory() {
-        if (outboxDirectoryReady) return
         withContext(ioDispatcher) {
             ensureOutboxDirectorySync()
         }
@@ -2340,10 +2726,24 @@ class CameraViewModel(
         }
     }
 
-    private fun currentAccountUid(): String =
-        userRepository.currentUser.value?.uid ?: DEFAULT_ACCOUNT_UID
+    private fun currentAccountUid(): String? =
+        (userRepository.currentUser.value?.uid ?: initialAccountUid)
+            ?.trim()
+            ?.takeIf(GroupCapturePreferencesStore::isEligibleLegacyOwnerUid)
 
-    private fun currentSensorPreferences(): GroupCapturePreferences = localSensorPrefs
+    private fun currentSensorPreferences(): GroupCapturePreferences {
+        val liveGlobalPauses = appPreferencesRepository.globalSensorPauses.value
+        return if (localSensorPrefs.globalPauses == liveGlobalPauses) {
+            localSensorPrefs
+        } else {
+            localSensorPrefs.copy(
+                globalPauses = liveGlobalPauses,
+                hasWeatherDecision = localSensorPrefs.hasWeatherDecision ||
+                    liveGlobalPauses.hasWeatherConsent ||
+                    liveGlobalPauses.weatherPaused,
+            )
+        }
+    }
 
     private fun computeTopLeftNavMode(
         editState: CameraEditState,
@@ -2359,9 +2759,11 @@ class CameraViewModel(
         inboxSyncJob?.cancel()
         toastDismissJob?.cancel()
         sensorPrefsJob?.cancel()
+        sensorSyncJob?.cancel()
         activeRecording?.let { session ->
             session.cameraController?.stopRecording()
             cancelSendController.failSend(session.sendId)
+            releaseSoundtrackLease(session)
             cleanupFiles(listOf(session.rawFile))
             activeRecording = null
         }
@@ -2392,6 +2794,9 @@ class CameraViewModel(
         private val mediaProcessor: CaptureMediaProcessor = PassThroughCaptureMediaProcessor,
         private val autoSaver: CaptureAutoSaver? = null,
         private val tempDirectory: File = File(System.getProperty("java.io.tmpdir") ?: ".", "flashpaper_outbox"),
+        private val initialAccountUid: String? = null,
+        private val onAcquireSoundtrackLease: (Uri) -> Unit = VideoSoundtrack::acquireExportUse,
+        private val onReleaseSoundtrackLease: (Uri) -> Unit = {},
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -2415,6 +2820,9 @@ class CameraViewModel(
                 mediaProcessor = mediaProcessor,
                 autoSaver = autoSaver,
                 tempDirectory = tempDirectory,
+                initialAccountUid = initialAccountUid,
+                onAcquireSoundtrackLease = onAcquireSoundtrackLease,
+                onReleaseSoundtrackLease = onReleaseSoundtrackLease,
             ) as T
         }
     }
@@ -2422,20 +2830,24 @@ class CameraViewModel(
     companion object {
         const val INBOX_SYNC_INTERVAL_MS: Long = 15_000L
         const val STATUS_TOAST_DURATION_MS: Long = 4_000L
-        private const val DEFAULT_ACCOUNT_UID: String = "local"
 
         internal fun computeOffscreenWatermarkSize(
             previewWidthPx: Int,
             previewHeightPx: Int,
         ): Pair<Int, Int> {
             if (previewWidthPx <= 0 || previewHeightPx <= 0) return 1080 to 1920
-            val scale = maxOf(
+            val upscale = maxOf(
                 1f,
                 1080f / previewWidthPx.toFloat(),
                 1920f / previewHeightPx.toFloat(),
             )
-            return (previewWidthPx * scale).roundToInt().coerceAtLeast(1) to
-                (previewHeightPx * scale).roundToInt().coerceAtLeast(1)
+            val maxScale = minOf(
+                MAX_EDITOR_BITMAP_DIMENSION_PX.toFloat() / previewWidthPx.toFloat(),
+                MAX_EDITOR_BITMAP_DIMENSION_PX.toFloat() / previewHeightPx.toFloat(),
+            )
+            val scale = minOf(upscale, maxScale)
+            return (previewWidthPx * scale).roundToInt().coerceIn(1, MAX_EDITOR_BITMAP_DIMENSION_PX) to
+                (previewHeightPx * scale).roundToInt().coerceIn(1, MAX_EDITOR_BITMAP_DIMENSION_PX)
         }
 
         internal fun computeFlightWatermarkSize(

@@ -1,6 +1,7 @@
 package com.joeblau.flashpaper.core.cloud
 
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Source
 import kotlinx.coroutines.tasks.await
 
@@ -58,7 +59,17 @@ internal class FirestoreAccountCloudRecordStore : AccountCloudRecordStore {
     }
 
     override suspend fun deletePublicMessage(messageId: String) {
-        db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES).document(messageId).delete().await()
+        try {
+            db.collection(CloudSchema.COLLECTION_PUBLIC_MESSAGES).document(messageId).delete().await()
+        } catch (error: FirebaseFirestoreException) {
+            // If the message was concurrently consumed/deleted, the subsequent server re-read
+            // in deleteRemoteAccountRecords confirms it is gone (and still fails if it remains).
+            if (error.code != FirebaseFirestoreException.Code.NOT_FOUND &&
+                error.code != FirebaseFirestoreException.Code.PERMISSION_DENIED
+            ) {
+                throw error
+            }
+        }
     }
 
     override suspend fun deleteUserRecord(uid: String) {

@@ -59,6 +59,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Collections
+import java.util.IdentityHashMap
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -252,6 +254,7 @@ fun CameraPreviewSurface(
     initialFacing: CameraFacing = CameraFacing.BACK,
     lifecycleOwner: LifecycleOwner? = null,
     sessionKey: Any? = null,
+    captureFraming: CaptureFraming = CaptureFraming.FULL_SENSOR_9_16,
     gesturesEnabled: Boolean = true,
     verticalDragZoomEnabled: Boolean = true,
     reduceMotion: Boolean = false,
@@ -297,6 +300,8 @@ fun CameraPreviewSurface(
                 lifecycleOwner = owner,
                 previewView = targetView,
                 initialFacing = initialFacing,
+                sessionKey = sessionKey,
+                captureFraming = captureFraming,
             )
         },
         unbind = { controller.unbind() },
@@ -496,8 +501,14 @@ private fun downscaleFlipSnapshot(source: Bitmap, maxDimensionPx: Int): Bitmap {
     return scaled
 }
 
-internal tailrec fun Context.findLifecycleOwner(): LifecycleOwner? = when (this) {
-    is LifecycleOwner -> this
-    is ContextWrapper -> baseContext.findLifecycleOwner()
-    else -> null
+internal fun Context.findLifecycleOwner(): LifecycleOwner? {
+    val visited = Collections.newSetFromMap(IdentityHashMap<Context, Boolean>())
+    var current: Context? = this
+    var steps = 0
+    while (current != null && steps < 64 && visited.add(current)) {
+        if (current is LifecycleOwner) return current
+        current = (current as? ContextWrapper)?.baseContext
+        steps += 1
+    }
+    return null
 }

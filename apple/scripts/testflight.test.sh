@@ -29,6 +29,8 @@ for bundle in "$app" "$extension"; do
     plutil -insert CFBundleVersion -string 42 "$bundle/Info.plist"
     plutil -insert CFBundleShortVersionString -string "$(./scripts/mobile-build.sh version)" "$bundle/Info.plist"
 done
+plutil -create xml1 "$app/GoogleService-Info.plist"
+plutil -insert DRIVE_DOWNLOAD_KEY -string "AIzaSyFixtureDriveDownloadKey" "$app/GoogleService-Info.plist"
 cat >bin/codesign <<'FAKE'
 #!/bin/bash
 set -eu
@@ -122,6 +124,13 @@ plutil -replace CFBundleVersion -string 42 "$extension/Info.plist"
 plutil -replace CFBundleIdentifier -string com.example "$app/Info.plist"
 expect_rejection 'different application'
 plutil -replace CFBundleIdentifier -string com.joeblau.flashpaper "$app/Info.plist"
+rm -f "$app/GoogleService-Info.plist"
+expect_rejection 'missing GoogleService-Info.plist'
+plutil -create xml1 "$app/GoogleService-Info.plist"
+expect_rejection 'missing DRIVE_DOWNLOAD_KEY'
+plutil -insert DRIVE_DOWNLOAD_KEY -string "   " "$app/GoogleService-Info.plist"
+expect_rejection 'blank DRIVE_DOWNLOAD_KEY'
+plutil -replace DRIVE_DOWNLOAD_KEY -string "AIzaSyFixtureDriveDownloadKey" "$app/GoogleService-Info.plist"
 for mode in export upload; do
     rm -f called-altool signed-* verified-*
     ./apple/scripts/testflight.sh "$mode" build-42

@@ -24,11 +24,36 @@ nonisolated extension CKRecord {
 
 extension CKContainer {
     @MainActor private static let accountChangeRefresh = RefreshCoordinator()
+    @MainActor private static var liveSessionVerification: Task<AccountScope?, Never>?
 
     nonisolated private static func migrateLegacyAccountData(_ recordName: String?) {
+        AccountPreferences.migrateLegacy(for: recordName)
+        PhoneMedia.migrateLegacyStorage(for: recordName)
+        let scope = AccountScope(recordName: recordName)
+        Task { @MainActor in
+            SpotifyClient.shared.migrateLegacyToken(for: scope)
+        }
         guard let store = IdentityKeyStore(recordName: recordName) else { return }
         do {
-            try store.migrateLegacyStorage()
+            let hasLegacy: Bool
+            do {
+                hasLegacy = try store.hasUnscopedLegacyStorage()
+            } catch {
+                // Keychain may be locked; pin the established owner now so a subsequent account
+                // can never claim pending unscoped keys on unlock.
+                if store.defaults.string(forKey: Constant.legacyPKIOwnerRecordName) == nil {
+                    store.defaults.set(store.scope.recordName, forKey: Constant.legacyPKIOwnerRecordName)
+                }
+                throw error
+            }
+            if hasLegacy {
+                if store.defaults.string(forKey: Constant.legacyPKIOwnerRecordName) == nil {
+                    store.defaults.set(store.scope.recordName, forKey: Constant.legacyPKIOwnerRecordName)
+                }
+                if store.defaults.string(forKey: Constant.legacyPKIOwnerRecordName) == store.scope.recordName {
+                    try store.migrateLegacyStorage()
+                }
+            }
             let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
             try URL.migrateLegacyInbox(base: base, account: store.scope.recordName)
@@ -46,22 +71,38 @@ extension CKContainer {
     /// Drops every in-memory service that belongs to the previous iCloud account.
     @MainActor
     static func resetAccountServices(account: String?, notifications: InboxNotificationReconciler = .shared) async {
-        PeerPush.shared.resetForAccountChange()
+        cancelActiveCloudScansForAccountTransition()
+        let outgoingAccount: String?
+        let shouldRetireRoutes: Bool
+        if let account {
+            let prev = UserDefaults.standard.string(forKey: Constant.previousUserRecordName)
+            outgoingAccount = prev != account ? prev : nil
+            shouldRetireRoutes = false
+        } else {
+            outgoingAccount = UserDefaults.standard.string(forKey: Constant.currentUserRecordName)
+                ?? UserDefaults.standard.string(forKey: Constant.previousUserRecordName)
+            shouldRetireRoutes = true
+        }
+        PeerPush.shared.resetForAccountChange(previousAccount: outgoingAccount, retireRoutes: shouldRetireRoutes)
         MovieSender.resetAccount()
         Current.cloudKitUserSubject.send(nil)
         Current.cloudKitGroupsSubject.send(nil)
         Current.cloudKitFriendsSubject.send(nil)
         Current.cloudKitSelectedGroupSubject.send(nil)
         Current.inboxURLsSubject.send(.idle)
+        Current.isFetchingRemoteInboxSubject.send(false)
         Current.outboxRecordsSubject.send(nil)
         Current.loadingInitialGroups.send(true)
         Current.identityConflictSubject.send(false)
         await scopeAccountServices(account: account, notifications: notifications)
     }
 
-    /// Points the account-keyed stores (pending invitations, notification state) at `account`.
+    /// Points the account-keyed stores (pending invitations, notification state, PhoneMedia, Spotify, visualizer) at `account`.
     @MainActor
     static func scopeAccountServices(account: String?, notifications: InboxNotificationReconciler = .shared) async {
+        SpotifyClient.shared.switchAccount(to: account)
+        PhoneMedia.shared.switchAccount(to: account)
+        Current.showTouchVisuzlierSubject.send(AccountPreferences.showVisualizer(account: AccountScope(recordName: account)))
         await GroupInvitationInbox.shared.switchAccount(to: account)
         await notifications.switchAccount(to: account)
     }
@@ -95,6 +136,7 @@ extension CKContainer {
             // `clearAccountSession` scoped the services to no account. When the same account comes back
             // (an iCloud status change, not a switch), point them at it again instead of leaving them unscoped.
             let sessionCleared = defaults.string(forKey: Constant.currentUserRecordName) == nil
+            AccountPreferences.migrateLegacy(for: previous, defaults: defaults)
             migrate(previous)
             defaults.set(recordID.recordName, forKey: Constant.previousUserRecordName)
             defaults.set(recordID.recordName, forKey: Constant.currentUserRecordName)
@@ -102,7 +144,9 @@ extension CKContainer {
             return
         }
 
+        AccountPreferences.migrateLegacy(for: previous, defaults: defaults)
         migrate(previous)
+        if let previous { defaults.set(previous, forKey: Constant.previousUserRecordName) }
         await resetServices(nil)
         clearCachedProfile(defaults: defaults)
         if let previous { defaults.set(previous, forKey: Constant.previousUserRecordName) }
@@ -119,11 +163,65 @@ extension CKContainer {
     ) async {
         let previous = defaults.string(forKey: Constant.currentUserRecordName)
             ?? defaults.string(forKey: Constant.previousUserRecordName)
+        AccountPreferences.migrateLegacy(for: previous, defaults: defaults)
         migrate(previous)
+        if let previous { defaults.set(previous, forKey: Constant.previousUserRecordName) }
         await resetServices(nil)
         clearCachedProfile(defaults: defaults)
         if let previous { defaults.set(previous, forKey: Constant.previousUserRecordName) }
         defaults.removeObject(forKey: Constant.currentUserRecordName)
+    }
+
+    /// Serialized live-account check executed before CloudKit sync on cold launch, foreground return, and pushes.
+    /// Clears the cached session when iCloud is signed out or restricted, and switches account scope on mismatch.
+    @MainActor
+    func verifyLiveAccountSession() async -> AccountScope? {
+        if let active = Self.liveSessionVerification {
+            return await active.value
+        }
+        let task = Task<AccountScope?, Never> { @MainActor in
+            defer { Self.liveSessionVerification = nil }
+            do {
+                let status = try await self.accountStatus()
+                guard status == .available else {
+                    if status == .noAccount || status == .restricted {
+                        await Self.clearAccountSession()
+                    }
+                    return nil
+                }
+                let liveID = try await self.userRecordID()
+                let cachedMatchesLive = AccountScope.current()?.recordName == liveID.recordName
+                    && Current.cloudKitUserSubject.value?.stableAccountIdentifier == liveID.recordName
+                do {
+                    _ = try await self.ensureCurrentUser(refresh: true)
+                    guard AccountScope.current()?.recordName == liveID.recordName else { return nil }
+                    return AccountScope(recordName: liveID.recordName)
+                } catch let error as CloudKitSyncError {
+                    if case let .accountUnavailable(unavailable) = error,
+                       unavailable == .noAccount || unavailable == .restricted {
+                        await Self.clearAccountSession()
+                    }
+                    return nil
+                } catch let error as CKError where error.code == .notAuthenticated {
+                    await Self.clearAccountSession()
+                    return nil
+                } catch {
+                    // Transient profile lookup failure while live userRecordID() already matched our verified scope.
+                    if cachedMatchesLive, AccountScope.current()?.recordName == liveID.recordName {
+                        return AccountScope(recordName: liveID.recordName)
+                    }
+                    return nil
+                }
+            } catch let error as CKError where error.code == .notAuthenticated {
+                await Self.clearAccountSession()
+                return nil
+            } catch {
+                AppLogger.cloudKit.notice("Live iCloud verification deferred: \(error.localizedDescription, privacy: .private)")
+                return nil
+            }
+        }
+        Self.liveSessionVerification = task
+        return await task.value
     }
 
     func handleAccountChange() async {
@@ -138,7 +236,7 @@ extension CKContainer {
             let status = try await accountStatus()
             guard status == .available else { return }
             _ = try await ensureCurrentUser(refresh: true)
-            await bootstrapKeys()
+            await bootstrapKeys(afterChange: true)
             async let groups: Void = fetchAllGroups(afterChange: true)
             async let subscriptions: Void = subscribeToInbox(forceRefresh: true)
             _ = await (groups, subscriptions)
@@ -205,6 +303,9 @@ extension CKContainer {
            let cached = try? CKRecord.unarchive(data: data),
            (cached[UserAliasKey.creator] as? CKRecord.Reference)?.recordID == recordID
         {
+            guard AccountScope.current()?.recordName == recordID.recordName else {
+                throw CloudKitSyncError.remoteIdentityChanged
+            }
             Current.cloudKitUserSubject.send(cached)
             let cachedName = ProfileName.usable(cached[UserAliasKey.name] as? String) ?? ProfileName.placeholder
             UserDefaults.standard.set(cachedName, forKey: Constant.currentUserName)
@@ -215,7 +316,7 @@ extension CKContainer {
         let aliasRecordID = Self.userAliasRecordID(for: recordID)
         if let existing = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase),
            existing.isValidUserAlias(for: recordID, currentUserID: recordID) {
-            cacheUserRecord(existing)
+            try cacheUserRecordIfCurrent(existing, expectedAccount: recordID.recordName)
             return existing
         }
 
@@ -229,7 +330,7 @@ extension CKContainer {
                 .sorted(by: { ($0.modificationDate ?? .distantPast) > ($1.modificationDate ?? .distantPast) })
                 .first
             {
-                cacheUserRecord(existing)
+                try cacheUserRecordIfCurrent(existing, expectedAccount: recordID.recordName)
                 return existing
             }
         } catch where Self.isMissingSchemaOrIndexError(error) {
@@ -244,17 +345,17 @@ extension CKContainer {
 
         do {
             let saved = try await publicCloudDatabase.save(user)
-            cacheUserRecord(saved)
+            try cacheUserRecordIfCurrent(saved, expectedAccount: recordID.recordName)
             return saved
         } catch let ckError as CKError where ckError.code == .serverRecordChanged {
             if let serverRecord = ckError.userInfo[CKRecordChangedErrorServerRecordKey] as? CKRecord,
                serverRecord.isValidUserAlias(for: recordID, currentUserID: recordID) {
-                cacheUserRecord(serverRecord)
+                try cacheUserRecordIfCurrent(serverRecord, expectedAccount: recordID.recordName)
                 return serverRecord
             }
             if let fetched = try await fetchRecordIfExists(for: aliasRecordID, in: publicCloudDatabase),
                fetched.isValidUserAlias(for: recordID, currentUserID: recordID) {
-                cacheUserRecord(fetched)
+                try cacheUserRecordIfCurrent(fetched, expectedAccount: recordID.recordName)
                 return fetched
             }
             // Deterministic ID is owned by another user; fall back to a creator-owned random record ID.
@@ -262,23 +363,33 @@ extension CKContainer {
             fallback[UserAliasKey.name] = name
             fallback[UserAliasKey.creator] = creatorReference
             let saved = try await publicCloudDatabase.save(fallback)
-            cacheUserRecord(saved)
+            try cacheUserRecordIfCurrent(saved, expectedAccount: recordID.recordName)
             return saved
         } catch let ckError as CKError where ckError.code == .permissionFailure {
             let fallback = CKRecord(recordType: .userAlias)
             fallback[UserAliasKey.name] = name
             fallback[UserAliasKey.creator] = creatorReference
             let saved = try await publicCloudDatabase.save(fallback)
-            cacheUserRecord(saved)
+            try cacheUserRecordIfCurrent(saved, expectedAccount: recordID.recordName)
             return saved
         }
     }
 
     /// Checks iCloud account status and ensures a `UserAlias` record exists for the signed-in user.
     @discardableResult
-    func currentUser(preferredName: String? = nil) async -> CKRecord? {
+    func currentUser(preferredName: String? = nil, refresh: Bool = true) async -> CKRecord? {
         do {
-            return try await ensureCurrentUser(preferredName: preferredName)
+            return try await ensureCurrentUser(preferredName: preferredName, refresh: refresh)
+        } catch let error as CloudKitSyncError {
+            if case let .accountUnavailable(status) = error, status == .noAccount || status == .restricted {
+                await Self.clearAccountSession()
+            }
+            AppLogger.cloudKit.error("Failed loading current CloudKit user: \(error.localizedDescription, privacy: .public)")
+            return nil
+        } catch let error as CKError where error.code == .notAuthenticated {
+            await Self.clearAccountSession()
+            AppLogger.cloudKit.error("Failed loading current CloudKit user: \(error.localizedDescription, privacy: .public)")
+            return nil
         } catch {
             AppLogger.cloudKit.error("Failed loading current CloudKit user: \(error.localizedDescription, privacy: .public)")
             return nil
@@ -308,6 +419,13 @@ extension CKContainer {
         do {
             guard try await userRecordID() == owner.recordID else { return false }
             let record = try await publicCloudDatabase.record(for: profile.recordID)
+            let preSaveAvatarData: Data? = if avatarData == nil,
+                                              let asset = record[UserAliasKey.avatar] as? CKAsset,
+                                              let url = asset.fileURL {
+                try? Data(contentsOf: url)
+            } else {
+                nil
+            }
             if let displayName { record[UserAliasKey.name] = displayName }
             if let avatarData {
                 try avatarData.write(to: file, options: .atomic)
@@ -315,7 +433,8 @@ extension CKContainer {
             }
             let saved = try await publicCloudDatabase.save(record)
             guard Current.cloudKitUserSubject.value?.recordID == profile.recordID else { return false }
-            cacheUserRecord(saved, uploadedAvatar: avatarData)
+            let resolvedAvatar = avatarData ?? (saved[UserAliasKey.avatar] is CKAsset ? preSaveAvatarData : nil)
+            cacheUserRecord(saved, uploadedAvatar: resolvedAvatar)
             return true
         } catch {
             AppLogger.cloudKit.error("Failed saving profile: \(error.localizedDescription, privacy: .private)")
@@ -356,6 +475,7 @@ extension CKContainer {
             }
 
             guard !participantIDs.isEmpty else {
+                guard currentUserID.recordName == AccountScope.current()?.recordName else { return }
                 Current.cloudKitFriendsSubject.send([])
                 return
             }
@@ -472,17 +592,20 @@ extension CKContainer {
         return false
     }
 
+    private func cacheUserRecordIfCurrent(_ record: CKRecord, expectedAccount: String, uploadedAvatar: Data? = nil) throws {
+        guard AccountScope.current()?.recordName == expectedAccount else {
+            throw CloudKitSyncError.remoteIdentityChanged
+        }
+        cacheUserRecord(record, uploadedAvatar: uploadedAvatar)
+    }
+
     private func cacheUserRecord(_ record: CKRecord, uploadedAvatar: Data? = nil) {
+        if let owner = (record[UserAliasKey.creator] as? CKRecord.Reference)?.recordID.recordName {
+            guard AccountScope.current()?.recordName == owner else { return }
+        }
         let name = ProfileName.usable(record[UserAliasKey.name] as? String) ?? ProfileName.placeholder
         UserDefaults.standard.set(name, forKey: Constant.currentUserName)
-        let avatar: Data? = if let uploadedAvatar {
-            uploadedAvatar
-        } else if let asset = record[UserAliasKey.avatar] as? CKAsset, let url = asset.fileURL {
-            try? Data(contentsOf: url)
-        } else {
-            nil
-        }
-        ProfileName.cacheAvatar(avatar, for: record)
+        ProfileName.syncCachedAvatar(for: record, uploadedAvatar: uploadedAvatar)
         if let data = try? CKRecord.archive(record: record) {
             UserDefaults.standard.set(data, forKey: Constant.userAccount)
         }
@@ -529,6 +652,31 @@ nonisolated enum ProfileName {
         } else {
             defaults.removeObject(forKey: scoped)
             defaults.removeObject(forKey: Constant.currentUserAvatar)
+        }
+    }
+
+    /// Synchronizes cached avatar bytes with `record` without wiping an existing avatar when a
+    /// rename-only save or conflict record returns an unmodified `CKAsset` with a `nil` or purged `fileURL` (F146).
+    static func syncCachedAvatar(
+        for record: CKRecord,
+        uploadedAvatar: Data? = nil,
+        defaults: UserDefaults = .standard
+    ) {
+        if let uploadedAvatar {
+            cacheAvatar(uploadedAvatar, for: record, defaults: defaults)
+            return
+        }
+        guard let asset = record[UserAliasKey.avatar] as? CKAsset else {
+            cacheAvatar(nil, for: record, defaults: defaults)
+            return
+        }
+        if let url = asset.fileURL, let data = try? Data(contentsOf: url), !data.isEmpty {
+            cacheAvatar(data, for: record, defaults: defaults)
+            return
+        }
+        let scoped = avatarKey(for: record)
+        if let existing = defaults.data(forKey: scoped), !existing.isEmpty {
+            defaults.set(existing, forKey: Constant.currentUserAvatar)
         }
     }
 

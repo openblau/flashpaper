@@ -55,7 +55,7 @@ final class PhonePairingSession {
     private(set) var peerKey: Data?
     private var known: Bool?
     var pendingEntry: String?
-    /// An invitation row this session created for a phone that was not paired before.
+    /// A newly created invitation row that this session must discard if pairing aborts or times out (F091, F092).
     private(set) var provisionalOffer: PhoneMembership?
     private var receivedReceipt = false
     private var incomingOffer: Data?
@@ -124,9 +124,11 @@ final class PhonePairingSession {
         if let pendingEntry {
             defaults.removeObject(forKey: pendingEntry)
             self.pendingEntry = nil
-            if let provisionalOffer { push.discardProvisional(provisionalOffer) }
         }
-        provisionalOffer = nil
+        if let provisionalOffer {
+            push.discardProvisional(provisionalOffer)
+            self.provisionalOffer = nil
+        }
         task?.cancel()
         verification?(false)
         verification = nil
@@ -167,16 +169,15 @@ final class PhonePairingSession {
             // Persist pairing only after the full verified receipt + offer exchange succeeds.
             defaults.set(true, forKey: entry)
             if !known { pendingEntry = entry }
-            let existing = push.memberships()
-            guard let incomingOffer, let row = try? push.receiveOffer(incomingOffer, peer: peerKey) else {
+            guard let incomingOffer, let received = try? push.receiveOfferResult(incomingOffer, peer: peerKey) else {
                 if !known {
                     defaults.removeObject(forKey: entry)
                     pendingEntry = nil
                 }
                 return fail("Couldn’t read the invitation. Check both apps are up to date and try again.")
             }
-            offer = row
-            if !known, !existing.contains(row) { provisionalOffer = row }
+            offer = received.membership
+            if received.newlyCreated { provisionalOffer = received.membership }
             // Only acknowledge after the invitation is available in My Groups. Stay connected
             // until Nearby reports that the final receipt was handed off successfully.
             guard let endpoint else { return fail() }
@@ -282,11 +283,14 @@ extension PhonePairingSession: @preconcurrency DiscovererDelegate, @preconcurren
                 defaults.set(true, forKey: entry)
                 var receipt = PhonePairingWire.receipt(key)
                 do {
-                    let existing = push.memberships()
-                    let row = try push.makeOffer(group: group, peer: key)
-                    if !wasKnown, !existing.contains(row) { provisionalOffer = row }
-                    receipt.append(try row.signal(.invite).encode())
+                    let created = try push.makeOfferResult(group: group, peer: key)
+                    if created.newlyCreated { provisionalOffer = created.membership }
+                    receipt.append(try created.membership.signal(.invite).encode())
                 } catch {
+                    if let provisionalOffer {
+                        push.discardProvisional(provisionalOffer)
+                        self.provisionalOffer = nil
+                    }
                     if !wasKnown {
                         defaults.removeObject(forKey: entry)
                         pendingEntry = nil

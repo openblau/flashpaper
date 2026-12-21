@@ -514,6 +514,9 @@ class VideoEnvelopeCodec(
         if (header.manifestBytes.isEmpty()) {
             throw DecryptionException.AuthenticationError("Manifest bytes must not be empty.")
         }
+        if (header.manifestBytes.size > MAX_MANIFEST_BYTES) {
+            throw DecryptionException.AuthenticationError("Manifest exceeds the maximum allowed size.")
+        }
         val expectedEnvelopeId = envelopeIdFor(header.manifestBytes)
         if (header.envelopeId != expectedEnvelopeId) {
             throw DecryptionException.AuthenticationError("Envelope ID does not match manifest digest.")
@@ -569,6 +572,99 @@ class VideoEnvelopeCodec(
         }
 
         return manifest
+    }
+
+    /**
+     * Header-verified, key-unwrapped access handle for a [VideoEnvelopeHeader].
+     *
+     * Callers verify the sender's authoritative signing key and unwrap the recipient's key packet
+     * BEFORE downloading up to 64 MiB of ciphertext, then pass this handle to [openCiphertextToFile]
+     * inside a `use { ... }` block so the symmetric content key is always zeroed on exit.
+     */
+    class VerifiedVideoEnvelopeAccess internal constructor(
+        val envelopeId: String,
+        val groupId: String,
+        val manifest: VideoEnvelopeManifest,
+        private val material: VideoKeyMaterial,
+    ) : AutoCloseable {
+        val receiptId: String get() = material.receiptId
+
+        @Volatile
+        private var closed: Boolean = false
+
+        internal fun keyBytes(): ByteArray {
+            check(!closed) { "VerifiedVideoEnvelopeAccess has already been closed." }
+            return material.key
+        }
+
+        override fun close() {
+            if (!closed) {
+                closed = true
+                material.key.fill(0)
+            }
+        }
+    }
+
+    /**
+     * Authenticates [header] against authoritative [senderSigningPublicKeys] / [senderSigningPublicKey]
+     * AND unwraps [recipientUid]'s wrapped key packet BEFORE any ciphertext download occurs.
+     */
+    @Throws(DecryptionException::class)
+    fun verifyAndUnwrapHeader(
+        header: VideoEnvelopeHeader,
+        recipientUid: String,
+        recipientAgreementPrivateKey: ByteArray,
+        senderSigningPublicKey: ByteArray? = null,
+        senderSigningPublicKeys: List<ByteArray>? = null,
+        fallbackAgreementPrivateKeys: List<ByteArray> = emptyList(),
+    ): VerifiedVideoEnvelopeAccess {
+        val manifest = verifyHeader(
+            header = header,
+            expectedSenderSigningPublicKey = senderSigningPublicKey,
+            expectedSenderSigningPublicKeys = senderSigningPublicKeys,
+        )
+        val material = unwrapKeyMaterial(
+            manifest = manifest,
+            recipientUid = recipientUid,
+            recipientAgreementPrivateKeys = listOf(recipientAgreementPrivateKey) + fallbackAgreementPrivateKeys,
+        )
+        return VerifiedVideoEnvelopeAccess(
+            envelopeId = header.envelopeId,
+            groupId = header.groupId,
+            manifest = manifest,
+            material = material,
+        )
+    }
+
+    /**
+     * Decrypts [ciphertext] using an already-authenticated [VerifiedVideoEnvelopeAccess], verifying
+     * ciphertext bounds, SHA-256 digest against the signed manifest, and ChaCha20-Poly1305 AEAD tag,
+     * and persists the decrypted video atomically to [destinationFile].
+     */
+    @Throws(DecryptionException::class, IOException::class)
+    fun openCiphertextToFile(
+        access: VerifiedVideoEnvelopeAccess,
+        ciphertext: ByteArray,
+        destinationFile: File,
+    ): PersistedVideoEnvelope {
+        if (ciphertext.size !in PublicKeyCryptography.SEALED_BOX_OVERHEAD_BYTES..
+            MAX_VIDEO_BYTES + PublicKeyCryptography.SEALED_BOX_OVERHEAD_BYTES) {
+            throw DecryptionException.InvalidCiphertext("Encrypted video exceeds the 64 MiB limit.")
+        }
+        val actualDigest = PublicKeyCryptography.sha256(ciphertext)
+        if (!MessageDigest.isEqual(actualDigest, access.manifest.ciphertextHash)) {
+            throw DecryptionException.AuthenticationError("Encrypted video digest does not match manifest.")
+        }
+        val aad = if (access.manifest.aadBound == true) {
+            PublicKeyCryptography.concat(MANIFEST_DOMAIN_BYTES, access.manifest.groupId.toByteArray(Charsets.UTF_8))
+        } else null
+        PublicKeyCryptography.openSymmetricToFile(
+            combined = ciphertext,
+            symmetricKey = access.keyBytes(),
+            additionalData = aad,
+            destinationFile = destinationFile,
+        )
+        return PersistedVideoEnvelope(access.envelopeId, access.manifest, access.receiptId)
     }
 
     /**
@@ -786,6 +882,7 @@ class VideoEnvelopeCodec(
     companion object {
         const val VERSION: Int = Constants.VIDEO_ENVELOPE_VERSION
         const val MAX_VIDEO_BYTES: Int = 64 * 1024 * 1024
+        const val MAX_MANIFEST_BYTES: Int = 256 * 1024
         const val MANIFEST_DOMAIN: String = Constants.VIDEO_MANIFEST_DOMAIN
         const val KEY_WRAP_SALT: String = Constants.VIDEO_KEY_WRAP_SALT
         const val ENVELOPE_ID_PREFIX: String = "video-"
@@ -852,6 +949,9 @@ class VideoEnvelopeCodec(
         }
 
         fun decodeManifest(manifestBytes: ByteArray): VideoEnvelopeManifest {
+            require(manifestBytes.size <= MAX_MANIFEST_BYTES) {
+                "Manifest exceeds the maximum allowed size."
+            }
             // Read-only fallback for legacy Android JSON manifests (C0224); the encoder never writes JSON.
             if (!BinaryPropertyList.isBinary(manifestBytes)) {
                 return manifestJson.decodeFromString(

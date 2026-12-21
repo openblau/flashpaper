@@ -889,7 +889,7 @@ class BurnFxAndAudioTest {
         for (skipped in listOf(false, true)) {
             val sound = FlashpaperLaunchAudioEngine(context = null)
             var handoffs = 0
-            sound.onFinish = { handoffs += 1 }
+            sound.attachOnFinish { handoffs += 1 }
 
             sound.update(timeUntilInteractionSec = 0.04f)
             assertEquals(0, handoffs)
@@ -914,7 +914,7 @@ class BurnFxAndAudioTest {
     fun launchAudioEnginesTransferOwnershipAndFinishThePreviousEngine() {
         val first = FlashpaperLaunchAudioEngine(context = null)
         var firstCompletions = 0
-        first.onFinish = { firstCompletions += 1 }
+        first.attachOnFinish { firstCompletions += 1 }
 
         val second = FlashpaperLaunchAudioEngine(context = null)
         assertSame(second, FlashpaperLaunchAudioEngine.current)
@@ -925,7 +925,7 @@ class BurnFxAndAudioTest {
         assertEquals(1, firstCompletions)
 
         var secondCompletions = 0
-        second.onFinish = { secondCompletions += 1 }
+        second.attachOnFinish { secondCompletions += 1 }
         second.finish()
         assertEquals(1, secondCompletions)
         assertNull(FlashpaperLaunchAudioEngine.current)
@@ -935,7 +935,7 @@ class BurnFxAndAudioTest {
     fun launchAudioPauseResumeIsIdempotentAndPreservesCompletion() {
         val sound = FlashpaperLaunchAudioEngine(context = null)
         var completions = 0
-        sound.onFinish = { completions += 1 }
+        sound.attachOnFinish { completions += 1 }
 
         sound.pause()
         sound.pause()

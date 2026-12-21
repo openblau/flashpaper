@@ -221,7 +221,7 @@ nonisolated enum VideoWatermarkCompositor {
                     image: watermark,
                     metadata: metadata,
                     mix: mix,
-                    exportDuration: alignedDuration
+                    exportRange: CMTimeRange(start: .zero, duration: alignedDuration)
                 )
             } catch {
                 try Task.checkCancellation()
@@ -339,7 +339,7 @@ nonisolated enum VideoWatermarkCompositor {
             image: image,
             metadata: metadata,
             mix: nil,
-            exportDuration: aligned.duration
+            exportRange: aligned
         )
     }
 
@@ -352,7 +352,7 @@ nonisolated enum VideoWatermarkCompositor {
 
     private static func export(_ movie: AVAsset, original: AVURLAsset, image: UIImage?,
                                metadata: [AVMetadataItem]?, mix: AVAudioMix?,
-                               exportDuration: CMTime? = nil) async throws -> URL {
+                               exportRange: CMTimeRange? = nil) async throws -> URL {
         let videoSize = try await OutgoingMovie.validate(original)
         let hasAudio = try await !original.loadTracks(withMediaType: .audio).isEmpty
         let outputFileURL = URL.randomOutboxSaveURL(with: .mov)
@@ -376,8 +376,9 @@ nonisolated enum VideoWatermarkCompositor {
         if let image { exportSession.videoComposition = try await overlay(image, on: movie) }
         exportSession.audioMix = mix
         exportSession.shouldOptimizeForNetworkUse = true
-        if let exportDuration, exportDuration.isNumeric, exportDuration > .zero {
-            exportSession.timeRange = CMTimeRange(start: .zero, duration: exportDuration)
+        if let exportRange, exportRange.isValid, !exportRange.isEmpty,
+           exportRange.duration.isNumeric, exportRange.duration > .zero {
+            exportSession.timeRange = exportRange
         }
         if let metadata, !metadata.isEmpty {
             exportSession.metadata = metadata
@@ -433,15 +434,23 @@ extension CameraViewController {
         AppLogger.avFoundation.info("Movie preparation took \(String(describing: start.duration(to: .now)), privacy: .public)")
         let recipients = await lookup
         guard isSendPending(sendID) else { return }
-        let preparationResult = await steps.prepareMessages(recipients, .movie(movieURL))
-        handlePreparedMessages(preparationResult, for: sendID)
-
-        if case .ready = preparationResult, UserDefaults.standard.bool(forKey: Constant.settingAutoSave) {
+        var preparationResult = await steps.prepareMessages(recipients, .movie(movieURL))
+        if case var .ready(batch) = preparationResult, isSendPending(sendID), AccountPreferences.autoSave() {
+            let stagedURL = steps.outputURL(.mov)
             do {
-                try await PhotoLibraryAsset.video(movieURL).save()
+                try FileManager.default.linkItem(at: movieURL, to: stagedURL)
+                batch.autoSaveMedia = .video(stagedURL)
+                preparationResult = .ready(batch)
             } catch {
-                AppLogger.photoLibrary.error("Failed auto-saving video to Photos: \(error.localizedDescription, privacy: .public)")
+                do {
+                    try FileManager.default.copyItem(at: movieURL, to: stagedURL)
+                    batch.autoSaveMedia = .video(stagedURL)
+                    preparationResult = .ready(batch)
+                } catch {
+                    AppLogger.photoLibrary.error("Failed staging video for auto-save: \(error.localizedDescription, privacy: .public)")
+                }
             }
         }
+        handlePreparedMessages(preparationResult, for: sendID)
     }
 }

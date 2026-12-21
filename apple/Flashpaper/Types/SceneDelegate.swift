@@ -61,10 +61,22 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
             .store(in: &cancellables)
         Current.identityConflictSubject
-            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] conflict in
-                if conflict { self?.showIdentityConflict() }
+                guard let self else { return }
+                if conflict {
+                    self.showIdentityConflict()
+                } else {
+                    self.identityConflictAcknowledged = false
+                }
+            }
+            .store(in: &cancellables)
+        Current.identityConflictPromptRequested
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self else { return }
+                self.identityConflictAcknowledged = false
+                self.showIdentityConflict()
             }
             .store(in: &cancellables)
         receivePhoneLink(connectionOptions.urlContexts)
@@ -78,6 +90,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard scene === window?.windowScene else { return }
         launchView?.start()
         showPhoneLink()
+        showIdentityConflict()
         InboxNotificationReconciler.shared.acknowledgePeerAlerts()
         Task {
             await CKContainer.flashpaper.loadInbox().value
@@ -116,6 +129,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     static let pendingLink = "pending.phone.group.url"
     private(set) var presentingLink = false
+    private(set) var presentingIdentityConflict = false
+    private var identityConflictAcknowledged = false
 
     private func receivePhoneLink(_ contexts: Set<UIOpenURLContext>) {
         if Self.queuePhoneLink(contexts.map(\.url)) { showPhoneLink() }
@@ -210,26 +225,46 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     /// Another device published this account's identity. Say why sending stopped and offer to use this device.
-    private func showIdentityConflict() {
-        guard var presenter = window?.rootViewController else { return }
+    func showIdentityConflict() {
+        guard Current.identityConflictSubject.value,
+              !presentingIdentityConflict,
+              !identityConflictAcknowledged,
+              window?.windowScene?.activationState == .foregroundActive,
+              var presenter = window?.rootViewController else { return }
         while let next = presenter.presentedViewController {
             presenter = next
         }
-        guard !(presenter is UIAlertController) else { return }
+        guard !(presenter is UIAlertController), presenter.canPresentGroupShare else { return }
+        if let coordinator = presenter.transitionCoordinator {
+            coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                self?.showIdentityConflict()
+            }
+            return
+        }
         let alert = UIAlertController(
             title: "Flashpaper Is Active on Another Device",
             message: "Your iCloud account set up Flashpaper on another iPhone or iPad, so this device can’t send taps. "
                 + "You can still open taps you already received. Using this device creates new keys and stops the other one from sending.",
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "Not Now", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Use This Device", style: .destructive) { _ in
+        presentingIdentityConflict = true
+        alert.addAction(UIAlertAction(title: "Not Now", style: .cancel) { [weak self] _ in
+            self?.presentingIdentityConflict = false
+            self?.identityConflictAcknowledged = true
+        })
+        alert.addAction(UIAlertAction(title: "Use This Device", style: .destructive) { [weak self] _ in
+            self?.presentingIdentityConflict = false
+            self?.identityConflictAcknowledged = true
             Task {
                 await CKContainer.flashpaper.removeAllSubscriptions()
                 await CKContainer.flashpaper.bootstrapKeys(reset: true)
             }
         })
         presenter.present(alert, animated: true)
+        Task { @MainActor [weak self, weak presenter, alert] in
+            guard let self, self.presentingIdentityConflict, presenter?.presentedViewController !== alert else { return }
+            self.presentingIdentityConflict = false
+        }
     }
 
     func sceneWillEnterForeground(_: UIScene) {
@@ -242,16 +277,22 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         if status == .authorizedWhenInUse || status == .authorizedAlways {
             Current.locationManager.startMonitoringSignificantLocationChanges()
         }
-        // LoggedInViewController owns the initial sync, including cold starts from an invite.
-        guard isReturn, UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete),
+        guard UserDefaults.standard.bool(forKey: Constant.isOnboardingComplete),
               Current.cloudKitUserSubject.value != nil
         else {
             return
         }
+        // LoggedInViewController owns the initial sync, including cold starts from an invite,
+        // but cold launch still runs serialized live-account verification immediately.
+        guard isReturn else {
+            Task { _ = await CKContainer.flashpaper.verifyLiveAccountSession() }
+            return
+        }
         Task {
-            _ = try? await CKContainer.flashpaper.ensureCurrentUser(refresh: true)
-            guard Current.cloudKitUserSubject.value != nil else { return }
+            guard let verified = await CKContainer.flashpaper.verifyLiveAccountSession(),
+                  Current.cloudKitUserSubject.value != nil else { return }
             await PeerPush.shared.refreshAfterKeyBootstrap { await CKContainer.flashpaper.bootstrapKeys() }
+            guard AccountScope.current() == verified else { return }
             await CKContainer.flashpaper.fetchAllGroups()
             await CKContainer.flashpaper.subscribeToInbox()
             await CKContainer.flashpaper.fetchUnreadMessages(silent: true)

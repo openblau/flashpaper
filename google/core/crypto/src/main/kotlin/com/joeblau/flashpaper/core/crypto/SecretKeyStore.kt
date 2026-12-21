@@ -101,6 +101,34 @@ interface SecretKeyStore {
     fun keyByteDescription(alias: String): String =
         "Key representation contains ${keyByteCount(alias)} bytes."
 
+    /**
+     * Atomically applies a batch of alias updates (`null` deletes the alias; non-null stores it).
+     * Hardware-backed stores persist every entry in a single `SharedPreferences.Editor.commit()`,
+     * preventing partial-write windows across process death or transient keystore errors.
+     */
+    @Throws(KeyStoreException::class)
+    fun commitMutations(mutations: Map<String, ByteArray?>) {
+        if (mutations.isEmpty()) return
+        val previous = LinkedHashMap<String, ByteArray?>(mutations.size)
+        for (alias in mutations.keys) {
+            previous[alias] = readKey(alias)
+        }
+        try {
+            for ((alias, bytes) in mutations) {
+                if (bytes == null) deleteKey(alias) else storeKey(alias, bytes)
+            }
+        } catch (error: Throwable) {
+            for ((alias, bytes) in previous) {
+                runCatching {
+                    if (bytes == null) deleteKey(alias) else storeKey(alias, bytes)
+                }.onFailure { rollbackError -> error.addSuppressed(rollbackError) }
+            }
+            throw error
+        } finally {
+            previous.values.forEach { it?.fill(0) }
+        }
+    }
+
     /** Convenience helper for storing UTF-8 secrets (e.g. Spotify OAuth refresh tokens). */
     @Throws(KeyStoreException::class)
     fun storeString(alias: String, secret: String) {
@@ -112,73 +140,48 @@ interface SecretKeyStore {
     fun readString(alias: String): String? =
         readKey(alias)?.toString(Charsets.UTF_8)
 
-    /** Stores both private and public X25519 keys under the standard Flashpaper aliases. */
+    /** Stores both private and public X25519 keys atomically under the standard Flashpaper aliases. */
     @Throws(KeyStoreException::class)
     fun storeAgreementKeyPair(keyPair: AgreementKeyPair) {
-        storeKeyPairAtomically(
-            firstAlias = KeyStoreAliases.PRIVATE_ENCRYPTION_KEY,
-            firstBytes = keyPair.privateKey,
-            secondAlias = KeyStoreAliases.PUBLIC_ENCRYPTION_KEY,
-            secondBytes = keyPair.publicKey,
+        commitMutations(
+            mapOf(
+                KeyStoreAliases.PRIVATE_ENCRYPTION_KEY to keyPair.privateKey,
+                KeyStoreAliases.PUBLIC_ENCRYPTION_KEY to keyPair.publicKey,
+            ),
         )
     }
 
     /**
-     * Reads the stored X25519 key pair, deriving the public key if only the private key is cached.
+     * Reads the stored X25519 key pair, always deriving the public key directly from the stored
+     * private key so torn or stale public-key blobs can never produce a mismatched pair (F052).
      */
     @Throws(KeyStoreException::class)
     fun readAgreementKeyPair(): AgreementKeyPair? {
         val privateBytes = readKey(KeyStoreAliases.PRIVATE_ENCRYPTION_KEY) ?: return null
-        val publicBytes = readKey(KeyStoreAliases.PUBLIC_ENCRYPTION_KEY)
-            ?: PublicKeyCryptography.deriveAgreementPublicKey(privateBytes)
+        val publicBytes = PublicKeyCryptography.deriveAgreementPublicKey(privateBytes)
         return AgreementKeyPair(privateKey = privateBytes, publicKey = publicBytes)
     }
 
-    /** Stores both private and public Ed25519 keys under the standard Flashpaper aliases. */
+    /** Stores both private and public Ed25519 keys atomically under the standard Flashpaper aliases. */
     @Throws(KeyStoreException::class)
     fun storeSigningKeyPair(keyPair: SigningKeyPair) {
-        storeKeyPairAtomically(
-            firstAlias = KeyStoreAliases.PRIVATE_SIGNING_KEY,
-            firstBytes = keyPair.privateKey,
-            secondAlias = KeyStoreAliases.PUBLIC_SIGNING_KEY,
-            secondBytes = keyPair.publicKey,
+        commitMutations(
+            mapOf(
+                KeyStoreAliases.PRIVATE_SIGNING_KEY to keyPair.privateKey,
+                KeyStoreAliases.PUBLIC_SIGNING_KEY to keyPair.publicKey,
+            ),
         )
     }
 
     /**
-     * Reads the stored Ed25519 key pair, deriving the public key if only the private key is cached.
+     * Reads the stored Ed25519 key pair, always deriving the public key directly from the stored
+     * private key so torn or stale public-key blobs can never produce a mismatched pair (F052).
      */
     @Throws(KeyStoreException::class)
     fun readSigningKeyPair(): SigningKeyPair? {
         val privateBytes = readKey(KeyStoreAliases.PRIVATE_SIGNING_KEY) ?: return null
-        val publicBytes = readKey(KeyStoreAliases.PUBLIC_SIGNING_KEY)
-            ?: PublicKeyCryptography.deriveSigningPublicKey(privateBytes)
+        val publicBytes = PublicKeyCryptography.deriveSigningPublicKey(privateBytes)
         return SigningKeyPair(privateKey = privateBytes, publicKey = publicBytes)
-    }
-}
-
-private fun SecretKeyStore.storeKeyPairAtomically(
-    firstAlias: String,
-    firstBytes: ByteArray,
-    secondAlias: String,
-    secondBytes: ByteArray,
-) {
-    val previous = linkedMapOf(
-        firstAlias to readKey(firstAlias),
-        secondAlias to readKey(secondAlias),
-    )
-    try {
-        storeKey(firstAlias, firstBytes)
-        storeKey(secondAlias, secondBytes)
-    } catch (error: Throwable) {
-        for ((alias, bytes) in previous) {
-            runCatching {
-                if (bytes == null) deleteKey(alias) else storeKey(alias, bytes)
-            }.onFailure { rollbackError -> error.addSuppressed(rollbackError) }
-        }
-        throw error
-    } finally {
-        previous.values.forEach { it?.fill(0) }
     }
 }
 
@@ -211,50 +214,68 @@ class AndroidKeyStoreSecretKeyStore(
         get() = strongBoxBacked
 
     override fun storeKey(alias: String, rawBytes: ByteArray) {
-        validateAlias(alias)
+        commitMutations(mapOf(alias to rawBytes))
+    }
+
+    override fun commitMutations(mutations: Map<String, ByteArray?>) {
+        if (mutations.isEmpty()) return
+        for (alias in mutations.keys) validateAlias(alias)
         synchronized(lock) {
             try {
-                val cipher = initEncryptCipher()
-                cipher.updateAAD(alias.toByteArray(Charsets.UTF_8))
-
-                val iv = cipher.iv
-                    ?: throw KeyStoreException("Android Keystore did not provide a GCM IV.")
-                if (iv.size > 0xFF) {
-                    throw KeyStoreException("Unexpected GCM IV length: ${iv.size}.")
+                // Encrypt all entries before opening the editor so any cipher failure leaves storage untouched.
+                val encodedEntries = LinkedHashMap<String, String?>(mutations.size)
+                for ((alias, rawBytes) in mutations) {
+                    if (rawBytes == null) {
+                        encodedEntries[storageKey(alias)] = null
+                    } else {
+                        val cipher = initEncryptCipher()
+                        cipher.updateAAD(alias.toByteArray(Charsets.UTF_8))
+                        val iv = cipher.iv
+                            ?: throw KeyStoreException("Android Keystore did not provide a GCM IV.")
+                        if (iv.size > 0xFF) {
+                            throw KeyStoreException("Unexpected GCM IV length: ${iv.size}.")
+                        }
+                        val ciphertext = cipher.doFinal(rawBytes)
+                        val blob = ByteArray(2 + iv.size + ciphertext.size)
+                        blob[0] = BLOB_VERSION
+                        blob[1] = iv.size.toByte()
+                        System.arraycopy(iv, 0, blob, 2, iv.size)
+                        System.arraycopy(ciphertext, 0, blob, 2 + iv.size, ciphertext.size)
+                        encodedEntries[storageKey(alias)] = Base64.getEncoder().encodeToString(blob)
+                    }
                 }
-                val ciphertext = cipher.doFinal(rawBytes)
-                val blob = ByteArray(2 + iv.size + ciphertext.size)
-                blob[0] = BLOB_VERSION
-                blob[1] = iv.size.toByte()
-                System.arraycopy(iv, 0, blob, 2, iv.size)
-                System.arraycopy(ciphertext, 0, blob, 2 + iv.size, ciphertext.size)
-
-                val encoded = Base64.getEncoder().encodeToString(blob)
-                val committed = preferences.edit()
-                    .putString(storageKey(alias), encoded)
-                    .commit()
-                if (!committed) {
-                    throw KeyStoreException("Unable to commit encrypted secret to storage.")
+                val editor = preferences.edit()
+                for ((key, encoded) in encodedEntries) {
+                    if (encoded == null) editor.remove(key) else editor.putString(key, encoded)
+                }
+                if (!editor.commit()) {
+                    throw KeyStoreException("Unable to commit encrypted secret batch to storage.")
                 }
             } catch (e: KeyStoreException) {
                 throw e
             } catch (e: Exception) {
-                throw KeyStoreException("Unable to store item for alias '$alias'.", e)
+                throw KeyStoreException("Unable to commit secret keystore batch.", e)
             }
         }
     }
 
-    override fun storeAgreementKeyPair(keyPair: AgreementKeyPair) = synchronized(lock) {
-        super<SecretKeyStore>.storeAgreementKeyPair(keyPair)
-    }
+    override fun storeAgreementKeyPair(keyPair: AgreementKeyPair) = commitMutations(
+        mapOf(
+            KeyStoreAliases.PRIVATE_ENCRYPTION_KEY to keyPair.privateKey,
+            KeyStoreAliases.PUBLIC_ENCRYPTION_KEY to keyPair.publicKey,
+        ),
+    )
 
     override fun readAgreementKeyPair(): AgreementKeyPair? = synchronized(lock) {
         super<SecretKeyStore>.readAgreementKeyPair()
     }
 
-    override fun storeSigningKeyPair(keyPair: SigningKeyPair) = synchronized(lock) {
-        super<SecretKeyStore>.storeSigningKeyPair(keyPair)
-    }
+    override fun storeSigningKeyPair(keyPair: SigningKeyPair) = commitMutations(
+        mapOf(
+            KeyStoreAliases.PRIVATE_SIGNING_KEY to keyPair.privateKey,
+            KeyStoreAliases.PUBLIC_SIGNING_KEY to keyPair.publicKey,
+        ),
+    )
 
     override fun readSigningKeyPair(): SigningKeyPair? = synchronized(lock) {
         super<SecretKeyStore>.readSigningKeyPair()
@@ -475,6 +496,23 @@ class InMemorySecretKeyStore : SecretKeyStore {
         }
         synchronized(lock) {
             entries.put(alias, rawBytes.copyOf())?.fill(0)
+        }
+    }
+
+    override fun commitMutations(mutations: Map<String, ByteArray?>) {
+        if (mutations.isEmpty()) return
+        for (alias in mutations.keys) {
+            if (alias.isBlank()) throw KeyStoreException("Key alias must not be blank.")
+        }
+        val copies = LinkedHashMap<String, ByteArray?>(mutations.size)
+        for ((alias, bytes) in mutations) {
+            copies[alias] = bytes?.copyOf()
+        }
+        synchronized(lock) {
+            for ((alias, bytes) in copies) {
+                val old = if (bytes == null) entries.remove(alias) else entries.put(alias, bytes)
+                old?.fill(0)
+            }
         }
     }
 

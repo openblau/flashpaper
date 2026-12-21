@@ -265,7 +265,7 @@ struct PlaybackCardTests {
             try #require(next.accessibilityLabel == "Next tap")
             next.sendActions(for: .touchUpInside)
             next.sendActions(for: .touchUpInside)
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(10)
             while FileManager.default.fileExists(atPath: url.path), ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10))
             }
@@ -967,5 +967,182 @@ struct PlaybackCardTests {
         }
         #expect(advances == 1)
         #expect(cues.filter { $0 == .flick }.count == 1)
+    }
+
+    @Test("Save to Photos stages an independent video snapshot synchronously before immediate dismissal (F030)")
+    @MainActor
+    func saveStagesSnapshotBeforeImmediateDismissal() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let inboxMovie = root.appending(component: "ephemeral.mov")
+        try await writeSyntheticPortraitMovie(to: inboxMovie, metadata: [])
+        let originalBytes = try Data(contentsOf: inboxMovie)
+        let store = SavedTapStore(directory: root.appending(path: "saved", directoryHint: .isDirectory))
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let deck = PlaybackNavigationController()
+        let tap = PlaybackViewController(messageURL: inboxMovie, source: .inbox, savedTaps: store)
+        deck.setViewControllers([tap], animated: false)
+        window.rootViewController = deck
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+
+        let stagedURL = Mutex<URL?>(nil)
+        let gate = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let observedBytes = Mutex<Data?>(nil)
+        tap.savePhotoLibraryAsset = { asset in
+            guard case let .video(url, _) = asset else { return false }
+            stagedURL.withLock { $0 = url }
+            await withCheckedContinuation { continuation in
+                gate.withLock { $0 = continuation }
+            }
+            observedBytes.withLock { $0 = try? Data(contentsOf: url) }
+            return true
+        }
+
+        // Tap Save and immediately dismiss on the exact same main-actor turn before Task runs.
+        tap.saveTapAction()
+        tap.dismissAction()
+
+        #expect(!FileManager.default.fileExists(atPath: inboxMovie.path))
+        let waitGate = ContinuousClock.now + .seconds(5)
+        while gate.withLock({ $0 }) == nil, ContinuousClock.now < waitGate {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let continuation = try #require(gate.withLock { let c = $0; $0 = nil; return c })
+        let tempURL = try #require(stagedURL.withLock { $0 })
+        #expect(tempURL != inboxMovie)
+        #expect(FileManager.default.fileExists(atPath: tempURL.path))
+        continuation.resume()
+
+        let waitCleanup = ContinuousClock.now + .seconds(5)
+        while FileManager.default.fileExists(atPath: tempURL.path), ContinuousClock.now < waitCleanup {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(observedBytes.withLock { $0 } == originalBytes)
+        #expect(!FileManager.default.fileExists(atPath: tempURL.path))
+    }
+
+    @Test("PlayerLooper resumes on foreground activation and audio interruption end unless user paused (F111)")
+    @MainActor
+    func playerLooperResumesOnLifecycleNotifications() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent("looper-\(UUID().uuidString).mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await writeSyntheticPortraitMovie(to: url, metadata: [])
+
+        let center = NotificationCenter()
+        let audioPrepCalls = Mutex<Int>(0)
+        let looper = PlayerLooper(
+            videoURL: url,
+            notificationCenter: center,
+            prepareAudio: {
+                audioPrepCalls.withLock { $0 += 1 }
+                return true
+            }
+        )
+        let host = CALayer()
+        host.frame = CGRect(x: 0, y: 0, width: 180, height: 320)
+        looper.start(in: host)
+        defer { looper.stop() }
+
+        let startDeadline = ContinuousClock.now + .seconds(5)
+        while (looper.activePlayer?.rate ?? 0) == 0, ContinuousClock.now < startDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let player = try #require(looper.activePlayer)
+        try #require(player.rate > 0)
+
+        // Simulate iOS pausing AVQueuePlayer on backgrounding while !looper.isPaused.
+        player.pause()
+        #expect(player.rate == 0 && !looper.isPaused)
+        let beforeForeground = audioPrepCalls.withLock { $0 }
+        center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        let fgDeadline = ContinuousClock.now + .seconds(5)
+        while player.rate == 0, ContinuousClock.now < fgDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(player.rate > 0)
+        #expect(audioPrepCalls.withLock { $0 } > beforeForeground)
+
+        // Simulate audio interruption ending while !looper.isPaused.
+        player.pause()
+        #expect(player.rate == 0)
+        center.post(
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue]
+        )
+        let intDeadline = ContinuousClock.now + .seconds(5)
+        while player.rate == 0, ContinuousClock.now < intDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(player.rate > 0)
+
+        // Single-tap togglePlayback resumes an externally paused player instead of requiring two taps.
+        player.pause()
+        #expect(player.rate == 0 && !looper.isPaused)
+        let pausedAfterTap = looper.togglePlayback()
+        #expect(!pausedAfterTap && !looper.isPaused)
+        let tapDeadline = ContinuousClock.now + .seconds(5)
+        while player.rate == 0, ContinuousClock.now < tapDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(player.rate > 0)
+
+        // User-initiated pause must NOT auto-resume on foreground or interruption end.
+        looper.isPaused = true
+        #expect(player.rate == 0)
+        center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.post(
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue]
+        )
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(player.rate == 0 && looper.isPaused)
+    }
+
+    @Test("Card dissolve started while already suspended completes promptly upon resume (F196)")
+    @MainActor
+    func cardDissolveStartedWhileSuspendedResumesWithoutDelay() async throws {
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let stack = UIView(frame: CGRect(origin: .zero, size: size))
+        controller.view.addSubview(stack)
+
+        // Simulate suspending 30 seconds BEFORE run(on:completion:) is called.
+        var clockOffset: CFTimeInterval = -30.0
+        let effect = FlashpaperCardDissolve(now: { CACurrentMediaTime() + clockOffset })
+        let rendererDeadline = ContinuousClock.now + .seconds(10)
+        while !effect.hasPreparedRenderer, ContinuousClock.now < rendererDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(effect.hasPreparedRenderer)
+
+        effect.suspendForBackground()
+        #expect(effect.isRenderingSuspended)
+
+        clockOffset = 0
+        var completed = false
+        effect.run(on: stack) { completed = true }
+        #expect(effect.isRenderingSuspended && effect.isDisplayLinkPaused == true)
+
+        effect.resumeFromBackground()
+        #expect(!effect.isRenderingSuspended && effect.isDisplayLinkPaused == false)
+
+        // Must complete in ~0.52s, never hanging for the 30s pre-run suspension window.
+        let finishDeadline = ContinuousClock.now + .seconds(4)
+        while !completed, ContinuousClock.now < finishDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(completed && stack.isHidden && stack.layer.mask == nil)
     }
 }

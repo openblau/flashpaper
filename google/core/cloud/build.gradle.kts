@@ -14,15 +14,26 @@ android {
     }
 
     buildFeatures { buildConfig = true }
+    val cloudKitTokenRegex = Regex("[a-zA-Z0-9_-]{64}")
+    fun resolveCloudKitToken(env: String): String {
+        val config = layout.projectDirectory.file(System.getProperty("user.home") + "/.config/flashpaper/cloudkit-" + env)
+        val token = providers.environmentVariable("CLOUDKIT_" + env.uppercase())
+            .orElse(providers.fileContents(config).asText).orNull?.trim().orEmpty()
+        require(token.isEmpty() || token.matches(cloudKitTokenRegex)) {
+            "CLOUDKIT_${env.uppercase()} must match [a-zA-Z0-9_-]{64}."
+        }
+        return token
+    }
+    val devCloudKitToken = resolveCloudKitToken("development")
+    val prodCloudKitToken = resolveCloudKitToken("production")
     buildTypes {
-        for (env in listOf("development", "production")) {
-            val config = layout.projectDirectory.file(System.getProperty("user.home") + "/.config/flashpaper/cloudkit-" + env)
-            val token = providers.environmentVariable("CLOUDKIT_" + env.uppercase())
-                .orElse(providers.fileContents(config).asText).orNull?.trim().orEmpty()
-            require(token.isEmpty() || token.matches(Regex("[a-zA-Z0-9_-]{64}")))
-            getByName(if (env == "development") "debug" else "release") {
-                buildConfigField("String", "CLOUDKIT_TOKEN", "\"$token\"")
-            }
+        getByName("debug") {
+            buildConfigField("String", "CLOUDKIT_TOKEN", "\"$devCloudKitToken\"")
+            buildConfigField("String", "CLOUDKIT_PRODUCTION_TOKEN", "\"$prodCloudKitToken\"")
+        }
+        getByName("release") {
+            buildConfigField("String", "CLOUDKIT_TOKEN", "\"$prodCloudKitToken\"")
+            buildConfigField("String", "CLOUDKIT_PRODUCTION_TOKEN", "\"$prodCloudKitToken\"")
         }
     }
 
@@ -38,6 +49,36 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+}
+
+val allowEmptyReleaseCloudKitToken = providers.gradleProperty("FLASHPAPER_ALLOW_EMPTY_CLOUDKIT_TOKEN")
+    .map { it.equals("true", ignoreCase = true) }
+    .orElse(false)
+
+val verifyReleaseCloudKitToken = tasks.register("verifyReleaseCloudKitToken") {
+    val tokenProvider = providers.environmentVariable("CLOUDKIT_PRODUCTION")
+        .orElse(
+            providers.fileContents(
+                layout.projectDirectory.file(System.getProperty("user.home") + "/.config/flashpaper/cloudkit-production"),
+            ).asText,
+        )
+        .map { it.trim() }
+        .orElse("")
+    val allowEmpty = allowEmptyReleaseCloudKitToken
+    doLast {
+        val token = tokenProvider.get()
+        if (!allowEmpty.get() && !token.matches(Regex("[a-zA-Z0-9_-]{64}"))) {
+            throw GradleException(
+                "Release builds require a non-empty 64-character CLOUDKIT_PRODUCTION token " +
+                    "(set CLOUDKIT_PRODUCTION or ~/.config/flashpaper/cloudkit-production; " +
+                    "pass -PFLASHPAPER_ALLOW_EMPTY_CLOUDKIT_TOKEN=true only for unsigned CI verification).",
+            )
+        }
+    }
+}
+
+tasks.matching { it.name == "generateReleaseBuildConfig" }.configureEach {
+    dependsOn(verifyReleaseCloudKitToken)
 }
 
 dependencies {

@@ -121,7 +121,10 @@ class CameraSessionAndMediaTest {
         assertFalse(state.value.isBound)
         assertFalse(state.value.isRecording)
         assertNull(state.value.recordingStartedAtMs)
-        assertFalse(scope.isActive)
+        assertFalse(controller.isControllerScopeActive)
+        assertTrue(controller.isCaptureExecutorShutdown)
+        // Controller owns its own scope and never cancels an externally passed scope.
+        assertTrue(scope.isActive)
     }
 
     @Test

@@ -142,7 +142,7 @@ class SpotifyClientAccountConnector(
     }
 
     override suspend fun disconnect(): Result<Unit> = try {
-        spotifyClient.disconnect()
+        spotifyClient.disconnectAndFlush()
         Result.success(Unit)
     } catch (e: CancellationException) {
         throw e

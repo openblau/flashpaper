@@ -205,7 +205,9 @@ fun CameraScreen(
 
     // The sheet keeps the preview mounted, but the camera is no longer interactive.
     LifecycleResumeEffect(viewModel, menuVisible) {
-        if (!menuVisible) {
+        if (menuVisible) {
+            viewModel.clearPendingSensorEnable()
+        } else {
             viewModel.onCameraForegroundChanged(true)
             viewModel.onPermissionResultChanged()
         }
@@ -295,6 +297,9 @@ fun CameraScreen(
                             state = uiState.editState.text,
                             isEditingText = uiState.editState.activeTool == CameraEditorTool.TEXT,
                             onTextChanged = { text, _ -> viewModel.updateCaptionText(text) },
+                            onTextEdited = { text, _, editRevision ->
+                                viewModel.updateCaptionText(text, editRevision = editRevision)
+                            },
                             onTransformChanged = viewModel::transformCaptionText,
                             captionResetRevision = uiState.editState.captionResetRevision,
                             onBackgroundTap = if (uiState.editState.activeTool == CameraEditorTool.TEXT) {
@@ -316,6 +321,10 @@ fun CameraScreen(
                         onFlipCamera = flipCamera,
                         haptics = haptics,
                         musicLabel = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
+                        isRecording = isCameraRecording || uiState.isRecordingVideo,
+                        showSensorsSheet = uiState.showSensorsSheet,
+                        onOpenSensors = viewModel::openSensorsSheet,
+                        onDismissSensors = viewModel::dismissSensorsSheet,
                     )
                 }
 

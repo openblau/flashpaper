@@ -300,7 +300,7 @@ fun MusicSyncCard(
     val isSpotify = provider == MusicProviderType.SPOTIFY
     val track = playback.track
     val syncEnabled = playback.syncEnabled
-    val canToggleSync = if (isSpotify) track != null else true
+    val canToggleSync = if (isSpotify) playback.spotifyConnected && track != null else true
 
     val reduceMotion = rememberReduceMotionEnabled(context)
     val animSpec = remember(reduceMotion) {

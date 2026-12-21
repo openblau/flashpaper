@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper.feature.menu
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -48,8 +49,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import com.joeblau.flashpaper.core.design.FlashpaperModalBottomSheet
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -62,9 +63,12 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,6 +91,7 @@ import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.haptics.confirm
 import com.joeblau.flashpaper.core.model.AppPreferencesRepository
 import com.joeblau.flashpaper.core.model.AuthRepository
+import com.joeblau.flashpaper.core.model.AvatarUrlSecurity
 import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.FlashUser
@@ -103,6 +108,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -112,8 +118,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Manual cloud message flush window mirroring Apple's `MessageFlushWindow`
@@ -221,12 +230,14 @@ data class MenuUiState(
     val musicPreference: MusicProviderType = MusicProviderType.AUTOMATIC,
     val resolvedMusicProvider: MusicProviderType = MusicProviderType.YOUTUBE_MUSIC,
     val autoFlushPolicy: AutoFlushPolicy = AutoFlushPolicy.OFF,
+    val isUpdatingAutoFlushPolicy: Boolean = false,
     val isFlushingMessages: Boolean = false,
     val isPreparingInvite: Boolean = false,
     val showInviteGroupPicker: Boolean = false,
     val showFlushSheet: Boolean = false,
     val showAutoFlushSheet: Boolean = false,
     val showSignOutConfirm: Boolean = false,
+    val isSigningOut: Boolean = false,
     val showDeleteAccountConfirm: Boolean = false,
     val deleteAccountInput: String = "",
     val isDeletingAccount: Boolean = false,
@@ -236,7 +247,7 @@ data class MenuUiState(
     val toastMessage: String? = null,
 ) {
     val canConfirmDeleteAccount: Boolean
-        get() = DeleteAccountValidator.isConfirmed(deleteAccountInput) && !isDeletingAccount
+        get() = DeleteAccountValidator.isConfirmed(deleteAccountInput) && !isDeletingAccount && !isSigningOut
     val displayName: String
         get() = user?.displayName?.trim()?.takeIf { it.isNotEmpty() } ?: "Flashpaper User"
 
@@ -273,6 +284,7 @@ class MenuController(
     private val onManualFlush: (suspend (MessageFlushWindow) -> Result<Int>)? = null,
     private val playStoreInviteUrl: String? = null,
     private val onDeleteAccount: (suspend () -> Result<Unit>)? = null,
+    private val externalDeletingAccountFlow: StateFlow<Boolean>? = null,
     scope: CoroutineScope? = null,
 ) {
     private val _uiState = MutableStateFlow(
@@ -284,11 +296,25 @@ class MenuController(
             musicPreference = appPreferences.musicProvider.value,
             resolvedMusicProvider = resolveInitialMusicProvider(),
             autoFlushPolicy = initialAutoFlushPolicy,
+            isSigningOut = authRepository.isSigningOut.value,
+            isDeletingAccount = externalDeletingAccountFlow?.value ?: false,
         ),
     )
     val uiState: StateFlow<MenuUiState> = _uiState.asStateFlow()
 
     init {
+        scope?.launch {
+            authRepository.isSigningOut.collectLatest { signingOut ->
+                _uiState.update { it.copy(isSigningOut = signingOut) }
+            }
+        }
+        if (externalDeletingAccountFlow != null && scope != null) {
+            scope.launch {
+                externalDeletingAccountFlow.collectLatest { deleting ->
+                    _uiState.update { it.copy(isDeletingAccount = deleting) }
+                }
+            }
+        }
         scope?.launch {
             userRepository.currentUser.collectLatest { user ->
                 _uiState.update { it.copy(user = user) }
@@ -352,6 +378,8 @@ class MenuController(
                 musicPreference = pref,
                 resolvedMusicProvider = resolved,
                 autoFlushPolicy = autoFlushPolicyFlow?.value ?: it.autoFlushPolicy,
+                isSigningOut = authRepository.isSigningOut.value,
+                isDeletingAccount = externalDeletingAccountFlow?.value ?: it.isDeletingAccount,
             )
         }
     }
@@ -393,15 +421,11 @@ class MenuController(
 
         try {
             var allGroups = groupRepository.groups.value
-            val owned = if (allGroups.isEmpty()) {
-                val fetched = groupRepository.fetchAllGroups()
-                allGroups = fetched.getOrDefault(groupRepository.groups.value)
-                val computedOwned = GroupInvitationFormatter.ownedGroups(allGroups)
-                _uiState.update { it.copy(groups = allGroups, ownedGroups = computedOwned) }
-                computedOwned
-            } else {
-                _uiState.value.ownedGroups
+            if (allGroups.isEmpty()) {
+                allGroups = groupRepository.fetchAllGroups().getOrThrow()
             }
+            val owned = GroupInvitationFormatter.ownedGroups(allGroups)
+            _uiState.update { it.copy(groups = allGroups, ownedGroups = owned) }
             when {
                 owned.size > 1 -> {
                     _uiState.update {
@@ -520,7 +544,13 @@ class MenuController(
         }
     }
 
+    private val autoFlushMutex = Mutex()
+    private val autoFlushJobLock = Any()
+    private var activeAutoFlushSelectionJob: Job? = null
+    private val autoFlushSelectionSeq = AtomicLong(0L)
+
     fun openAutoFlushSheet() {
+        if (_uiState.value.isUpdatingAutoFlushPolicy) return
         haptics?.play(HapticCue.TAP)
         _uiState.update { it.copy(showAutoFlushSheet = true) }
     }
@@ -531,56 +561,101 @@ class MenuController(
     }
 
     suspend fun selectAutoFlushPolicy(policy: AutoFlushPolicy) {
-        haptics?.play(HapticCue.SELECTION)
-        val previousPolicy = _uiState.value.autoFlushPolicy
-        _uiState.update {
-            it.copy(
-                autoFlushPolicy = policy,
-                showAutoFlushSheet = false,
-            )
+        val token = autoFlushSelectionSeq.incrementAndGet()
+        val currentJob = currentCoroutineContext()[Job]
+        synchronized(autoFlushJobLock) {
+            activeAutoFlushSelectionJob?.takeIf { it !== currentJob }?.cancel()
+            activeAutoFlushSelectionJob = currentJob
         }
-        // The automatic flush reads the persisted policy, so it must not run until the new
-        // policy is stored; otherwise it would delete with the window the user just replaced.
         try {
-            onAutoFlushPolicyChanged?.invoke(policy)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Throwable) {
-            haptics?.play(HapticCue.ERROR)
-            _uiState.update {
-                it.copy(
-                    autoFlushPolicy = autoFlushPolicyFlow?.value ?: previousPolicy,
-                    alertTitle = "Auto-Flush Not Saved",
-                    alertMessage = error.localizedMessage ?: "Couldn't save the auto-flush setting.",
-                )
+            autoFlushMutex.withLock {
+                if (autoFlushSelectionSeq.get() != token) return@withLock
+                haptics?.play(HapticCue.SELECTION)
+                val previousPolicy = autoFlushPolicyFlow?.value ?: _uiState.value.autoFlushPolicy
+                _uiState.update {
+                    it.copy(
+                        autoFlushPolicy = policy,
+                        showAutoFlushSheet = false,
+                        isUpdatingAutoFlushPolicy = true,
+                    )
+                }
+                // The automatic flush reads the persisted policy, so it must not run until the new
+                // policy is stored; otherwise it would delete with the window the user just replaced.
+                try {
+                    onAutoFlushPolicyChanged?.invoke(policy)
+                } catch (cancelled: CancellationException) {
+                    if (autoFlushSelectionSeq.get() == token) {
+                        _uiState.update {
+                            it.copy(
+                                autoFlushPolicy = autoFlushPolicyFlow?.value ?: previousPolicy,
+                                isUpdatingAutoFlushPolicy = false,
+                            )
+                        }
+                    }
+                    throw cancelled
+                } catch (error: Throwable) {
+                    haptics?.play(HapticCue.ERROR)
+                    if (autoFlushSelectionSeq.get() == token) {
+                        _uiState.update {
+                            it.copy(
+                                autoFlushPolicy = autoFlushPolicyFlow?.value ?: previousPolicy,
+                                isUpdatingAutoFlushPolicy = false,
+                                alertTitle = "Auto-Flush Not Saved",
+                                alertMessage = error.localizedMessage ?: "Couldn't save the auto-flush setting.",
+                            )
+                        }
+                    }
+                    return@withLock
+                }
+                if (policy != AutoFlushPolicy.OFF && autoFlushSelectionSeq.get() == token) {
+                    try {
+                        messageRepository.flushUndownloadedMessages(manual = false)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        // Best-effort post-policy auto-flush; the persisted policy stands.
+                    }
+                }
             }
-            return
-        }
-        if (policy != AutoFlushPolicy.OFF) {
-            runCatching {
-                messageRepository.flushUndownloadedMessages(manual = false)
+        } finally {
+            synchronized(autoFlushJobLock) {
+                if (activeAutoFlushSelectionJob === currentJob) {
+                    activeAutoFlushSelectionJob = null
+                }
+            }
+            if (autoFlushSelectionSeq.get() == token) {
+                _uiState.update { it.copy(isUpdatingAutoFlushPolicy = false) }
             }
         }
     }
 
     fun requestSignOut() {
+        if (_uiState.value.isSigningOut || _uiState.value.isDeletingAccount) return
         haptics?.play(HapticCue.WARNING)
         _uiState.update { it.copy(showSignOutConfirm = true) }
     }
 
     fun dismissSignOut() {
+        if (_uiState.value.isSigningOut) return
         haptics?.play(HapticCue.CANCEL)
         _uiState.update { it.copy(showSignOutConfirm = false) }
     }
 
     suspend fun confirmSignOut() {
+        if (_uiState.value.isSigningOut || _uiState.value.isDeletingAccount) return
         haptics?.play(HapticCue.TAP)
-        _uiState.update { it.copy(showSignOutConfirm = false) }
-        authRepository.signOut()
+        _uiState.update { it.copy(showSignOutConfirm = false, isSigningOut = true) }
+        try {
+            withContext(NonCancellable) {
+                authRepository.signOut()
+            }
+        } finally {
+            _uiState.update { it.copy(isSigningOut = authRepository.isSigningOut.value) }
+        }
     }
 
     fun requestDeleteAccount() {
-        if (_uiState.value.isDeletingAccount) return
+        if (_uiState.value.isDeletingAccount || _uiState.value.isSigningOut) return
         haptics?.play(HapticCue.WARNING)
         _uiState.update {
             it.copy(
@@ -613,16 +688,16 @@ class MenuController(
     }
 
     /**
-     * The confirmed account deletion runs detached from the caller (#95, C0314): cancelling the
-     * menu or the calling coroutine never abandons a half-finished deletion. The caller's wait is
-     * still cancellable so the dialog can reset its progress (#107, C0570); a retry while the
-     * original deletion is in flight joins that same operation instead of starting a second one.
+     * When [externalDeletingAccountFlow] is supplied, the application container owns the
+     * single-flight deletion coroutine across recompositions, dismissals, and configuration changes.
+     * Otherwise (e.g., standalone tests), the confirmed deletion runs detached from the caller
+     * (#95, C0314) while keeping the caller's wait cancellable (#107, C0570).
      */
     private var deleteAccountOperation: Deferred<Result<Unit>>? = null
 
     suspend fun confirmDeleteAccount(): Result<Unit> {
         val snapshot = _uiState.value
-        if (snapshot.isDeletingAccount) {
+        if (snapshot.isDeletingAccount || snapshot.isSigningOut) {
             return Result.failure(IllegalStateException("Account deletion is already in progress."))
         }
         if (!DeleteAccountValidator.isConfirmed(snapshot.deleteAccountInput)) {
@@ -635,17 +710,21 @@ class MenuController(
         _uiState.update { it.copy(isDeletingAccount = true, deleteAccountError = null) }
 
         return try {
-            val operation = deleteAccountOperation?.takeIf { it.isActive }
-                ?: CoroutineScope(currentCoroutineContext() + NonCancellable).async {
-                    (onDeleteAccount ?: authRepository::deleteAccount).invoke()
-                }.also { deleteAccountOperation = it }
-            val result = operation.await()
+            val result = if (externalDeletingAccountFlow != null && onDeleteAccount != null) {
+                onDeleteAccount.invoke()
+            } else {
+                val operation = deleteAccountOperation?.takeIf { it.isActive }
+                    ?: CoroutineScope(currentCoroutineContext() + NonCancellable).async {
+                        (onDeleteAccount ?: authRepository::deleteAccount).invoke()
+                    }.also { deleteAccountOperation = it }
+                operation.await()
+            }
             result.fold(
                 onSuccess = {
                     haptics?.confirm(true)
                     _uiState.update {
                         it.copy(
-                            isDeletingAccount = false,
+                            isDeletingAccount = externalDeletingAccountFlow?.value ?: false,
                             showDeleteAccountConfirm = false,
                             deleteAccountInput = "",
                             deleteAccountError = null,
@@ -657,7 +736,7 @@ class MenuController(
                     haptics?.play(HapticCue.ERROR)
                     _uiState.update {
                         it.copy(
-                            isDeletingAccount = false,
+                            isDeletingAccount = externalDeletingAccountFlow?.value ?: false,
                             deleteAccountError = error.message?.takeIf { msg -> msg.isNotBlank() }
                                 ?: "Couldn’t delete your account right now. Please try again.",
                         )
@@ -666,13 +745,13 @@ class MenuController(
                 },
             )
         } catch (e: CancellationException) {
-            _uiState.update { it.copy(isDeletingAccount = false) }
+            _uiState.update { it.copy(isDeletingAccount = externalDeletingAccountFlow?.value ?: false) }
             throw e
         } catch (t: Throwable) {
             haptics?.play(HapticCue.ERROR)
             _uiState.update {
                 it.copy(
-                    isDeletingAccount = false,
+                    isDeletingAccount = externalDeletingAccountFlow?.value ?: false,
                     deleteAccountError = t.message?.takeIf { msg -> msg.isNotBlank() }
                         ?: "Couldn’t delete your account right now. Please try again.",
                 )
@@ -950,6 +1029,9 @@ fun MenuScreen(
         onConsumeToast()
     }
 
+    val isAccountActionLocked = uiState.isSigningOut || uiState.isDeletingAccount
+    BackHandler(enabled = isAccountActionLocked) {}
+
     Scaffold(
         modifier = modifier,
         containerColor = FlashpaperColors.BackgroundDark,
@@ -958,7 +1040,10 @@ fun MenuScreen(
             TopAppBar(
                 title = { Text("Menu", fontWeight = FontWeight.SemiBold) },
                 navigationIcon = {
-                    IconButton(onClick = onClose) {
+                    IconButton(
+                        onClick = onClose,
+                        enabled = !isAccountActionLocked,
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Close",
@@ -968,7 +1053,7 @@ fun MenuScreen(
                 actions = {
                     TextButton(
                         onClick = onInviteClick,
-                        enabled = !uiState.isPreparingInvite,
+                        enabled = !uiState.isPreparingInvite && !isAccountActionLocked,
                     ) {
                         Text(
                             text = if (uiState.isPreparingInvite) "Preparing…" else "Invite",
@@ -1119,7 +1204,8 @@ fun MenuScreen(
                     title = "Auto-Flush Server Messages",
                     subtitle = uiState.autoFlushPolicy.subtitle,
                     icon = Icons.Rounded.History,
-                    showDisclosure = true,
+                    isLoading = uiState.isUpdatingAutoFlushPolicy,
+                    showDisclosure = !uiState.isUpdatingAutoFlushPolicy,
                     onClick = onOpenAutoFlushSheet,
                 )
             }
@@ -1161,11 +1247,14 @@ fun MenuScreen(
                 MenuDivider()
                 MenuActionRow(
                     title = "Sign Out",
-                    subtitle = uiState.user?.email ?: "Sign out of this device",
+                    subtitle = if (uiState.isSigningOut) "Signing out…" else (uiState.user?.email ?: "Sign out of this device"),
                     icon = Icons.AutoMirrored.Rounded.Logout,
                     iconTint = FlashpaperColors.RecordCrimson,
                     titleColor = FlashpaperColors.RecordCrimson,
-                    onClick = onRequestSignOut,
+                    isLoading = uiState.isSigningOut,
+                    onClick = {
+                        if (!isAccountActionLocked) onRequestSignOut()
+                    },
                 )
             }
 
@@ -1175,224 +1264,111 @@ fun MenuScreen(
 
     // Group Invite Picker Sheet (when user owns > 1 group)
     if (uiState.showInviteGroupPicker) {
-        val inviteSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = onDismissInviteGroupPicker,
-            sheetState = inviteSheetState,
-            containerColor = FlashpaperColors.SurfaceDark,
-            contentColor = Color.White,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 16.dp),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = "Invite to a group",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                    )
-                    Text(
-                        text = "Each link works once on iPhone or Android.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                uiState.ownedGroups.forEach { group ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                sheetScope.launch { inviteSheetState.hide() }
-                                    .invokeOnCompletion { onSelectInviteGroup(group) }
-                            }
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = GroupInvitationFormatter.displayName(group),
-                            color = FlashpaperColors.SelectionBlue,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 20.dp),
-                        color = Color.White.copy(alpha = 0.06f),
-                    )
-                }
-                TextButton(
-                    onClick = {
-                        sheetScope.launch { inviteSheetState.hide() }
-                            .invokeOnCompletion { onDismissInviteGroupPicker() }
-                    },
+        MenuActionBottomSheet(
+            title = "Invite to a group",
+            subtitle = "Each link works once on iPhone or Android.",
+            subtitleSpacing = 4.dp,
+            onDismiss = onDismissInviteGroupPicker,
+        ) { isLocked, commitRow ->
+            uiState.ownedGroups.forEach { group ->
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                        .clickable(enabled = !isLocked) {
+                            commitRow { onSelectInviteGroup(group) }
+                        }
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Cancel", color = Color.White, fontSize = 16.sp)
+                    Text(
+                        text = GroupInvitationFormatter.displayName(group),
+                        color = FlashpaperColors.SelectionBlue,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 20.dp),
+                    color = Color.White.copy(alpha = 0.06f),
+                )
             }
         }
     }
 
     // Flush Pending Cloud Messages Sheet
     if (uiState.showFlushSheet) {
-        val flushSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = onDismissFlushSheet,
-            sheetState = flushSheetState,
-            containerColor = FlashpaperColors.SurfaceDark,
-            contentColor = Color.White,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 16.dp),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = "Flush Pending Cloud Messages",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                    )
-                    Text(
-                        text = "Clear unopened photos and older messages from cloud storage. New videos stay available until everyone downloads them. Local copies are safe.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                MessageFlushWindow.entries.forEach { window ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                sheetScope.launch { flushSheetState.hide() }
-                                    .invokeOnCompletion { onSelectFlushWindow(window) }
-                            }
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = window.title,
-                            color = if (window.isDestructive) {
-                                FlashpaperColors.RecordCrimson
-                            } else {
-                                FlashpaperColors.SelectionBlue
-                            },
-                            fontSize = 16.sp,
-                            fontWeight = if (window.isDestructive) FontWeight.SemiBold else FontWeight.Medium,
-                        )
-                    }
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 20.dp),
-                        color = Color.White.copy(alpha = 0.06f),
-                    )
-                }
-                TextButton(
-                    onClick = {
-                        sheetScope.launch { flushSheetState.hide() }
-                            .invokeOnCompletion { onDismissFlushSheet() }
-                    },
+        MenuActionBottomSheet(
+            title = "Flush Pending Cloud Messages",
+            subtitle = "Clear unopened photos and older messages from cloud storage. New videos stay available until everyone downloads them. Local copies are safe.",
+            onDismiss = onDismissFlushSheet,
+        ) { isLocked, commitRow ->
+            MessageFlushWindow.entries.forEach { window ->
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                        .clickable(enabled = !isLocked) {
+                            commitRow { onSelectFlushWindow(window) }
+                        }
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Cancel", color = Color.White, fontSize = 16.sp)
+                    Text(
+                        text = window.title,
+                        color = if (window.isDestructive) {
+                            FlashpaperColors.RecordCrimson
+                        } else {
+                            FlashpaperColors.SelectionBlue
+                        },
+                        fontSize = 16.sp,
+                        fontWeight = if (window.isDestructive) FontWeight.SemiBold else FontWeight.Medium,
+                    )
                 }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 20.dp),
+                    color = Color.White.copy(alpha = 0.06f),
+                )
             }
         }
     }
 
     // Auto-Flush Policy Sheet
     if (uiState.showAutoFlushSheet) {
-        val autoFlushSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = onDismissAutoFlushSheet,
-            sheetState = autoFlushSheetState,
-            containerColor = FlashpaperColors.SurfaceDark,
-            contentColor = Color.White,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 16.dp),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = "Auto-Flush Server Messages",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                    )
-                    Text(
-                        text = "Automatically clear unopened photos and older messages from cloud storage. New videos stay available until everyone downloads them.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                AutoFlushPolicy.entries.forEach { policy ->
-                    val isSelected = policy == uiState.autoFlushPolicy
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                sheetScope.launch { autoFlushSheetState.hide() }
-                                    .invokeOnCompletion { onSelectAutoFlushPolicy(policy) }
-                            }
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = policy.title,
-                            color = Color.White,
-                            fontSize = 16.sp,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (isSelected) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = "Selected",
-                                tint = FlashpaperColors.SelectionBlue,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 20.dp),
-                        color = Color.White.copy(alpha = 0.06f),
-                    )
-                }
-                TextButton(
-                    onClick = {
-                        sheetScope.launch { autoFlushSheetState.hide() }
-                            .invokeOnCompletion { onDismissAutoFlushSheet() }
-                    },
+        MenuActionBottomSheet(
+            title = "Auto-Flush Server Messages",
+            subtitle = "Automatically clear unopened photos and older messages from cloud storage. New videos stay available until everyone downloads them.",
+            onDismiss = onDismissAutoFlushSheet,
+        ) { isLocked, commitRow ->
+            AutoFlushPolicy.entries.forEach { policy ->
+                val isSelected = policy == uiState.autoFlushPolicy
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                        .clickable(enabled = !isLocked) {
+                            commitRow { onSelectAutoFlushPolicy(policy) }
+                        }
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Cancel", color = Color.White, fontSize = 16.sp)
+                    Text(
+                        text = policy.title,
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "Selected",
+                            tint = FlashpaperColors.SelectionBlue,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 20.dp),
+                    color = Color.White.copy(alpha = 0.06f),
+                )
             }
         }
     }
@@ -1409,14 +1385,20 @@ fun MenuScreen(
                 Text("Sign out of Flashpaper on this device? You can sign back in anytime.")
             },
             dismissButton = {
-                TextButton(onClick = onDismissSignOut) {
+                TextButton(
+                    onClick = onDismissSignOut,
+                    enabled = !uiState.isSigningOut,
+                ) {
                     Text("Cancel", color = Color.White)
                 }
             },
             confirmButton = {
-                TextButton(onClick = onConfirmSignOut) {
+                TextButton(
+                    onClick = onConfirmSignOut,
+                    enabled = !uiState.isSigningOut,
+                ) {
                     Text(
-                        text = "Sign Out",
+                        text = if (uiState.isSigningOut) "Signing Out…" else "Sign Out",
                         color = FlashpaperColors.RecordCrimson,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -1561,17 +1543,18 @@ internal fun ProfileHeaderRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val context = LocalContext.current
+        val sanitizedRemoteAvatar = AvatarUrlSecurity.sanitizeRemoteAvatarUrl(user?.avatarUrl)
         val avatarModel: Any? by produceState<Any?>(
-            initialValue = user?.avatarUrl?.takeIf { it.isNotBlank() },
+            initialValue = sanitizedRemoteAvatar,
             user?.localAvatarPath,
-            user?.avatarUrl,
+            sanitizedRemoteAvatar,
             user?.updatedAtEpochMs,
         ) {
             value = withContext(Dispatchers.IO) {
                 val localFile = user?.localAvatarPath?.takeIf { it.isNotBlank() }?.let(::File)
                 when {
                     localFile != null && localFile.exists() -> localFile
-                    !user?.avatarUrl.isNullOrBlank() -> user?.avatarUrl
+                    sanitizedRemoteAvatar != null -> sanitizedRemoteAvatar
                     else -> null
                 }
             }
@@ -1645,5 +1628,125 @@ internal fun ProfileHeaderRow(
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
             modifier = Modifier.size(20.dp),
         )
+    }
+}
+
+/**
+ * Typed single-commit state machine for modal action sheets in [MenuScreen] (F067).
+ * Ensures at most one row or Cancel action commits per presentation and invokes its callback
+ * only when `hide()` completes without cancellation while the sheet is hidden.
+ */
+internal class SingleCommitSheetController {
+    enum class State { IDLE, HIDING, COMMITTED, DISMISSED }
+
+    var state: State by mutableStateOf(State.IDLE)
+        private set
+
+    val isLocked: Boolean
+        get() = state != State.IDLE
+
+    private var activeHideJob: Job? = null
+
+    fun commit(
+        scope: CoroutineScope,
+        hide: suspend () -> Unit,
+        isHidden: () -> Boolean = { true },
+        onCommitted: () -> Unit,
+    ): Boolean {
+        if (state != State.IDLE) return false
+        state = State.HIDING
+        val job = scope.launch {
+            try {
+                hide()
+                if (state == State.HIDING && isHidden()) {
+                    state = State.COMMITTED
+                    onCommitted()
+                } else if (state == State.HIDING) {
+                    state = State.IDLE
+                }
+            } catch (cancelled: CancellationException) {
+                if (state == State.HIDING) {
+                    state = State.IDLE
+                }
+                throw cancelled
+            }
+        }
+        activeHideJob = job
+        return true
+    }
+
+    fun dismissFromOutside(onDismiss: () -> Unit) {
+        if (state == State.COMMITTED || state == State.DISMISSED) return
+        val pendingJob = activeHideJob
+        activeHideJob = null
+        state = State.DISMISSED
+        pendingJob?.cancel()
+        onDismiss()
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MenuActionBottomSheet(
+    title: String,
+    subtitle: String,
+    subtitleSpacing: androidx.compose.ui.unit.Dp = 6.dp,
+    onDismiss: () -> Unit,
+    rows: @Composable (isLocked: Boolean, commitRow: (onCommitted: () -> Unit) -> Unit) -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val localSheetScope = rememberCoroutineScope()
+    val controller = remember { SingleCommitSheetController() }
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+
+    val commitAction: (() -> Unit) -> Unit = { action ->
+        controller.commit(
+            scope = localSheetScope,
+            hide = { sheetState.hide() },
+            isHidden = { !sheetState.isVisible },
+            onCommitted = action,
+        )
+    }
+
+    FlashpaperModalBottomSheet(
+        onDismissRequest = { controller.dismissFromOutside(latestOnDismiss) },
+        sheetState = sheetState,
+        containerColor = FlashpaperColors.SurfaceDark,
+        contentColor = Color.White,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(subtitleSpacing),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+            rows(controller.isLocked, commitAction)
+            TextButton(
+                enabled = !controller.isLocked,
+                onClick = { commitAction(latestOnDismiss) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Text("Cancel", color = Color.White, fontSize = 16.sp)
+            }
+        }
     }
 }

@@ -137,13 +137,25 @@ class PeerPushRouteLifecycleTest {
         second.refresh()
         val register = online.indexOfFirst { it.action == "register" && it.fields["route"] == nextChannel.incoming }
         val ack = online.indexOfFirst { it.action == "silent" && it.fields["route"] == nextChannel.destination }
-        val revoke = online.indexOfFirst { it.action == "revoke" && it.fields["route"] == oldChannel.incoming }
-        assertTrue("register=$register ack=$ack revoke=$revoke", register in 0 until ack && ack < revoke)
+        // F020: nextChannel is registered BEFORE FPK2 is sent, and oldChannel revocation is deferred
+        // until the peer proves it received FPK2 by transmitting on nextChannel (or the retry window expires).
+        assertTrue("register=$register ack=$ack", register in 0 until ack)
         assertFalse(online.any { it.action == "notify" })
+        assertFalse(online.any { it.action == "revoke" && it.fields["route"] == oldChannel.incoming })
         val receiver = PeerChannel(newPeer, local.publicKey)
         val ackBytes = receiver.decrypt(online[ack].fields.getValue("box"))
         assertEquals(id, PeerKeyRotate.decodeAck(ackBytes, oldPeer.publicKey, System.currentTimeMillis() / 1000))
         assertFalse(prefs.contains(slot))
+        val deferredSlot = "rotate.old." + local.publicKey.web64() + "." + oldPeer.publicKey.web64()
+        assertNotNull(prefs.getString(deferredSlot, null))
+
+        // Once the peer sends any authenticated packet on nextChannel, oldChannel is revoked.
+        val probe = receiver.seal(PeerNotice(v = 1, id = UUID.randomUUID().toString(), sentAt = System.currentTimeMillis() / 1000, kind = "tap"))
+        val confirm = second.receive(mapOf("route" to receiver.destination, "box" to probe))
+        assertTrue(confirm.handled)
+        confirm.followUps.forEach { it() }
+        assertTrue(online.any { it.action == "revoke" && it.fields["route"] == oldChannel.incoming })
+        assertFalse(prefs.contains(deferredSlot))
     }
 
     @Test

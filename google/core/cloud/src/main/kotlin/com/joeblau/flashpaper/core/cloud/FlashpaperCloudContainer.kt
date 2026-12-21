@@ -101,7 +101,9 @@ class FlashpaperCloudContainer(
         currentUidProvider = { authRepository.currentUidOrNull() },
         isDemoSessionProvider = { authRepository.isDemoSession() },
         context = appContext,
-        onBeforeKeysReset = { peerPushRef?.revokeAllForKeyReset() },
+        onAfterKeysReset = { uid, oldIdentities ->
+            peerPushRef?.revokeAllForKeyReset(targetUser = uid, retiredIdentities = oldIdentities)
+        },
         hasLegacyPeerRoutes = { peerPushRef?.hasLegacyPeers() == true },
         onGraceRotationCompleted = { peerPushRef?.refresh() },
         onLegacyGraceExpired = { peerPushRef?.revokeLegacyRoutes() },
@@ -125,6 +127,9 @@ class FlashpaperCloudContainer(
                 com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
             } else null
         },
+        bridgePeerMediaToCloud = { uid, groupId, mediaFile, type, senderName ->
+            messageRepositoryRef?.bridgePeerMediaToCloud(uid, groupId, mediaFile, type, senderName)
+        },
     ).also {
         peerPushRef = it
     }
@@ -142,8 +147,11 @@ class FlashpaperCloudContainer(
         context = appContext,
         peerPush = peerPush,
         onGroupDeleted = { uid, groupId ->
-            peerPush.deleted(uid, groupId)
+            peerPush.deletedAndNotify(uid, groupId)
             scope.launch { messageRepositoryRef?.collectDeliveredFiles(uid, deletedGroupId = groupId) }
+        },
+        onAuthoritativeOwnedGroups = { uid, presentOwnedIds ->
+            peerPush.reconcileOwnedGroups(uid, presentOwnedIds)
         },
         onGroupJoinedSync = {
             messageRepositoryRef?.syncInbox(silent = true, triggeredByPush = false)
@@ -192,9 +200,15 @@ class FlashpaperCloudContainer(
     )
 
     private val peerPushProcessor = PeerPushProcessor(
-        awaitSessionRestored = { authRepository.awaitSessionRestored() },
+        awaitSessionRestored = {
+            val state = authRepository.awaitSessionRestored()
+            (state as? AuthState.SignedIn)?.user?.uid?.let { uid ->
+                groupRepository.ensureCachedGroupsLoaded(uid)
+            }
+        },
         receive = { payload -> peerPush.receive(payload) },
         followUps = PeerPushFollowUpRunner(scope),
+        drainOutbox = { peerPush.drainPendingFollowUps() },
     )
 
     private val pushDelegate = object : CloudPushSyncDelegate {
@@ -207,6 +221,9 @@ class FlashpaperCloudContainer(
 
         override suspend fun awaitPeerPushFollowUps(timeoutMs: Long): Boolean =
             peerPushProcessor.awaitFollowUps(timeoutMs)
+
+        override suspend fun drainPendingPeerFollowUps(): Boolean =
+            peerPushProcessor.drainPendingFollowUps()
 
         override suspend fun onPeerMediaBackgroundSyncRequested(
             peerId: String?,
@@ -260,7 +277,20 @@ class FlashpaperCloudContainer(
 
     init {
         authRepository.accountDeletionHandler = { deleteAccount() }
-        authRepository.accountIdentityChangeHandler = { retirePushRoutesForIdentityChange() }
+        authRepository.identityTransitionRunner = { block ->
+            pushIdentityMutex.withLock {
+                val outgoing = authRepository.currentUidOrNull()
+                if (outgoing != null) peerPush.beginIdentityRetirement(outgoing)
+                try {
+                    block()
+                } finally {
+                    if (outgoing != null) peerPush.endIdentityRetirement(outgoing)
+                }
+            }
+        }
+        authRepository.accountIdentityChangeHandler = { outgoingUid ->
+            retirePushRoutesForIdentityChangeLocked(outgoingUid)
+        }
         CloudPushBridge.register(pushDelegate)
 
         scope.launch(Dispatchers.IO) {
@@ -358,13 +388,23 @@ class FlashpaperCloudContainer(
         }
     }
 
-    private suspend fun retirePushRoutesForIdentityChange() = pushIdentityMutex.withLock {
-        val uid = authRepository.currentUidOrNull() ?: return@withLock
-        runCatching { peerPush.revokeAllForIdentityChange() }
+    private suspend fun retirePushRoutesForIdentityChangeLocked(outgoingUid: String) {
+        pkiRepository.onIdentityChanged()
+        val uid = outgoingUid.takeIf { it.isNotBlank() } ?: authRepository.currentUidOrNull() ?: return
+        val peerRevoked = runCatching { peerPush.revokeAllForIdentityChange(uid) }.getOrDefault(false)
         val token = CloudPushBridge.latestFcmToken
             ?: CloudPushBridge.fetchCurrentTokenIfConfigured(appContext)
+        var deviceUnregistered = true
         if (!token.isNullOrBlank()) {
-            runCatching { deleteFcmDeviceToken(uid, fcmDeviceDocumentId(token)) }
+            deviceUnregistered = runCatching {
+                deleteFcmDeviceToken(uid, fcmDeviceDocumentId(token))
+                true
+            }.getOrDefault(false)
+        }
+        if (!peerRevoked || !deviceUnregistered) {
+            if (!authRepository.isDemoSession()) {
+                CloudPushBridge.deleteTokenIfConfigured(appContext)
+            }
         }
     }
 
@@ -378,8 +418,23 @@ class FlashpaperCloudContainer(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         authRepository.deleteAccountInternal(
             beforeAuthDelete = { uid, useFirebase ->
-                // 1. Resolve and reconcile the complete authoritative group inventory.
+                // 1. Resolve and reconcile the complete authoritative group inventory FIRST.
                 val groups = groupRepository.loadGroupsForAccountDeletion(uid)
+
+                // 2. Flush eligible undownloaded messages across every owned/joined group (including
+                //    incoming legacy movie-* records addressed to this account) BEFORE deleting or
+                //    leaving groups, while Firestore canReadGroup(groupId) is still granted and
+                //    before Step 4 removes Drive delivery blobs.
+                val flush = messageRepository.flushUndownloadedMessages(
+                    window = MessageFlushWindow.ALL,
+                    groupsOverride = groups,
+                    includeIncomingLegacyMovies = true,
+                ).getOrThrow()
+                if (flush.failedCount != 0) {
+                    throw IOException("Some cloud messages could not be deleted. Account deletion was stopped.")
+                }
+
+                // 3. Delete owned groups and leave joined groups, then verify zero remain.
                 for (group in groups) {
                     val result = if (group.isOwned || group.ownerUid == uid) {
                         groupRepository.deleteGroup(group.id)
@@ -391,21 +446,16 @@ class FlashpaperCloudContainer(
                 check(groupRepository.loadGroupsForAccountDeletion(uid).isEmpty()) {
                     "Some cloud groups could not be removed. Account deletion was stopped."
                 }
-
-                // 2. Delete eligible undownloaded messages and all local peer transfer state.
-                val flush = messageRepository.flushUndownloadedMessages(
-                    window = MessageFlushWindow.ALL,
-                ).getOrThrow()
-                if (flush.failedCount != 0) {
-                    throw IOException("Some cloud messages could not be deleted. Account deletion was stopped.")
-                }
+                // Flush any queued FPG1 REMOVE departures before local pairings/keys are torn down (F148).
+                runCatching { peerPush.retryDepartures(uid) }
                 peerPush.deleteLocalTransferDataForAccount(uid)
                 for (peerId in peerPush.contacts().names.keys.toList()) {
                     peerPush.unpair(peerId)
                 }
                 peerPush.revokeAllForKeyReset()
+                messageRepository.clearSiblingDeviceCache(uid)
 
-                // 3. Delete Firestore user records, device registrations, and Drive app data,
+                // 4. Delete Firestore user records, device registrations, and Drive app data,
                 //    re-reading each from the server to confirm it is gone.
                 if (useFirebase) deleteRemoteAccountRecords(uid)
 
@@ -413,7 +463,8 @@ class FlashpaperCloudContainer(
                 deleteRequired(MediaStoragePaths.inboxDirectory(rootDir, uid))
                 deleteRequired(MediaStoragePaths.outboxDirectory(rootDir, uid))
                 deleteRequired(MediaStoragePaths.encryptedOutboxDirectory(rootDir, uid))
-                deleteRequired(File(MediaStoragePaths.avatarsDirectory(rootDir), "$uid.jpg"))
+                deleteRequired(MediaStoragePaths.legacyAvatarFile(rootDir, uid))
+                deleteRequired(MediaStoragePaths.avatarDirectoryForAccount(rootDir, uid))
                 for (group in groups) {
                     deleteRequired(File(MediaStoragePaths.groupIconsDirectory(rootDir), "${group.id}.png"))
                 }
@@ -462,6 +513,7 @@ class FlashpaperCloudContainer(
     fun close() {
         CloudPushBridge.unregister(pushDelegate)
         authRepository.accountDeletionHandler = null
+        authRepository.identityTransitionRunner = null
         authRepository.accountIdentityChangeHandler = null
         authRepository.close()
         reachabilityMonitor.stop()

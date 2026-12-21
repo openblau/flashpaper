@@ -633,6 +633,149 @@ struct FlashMessageTests {
         #expect(!FileManager.default.fileExists(atPath: url.path))
         #expect(FileManager.default.fileExists(atPath: other.path))
     }
+
+    @Test("Committed video draft survives concurrent reset and controller deallocation, and sweeps after sending (F109)")
+    func committedVideoDraftLifecycleAndProtection() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "FlashDraftRegistryTest-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = FlashDraftRegistry(root: root, sendingGrace: 0.2, staleGrace: 86_400)
+
+        var files: FlashFiles? = try FlashFiles(root: root)
+        let directory = try #require(files?.directory)
+        let url = try #require(files?.recording)
+        try await writeSyntheticPortraitMovie(to: url, metadata: [])
+
+        // Verify directory protection allows background upload across screen lock.
+        let attrs = try FileManager.default.attributesOfItem(atPath: directory.path)
+        if let protection = attrs[.protectionKey] as? FileProtectionType {
+            #expect(protection == .completeUntilFirstUserAuthentication)
+        }
+
+        // Suspend conversation.insert while a concurrent conversation switch triggers clearDraft() (mutating requestID).
+        let insertStarted = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let releaseInsert = Mutex<CheckedContinuation<Void, Never>?>(nil)
+        let conversation = TestConversation()
+        conversation.onInsert.withLock {
+            $0 = {
+                if let started = insertStarted.withLock({ let c = $0; $0 = nil; return c }) {
+                    started.resume()
+                }
+                await withCheckedContinuation { continuation in
+                    releaseInsert.withLock { $0 = continuation }
+                }
+            }
+        }
+
+        var draftURL: URL?
+        do {
+            let host = MessageHost()
+            host.draftRegistry = registry
+            host.chat = conversation
+            let camera = try host.openCamera()
+
+            let waitInsert = Task {
+                await withCheckedContinuation { continuation in
+                    insertStarted.withLock { $0 = continuation }
+                }
+            }
+            camera.onCapture?(.video(try #require(files)))
+            files = nil
+            await waitInsert.value
+
+            // Mutate requestID via clearDraft() BEFORE conversation.insert completes.
+            host.chat = TestConversation()
+            host.willBecomeActive(with: host.chat)
+
+            let resume = try #require(releaseInsert.withLock { let c = $0; $0 = nil; return c })
+            resume.resume()
+            try await flashEventually { !conversation.drafts.withLock { $0.isEmpty } }
+            // Give the Task a turn to finish committing after insert returns.
+            try await Task.sleep(for: .milliseconds(50))
+            draftURL = conversation.drafts.withLock { $0.first?.url }
+        }
+        // Even after clearDraft() mutated requestID AND MessageHost deallocated, the committed draft remains on disk.
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        let message = MSMessage()
+        message.url = draftURL
+        let id = try #require(FlashMessage.identifier(message))
+        #expect(registry.contains(messageID: id))
+
+        // After didStartSending, file stays readable immediately then cleans up once the grace window elapses.
+        let sender = MessageHost()
+        sender.draftRegistry = registry
+        sender.didStartSending(message, conversation: conversation)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        registry.sweep(now: Date().addingTimeInterval(1.0))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(!registry.contains(messageID: id))
+    }
+
+    @Test("FlashCamera reconciles microphone capture after Settings grant and prompt-reactivation race (F110)")
+    func microphoneAuthorizationTransitionsEnableMicrophone() async throws {
+        // Path 1: video authorized, audio initially denied -> Settings grant -> start() reactivation.
+        let controller1 = CameraSessionController()
+        let camera1 = FlashCamera(camera: controller1)
+        camera1.frame = CGRect(x: 0, y: 0, width: 404, height: 330)
+        var audioStatus1 = AVAuthorizationStatus.denied
+        camera1.videoAuthorization = { .authorized }
+        camera1.audioAuthorization = { audioStatus1 }
+        camera1.hasVideoDevice = { true }
+        defer { camera1.stop() }
+
+        camera1.start()
+        #expect(camera1.configured)
+        #expect(!controller1.isMicrophoneEnabled)
+
+        audioStatus1 = .authorized
+        camera1.start()
+        #expect(controller1.isMicrophoneEnabled)
+
+        // Also verify stop() -> start() path reconciles newly granted audio permission.
+        let controller2 = CameraSessionController()
+        let camera2 = FlashCamera(camera: controller2)
+        camera2.frame = CGRect(x: 0, y: 0, width: 404, height: 330)
+        var audioStatus2 = AVAuthorizationStatus.denied
+        camera2.videoAuthorization = { .authorized }
+        camera2.audioAuthorization = { audioStatus2 }
+        camera2.hasVideoDevice = { true }
+        defer { camera2.stop() }
+        camera2.start()
+        #expect(camera2.configured && !controller2.isMicrophoneEnabled)
+        camera2.stop()
+        audioStatus2 = .authorized
+        camera2.start()
+        #expect(controller2.isMicrophoneEnabled)
+
+        // Path 2: First-run two-prompt race where Messages reactivates extension while audio prompt is open.
+        let controller3 = CameraSessionController()
+        let camera3 = FlashCamera(camera: controller3)
+        camera3.frame = CGRect(x: 0, y: 0, width: 404, height: 330)
+        var videoStatus3 = AVAuthorizationStatus.notDetermined
+        var audioStatus3 = AVAuthorizationStatus.notDetermined
+        var answer: CheckedContinuation<Bool, Never>?
+        camera3.videoAuthorization = { videoStatus3 }
+        camera3.audioAuthorization = { audioStatus3 }
+        camera3.hasVideoDevice = { true }
+        camera3.requestAccess = { await withCheckedContinuation { answer = $0 } }
+        defer { camera3.stop() }
+
+        camera3.start()
+        let enable = try #require(camera3.descendant(UIButton.self, label: "Enable Camera"))
+        enable.sendActions(for: .touchUpInside)
+        try await flashEventually { answer != nil }
+
+        // User grants video; Messages reactivates camera while audio prompt is still open.
+        videoStatus3 = .authorized
+        camera3.start()
+        #expect(camera3.configured && !controller3.isMicrophoneEnabled)
+
+        // User grants audio and requestAccess resolves -> start() reconciles microphone!
+        audioStatus3 = .authorized
+        answer?.resume(returning: true)
+        try await flashEventually { controller3.isMicrophoneEnabled }
+        #expect(controller3.isMicrophoneEnabled)
+    }
 }
 
 private func flashLabelTexts(in view: UIView) -> [String] {
@@ -647,7 +790,7 @@ private func flashEventually(_ condition: () -> Bool) async throws {
     try #require(condition())
 }
 
-nonisolated private final class TestConversation: MSConversation {
+nonisolated private final class TestConversation: MSConversation, @unchecked Sendable {
     private let local: UUID
     private let remote: [UUID]
     struct Draft: Sendable {
@@ -657,6 +800,7 @@ nonisolated private final class TestConversation: MSConversation {
     }
 
     let drafts = Mutex<[Draft]>([])
+    let onInsert = Mutex<(@Sendable () async -> Void)?>(nil)
 
     init(local: UUID = UUID(), remote: [UUID] = [UUID()]) {
         self.local = local
@@ -670,6 +814,14 @@ nonisolated private final class TestConversation: MSConversation {
     override func insert(_ message: MSMessage, completionHandler: (@Sendable (Error?) -> Void)?) {
         let layout = message.layout as? MSMessageTemplateLayout
         let draft = Draft(hasImage: layout?.image != nil, file: layout?.mediaFileURL, url: message.url)
+        if let hook = onInsert.withLock({ $0 }) {
+            Task {
+                await hook()
+                self.drafts.withLock { $0.append(draft) }
+                completionHandler?(nil)
+            }
+            return
+        }
         drafts.withLock { $0.append(draft) }
         completionHandler?(nil)
     }

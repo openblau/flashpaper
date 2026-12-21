@@ -246,7 +246,9 @@ class OnboardingSkipAndSensorRequestTest {
         assertTrue(tracker.hasRequested(SensorSetting.MOTION))
         assertEquals(2, launchCountAtRecord[SensorSetting.MOTION])
 
-        assertFalse(tracker.hasRequested(SensorSetting.WEATHER))
+        // F155: LOCATION and WEATHER share Android's single Location permission group, so
+        // requesting LOCATION already records location permission prompt history for WEATHER.
+        assertTrue(tracker.hasRequested(SensorSetting.WEATHER))
         compose.onNodeWithText("Set Up Weather").performScrollTo().performClick()
         compose.onNodeWithText("Share Weather").performClick()
         compose.waitUntil(timeoutMillis = 5_000) { launchedInputs.size == 3 }

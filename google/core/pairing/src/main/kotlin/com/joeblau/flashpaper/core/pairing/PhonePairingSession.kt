@@ -17,6 +17,7 @@ import com.google.android.gms.tasks.Task
 import com.joeblau.flashpaper.core.model.NearbyPairingOffer
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PhonePairingIdentity
+import com.joeblau.flashpaper.core.model.ReceivedPairingOffer
 import java.util.Base64
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -24,7 +25,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -174,6 +177,8 @@ class PhonePairingSession internal constructor(
     private val update: (PhonePairingState) -> Unit,
     private val connectionTimeoutMs: Long = 60_000L,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val receiveNearbyOffer: (suspend (ByteArray, ByteArray) -> ReceivedPairingOffer)? = null,
+    private val discardJoinerOffer: suspend (PhoneMembership) -> Unit = {},
 ) : PhonePairingDevice {
     constructor(
         context: Context,
@@ -183,6 +188,8 @@ class PhonePairingSession internal constructor(
         offer: suspend (ByteArray) -> NearbyPairingOffer,
         receiveOffer: suspend (ByteArray, ByteArray) -> PhoneMembership,
         withdrawOffer: suspend (PhoneMembership) -> Unit = {},
+        receiveNearbyOffer: (suspend (ByteArray, ByteArray) -> ReceivedPairingOffer)? = null,
+        discardJoinerOffer: suspend (PhoneMembership) -> Unit = {},
         update: (PhonePairingState) -> Unit,
     ) : this(
         NearbyPhonePairingOperations(context),
@@ -194,6 +201,8 @@ class PhonePairingSession internal constructor(
         receiveOffer,
         withdrawOffer,
         update,
+        receiveNearbyOffer = receiveNearbyOffer,
+        discardJoinerOffer = discardJoinerOffer,
     )
 
     private val ownKey = ownKey.copyOf()
@@ -215,6 +224,7 @@ class PhonePairingSession internal constructor(
     private var known: Boolean? = null
     private var newlyPersistedEntry: String? = null
     private var pendingHostOffer: PhoneMembership? = null
+    private var pendingJoinerOffer: PhoneMembership? = null
     private var timeout: Job? = null
     private val deliveredCallbacks = mutableMapOf<Long, () -> Unit>()
     private val payloadEndpoints = mutableMapOf<Long, String>()
@@ -351,9 +361,10 @@ class PhonePairingSession internal constructor(
         } else {
             val offerResult = withContext(NonCancellable) {
                 runCatching { offer(key) }.onSuccess { created ->
-                    // Track it before resuming so a cancelled resume can still withdraw it.
+                    // Track newly created INVITED offers before resuming (even when already paired, F091/F092)
+                    // so cancelling or aborting never withdraws a pre-existing legitimate invitation.
                     pendingHostOffer = created.membership.takeIf {
-                        it.owned && it.state == PhoneMembership.State.INVITED
+                        created.newlyCreated && it.owned && it.state == PhoneMembership.State.INVITED
                     }
                 }
             }
@@ -453,23 +464,45 @@ class PhonePairingSession internal constructor(
             return
         }
         scope.launch {
-            val offerResult = withContext(NonCancellable) {
-                runCatching { receiveOffer(requireNotNull(invitation), requireNotNull(peerKey)) }
-            }
-            membership = offerResult.getOrElse { error ->
-                return@launch fail(
-                    reason = RECEIVE_FAILURE_REASON,
-                    stage = "receiveOffer",
-                    cause = error,
-                )
-            }
-            if (finished) {
+            try {
+                val offerResult = withContext(NonCancellable) {
+                    runCatching {
+                        val inv = requireNotNull(invitation)
+                        val remote = requireNotNull(peerKey)
+                        receiveNearbyOffer?.invoke(inv, remote)
+                            ?: ReceivedPairingOffer(receiveOffer(inv, remote), newlyCreated = true)
+                    }.onSuccess { received ->
+                        // Track newly created joiner INVITED offers before resuming (independent of
+                        // newlyPersistedEntry so already-paired retries also roll back cleanly; F090/F091).
+                        pendingJoinerOffer = received.membership.takeIf {
+                            received.newlyCreated &&
+                                !it.owned &&
+                                it.state == PhoneMembership.State.INVITED &&
+                                !it.viaLink
+                        }
+                    }
+                }
+                val receivedOffer = offerResult.getOrElse { error ->
+                    return@launch fail(
+                        reason = RECEIVE_FAILURE_REASON,
+                        stage = "receiveOffer",
+                        cause = error,
+                    )
+                }
+                membership = receivedOffer.membership
+                if (finished) {
+                    rollbackPendingPair()
+                    discardPendingJoinerOffer()
+                    return@launch
+                }
+                awaitingFinalReceiptDelivery = true
+                send(requireNotNull(endpoint), PhonePairingWire.receipt(requireNotNull(peerKey))) {
+                    finishSuccessfully()
+                }
+            } catch (cancelled: CancellationException) {
                 rollbackPendingPair()
-                return@launch
-            }
-            awaitingFinalReceiptDelivery = true
-            send(requireNotNull(endpoint), PhonePairingWire.receipt(requireNotNull(peerKey))) {
-                finishSuccessfully()
+                discardPendingJoinerOffer()
+                throw cancelled
             }
         }
     }
@@ -478,6 +511,7 @@ class PhonePairingSession internal constructor(
         if (finished) return
         awaitingFinalReceiptDelivery = false
         pendingHostOffer = null
+        pendingJoinerOffer = null
         newlyPersistedEntry = null
         timeout?.cancel()
         finished = true
@@ -490,12 +524,23 @@ class PhonePairingSession internal constructor(
         records.remove(pending)
     }
 
+    private fun launchRollback(block: suspend () -> Unit) {
+        val targetScope = if (scope.isActive) scope else CoroutineScope(SupervisorJob() + ioDispatcher)
+        targetScope.launch(NonCancellable) {
+            runCatching { block() }
+        }
+    }
+
     private fun withdrawPendingHostOffer() {
         val pending = pendingHostOffer ?: return
         pendingHostOffer = null
-        scope.launch(NonCancellable) {
-            runCatching { withdrawOffer(pending) }
-        }
+        launchRollback { withdrawOffer(pending) }
+    }
+
+    private fun discardPendingJoinerOffer() {
+        val pending = pendingJoinerOffer ?: return
+        pendingJoinerOffer = null
+        launchRollback { discardJoinerOffer(pending) }
     }
 
     private fun beginTimeout() {
@@ -527,6 +572,7 @@ class PhonePairingSession internal constructor(
         stopped = true
         rollbackPendingPair()
         withdrawPendingHostOffer()
+        discardPendingJoinerOffer()
         timeout?.cancel()
         deliveredCallbacks.clear()
         payloadEndpoints.clear()

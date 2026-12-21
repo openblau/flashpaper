@@ -1,15 +1,24 @@
 import { createHash } from "node:crypto";
 import { getApps, initializeApp } from "firebase-admin/app";
-import { getFirestore } from "firebase-admin/firestore";
-import type { DocumentReference, Firestore } from "firebase-admin/firestore";
+import { FieldValue, getFirestore } from "firebase-admin/firestore";
+import type { DocumentReference, Firestore, Query } from "firebase-admin/firestore";
 import { getMessaging } from "firebase-admin/messaging";
 import { getStorage } from "firebase-admin/storage";
-import { onDocumentCreated, onDocumentDeleted } from "firebase-functions/v2/firestore";
+import { onDocumentCreated, onDocumentDeleted, onDocumentUpdated } from "firebase-functions/v2/firestore";
 import { isInvalidTokenCode } from "./peer.js";
 import { pushServiceAccount } from "./peerPush.js";
 
 // Run every trigger in the project's own region and least-privilege push identity.
 const trigger = { region: "us-central1", serviceAccount: pushServiceAccount } as const;
+const groupCleanupTrigger = {
+  ...trigger,
+  timeoutSeconds: 540,
+  memory: "512MiB" as const,
+  maxInstances: 20,
+  retry: true,
+} as const;
+
+class ValidationError extends Error {}
 
 export type PushRecordType = "Message" | "VideoEnvelope";
 export interface DeviceTokenRef { uid: string; tokenId: string; token: string }
@@ -46,6 +55,8 @@ interface LegacyBucket {
 
 const INBOX_SYNC_TTL_MS = 86_400_000;
 const FIRESTORE_BATCH_LIMIT = 450;
+const CLEANUP_PAGE_SIZE = 200;
+const STORAGE_DELETE_CONCURRENCY = 10;
 
 function sha256(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
@@ -61,43 +72,43 @@ function unique(values: readonly string[]): boolean {
 }
 
 export function resolveGroupParticipantIds(group: SnapshotLike, acceptedMembers: readonly SnapshotLike[]): string[] {
-  if (!group.exists) throw new Error("Group is no longer active");
+  if (!group.exists) throw new ValidationError("Group is no longer active");
   const ownerUid = group.get("ownerUid");
-  if (typeof ownerUid !== "string" || ownerUid.length === 0) throw new Error("Group owner is missing");
+  if (typeof ownerUid !== "string" || ownerUid.length === 0) throw new ValidationError("Group owner is missing");
 
   const memberUids = stringArray(group.get("memberUids"));
   const roster = group.get("members");
   if (!memberUids || !unique(memberUids) || !memberUids.includes(ownerUid) || !Array.isArray(roster)) {
-    throw new Error("Group member IDs are inconsistent");
+    throw new ValidationError("Group member IDs are inconsistent");
   }
   const rosterUids: string[] = [];
   for (const entry of roster) {
-    if (typeof entry !== "object" || entry === null) throw new Error("Group roster is malformed");
+    if (typeof entry !== "object" || entry === null) throw new ValidationError("Group roster is malformed");
     const member = entry as Record<string, unknown>;
     const uid = member.uid;
     if (typeof uid !== "string" || uid.length === 0 || (member.isAccepted !== true && member.isOwner !== true)) {
-      throw new Error("Group roster contains an unaccepted member");
+      throw new ValidationError("Group roster contains an unaccepted member");
     }
     if (uid === ownerUid ? member.isOwner !== true : member.isOwner === true) {
-      throw new Error("Group roster ownership is inconsistent");
+      throw new ValidationError("Group roster ownership is inconsistent");
     }
     rosterUids.push(uid);
   }
   if (!unique(rosterUids) || rosterUids.length !== memberUids.length || rosterUids.some((uid) => !memberUids.includes(uid))) {
-    throw new Error("Group roster and member IDs differ");
+    throw new ValidationError("Group roster and member IDs differ");
   }
   const userCount = group.get("userCount");
-  if (typeof userCount === "number" && userCount !== memberUids.length) throw new Error("Group member count is stale");
+  if (typeof userCount === "number" && userCount !== memberUids.length) throw new ValidationError("Group member count is stale");
 
   const accepted = new Set<string>([ownerUid]);
   for (const member of acceptedMembers) {
     if (!member.exists || member.id === ownerUid) continue;
     const uid = member.get("uid");
-    if (typeof uid === "string" && uid !== member.id) throw new Error("Membership UID is spoofed");
+    if (typeof uid === "string" && uid !== member.id) throw new ValidationError("Membership UID is spoofed");
     accepted.add(member.id);
   }
   if (accepted.size !== memberUids.length || [...accepted].some((uid) => !memberUids.includes(uid))) {
-    throw new Error("Accepted members and group roster differ");
+    throw new ValidationError("Accepted members and group roster differ");
   }
   return [...accepted];
 }
@@ -106,12 +117,19 @@ export function validatedNotificationRecipients(params: {
   participants: readonly string[];
   senderUid: unknown;
   requestedUids: readonly string[];
+  allowDepartedRecipients?: boolean;
 }): string[] {
   if (typeof params.senderUid !== "string" || !params.participants.includes(params.senderUid)) {
-    throw new Error("Sender is not a group participant");
+    throw new ValidationError("Sender is not a group participant");
   }
-  if (!unique(params.requestedUids) || params.requestedUids.some((uid) => !params.participants.includes(uid))) {
-    throw new Error("Recipient is not a group participant");
+  if (!unique(params.requestedUids)) {
+    throw new ValidationError("Recipient list contains duplicates");
+  }
+  if (params.allowDepartedRecipients === true) {
+    return params.requestedUids.filter((uid) => uid !== params.senderUid && params.participants.includes(uid));
+  }
+  if (params.requestedUids.some((uid) => !params.participants.includes(uid))) {
+    throw new ValidationError("Recipient is not a group participant");
   }
   return params.requestedUids.filter((uid) => uid !== params.senderUid);
 }
@@ -193,14 +211,16 @@ async function dispatchValidatedGroupRecord(params: {
   senderUid: unknown;
   requestedUids: readonly string[];
   useAllParticipants?: boolean;
+  allowDepartedRecipients?: boolean;
 }) {
   if (params.requestedUids.length === 0 && params.useAllParticipants !== true) return;
   const { db } = adminServices();
   const groupRef = db.collection("groups").doc(params.groupId);
-  const [group, members] = await Promise.all([
-    groupRef.get(),
-    groupRef.collection("members").where("isAccepted", "==", true).get(),
-  ]);
+  const membersQuery = groupRef.collection("members").where("isAccepted", "==", true);
+  const [group, members] = await db.runTransaction(
+    async (tx) => Promise.all([tx.get(groupRef), tx.get(membersQuery)]),
+    { readOnly: true },
+  );
   let recipientUids: string[];
   try {
     const participants = resolveGroupParticipantIds(group, members.docs);
@@ -208,9 +228,11 @@ async function dispatchValidatedGroupRecord(params: {
       participants,
       senderUid: params.senderUid,
       requestedUids: params.requestedUids.length > 0 || params.useAllParticipants !== true ? params.requestedUids : participants,
+      allowDepartedRecipients: params.allowDepartedRecipients,
     });
-  } catch {
-    return;
+  } catch (error) {
+    if (error instanceof ValidationError) return;
+    throw error;
   }
   await dispatchFromFirestore(
     params.groupId,
@@ -244,26 +266,33 @@ function manifestBuffer(value: unknown): Buffer | null {
   return null;
 }
 
-const MAX_PLIST_DEPTH = 16;
+const MAX_PLIST_BYTES = 262_144;
+const MAX_PLIST_OBJECTS = 2048;
+const MAX_PLIST_DEPTH = 6;
+const MAX_PLIST_VISITED_NODES = 4096;
+const MAX_PLIST_DECODED_BYTES = 262_144;
 
 /**
  * Minimal reader for the `bplist00` subset Flashpaper manifests use: dictionaries, arrays, ASCII/UTF-16
  * strings, data, integers and booleans. Returns data objects as Buffers. Throws on anything malformed.
  */
 export function parseBinaryPropertyList(bytes: Buffer): unknown {
-  if (bytes.length < 40 || bytes.subarray(0, 8).toString("latin1") !== "bplist00") throw new Error("Not a binary plist");
+  if (bytes.length < 40 || bytes.length > MAX_PLIST_BYTES || bytes.subarray(0, 8).toString("latin1") !== "bplist00") {
+    throw new Error("Not a valid binary plist");
+  }
   const trailer = bytes.length - 32;
   const offsetSize = bytes.readUInt8(trailer + 6);
   const refSize = bytes.readUInt8(trailer + 7);
   const objectCount = Number(bytes.readBigUInt64BE(trailer + 8));
   const topObject = Number(bytes.readBigUInt64BE(trailer + 16));
   const tableOffset = Number(bytes.readBigUInt64BE(trailer + 24));
-  if (offsetSize < 1 || offsetSize > 8 || refSize < 1 || refSize > 8 || objectCount < 1 || topObject >= objectCount
-    || tableOffset < 8 || tableOffset + objectCount * offsetSize > trailer) {
+  if (offsetSize < 1 || offsetSize > 8 || refSize < 1 || refSize > 8
+    || objectCount < 1 || objectCount > MAX_PLIST_OBJECTS || topObject >= objectCount
+    || tableOffset < 8 || tableOffset > trailer || tableOffset + objectCount * offsetSize > trailer) {
     throw new Error("Invalid binary plist trailer");
   }
-  const readUInt = (at: number, size: number): number => {
-    if (at < 0 || at + size > trailer) throw new Error("Binary plist read out of bounds");
+  const readUIntInRange = (at: number, size: number, limit: number): number => {
+    if (size < 1 || size > 8 || at < 0 || at + size > limit) throw new Error("Binary plist read out of bounds");
     let value = 0;
     for (let index = 0; index < size; index += 1) value = value * 256 + bytes.readUInt8(at + index);
     if (!Number.isSafeInteger(value)) throw new Error("Binary plist integer too large");
@@ -271,18 +300,27 @@ export function parseBinaryPropertyList(bytes: Buffer): unknown {
   };
   const objectOffset = (ref: number): number => {
     if (ref >= objectCount) throw new Error("Binary plist reference out of range");
-    const offset = readUInt(tableOffset + ref * offsetSize, offsetSize);
+    const offset = readUIntInRange(tableOffset + ref * offsetSize, offsetSize, trailer);
     if (offset < 8 || offset >= tableOffset) throw new Error("Binary plist offset out of range");
     return offset;
   };
   const lengthAt = (at: number, info: number): { length: number; start: number } => {
     if (info !== 0xf) return { length: info, start: at + 1 };
+    if (at + 1 >= tableOffset) throw new Error("Binary plist length out of bounds");
     const marker = bytes.readUInt8(at + 1);
     if (marker >> 4 !== 0x1) throw new Error("Invalid binary plist length");
     const size = 1 << (marker & 0xf);
-    return { length: readUInt(at + 2, size), start: at + 2 + size };
+    return { length: readUIntInRange(at + 2, size, tableOffset), start: at + 2 + size };
+  };
+  let visitedNodes = 0;
+  let decodedBytes = 0;
+  const chargeBytes = (count: number) => {
+    decodedBytes += count;
+    if (decodedBytes > MAX_PLIST_DECODED_BYTES) throw new Error("Binary plist decoded payload too large");
   };
   const read = (ref: number, depth: number, path: readonly number[]): unknown => {
+    visitedNodes += 1;
+    if (visitedNodes > MAX_PLIST_VISITED_NODES) throw new Error("Binary plist node limit exceeded");
     if (depth > MAX_PLIST_DEPTH || path.includes(ref)) throw new Error("Binary plist nesting too deep");
     const at = objectOffset(ref);
     const marker = bytes.readUInt8(at);
@@ -296,12 +334,14 @@ export function parseBinaryPropertyList(bytes: Buffer): unknown {
         throw new Error("Unsupported binary plist singleton");
       case 0x1: {
         const size = 1 << info;
+        if (size < 1 || size > 8 || at + 1 + size > tableOffset) throw new Error("Binary plist integer out of bounds");
         if (size === 8) return Number(bytes.readBigInt64BE(at + 1));
-        return readUInt(at + 1, size);
+        return readUIntInRange(at + 1, size, tableOffset);
       }
       case 0x4: {
         const { length, start } = lengthAt(at, info);
         if (start + length > tableOffset) throw new Error("Binary plist data out of bounds");
+        chargeBytes(length);
         return Buffer.from(bytes.subarray(start, start + length));
       }
       case 0x5:
@@ -309,22 +349,33 @@ export function parseBinaryPropertyList(bytes: Buffer): unknown {
         const { length, start } = lengthAt(at, info);
         const byteLength = type === 0x5 ? length : length * 2;
         if (start + byteLength > tableOffset) throw new Error("Binary plist string out of bounds");
+        chargeBytes(byteLength);
         const raw = bytes.subarray(start, start + byteLength);
         return type === 0x5 ? raw.toString("latin1") : Buffer.from(raw).swap16().toString("utf16le");
       }
       case 0xa: {
         const { length, start } = lengthAt(at, info);
+        if (length > MAX_PLIST_VISITED_NODES || start + length * refSize > tableOffset) {
+          throw new Error("Binary plist array out of bounds");
+        }
         const next = [...path, ref];
-        return Array.from({ length }, (_, index) => read(readUInt(start + index * refSize, refSize), depth + 1, next));
+        const items: unknown[] = [];
+        for (let index = 0; index < length; index += 1) {
+          items.push(read(readUIntInRange(start + index * refSize, refSize, tableOffset), depth + 1, next));
+        }
+        return items;
       }
       case 0xd: {
         const { length, start } = lengthAt(at, info);
+        if (length > MAX_PLIST_VISITED_NODES || start + 2 * length * refSize > tableOffset) {
+          throw new Error("Binary plist dictionary out of bounds");
+        }
         const next = [...path, ref];
         const result: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
         for (let index = 0; index < length; index += 1) {
-          const key = read(readUInt(start + index * refSize, refSize), depth + 1, next);
+          const key = read(readUIntInRange(start + index * refSize, refSize, tableOffset), depth + 1, next);
           if (typeof key !== "string") throw new Error("Binary plist dictionary key is not a string");
-          result[key] = read(readUInt(start + (length + index) * refSize, refSize), depth + 1, next);
+          result[key] = read(readUIntInRange(start + (length + index) * refSize, refSize, tableOffset), depth + 1, next);
         }
         return result;
       }
@@ -335,11 +386,11 @@ export function parseBinaryPropertyList(bytes: Buffer): unknown {
   return read(topObject, 0, []);
 }
 
-export function expectedReceiptHashes(envelopeId: string, data: Record<string, unknown>): Set<string> | null {
+export function expectedReceiptHashesByRecipient(envelopeId: string, data: Record<string, unknown>): Map<string, string> | null {
   const manifest = manifestBuffer(data.videoManifest ?? data.videoManifestBase64);
-  if (!manifest || envelopeId !== "video-" + sha256(manifest)) return null;
+  if (!manifest || manifest.length > MAX_PLIST_BYTES || envelopeId !== "video-" + sha256(manifest)) return null;
 
-  let manifestHashes: Set<string>;
+  let byRecipient: Map<string, string>;
   try {
     // Apple and current Android write binary property lists; older Android builds wrote JSON.
     const isBinary = manifest.subarray(0, 8).toString("latin1") === "bplist00";
@@ -348,25 +399,35 @@ export function expectedReceiptHashes(envelopeId: string, data: Record<string, u
     } | null;
     const packets = parsed?.packets;
     if (!packets || typeof packets !== "object" || Array.isArray(packets) || Buffer.isBuffer(packets)) return null;
-    const hashes = Object.values(packets).map((packet) => {
+    byRecipient = new Map<string, string>();
+    const hashes: string[] = [];
+    for (const [uid, packet] of Object.entries(packets)) {
       const receiptHash = packet?.receiptHash;
-      if (isBinary && Buffer.isBuffer(receiptHash)) return receiptHash.toString("hex");
-      if (!isBinary && typeof receiptHash === "string") return Buffer.from(receiptHash, "base64").toString("hex");
-      throw new Error("Missing receipt hash");
-    });
+      let hex: string;
+      if (isBinary && Buffer.isBuffer(receiptHash)) hex = receiptHash.toString("hex");
+      else if (!isBinary && typeof receiptHash === "string") hex = Buffer.from(receiptHash, "base64").toString("hex");
+      else throw new Error("Missing receipt hash");
+      byRecipient.set(uid, hex);
+      hashes.push(hex);
+    }
     if (hashes.length === 0 || !unique(hashes) || hashes.some((hash) => !/^[0-9a-f]{64}$/.test(hash))) return null;
-    manifestHashes = new Set(hashes);
   } catch {
     return null;
   }
 
   const raw = data.expectedReceiptHashes;
-  if (raw === undefined) return manifestHashes;
+  if (raw === undefined) return byRecipient;
   if (!Array.isArray(raw)) return null;
   const hashes = stringArray(raw)?.map((value) => value.toLowerCase());
+  const manifestHashes = new Set(byRecipient.values());
   if (!hashes || !unique(hashes) || hashes.some((hash) => !/^[0-9a-f]{64}$/.test(hash))) return null;
   if (hashes.length !== manifestHashes.size || hashes.some((hash) => !manifestHashes.has(hash))) return null;
-  return manifestHashes;
+  return byRecipient;
+}
+
+export function expectedReceiptHashes(envelopeId: string, data: Record<string, unknown>): Set<string> | null {
+  const byRecipient = expectedReceiptHashesByRecipient(envelopeId, data);
+  return byRecipient ? new Set(byRecipient.values()) : null;
 }
 
 export function ownedLegacyVideoPath(groupId: string, envelopeId: string, pointer: unknown): string | null | undefined {
@@ -401,11 +462,78 @@ async function matchingVideoReceipts(groupRef: DocumentReference, envelopeId: st
   return [...receipts.values()];
 }
 
+type BucketResolver = LegacyBucket | (() => LegacyBucket | null);
+
+function resolveBucket(bucket: BucketResolver | undefined): LegacyBucket | null {
+  if (!bucket) return null;
+  if (typeof bucket === "function") {
+    try {
+      return bucket();
+    } catch {
+      return null;
+    }
+  }
+  return bucket;
+}
+
+function defaultLegacyBucket(): LegacyBucket | null {
+  try {
+    return getStorage().bucket();
+  } catch {
+    return null;
+  }
+}
+
+function isIgnorableBucketError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { code?: unknown; status?: unknown; message?: unknown };
+  const code = record.code ?? record.status;
+  if (code === 404 || code === "404" || code === "storage/bucket-not-found" || code === "storage/object-not-found") {
+    return true;
+  }
+  const message = typeof record.message === "string" ? record.message : "";
+  return /bucket.*not found|does not exist|no such bucket|bucket name not specified/i.test(message);
+}
+
+async function deleteLegacyFileBestEffort(bucket: BucketResolver | undefined, path: string): Promise<void> {
+  const resolved = resolveBucket(bucket);
+  if (!resolved) return;
+  try {
+    await resolved.file(path).delete({ ignoreNotFound: true });
+  } catch (error) {
+    if (!isIgnorableBucketError(error)) throw error;
+  }
+}
+
+async function deleteLegacyPrefixBestEffort(bucket: BucketResolver | undefined, prefix: string): Promise<void> {
+  const resolved = resolveBucket(bucket);
+  if (!resolved) return;
+  try {
+    await resolved.deleteFiles({ prefix });
+  } catch (error) {
+    if (!isIgnorableBucketError(error)) throw error;
+  }
+}
+
+async function runBounded<T>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const item = items[nextIndex]!;
+      nextIndex += 1;
+      await worker(item);
+    }
+  });
+  await Promise.all(workers);
+}
+
 export async function cleanupCompletedVideoEnvelope(params: {
   db: Firestore;
   groupId: string;
   envelopeId: string;
-  bucket?: LegacyBucket;
+  bucket?: BucketResolver;
+  activeParticipantUids?: ReadonlySet<string>;
 }) {
   const groupRef = params.db.collection("groups").doc(params.groupId);
   const envelopeRef = groupRef.collection("videoEnvelopes").doc(params.envelopeId);
@@ -422,15 +550,27 @@ export async function cleanupCompletedVideoEnvelope(params: {
   }
 
   const data = envelope.data() ?? {};
-  const expected = expectedReceiptHashes(params.envelopeId, data);
-  if (!expected) return { status: "pending" as const, deletedReceipts: 0 };
+  const expectedByRecipient = expectedReceiptHashesByRecipient(params.envelopeId, data);
+  if (!expectedByRecipient) return { status: "pending" as const, deletedReceipts: 0 };
+
+  let requiredHashes: Iterable<string>;
+  if (params.activeParticipantUids) {
+    const activeHashes: string[] = [];
+    for (const [uid, hash] of expectedByRecipient.entries()) {
+      if (params.activeParticipantUids.has(uid)) activeHashes.push(hash);
+    }
+    requiredHashes = activeHashes;
+  } else {
+    requiredHashes = expectedByRecipient.values();
+  }
+
   const delivered = new Set(receipts.map((ref) => sha256(ref.id)));
-  if (![...expected].every((hash) => delivered.has(hash))) return { status: "pending" as const, deletedReceipts: 0 };
+  if (![...requiredHashes].every((hash) => delivered.has(hash))) return { status: "pending" as const, deletedReceipts: 0 };
 
   const pointer = data.ciphertextStoragePath ?? data.ciphertextPath;
   const path = ownedLegacyVideoPath(params.groupId, params.envelopeId, pointer);
   if (path === undefined) return { status: "pending" as const, deletedReceipts: 0 };
-  if (params.bucket && path !== null) await params.bucket.file(path).delete({ ignoreNotFound: true });
+  if (path !== null) await deleteLegacyFileBestEffort(params.bucket, path);
 
   const batches = parentFirstCleanupBatches(envelopeRef, receipts);
   for (const refs of batches) {
@@ -441,6 +581,29 @@ export async function cleanupCompletedVideoEnvelope(params: {
   return { status: "deleted" as const, deletedReceipts: receipts.length };
 }
 
+export async function cleanupVideoEnvelopesForActiveParticipants(params: {
+  db: Firestore;
+  groupId: string;
+  activeParticipantUids: readonly string[];
+  bucket?: BucketResolver;
+}) {
+  const activeSet = new Set(params.activeParticipantUids);
+  const groupRef = params.db.collection("groups").doc(params.groupId);
+  const envelopesSnap = await groupRef.collection("videoEnvelopes").get();
+  let deletedCount = 0;
+  for (const doc of envelopesSnap.docs) {
+    const result = await cleanupCompletedVideoEnvelope({
+      db: params.db,
+      groupId: params.groupId,
+      envelopeId: doc.id,
+      bucket: params.bucket,
+      activeParticipantUids: activeSet,
+    });
+    if (result.status === "deleted") deletedCount += 1;
+  }
+  return { checked: envelopesSnap.docs.length, deleted: deletedCount };
+}
+
 function legacyPublicMessagePath(messageId: string, pointer: unknown): string | null {
   if (typeof pointer === "string" && pointer.startsWith("drive:")) return null;
   const fallback = `groups/public/messages/${messageId}/ciphertext.dat`;
@@ -449,26 +612,68 @@ function legacyPublicMessagePath(messageId: string, pointer: unknown): string | 
   return pointer;
 }
 
-export async function cleanupDeletedGroup(params: { db: Firestore; groupRef: DocumentReference; groupId: string; bucket?: LegacyBucket }) {
-  if (params.bucket) await params.bucket.deleteFiles({ prefix: `groups/${params.groupId}/` });
-  const [invites, publicMessages] = await Promise.all([
-    params.db.collection("invites").where("groupId", "==", params.groupId).get(),
-    params.db.collection("publicMessages").where("groupId", "==", params.groupId).get(),
-  ]);
-  if (params.bucket) {
-    for (const message of publicMessages.docs) {
-      const data = message.data();
-      const path = legacyPublicMessagePath(message.id, data.ciphertextStoragePath ?? data.ciphertextPath);
-      if (path) await params.bucket.file(path).delete({ ignoreNotFound: true });
+export async function cleanupDeletedGroup(params: { db: Firestore; groupRef: DocumentReference; groupId: string; bucket?: BucketResolver }) {
+  if (params.groupId === "public") {
+    throw new ValidationError("Refusing to clean reserved group ID public");
+  }
+  // Defense-in-depth against retrying cleanup colliding with an active group document.
+  if (typeof params.groupRef.get === "function") {
+    const current = await params.groupRef.get();
+    if (current?.exists) return;
+  }
+
+  // Tombstone invites in bounded pages (never delete them, preserving permanent token tombstones).
+  const invitesBase = params.db.collection("invites").where("groupId", "==", params.groupId);
+  let lastInvite: unknown = undefined;
+  while (true) {
+    let query: Query = invitesBase;
+    if (typeof query.limit === "function") query = query.limit(CLEANUP_PAGE_SIZE);
+    if (lastInvite !== undefined && typeof query.startAfter === "function") query = query.startAfter(lastInvite);
+    const snap = await query.get();
+    if (snap.docs.length === 0) break;
+    const toRevoke = snap.docs.filter((doc) => doc.data()?.revoked !== true);
+    for (let index = 0; index < toRevoke.length; index += FIRESTORE_BATCH_LIMIT) {
+      const batch = params.db.batch();
+      for (const doc of toRevoke.slice(index, index + FIRESTORE_BATCH_LIMIT)) {
+        if (typeof batch.update === "function") {
+          batch.update(doc.ref, {
+            revoked: true,
+            groupName: FieldValue.delete(),
+            shareUrl: FieldValue.delete(),
+          });
+        } else {
+          batch.delete(doc.ref);
+        }
+      }
+      await batch.commit();
     }
+    if (snap.docs.length < CLEANUP_PAGE_SIZE || typeof invitesBase.startAfter !== "function") break;
+    lastInvite = snap.docs[snap.docs.length - 1];
   }
-  const refs = [...invites.docs.map((doc) => doc.ref), ...publicMessages.docs.map((doc) => doc.ref)];
-  for (let index = 0; index < refs.length; index += FIRESTORE_BATCH_LIMIT) {
-    const batch = params.db.batch();
-    for (const ref of refs.slice(index, index + FIRESTORE_BATCH_LIMIT)) batch.delete(ref);
-    await batch.commit();
+
+  // Paginate publicMessages: clean legacy blobs with bounded concurrency, then commit each page
+  // immediately so retries make monotonic forward progress in O(1) memory.
+  const messagesBase = params.db.collection("publicMessages").where("groupId", "==", params.groupId);
+  while (true) {
+    const query = typeof messagesBase.limit === "function" ? messagesBase.limit(CLEANUP_PAGE_SIZE) : messagesBase;
+    const snap = await query.get();
+    if (snap.docs.length === 0) break;
+    const legacyPaths = snap.docs
+      .map((doc) => legacyPublicMessagePath(doc.id, doc.data()?.ciphertextStoragePath ?? doc.data()?.ciphertextPath))
+      .filter((path): path is string => path !== null);
+    await runBounded(legacyPaths, STORAGE_DELETE_CONCURRENCY, (path) => deleteLegacyFileBestEffort(params.bucket, path));
+    for (let index = 0; index < snap.docs.length; index += FIRESTORE_BATCH_LIMIT) {
+      const batch = params.db.batch();
+      for (const doc of snap.docs.slice(index, index + FIRESTORE_BATCH_LIMIT)) batch.delete(doc.ref);
+      await batch.commit();
+    }
+    if (snap.docs.length < CLEANUP_PAGE_SIZE || typeof messagesBase.limit !== "function") break;
   }
+
+  // Delete Firestore subcollections independently of legacy Storage availability, then best-effort
+  // remove any legacy GCS prefix for this non-public group.
   await params.db.recursiveDelete(params.groupRef);
+  await deleteLegacyPrefixBestEffort(params.bucket, `groups/${params.groupId}/`);
 }
 
 export const onMessageCreated = onDocumentCreated({ ...trigger, document: "groups/{groupId}/messages/{messageId}" }, async (event) => {
@@ -509,6 +714,7 @@ export const onVideoEnvelopeCreated = onDocumentCreated({ ...trigger, document: 
     senderUid: data.creatorUid,
     requestedUids: requested,
     useAllParticipants: true,
+    allowDepartedRecipients: true,
   });
 });
 
@@ -522,7 +728,7 @@ export const onVideoReceiptCreated = onDocumentCreated({ ...trigger, document: "
     db,
     groupId: event.params.groupId,
     envelopeId,
-    bucket: getStorage().bucket(),
+    bucket: defaultLegacyBucket,
   });
 });
 
@@ -536,19 +742,35 @@ export const onNestedVideoReceiptCreated = onDocumentCreated({ ...trigger, docum
     db,
     groupId: event.params.groupId,
     envelopeId,
-    bucket: getStorage().bucket(),
+    bucket: defaultLegacyBucket,
   });
 });
 
-export const onGroupDeleted = onDocumentDeleted({ ...trigger, document: "groups/{groupId}", retry: true }, async (event) => {
+export const onGroupUpdated = onDocumentUpdated({ ...groupCleanupTrigger, document: "groups/{groupId}" }, async (event) => {
+  const beforeUids = stringArray(event.data?.before?.data()?.memberUids);
+  const afterUids = stringArray(event.data?.after?.data()?.memberUids);
+  if (!beforeUids || !afterUids) return;
+  const afterSet = new Set(afterUids);
+  const departed = beforeUids.some((uid) => !afterSet.has(uid));
+  if (!departed) return;
+  const { db } = adminServices();
+  await cleanupVideoEnvelopesForActiveParticipants({
+    db,
+    groupId: event.params.groupId,
+    activeParticipantUids: afterUids,
+    bucket: defaultLegacyBucket,
+  });
+});
+
+export const onGroupDeleted = onDocumentDeleted({ ...groupCleanupTrigger, document: "groups/{groupId}" }, async (event) => {
   const groupRef = event.data?.ref;
-  if (!groupRef) return;
+  if (!groupRef || event.params.groupId === "public") return;
   const { db } = adminServices();
   await cleanupDeletedGroup({
     db,
     groupRef,
     groupId: event.params.groupId,
-    bucket: getStorage().bucket(),
+    bucket: defaultLegacyBucket,
   });
 });
 

@@ -27,25 +27,44 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import java.util.IdentityHashMap
 
 /**
  * Extends [TouchVisualizerOverlay] to the activity's other windows, matching Apple's
  * `SensorVisualizerWindow`, which sees every touch in the app's window hierarchy.
  *
  * Compose dialogs and Material bottom sheets live in their own windows, so the overlay's pointer
- * modifier never sees their touches. While enabled, every dialog window of the host activity (found
- * through [DialogWindowProvider]) is observed at the [Window.Callback] level, without consuming events,
- * and the same rings are drawn in that window's overlay. Popups have no window object; see
- * [visualizePopupTouches].
+ * modifier never sees their touches. While enabled and the host lifecycle is at least STARTED,
+ * every dialog window of the host activity (found through [DialogWindowProvider]) is observed at
+ * the [Window.Callback] level, without consuming events, and the same rings are drawn in that
+ * window's overlay. Popups have no window object; see [visualizePopupTouches].
  */
 @Composable
 internal fun VisualizeDialogWindowTouches(enabled: Boolean) {
     val view = LocalView.current
-    DisposableEffect(view, enabled) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(view, lifecycleOwner, enabled) {
         if (!enabled || view.isInEditMode) return@DisposableEffect onDispose {}
         val visualizer = DialogTouchVisualizer(view)
-        visualizer.start()
-        onDispose { visualizer.stop() }
+        fun sync(state: Lifecycle.State) {
+            if (state.isAtLeast(Lifecycle.State.STARTED)) {
+                visualizer.start()
+            } else {
+                visualizer.stop()
+            }
+        }
+        val observer = LifecycleEventObserver { owner, _ ->
+            sync(owner.lifecycle.currentState)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        sync(lifecycleOwner.lifecycle.currentState)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            visualizer.stop()
+        }
     }
 }
 
@@ -100,12 +119,15 @@ private class DialogTouchVisualizer(private val hostView: View) {
     }
 
     fun start() {
+        if (started) return
         started = true
-        hostView.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+        val observer = hostView.viewTreeObserver
+        if (observer.isAlive) observer.addOnWindowFocusChangeListener(focusListener)
         periodicScan.run()
     }
 
     fun stop() {
+        if (!started) return
         started = false
         handler.removeCallbacks(periodicScan)
         val observer = hostView.viewTreeObserver
@@ -218,8 +240,23 @@ private fun View.findDialogWindowProvider(): DialogWindowProvider? {
     return null
 }
 
-internal tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
+/**
+ * Safely unwraps a [Context] / [ContextWrapper] chain to its hosting [Activity], returning `null`
+ * if any wrapper has a `null` `baseContext` or if the chain forms a cycle.
+ */
+fun Context.findActivity(): Activity? {
+    var current: Context? = this
+    val visited = IdentityHashMap<Context, Boolean>(8)
+    var depth = 0
+    while (current != null && depth < MAX_CONTEXT_WRAPPER_DEPTH && visited.put(current, true) == null) {
+        when (current) {
+            is Activity -> return current
+            is ContextWrapper -> current = current.baseContext
+            else -> return null
+        }
+        depth += 1
+    }
+    return null
 }
+
+private const val MAX_CONTEXT_WRAPPER_DEPTH = 64

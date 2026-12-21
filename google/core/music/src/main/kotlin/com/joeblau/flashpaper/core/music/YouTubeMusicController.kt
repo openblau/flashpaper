@@ -154,11 +154,13 @@ class YouTubeMusicController(
 
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val stateLock = Any()
     private val _nowPlaying = MutableStateFlow(YouTubeMusicNowPlaying())
     override val nowPlaying: StateFlow<YouTubeMusicNowPlaying> = _nowPlaying.asStateFlow()
 
     private var mediaSessionManager: MediaSessionManager? = null
     private var activeController: MediaController? = null
+    private var activeControllerCallback: MediaController.Callback? = null
     private var observing = false
     private var lastTrackKey: String? = null
 
@@ -169,7 +171,7 @@ class YouTubeMusicController(
     @Volatile
     private var _previewStartedByFlashpaper: Boolean = false
     override val previewStartedByFlashpaper: Boolean
-        get() = _previewStartedByFlashpaper
+        get() = synchronized(stateLock) { _previewStartedByFlashpaper }
 
     @Volatile
     private var cachedIsInstalled: Boolean? = null
@@ -203,67 +205,101 @@ class YouTubeMusicController(
 
     private val sessionsChangedListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-            bindController(selectYouTubeMusicController(controllers.orEmpty()))
+            synchronized(stateLock) {
+                if (!observing) return@OnActiveSessionsChangedListener
+                bindControllerLocked(selectYouTubeMusicController(controllers.orEmpty()), registerCallback = true)
+            }
         }
 
-    private val controllerCallback = object : MediaController.Callback() {
-        override fun onMetadataChanged(metadata: MediaMetadata?) {
-            publishFromController(activeController)
-        }
+    private fun createControllerCallback(boundController: MediaController): MediaController.Callback =
+        object : MediaController.Callback() {
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                synchronized(stateLock) {
+                    if (!observing || activeController !== boundController) return
+                    publishFromControllerLocked(boundController)
+                }
+            }
 
-        override fun onPlaybackStateChanged(state: PlaybackState?) {
-            publishFromController(activeController)
-        }
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                synchronized(stateLock) {
+                    if (!observing || activeController !== boundController) return
+                    publishFromControllerLocked(boundController)
+                }
+            }
 
-        override fun onSessionDestroyed() {
-            releasePreviewOwnership()
-            unbindController()
-            refreshNowPlaying()
+            override fun onSessionDestroyed() {
+                val shouldRefresh = synchronized(stateLock) {
+                    if (activeController !== boundController) return
+                    releasePreviewOwnershipLocked()
+                    unbindControllerLocked()
+                    observing
+                }
+                if (shouldRefresh) {
+                    refreshNowPlaying()
+                }
+            }
         }
-    }
 
     override fun startObserving() {
-        if (observing) {
+        val alreadyObserving = synchronized(stateLock) { observing }
+        if (alreadyObserving) {
             refreshNowPlaying()
             return
         }
         val manager = appContext.getSystemService(MediaSessionManager::class.java) ?: return
-        mediaSessionManager = manager
         val listenerComponent = FlashpaperMusicNotificationListenerService.componentName(appContext)
-        try {
-            manager.addOnActiveSessionsChangedListener(sessionsChangedListener, listenerComponent, mainHandler)
-            observing = true
-            cachedHasNotificationAccess = true
-            val active = manager.getActiveSessions(listenerComponent)
-            bindController(selectYouTubeMusicController(active))
-        } catch (_: SecurityException) {
-            observing = false
-            cachedHasNotificationAccess = false
-            unbindController()
+        synchronized(stateLock) {
+            if (observing) return
+            mediaSessionManager = manager
+            try {
+                manager.addOnActiveSessionsChangedListener(sessionsChangedListener, listenerComponent, mainHandler)
+                observing = true
+                cachedHasNotificationAccess = true
+                val active = manager.getActiveSessions(listenerComponent)
+                bindControllerLocked(selectYouTubeMusicController(active), registerCallback = true)
+            } catch (_: SecurityException) {
+                observing = false
+                cachedHasNotificationAccess = false
+                unbindControllerLocked()
+            }
         }
     }
 
     override fun stopObserving() {
-        if (observing) {
-            runCatching {
-                mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener)
+        synchronized(stateLock) {
+            if (observing) {
+                runCatching {
+                    mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener)
+                }
+                observing = false
             }
-            observing = false
+            unbindControllerLocked()
         }
-        unbindController()
     }
 
     override fun resetForAccountTransition() {
-        stopObserving()
-        releasePreviewOwnership()
-        lastTrackKey = null
-        _nowPlaying.value = YouTubeMusicNowPlaying()
+        synchronized(stateLock) {
+            if (observing) {
+                runCatching {
+                    mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener)
+                }
+                observing = false
+            }
+            unbindControllerLocked()
+            releasePreviewOwnershipLocked()
+            lastTrackKey = null
+            _nowPlaying.value = YouTubeMusicNowPlaying()
+        }
     }
 
     override fun refreshNowPlaying() {
-        val manager = mediaSessionManager ?: appContext.getSystemService(MediaSessionManager::class.java)
+        val manager = synchronized(stateLock) {
+            mediaSessionManager ?: appContext.getSystemService(MediaSessionManager::class.java)
+        }
         if (manager == null) {
-            _nowPlaying.value = YouTubeMusicNowPlaying()
+            synchronized(stateLock) {
+                _nowPlaying.value = YouTubeMusicNowPlaying()
+            }
             return
         }
         val listenerComponent = FlashpaperMusicNotificationListenerService.componentName(appContext)
@@ -272,85 +308,97 @@ class YouTubeMusicController(
         } catch (_: SecurityException) {
             emptyList()
         }
-        bindController(selectYouTubeMusicController(controllers))
+        synchronized(stateLock) {
+            bindControllerLocked(selectYouTubeMusicController(controllers), registerCallback = observing)
+        }
     }
 
     // TransportControls swallow RemoteException, so a returned call does not
     // prove the session acted. Only send commands the session advertises.
-    // An empty action mask is treated as unknown, as in publishFromController.
+    // An empty action mask is treated as unknown, as in publishFromControllerLocked.
     private fun MediaController.supports(mask: Long): Boolean {
         val actions = playbackState?.actions ?: 0L
         return actions == 0L || (actions and mask) != 0L
     }
 
-    private fun claimPreview(controller: MediaController) {
+    private fun claimPreviewLocked(controller: MediaController) {
         _previewStartedByFlashpaper = true
         previewSessionToken = controller.sessionToken
     }
 
     override fun play() {
-        val controller = activeController ?: return
-        if (!controller.supports(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE)) return
-        try {
-            controller.transportControls.play()
-            claimPreview(controller)
-            val current = _nowPlaying.value
-            _nowPlaying.value = current.copy(
-                isPlaying = true,
-                lastPositionUpdateElapsedMs = elapsedRealtimeProvider(),
-            )
-        } catch (_: RuntimeException) {
-            // A failed command leaves the last confirmed state intact.
+        synchronized(stateLock) {
+            val controller = activeController ?: return
+            if (!controller.supports(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE)) return
+            try {
+                controller.transportControls.play()
+                claimPreviewLocked(controller)
+                val current = _nowPlaying.value
+                _nowPlaying.value = current.copy(
+                    isPlaying = true,
+                    lastPositionUpdateElapsedMs = elapsedRealtimeProvider(),
+                )
+            } catch (_: RuntimeException) {
+                // A failed command leaves the last confirmed state intact.
+            }
         }
     }
 
     override fun pause() {
-        val controller = activeController ?: return
-        if (!controller.supports(PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)) return
-        try {
-            controller.transportControls.pause()
-            releasePreviewOwnership()
-            val current = _nowPlaying.value
-            val nowMs = elapsedRealtimeProvider()
-            _nowPlaying.value = current.copy(
-                isPlaying = false,
-                positionMs = current.extrapolatedPositionMs(nowMs),
-                lastPositionUpdateElapsedMs = nowMs,
-            )
-        } catch (_: RuntimeException) {
-            // A failed command leaves the last confirmed state intact.
+        synchronized(stateLock) {
+            val controller = activeController ?: return
+            if (!controller.supports(PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)) return
+            try {
+                controller.transportControls.pause()
+                releasePreviewOwnershipLocked()
+                val current = _nowPlaying.value
+                val nowMs = elapsedRealtimeProvider()
+                _nowPlaying.value = current.copy(
+                    isPlaying = false,
+                    positionMs = current.extrapolatedPositionMs(nowMs),
+                    lastPositionUpdateElapsedMs = nowMs,
+                )
+            } catch (_: RuntimeException) {
+                // A failed command leaves the last confirmed state intact.
+            }
         }
     }
 
     override fun togglePlayback(): Boolean {
-        val shouldPlay = !_nowPlaying.value.isPlaying
-        if (shouldPlay) play() else pause()
-        return _nowPlaying.value.isPlaying
+        return synchronized(stateLock) {
+            val shouldPlay = !_nowPlaying.value.isPlaying
+            if (shouldPlay) play() else pause()
+            _nowPlaying.value.isPlaying
+        }
     }
 
     override fun seekTo(positionMs: Long): Long {
-        val controller = activeController ?: return _nowPlaying.value.positionMs
-        val current = _nowPlaying.value
-        if (!current.canSeek || !controller.supports(PlaybackState.ACTION_SEEK_TO)) return current.positionMs
-        val duration = current.durationMs
-        val clamped = if (duration > 0L) {
-            positionMs.coerceIn(0L, duration)
-        } else {
-            positionMs.coerceAtLeast(0L)
-        }
-        return try {
-            controller.transportControls.seekTo(clamped)
-            if (current.isPlaying) {
-                claimPreview(controller)
+        return synchronized(stateLock) {
+            val controller = activeController ?: return@synchronized _nowPlaying.value.positionMs
+            val current = _nowPlaying.value
+            if (!current.canSeek || !controller.supports(PlaybackState.ACTION_SEEK_TO)) {
+                return@synchronized current.positionMs
             }
-            _nowPlaying.value = current.copy(
-                positionMs = clamped,
-                lastPositionUpdateElapsedMs = elapsedRealtimeProvider(),
-                track = current.track?.copy(positionMs = clamped),
-            )
-            clamped
-        } catch (_: RuntimeException) {
-            current.positionMs
+            val duration = current.durationMs
+            val clamped = if (duration > 0L) {
+                positionMs.coerceIn(0L, duration)
+            } else {
+                positionMs.coerceAtLeast(0L)
+            }
+            try {
+                controller.transportControls.seekTo(clamped)
+                if (current.isPlaying) {
+                    claimPreviewLocked(controller)
+                }
+                _nowPlaying.value = current.copy(
+                    positionMs = clamped,
+                    lastPositionUpdateElapsedMs = elapsedRealtimeProvider(),
+                    track = current.track?.copy(positionMs = clamped),
+                )
+                clamped
+            } catch (_: RuntimeException) {
+                current.positionMs
+            }
         }
     }
 
@@ -365,29 +413,40 @@ class YouTubeMusicController(
      * Leaves unrelated background YouTube Music playback completely untouched.
      */
     override fun finishPreview() {
-        if (!_previewStartedByFlashpaper) return
+        val needsRefresh = synchronized(stateLock) {
+            if (!_previewStartedByFlashpaper) return
+            activeController == null
+        }
         // Rebind if a transient state dropped the controller; a different
-        // session found here releases ownership in bindController.
-        if (activeController == null) refreshNowPlaying()
-        if (!_previewStartedByFlashpaper) return
-        releasePreviewOwnership()
-        val controller = activeController ?: return
-        if (!controller.supports(PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)) return
-        try {
-            controller.transportControls.pause()
-            val current = _nowPlaying.value
-            val nowMs = elapsedRealtimeProvider()
-            _nowPlaying.value = current.copy(
-                isPlaying = false,
-                positionMs = current.extrapolatedPositionMs(nowMs),
-                lastPositionUpdateElapsedMs = nowMs,
-            )
-        } catch (_: RuntimeException) {
-            // Best-effort pause during teardown.
+        // session found here releases ownership in bindControllerLocked.
+        if (needsRefresh) refreshNowPlaying()
+        synchronized(stateLock) {
+            if (!_previewStartedByFlashpaper) return
+            releasePreviewOwnershipLocked()
+            val controller = activeController ?: return
+            if (!controller.supports(PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)) return
+            try {
+                controller.transportControls.pause()
+                val current = _nowPlaying.value
+                val nowMs = elapsedRealtimeProvider()
+                _nowPlaying.value = current.copy(
+                    isPlaying = false,
+                    positionMs = current.extrapolatedPositionMs(nowMs),
+                    lastPositionUpdateElapsedMs = nowMs,
+                )
+            } catch (_: RuntimeException) {
+                // Best-effort pause during teardown.
+            }
         }
     }
 
     override fun releasePreviewOwnership() {
+        synchronized(stateLock) {
+            releasePreviewOwnershipLocked()
+        }
+    }
+
+    private fun releasePreviewOwnershipLocked() {
         _previewStartedByFlashpaper = false
         previewSessionToken = null
     }
@@ -408,30 +467,43 @@ class YouTubeMusicController(
             ?: ytmControllers.firstOrNull()
     }
 
-    private fun bindController(controller: MediaController?) {
+    private fun bindControllerLocked(controller: MediaController?, registerCallback: Boolean) {
         if (controller != null &&
             shouldRelinquishYouTubePreview(previewSessionToken, controller.sessionToken)
         ) {
-            releasePreviewOwnership()
+            releasePreviewOwnershipLocked()
         }
         if (activeController?.sessionToken == controller?.sessionToken) {
-            publishFromController(controller)
+            if (registerCallback && controller != null && activeControllerCallback == null) {
+                val cb = createControllerCallback(controller)
+                activeController = controller
+                activeControllerCallback = cb
+                controller.registerCallback(cb, mainHandler)
+            }
+            publishFromControllerLocked(controller)
             return
         }
-        activeController?.unregisterCallback(controllerCallback)
+        unbindControllerLocked()
         activeController = controller
-        if (controller != null) {
-            controller.registerCallback(controllerCallback, mainHandler)
+        if (controller != null && registerCallback) {
+            val cb = createControllerCallback(controller)
+            activeControllerCallback = cb
+            controller.registerCallback(cb, mainHandler)
         }
-        publishFromController(controller)
+        publishFromControllerLocked(controller)
     }
 
-    private fun unbindController() {
-        activeController?.unregisterCallback(controllerCallback)
+    private fun unbindControllerLocked() {
+        val prevController = activeController
+        val prevCallback = activeControllerCallback
+        if (prevController != null && prevCallback != null) {
+            runCatching { prevController.unregisterCallback(prevCallback) }
+        }
         activeController = null
+        activeControllerCallback = null
     }
 
-    private fun publishFromController(controller: MediaController?) {
+    private fun publishFromControllerLocked(controller: MediaController?) {
         if (controller == null) {
             // A missing session can be transient (an empty getActiveSessions
             // result). Keep ownership and the last known track; the session
@@ -483,20 +555,21 @@ class YouTubeMusicController(
         if (trackKey != null) {
             if (lastTrackKey != null && lastTrackKey != trackKey) {
                 // External track change ends Flashpaper preview ownership.
-                releasePreviewOwnership()
+                releasePreviewOwnershipLocked()
             }
             lastTrackKey = trackKey
         }
 
         val track = if (title != null) {
-            val externalUrl = canonicalId?.url
-                ?: PlaybackSong.buildYouTubeMusicSearchUrl(title = title, artist = artist.ifBlank { null })
+            // Only canonical 11-character YouTube Music track URLs belong in externalUrl /
+            // PlaybackMetadata.musicUrl (matching iOS). When no canonical ID is present, playback
+            // and saved-tap deep links synthesize a safe search URL from title + artist.
             MusicTrack(
                 title = title,
                 artist = artist,
                 album = album,
                 artworkUrl = artworkUrl,
-                externalUrl = externalUrl,
+                externalUrl = canonicalId?.url,
                 provider = MusicProviderType.YOUTUBE_MUSIC,
                 durationMs = durationMs,
                 positionMs = basePositionMs,

@@ -1,10 +1,28 @@
 // Shared by the Hosting predeploy hook, the renderer build and the contract tests.
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 
 export const FACES = ["Pen", "Body", "Bold", "Barlow", "Newsreader"];
+export const ASSET_TYPES = {
+  js: "text/javascript; charset=utf-8",
+  png: "image/png",
+  jpg: "image/jpeg",
+  woff2: "font/woff2",
+  txt: "text/plain; charset=utf-8",
+};
 export const WEB = new URL("public/join/", import.meta.url);
 export const SERVER = new URL("../invites/art/", import.meta.url);
+
+export function expectedArtworkNames() {
+  return ["background.png", "card.js", "LICENSES.txt", "paper.jpg", ...FACES.map(face => face + ".woff2")].sort();
+}
+
+function assertSupportedAssetName(name) {
+  const ext = name.split(".").pop();
+  if (!ext || !ASSET_TYPES[ext]) {
+    throw new Error("Unexpected invitation asset " + name);
+  }
+}
 
 function extract(editor, pattern) {
   const match = editor.match(pattern);
@@ -26,13 +44,18 @@ export function extractArtwork(editor) {
   files["LICENSES.txt"] = extract(editor, /<!-- (Copyright[\s\S]*?)-->/);
   const draw = extract(editor, /<script>\s*(function draw\(canvas, group, inviter,[\s\S]*?\n})\s*const card=/);
   files["card.js"] = "export " + draw + "\n";
+  for (const name of Object.keys(files)) assertSupportedAssetName(name);
   return files;
 }
 
-// Everything the invitation page loads under /join/assets/<version>/, in fingerprint order.
+// Everything the invitation page loads under /join/assets/<version>/, in deterministic fingerprint order.
+// Never scans directories with readdir(), so stray dotfiles (.DS_Store) or stale files can never enter assets.json.
 export async function pageAssets(web = WEB) {
-  const art = (await readdir(new URL("art/", web))).sort().map(name => "art/" + name);
-  return ["flashpaper.png", "open.js", ...art];
+  const art = expectedArtworkNames().map(name => "art/" + name);
+  const all = ["flashpaper.png", "open.js", ...art];
+  for (const name of all) assertSupportedAssetName(name);
+  void web;
+  return all;
 }
 
 // Fingerprint of the page assets. The renderer serves them itself under a path that
@@ -49,7 +72,13 @@ export async function assetVersion(web = WEB) {
 export async function prepare() {
   const editor = await readFile(new URL("../../../docs/invite-preview/editor.html", import.meta.url), "utf8");
   const files = extractArtwork(editor);
+  const expected = expectedArtworkNames();
+  const actual = Object.keys(files).sort();
+  if (actual.length !== expected.length || actual.some((name, idx) => name !== expected[idx])) {
+    throw new Error("Extracted invitation artwork does not match expected manifest");
+  }
   for (const out of [new URL("art/", WEB), SERVER]) {
+    await rm(out, { recursive: true, force: true });
     await mkdir(out, { recursive: true });
     for (const [name, data] of Object.entries(files)) await writeFile(new URL(name, out), data);
   }

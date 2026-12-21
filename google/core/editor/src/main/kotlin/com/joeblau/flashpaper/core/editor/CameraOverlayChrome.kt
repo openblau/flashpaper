@@ -209,6 +209,8 @@ fun CameraOverlayScaffold(
     onStrokeCancelled: (() -> Unit)? = null,
     haptics: HapticsEngine? = null,
     musicLabel: String = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
+    isRecording: Boolean = false,
+    onTextEdited: ((text: String, lineCount: Int, editRevision: Long) -> Unit)? = null,
     recordingProgressContent: (@Composable BoxScope.() -> Unit)? = null,
 ) {
     val currentOnFlip by rememberUpdatedState(onFlipCamera)
@@ -280,6 +282,7 @@ fun CameraOverlayScaffold(
                 state = editState.text,
                 isEditingText = editState.activeTool == CameraEditorTool.TEXT,
                 onTextChanged = onTextChanged,
+                onTextEdited = onTextEdited,
                 onTransformChanged = onTextTransformChanged,
                 captionResetRevision = editState.captionResetRevision,
                 onBackgroundTap = if (editState.activeTool == CameraEditorTool.TEXT) {
@@ -305,6 +308,7 @@ fun CameraOverlayScaffold(
             onFlipCamera = onFlipCamera,
             haptics = haptics,
             musicLabel = musicLabel,
+            isRecording = isRecording,
         )
     }
 }
@@ -318,6 +322,7 @@ fun CameraFloatingControls(
     modifier: Modifier = Modifier,
     haptics: HapticsEngine? = null,
     musicLabel: String = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
+    isRecording: Boolean = false,
 ) {
     if (editState.isEditing) return
     val edgePadding = CameraEditorPanelMetrics.FLOATING_BUTTON_EDGE_PADDING_DP.dp
@@ -327,19 +332,21 @@ fun CameraFloatingControls(
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val step = (maxWidth - edgePadding * 2 - target) / (overlayTools.size + 1)
         val stackSpacing = (step - target).coerceIn(0.dp, CameraEditorPanelMetrics.FLOATING_BUTTON_SPACING_DP.dp)
-        FloatingGlassControlButton(
-            icon = Icons.Rounded.Sensors,
-            contentDescription = "Sensors",
-            isActive = false,
-            activeColor = Color.White,
-            onClick = {
-                haptics?.play(HapticCue.TAP)
-                onOpenSensors()
-            },
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = edgePadding, bottom = edgePadding),
-        )
+        if (!isRecording) {
+            FloatingGlassControlButton(
+                icon = Icons.Rounded.Sensors,
+                contentDescription = "Sensors",
+                isActive = false,
+                activeColor = Color.White,
+                onClick = {
+                    haptics?.play(HapticCue.TAP)
+                    onOpenSensors()
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = edgePadding, bottom = edgePadding),
+            )
+        }
         Row(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -347,17 +354,19 @@ fun CameraFloatingControls(
             horizontalArrangement = Arrangement.spacedBy(stackSpacing),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            overlayTools.forEach { spec ->
-                FloatingGlassControlButton(
-                    icon = spec.tool.overlayIcon(),
-                    contentDescription = spec.label,
-                    isActive = editState.isToolActiveBadge(spec.tool),
-                    activeColor = Color(spec.activeColorArgb),
-                    onClick = {
-                        haptics?.play(HapticCue.TAP)
-                        onOpenTool(spec.tool)
-                    },
-                )
+            if (!isRecording) {
+                overlayTools.forEach { spec ->
+                    FloatingGlassControlButton(
+                        icon = spec.tool.overlayIcon(),
+                        contentDescription = spec.label,
+                        isActive = editState.isToolActiveBadge(spec.tool),
+                        activeColor = Color(spec.activeColorArgb),
+                        onClick = {
+                            haptics?.play(HapticCue.TAP)
+                            onOpenTool(spec.tool)
+                        },
+                    )
+                }
             }
             FloatingGlassControlButton(
                 icon = Icons.Rounded.FlipCameraIos,

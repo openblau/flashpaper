@@ -79,4 +79,25 @@ class PendingAccountStateTest {
         assertFalse(tracker.hasRequested(SensorSetting.LOCATION))
         assertTrue(SensorPermissionRequestTracker(preferences).hasRequested(SensorSetting.MOTION))
     }
+
+    // F115: phone invite links opened during a Demo session stay unassigned across Demo sign-out
+    // so the subsequent Google sign-in adopts them, and previously stranded demo keys migrate cleanly.
+    @Test
+    fun demoScopedPhoneLinksMigrateToUnassignedAndSurviveSignOutForGoogleSignIn() {
+        val preferences = preferences()
+        val demoUid = com.joeblau.flashpaper.core.cloud.GoogleAuthRepository.DEFAULT_DEMO_UID
+        val store = PendingPhoneLinkStore(preferences)
+
+        // Simulate a link stranded under demoUid by a prior build.
+        store.save(demoUid, "https://flashpaper-app.web.app/join/#demo-stranded")
+        assertNull(store.pendingFor(null))
+        store.migrateDemoScopedToUnassigned(demoUid)
+
+        // Now unassigned: visible while signed out / in demo, then claimed by real Google UID.
+        assertEquals("https://flashpaper-app.web.app/join/#demo-stranded", store.pendingFor(null)?.url)
+        val claimed = store.pendingFor("google-uid-123")
+        assertEquals("google-uid-123", claimed?.accountUid)
+        assertEquals("https://flashpaper-app.web.app/join/#demo-stranded", claimed?.url)
+        assertNull(store.pendingFor(demoUid))
+    }
 }

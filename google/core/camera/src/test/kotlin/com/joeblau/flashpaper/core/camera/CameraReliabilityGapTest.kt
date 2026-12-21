@@ -383,19 +383,26 @@ class CameraReliabilityGapTest {
     @Test
     fun replacingASoundtrackReleasesTheStaleGrantAndFailedOpensReleaseTheirOwn() {
         val context = RuntimeEnvironment.getApplication()
+        VideoSoundtrack.resetExportTrackingForTest()
+        val foreign = Uri.parse("content://synthetic.test/documents/unrelated-folder")
         val old = Uri.parse("content://synthetic.test/audio/old")
         val new = Uri.parse("content://synthetic.test/audio/new")
         val broken = Uri.parse("content://synthetic.test/audio/broken")
+        registerPlayableAudio(context, old)
         registerPlayableAudio(context, new)
-        val access = FakeDocumentAccess(persistable = true, initiallyPersisted = listOf(old))
+        val access = FakeDocumentAccess(persistable = true, initiallyPersisted = listOf(foreign))
+
+        VideoSoundtrack.open(context, old, access)
+        assertTrue(access.released.isEmpty())
+        assertEquals(listOf(foreign, old), access.persisted())
 
         VideoSoundtrack.open(context, new, access)
         assertEquals(listOf(old), access.released)
-        assertEquals(listOf(new), access.persisted())
+        assertEquals(listOf(foreign, new), access.persisted())
 
         assertTrue(runCatching { VideoSoundtrack.open(context, broken, access) }.isFailure)
         assertEquals(listOf(old, broken), access.released)
-        assertEquals(listOf(new), access.persisted())
+        assertEquals(listOf(foreign, new), access.persisted())
     }
 
     // MARK: - Helpers

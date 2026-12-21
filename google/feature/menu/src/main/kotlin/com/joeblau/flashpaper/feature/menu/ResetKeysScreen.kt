@@ -1,5 +1,6 @@
 package com.joeblau.flashpaper.feature.menu
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -113,8 +114,19 @@ class ResetKeysController(
     private val haptics: HapticsEngine? = null,
     private val onBeforeReset: (suspend () -> Unit)? = null,
 ) {
-    private val _uiState = MutableStateFlow(ResetKeysUiState())
+    private val _uiState = MutableStateFlow(
+        ResetKeysUiState(isResetting = pkiRepository.isResettingKeys.value),
+    )
     val uiState: StateFlow<ResetKeysUiState> = _uiState.asStateFlow()
+
+    val repositoryIsResetting: StateFlow<Boolean>
+        get() = pkiRepository.isResettingKeys
+
+    fun syncExternalResetState(inProgress: Boolean) {
+        _uiState.update { current ->
+            if (current.isResetting == inProgress) current else current.copy(isResetting = inProgress)
+        }
+    }
 
     suspend fun loadKeyInfo() {
         val bytes = runCatching { pkiRepository.keyByteCount() }.getOrNull()
@@ -154,7 +166,7 @@ class ResetKeysController(
      */
     suspend fun confirmReset(): Result<Unit> {
         val snapshot = _uiState.value
-        if (snapshot.isResetting) {
+        if (snapshot.isResetting || pkiRepository.isResettingKeys.value) {
             return Result.failure(IllegalStateException("Key reset already in progress."))
         }
         if (!ResetKeysValidator.isExactMatch(snapshot.confirmationInput)) {
@@ -238,14 +250,20 @@ fun ResetKeysScreen(
     modifier: Modifier = Modifier,
 ) {
     val uiState by controller.uiState.collectAsStateWithLifecycle()
+    val repoResetting by controller.repositoryIsResetting.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(controller) {
         controller.loadKeyInfo()
     }
+    LaunchedEffect(repoResetting) {
+        if (repoResetting) {
+            controller.syncExternalResetState(true)
+        }
+    }
 
     ResetKeysScreen(
-        uiState = uiState,
+        uiState = uiState.copy(isResetting = uiState.isResetting || repoResetting),
         onConfirmationInputChanged = controller::onConfirmationInputChanged,
         onClearInput = controller::clearInput,
         onConfirmReset = {
@@ -278,6 +296,9 @@ fun ResetKeysScreen(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    BackHandler(enabled = uiState.isResetting) {
+        // Destructive key reset is in flight; prevent dismissing the screen mid-operation.
+    }
     Scaffold(
         modifier = modifier,
         containerColor = FlashpaperColors.BackgroundDark,

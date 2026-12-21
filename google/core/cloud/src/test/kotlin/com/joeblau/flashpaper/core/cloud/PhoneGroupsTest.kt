@@ -43,11 +43,22 @@ class PhoneGroupsTest {
         val sender = PeerChannel(a, b.publicKey)
         val receiver = PeerChannel(b, a.publicKey)
         for (action in Action.entries) {
-            val frame = signal.copy(action = action, title = if (action == Action.INVITE || action == Action.UPDATE) "a".repeat(110) else "")
+            val frame = signal.copy(
+                action = action,
+                title = if (action == Action.INVITE || action == Action.UPDATE) "a".repeat(MAX_NORMALIZED_GROUP_TITLE_BYTES) else "",
+            )
             val box = sender.sealBytes(frame.encode())
             assertTrue(box.length <= 256)
             assertEquals(frame, GroupSignal.decode(receiver.decrypt(box), now / 1000))
         }
+        // Rolling-upgrade compatibility: legacy 110-byte frames still decode and normalize to 109 bytes (F082).
+        val legacy110 = signal.copy(action = Action.INVITE, title = "a".repeat(110))
+        val legacyBox = sender.sealBytes(legacy110.encode())
+        assertTrue(legacyBox.length <= 256)
+        assertEquals(
+            legacy110.copy(title = "a".repeat(MAX_NORMALIZED_GROUP_TITLE_BYTES)),
+            GroupSignal.decode(receiver.decrypt(legacyBox), now / 1000),
+        )
         assertTrue(runCatching { signal.copy(title = "x".repeat(111)).encode() }.isFailure)
         assertTrue(runCatching { GroupSignal.decode(bytes, now / 1000 + 86401) }.isFailure)
         assertTrue(runCatching { GroupSignal.decode(bytes.copyOf(50), now / 1000) }.isFailure)

@@ -177,16 +177,19 @@ class AppParityIntegrationTest {
             "sharedpref:peer_push_v1.xml",
             "sharedpref:paired_phones.xml",
             "sharedpref:peer_media_receipts.xml",
+            "sharedpref:sensor_permission_requests.xml",
+            "sharedpref:pending_phone_links.xml",
         )
-        for (ruleFile in listOf("backup_rules.xml", "data_extraction_rules.xml")) {
-            val content = File("src/main/res/xml/$ruleFile").readText()
-            for (exclusion in exclusions) {
-                val (domain, path) = exclusion.split(':', limit = 2)
-                assertTrue(
-                    "$ruleFile must exclude $domain/$path",
-                    content.contains("<exclude domain=\"$domain\" path=\"$path\""),
-                )
-            }
+        val backupRules = File("src/main/res/xml/backup_rules.xml").readText()
+        val dataExtractionRules = File("src/main/res/xml/data_extraction_rules.xml").readText()
+        val cloudBackupSection = dataExtractionRules.substringAfter("<cloud-backup").substringBefore("</cloud-backup>")
+        val deviceTransferSection = dataExtractionRules.substringAfter("<device-transfer").substringBefore("</device-transfer>")
+        for (exclusion in exclusions) {
+            val (domain, path) = exclusion.split(':', limit = 2)
+            val tag = "<exclude domain=\"$domain\" path=\"$path\""
+            assertTrue("backup_rules.xml must exclude $domain/$path", backupRules.contains(tag))
+            assertTrue("data_extraction_rules.xml <cloud-backup> must exclude $domain/$path", cloudBackupSection.contains(tag))
+            assertTrue("data_extraction_rules.xml <device-transfer> must exclude $domain/$path", deviceTransferSection.contains(tag))
         }
     }
 

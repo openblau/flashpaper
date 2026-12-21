@@ -54,6 +54,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -97,6 +98,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import coil3.imageLoader
 import coil3.request.ImageRequest
+import coil3.request.addLastModifiedToFileCacheKey
 import coil3.request.allowHardware
 import coil3.toBitmap
 import com.google.android.gms.common.ConnectionResult
@@ -115,10 +117,12 @@ import com.google.maps.android.compose.Polyline
 import com.google.maps.android.compose.rememberCameraPositionState
 import com.google.maps.android.compose.rememberUpdatedMarkerState
 import com.joeblau.flashpaper.core.design.FlashpaperColors
+import com.joeblau.flashpaper.core.model.AvatarUrlSecurity
 import com.joeblau.flashpaper.core.fx.isReduceMotionEnabled
 import com.joeblau.flashpaper.core.model.Formatters
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
@@ -633,6 +637,7 @@ fun PlaybackMapSurface(
     senderName: String?,
     senderAvatarUrl: String?,
     senderAvatarData: String? = null,
+    senderAvatarCacheKey: String? = null,
     viewerLatitude: Double?,
     viewerLongitude: Double?,
     controlState: PlaybackMapControlState,
@@ -673,16 +678,25 @@ fun PlaybackMapSurface(
     val reduceMotion = remember(context) { isReduceMotionEnabled(context) }
     // MarkerComposable snapshots its child. Load the portrait outside the marker
     // so the completed bitmap invalidates the snapshot, including on a card swipe.
-    var portrait by remember(senderAvatarData, senderAvatarUrl) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(senderAvatarData, senderAvatarUrl) {
+    var portrait by remember(senderAvatarData, senderAvatarUrl, senderAvatarCacheKey) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(senderAvatarData, senderAvatarUrl, senderAvatarCacheKey) {
         val bytes = senderAvatarData?.takeIf { it.length <= 43_692 }?.let {
             runCatching { java.util.Base64.getDecoder().decode(it) }.getOrNull()
         }
-        suspend fun load(model: Any): Bitmap? {
-            val request = ImageRequest.Builder(context).data(model).size(160).allowHardware(false).build()
-            return context.imageLoader.execute(request).image?.toBitmap()
+        suspend fun load(model: Any, cacheKey: String? = null): Bitmap? {
+            val builder = ImageRequest.Builder(context)
+                .data(model)
+                .size(160)
+                .allowHardware(false)
+                .addLastModifiedToFileCacheKey(true)
+            if (cacheKey != null) {
+                builder.memoryCacheKey(cacheKey)
+                builder.diskCacheKey(cacheKey)
+            }
+            return context.imageLoader.execute(builder.build()).image?.toBitmap()
         }
-        portrait = bytes?.let { load(it) } ?: senderAvatarUrl?.let { load(it) }
+        val sanitizedAvatarModel = AvatarUrlSecurity.sanitizeDisplayAvatarModel(senderAvatarUrl)
+        portrait = bytes?.let { load(it) } ?: sanitizedAvatarModel?.let { load(it, senderAvatarCacheKey) }
     }
     val useLiveGoogleMap = remember(context, isOnline) {
         isOnline && isGoogleMapsRuntimeReady(context)
@@ -747,6 +761,42 @@ fun PlaybackMapSurface(
     }
 }
 
+internal fun effectiveViewerLatLngForCameraKey(
+    framing: MapCameraFraming,
+    viewerLatLng: LatLng?,
+): LatLng? = if (framing == MapCameraFraming.BOTH_LOCATIONS) viewerLatLng else null
+
+/**
+ * Executes a discrete Google Maps camera transition while guaranteeing:
+ * - [CancellationException] is always rethrown so cancelling an in-flight animation never snaps
+ *   the camera to the cancelled stale pose via [move].
+ * - Non-cancellation animation failures fall back cleanly to [move].
+ * - Returns `true` iff the requested transition completed without throwing.
+ */
+internal suspend fun executeDiscretePlaybackCameraTransition(
+    reduceMotion: Boolean,
+    move: () -> Unit,
+    animate: suspend () -> Unit,
+): Boolean {
+    if (reduceMotion) {
+        return runCatching {
+            move()
+            true
+        }.getOrDefault(false)
+    }
+    return try {
+        animate()
+        true
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Throwable) {
+        runCatching {
+            move()
+            true
+        }.getOrDefault(false)
+    }
+}
+
 @Composable
 private fun LiveGooglePlaybackMap(
     senderLat: Double,
@@ -796,6 +846,7 @@ private fun LiveGooglePlaybackMap(
     var mapSize by remember { mutableStateOf(IntSize.Zero) }
     val contentPaddingVerticalPx = with(LocalDensity.current) { PlaybackMapContentBottomPadding.roundToPx() }
     var lastInteractiveMovedTilt by remember { mutableStateOf<Float?>(null) }
+    var discreteCameraTransitionRevision by remember { mutableLongStateOf(0L) }
 
     // Interactive tilt slider drag: stream live tilt directly via synchronous camera move()
     // (never queueing 280ms animate() calls per pixel).
@@ -811,6 +862,7 @@ private fun LiveGooglePlaybackMap(
                 if (!state.isTiltSliderExpanded || state.framing != MapCameraFraming.SENDER_ONLY) {
                     return@collect
                 }
+                discreteCameraTransitionRevision += 1L
                 val clampedTilt = PlaybackMapControlState.clampTilt(rawTilt, state.maxAllowedTiltDegrees)
                 lastInteractiveMovedTilt = clampedTilt
                 val cameraPos = CameraPosition.Builder()
@@ -823,12 +875,16 @@ private fun LiveGooglePlaybackMap(
             }
     }
 
+    // Only react to viewer GPS updates when framing both locations; routine GPS fixes in
+    // SENDER_ONLY framing must never cancel in-flight 2D/3D/zoom transitions (F127).
+    val cameraKeyViewerLatLng = effectiveViewerLatLngForCameraKey(controlState.framing, viewerLatLng)
+
     // Discrete camera updates (zoom +/-, 2D/3D toggle, framing toggle, new card coordinates).
     LaunchedEffect(
         mapLoaded,
         mapSize,
         senderLatLng,
-        viewerLatLng,
+        cameraKeyViewerLatLng,
         controlState.zoom,
         controlState.effectivePitchDegrees,
         controlState.effectiveBearingDegrees,
@@ -836,12 +892,13 @@ private fun LiveGooglePlaybackMap(
         reduceMotion,
     ) {
         if (!mapLoaded || isDraggingTilt.value) return@LaunchedEffect
+        val transitionRevision = ++discreteCameraTransitionRevision
         val livePosition = cameraPositionState.position
         val plan = planPlaybackCamera(
             senderLat = senderLat,
             senderLon = senderLon,
-            viewerLat = viewerLatLng?.latitude,
-            viewerLon = viewerLatLng?.longitude,
+            viewerLat = cameraKeyViewerLatLng?.latitude,
+            viewerLon = cameraKeyViewerLatLng?.longitude,
             controlState = controlState,
             committedDragTilt = lastInteractiveMovedTilt,
             camera = ObservedPlaybackCamera(
@@ -857,9 +914,14 @@ private fun LiveGooglePlaybackMap(
         )
         lastInteractiveMovedTilt = null
         val update = when (plan) {
-            // Camera is already at the final dragged tilt (skip a redundant 280ms animate()), or
-            // the viewport is too small to fit bounds yet (the mapSize key re-runs this effect).
-            PlaybackCameraPlan.AlreadyPositioned, PlaybackCameraPlan.AwaitLayout -> return@LaunchedEffect
+            PlaybackCameraPlan.AwaitLayout -> return@LaunchedEffect
+            PlaybackCameraPlan.AlreadyPositioned -> {
+                if (!isDraggingTilt.value && discreteCameraTransitionRevision == transitionRevision) {
+                    val settled = cameraPositionState.position
+                    latestOnCameraObserved(settled.zoom, settled.tilt)
+                }
+                return@LaunchedEffect
+            }
             is PlaybackCameraPlan.FitBounds -> {
                 val bounds = LatLngBounds.Builder()
                     .include(LatLng(plan.senderLat, plan.senderLon))
@@ -880,20 +942,16 @@ private fun LiveGooglePlaybackMap(
 
         // The Maps SDK can still reject a bounds update (for example if the view shrinks between
         // the layout check and the move); skip this pass rather than crash the playback screen.
-        val moveSafely = { runCatching { cameraPositionState.move(update) } }
-        if (reduceMotion) {
-            moveSafely()
-        } else {
-            runCatching { cameraPositionState.animate(update, durationMs = 280) }
-                .onFailure { moveSafely() }
-        }
-    }
-
-    // Reflect Google Maps pitch limits at low zoom back to the 3D tilt slider.
-    LaunchedEffect(cameraPositionState.isMoving) {
-        if (!cameraPositionState.isMoving && mapLoaded && !isDraggingTilt.value) {
-            val pos = cameraPositionState.position
-            latestOnCameraObserved(pos.zoom, pos.tilt)
+        // Always rethrow CancellationException so cancelled animations never snap to a stale pose
+        // or feed interrupted tilt into reflectCameraLimit() (F127).
+        val completed = executeDiscretePlaybackCameraTransition(
+            reduceMotion = reduceMotion,
+            move = { cameraPositionState.move(update) },
+            animate = { cameraPositionState.animate(update, durationMs = 280) },
+        )
+        if (completed && !isDraggingTilt.value && discreteCameraTransitionRevision == transitionRevision) {
+            val settled = cameraPositionState.position
+            latestOnCameraObserved(settled.zoom, settled.tilt)
         }
     }
 

@@ -48,7 +48,7 @@ struct CaptureSensorTests {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = GroupCapturePreferences(defaults: defaults)
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "test")
         prefs[sharing: .weather] = false
         prefs[sharing: .location] = false
         let settings = SensorSettingsViewController(preferences: prefs, locationStatus: { status },
@@ -84,7 +84,7 @@ struct CaptureSensorTests {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = GroupCapturePreferences(defaults: defaults)
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "test")
         prefs[sharing: .weather] = false
         var status = CLAuthorizationStatus.notDetermined
         var requests = 0
@@ -111,7 +111,7 @@ struct CaptureSensorTests {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = GroupCapturePreferences(defaults: defaults)
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "test")
         prefs[sharing: .location] = true
         prefs[sharing: .weather] = true
         prefs.reconcileLocationAuthorization(.denied)
@@ -381,6 +381,44 @@ struct CaptureSensorTests {
         #expect(revoked.snapshot(for: a).weatherArea == nil)
     }
 
+    @Test("Unscoped sensor preferences do not write legacy keys and configure reconciles revoked location")
+    func unscopedPreferencesAndDeferredLocationReconciliation() throws {
+        let suite = "Flashpaper.SensorTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Account A previously enabled location and weather sharing.
+        let scopedA = GroupCapturePreferences(defaults: defaults, account: "_A")
+        scopedA[sharing: .location] = true
+        scopedA[sharing: .weather] = true
+
+        // Cold launch with unscoped preferences (account == nil) and revoked location must not pollute legacy keys.
+        let unscoped = GroupCapturePreferences(defaults: defaults, account: nil)
+        #expect(!unscoped[sharing: .location])
+        #expect(!unscoped[sharing: .weather])
+        unscoped[sharing: .location] = true
+        unscoped.reconcileLocationAuthorization(.denied)
+        #expect(defaults.object(forKey: "camera.sharing.1") == nil)
+        #expect(defaults.object(forKey: "camera.sharing.8") == nil)
+
+        // When GroupSensorControls binds Account A with locationStatus == .denied, Account A's sharing flags are cleared.
+        var currentStatus = CLAuthorizationStatus.denied
+        let controls = GroupSensorControls(
+            preferences: GroupCapturePreferences(defaults: defaults, account: nil),
+            locationStatus: { currentStatus }
+        )
+        let group = CKRecord(recordType: "Group")
+        controls.configure(groups: [group], account: "_A")
+        #expect(!scopedA[sharing: .location])
+        #expect(!scopedA[sharing: .weather])
+
+        // Re-enabling Location Services later does NOT silently resume location/weather sharing.
+        currentStatus = .authorizedWhenInUse
+        controls.configure(groups: [group], account: "_A")
+        #expect(!scopedA[sharing: .location])
+        #expect(!scopedA[sharing: .weather])
+    }
+
     @Test func previousWeatherApprovalAndGlobalSensorSwitches() throws {
         let suite = "Flashpaper.SensorTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -436,7 +474,7 @@ struct CaptureSensorTests {
         let suite = "Flashpaper.LocationTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = GroupCapturePreferences(defaults: defaults)
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "test")
         prefs[sharing: .location] = true
         prefs[sharing: .weather] = true
         prefs[.location, "friends"] = true
@@ -519,7 +557,7 @@ struct CaptureSensorTests {
         let suite = "Flashpaper.WeatherTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = GroupCapturePreferences(defaults: defaults)
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "test")
         let point = CLLocation(latitude: 37.7749, longitude: -122.4194)
         let area = try #require(WeatherArea(location: point))
         #expect(area.center.distance(from: point) > 100)
@@ -715,7 +753,7 @@ struct CaptureSensorTests {
         let suite = "Flashpaper.GroupTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = GroupCapturePreferences(defaults: defaults)
+        let prefs = GroupCapturePreferences(defaults: defaults, account: "A")
         let zone = CKRecordZone.ID(zoneName: "Friends", ownerName: "Alex")
         let id = CKRecord.ID(recordName: "Team", zoneID: zone)
         let first = GroupCapturePreferences.key(account: "A", group: id)
@@ -729,7 +767,7 @@ struct CaptureSensorTests {
         }
         prefs[.motion, first] = true
         prefs[.location, second] = true
-        let restored = GroupCapturePreferences(defaults: defaults)
+        let restored = GroupCapturePreferences(defaults: defaults, account: "A")
         let point = CLLocation(latitude: 37.8, longitude: -122.45)
         func capture(_ key: String) -> CaptureSensors {
             restored.snapshot(for: key, location: point, address: "San Francisco", activity: .cycling)
@@ -763,5 +801,58 @@ struct CaptureSensorTests {
         let metadata = await movie.items.loadPlaybackMetadata()
         #expect(metadata.activity == .walking && metadata.sharedLocation == nil && metadata.address == nil)
         #expect(await MovieMetadataSnapshot.capture(group: "C").items.loadPlaybackMetadata().activity == nil)
+    }
+
+    @Test func locationTrackerCommitsValidFreshFixImmediatelyAndRejectsInvalidStaleOrOlderFixes() throws {
+        let now = Date()
+        var tracker = LocationSnapshotTracker()
+
+        // Invalid negative horizontalAccuracy fix is rejected at acceptance and freshness checks (F231).
+        let invalidAccuracy = CLLocation(
+            coordinate: .init(latitude: 37.7749, longitude: -122.4194),
+            altitude: 0,
+            horizontalAccuracy: -1,
+            verticalAccuracy: 10,
+            timestamp: now
+        )
+        #expect(tracker.accept(invalidAccuracy, now: now) == nil)
+        #expect(LocationSnapshot(location: invalidAccuracy, address: "SF").fresh(at: now) == nil)
+
+        // Stale fix older than maximumAge is rejected at acceptance (F231).
+        let staleFix = CLLocation(
+            coordinate: .init(latitude: 37.7749, longitude: -122.4194),
+            altitude: 0,
+            horizontalAccuracy: 15,
+            verticalAccuracy: 10,
+            timestamp: now.addingTimeInterval(-(LocationSnapshot.maximumAge + 5))
+        )
+        #expect(tracker.accept(staleFix, now: now) == nil)
+
+        // Valid fresh fix commits immediately before any async reverse geocoding completes (F129).
+        let freshFix = CLLocation(
+            coordinate: .init(latitude: 37.7749, longitude: -122.4194),
+            altitude: 0,
+            horizontalAccuracy: 12,
+            verticalAccuracy: 10,
+            timestamp: now.addingTimeInterval(-5)
+        )
+        let accepted = tracker.accept(freshFix, now: now)
+        let committed = try #require(accepted)
+        #expect(committed.location == freshFix && committed.address == nil)
+        #expect(tracker.current?.matches(freshFix) == true)
+
+        // Out-of-order older fix cannot overwrite a newer committed fix.
+        let olderFix = CLLocation(
+            coordinate: .init(latitude: 40.7128, longitude: -74.0060),
+            altitude: 0,
+            horizontalAccuracy: 10,
+            verticalAccuracy: 10,
+            timestamp: now.addingTimeInterval(-20)
+        )
+        #expect(tracker.accept(olderFix, now: now) == nil)
+        #expect(tracker.current?.matches(freshFix) == true)
+
+        tracker.clear()
+        #expect(tracker.current == nil)
     }
 }

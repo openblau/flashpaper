@@ -30,11 +30,46 @@ final class RefreshCoordinator {
         active = task
         return task
     }
+
+    func cancelAndReset() {
+        pending = nil
+        active?.cancel()
+        active = nil
+    }
 }
 
 nonisolated struct ZoneChangeSnapshot: Sendable {
     let records: [CKRecord]
-    let tokenData: Data?
+    let tokenData: Data
+}
+
+actor ZoneChangeSerializer {
+    private var runningKeys = Set<String>()
+    private var waiters = [String: [CheckedContinuation<Void, Never>]]()
+
+    func acquire(_ key: String) async {
+        if runningKeys.contains(key) {
+            await withCheckedContinuation { continuation in
+                waiters[key, default: []].append(continuation)
+            }
+        } else {
+            runningKeys.insert(key)
+        }
+    }
+
+    func release(_ key: String) {
+        if var queue = waiters[key], !queue.isEmpty {
+            let next = queue.removeFirst()
+            if queue.isEmpty {
+                waiters.removeValue(forKey: key)
+            } else {
+                waiters[key] = queue
+            }
+            next.resume()
+        } else {
+            runningKeys.remove(key)
+        }
+    }
 }
 
 nonisolated struct ZoneChangeStore: Sendable {
@@ -48,10 +83,9 @@ nonisolated struct ZoneChangeStore: Sendable {
 
     static func make(zoneID: CKRecordZone.ID, in database: CKDatabase,
                      recordType: CKRecord.RecordType, including additionalTypes: Set<CKRecord.RecordType>,
-                     desiredKeys: [CKRecord.FieldKey], defaults: UserDefaults = .standard) -> Self {
-        let account = defaults.string(forKey: Constant.currentUserRecordName) ?? "unknown"
+                     desiredKeys: [CKRecord.FieldKey], account: AccountScope) -> Self {
         let configuration = [
-            account, String(database.databaseScope.rawValue), zoneID.ownerName, zoneID.zoneName,
+            account.recordName, String(database.databaseScope.rawValue), zoneID.ownerName, zoneID.zoneName,
             recordType, additionalTypes.sorted().joined(separator: ","), desiredKeys.sorted().joined(separator: ","),
         ].joined(separator: "|")
         let key = SHA256.hash(data: Data(configuration.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -60,30 +94,44 @@ nonisolated struct ZoneChangeStore: Sendable {
     }
 
     private var directory: URL { root.appendingPathComponent(key, isDirectory: true) }
+    private var snapshotURL: URL { directory.appendingPathComponent("snapshot") }
     private var recordsURL: URL { directory.appendingPathComponent("records") }
     private var tokenURL: URL { directory.appendingPathComponent("token") }
+    var serializationKey: String { directory.path }
 
     func load() -> ZoneChangeSnapshot? {
+        if let data = try? Data(contentsOf: snapshotURL) {
+            guard let archive = try? NSKeyedUnarchiver.unarchivedObject(
+                ofClasses: [NSDictionary.self, NSString.self, NSArray.self, CKRecord.self, NSData.self],
+                from: data
+            ) as? [String: Any],
+                let records = archive["records"] as? [CKRecord],
+                let tokenData = archive["token"] as? Data,
+                !tokenData.isEmpty else { return nil }
+            return ZoneChangeSnapshot(records: records, tokenData: tokenData)
+        }
+        // Legacy two-file format: only valid when BOTH records and a non-empty token are readable.
         guard let data = try? Data(contentsOf: recordsURL),
+              let tokenData = try? Data(contentsOf: tokenURL),
+              !tokenData.isEmpty,
               let records = try? NSKeyedUnarchiver.unarchivedObject(
                 ofClasses: [NSArray.self, CKRecord.self], from: data
               ) as? [CKRecord] else { return nil }
-        return ZoneChangeSnapshot(records: records, tokenData: try? Data(contentsOf: tokenURL))
+        return ZoneChangeSnapshot(records: records, tokenData: tokenData)
     }
 
-    func save(records: [CKRecord], tokenData: Data?) throws {
+    func save(records: [CKRecord], tokenData: Data) throws {
+        guard !tokenData.isEmpty else { throw CocoaError(.fileWriteUnknown) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var localDirectory = directory
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? localDirectory.setResourceValues(values)
-        let archived = try NSKeyedArchiver.archivedData(withRootObject: records, requiringSecureCoding: true)
-        try archived.write(to: recordsURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        if let tokenData {
-            try tokenData.write(to: tokenURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        } else {
-            try? FileManager.default.removeItem(at: tokenURL)
-        }
+        let payload: NSDictionary = ["records": records, "token": tokenData]
+        let archived = try NSKeyedArchiver.archivedData(withRootObject: payload, requiringSecureCoding: true)
+        try archived.write(to: snapshotURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try? FileManager.default.removeItem(at: recordsURL)
+        try? FileManager.default.removeItem(at: tokenURL)
     }
 
     func clear() {
@@ -126,6 +174,7 @@ nonisolated enum CloudKitSyncError: Error, Equatable, LocalizedError, Sendable {
     case missingUserRecordID
     case missingShareReference
     case missingShareURL
+    case shareLinkNotPublic
     case missingSigningKeys
     case missingEncryptionKey
     case noRecipientsInGroup
@@ -156,6 +205,8 @@ nonisolated enum CloudKitSyncError: Error, Equatable, LocalizedError, Sendable {
             return "This group does not have an associated CloudKit share."
         case .missingShareURL:
             return "Could not generate an iCloud share link for this group."
+        case .shareLinkNotPublic:
+            return "This group’s iCloud share is private. Enable public link sharing to share an open invite link."
         case .missingSigningKeys:
             return "Local signing keys are unavailable."
         case .missingEncryptionKey:
@@ -299,6 +350,31 @@ nonisolated extension CKContainer {
         return CKRecord.Reference(recordID: recordID, action: .none)
     }
 
+    /// Verifies that the live iCloud account matches `AccountScope.current()`.
+    /// Clears the local session on `.noAccount`/`.restricted`/`.notAuthenticated` and triggers
+    /// `handleAccountChange()` on account mismatch so stale cross-account CloudKit I/O never runs.
+    func verifiedLiveAccountScope() async throws -> (userID: CKRecord.ID, scope: AccountScope) {
+        let status = try await accountStatus()
+        guard status == .available else {
+            if status == .noAccount || status == .restricted {
+                Task { @MainActor in await Self.clearAccountSession() }
+            }
+            throw CloudKitSyncError.accountUnavailable(status)
+        }
+        let liveID: CKRecord.ID
+        do {
+            liveID = try await userRecordID()
+        } catch let error as CKError where error.code == .notAuthenticated {
+            Task { @MainActor in await Self.clearAccountSession() }
+            throw error
+        }
+        guard let scope = AccountScope.current(), scope.recordName == liveID.recordName else {
+            Task { @MainActor in await self.handleAccountChange() }
+            throw CloudKitSyncError.remoteIdentityChanged
+        }
+        return (liveID, scope)
+    }
+
     /// Fetches a single record by deterministic ID without requiring any CloudKit queryable indexes.
     /// Returns `nil` when the record does not exist yet (`.unknownItem`), and rethrows real failures.
     func fetchRecordIfExists(for recordID: CKRecord.ID, in database: CKDatabase) async throws -> CKRecord? {
@@ -355,6 +431,8 @@ nonisolated extension CKContainer {
         return found
     }
 
+    private static let zoneChangeSerializer = ZoneChangeSerializer()
+
     /// Fetches all records of `recordType` in a custom/shared zone via `recordZoneChanges`,
     /// which requires no CloudKit queryable indexes on `recordName` or custom fields.
     func fetchAllRecordsInZone(zoneID: CKRecordZone.ID,
@@ -362,9 +440,11 @@ nonisolated extension CKContainer {
                                recordType: CKRecord.RecordType,
                                including additionalTypes: Set<CKRecord.RecordType> = [],
                                desiredKeys: [CKRecord.FieldKey],
+                               account: AccountScope,
                                allowsPartialRecordFailures: Bool = true) async throws -> [CKRecord] {
         try await scanZone(zoneID: zoneID, in: database, recordType: recordType, including: additionalTypes,
-                           desiredKeys: desiredKeys, allowsPartialRecordFailures: allowsPartialRecordFailures).records
+                           desiredKeys: desiredKeys, account: account,
+                           allowsPartialRecordFailures: allowsPartialRecordFailures).records
     }
 
     /// Like `fetchAllRecordsInZone`, and also reports whether every record in the zone was read.
@@ -373,10 +453,11 @@ nonisolated extension CKContainer {
                   recordType: CKRecord.RecordType,
                   including additionalTypes: Set<CKRecord.RecordType> = [],
                   desiredKeys: [CKRecord.FieldKey],
+                  account: AccountScope,
                   allowsPartialRecordFailures: Bool = true) async throws -> RecordScan {
         let store = ZoneChangeStore.make(
             zoneID: zoneID, in: database, recordType: recordType,
-            including: additionalTypes, desiredKeys: desiredKeys
+            including: additionalTypes, desiredKeys: desiredKeys, account: account
         )
         return try await Self.collectZoneChanges(
             store: store,
@@ -384,6 +465,10 @@ nonisolated extension CKContainer {
             failsOnRecordError: recordType == .group || !allowsPartialRecordFailures,
             isValidToken: { data in
                 (try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: data)) != nil
+            },
+            canSave: {
+                guard AccountScope.current() == account else { return false }
+                return (try? await self.userRecordID().recordName) == account.recordName
             },
             fetchPage: { tokenData in
                 let token = try tokenData.flatMap {
@@ -406,52 +491,65 @@ nonisolated extension CKContainer {
                                    recordTypes: Set<CKRecord.RecordType>,
                                    failsOnRecordError: Bool,
                                    isValidToken: (Data) -> Bool,
+                                   canSave: () async -> Bool = { true },
                                    fetchPage: (Data?) async throws -> ZoneChangePage) async throws -> RecordScan {
-        var snapshot = store.load()
-        if let tokenData = snapshot?.tokenData, !isValidToken(tokenData) { snapshot = nil }
-        if snapshot == nil { store.clear() }
-        var retriedExpiredToken = false
+        let serializationKey = store.serializationKey
+        await zoneChangeSerializer.acquire(serializationKey)
+        do {
+            var snapshot = store.load()
+            if let current = snapshot, !isValidToken(current.tokenData) { snapshot = nil }
+            if snapshot == nil { store.clear() }
+            var retriedExpiredToken = false
 
-        while true {
-            var recordsByID = Dictionary((snapshot?.records ?? []).map { ($0.recordID, $0) }) { _, latest in latest }
-            var activeToken = snapshot?.tokenData
-            var hasPartialFailure = false
-            do {
-                while true {
-                    try Task.checkCancellation()
-                    let page = try await fetchPage(activeToken)
-                    for (_, modification) in page.modifications {
-                        switch modification {
-                        case let .success(record):
-                            if recordTypes.contains(record.recordType) {
-                                recordsByID[record.recordID] = record
+            while true {
+                var recordsByID = Dictionary((snapshot?.records ?? []).map { ($0.recordID, $0) }) { _, latest in latest }
+                var activeToken = snapshot?.tokenData
+                var hasPartialFailure = false
+                do {
+                    while true {
+                        try Task.checkCancellation()
+                        let page = try await fetchPage(activeToken)
+                        for (_, modification) in page.modifications {
+                            switch modification {
+                            case let .success(record):
+                                if recordTypes.contains(record.recordType) {
+                                    recordsByID[record.recordID] = record
+                                }
+                            case let .failure(error):
+                                if failsOnRecordError { throw error }
+                                hasPartialFailure = true
+                                AppLogger.cloudKit.error("Zone change fetch failed: \(error.localizedDescription, privacy: .public)")
                             }
-                        case let .failure(error):
-                            if failsOnRecordError { throw error }
-                            hasPartialFailure = true
-                            AppLogger.cloudKit.error("Zone change fetch failed: \(error.localizedDescription, privacy: .public)")
+                        }
+                        for deletion in page.deletions {
+                            recordsByID.removeValue(forKey: deletion)
+                        }
+                        activeToken = page.tokenData
+                        if !page.moreComing { break }
+                    }
+
+                    if !hasPartialFailure {
+                        if let token = activeToken, isValidToken(token), await canSave() {
+                            do {
+                                try store.save(records: Array(recordsByID.values), tokenData: token)
+                            } catch {
+                                AppLogger.cloudKit.notice("Zone change checkpoint could not be saved; the next scan will replay")
+                            }
+                        } else if activeToken == nil {
+                            store.clear()
                         }
                     }
-                    for deletion in page.deletions {
-                        recordsByID.removeValue(forKey: deletion)
-                    }
-                    activeToken = page.tokenData
-                    if !page.moreComing { break }
+                    await zoneChangeSerializer.release(serializationKey)
+                    return RecordScan(records: Array(recordsByID.values), isComplete: !hasPartialFailure)
+                } catch let error as CKError where error.code == .changeTokenExpired && !retriedExpiredToken {
+                    retriedExpiredToken = true
+                    snapshot = nil
+                    store.clear()
                 }
-
-                if !hasPartialFailure {
-                    do {
-                        try store.save(records: Array(recordsByID.values), tokenData: activeToken)
-                    } catch {
-                        AppLogger.cloudKit.notice("Zone change checkpoint could not be saved; the next scan will replay")
-                    }
-                }
-                return RecordScan(records: Array(recordsByID.values), isComplete: !hasPartialFailure)
-            } catch let error as CKError where error.code == .changeTokenExpired && !retriedExpiredToken {
-                retriedExpiredToken = true
-                snapshot = nil
-                store.clear()
             }
+        } catch {
+            await zoneChangeSerializer.release(serializationKey)
+            throw error
         }
     }
 

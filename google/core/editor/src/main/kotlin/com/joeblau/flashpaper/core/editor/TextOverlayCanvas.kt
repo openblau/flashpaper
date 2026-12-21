@@ -64,6 +64,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -98,29 +99,65 @@ private object SuppressingTextToolbar : TextToolbar {
 internal class CaptionTextSyncBuffer(
     initialText: String,
     initialResetRevision: Int = 0,
+    initialEditRevision: Long = 0L,
 ) {
     private var lastObservedExternal: String = initialText
     private var lastObservedResetRevision: Int = initialResetRevision
+    private var lastObservedEditRevision: Long = initialEditRevision
+    private var nextLocalEditRevision: Long = maxOf(0L, initialEditRevision)
+    private var activeLocalMinRevision: Long = nextLocalEditRevision + 1L
+    private var latestLocalEditRevision: Long = initialEditRevision
     private val pendingDispatched = ArrayDeque<String>()
 
-    fun recordLocalEdit(text: String) {
+    fun recordLocalEdit(text: String): Long {
+        nextLocalEditRevision += 1L
+        latestLocalEditRevision = nextLocalEditRevision
         pendingDispatched.addLast(text)
         if (pendingDispatched.size > 64) {
             pendingDispatched.removeFirst()
         }
+        return latestLocalEditRevision
     }
 
     fun reconcileExternal(
         externalText: String,
         currentLocalText: String,
         externalResetRevision: Int = lastObservedResetRevision,
+        externalEditRevision: Long? = null,
     ): String? {
         if (externalResetRevision != lastObservedResetRevision) {
             lastObservedResetRevision = externalResetRevision
             lastObservedExternal = externalText
             pendingDispatched.clear()
+            val nextRev = externalEditRevision ?: 0L
+            lastObservedEditRevision = nextRev
+            nextLocalEditRevision = maxOf(nextLocalEditRevision, nextRev)
+            activeLocalMinRevision = nextLocalEditRevision + 1L
+            latestLocalEditRevision = nextRev
             return if (externalText != currentLocalText) externalText else null
         }
+
+        if (externalEditRevision != null) {
+            if (externalEditRevision == lastObservedEditRevision && externalText == lastObservedExternal) {
+                return null
+            }
+            val isLocalEcho = externalEditRevision in activeLocalMinRevision..latestLocalEditRevision &&
+                (externalEditRevision != lastObservedEditRevision || externalText == lastObservedExternal)
+            lastObservedExternal = externalText
+            lastObservedEditRevision = externalEditRevision
+            if (isLocalEcho) {
+                if (externalEditRevision == latestLocalEditRevision) {
+                    pendingDispatched.clear()
+                }
+                return null
+            }
+            pendingDispatched.clear()
+            nextLocalEditRevision = maxOf(nextLocalEditRevision, externalEditRevision)
+            activeLocalMinRevision = nextLocalEditRevision + 1L
+            latestLocalEditRevision = externalEditRevision
+            return if (externalText != currentLocalText) externalText else null
+        }
+
         if (externalText == lastObservedExternal) return null
         lastObservedExternal = externalText
         val idx = pendingDispatched.lastIndexOf(externalText)
@@ -220,12 +257,58 @@ fun TextOverlayCanvas(
         rotationDeltaDegrees: Float,
     ) -> Unit,
     modifier: Modifier = Modifier,
-    maxLines: Int = Int.MAX_VALUE,
+    maxLines: Int = state.maxLines,
     captionResetRevision: Int = 0,
     onBackgroundTap: (() -> Unit)? = null,
+    onTextEdited: ((text: String, lineCount: Int, editRevision: Long) -> Unit)? = null,
 ) {
     if (!isEditingText && !state.hasText) return
 
+    val effectiveMaxLines = when {
+        maxLines != Int.MAX_VALUE && maxLines > 0 -> maxLines
+        state.maxLines > 0 -> state.maxLines
+        else -> Int.MAX_VALUE
+    }
+
+    // Pin canvas artwork typography to image-space dp (fontScale = 1f) so live preview,
+    // maxLines enforcement, and StaticLayout export match 1:1 across all Android font scales.
+    val hostDensity = LocalDensity.current
+    val imageSpaceDensity = remember(hostDensity.density) {
+        Density(density = hostDensity.density, fontScale = 1f)
+    }
+
+    CompositionLocalProvider(LocalDensity provides imageSpaceDensity) {
+        TextOverlayCanvasContent(
+            state = state,
+            isEditingText = isEditingText,
+            onTextChanged = onTextChanged,
+            onTextEdited = onTextEdited,
+            onTransformChanged = onTransformChanged,
+            modifier = modifier,
+            maxLines = effectiveMaxLines,
+            captionResetRevision = captionResetRevision,
+            onBackgroundTap = onBackgroundTap,
+        )
+    }
+}
+
+@Composable
+private fun TextOverlayCanvasContent(
+    state: TextOverlayState,
+    isEditingText: Boolean,
+    onTextChanged: (String, Int) -> Unit,
+    onTextEdited: ((text: String, lineCount: Int, editRevision: Long) -> Unit)?,
+    onTransformChanged: (
+        deltaNormalizedX: Float,
+        deltaNormalizedY: Float,
+        scaleFactor: Float,
+        rotationDeltaDegrees: Float,
+    ) -> Unit,
+    modifier: Modifier,
+    maxLines: Int,
+    captionResetRevision: Int,
+    onBackgroundTap: (() -> Unit)?,
+) {
     val density = LocalDensity.current
     val shadowBlurPx = with(density) { TextOverlayState.SHADOW_RADIUS_DP.dp.toPx() }
     val captionTextStyle = remember(state.colorArgb, state.fontSizeSp, shadowBlurPx) {
@@ -243,6 +326,8 @@ fun TextOverlayCanvas(
     }
 
     val currentState by rememberUpdatedState(state)
+    val currentOnTextChanged by rememberUpdatedState(onTextChanged)
+    val currentOnTextEdited by rememberUpdatedState(onTextEdited)
     val currentOnTransform by rememberUpdatedState(onTransformChanged)
     val currentOnBackgroundTap by rememberUpdatedState(onBackgroundTap)
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
@@ -392,7 +477,13 @@ fun TextOverlayCanvas(
             val focusRequester = remember { FocusRequester() }
             val keyboardController = LocalSoftwareKeyboardController.current
             val textMeasurer = rememberTextMeasurer()
-            val syncBuffer = remember { CaptionTextSyncBuffer(state.text, captionResetRevision) }
+            val syncBuffer = remember {
+                CaptionTextSyncBuffer(
+                    initialText = state.text,
+                    initialResetRevision = captionResetRevision,
+                    initialEditRevision = state.editRevision,
+                )
+            }
             var textFieldValue by remember {
                 mutableStateOf(
                     TextFieldValue(
@@ -401,16 +492,19 @@ fun TextOverlayCanvas(
                     ),
                 )
             }
-            val externalUpdate = syncBuffer.reconcileExternal(
-                externalText = state.text,
-                currentLocalText = textFieldValue.text,
-                externalResetRevision = captionResetRevision,
-            )
-            if (externalUpdate != null) {
-                textFieldValue = TextFieldValue(
-                    text = externalUpdate,
-                    selection = TextRange(externalUpdate.length),
+            LaunchedEffect(state.text, state.editRevision, captionResetRevision) {
+                val externalUpdate = syncBuffer.reconcileExternal(
+                    externalText = state.text,
+                    currentLocalText = textFieldValue.text,
+                    externalResetRevision = captionResetRevision,
+                    externalEditRevision = state.editRevision.takeIf { currentOnTextEdited != null || it > 0L },
                 )
+                if (externalUpdate != null) {
+                    textFieldValue = TextFieldValue(
+                        text = externalUpdate,
+                        selection = TextRange(externalUpdate.length),
+                    )
+                }
             }
             val innerMaxWidthPx = with(density) {
                 ((maxTextBoxWidthDp - 16f).coerceAtLeast(1f)).dp.roundToPx()
@@ -451,8 +545,13 @@ fun TextOverlayCanvas(
                         }
                         textFieldValue = proposed
                         if (textChanged) {
-                            syncBuffer.recordLocalEdit(proposed.text)
-                            onTextChanged(proposed.text, renderedLineCount)
+                            val editRevision = syncBuffer.recordLocalEdit(proposed.text)
+                            val revisionCallback = currentOnTextEdited
+                            if (revisionCallback != null) {
+                                revisionCallback(proposed.text, renderedLineCount, editRevision)
+                            } else {
+                                currentOnTextChanged(proposed.text, renderedLineCount)
+                            }
                         }
                     },
                     textStyle = captionTextStyle,
@@ -514,19 +613,11 @@ fun renderTextToBitmap(
     return bitmap
 }
 
-/**
- * Draws [TextOverlayState] directly onto [canvas] using Android [StaticLayout] so multi-line
- * centered captions, heavy typography, shadow, scale, and rotation match Compose 1:1.
- */
-fun renderTextOntoCanvas(
-    canvas: android.graphics.Canvas,
+internal fun buildCaptionStaticLayout(
     state: TextOverlayState,
     widthPx: Int,
-    heightPx: Int,
     referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
-) {
-    if (!state.hasText || widthPx <= 0 || heightPx <= 0) return
-
+): StaticLayout {
     val safeRefWidth = if (referenceWidthDp.isFinite() && referenceWidthDp > 0f) {
         referenceWidthDp
     } else {
@@ -549,11 +640,37 @@ fun renderTextOntoCanvas(
 
     val (minTextWidthPx, maxTextWidthPx) = captionTextWidthBoundsPx(widthPx, safeRefWidth)
 
-    val layout = StaticLayout.Builder
+    val fullLayout = StaticLayout.Builder
         .obtain(clamped.text, 0, clamped.text.length, textPaint, maxTextWidthPx)
         .setAlignment(Layout.Alignment.ALIGN_CENTER)
         .setIncludePad(EXPORT_TEXT_INCLUDE_FONT_PADDING)
+        .apply {
+            if (clamped.maxLines != Int.MAX_VALUE) {
+                setMaxLines(clamped.maxLines)
+            }
+        }
         .build()
+
+    // Android's StaticLayout.Builder.setMaxLines(N) without ellipsize still retains lines > N
+    // in layout.lineCount and layout.height; truncate the rendered slice to line N's end so
+    // exported captions never render hidden lines beyond maxLines.
+    val visibleText = if (clamped.maxLines != Int.MAX_VALUE && fullLayout.lineCount > clamped.maxLines) {
+        val endOffset = fullLayout.getLineEnd(clamped.maxLines - 1).coerceIn(0, clamped.text.length)
+        clamped.text.substring(0, endOffset).removeSuffix("\n").removeSuffix("\r")
+    } else {
+        clamped.text
+    }
+
+    val layout = if (visibleText.length != clamped.text.length) {
+        StaticLayout.Builder
+            .obtain(visibleText, 0, visibleText.length, textPaint, maxTextWidthPx)
+            .setAlignment(Layout.Alignment.ALIGN_CENTER)
+            .setIncludePad(EXPORT_TEXT_INCLUDE_FONT_PADDING)
+            .setMaxLines(clamped.maxLines)
+            .build()
+    } else {
+        fullLayout
+    }
 
     var maxLineWidth = 0f
     for (line in 0 until layout.lineCount) {
@@ -565,15 +682,46 @@ fun renderTextOntoCanvas(
         maxTextWidthPx = maxTextWidthPx,
     )
 
-    val fittedLayout = if (effectiveLayoutWidth < maxTextWidthPx) {
-        StaticLayout.Builder
-            .obtain(clamped.text, 0, clamped.text.length, textPaint, effectiveLayoutWidth)
+    return if (effectiveLayoutWidth < maxTextWidthPx) {
+        val candidate = StaticLayout.Builder
+            .obtain(visibleText, 0, visibleText.length, textPaint, effectiveLayoutWidth)
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
             .setIncludePad(EXPORT_TEXT_INCLUDE_FONT_PADDING)
+            .apply {
+                if (clamped.maxLines != Int.MAX_VALUE) {
+                    setMaxLines(clamped.maxLines)
+                }
+            }
             .build()
+        if (clamped.maxLines != Int.MAX_VALUE && candidate.lineCount > clamped.maxLines) {
+            layout
+        } else {
+            candidate
+        }
     } else {
         layout
     }
+}
+
+/**
+ * Draws [TextOverlayState] directly onto [canvas] using Android [StaticLayout] so multi-line
+ * centered captions, heavy typography, shadow, scale, and rotation match Compose 1:1.
+ */
+fun renderTextOntoCanvas(
+    canvas: android.graphics.Canvas,
+    state: TextOverlayState,
+    widthPx: Int,
+    heightPx: Int,
+    referenceWidthDp: Float = DEFAULT_DRAWING_REFERENCE_WIDTH_DP,
+) {
+    if (!state.hasText || widthPx <= 0 || heightPx <= 0) return
+
+    val clamped = state.clamped()
+    val fittedLayout = buildCaptionStaticLayout(
+        state = clamped,
+        widthPx = widthPx,
+        referenceWidthDp = referenceWidthDp,
+    )
 
     val centerX = clamped.normalizedX * widthPx.toFloat()
     val centerY = clamped.normalizedY * heightPx.toFloat()

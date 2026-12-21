@@ -94,3 +94,16 @@ for (const [status, message] of [
     assert.deepEqual(calls, ['POST ' + app, 'GET ' + beta, 'DELETE ' + app + '/123']);
   });
 }
+
+test('completed release with omitted versionCodes proceeds cleanly and malformed versionCodes aborts', async () => {
+  const { calls, request } = mockPlay({ releases: [{ status: 'completed' }] });
+  await publish({ ...input, request });
+  assert.deepEqual(calls, [
+    'POST ' + app, 'GET ' + beta, 'POST ' + upload, 'PUT ' + beta,
+    'POST ' + app + '/123:commit?changesInReviewBehavior=ERROR_IF_IN_REVIEW',
+  ]);
+
+  const bad = mockPlay({ releases: [{ status: 'completed', versionCodes: '19' }] });
+  await assert.rejects(publish({ ...input, request: bad.request }), /malformed Open testing versionCodes/);
+  assert.deepEqual(bad.calls, ['POST ' + app, 'GET ' + beta, 'DELETE ' + app + '/123']);
+});

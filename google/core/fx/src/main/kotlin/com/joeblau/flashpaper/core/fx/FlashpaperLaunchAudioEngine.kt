@@ -635,8 +635,8 @@ object WavPcmMixer {
                 val rightDelay = params.rightDelay
                 val shadowMix = params.shadowMix
                 if (shadowMix == 0f) {
-                    val limitL = min(sampleCount, totalFrames - leftDelay)
-                    val limitR = min(sampleCount, totalFrames - rightDelay)
+                    val limitL = min(sampleCount, totalFrames - leftDelay).coerceAtLeast(0)
+                    val limitR = min(sampleCount, totalFrames - rightDelay).coerceAtLeast(0)
                     val commonLimit = min(limitL, limitR)
                     for (i in 0 until commonLimit) {
                         val raw = samples[i]
@@ -939,12 +939,50 @@ class FlashpaperLaunchAudioEngine internal constructor(
     @Volatile
     private var finished: Boolean = false
 
+    private var onFinishCallback: (() -> Unit)? = null
+    private var fadeForCameraHandoff: Boolean = false
+
     /**
-     * Optional camera microphone restoration callback invoked **at most once** when the launch cue
-     * ends, fades out before `0.86s` interaction handoff, or is skipped by the user.
+     * Atomically attaches a one-shot camera handoff callback under [lock] and arms the 60 ms
+     * pre-handoff fade-out in [update]. If launch audio has already finished, [callback] runs
+     * immediately and `false` is returned.
      */
-    @Volatile
-    var onFinish: (() -> Unit)? = null
+    fun attachOnFinish(callback: () -> Unit): Boolean {
+        val alreadyFinished = synchronized(lock) {
+            if (finished) {
+                true
+            } else {
+                val previous = onFinishCallback
+                onFinishCallback = if (previous == null) {
+                    callback
+                } else {
+                    {
+                        previous()
+                        callback()
+                    }
+                }
+                fadeForCameraHandoff = true
+                false
+            }
+        }
+        if (alreadyFinished) {
+            callback()
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Marks whether launch audio should fade linearly over the final 60 ms and stop by `0.86s`
+     * interaction handoff (enabled whenever cold-launching into the live Camera screen).
+     */
+    fun setFadeOutBeforeInteraction(enabled: Boolean) {
+        synchronized(lock) {
+            if (!finished) {
+                fadeForCameraHandoff = enabled || onFinishCallback != null
+            }
+        }
+    }
 
     val isUsingSpatialMix: Boolean
         get() = usingSpatialMix
@@ -1261,12 +1299,16 @@ class FlashpaperLaunchAudioEngine internal constructor(
      * Updates the launch audio handoff fade as the overlay approaches interactive handoff (`0.86s`).
      *
      * Mirrors `FlashpaperLaunchSound.update(timeUntilInteraction:)`:
-     * - Leaves the entire reverb tail audible during onboarding when `onFinish == null`.
-     * - If the camera is waiting (`onFinish != null`), fades linearly over the final `60ms` and
-     *   invokes [finish] once `timeUntilInteractionSec <= 0`.
+     * - Leaves the entire reverb tail audible during onboarding when neither [attachOnFinish] nor
+     *   [setFadeOutBeforeInteraction] has armed the camera handoff fade.
+     * - If the camera is waiting, fades linearly over the final `60ms` and invokes [finish] once
+     *   `timeUntilInteractionSec <= 0`.
      */
     fun update(timeUntilInteractionSec: Float) {
-        if (finished || paused || onFinish == null) return
+        val shouldFade = synchronized(lock) {
+            !finished && !paused && (fadeForCameraHandoff || onFinishCallback != null)
+        }
+        if (!shouldFade) return
         if (timeUntilInteractionSec <= 0f) {
             finish()
             return
@@ -1286,8 +1328,8 @@ class FlashpaperLaunchAudioEngine internal constructor(
 
     /**
      * Stops playback immediately, dispatches `AudioTrack` stop/release onto the single-threaded
-     * background audio executor, clears [current], and invokes [onFinish] at most once.
-     * Strictly idempotent.
+     * background audio executor, clears [current], and invokes any attached finish callback at
+     * most once. Strictly idempotent.
      */
     fun finish() {
         val trackToRelease: LaunchAudioTrack?
@@ -1298,8 +1340,9 @@ class FlashpaperLaunchAudioEngine internal constructor(
             trackToRelease = audioTrack
             audioTrack = null
             preparedPcm = null
-            callback = onFinish
-            onFinish = null
+            callback = onFinishCallback
+            onFinishCallback = null
+            fadeForCameraHandoff = false
         }
 
         currentRef.compareAndSet(this, null)

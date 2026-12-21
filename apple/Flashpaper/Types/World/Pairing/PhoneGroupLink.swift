@@ -30,10 +30,13 @@ nonisolated struct PhoneGroupLink {
 
     init(owner: Data, offer: GroupSignal) throws {
         guard owner.count == 32, offer.action == .invite, offer.generation / 1000 == offer.sentAt,
-              offer.title == normalizeGroupTitle(offer.title) else { throw PushError.invalid }
+              offer.title == normalizeGroupTitle(offer.title),
+              offer.title.utf8.count <= maxNormalizedGroupTitleBytes else { throw PushError.invalid }
         self.owner = owner
         self.offer = offer
-        bytes = try owner + offer.encode()
+        let encoded = try owner + offer.encode()
+        guard encoded.count <= 194, encoded.pushBase64.utf8.count <= 259 else { throw PushError.invalid }
+        bytes = encoded
     }
 
     /// `ownerMinted` is only for links this phone created and stored. Their generation came from this phone's
@@ -45,7 +48,7 @@ nonisolated struct PhoneGroupLink {
         let token = text[text.index(after: separator)...]
         guard path == Self.landing || path == Self.landing + "invite" || text.hasPrefix(Self.app),
               (115...259).contains(token.utf8.count), let raw = Data(pushBase64: String(token)),
-              raw.count > 85 else { throw PushError.invalid }
+              (86...194).contains(raw.count) else { throw PushError.invalid }
         let body = Data(raw.dropFirst(32))
         let sent = body.withUnsafeBytes { Int64(bigEndian: $0.loadUnaligned(fromByteOffset: 5, as: Int64.self)) }
         let signal = try GroupSignal.decode(body, now: ownerMinted ? max(now / 1000, sent) : now / 1000)
@@ -219,6 +222,46 @@ extension PeerPush {
         defaults.removeObject(forKey: slot)
     }
 
+    static let pendingLinkJoinPrefix = "peer.link.join."
+
+    private func pendingLinkJoinSlot(for row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) -> String {
+        Self.pendingLinkJoinPrefix + key.publicKey.rawRepresentation.pushBase64 + "." + row.group.uuidString + "." + row.peer.pushBase64
+    }
+
+    func savePendingLinkJoin(route: String, box: String, for row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) {
+        try? saveCredential([String(row.generation), route, box], for: pendingLinkJoinSlot(for: row, key: key))
+    }
+
+    func pendingLinkJoin(for row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) -> (route: String, box: String)? {
+        guard let stored = storedCredential(for: pendingLinkJoinSlot(for: row, key: key)),
+              stored.count == 3, Int64(stored[0]) == row.generation else { return nil }
+        return (stored[1], stored[2])
+    }
+
+    func clearPendingLinkJoin(for row: PhoneMembership, key: Curve25519.KeyAgreement.PrivateKey) {
+        removeCredential(for: pendingLinkJoinSlot(for: row, key: key))
+    }
+
+    func clearPendingLinkJoins(with peer: Data, key: Curve25519.KeyAgreement.PrivateKey) {
+        let prefix = Self.pendingLinkJoinPrefix + key.publicKey.rawRepresentation.pushBase64 + "."
+        let suffix = "." + peer.pushBase64
+        for slot in defaults.dictionaryRepresentation().keys where slot.hasPrefix(prefix) && slot.hasSuffix(suffix) {
+            removeCredential(for: slot)
+        }
+    }
+
+    func storedLinkGroupIDs(for owner: Data) -> Set<UUID> {
+        let prefix = linkPrefix(owner)
+        let now = linkTime
+        var groups = Set<UUID>()
+        for (slot, _) in defaults.dictionaryRepresentation() where slot.hasPrefix(prefix) {
+            guard let stored = storedCredential(for: slot), let text = stored.first,
+                  let link = try? PhoneGroupLink(text, now: now, ownerMinted: true) else { continue }
+            groups.insert(link.offer.group)
+        }
+        return groups
+    }
+
     func createLink(for record: CKRecord) async throws -> URL {
         guard let key = identity(), let token, let group = UUID(uuidString: record.recordID.recordName),
               let saved = ownedRecord(group), saved.recordID == record.recordID else { throw PushError.unavailable }
@@ -230,7 +273,10 @@ extension PeerPush {
         let link = try PhoneGroupLink(owner: owner, offer: offer)
         let credential = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).pushBase64 }
         try await post(["action": "register", "token": token, "route": link.route, "owner": credential])
-        guard identity()?.publicKey.rawRepresentation == owner, ownedRecord(group) != nil else { throw PushError.invalid }
+        guard identity()?.publicKey.rawRepresentation == owner, ownedRecord(group) != nil else {
+            await revokeRoute(link.route, owner: credential)
+            throw PushError.invalid
+        }
         try saveLink(link, credential: credential, now: linkTime)
         let admin = ProfileName.sender(Current.cloudKitUserSubject.value?[UserAliasKey.name] as? String)
             ?? ProfileName.cachedSender()
@@ -245,15 +291,15 @@ extension PeerPush {
                 if let stored = storedCredential(for: name), stored.count >= 2 {
                     let expiredRoute = String(name.dropFirst(prefix.count))
                     let expiredCred = stored[1]
-                    Task { try? await self.post(["action": "revoke", "route": expiredRoute, "owner": expiredCred]) }
+                    Task { await self.revokeRoute(expiredRoute, owner: expiredCred) }
                 }
                 removeCredential(for: name)
                 continue
             }
         }
         let generationSlot = "peer.invite.generation." + link.owner.pushBase64 + "." + link.offer.group.uuidString
-        let previous = Int64(defaults.double(forKey: generationSlot))
-        defaults.set(max(previous, link.offer.generation), forKey: generationSlot)
+        let previous = (defaults.object(forKey: generationSlot) as? NSNumber)?.int64Value ?? 0
+        defaults.set(NSNumber(value: max(previous, link.offer.generation)), forKey: generationSlot)
         try saveCredential([link.url.absoluteString, credential], for: prefix + link.route)
     }
 
@@ -266,7 +312,7 @@ extension PeerPush {
             let route = String(slot.dropFirst(prefix.count))
             let credential = stored[1]
             removeCredential(for: slot)
-            Task { try? await self.post(["action": "revoke", "route": route, "owner": credential]) }
+            Task { await self.revokeRoute(route, owner: credential) }
         }
     }
 
@@ -277,19 +323,37 @@ extension PeerPush {
         let channel = try PeerChannel(local: key, peer: link.owner)
         let box = try link.request(using: key)
         try await post(["action": "register", "token": token, "route": channel.incoming, "owner": channel.owner])
-        guard identity()?.publicKey.rawRepresentation == key.publicKey.rawRepresentation else { throw PushError.invalid }
+        guard identity()?.publicKey.rawRepresentation == key.publicKey.rawRepresentation else {
+            await revokeRoute(channel.incoming, owner: channel.owner)
+            throw PushError.invalid
+        }
         let old = rows(key).first { $0.id == waiting.id }
         if let old, old.state == .member { return }
         guard old == waiting || (old?.generation ?? 0) < waiting.generation else { throw PushError.invalid }
         put(waiting, key: key)
+        savePendingLinkJoin(route: link.route, box: box, for: waiting, key: key)
         do {
             try await post(["action": "group", "route": link.route, "box": box])
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch PushError.rejected(404) {
+            // Definitive pre-delivery 404 means link.route was revoked or already claimed (F178).
+            clearPendingLinkJoin(for: waiting, key: key)
+            if old != waiting {
+                if let old {
+                    put(old, key: key)
+                } else {
+                    replaceRows(rows(key).filter { !($0.id == waiting.id && $0.generation == waiting.generation) }, key: key)
+                }
+                revokeRouteIfUnused(for: link.owner, key: key)
+                throw PushError.rejected(404)
+            }
+            return try await joinGroup(waiting, tryPendingLink: false)
         } catch {
-            if error is CancellationError { throw error }
-            // A failed response cannot prove that the owner did not consume the link, even when an
-            // older invite or tombstone existed. Keep the joining row; the owner confirms this
-            // generation, and the direct owner route retries the join.
-            return try await joinGroup(waiting)
+            // An ambiguous response cannot prove that the owner did not consume the link, even when an
+            // older invite or tombstone existed (F083). Keep the joining row and pending link payload;
+            // the owner confirms this generation, and direct-route/retry can finish the join.
+            return try await joinGroup(waiting, tryPendingLink: false)
         }
     }
 
@@ -334,11 +398,13 @@ extension PeerPush {
     }
 
     func retryLinkRequests() async {
-        guard Current.cloudKitGroupsSubject.value != nil, let key = identity() else { return }
-        let owner = key.publicKey.rawRepresentation
-        for (route, box) in pendingLinkRequests(for: owner) {
-            guard identity()?.publicKey.rawRepresentation == owner else { return }
-            _ = await redeemLink(route: route, box: box, key: key)
+        guard Current.cloudKitGroupsSubject.value != nil else { return }
+        for key in activeIdentities() {
+            let owner = key.publicKey.rawRepresentation
+            for (route, box) in pendingLinkRequests(for: owner) {
+                guard activeIdentities().contains(where: { $0.publicKey.rawRepresentation == owner }) else { return }
+                _ = await redeemLink(route: route, box: box, key: key)
+            }
         }
     }
 
@@ -349,7 +415,7 @@ extension PeerPush {
         case let .joined(effect, credential):
             refresh()
             await sendReplies(effect, key: key)
-            try? await post(["action": "revoke", "route": route, "owner": credential])
+            await revokeRoute(route, owner: credential)
             return .newData
         }
     }

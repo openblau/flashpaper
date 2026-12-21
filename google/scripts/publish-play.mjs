@@ -44,7 +44,11 @@ export async function publish({ mode, build, bundle, token, request = fetch }) {
     if (current.track !== track) throw new Error('Unexpected Play track');
     for (const release of current.releases ?? []) {
       if (release.status === 'completed') {
-        if (release.versionCodes.some(code => Number(code) >= Number(build))) {
+        const codes = release.versionCodes ?? [];
+        if (!Array.isArray(codes)) {
+          throw new Error('Play returned malformed Open testing versionCodes');
+        }
+        if (codes.some(code => Number(code) >= Number(build))) {
           throw new Error('Open testing already has this build or a newer one');
         }
         continue;

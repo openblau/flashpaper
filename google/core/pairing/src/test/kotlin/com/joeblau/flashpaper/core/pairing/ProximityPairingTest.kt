@@ -602,7 +602,7 @@ class ProximityPairingTest {
             userRepository = hostUsers,
             localDisplayNameProvider = { "Joe" },
             dispatcher = dispatcher,
-            clockMs = { clock },
+            elapsedMs = { clock },
         )
         val joiner = ProximityPairingCoordinator(
             pairingCloudRepository = cloudRepo,
@@ -615,7 +615,7 @@ class ProximityPairingTest {
             messageRepository = joinerMessages,
             localDisplayNameProvider = { "Maya" },
             dispatcher = dispatcher,
-            clockMs = { clock },
+            elapsedMs = { clock },
         )
 
         try {
@@ -937,14 +937,14 @@ class ProximityPairingTest {
             { fabric.createHostTransport(it) },
             hostUwb,
             dispatcher = dispatcher,
-            clockMs = { clock },
+            elapsedMs = { clock },
         )
         val joiner = ProximityPairingCoordinator(
             cloudRepo,
             { fabric.createJoinerTransport(it) },
             joinerUwb,
             dispatcher = dispatcher,
-            clockMs = { clock },
+            elapsedMs = { clock },
         )
 
         try {

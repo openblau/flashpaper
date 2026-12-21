@@ -101,6 +101,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.metadata.GroupMemberGridLayout
+import com.joeblau.flashpaper.core.model.AvatarUrlSecurity
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.FlashUser
 import com.joeblau.flashpaper.core.model.GroupRepository
@@ -787,9 +788,10 @@ private fun FriendContactRow(
                     modifier = Modifier.size(22.dp),
                 )
             }
-            if (!friend.avatarUrl.isNullOrBlank()) {
+            val sanitizedFriendAvatar = AvatarUrlSecurity.sanitizeRemoteAvatarUrl(friend.avatarUrl)
+            if (!sanitizedFriendAvatar.isNullOrBlank()) {
                 AsyncImage(
-                    model = friend.avatarUrl,
+                    model = sanitizedFriendAvatar,
                     contentDescription = friend.displayName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),

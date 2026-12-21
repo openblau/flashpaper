@@ -28,6 +28,7 @@ import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import com.joeblau.flashpaper.core.model.MusicProviderType
 import com.joeblau.flashpaper.core.model.PhoneMembership
+import com.joeblau.flashpaper.core.model.ProfileName
 import com.joeblau.flashpaper.core.model.PlaybackMetadata
 import com.joeblau.flashpaper.core.sensors.GroupCapturePreferencesStore
 import kotlinx.coroutines.CompletableDeferred
@@ -404,16 +405,19 @@ class CloudSyncAndFlushTest {
     @Test
     fun deliveredDriveFilesAreReclaimedOnlyAfterTheirMessageDisappears() {
         val now = 1_800_000_000_000L
+        val pastGrace = now - (DeliveredMediaCleanup.ORPHAN_DELIVERY_GRACE_MS + 60_000L)
         fun file(id: String, created: Long, sender: String = "alice") = PersonalDrive.Entry(
             id = id,
             name = "Flashpaper encrypted message",
             properties = mapOf("created" to created.toString(), "sender" to sender),
+            createdTimeEpochMs = created,
         )
         val files = listOf(
-            file("orphaned", now - 120_000),
-            file("still-live", now - 120_000),
+            file("orphaned", pastGrace),
+            file("still-live", pastGrace),
+            file("within-grace", now - 120_000),
             file("too-new", now - 1_000),
-            file("other-sender", now - 120_000, sender = "mallory"),
+            file("other-sender", pastGrace, sender = "mallory"),
         )
         assertEquals(
             listOf("orphaned"),
@@ -569,6 +573,7 @@ class CloudSyncAndFlushTest {
         val legacySigning = PublicKeyCryptography.generateSigningKeyPair()
         legacyKeyStore.storeAgreementKeyPair(legacyAgreement)
         legacyKeyStore.storeSigningKeyPair(legacySigning)
+        legacyKeyStore.storeKey("pairing.uid-legacy", legacyAgreement.publicKey)
         val graceBackend = InMemoryRemotePkiStoreBackend()
         val upgradingPki = CloudPkiRepository(
             secretKeyStore = legacyKeyStore,
@@ -1813,8 +1818,10 @@ class CloudSyncAndFlushTest {
             assertEquals(AuthState.SignedOut, auth.authState.value)
             assertEquals(AuthState.SignedOut, auth.refreshSession())
             assertEquals(0, groups.processPendingInvites())
-            assertEquals(emptyList<String>(), inbox.pendingUrls.value)
-            assertEquals(1, inbox.pendingCountForAccount(demo.uid))
+            // F058: invites opened during a Demo session stay unassigned (accountUid == null) so
+            // logging out via DemoInviteWarning preserves them for the subsequent Google sign-in.
+            assertEquals(listOf(link), inbox.pendingUrls.value)
+            assertEquals(0, inbox.pendingCountForAccount(demo.uid))
         } finally {
             scope.cancel()
         }
@@ -2159,34 +2166,41 @@ class CloudSyncAndFlushTest {
     @Test
     fun failedLocalSwitchDuringGraceRotationKeepsTheOriginalPrivateKey() = runBlocking {
         val delegateStore = InMemorySecretKeyStore()
-        var failSigningWrites = 0
+        var failFinalCommit = 0
         val store = object : SecretKeyStore by delegateStore {
-            override fun storeSigningKeyPair(keyPair: SigningKeyPair) {
-                if (failSigningWrites-- > 0) throw KeyStoreException("Synthetic signing key write failure")
-                delegateStore.storeSigningKeyPair(keyPair)
+            override fun commitMutations(mutations: Map<String, ByteArray?>) {
+                if (KeyStoreAliases.PRIVATE_SIGNING_KEY in mutations && failFinalCommit-- > 0) {
+                    throw KeyStoreException("Synthetic atomic commit failure")
+                }
+                delegateStore.commitMutations(mutations)
             }
         }
-        // A pre-hardening (generation 1) identity with no metadata triggers the one-time rotation.
+        // A pre-hardening (generation 1) identity with verified pairing ownership triggers the one-time rotation.
         val original = PublicKeyCryptography.generateAgreementKeyPair()
         val originalSigning = PublicKeyCryptography.generateSigningKeyPair()
         delegateStore.storeAgreementKeyPair(original)
         delegateStore.storeSigningKeyPair(originalSigning)
-        val pki = CloudPkiRepository(store, { "alice" }, remoteBackendOverride = InMemoryRemotePkiStoreBackend())
+        delegateStore.storeKey("pairing.alice", original.publicKey)
+        val backend = InMemoryRemotePkiStoreBackend()
+        val pki = CloudPkiRepository(store, { "alice" }, remoteBackendOverride = backend)
 
-        failSigningWrites = 1
+        failFinalCommit = 1
         assertTrue(pki.ensureKeysBootstrapped().isFailure)
         assertEquals(original, delegateStore.readAgreementKeyPair())
         assertEquals(originalSigning, delegateStore.readSigningKeyPair())
         assertNull(delegateStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
         assertNull(delegateStore.readKey("legacyPairing.alice"))
         assertNull(delegateStore.readString(KeyStoreAliases.PKI_KEY_METADATA))
+        val publishedBeforeRetry = requireNotNull(backend.fetchPublicKey("alice"))
 
-        // The retried rotation must still keep the ORIGINAL key as the grace key, never an intermediate one.
+        // F051: the retried rotation recovers the staged journal, preserves the ORIGINAL key as
+        // the grace key, and matches the canonical published keypair without orphaning a second doc.
         assertTrue(pki.ensureKeysBootstrapped().isSuccess)
         assertArrayEquals(original.privateKey, delegateStore.readKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY))
         assertArrayEquals(original.publicKey, delegateStore.readKey("legacyPairing.alice"))
-        assertNotEquals(original, delegateStore.readAgreementKeyPair())
-        assertNotEquals(originalSigning, delegateStore.readSigningKeyPair())
+        assertArrayEquals(publishedBeforeRetry.agreementPublicKey, delegateStore.readAgreementKeyPair()!!.publicKey)
+        assertArrayEquals(publishedBeforeRetry.signingPublicKey, delegateStore.readSigningKeyPair()!!.publicKey)
+        assertEquals(1, backend.fetchPublicKeys(listOf("alice")).size)
         assertTrue(delegateStore.readString(KeyStoreAliases.PKI_KEY_METADATA)!!.startsWith("v2:"))
     }
 

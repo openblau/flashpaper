@@ -72,9 +72,16 @@ import com.joeblau.flashpaper.core.model.Constants
 import com.joeblau.flashpaper.core.model.HapticCue
 import com.joeblau.flashpaper.core.model.HapticsEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 object FlashReceivedMediaAccess {
     internal fun hasReadGrantFlag(intentFlags: Int): Boolean =
@@ -98,6 +105,56 @@ object FlashReceivedMediaAccess {
     internal fun isPrivateDraftUri(context: Context, uriString: String): Boolean =
         Uri.parse(uriString).authority.equals(FlashMessagesFileProvider.authority(context), ignoreCase = true)
 
+    const val READ_PROBE_TIMEOUT_MS: Long = 3_000L
+
+    /**
+     * Pure synchronous boundary checks (URI scheme/authority, read-grant flag, platform-checked
+     * data/clipData presence, and private draft isolation) that never perform Binder IPC (F219).
+     * Returns the validated canonical `content://` URI string if authorized, or `null` otherwise.
+     */
+    fun hasAuthorizedIntentGrant(
+        context: Context,
+        intent: Intent?,
+        uriString: String?,
+        trustedInternalLaunch: Boolean = false,
+    ): String? {
+        val allowedUri = FlashIncomingIntentRouter.allowedLocalMediaUri(uriString) ?: return null
+        if (intent == null || !hasReadGrantFlag(intent.flags)) return null
+        if (!isPlatformGrantedUri(intent, allowedUri)) return null
+        if (!trustedInternalLaunch && isPrivateDraftUri(context, allowedUri)) return null
+        return allowedUri
+    }
+
+    /**
+     * Probes whether [allowedUri] is readable via `ContentResolver.openAssetFileDescriptor` off
+     * the main thread with a bounded timeout so slow or stalling third-party ContentProviders
+     * never freeze UI launch or trigger an ANR (F219).
+     */
+    suspend fun probeReadableContentUri(
+        context: Context,
+        allowedUri: String,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        timeoutMs: Long = READ_PROBE_TIMEOUT_MS,
+        openProbe: (Context, Uri) -> Boolean = { ctx, uri ->
+            ctx.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } == true
+        },
+    ): Boolean {
+        val appContext = context.applicationContext
+        val parsedUri = Uri.parse(allowedUri)
+        val result = CompletableDeferred<Boolean>()
+        val probeScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+        val job = probeScope.launch {
+            val readable = runCatching { openProbe(appContext, parsedUri) }.getOrDefault(false)
+            result.complete(readable)
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) { result.await() } ?: false
+        } finally {
+            job.cancel()
+            probeScope.cancel()
+        }
+    }
+
     /**
      * Requires the received media URI to be a strict `content://` URI that the sender granted
      * through the platform (data or clip data with the read-grant flag) and that is readable.
@@ -110,10 +167,12 @@ object FlashReceivedMediaAccess {
         uriString: String?,
         trustedInternalLaunch: Boolean = false,
     ): Boolean {
-        val allowedUri = FlashIncomingIntentRouter.allowedLocalMediaUri(uriString) ?: return false
-        if (intent == null || !hasReadGrantFlag(intent.flags)) return false
-        if (!isPlatformGrantedUri(intent, allowedUri)) return false
-        if (!trustedInternalLaunch && isPrivateDraftUri(context, allowedUri)) return false
+        val allowedUri = hasAuthorizedIntentGrant(
+            context = context,
+            intent = intent,
+            uriString = uriString,
+            trustedInternalLaunch = trustedInternalLaunch,
+        ) ?: return false
         return runCatching {
             context.contentResolver.openAssetFileDescriptor(Uri.parse(allowedUri), "r")?.use { true } == true
         }.getOrDefault(false)

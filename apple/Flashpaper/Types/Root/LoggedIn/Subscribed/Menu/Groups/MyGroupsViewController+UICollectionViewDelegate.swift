@@ -32,7 +32,7 @@ extension MyGroupsViewController: UICollectionViewDelegate {
     func collectionView(_ collectionView: UICollectionView, targetIndexPathForMoveFromItemAt originalIndexPath: IndexPath,
                         toProposedIndexPath proposedIndexPath: IndexPath) -> IndexPath {
         let list = collectionView as? MyGroupsCollectionView
-        return list?.groupsDataSource.sectionIdentifier(for: proposedIndexPath.section) == -1 ? originalIndexPath : proposedIndexPath
+        return list?.groupsDataSource.sectionIdentifier(for: proposedIndexPath.section) == .invitations ? originalIndexPath : proposedIndexPath
     }
 
     private func manageGroup(_ record: CKRecord) {

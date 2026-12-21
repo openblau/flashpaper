@@ -65,10 +65,27 @@ nonisolated extension URL {
         guard AccountScope(recordName: account) != nil else { return }
         let legacy = base.appendingPathComponent("inbox", isDirectory: true)
         let destination = inboxURL(base: base, account: account)
-        guard fileManager.fileExists(atPath: legacy.path),
-              !fileManager.fileExists(atPath: destination.path) else { return }
-        try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try fileManager.moveItem(at: legacy, to: destination)
+        guard fileManager.fileExists(atPath: legacy.path) else { return }
+        if !fileManager.fileExists(atPath: destination.path) {
+            try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fileManager.moveItem(at: legacy, to: destination)
+            ensureDirectoryExists(destination, fileManager: fileManager)
+            return
+        }
+        ensureDirectoryExists(destination, fileManager: fileManager)
+        let items = try fileManager.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil)
+        for item in items {
+            let target = destination.appendingPathComponent(item.lastPathComponent)
+            if fileManager.fileExists(atPath: target.path) {
+                try fileManager.removeItem(at: item)
+            } else {
+                try fileManager.moveItem(at: item, to: target)
+            }
+        }
+        let remaining = (try? fileManager.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil)) ?? []
+        if remaining.isEmpty {
+            try fileManager.removeItem(at: legacy)
+        }
     }
 
     // MARK: - Encrypted Outbox
@@ -125,10 +142,10 @@ nonisolated extension URL {
         return String(format: "%017.6f-%@", timestamp, UUID().uuidString)
     }
 
-    static func ensureDirectoryExists(_ directory: URL) {
+    static func ensureDirectoryExists(_ directory: URL, fileManager: FileManager = .default) {
         var dir = directory
-        if !FileManager.default.fileExists(atPath: dir.path) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !fileManager.fileExists(atPath: dir.path) {
+            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         // Unread ephemeral inbox taps and outbox ciphertexts must never enter iCloud or Finder backups.
         var values = URLResourceValues()

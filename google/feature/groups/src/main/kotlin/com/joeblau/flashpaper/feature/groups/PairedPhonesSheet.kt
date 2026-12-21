@@ -70,12 +70,11 @@ internal fun PairedPhonesSheet(notifications: PeerNotifications, close: () -> Un
     }
     val sortedLists = remember(contacts.lists) { contacts.lists.entries.sortedBy { it.key } }
     val sortedNames = remember(contacts.names) { contacts.names.entries.sortedBy { it.key } }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { !busy })
 
-    ModalBottomSheet(
-        onDismissRequest = { if (!busy) close() },
-        sheetState = sheetState,
-    ) {
+    BusyModalBottomSheet(
+        busy = busy,
+        onDismiss = close,
+    ) { hideAndThen ->
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)
                 .padding(bottom = 28.dp).imePadding(),
@@ -85,7 +84,7 @@ internal fun PairedPhonesSheet(notifications: PeerNotifications, close: () -> Un
                 Text("Paired Phones", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
                 TextButton(
                     enabled = !busy,
-                    onClick = { scope.launch { sheetState.hide() }.invokeOnCompletion { close() } },
+                    onClick = { hideAndThen { close() } },
                 ) { Text("Done") }
             }
             if (contacts.names.isEmpty()) {

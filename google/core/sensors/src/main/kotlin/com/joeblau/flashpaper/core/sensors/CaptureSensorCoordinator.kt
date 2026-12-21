@@ -24,6 +24,18 @@ class CaptureSensorCoordinator(
     private val locationSensor: LocationSensor,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    private val lifecycleLock = Any()
+    private var isCameraForeground = false
+    private var activeAccountUid: String? = null
+    private var lifecycleStopGeneration = 0L
+
+    private fun isStillForegroundFor(accountUid: String, expectedStopGeneration: Long): Boolean =
+        synchronized(lifecycleLock) {
+            isCameraForeground &&
+                activeAccountUid == accountUid &&
+                lifecycleStopGeneration == expectedStopGeneration
+        }
+
     /**
      * Synchronizes hardware sensor monitoring and weather-location freshness with camera
      * foreground/background state and the currently visible/active group targets.
@@ -34,8 +46,18 @@ class CaptureSensorCoordinator(
         isForeground: Boolean,
     ): GroupCapturePreferences {
         if (!isForeground) {
-            motionSensor.stop()
+            synchronized(lifecycleLock) {
+                isCameraForeground = false
+                lifecycleStopGeneration++
+                motionSensor.stop()
+            }
             return preferencesStore.read(accountUid)
+        }
+
+        val expectedStopGeneration = synchronized(lifecycleLock) {
+            isCameraForeground = true
+            activeAccountUid = accountUid
+            lifecycleStopGeneration
         }
 
         // Apply Apple's legacy per-group weather approval migration before reading sharing state.
@@ -48,23 +70,34 @@ class CaptureSensorCoordinator(
         val anyMotionEnabled = activeGroupIds.any { groupId ->
             prefs.isEnabled(groupId, SensorSetting.MOTION)
         }
-        motionSensor.updateMonitoring(
-            isForeground = true,
-            isGloballyAllowed = prefs.isSharingAllowed(SensorSetting.MOTION),
-            hasEnabledTargetGroup = anyMotionEnabled,
-        )
+        val canStartSensors = synchronized(lifecycleLock) {
+            if (!isCameraForeground ||
+                activeAccountUid != accountUid ||
+                lifecycleStopGeneration != expectedStopGeneration
+            ) {
+                false
+            } else {
+                motionSensor.updateMonitoring(
+                    isForeground = true,
+                    isGloballyAllowed = prefs.isSharingAllowed(SensorSetting.MOTION),
+                    hasEnabledTargetGroup = anyMotionEnabled,
+                )
+                true
+            }
+        }
+        if (!canStartSensors) return prefs
 
         val anyLocationEnabled = activeGroupIds.any { groupId ->
             prefs.isEffectiveEnabled(groupId, SensorSetting.LOCATION)
         }
-        if (anyLocationEnabled) {
+        if (anyLocationEnabled && isStillForegroundFor(accountUid, expectedStopGeneration)) {
             locationSensor.refreshCurrentLocation(highAccuracy = true)
         }
 
         val anyWeatherEnabled = activeGroupIds.any { groupId ->
             prefs.isEffectiveEnabled(groupId, SensorSetting.WEATHER)
         }
-        if (anyWeatherEnabled) {
+        if (anyWeatherEnabled && isStillForegroundFor(accountUid, expectedStopGeneration)) {
             locationSensor.refreshWeatherLocationIfStale(clockMs())
         }
 
@@ -73,12 +106,21 @@ class CaptureSensorCoordinator(
 
     /** Immediately stops motion monitoring when the camera leaves the foreground. */
     fun onCameraBackgrounded() {
-        motionSensor.stop()
+        synchronized(lifecycleLock) {
+            isCameraForeground = false
+            lifecycleStopGeneration++
+            motionSensor.stop()
+        }
     }
 
     fun resetForAccountChange() {
-        motionSensor.stop()
-        locationSensor.clear()
+        synchronized(lifecycleLock) {
+            isCameraForeground = false
+            activeAccountUid = null
+            lifecycleStopGeneration++
+            motionSensor.stop()
+            locationSensor.clear()
+        }
     }
 
     /**
@@ -92,8 +134,11 @@ class CaptureSensorCoordinator(
         activeGroupIds: Collection<String>,
         isForeground: Boolean = true,
     ): GroupCapturePreferences {
+        val expectedStopGeneration = captureSettingChangeLifecycle(accountUid, isForeground)
         val updated = preferencesStore.toggle(accountUid, groupId, setting)
         updateAfterGroupSettingChange(
+            accountUid = accountUid,
+            expectedStopGeneration = expectedStopGeneration,
             updated = updated,
             groupId = groupId,
             setting = setting,
@@ -111,8 +156,11 @@ class CaptureSensorCoordinator(
         activeGroupIds: Collection<String>,
         isForeground: Boolean = true,
     ): GroupCapturePreferences {
+        val expectedStopGeneration = captureSettingChangeLifecycle(accountUid, isForeground)
         val updated = preferencesStore.setEnabled(accountUid, groupId, setting, enabled)
         updateAfterGroupSettingChange(
+            accountUid = accountUid,
+            expectedStopGeneration = expectedStopGeneration,
             updated = updated,
             groupId = groupId,
             setting = setting,
@@ -122,7 +170,18 @@ class CaptureSensorCoordinator(
         return updated
     }
 
+    private fun captureSettingChangeLifecycle(accountUid: String, isForeground: Boolean): Long =
+        synchronized(lifecycleLock) {
+            if (isForeground && activeAccountUid == null && lifecycleStopGeneration == 0L) {
+                isCameraForeground = true
+                activeAccountUid = accountUid
+            }
+            lifecycleStopGeneration
+        }
+
     private suspend fun updateAfterGroupSettingChange(
+        accountUid: String,
+        expectedStopGeneration: Long,
         updated: GroupCapturePreferences,
         groupId: String,
         setting: SensorSetting,
@@ -133,15 +192,30 @@ class CaptureSensorCoordinator(
         val anyMotionEnabled = activeGroupIds.any { id ->
             updated.isEnabled(id, SensorSetting.MOTION)
         }
-        motionSensor.updateMonitoring(
-            isForeground = true,
-            isGloballyAllowed = updated.isSharingAllowed(SensorSetting.MOTION),
-            hasEnabledTargetGroup = anyMotionEnabled,
-        )
+        val canStartSensors = synchronized(lifecycleLock) {
+            if (!isCameraForeground ||
+                activeAccountUid != accountUid ||
+                lifecycleStopGeneration != expectedStopGeneration
+            ) {
+                false
+            } else {
+                motionSensor.updateMonitoring(
+                    isForeground = true,
+                    isGloballyAllowed = updated.isSharingAllowed(SensorSetting.MOTION),
+                    hasEnabledTargetGroup = anyMotionEnabled,
+                )
+                true
+            }
+        }
+        if (!canStartSensors) return
         if (setting == SensorSetting.WEATHER && updated.isEffectiveEnabled(groupId, SensorSetting.WEATHER)) {
-            locationSensor.refreshWeatherLocationIfStale(clockMs())
+            if (isStillForegroundFor(accountUid, expectedStopGeneration)) {
+                locationSensor.refreshWeatherLocationIfStale(clockMs())
+            }
         } else if (setting == SensorSetting.LOCATION && updated.isEffectiveEnabled(groupId, SensorSetting.LOCATION)) {
-            locationSensor.refreshCurrentLocation(highAccuracy = true)
+            if (isStillForegroundFor(accountUid, expectedStopGeneration)) {
+                locationSensor.refreshCurrentLocation(highAccuracy = true)
+            }
         }
     }
 
@@ -206,7 +280,7 @@ class CaptureSensorCoordinator(
             null
         }
 
-        val reading = if (selection.includeLocation) locationSensor.currentLocation() else null
+        val reading = if (selection.includeLocation) locationSensor.freshLocation(nowEpochMs) else null
         val validPin = reading?.fix
         val placeName = reading?.placeName?.trim()?.takeIf { it.isNotEmpty() }
 

@@ -6,6 +6,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -38,24 +39,51 @@ fun GroupSensorControlsOverlay(
     modifier: Modifier = Modifier,
     haptics: HapticsEngine? = null,
     musicLabel: String = CameraEditorToolOrdering.DEFAULT_MUSIC_LABEL,
+    isRecording: Boolean = false,
+    showSensorsSheet: Boolean? = null,
+    onOpenSensors: (() -> Unit)? = null,
+    onDismissSensors: (() -> Unit)? = null,
 ) {
     if (editState.isEditing) return
-    var showSensors by rememberSaveable { mutableStateOf(false) }
+    var localShowSensors by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(isRecording) {
+        if (isRecording && localShowSensors) {
+            localShowSensors = false
+        }
+    }
+    val effectiveShowSensors = (showSensorsSheet ?: localShowSensors) && !isRecording
     CameraFloatingControls(
         editState = editState,
-        onOpenSensors = { showSensors = true },
-        onOpenTool = onOpenTool,
+        onOpenSensors = {
+            if (!isRecording) {
+                if (onOpenSensors != null) {
+                    onOpenSensors()
+                } else {
+                    localShowSensors = true
+                }
+            }
+        },
+        onOpenTool = { tool ->
+            if (!isRecording) onOpenTool(tool)
+        },
         onFlipCamera = onFlipCamera,
         modifier = modifier,
         haptics = haptics,
         musicLabel = musicLabel,
+        isRecording = isRecording,
     )
-    if (showSensors) {
+    if (effectiveShowSensors) {
         GroupSensorsSheet(
             groups = motionControl.groups,
             sensors = listOf(motionControl, weatherControl, locationControl),
             onToggle = onToggleSensorGroup,
-            onDismiss = { showSensors = false },
+            onDismiss = {
+                if (onDismissSensors != null) {
+                    onDismissSensors()
+                } else {
+                    localShowSensors = false
+                }
+            },
         )
     }
 }

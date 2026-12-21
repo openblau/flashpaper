@@ -10,6 +10,7 @@ import com.joeblau.flashpaper.core.model.PeerNotifications
 import com.joeblau.flashpaper.core.model.PhoneMembership
 import com.joeblau.flashpaper.core.model.PkiRepository
 import com.joeblau.flashpaper.core.pairing.NfcInvitePayload
+import com.joeblau.flashpaper.core.pairing.PairingMode
 import com.joeblau.flashpaper.core.pairing.PairingState
 import com.joeblau.flashpaper.core.pairing.PairingTransport
 import com.joeblau.flashpaper.core.pairing.PairingWireMessage
@@ -192,9 +193,17 @@ class ProximityPairingViewModelTest {
             advanceUntilIdle()
             assertEquals(PhonePairingState.Paired(fixture.push.linkMembership), fixture.viewModel.phone.value)
 
+            // Re-scanning while still JOINING retries the link join (F084).
+            fixture.push.linkMembership = fixture.push.linkMembership.copy(state = PhoneMembership.State.MEMBER)
             assertTrue(fixture.viewModel.acceptScannedInvite(SYNTHETIC_PHONE_LINK))
             advanceUntilIdle()
-            assertEquals(1, fixture.push.joinedLinks.size)
+            assertEquals(2, fixture.push.joinedLinks.size)
+            assertEquals(PhonePairingState.Paired(fixture.push.linkMembership), fixture.viewModel.phone.value)
+
+            // Once confirmed as MEMBER, re-scanning the same link deduplicates.
+            assertTrue(fixture.viewModel.acceptScannedInvite(SYNTHETIC_PHONE_LINK))
+            advanceUntilIdle()
+            assertEquals(2, fixture.push.joinedLinks.size)
             assertEquals(PhonePairingState.Paired(fixture.push.linkMembership), fixture.viewModel.phone.value)
             assertEquals(PairingState.IDLE, fixture.viewModel.pairingState.value.state)
         } finally {
@@ -272,6 +281,57 @@ class ProximityPairingViewModelTest {
             assertTrue(afterSend.showSpinner)
             assertEquals("Connecting…", afterSend.distancePill)
             assertEquals(PairingPrimaryAction.JOIN_GROUP, afterSend.primaryAction)
+        } finally {
+            fixture.close()
+            advanceUntilIdle()
+        }
+    }
+
+    @Test
+    fun f094SuspendedMembershipUpdateDoesNotClobberCompletedJoinOrRegressMember() = runTest(dispatcher) {
+        val fixture = Fixture(ByteArray(32) { 1 })
+        try {
+            fixture.viewModel.updateNearbyAccess(false)
+            advanceUntilIdle()
+            assertTrue(fixture.viewModel.acceptScannedInvite(FakePeerNotifications.LINK))
+            advanceUntilIdle()
+
+            // Simulate the exact F094 race: joinGroup emits groupChanges while connecting=true,
+            // collectPhoneMembershipUpdates suspends inside push.memberships(), joinGroup fails
+            // (setting connecting=false, failed=true), and then memberships() resumes with JOINING.
+            val collectorGate = CompletableDeferred<Unit>()
+            fixture.phones.membershipsGate = collectorGate
+            fixture.phones.joinFailure = IllegalStateException("offline")
+            fixture.phones.emitGroupChangeOnJoin = true
+
+            fixture.viewModel.joinGroup()
+            // Advance so joinGroup fails AND collectPhoneMembershipUpdates is parked at membershipsGate.
+            advanceUntilIdle()
+
+            // Release the stale collector read — it MUST NOT overwrite connecting=false or failed=true!
+            collectorGate.complete(Unit)
+            advanceUntilIdle()
+            val afterCollector = fixture.viewModel.phone.value as PhonePairingState.Paired
+            assertFalse("Stale collector must not revert connecting to true", afterCollector.connecting)
+            assertTrue("Stale collector must preserve failed=true", afterCollector.failed)
+
+            // Confirm membership as MEMBER, then verify a delayed stale JOINING update never regresses MEMBER.
+            fixture.phones.membershipsGate = null
+            fixture.phones.overrideMemberships = listOf(fixture.phones.row.copy(state = PhoneMembership.State.MEMBER))
+            fixture.phones.groupChangesFlow.value += 1
+            advanceUntilIdle()
+            assertEquals(
+                PhoneMembership.State.MEMBER,
+                (fixture.viewModel.phone.value as PhonePairingState.Paired).membership?.state,
+            )
+
+            fixture.phones.overrideMemberships = listOf(fixture.phones.row.copy(state = PhoneMembership.State.JOINING))
+            fixture.phones.groupChangesFlow.value += 1
+            advanceUntilIdle()
+            assertEquals(
+                PhoneMembership.State.MEMBER,
+                (fixture.viewModel.phone.value as PhonePairingState.Paired).membership?.state,
+            )
         } finally {
             fixture.close()
             advanceUntilIdle()
@@ -368,6 +428,45 @@ class ProximityPairingViewModelTest {
             assertEquals(1, fixture.deviceFactory.devices.size)
         } finally {
             fixture.close()
+            advanceUntilIdle()
+        }
+    }
+
+    // F182: Route-supplied initialGroupId keeps SHARE mode across cold/config hydration until groups load.
+    @Test
+    fun initialGroupIdMaintainsShareModeAndSelectsMatchingGroupOnceHydrated() = runTest(dispatcher) {
+        val group1 = FlashGroup("g1", "Alpha", "me", isOwned = true)
+        val group2 = FlashGroup("g2", "Beta", "me", isOwned = true)
+        val groupRepo = FakeGroupRepository()
+        val coordinator = ProximityPairingCoordinator(
+            pairingCloudRepository = FakePairingCloud(),
+            transportFactory = { NoopTransport() },
+            uwbEngine = UnsupportedUwbEngine(),
+            dispatcher = dispatcher,
+        )
+        val vm = ProximityPairingViewModel(
+            coordinator = coordinator,
+            ownsCoordinator = false,
+            groupRepository = groupRepo,
+            appContext = RuntimeEnvironment.getApplication(),
+            pkiRepository = FakePkiRepository(ByteArray(32) { 7 }),
+            peerNotifications = FakePeerNotifications(),
+            phoneSessionFactory = FakeDeviceFactory(),
+            initialGroup = null,
+            initialGroupId = "g2",
+        )
+        try {
+            assertEquals(PairingMode.SHARE, vm.screenState.value.selectedMode)
+            assertEquals(null, vm.screenState.value.selectedGroup)
+
+            groupRepo.emitGroups(listOf(group1, group2))
+            advanceUntilIdle()
+
+            assertEquals(PairingMode.SHARE, vm.screenState.value.selectedMode)
+            assertEquals("g2", vm.screenState.value.selectedGroup?.id)
+        } finally {
+            vm.stopSession()
+            coordinator.close()
             advanceUntilIdle()
         }
     }
@@ -490,13 +589,17 @@ class ProximityPairingViewModelTest {
         val linkJoins = mutableListOf<String>()
         val joins = mutableListOf<PhoneMembership>()
 
-        override val groupChanges: StateFlow<Long> = MutableStateFlow(0L)
+        val groupChangesFlow = MutableStateFlow(0L)
+        override val groupChanges: StateFlow<Long> = groupChangesFlow
+        var membershipsGate: CompletableDeferred<Unit>? = null
+        var emitGroupChangeOnJoin = false
+        var overrideMemberships: List<PhoneMembership>? = null
         override suspend fun hasPairingIdentity(): Boolean = pairingIdentityReady
         val joinedLinks get() = linkJoins
         var cancelledJoins = 0
         var joinGate: CompletableDeferred<Unit>? = null
         var joinGroupGate: CompletableDeferred<Unit>? = null
-        val linkMembership = PhoneMembership(
+        var linkMembership = PhoneMembership(
             "12345678-abcd-4000-8000-000000000003",
             "Link Group",
             "cGVlcg",
@@ -507,7 +610,13 @@ class ProximityPairingViewModelTest {
         )
         private val joinedMemberships = mutableListOf<PhoneMembership>()
 
-        override suspend fun memberships(): List<PhoneMembership> = joinedMemberships.distinct()
+        override suspend fun memberships(): List<PhoneMembership> {
+            membershipsGate?.let { gate ->
+                membershipsGate = null
+                gate.await()
+            }
+            return overrideMemberships ?: joinedMemberships.distinct()
+        }
         override suspend fun createPhoneLink(group: FlashGroup): String {
             createFailure?.let { throw it }
             return created
@@ -541,6 +650,10 @@ class ProximityPairingViewModelTest {
 
         override suspend fun joinGroup(membership: PhoneMembership) {
             joins += membership
+            if (emitGroupChangeOnJoin) {
+                emitGroupChangeOnJoin = false
+                groupChangesFlow.value += 1
+            }
             joinGroupGate?.await()
             joinFailure?.let { throw it }
         }
@@ -563,6 +676,9 @@ class ProximityPairingViewModelTest {
     private class FakeGroupRepository : GroupRepository {
         private val _groups = MutableStateFlow<List<FlashGroup>>(emptyList())
         override val groups: StateFlow<List<FlashGroup>> = _groups.asStateFlow()
+        fun emitGroups(next: List<FlashGroup>) {
+            _groups.value = next
+        }
         override val groupOrderIds: StateFlow<List<String>> = MutableStateFlow(emptyList())
         override val orderedPages: Flow<List<List<FlashGroup>>> = flowOf(emptyList())
         override suspend fun fetchAllGroups(): Result<List<FlashGroup>> = Result.success(emptyList())

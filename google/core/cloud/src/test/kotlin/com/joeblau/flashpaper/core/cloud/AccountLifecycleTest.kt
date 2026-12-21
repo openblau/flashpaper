@@ -134,6 +134,7 @@ class AccountLifecycleTest {
         val signing = PublicKeyCryptography.generateSigningKeyPair()
         keys.storeAgreementKeyPair(agreement)
         keys.storeSigningKeyPair(signing)
+        keys.storeKey("pairing.alice", agreement.publicKey)
         keys.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:0")
         val delegate = InMemoryRemotePkiStoreBackend()
         val published = RemotePublicKeyRecord(
@@ -172,6 +173,7 @@ class AccountLifecycleTest {
         val oldSigning = PublicKeyCryptography.generateSigningKeyPair()
         keys.storeAgreementKeyPair(oldAgreement)
         keys.storeSigningKeyPair(oldSigning)
+        keys.storeKey("pairing.alice", oldAgreement.publicKey)
         val delegate = InMemoryRemotePkiStoreBackend()
         var offline = true
         val backend = object : RemotePkiStoreBackend by delegate {
@@ -211,6 +213,7 @@ class AccountLifecycleTest {
         val oldSigning = PublicKeyCryptography.generateSigningKeyPair()
         keys.storeAgreementKeyPair(agreement)
         keys.storeSigningKeyPair(signing)
+        keys.storeKey("pairing.alice", agreement.publicKey)
         keys.storeKey(KeyStoreAliases.LEGACY_PRIVATE_ENCRYPTION_KEY, oldAgreement.privateKey)
         keys.storeKey("legacyPairing.alice", oldAgreement.publicKey)
         keys.storeString(
@@ -257,15 +260,17 @@ class AccountLifecycleTest {
         val delegate = InMemorySecretKeyStore()
         delegate.storeAgreementKeyPair(oldAgreement)
         delegate.storeSigningKeyPair(oldSigning)
+        delegate.storeKey("pairing.alice", oldAgreement.publicKey)
         delegate.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:0")
         val writeStarted = java.util.concurrent.CountDownLatch(1)
         val finishWrite = java.util.concurrent.CountDownLatch(1)
         val store = object : SecretKeyStore by delegate {
-            override fun storeAgreementKeyPair(keyPair: AgreementKeyPair) {
-                delegate.storeKey(KeyStoreAliases.PRIVATE_ENCRYPTION_KEY, keyPair.privateKey)
-                writeStarted.countDown()
-                finishWrite.await()
-                delegate.storeKey(KeyStoreAliases.PUBLIC_ENCRYPTION_KEY, keyPair.publicKey)
+            override fun commitMutations(mutations: Map<String, ByteArray?>) {
+                if (KeyStoreAliases.PRIVATE_ENCRYPTION_KEY in mutations) {
+                    writeStarted.countDown()
+                    finishWrite.await()
+                }
+                delegate.commitMutations(mutations)
             }
         }
         val backend = InMemoryRemotePkiStoreBackend()
@@ -289,15 +294,16 @@ class AccountLifecycleTest {
         val delegate = InMemorySecretKeyStore()
         delegate.storeAgreementKeyPair(oldAgreement)
         delegate.storeSigningKeyPair(oldSigning)
+        delegate.storeKey("pairing.alice", oldAgreement.publicKey)
         delegate.storeString(KeyStoreAliases.PKI_KEY_METADATA, "v2:0")
-        var failNextSigningWrite = true
+        var failNextCommit = true
         val store = object : SecretKeyStore by delegate {
-            override fun storeSigningKeyPair(keyPair: SigningKeyPair) {
-                if (failNextSigningWrite) {
-                    failNextSigningWrite = false
+            override fun commitMutations(mutations: Map<String, ByteArray?>) {
+                if (failNextCommit && KeyStoreAliases.PRIVATE_SIGNING_KEY in mutations) {
+                    failNextCommit = false
                     throw KeyStoreException("Temporary write failure")
                 }
-                delegate.storeSigningKeyPair(keyPair)
+                delegate.commitMutations(mutations)
             }
         }
         val backend = InMemoryRemotePkiStoreBackend()
@@ -454,14 +460,28 @@ class AccountLifecycleTest {
             File(aliceRoute, "pending").writeBytes(byteArrayOf(4))
             File(bobRoute, "pending").writeBytes(byteArrayOf(5))
             val history = app.getSharedPreferences("peer_media_receipts", android.content.Context.MODE_PRIVATE)
-            history.edit().putString("ids.route-alice", "a").putString("ids.route-bob", "b").commit()
-            peer.media.deleteAccountTransferData(setOf("route-alice"))
+            history.edit()
+                .putString("ids.route-alice", "a")
+                .putString("ids.route-bob", "b")
+                .putString(peer.media.pendingMediaKey("alice"), "[]")
+                .putString(peer.media.pendingMediaKey("bob"), "[]")
+                .putString(peer.media.trackedUploadsKey("alice"), "[]")
+                .putString(peer.media.trackedUploadsKey("bob"), "[]")
+                .commit()
+            peer.media.deleteAccountTransferData("alice", setOf("route-alice"))
             assertFalse(aliceRoute.exists())
             assertTrue(bobRoute.exists())
             assertNull(history.getString("ids.route-alice", null))
+            assertNull(history.getString(peer.media.pendingMediaKey("alice"), null))
+            assertNull(history.getString(peer.media.trackedUploadsKey("alice"), null))
             assertEquals("b", history.getString("ids.route-bob", null))
+            assertEquals("[]", history.getString(peer.media.pendingMediaKey("bob"), null))
             bobRoute.deleteRecursively()
-            history.edit().remove("ids.route-bob").commit()
+            history.edit()
+                .remove("ids.route-bob")
+                .remove(peer.media.pendingMediaKey("bob"))
+                .remove(peer.media.trackedUploadsKey("bob"))
+                .commit()
             Unit
         } finally {
             scope.cancel()

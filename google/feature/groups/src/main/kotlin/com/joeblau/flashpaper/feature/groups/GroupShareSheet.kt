@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,11 +51,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import com.joeblau.flashpaper.core.design.FlashpaperModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -64,6 +67,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,10 +82,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.addLastModifiedToFileCacheKey
 import com.joeblau.flashpaper.core.design.FlashpaperColors
 import com.joeblau.flashpaper.core.design.visualizePopupTouches
 import com.joeblau.flashpaper.core.haptics.confirm
 import com.joeblau.flashpaper.core.metadata.GroupMemberGridLayout
+import com.joeblau.flashpaper.core.model.AvatarUrlSecurity
 import com.joeblau.flashpaper.core.model.FlashGroup
 import com.joeblau.flashpaper.core.model.GroupMember
 import com.joeblau.flashpaper.core.model.GroupRepository
@@ -161,36 +168,17 @@ fun GroupShareSheet(
     onDeletedGroup: (FlashGroup) -> Unit = { onDismiss() },
     onLeftGroup: (FlashGroup) -> Unit = { onDismiss() },
 ) {
-    val scope = rememberCoroutineScope()
     val busy = remember(group.id) { mutableStateOf(false) }
-    val sheetState = rememberModalBottomSheetState(
-        skipPartiallyExpanded = true,
-        confirmValueChange = { !busy.value },
-    )
-    fun hideAndThen(action: () -> Unit) {
-        if (busy.value) return
-        scope.launch {
-            sheetState.hide()
-            if (!sheetState.isVisible) action()
-        }
-    }
 
-    ModalBottomSheet(
-        onDismissRequest = {
-            if (!busy.value) {
-                haptics?.play(HapticCue.CANCEL)
-                onDismiss()
-            } else {
-                // Material may already have animated the sheet away (e.g. its own API 33+ back
-                // callback ignores confirmValueChange). Bring it back rather than leaving an
-                // invisible dialog window that swallows touches.
-                scope.launch { sheetState.show() }
-            }
+    BusyModalBottomSheet(
+        busy = busy.value,
+        onDismiss = {
+            haptics?.play(HapticCue.CANCEL)
+            onDismiss()
         },
-        sheetState = sheetState,
         containerColor = FlashpaperColors.SurfaceDark,
         contentColor = Color.White,
-    ) {
+    ) { hideAndThen ->
         GroupShareSheetContent(
             group = group,
             groupRepository = groupRepository,
@@ -203,6 +191,62 @@ fun GroupShareSheet(
             onDeletedGroup = { target -> hideAndThen { onDeletedGroup(target) } },
             onLeftGroup = { target -> hideAndThen { onLeftGroup(target) } },
         )
+    }
+}
+
+/**
+ * Shared busy-guarded [FlashpaperModalBottomSheet] wrapper (F095).
+ * Always pairs:
+ * 1. `confirmValueChange = { !isBusy }` to block drag-to-dismiss while a mutation is in flight.
+ * 2. [BlockBackWhile]`(isBusy)` inside the sheet dialog window so Android 13+ predictive Back
+ *    (`PRIORITY_OVERLAY`) intercepts Back before Material3's sheet callback can slide it hidden.
+ * 3. Re-showing the sheet via `sheetState.show()` if `onDismissRequest` fires while busy so an
+ *    invisible full-screen dialog window can never stay mounted swallowing touches.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun BusyModalBottomSheet(
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    containerColor: Color = BottomSheetDefaults.ContainerColor,
+    contentColor: Color = contentColorFor(containerColor),
+    content: @Composable ColumnScope.(hideAndThen: (() -> Unit) -> Unit) -> Unit,
+) {
+    val isBusy by rememberUpdatedState(busy)
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { !isBusy },
+    )
+    val hideAndThen: (() -> Unit) -> Unit = { action ->
+        if (!isBusy) {
+            scope.launch {
+                sheetState.hide()
+                if (!sheetState.isVisible) action()
+            }
+        }
+    }
+
+    FlashpaperModalBottomSheet(
+        onDismissRequest = {
+            if (!isBusy) {
+                latestOnDismiss()
+            } else {
+                // Material may already have animated the sheet away (e.g. its own API 33+ back
+                // callback ignores confirmValueChange). Bring it back rather than leaving an
+                // invisible dialog window that swallows touches.
+                scope.launch { sheetState.show() }
+            }
+        },
+        modifier = modifier,
+        sheetState = sheetState,
+        containerColor = containerColor,
+        contentColor = contentColor,
+    ) {
+        BlockBackWhile(isBusy)
+        content(hideAndThen)
     }
 }
 
@@ -726,9 +770,17 @@ internal fun ParticipantRow(
                     modifier = Modifier.size(20.dp),
                 )
             }
-            if (!member.avatarUrl.isNullOrBlank()) {
+            val memberAvatarUrl = AvatarUrlSecurity.sanitizeRemoteOrInlineAvatarUrl(member.avatarUrl)
+            if (!memberAvatarUrl.isNullOrBlank()) {
+                val context = LocalContext.current
+                val avatarRequest = remember(context, memberAvatarUrl) {
+                    ImageRequest.Builder(context)
+                        .data(memberAvatarUrl)
+                        .addLastModifiedToFileCacheKey(true)
+                        .build()
+                }
                 AsyncImage(
-                    model = member.avatarUrl,
+                    model = avatarRequest,
                     contentDescription = member.displayName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),

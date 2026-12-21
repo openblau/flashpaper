@@ -51,6 +51,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -70,7 +71,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -101,12 +106,27 @@ internal fun resolveAvailableCameraFacing(
 }
 
 /**
+ * Capture framing policy for CameraX [UseCaseGroup] binding.
+ *
+ * - [FULL_SENSOR_9_16]: omits [UseCaseGroup.Builder.setViewPort] so photos and videos always capture
+ *   full uncropped 9:16 sensor frames deterministically regardless of pre-layout bind timing,
+ *   Compact/Expanded toggles, or IME-height preview resizes.
+ * - [MATCH_PREVIEW_VIEWPORT]: binds [PreviewView.getViewPort] only when the view is already laid out
+ *   with a live display.
+ */
+enum class CaptureFraming {
+    FULL_SENSOR_9_16,
+    MATCH_PREVIEW_VIEWPORT,
+}
+
+/**
  * Observable camera session, zoom, and recording state consumed by Compose UI layers.
  */
 @Immutable
 data class CameraState(
     val facing: CameraFacing = CameraFacing.BACK,
     val isBound: Boolean = false,
+    val boundSessionKey: Any? = null,
     val isRecording: Boolean = false,
     val isFlipping: Boolean = false,
     val microphoneDetached: Boolean = false,
@@ -192,9 +212,12 @@ interface VideoCaptureController {
 class FlashCameraController(
     context: Context,
     private val haptics: HapticsEngine? = null,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    scope: CoroutineScope? = null,
+    private val onBeforeStartRecording: () -> Unit = {},
 ) : VideoCaptureController {
     private val appContext: Context = context.applicationContext
+    private val controllerDispatcher = scope?.coroutineContext?.get(ContinuationInterceptor) ?: Dispatchers.Main.immediate
+    private val controllerScope: CoroutineScope = CoroutineScope(SupervisorJob() + controllerDispatcher)
     private val mainExecutor: Executor = ContextCompat.getMainExecutor(appContext)
     private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "flashpaper-camera-io").apply { isDaemon = true }
@@ -204,18 +227,35 @@ class FlashCameraController(
     override val state: StateFlow<CameraState> = _state.asStateFlow()
 
     private val sessionMutex = Mutex()
+    private val captureLock = Any()
     private val zoomCoalescer = ZoomDeltaCoalescer()
     private val requestedFacing = AtomicReference(CameraFacing.BACK)
+    private val flipGeneration = AtomicLong(0L)
+    private val executorShutdown = AtomicBoolean(false)
+
+    @Volatile
+    private var isReleased: Boolean = false
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var lifecycleOwner: LifecycleOwner? = null
     private var previewView: PreviewView? = null
+    private var activeSessionKey: Any? = null
+    private var activeCaptureFraming: CaptureFraming = CaptureFraming.FULL_SENSOR_9_16
     private var boundCamera: Camera? = null
     private var previewUseCase: Preview? = null
     private var imageCaptureUseCase: ImageCapture? = null
     private var videoCaptureUseCase: VideoCapture<Recorder>? = null
 
     private var activeRecording: Recording? = null
+    private var pendingPhotoCaptures: Int = 0
+    private var photoDrainDeferred: CompletableDeferred<Unit>? = null
+    private var activeRecordingFinalizeDeferred: CompletableDeferred<Unit>? = null
+
+    internal val isControllerScopeActive: Boolean
+        get() = controllerScope.isActive
+
+    internal val isCaptureExecutorShutdown: Boolean
+        get() = captureExecutor.isShutdown
 
     /** Prepares and starts a CameraX recording; tests substitute a launcher that fails. */
     @SuppressLint("MissingPermission")
@@ -265,9 +305,16 @@ class FlashCameraController(
         lifecycleOwner: LifecycleOwner,
         previewView: PreviewView,
         initialFacing: CameraFacing = requestedFacing.get(),
+        sessionKey: Any? = null,
+        captureFraming: CaptureFraming = CaptureFraming.FULL_SENSOR_9_16,
     ): Result<CameraFacing> = sessionMutex.withLock {
+        if (isReleased) {
+            return@withLock Result.failure(IllegalStateException("Camera controller has been released."))
+        }
         this.lifecycleOwner = lifecycleOwner
         this.previewView = previewView
+        this.activeSessionKey = sessionKey
+        this.activeCaptureFraming = captureFraming
         requestedFacing.set(initialFacing)
         if (isSuspended) {
             return@withLock Result.success(initialFacing)
@@ -294,7 +341,8 @@ class FlashCameraController(
         zoomRampJob?.cancel()
         zoomRampJob = null
         zoomCoalescer.clear()
-        scope.launch {
+        if (!controllerScope.isActive) return
+        controllerScope.launch {
             sessionMutex.withLock {
                 withContext(Dispatchers.Main.immediate) {
                     unbindInternal()
@@ -320,63 +368,92 @@ class FlashCameraController(
         targetFacing: CameraFacing,
         playHaptic: Boolean = false,
     ): CameraFacing {
+        if (isReleased) return _state.value.facing
         requestedFacing.set(targetFacing)
         if (playHaptic) {
             haptics?.play(HapticCue.CAMERA_FLIP)
         }
 
-        val owner = lifecycleOwner ?: return _state.value.facing
-        val view = previewView ?: return _state.value.facing
+        var myFlipGeneration = 0L
+        var didEnterFlipping = false
+        var gateView: PreviewView? = null
 
-        val switchedFacing = sessionMutex.withLock {
-            val desired = requestedFacing.get()
-            val actual = _state.value.facing
-            if (actual == desired && boundCamera != null) {
-                return@withLock desired
-            }
-            val available = switchBackend.hasCamera(desired)
-            if (available != true) {
-                if (available == false) haptics?.play(HapticCue.WARNING)
-                // Keep the request in step with the lens actually in use, so the next toggle
-                // targets the opposite of what is on screen. A newer request wins.
-                requestedFacing.compareAndSet(desired, actual)
-                return@withLock actual
-            }
-
-            _state.update { it.copy(isFlipping = true) }
-            val recordingActive = activeRecording != null
-
-            try {
-                switchBackend.bind(owner, view, desired, reuseVideoCapture = recordingActive)
-            } catch (error: Throwable) {
-                haptics?.play(HapticCue.WARNING)
-                requestedFacing.compareAndSet(desired, actual)
-                // The failed bind may already have unbound the old session. Rebind the previous
-                // lens; if that fails too, publish an unbound state instead of a stale bound one.
-                val restored = boundCamera != null && runCatching {
-                    switchBackend.bind(owner, view, actual, reuseVideoCapture = recordingActive)
-                }.isSuccess
-                if (!restored) {
-                    stopRecording()
-                    withContext(Dispatchers.Main.immediate) { unbindInternal() }
+        return try {
+            val switchedFacing = sessionMutex.withLock {
+                if (isReleased || isSuspended) {
+                    return@withLock _state.value.facing
                 }
-                _state.update {
-                    it.copy(
-                        isFlipping = false,
-                        errorMessage = error.message ?: "Failed to flip camera",
-                    )
+                val owner = lifecycleOwner ?: return@withLock _state.value.facing
+                val view = previewView ?: return@withLock _state.value.facing
+                if (boundCamera == null) {
+                    return@withLock _state.value.facing
                 }
-                return@withLock _state.value.facing
+
+                val desired = requestedFacing.get()
+                val actual = _state.value.facing
+                if (actual == desired) {
+                    return@withLock desired
+                }
+                val available = switchBackend.hasCamera(desired)
+                if (available != true) {
+                    if (available == false) haptics?.play(HapticCue.WARNING)
+                    // Keep the request in step with the lens actually in use, so the next toggle
+                    // targets the opposite of what is on screen. A newer request wins.
+                    requestedFacing.compareAndSet(desired, actual)
+                    return@withLock actual
+                }
+
+                myFlipGeneration = flipGeneration.incrementAndGet()
+                didEnterFlipping = true
+                _state.update { it.copy(isFlipping = true) }
+                val recordingActive = activeRecording != null
+
+                try {
+                    switchBackend.bind(owner, view, desired, reuseVideoCapture = recordingActive)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    haptics?.play(HapticCue.WARNING)
+                    requestedFacing.compareAndSet(desired, actual)
+                    // The failed bind may already have unbound the old session. Rebind the previous
+                    // lens; if that fails too, publish an unbound state instead of a stale bound one.
+                    val restored = !isReleased && boundCamera != null && try {
+                        switchBackend.bind(owner, view, actual, reuseVideoCapture = recordingActive)
+                        true
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!restored) {
+                        stopRecording()
+                        withContext(Dispatchers.Main.immediate) { unbindInternal() }
+                    }
+                    _state.update {
+                        it.copy(
+                            isFlipping = false,
+                            errorMessage = error.message ?: "Failed to flip camera",
+                        )
+                    }
+                    didEnterFlipping = false
+                    return@withLock _state.value.facing
+                }
+
+                gateView = view
+                desired
             }
 
-            desired
+            // Wait for the first live streaming frame from the new lens, bounded at 300ms (Apple parity).
+            gateView?.let { view ->
+                awaitFirstPreviewFrame(view, timeoutMs = FIRST_FRAME_GATE_TIMEOUT_MS)
+            }
+
+            switchedFacing
+        } finally {
+            if (didEnterFlipping && flipGeneration.get() == myFlipGeneration) {
+                _state.update { it.copy(isFlipping = false) }
+            }
         }
-
-        // Wait for the first live streaming frame from the new lens, bounded at 300ms (Apple parity).
-        awaitFirstPreviewFrame(view, timeoutMs = FIRST_FRAME_GATE_TIMEOUT_MS)
-
-        _state.update { it.copy(isFlipping = false) }
-        return switchedFacing
     }
 
     /**
@@ -384,19 +461,20 @@ class FlashCameraController(
      * Mirrors `CameraSessionController.handleZoomCommand` in `AVCaptureSession+Extensions.swift`.
      */
     override fun handleZoomCommand(command: CameraZoomCommand) {
+        if (isReleased || !controllerScope.isActive) return
         when (command) {
             is CameraZoomCommand.VerticalDrag -> {
                 if (zoomCoalescer.enqueueVerticalDrag(command.deltaYDp)) {
-                    scope.launch { drainPendingZoom() }
+                    controllerScope.launch { drainPendingZoom() }
                 }
             }
             is CameraZoomCommand.Pinch -> {
                 if (zoomCoalescer.enqueuePinch(command.scaleDelta)) {
-                    scope.launch { drainPendingZoom() }
+                    controllerScope.launch { drainPendingZoom() }
                 }
             }
             CameraZoomCommand.CyclePreset -> {
-                scope.launch {
+                controllerScope.launch {
                     val profile = _state.value.zoomProfile
                     if (!profile.supportsZoom) return@launch
                     val nextRaw = profile.nextOpticalPreset(_state.value.currentRawZoom)
@@ -405,12 +483,12 @@ class FlashCameraController(
                 }
             }
             is CameraZoomCommand.RampTo -> {
-                scope.launch {
+                controllerScope.launch {
                     applyZoom(rawTarget = command.rawFactor, animated = true, interactive = false)
                 }
             }
             is CameraZoomCommand.Reset -> {
-                scope.launch {
+                controllerScope.launch {
                     resetZoomToDefault(animated = command.animated)
                 }
             }
@@ -461,8 +539,41 @@ class FlashCameraController(
         resetZoomAnimated: Boolean = true,
     ): Result<File> {
         discardPrimedRecording()
+        if (isReleased) {
+            return Result.failure(IllegalStateException("Camera controller has been released."))
+        }
         val imageCapture = imageCaptureUseCase
             ?: return Result.failure(IllegalStateException("Camera is not bound for photo capture."))
+
+        outputFile.parentFile?.let { parent ->
+            if (!parent.isDirectory) {
+                parent.mkdirs()
+            }
+        }
+
+        val acquiredSlot = synchronized(captureLock) {
+            if (isReleased || executorShutdown.get() || captureExecutor.isShutdown) {
+                false
+            } else {
+                pendingPhotoCaptures += 1
+                true
+            }
+        }
+        if (!acquiredSlot) {
+            return Result.failure(IllegalStateException("Camera controller has been released."))
+        }
+
+        val slotReleased = AtomicBoolean(false)
+        fun releasePhotoSlot() {
+            if (!slotReleased.compareAndSet(false, true)) return
+            synchronized(captureLock) {
+                pendingPhotoCaptures = (pendingPhotoCaptures - 1).coerceAtLeast(0)
+                if (pendingPhotoCaptures == 0) {
+                    photoDrainDeferred?.complete(Unit)
+                    photoDrainDeferred = null
+                }
+            }
+        }
 
         val metadata = ImageCapture.Metadata().apply {
             isReversedHorizontal = (_state.value.facing == CameraFacing.FRONT)
@@ -472,30 +583,48 @@ class FlashCameraController(
             .build()
 
         return suspendCancellableCoroutine { continuation ->
-            imageCapture.takePicture(
-                outputOptions,
-                captureExecutor,
-                object : ImageCapture.OnImageSavedCallback {
-                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                        scope.launch {
-                            resetZoomToDefault(animated = resetZoomAnimated)
+            try {
+                imageCapture.takePicture(
+                    outputOptions,
+                    captureExecutor,
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                            releasePhotoSlot()
+                            if (!isReleased && controllerScope.isActive) {
+                                controllerScope.launch {
+                                    resetZoomToDefault(animated = resetZoomAnimated)
+                                }
+                            }
+                            if (continuation.isActive) {
+                                continuation.resume(Result.success(outputFile))
+                            } else {
+                                outputFile.delete()
+                            }
                         }
-                        if (continuation.isActive) {
-                            continuation.resume(Result.success(outputFile))
-                        } else {
-                            outputFile.delete()
-                        }
-                    }
 
-                    override fun onError(exception: ImageCaptureException) {
-                        if (continuation.isActive) {
-                            continuation.resume(Result.failure(exception))
-                        } else {
-                            outputFile.delete()
+                        override fun onError(exception: ImageCaptureException) {
+                            releasePhotoSlot()
+                            if (continuation.isActive) {
+                                continuation.resume(Result.failure(exception))
+                            } else {
+                                outputFile.delete()
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            } catch (error: RejectedExecutionException) {
+                releasePhotoSlot()
+                outputFile.delete()
+                if (continuation.isActive) {
+                    continuation.resume(Result.failure(error))
+                }
+            } catch (error: Throwable) {
+                releasePhotoSlot()
+                outputFile.delete()
+                if (continuation.isActive) {
+                    continuation.resume(Result.failure(error))
+                }
+            }
         }
     }
 
@@ -518,9 +647,18 @@ class FlashCameraController(
         onFinalized: (Result<VideoRecordingResult>) -> Unit,
     ): Boolean {
         val videoCapture = videoCaptureUseCase
-        if (videoCapture == null || activeRecording != null) {
+        if (isReleased || videoCapture == null || activeRecording != null) {
             onFinalized(Result.failure(IllegalStateException("Video recorder unavailable or already recording.")))
             return false
+        }
+
+        // Defensively stop any lingering cold-launch audio before opening the microphone.
+        runCatching { onBeforeStartRecording() }
+
+        outputFile.parentFile?.let { parent ->
+            if (!parent.isDirectory) {
+                parent.mkdirs()
+            }
         }
 
         val microphoneWasDetached = _state.value.microphoneDetached
@@ -532,6 +670,19 @@ class FlashCameraController(
 
         val startMs = SystemClock.elapsedRealtime()
         primedAtMs = null
+
+        val finalizeDeferred = CompletableDeferred<Unit>()
+        synchronized(captureLock) {
+            activeRecordingFinalizeDeferred = finalizeDeferred
+        }
+        fun completeFinalizeDeferred() {
+            synchronized(captureLock) {
+                if (activeRecordingFinalizeDeferred === finalizeDeferred) {
+                    activeRecordingFinalizeDeferred = null
+                }
+            }
+            finalizeDeferred.complete(Unit)
+        }
 
         try {
             val outputOptions = FileOutputOptions.Builder(outputFile)
@@ -553,6 +704,8 @@ class FlashCameraController(
                 )
             }
 
+            var launchedRecording: Recording? = null
+            var finalizedSynchronously = false
             val recording = recordingLauncher.launch(
                 videoCapture = videoCapture,
                 outputOptions = outputOptions,
@@ -561,55 +714,96 @@ class FlashCameraController(
             ) { event ->
                 when (event) {
                     is VideoRecordEvent.Start -> {
-                        startCountdownLoop(countdownTracker, onWarningTick)
+                        if (launchedRecording == null || activeRecording === launchedRecording) {
+                            startCountdownLoop(countdownTracker, onWarningTick)
+                        }
                     }
                     // CameraX reports encoded duration in batches. The meter uses the same
                     // monotonic start time as the warning cues and recording cutoff.
                     is VideoRecordEvent.Status -> Unit
                     is VideoRecordEvent.Finalize -> {
-                        recordingCountdownJob?.cancel()
-                        recordingCountdownJob = null
-                        activeRecording = null
-
-                        _state.update {
-                            it.copy(
-                                isRecording = false,
-                                recordingStartedAtMs = null,
-                            )
+                        val isCurrentRecording = launchedRecording == null || activeRecording === launchedRecording
+                        if (launchedRecording == null) {
+                            finalizedSynchronously = true
                         }
-                        resetZoomToDefault(animated = resetZoomOnStopAnimated)
+                        if (isCurrentRecording) {
+                            recordingCountdownJob?.cancel()
+                            recordingCountdownJob = null
+                            activeRecording = null
+
+                            _state.update {
+                                it.copy(
+                                    isRecording = false,
+                                    recordingStartedAtMs = null,
+                                )
+                            }
+                            if (!isReleased) {
+                                resetZoomToDefault(animated = resetZoomOnStopAnimated)
+                            }
+                        }
 
                         val reachedCap = event.error == VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED
                         val isSuccess = !event.hasError() || reachedCap
                         if (isSuccess && outputFile.exists() && outputFile.length() > 0L) {
-                            scope.launch {
-                                val durationMs = withContext(Dispatchers.IO) {
-                                    runCatching { movieDurationMs(outputFile) }.getOrNull()?.takeIf { it > 0 }
-                                        ?: (event.recordingStats.recordedDurationNanos / 1_000_000L)
-                                }.coerceIn(0L, Constants.MAX_VIDEO_DURATION_MS)
-                                val movie = VideoRecordingResult(
-                                    file = outputFile,
-                                    durationMs = durationMs,
-                                    segments = continuousRecordingSegments(durationMs * 1_000L),
-                                    reachedDurationCap = reachedCap,
-                                )
-                                onFinalized(Result.success(movie))
+                            if (controllerScope.isActive) {
+                                controllerScope.launch {
+                                    try {
+                                        val durationMs = withContext(Dispatchers.IO) {
+                                            runCatching { movieDurationMs(outputFile) }.getOrNull()?.takeIf { it > 0 }
+                                                ?: (event.recordingStats.recordedDurationNanos / 1_000_000L)
+                                        }.coerceIn(0L, Constants.MAX_VIDEO_DURATION_MS)
+                                        val movie = VideoRecordingResult(
+                                            file = outputFile,
+                                            durationMs = durationMs,
+                                            segments = continuousRecordingSegments(durationMs * 1_000L),
+                                            reachedDurationCap = reachedCap,
+                                        )
+                                        onFinalized(Result.success(movie))
+                                    } catch (cancelled: CancellationException) {
+                                        onFinalized(Result.failure(cancelled))
+                                        throw cancelled
+                                    } catch (error: Throwable) {
+                                        onFinalized(Result.failure(error))
+                                    } finally {
+                                        completeFinalizeDeferred()
+                                    }
+                                }
+                            } else {
+                                // Controller scope was already cancelled past the release grace window;
+                                // always invoke onFinalized so callers delete outputFile cleanly.
+                                try {
+                                    onFinalized(
+                                        Result.failure(
+                                            CancellationException("Camera controller released during finalization."),
+                                        ),
+                                    )
+                                } finally {
+                                    completeFinalizeDeferred()
+                                }
                             }
                         } else {
                             val cause = event.cause
                                 ?: IllegalStateException("Video recording failed with code ${event.error}")
-                            onFinalized(Result.failure(cause))
+                            try {
+                                onFinalized(Result.failure(cause))
+                            } finally {
+                                completeFinalizeDeferred()
+                            }
                         }
                     }
                 }
             }
 
-            activeRecording = recording
+            launchedRecording = recording
+            if (!finalizedSynchronously) {
+                activeRecording = recording
+            }
             return true
         } catch (error: Throwable) {
             recordingCountdownJob?.cancel()
             recordingCountdownJob = null
             activeRecording = null
+            completeFinalizeDeferred()
             _state.update {
                 it.resetAfterRecordingStartFailure(error.message ?: "Failed to start recording")
                     .copy(microphoneDetached = microphoneWasDetached)
@@ -628,21 +822,56 @@ class FlashCameraController(
 
     /** Releases all camera resources, active recordings, and background executors. */
     fun release() {
+        isReleased = true
         stopRecording()
         zoomRampJob?.cancel()
         zoomRampJob = null
         zoomCoalescer.clear()
-        scope.launch {
-            sessionMutex.withLock {
-                withContext(Dispatchers.Main.immediate) {
-                    unbindInternal()
-                    lifecycleOwner = null
-                    previewView = null
-                    cameraProvider = null
+
+        val pendingPhotosToAwait: CompletableDeferred<Unit>?
+        val pendingRecordingToAwait: CompletableDeferred<Unit>?
+        synchronized(captureLock) {
+            pendingPhotosToAwait = if (pendingPhotoCaptures > 0) {
+                photoDrainDeferred ?: CompletableDeferred<Unit>().also { photoDrainDeferred = it }
+            } else {
+                null
+            }
+            pendingRecordingToAwait = activeRecordingFinalizeDeferred
+        }
+
+        if (!controllerScope.isActive) {
+            executorShutdown.set(true)
+            captureExecutor.shutdown()
+            return
+        }
+
+        controllerScope.launch {
+            withContext(NonCancellable) {
+                try {
+                    if (pendingRecordingToAwait != null || pendingPhotosToAwait != null) {
+                        withTimeoutOrNull(RELEASE_DRAIN_TIMEOUT_MS) {
+                            pendingRecordingToAwait?.await()
+                            pendingPhotosToAwait?.await()
+                        }
+                    }
+                    sessionMutex.withLock {
+                        withContext(Dispatchers.Main.immediate) {
+                            unbindInternal()
+                            cameraProvider = null
+                        }
+                    }
+                } finally {
+                    synchronized(captureLock) {
+                        executorShutdown.set(true)
+                        photoDrainDeferred?.complete(Unit)
+                        photoDrainDeferred = null
+                        activeRecordingFinalizeDeferred?.complete(Unit)
+                        activeRecordingFinalizeDeferred = null
+                    }
+                    captureExecutor.shutdown()
+                    controllerScope.cancel()
                 }
             }
-            captureExecutor.shutdown()
-            scope.cancel()
         }
     }
 
@@ -652,6 +881,9 @@ class FlashCameraController(
         previewUseCase = null
         imageCaptureUseCase = null
         videoCaptureUseCase = null
+        lifecycleOwner = null
+        previewView = null
+        activeSessionKey = null
         activeRecording = null
         recordingCountdownJob?.cancel()
         recordingCountdownJob = null
@@ -724,7 +956,11 @@ class FlashCameraController(
             .addUseCase(preview)
             .addUseCase(imageCapture)
             .addUseCase(videoCapture)
-        view.viewPort?.let { useCaseGroupBuilder.setViewPort(it) }
+        if (activeCaptureFraming == CaptureFraming.MATCH_PREVIEW_VIEWPORT &&
+            view.width > 0 && view.height > 0 && view.display != null
+        ) {
+            view.viewPort?.let { useCaseGroupBuilder.setViewPort(it) }
+        }
 
         provider.unbindAll()
         val camera = provider.bindToLifecycle(
@@ -759,6 +995,7 @@ class FlashCameraController(
             it.copy(
                 facing = facing,
                 isBound = true,
+                boundSessionKey = activeSessionKey,
                 zoomProfile = zoomProfile,
                 currentRawZoom = defaultRaw,
                 currentDisplayZoom = defaultDisplay,
@@ -769,27 +1006,29 @@ class FlashCameraController(
         // Populate physical camera focal lengths off the main thread on cache miss so camera
         // open and front/back flips never stall on CameraManager Binder IPCs.
         if (logicalId != null && cachedFocals == null) {
-            scope.launch {
+            controllerScope.launch {
                 val discovered = withContext(Dispatchers.IO) {
                     queryPhysicalFocalLengths(camera, logicalId)
                 }
-                focalLengthsByCameraId[logicalId] = discovered
-                if (discovered.isNotEmpty() && boundCamera === camera) {
-                    val enrichedProfile = CameraZoomProfile.fromCameraX(
-                        minZoomRatio = minRatio,
-                        maxZoomRatio = maxRatio,
-                        physicalFocalLengthsMm = discovered,
-                    )
-                    _state.update { cur ->
-                        if (boundCamera === camera) {
-                            val clampedRaw = enrichedProfile.clamp(cur.currentRawZoom)
-                            cur.copy(
-                                zoomProfile = enrichedProfile,
-                                currentRawZoom = clampedRaw,
-                                currentDisplayZoom = enrichedProfile.displayZoom(clampedRaw),
-                            )
-                        } else {
-                            cur
+                val cached = cacheDiscoveredFocalLengths(logicalId, discovered)
+                if (cached != null) {
+                    if (boundCamera === camera) {
+                        val enrichedProfile = CameraZoomProfile.fromCameraX(
+                            minZoomRatio = minRatio,
+                            maxZoomRatio = maxRatio,
+                            physicalFocalLengthsMm = cached,
+                        )
+                        _state.update { cur ->
+                            if (boundCamera === camera) {
+                                val clampedRaw = enrichedProfile.clamp(cur.currentRawZoom)
+                                cur.copy(
+                                    zoomProfile = enrichedProfile,
+                                    currentRawZoom = clampedRaw,
+                                    currentDisplayZoom = enrichedProfile.displayZoom(clampedRaw),
+                                )
+                            } else {
+                                cur
+                            }
                         }
                     }
                 }
@@ -822,35 +1061,26 @@ class FlashCameraController(
     private fun queryPhysicalFocalLengths(
         camera: Camera,
         logicalId: String,
-    ): List<Float> = runCatching {
+    ): List<Float>? {
         val cameraManager = appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
-        val camera2Info = Camera2CameraInfo.from(camera.cameraInfo)
-        val discovered = mutableListOf<Float>()
-
-        if (cameraManager != null) {
-            val logicalChars = cameraManager.getCameraCharacteristics(logicalId)
-            val physicalIds = logicalChars.physicalCameraIds
-            if (physicalIds.isNotEmpty()) {
-                // Each physical lens has its own sensor, so compare field of view (35 mm
-                // equivalents), never raw focal lengths.
-                val lenses = physicalIds.mapNotNull { physicalId ->
-                    runCatching { cameraManager.getCameraCharacteristics(physicalId) }.getOrNull()
-                        ?.let(::physicalLensCharacteristics)
+        val camera2Info = runCatching { Camera2CameraInfo.from(camera.cameraInfo) }.getOrNull() ?: return null
+        return resolvePhysicalFocalLengthsOrNull(
+            getLogicalPhysicalIds = {
+                if (cameraManager == null) {
+                    emptySet()
+                } else {
+                    cameraManager.getCameraCharacteristics(logicalId).physicalCameraIds
                 }
-                discovered.addAll(equivalentFocalLengthsMm(lenses))
-            }
-        }
-        if (discovered.isEmpty()) {
-            // A single logical camera's focal lengths share one sensor, so their ratios are zoom ratios.
-            val logicalFocals = camera2Info.getCameraCharacteristic(
-                CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS,
-            )
-            if (logicalFocals != null) {
-                discovered.addAll(logicalFocals.toList())
-            }
-        }
-        discovered
-    }.getOrDefault(emptyList())
+            },
+            getPhysicalLens = { physicalId ->
+                val chars = requireNotNull(cameraManager).getCameraCharacteristics(physicalId)
+                physicalLensCharacteristics(chars)
+            },
+            getLogicalFocalLengths = {
+                camera2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            },
+        )
+    }
 
     private fun physicalLensCharacteristics(chars: CameraCharacteristics): PhysicalLensCharacteristics? {
         val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
@@ -922,7 +1152,7 @@ class FlashCameraController(
             return
         }
 
-        zoomRampJob = scope.launch {
+        zoomRampJob = controllerScope.launch {
             val startMs = SystemClock.elapsedRealtime()
             while (isActive) {
                 val elapsedMs = SystemClock.elapsedRealtime() - startMs
@@ -990,7 +1220,7 @@ class FlashCameraController(
         onWarningTick: ((Long) -> Unit)?,
     ) {
         recordingCountdownJob?.cancel()
-        recordingCountdownJob = scope.launch {
+        recordingCountdownJob = controllerScope.launch {
             while (isActive && activeRecording != null) {
                 val nowMs = SystemClock.elapsedRealtime()
                 val elapsedMs = tracker.elapsedMs(nowMs)
@@ -1019,8 +1249,14 @@ class FlashCameraController(
     }
 
     private suspend fun ensureCameraProvider(): ProcessCameraProvider {
+        if (isReleased) {
+            throw IllegalStateException("Camera controller has been released.")
+        }
         cameraProvider?.let { return it }
         val resolved = ProcessCameraProvider.getInstance(appContext).awaitSharedProvider(mainExecutor)
+        if (isReleased) {
+            throw IllegalStateException("Camera controller has been released.")
+        }
         cameraProvider = resolved
         return resolved
     }
@@ -1078,8 +1314,54 @@ class FlashCameraController(
 
     companion object {
         const val FIRST_FRAME_GATE_TIMEOUT_MS: Long = 300L
+        const val RELEASE_DRAIN_TIMEOUT_MS: Long = 2_000L
         private val focalLengthsByCameraId = ConcurrentHashMap<String, List<Float>>()
+
+        internal fun cachedFocalLengthsForTest(logicalId: String): List<Float>? =
+            focalLengthsByCameraId[logicalId]
+
+        internal fun clearFocalLengthCacheForTest() {
+            focalLengthsByCameraId.clear()
+        }
+
+        internal fun cacheDiscoveredFocalLengths(
+            logicalId: String,
+            discovered: List<Float>?,
+        ): List<Float>? {
+            if (discovered.isNullOrEmpty()) return null
+            focalLengthsByCameraId[logicalId] = discovered
+            return discovered
+        }
     }
+}
+
+/**
+ * Resolves 35mm-equivalent physical lens focal lengths (or single-sensor logical focal lengths).
+ * Returns `null` on any Camera2/Binder exception or empty result so transient IPC errors are
+ * never negative-cached for the lifetime of the process.
+ */
+internal fun resolvePhysicalFocalLengthsOrNull(
+    getLogicalPhysicalIds: () -> Set<String>,
+    getPhysicalLens: (String) -> PhysicalLensCharacteristics?,
+    getLogicalFocalLengths: () -> FloatArray?,
+): List<Float>? = try {
+    val discovered = mutableListOf<Float>()
+    val physicalIds = getLogicalPhysicalIds()
+    if (physicalIds.isNotEmpty()) {
+        val lenses = physicalIds.mapNotNull { physicalId ->
+            getPhysicalLens(physicalId)
+        }
+        discovered.addAll(equivalentFocalLengthsMm(lenses))
+    }
+    if (discovered.isEmpty()) {
+        val logicalFocals = getLogicalFocalLengths()
+        if (logicalFocals != null) {
+            discovered.addAll(logicalFocals.filter { it.isFinite() && it > 0f })
+        }
+    }
+    discovered.takeIf { it.isNotEmpty() }
+} catch (_: Throwable) {
+    null
 }
 
 // A preview can leave composition during onboarding. Cancel only that waiter, since

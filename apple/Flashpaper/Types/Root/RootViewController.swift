@@ -381,7 +381,7 @@ final class RootViewController: UIViewController {
         isRestoringAccount = true
         Task {
             defer { isRestoringAccount = false }
-            await CKContainer.flashpaper.currentUser()
+            await CKContainer.flashpaper.currentUser(refresh: true)
             if Current.cloudKitUserSubject.value != nil {
                 login()
             } else {
@@ -487,13 +487,22 @@ final class RootViewController: UIViewController {
             return
         }
 
-        // A screen showing its own sheet dismisses the sheet first, so watch the sheet.
-        let dismissing = presented.presentedViewController ?? presented
+        (presented as? LoggedInViewController)?.invalidateForRootDismissal()
+        let childModal = presented.presentedViewController
+        let watched = [presented, childModal].compactMap { $0 }
         let dismissal = beginRootTransition()
-        presented.dismiss(animated: true) { [weak self] in
-            self?.finishRootTransition(dismissal)
+        if childModal != nil {
+            // Dismiss the entire modal stack atomically from RootViewController so
+            // dismissing a child modal never re-invokes `presented.viewDidAppear(_:)` (F102).
+            dismiss(animated: true) { [weak self] in
+                self?.finishRootTransition(dismissal)
+            }
+        } else {
+            presented.dismiss(animated: true) { [weak self] in
+                self?.finishRootTransition(dismissal)
+            }
         }
-        watchRootTransition(dismissal, controller: dismissing)
+        watchRootTransition(dismissal, controllers: watched)
     }
 
     // A presentation or dismissal UIKit refuses (for example once the root view has
@@ -505,20 +514,33 @@ final class RootViewController: UIViewController {
         return id
     }
 
-    // Call after present or dismiss, once UIKit has created the transition.
-    private func watchRootTransition(_ id: UUID, controller: UIViewController) {
-        controller.transitionCoordinator?.animate(alongsideTransition: nil) { [weak self] context in
-            guard context.isCancelled else { return }
-            self?.finishRootTransition(id)
-        }
-        checkRootTransition(id, controller: controller)
+    private struct WeakViewController {
+        weak var value: UIViewController?
     }
 
-    private func checkRootTransition(_ id: UUID, controller: UIViewController) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak controller] in
+    // Call after present or dismiss, once UIKit has created the transition.
+    private func watchRootTransition(_ id: UUID, controller: UIViewController) {
+        watchRootTransition(id, controllers: [controller])
+    }
+
+    private func watchRootTransition(_ id: UUID, controllers: [UIViewController]) {
+        for controller in controllers {
+            controller.transitionCoordinator?.animate(alongsideTransition: nil) { [weak self] context in
+                guard context.isCancelled else { return }
+                self?.finishRootTransition(id)
+            }
+        }
+        checkRootTransition(id, controllers: controllers.map(WeakViewController.init))
+    }
+
+    private func checkRootTransition(_ id: UUID, controllers: [WeakViewController]) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self, navigationState.dismissalID == id else { return }
-            if let controller, controller.isBeingPresented || controller.isBeingDismissed {
-                checkRootTransition(id, controller: controller)
+            if controllers.contains(where: {
+                guard let controller = $0.value else { return false }
+                return controller.isBeingPresented || controller.isBeingDismissed
+            }) {
+                checkRootTransition(id, controllers: controllers)
                 return
             }
             finishRootTransition(id)

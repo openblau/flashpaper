@@ -18,47 +18,80 @@ internal sealed class GroupWrite {
 
 /**
  * Builds the exact Firestore batches the Android group flows commit, matching `firestore.rules`:
- * - invitations carry only the server issue time (`createdAt` + `lifetimeMs`), never a device-clock expiry;
- * - metadata edits never touch `invites/{token}` (invitations are one-way revocable);
+ * - invitations carry only the server issue time (`createdAt` + `lifetimeMs`) and `inviteEpoch`,
+ *   never a device-clock expiry;
+ * - invitations are permanently tombstoned via one-way revocation (`revoked = true`), never deleted;
+ * - metadata edits on existing groups update only the 8 rule-allowlisted metadata keys;
  * - join writes keep the invite bearer token only in the private `inviteProof/current` document;
- * - owned-group deletion removes the invitation and the group, and the retried `onGroupDeleted`
- *   trigger cascades members, proofs, messages, envelopes and receipts with admin privileges.
+ * - owned-group deletion atomically creates `deletedGroups/{groupId}` alongside `delete(groups/{groupId})`,
+ *   tombstones any live unrevoked invitation, and lets the retried `onGroupDeleted` trigger cascade
+ *   members, proofs, messages, envelopes and receipts with admin privileges.
  */
 internal object GroupFirestoreWrites {
     fun groupPath(groupId: String) = "${CloudSchema.COLLECTION_GROUPS}/$groupId"
+    fun deletedGroupPath(groupId: String) = "${CloudSchema.COLLECTION_DELETED_GROUPS}/$groupId"
     fun invitePath(token: String) = "${CloudSchema.COLLECTION_INVITES}/$token"
     fun memberPath(groupId: String, uid: String) = "${groupPath(groupId)}/members/$uid"
     fun inviteProofPath(groupId: String, uid: String) = "${memberPath(groupId, uid)}/inviteProof/current"
 
-    /** Invitation document issued against the server clock only. */
-    fun invitePayload(token: String, group: FlashGroup, nowEpochMs: Long): Map<String, Any?> = linkedMapOf(
+    /** One-way revocation tombstone matching `firestore.rules` `invites/{token}` update contract. */
+    fun inviteRevocationPayload(nowEpochMs: Long): Map<String, Any?> = linkedMapOf(
+        "revoked" to true,
+        "updatedAtEpochMs" to nowEpochMs,
+        "groupName" to FieldValue.delete(),
+        "shareUrl" to FieldValue.delete(),
+    )
+
+    /** Invitation document issued against the server clock and bound to the group's current `inviteEpoch`. */
+    fun invitePayload(
+        token: String,
+        group: FlashGroup,
+        nowEpochMs: Long,
+        inviteEpoch: Long = 0L,
+    ): Map<String, Any?> = linkedMapOf(
         "token" to token,
         "groupId" to group.id,
         "groupName" to group.name,
         "ownerUid" to group.ownerUid,
         "shareUrl" to group.shareUrl,
         "revoked" to false,
+        "inviteEpoch" to inviteEpoch,
         "createdAt" to FieldValue.serverTimestamp(),
         "lifetimeMs" to Constants.INVITE_LIFETIME_MS,
         "permission" to if (group.isReadOnly) "readOnly" else "readWrite",
         "updatedAtEpochMs" to nowEpochMs,
     )
 
-    /** Owner edit of name, icon or permission: the group document only. */
-    fun metadataEdit(group: FlashGroup, groupPayload: Map<String, Any?>): List<GroupWrite> =
-        listOf(GroupWrite.Set(groupPath(group.id), groupPayload, merge = true))
+    /**
+     * Owner edit of name, icon, permission or invite flag: the group document only.
+     * Existing server documents use `Update` with strictly allowlisted metadata keys; new documents
+     * use a full `Set(merge = false)` creation payload.
+     */
+    fun metadataEdit(
+        group: FlashGroup,
+        groupPayload: Map<String, Any?>,
+        groupExists: Boolean = true,
+    ): List<GroupWrite> = listOf(
+        if (groupExists) {
+            GroupWrite.Update(groupPath(group.id), groupPayload)
+        } else {
+            GroupWrite.Set(groupPath(group.id), groupPayload, merge = false)
+        },
+    )
 
-    /** Issuing or rotating an invitation: group metadata, the new invitation, and deletes for old tokens. */
+    /** Issuing or rotating an invitation: group write, new invitation, and one-way revocations for old tokens. */
     fun issueInvite(
         group: FlashGroup,
         groupPayload: Map<String, Any?>,
         inviteToken: String,
         invalidateTokens: List<String>,
         nowEpochMs: Long,
-    ): List<GroupWrite> = metadataEdit(group, groupPayload) +
-        GroupWrite.Set(invitePath(inviteToken), invitePayload(inviteToken, group, nowEpochMs)) +
+        groupExists: Boolean = true,
+        inviteEpoch: Long = 0L,
+    ): List<GroupWrite> = metadataEdit(group, groupPayload, groupExists = groupExists) +
+        GroupWrite.Set(invitePath(inviteToken), invitePayload(inviteToken, group, nowEpochMs, inviteEpoch)) +
         invalidateTokens.filter { it.isNotBlank() && it != inviteToken }.distinct()
-            .map { GroupWrite.Delete(invitePath(it)) }
+            .map { GroupWrite.Update(invitePath(it), inviteRevocationPayload(nowEpochMs)) }
 
     /** Member fields for a join. The bearer token is never stored in the member-readable row. */
     fun joinMemberFields(memberFields: Map<String, Any?>, role: String, driveEmail: String?): Map<String, Any?> =
@@ -88,16 +121,32 @@ internal object GroupFirestoreWrites {
     )
 
     /**
-     * One batch for an owned group: the live invitation (only when it still exists and belongs to the owner,
-     * since a delete of a missing or foreign invite is denied and would fail the batch) and the group.
-     * Member rows are never deleted here: the member delete rule requires a same-write roster update,
-     * and the server-side `onGroupDeleted` cleanup removes them once the group is gone.
+     * One atomic batch for an owned group:
+     * 1. Tombstones any live, unrevoked invitation owned by [ownerUid] via `revoked = true`.
+     * 2. Creates `deletedGroups/{groupId}` tombstone alongside `delete(groups/{groupId})` so the
+     *    group ID can never be recreated or collide with retrying `onGroupDeleted` cleanup.
      */
-    fun ownedGroupDeletion(groupId: String, liveInviteToken: String?, groupExists: Boolean = true): List<GroupWrite> =
-        listOfNotNull(
-            liveInviteToken?.let { GroupWrite.Delete(invitePath(it)) },
-            GroupWrite.Delete(groupPath(groupId)).takeIf { groupExists },
-        )
+    fun ownedGroupDeletion(
+        groupId: String,
+        ownerUid: String,
+        liveInviteToken: String?,
+        groupExists: Boolean = true,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): List<GroupWrite> = buildList {
+        if (!liveInviteToken.isNullOrBlank()) {
+            add(GroupWrite.Update(invitePath(liveInviteToken), inviteRevocationPayload(nowEpochMs)))
+        }
+        if (groupExists) {
+            add(
+                GroupWrite.Set(
+                    path = deletedGroupPath(groupId),
+                    data = mapOf("groupId" to groupId, "ownerUid" to ownerUid),
+                    merge = false,
+                ),
+            )
+            add(GroupWrite.Delete(groupPath(groupId)))
+        }
+    }
 
     fun apply(db: FirebaseFirestore, writes: List<GroupWrite>): WriteBatch {
         val batch = db.batch()

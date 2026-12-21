@@ -10,6 +10,14 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+
     <application>
         <activity
             android:name=".FlashMessagesActivity"
@@ -45,17 +53,6 @@
                 <data
                     android:host="flashpaper.app"
                     android:pathPrefix="/flash/v1/"
-                    android:scheme="https" />
-            </intent-filter>
-
-            <!-- Verified HTTPS App Links on flashpaper.joeblau.com (ephemeral Flash links & Apple iMessage links) -->
-            <intent-filter android:autoVerify="true">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:host="flashpaper.joeblau.com"
-                    android:path="/"
                     android:scheme="https" />
             </intent-filter>
 

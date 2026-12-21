@@ -36,7 +36,7 @@ function showInvitation() {
   card.removeAttribute('aria-label');
   openLink.removeAttribute('href');
   message.textContent = 'Open the complete invitation link you received from the group owner.';
-  if (!/^[A-Za-z0-9_-]{115,259}$/.test(token)) return;
+  if (!/^[A-Za-z0-9_-]{115,260}$/.test(token)) return;
   try {
     const raw = atob(token.replaceAll('-', '+').replaceAll('_', '/'));
     if (raw.slice(32, 37) !== 'FPG1\x01') return;

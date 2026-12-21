@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.exifinterface.media.ExifInterface
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -36,6 +37,8 @@ class SavedTapMediaExporterRobolectricTest {
 
     class FakeMediaProvider : ContentProvider() {
         val inserted = mutableListOf<Uri>()
+        val deleted = mutableListOf<Uri>()
+        var updateReturnCount: Int = 1
 
         override fun onCreate(): Boolean = true
 
@@ -50,9 +53,13 @@ class SavedTapMediaExporterRobolectricTest {
                     ParcelFileDescriptor.MODE_TRUNCATE,
             )
 
-        override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?): Int = 1
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<out String>?): Int =
+            updateReturnCount
 
-        override fun delete(uri: Uri, selection: String?, args: Array<out String>?): Int = 1
+        override fun delete(uri: Uri, selection: String?, args: Array<out String>?): Int {
+            deleted += uri
+            return 1
+        }
 
         override fun query(
             uri: Uri,
@@ -95,6 +102,39 @@ class SavedTapMediaExporterRobolectricTest {
         assertFalse(String(written, Charsets.ISO_8859_1).contains("Pixel 9 Pro"))
         // The saved tap itself is left untouched.
         assertEquals("Pixel 9 Pro", ExifInterface(photo).getAttribute(ExifInterface.TAG_MODEL))
+    }
+
+    @Test
+    fun f224_unconfirmedMediaStoreUpdateFailsExportAndDeletesPendingUri() = runBlocking {
+        val provider = Robolectric.buildContentProvider(FakeMediaProvider::class.java).create("media").get()
+        provider.updateReturnCount = 0
+        val exporter = AndroidMediaStoreExporter(context, ioDispatcher = Dispatchers.Unconfined)
+        val photo = tempFolder.newFile("unconfirmed_tap.jpg").apply { writeBytes(minimalJpeg()) }
+
+        val result = exporter.exportToPhotos(photo)
+
+        assertTrue("Expected failure when resolver.update returns 0", result.isFailure)
+        assertEquals(1, provider.inserted.size)
+        assertEquals(
+            "Unconfirmed pending MediaStore URI must be deleted on failure",
+            provider.inserted,
+            provider.deleted,
+        )
+    }
+
+    @Test
+    fun f201_exportToPhotosRethrowsCancellationExceptionInsteadOfWrappingInResultFailure() = runBlocking {
+        val photo = tempFolder.newFile("cancel_tap.jpg").apply { writeBytes(minimalJpeg()) }
+        val exporter = AndroidMediaStoreExporter(context, ioDispatcher = Dispatchers.Unconfined)
+        var rethrown = false
+        try {
+            exporter.exportToPhotos(photo) {
+                throw CancellationException("simulated scope cancel")
+            }
+        } catch (_: CancellationException) {
+            rethrown = true
+        }
+        assertTrue("CancellationException must be rethrown by AndroidMediaStoreExporter", rethrown)
     }
 
     /** 1x1 grayscale baseline JPEG that ExifInterface can add an APP1 segment to. */
