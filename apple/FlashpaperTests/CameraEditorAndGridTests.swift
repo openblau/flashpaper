@@ -2483,13 +2483,16 @@ struct CameraFlipAnimationTests {
         window.layoutIfNeeded()
         UIView.performWithoutAnimation { camera.startCancelCountdown(for: sendID) }
         let cancel = try #require(bar.descendant(CancelSendButton.self))
+        // On asymmetric top-bar hardware (e.g. iPhone Duo right safe-area cutout), UINavigationBar centers
+        // titleView within its layoutMarginsGuide (which equals bar.bounds.midX on symmetric iPhones).
+        let centerX = bar.layoutMarginsGuide.layoutFrame.midX
         for downloading in [true, false, true] {
             camera.updateInbox(.completedFetching([]), downloading: downloading)
             window.layoutIfNeeded()
             let frame = cancel.convert(cancel.bounds, to: bar)
-            #expect(abs(frame.midX - bar.bounds.midX) <= 0.5)
+            #expect(abs(frame.midX - centerX) <= 0.5)
             #expect(frame.height >= 44)
-            #expect(bar.hitTest(CGPoint(x: bar.bounds.midX, y: frame.midY), with: nil) === cancel)
+            #expect(bar.hitTest(CGPoint(x: centerX, y: frame.midY), with: nil) === cancel)
             #expect((camera.navigationItem.rightBarButtonItem != nil) == downloading)
             #expect(camera.navigationItem.leftBarButtonItem?.accessibilityLabel == "Menu")
             #expect(camera.navigationItem.leftBarButtonItems?.count == 1)
@@ -2499,14 +2502,14 @@ struct CameraFlipAnimationTests {
         let spinner = try #require(slot.descendant(UIActivityIndicatorView.self))
         let badge = try #require(slot.descendant(UnreadTapsButton.self))
         let loading = spinner.convert(spinner.bounds, to: bar)
-        #expect(loading.midX > bar.bounds.midX && spinner.isAnimating && badge.isHidden)
+        #expect(loading.midX > centerX && spinner.isAnimating && badge.isHidden)
         camera.updateInbox(.completedFetching([URL(filePath: "/first.mov")]), downloading: true)
         window.layoutIfNeeded()
         let ready = badge.convert(badge.bounds, to: bar)
         #expect(camera.navigationItem.rightBarButtonItem === item)
         #expect(!badge.isHidden && spinner.isHidden && !spinner.isAnimating)
         #expect(abs(loading.midX - ready.midX) <= 0.5 && abs(loading.midY - ready.midY) <= 0.5)
-        #expect(abs(cancel.convert(cancel.bounds, to: bar).midX - bar.bounds.midX) <= 0.5)
+        #expect(abs(cancel.convert(cancel.bounds, to: bar).midX - centerX) <= 0.5)
         cancel.sendActions(for: .touchUpInside)
         #expect(!camera.isSendPending(sendID))
     }
