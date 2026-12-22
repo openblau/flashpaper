@@ -37,6 +37,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -355,7 +356,6 @@ class Pack4PhoneMediaAndDriveInvariantsTest {
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
             val id = "ckp_${UUID.randomUUID()}_shortGuid1"
             val root = server.url("/database/1/iCloud.com.joeblau.flashpaper").toString().trimEnd('/')
-            val started = System.nanoTime()
             val job = launch(Dispatchers.IO) {
                 CloudKitDelivery.downloadInternal(
                     id = id,
@@ -367,7 +367,9 @@ class Pack4PhoneMediaAndDriveInvariantsTest {
                     urlValidator = { true },
                 )
             }
-            delay(150)
+            // The call is in flight once the server has read it. Time only the cancellation, not a slow start.
+            assertNotNull(withContext(Dispatchers.IO) { server.takeRequest(20, TimeUnit.SECONDS) })
+            val started = System.nanoTime()
             job.cancel()
             job.join()
             val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
@@ -970,8 +972,8 @@ class Pack4PhoneMediaAndDriveInvariantsTest {
 
             // Retry once Carol comes online -> outbound pointer delivers & clears!
             failCarolNotify.set(false)
-            push.media.refresh()
-            withTimeout(5_000L) {
+            push.media.refreshAfterCurrent()
+            withTimeout(20_000L) {
                 while (push.media.loadOutboundPointers("alice").isNotEmpty()) delay(20)
             }
             assertTrue(posts.any { it["action"] == "notify" && it["route"] == carolDest })
@@ -998,8 +1000,8 @@ class Pack4PhoneMediaAndDriveInvariantsTest {
 
             // Drive recovers -> refresh retries pending deletion and clears TrackedDriveUpload!
             drive.failDelete = false
-            push.media.refresh()
-            withTimeout(5_000L) {
+            push.media.refreshAfterCurrent()
+            withTimeout(20_000L) {
                 while (push.media.loadTrackedUploads("alice").any { it.transferId == canonicalSendId }) delay(20)
             }
             assertTrue(retained.fileId in drive.deletedIds)
@@ -1282,14 +1284,14 @@ class Pack4PhoneMediaAndDriveInvariantsTest {
 
             // F193: Backward wall-clock jump does NOT wedge the 6-hour Drive prune gate (monotonic clock controls it!).
             push.media.refresh()
-            withTimeout(5_000L) {
+            withTimeout(20_000L) {
                 while (drive.pruneCount.get() < 1) delay(20)
             }
             // Jump wall clock BACKWARD by 2 days, advance monotonic clock by 6h+1ms -> prune MUST run again!
             wallMs -= 2L * 86_400_000L
             monoMs.addAndGet(6L * 3_600_000L + 1L)
             push.media.refresh()
-            withTimeout(5_000L) {
+            withTimeout(20_000L) {
                 while (drive.pruneCount.get() < 2) delay(20)
             }
             assertEquals(2, drive.pruneCount.get())

@@ -1643,6 +1643,7 @@ class CloudMessageRepository(
         }
         scope.launch {
             var previousAccountUid: String? = null
+            var observedAccount = false
             authRepository.authState.collect { state ->
                 if (state is AuthState.Loading) return@collect
                 val user = (state as? AuthState.SignedIn)?.user
@@ -1651,21 +1652,31 @@ class CloudMessageRepository(
                 autoFlushPolicyAccountUid = nextUid
                 if (accountChanged) {
                     previousAccountUid = nextUid
-                    loadedInboxUid = null
-                    parsedInboxTapCache.clear()
-                    tapGroupNameById.clear()
-                    tapGroupIdById.clear()
-                    consumedTapIds.clear()
-                    _inboxTaps.value = emptyList()
+                    // On a slow start this account's inbox may already be loaded, and a flash viewed, before the
+                    // first event arrives. Clearing then would bring the viewed flash back.
+                    val loadedUid = loadedInboxUid
+                    if (observedAccount || (loadedUid != null && loadedUid != nextUid)) {
+                        loadedInboxUid = null
+                        parsedInboxTapCache.clear()
+                        tapGroupNameById.clear()
+                        tapGroupIdById.clear()
+                        consumedTapIds.clear()
+                        _inboxTaps.value = emptyList()
+                    }
                     notificationHelper?.reconcileInboxNotifications(emptyList(), alertNewArrival = false)
                 }
+                observedAccount = true
                 if (user == null) {
                     _autoFlushPolicy.value = AutoFlushPolicy.OFF
                 } else {
                     migrateAutoFlushPolicyIfNeeded(user.uid)
+                    val policyVersion = autoFlushPolicyVersion.toLong()
                     val prefs = safeReadPreferences()
                     if (authRepository.currentUidOrNull() != user.uid) return@collect
-                    _autoFlushPolicy.value = AutoFlushPolicy.fromRaw(prefs[autoFlushPolicyKey(user.uid)])
+                    // The user may have picked another policy during a slow read. Don't show the old one again.
+                    if (autoFlushPolicyVersion.toLong() == policyVersion) {
+                        _autoFlushPolicy.value = AutoFlushPolicy.fromRaw(prefs[autoFlushPolicyKey(user.uid)])
+                    }
                     loadLocalInbox(user.uid)
                     if (accountChanged) {
                         reconcileInboxNotifications(alertNewArrival = false, uid = user.uid)
@@ -2413,7 +2424,13 @@ class CloudMessageRepository(
             loadLocalInbox(targetUid)
         }
 
-    fun loadLocalInbox(uid: String? = authRepository.currentUidOrNull()): List<InboxTap> {
+    private val inboxLoadLock = Any()
+
+    /** One load at a time, so an older directory listing can never overwrite a newer one and hide a new flash. */
+    fun loadLocalInbox(uid: String? = authRepository.currentUidOrNull()): List<InboxTap> =
+        synchronized(inboxLoadLock) { loadLocalInboxLocked(uid) }
+
+    private fun loadLocalInboxLocked(uid: String?): List<InboxTap> {
         if (uid != authRepository.currentUidOrNull()) return _inboxTaps.value
         val inboxDir = MediaStoragePaths.inboxDirectory(rootDir, uid)
         if (!inboxDir.exists()) {
@@ -2459,6 +2476,8 @@ class CloudMessageRepository(
 
         loadedInboxUid = uid
         _inboxTaps.value = taps
+        // A flash viewed while the files were being read must not come back.
+        _inboxTaps.update { current -> current.filterNot { it.id in consumedTapIds } }
         val activeTapIds = taps.mapTo(HashSet(taps.size)) { it.id }
         tapGroupNameById.keys.retainAll(activeTapIds)
         tapGroupIdById.keys.retainAll(activeTapIds)

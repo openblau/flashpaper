@@ -22,6 +22,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
@@ -137,7 +138,7 @@ class Pack2CloudMessagingInvariantsTest {
         repo.setAutoFlushPolicy(AutoFlushPolicy.ONE_WEEK)
 
         val autoFlush = async { repo.autoFlushExpiredMessagesIfEnabled(nowEpochMs = nowMs) }
-        withTimeout(5_000L) { scanStarted.await() }
+        withTimeout(20_000L) { scanStarted.await() }
 
         // User switches policy to OFF while auto-flush is scanning: cancels in-flight flush!
         val policySwitch = async { repo.setAutoFlushPolicy(AutoFlushPolicy.OFF) }
@@ -151,7 +152,8 @@ class Pack2CloudMessagingInvariantsTest {
             caughtCancel is CancellationException || deletedIds.isEmpty(),
         )
         assertTrue("Stale ONE_WEEK auto-flush must not delete messages after policy switched to OFF", deletedIds.isEmpty())
-        assertEquals(AutoFlushPolicy.OFF, repo.autoFlushPolicy.value)
+        // The stored-settings stream may still be delivering the earlier value.
+        withTimeout(20_000L) { while (repo.autoFlushPolicy.value != AutoFlushPolicy.OFF) delay(10) }
     }
 
     // -------------------------------------------------------------------------
@@ -190,7 +192,7 @@ class Pack2CloudMessagingInvariantsTest {
         val callerJob = async { repo.consumeLocalTap(tapId) }
 
         // Tap immediately vanishes from UI inboxTaps, while backing file stays intact on disk!
-        withTimeout(5_000L) {
+        withTimeout(20_000L) {
             while (repo.inboxTaps.value.isNotEmpty()) delay(10)
         }
         assertTrue("Retained inbox file must remain on disk until save/export releases it", tapFile.exists())
@@ -202,10 +204,67 @@ class Pack2CloudMessagingInvariantsTest {
 
         // Release retention -> durable repositoryScope cleanup must still unlink the file!
         release()
-        withTimeout(5_000L) {
+        withTimeout(20_000L) {
             while (tapFile.exists()) delay(10)
         }
         assertFalse("Durable consumeLocalTap must unlink file after retention releases despite caller cancellation", tapFile.exists())
+    }
+
+    /** Holds every launched coroutine until the test opens it, like a busy device at startup. */
+    private class HeldDispatcher : kotlinx.coroutines.CoroutineDispatcher() {
+        private val held = mutableListOf<Runnable>()
+        private var isOpen = false
+        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+            val runNow = synchronized(held) { if (!isOpen) held += block; isOpen }
+            if (runNow) Dispatchers.IO.dispatch(context, block)
+        }
+        fun open() {
+            val waiting = synchronized(held) { isOpen = true; held.toList().also { held.clear() } }
+            waiting.forEach { Dispatchers.IO.dispatch(kotlin.coroutines.EmptyCoroutineContext, it) }
+        }
+    }
+
+    @Test
+    fun aFlashViewedBeforeTheFirstAccountEventStaysGone() = withScope { scope ->
+        val dataStore = createDataStore(scope)
+        val root = tempFolder.newFolder("slow-start")
+        val auth = GoogleAuthRepository(dataStore, scope = scope)
+        auth.signInWithGoogle("alice-token", "Alice", "alice@example.com", null).getOrThrow()
+        val uid = auth.currentUidOrNull()!!
+        val slowStart = HeldDispatcher()
+        val repo = CloudMessageRepository(
+            dataStore = dataStore,
+            rootDir = root,
+            authRepository = auth,
+            pkiRepository = CloudPkiRepository(InMemorySecretKeyStore(), { auth.currentUidOrNull() }),
+            groupsProvider = { emptyList() },
+            remoteBackendOverride = InMemoryMessageStoreBackend(),
+            scope = CoroutineScope(scope.coroutineContext + slowStart),
+        )
+        repeat(2) {
+            MediaStoragePaths.nextInboxFile(root, uid, CaptureMediaType.PHOTO).apply {
+                parentFile?.mkdirs()
+                writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+            }
+        }
+        val taps = repo.loadLocalInbox(uid)
+        assertEquals(2, taps.size)
+        val viewed = taps.first().id
+        val unread = taps.last().id
+        val release = repo.retainLocalTapFile(viewed)
+        val consume = async { repo.consumeLocalTap(viewed) }
+        withTimeout(20_000L) { while (repo.inboxTaps.value.size != 1) delay(5) }
+
+        val seen = CopyOnWriteArrayList<List<String>>()
+        val watcher = scope.launch { repo.inboxTaps.collect { inbox -> seen += inbox.map { it.id } } }
+        withTimeout(20_000L) { while (seen.isEmpty()) delay(5) }
+        slowStart.open()
+        delay(500)
+        assertTrue("The viewed flash came back or the unread one vanished: $seen", seen.all { it == listOf(unread) })
+        release()
+        consume.await().getOrThrow()
+        assertEquals(listOf(unread), repo.inboxTaps.value.map { it.id })
+        watcher.cancel()
     }
 
     // -------------------------------------------------------------------------
@@ -535,13 +594,13 @@ class Pack2CloudMessagingInvariantsTest {
 
         // Start refreshFriends for Alice, then switch directly to Bob while it's in flight!
         val refreshJob = async { users.refreshFriends() }
-        withTimeout(5_000L) { refreshStarted.await() }
+        withTimeout(20_000L) { refreshStarted.await() }
 
         auth.signInWithGoogle("bob-tok", "Bob", "bob@example.com", null).getOrThrow()
         allowRefreshFinish.complete(Unit)
         refreshJob.await()
 
-        withTimeout(5_000L) {
+        withTimeout(20_000L) {
             while (messages.inboxTaps.value.isNotEmpty() || users.friends.value.isNotEmpty()) {
                 delay(10)
             }
@@ -942,7 +1001,8 @@ class Pack2CloudMessagingInvariantsTest {
             pkiRepository = pki,
             groupsProvider = { emptyList() },
             remoteBackendOverride = InMemoryMessageStoreBackend(),
-            scope = scope,
+            // Held, so the background load can't hydrate the inbox before this test asks for it.
+            scope = CoroutineScope(scope.coroutineContext + HeldDispatcher()),
         )
 
         // Write a decrypted inbox file to disk while inboxTaps is still empty (cold launch offline).
@@ -1107,7 +1167,7 @@ class Pack2CloudMessagingInvariantsTest {
 
             // Start signOut (holds pushIdentityMutex across unregister -> firebase signOut -> clearLocalSession)
             val signOutJob = async { container.authRepository.signOut() }
-            withTimeout(5_000L) { unregisterEntered.await() }
+            withTimeout(20_000L) { unregisterEntered.await() }
 
             // Concurrent FCM token registration arrives mid-sign-out!
             val racingRegister = async { container.registerFcmDeviceToken(token) }

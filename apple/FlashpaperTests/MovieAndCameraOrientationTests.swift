@@ -390,6 +390,9 @@ struct MovieRecordingTests {
                                                             sampleTiming: timing, makeDataReadyHandler: { _ in noErr })))
         }
         #expect(accepted.first == true && accepted.last == false)
+        // Releasing before the consumer reaches the receiver would leave it suspended forever.
+        var started = receiver.started.makeAsyncIterator()
+        _ = await started.next()
         let cancelled = track.cancel()
         receiver.release()
         _ = await cancelled.result
