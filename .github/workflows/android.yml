@@ -55,6 +55,7 @@ jobs:
       - name: Test, lint, and verify Debug APK + Release AAB
         run: |
           ./gradlew testDebugUnitTest :app:lintVitalRelease :app:assembleDebug :app:bundleRelease \
+            -PFLASHPAPER_ALLOW_EMPTY_CLOUDKIT_TOKEN=true \
             --stacktrace \
             -Dorg.gradle.jvmargs="-Xmx6144m -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
 
