@@ -252,7 +252,10 @@ nonisolated struct VideoEnvelope: Sendable {
             if let activeMembersByGroup,
                let groupID = record.parent?.recordID,
                let activeMembers = activeMembersByGroup[groupID] {
-                requiredPackets = packets.filter { activeMembers.contains($0.key) }.map(\.value)
+                requiredPackets = packets.filter {
+                    // The member list leaves out the viewer, who still has to download their own copy.
+                    $0.key == recipient || activeMembers.contains($0.key)
+                }.map(\.value)
             } else {
                 requiredPackets = Array(packets.values)
             }

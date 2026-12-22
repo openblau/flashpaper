@@ -389,6 +389,33 @@ struct VideoEnvelopeTests {
         )
         #expect(pruned.completed == [record.recordID])
     }
+
+    @Test("A group owner's own copy is required before their video is deleted")
+    func ownerStillNeedsTheirVideo() throws {
+        let record = try seal()
+        let ciphertext = try asset(record)
+        let output = URL.randomURL
+        defer {
+            try? FileManager.default.removeItem(at: ciphertext)
+            try? FileManager.default.removeItem(at: output)
+        }
+        let stub = header(record)
+        let envelope = try VideoEnvelope(record, expectedSigner: sender.publicKey)
+        let (bobReceipt, _) = try envelope.receive(for: "bob", using: bob, processed: [], destination: output)
+        let (aliceReceipt, _) = try envelope.receive(for: "alice", using: alice, processed: [], destination: output)
+
+        // Alice owns the group. The active member list never includes the person viewing it.
+        for members in [["bob"], []] as [Set<String>] {
+            let waiting = VideoEnvelope.plan(headers: [stub, bobReceipt], recipient: "alice", processed: [],
+                                             activeMembersByGroup: [group.recordID: members])
+            #expect(waiting.completed.isEmpty)
+            #expect(waiting.downloads == [record.recordID])
+
+            let done = VideoEnvelope.plan(headers: [stub, bobReceipt, aliceReceipt], recipient: "alice", processed: [],
+                                          activeMembersByGroup: [group.recordID: members])
+            #expect(done.completed == [record.recordID])
+        }
+    }
 }
 
 #if DEBUG && FLASHPAPER_CLOUDKIT_TESTS
