@@ -628,6 +628,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
     func startRecording(url: URL,
                         metadata: @escaping @Sendable () -> [AVMetadataItem] = { [] },
                         startAtHostTime: CMTime? = nil,
+                        watermark: CGImage? = nil,
                         onLastFrame: MovieRecording.LastFrameHandler? = nil,
                         completion: @escaping @MainActor @Sendable (Result<RecordedMovie, Error>) -> Void) {
         queue.async { [self] in
@@ -661,6 +662,7 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
                 audioSettings: audioSettings,
                 startAt: overrideStart,
                 metadata: metadata(),
+                watermark: watermark,
                 onLastFrame: onLastFrame
             ) { [weak self] result in
                 if silent { self?.finishedSilentRecording(url) }

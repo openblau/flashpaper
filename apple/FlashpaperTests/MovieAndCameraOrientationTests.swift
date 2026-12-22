@@ -934,6 +934,95 @@ struct CameraOrientationAndZoomTests {
         #expect(duration.seconds >= 0.1)
     }
 
+    @Test("Edits composited while recording match the export and skip the second encode")
+    func watermarkDuringRecording() async throws {
+        let canvas = CGSize(width: 201, height: 437)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let watermark = UIGraphicsImageRenderer(size: canvas, format: format).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 20, y: 60, width: 80, height: 60))
+            UIColor.white.withAlphaComponent(0.5).setFill()
+            context.fill(CGRect(x: 100, y: 300, width: 80, height: 60))
+        }
+        let still = Mutex<CIImage?>(nil)
+        func record(_ image: CGImage?) async throws -> RecordedMovie {
+            let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+            let recorder = try MovieRecording(
+                url: url,
+                videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 360, AVVideoHeightKey: 640],
+                audioSettings: nil, metadata: [], watermark: image,
+                onLastFrame: { frame in still.withLock { $0 = frame } }
+            )
+            for index in 0 ..< 12 {
+                var storage: CVPixelBuffer?
+                try #require(CVPixelBufferCreate(nil, 360, 640, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                                 cameraPixelAttributes, &storage) == kCVReturnSuccess)
+                let pixels = try #require(storage)
+                for (key, value) in [(kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
+                                     (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2),
+                                     (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2)] {
+                    CVBufferSetAttachment(pixels, key, value, .shouldPropagate)
+                }
+                CVPixelBufferLockBaseAddress(pixels, [])
+                for plane in 0 ..< 2 {
+                    memset(CVPixelBufferGetBaseAddressOfPlane(pixels, plane), plane == 0 ? 90 : 128,
+                           CVPixelBufferGetBytesPerRowOfPlane(pixels, plane) * CVPixelBufferGetHeightOfPlane(pixels, plane))
+                }
+                CVPixelBufferUnlockBaseAddress(pixels, [])
+                let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                                presentationTimeStamp: CMTime(value: Int64(index), timescale: 30),
+                                                decodeTimeStamp: .invalid)
+                let frame = try CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                               formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                               sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+                try recorder.append(frame, isVideo: true)
+            }
+            return try await withCheckedThrowingContinuation { continuation in
+                recorder.finishMovie { continuation.resume(with: $0) }
+            }
+        }
+
+        let clean = try await record(nil)
+        let burned = try await record(watermark.cgImage)
+        #expect(!clean.includesWatermark && burned.includesWatermark)
+        let exported = try await VideoWatermarkCompositor.prepare(AVURLAsset(url: clean.url), watermark: watermark,
+                                                                 metadata: [], music: nil, audioMode: .videoOnly)
+        let ready = try await VideoWatermarkCompositor.prepare(AVURLAsset(url: burned.url), watermark: nil,
+                                                              metadata: [], music: nil, audioMode: .videoOnly)
+        defer { for url in [clean.url, burned.url, exported] { try? FileManager.default.removeItem(at: url) } }
+        // Nothing is left to render after release.
+        #expect(ready == burned.url)
+
+        let context = CIContext()
+        func pixels(_ image: CIImage) -> [[Int]] {
+            // Both shapes, their surroundings and the frame edges, from a bottom-left origin.
+            [(120, 508), (250, 158), (20, 20), (340, 620), (180, 320), (250, 508)].map { x, y in
+                var rgba = [UInt8](repeating: 0, count: 4)
+                context.render(image, toBitmap: &rgba, rowBytes: 4, bounds: CGRect(x: x, y: y, width: 1, height: 1),
+                               format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+                return rgba.map(Int.init)
+            }
+        }
+        func decoded(_ url: URL) async throws -> [[Int]] {
+            let asset = AVURLAsset(url: url)
+            #expect(try await OutgoingMovie.validate(asset) == CGSize(width: 360, height: 640))
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            return pixels(CIImage(cgImage: try await generator.image(at: CMTime(value: 6, timescale: 30)).image))
+        }
+        let expected = try await decoded(exported)
+        let actual = try await decoded(burned.url)
+        #expect(expected[0][0] > 180 && expected[0][1] < 90, "The fixture must cover the drawing")
+        for (left, right) in zip(expected, actual) {
+            for (a, b) in zip(left, right) { #expect(abs(a - b) <= 12, "\(expected) vs \(actual)") }
+        }
+        // The flight animation draws the edits itself, so its still stays clean.
+        let frame = try #require(still.withLock { $0 })
+        #expect(pixels(frame)[0][0] < 130)
+    }
+
     @Test("Reject a sideways delivery before encryption")
     func rejectLandscapeMovie() async throws {
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")

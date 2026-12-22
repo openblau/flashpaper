@@ -128,7 +128,7 @@ struct CaptureSendSteps {
                 let movie = AVURLAsset(url: recorded.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
                 return try await VideoWatermarkCompositor.prepare(
                     movie,
-                    watermark: watermark,
+                    watermark: recorded.includesWatermark ? nil : watermark,
                     metadata: metadata.items,
                     music: metadata.music?.clip,
                     segments: recorded.segments,
