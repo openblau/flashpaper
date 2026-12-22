@@ -270,7 +270,7 @@ nonisolated enum VideoWatermarkCompositor {
             guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
                 throw OutgoingMovie.ValidationError.missingAudio
             }
-            try track.insertTimeRange(alignedRange, of: sourceMic, at: .zero)
+            try await MovieTimelineAlignment.insertAudio(alignedRange, of: sourceMic, into: track, at: .zero)
             mic = track
         }
 
@@ -416,9 +416,21 @@ extension CameraViewController {
         let start = ContinuousClock.now
         let movieURL: URL
         do {
-            movieURL = try await steps.prepareMovie(recorded, metadata, watermark) { [weak self] in
-                guard let self, isSendPending(sendID) else { return }
-                showSendError("Song unavailable. Sending without music.", feedback: .warning)
+            let prepare = {
+                try await steps.prepareMovie(recorded, metadata, watermark) { [weak self] in
+                    guard let self, isSendPending(sendID) else { return }
+                    showSendError("Song unavailable. Sending without music.", feedback: .warning)
+                }
+            }
+            do {
+                movieURL = try await prepare()
+            } catch let error where !(error is OutgoingMovie.ValidationError) && !(error is CancellationError) {
+                // iOS stops an export when the app leaves the screen. The recording is intact, so export it again.
+                AppLogger.avFoundation.notice("Retrying video preparation: \(error.localizedDescription, privacy: .public)")
+                let deadline = ContinuousClock.now + .seconds(20)
+                repeat { try await Task.sleep(for: .milliseconds(300)) }
+                while UIApplication.shared.applicationState == .background && ContinuousClock.now < deadline
+                movieURL = try await prepare()
             }
         } catch OutgoingMovie.ValidationError.soundtrackFailed {
             handlePreparedMessages(.failed("Couldn’t mix the audio file. Video wasn’t sent."), for: sendID)

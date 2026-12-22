@@ -302,6 +302,105 @@ struct MovieRecordingTests {
         await recorder.cancel().value
     }
 
+    /// Records `frames` pictures at 30 fps with microphone samples only in `sound`.
+    private func recordMovie(to url: URL, frames: Int, sound: Range<Int>) async throws -> RecordedMovie {
+        let movie = try MovieRecording(url: url,
+                                       videoSettings: [AVVideoCodecKey: AVVideoCodecType.h264,
+                                                       AVVideoWidthKey: 180, AVVideoHeightKey: 320],
+                                       audioSettings: deviceAudioSettings, metadata: [])
+        movie.begin(at: .zero)
+        let pcm = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: true))
+        let tone = testTone(frequency: 440, count: 1600)
+        for index in 0 ..< frames {
+            let time = CMTime(value: Int64(index), timescale: 30)
+            var storage: CVPixelBuffer?
+            try #require(CVPixelBufferCreate(nil, 180, 320, kCVPixelFormatType_32BGRA,
+                                             cameraPixelAttributes, &storage) == kCVReturnSuccess)
+            let pixels = try #require(storage)
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: time, decodeTimeStamp: .invalid)
+            try movie.append(CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                            formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                            sampleTiming: timing, makeDataReadyHandler: { _ in noErr }), isVideo: true)
+            if sound.contains(index) {
+                try movie.append(makeAudioSampleBuffer(samples: tone, format: pcm, timestamp: time), isVideo: false)
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            movie.finishMovie { continuation.resume(with: $0) }
+        }
+    }
+
+    @Test("A microphone that delivers nothing leaves a sendable silent video instead of losing the recording")
+    func silentMicrophoneKeepsVideo() async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let recorded = try await recordMovie(to: url, frames: 30, sound: 0 ..< 0)
+        #expect(recorded.audioMode == .videoOnly)
+        let watermark = makeSolidImage(size: CGSize(width: 180, height: 16), color: .white)
+        for image in [nil, watermark] {
+            let ready = try await VideoWatermarkCompositor.prepare(AVURLAsset(url: recorded.url), watermark: image, metadata: [],
+                                                                   music: nil, audioMode: recorded.audioMode)
+            defer { if ready != url { try? FileManager.default.removeItem(at: ready) } }
+            #expect(abs(try await AVURLAsset(url: ready).load(.duration).seconds - 1) < 0.05)
+        }
+        #expect(try await PlayerLooper.buildSeamlessLoopComposition(from: AVURLAsset(url: url)) != nil)
+    }
+
+    @Test("A microphone that starts late or stops early never cuts the picture short", arguments: [30 ..< 45, 0 ..< 10])
+    func partialMicrophoneKeepsFullPicture(sound: Range<Int>) async throws {
+        let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let recorded = try await recordMovie(to: url, frames: 45, sound: sound)
+        #expect(recorded.audioMode == .microphone)
+        let watermark = makeSolidImage(size: CGSize(width: 180, height: 16), color: .white)
+        let ready = try await VideoWatermarkCompositor.prepare(AVURLAsset(url: recorded.url), watermark: watermark,
+                                                               metadata: [], music: nil)
+        defer { try? FileManager.default.removeItem(at: ready) }
+        let asset = AVURLAsset(url: ready)
+        #expect(abs(try await asset.load(.duration).seconds - 1.5) < 0.06)
+
+        // The loop keeps the sound at its original offset from the picture in every repetition.
+        let loop = try #require(try await PlayerLooper.buildSeamlessLoopComposition(from: asset))
+        #expect(abs(loop.singleLoopRange.duration.seconds - 1.5) < 0.06)
+        let audio = try #require(loop.composition.tracks(withMediaType: .audio).first)
+        let starts = audio.segments.filter { !$0.isEmpty }.map(\.timeMapping.target.start.seconds)
+        try #require(starts.count >= 2)
+        for repetition in 0 ..< 2 {
+            let expected = Double(sound.lowerBound) / 30 + Double(repetition) * loop.singleLoopRange.duration.seconds
+            #expect(abs(starts[repetition] - expected) < 0.08)
+        }
+    }
+
+    @Test("A stalled encoder skips samples instead of ending the recording")
+    func fullEncoderQueueSkipsSample() async throws {
+        let receiver = GatedSampleReceiver()
+        let track = MovieTrack(receiver, capacity: 2)
+        var storage: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 32, 32, kCVPixelFormatType_32BGRA, nil, &storage) == kCVReturnSuccess)
+        let pixels = try #require(storage)
+        var accepted = [Bool]()
+        for index in 0 ..< 8 {
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30),
+                                            presentationTimeStamp: CMTime(value: Int64(index), timescale: 30),
+                                            decodeTimeStamp: .invalid)
+            accepted.append(try track.append(CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                                            formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                                            sampleTiming: timing, makeDataReadyHandler: { _ in noErr })))
+        }
+        #expect(accepted.first == true && accepted.last == false)
+        let cancelled = track.cancel()
+        receiver.release()
+        _ = await cancelled.result
+        #expect(throws: RecordingError.writeFailed) {
+            let timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+            try track.append(CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                            formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                            sampleTiming: timing, makeDataReadyHandler: { _ in noErr }))
+        }
+    }
+
     @Test("Writer cancellation drains active consumers before temporary capture cleanup")
     func coordinatedWriterCancellation() async throws {
         let url = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")

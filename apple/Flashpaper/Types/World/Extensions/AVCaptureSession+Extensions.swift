@@ -633,21 +633,19 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
         queue.async { [self] in
             // A new call takes precedence. If the camera already says "Mic off",
             // wait until the movie finishes before trying to reclaim the microphone.
-            if !isVideoOnly && (hasCall || recorder.recommendedAudioSettings() == nil) {
-                refreshAudio()
-            }
+            if !isVideoOnly { prepareMicrophoneForRecording() }
+            if wantsRunning, !session.isRunning, !session.isInterrupted { session.startRunning() }
             guard !session.isInterrupted else {
                 recorder.discardPreroll()
                 Task { @MainActor in completion(.failure(RecordingError.unavailable)) }
                 return
             }
-            let silent = isVideoOnly
-            let audioSettings = silent ? nil : recorder.recommendedAudioSettings()
-            guard silent || (audioSettings != nil && microphoneSession.isRunning && !microphoneSession.isInterrupted) else {
-                recorder.discardPreroll()
-                Task { @MainActor in completion(.failure(RecordingError.noAudio)) }
-                return
+            // A microphone that still can't start costs the sound, never the video. The caller reports it.
+            let silent = isVideoOnly || !microphoneReady
+            if silent && !isVideoOnly {
+                AppLogger.avFoundation.error("Microphone unavailable, recording without sound: authorization \(AVCaptureDevice.authorizationStatus(for: .audio).rawValue, privacy: .public), input \(self.microphoneSession.currentAudioInputDevice != nil, privacy: .public), running \(self.microphoneSession.isRunning, privacy: .public), interrupted \(self.microphoneSession.isInterrupted, privacy: .public)")
             }
+            let audioSettings = silent ? nil : recorder.recommendedAudioSettings()
             if silent { silentRecording = url }
             var videoSettings = recorder.recommendedVideoSettings()
             if session.sessionPreset == .hd1920x1080 {
@@ -667,6 +665,25 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
                 completion(result)
             }
         }
+    }
+
+    private var microphoneReady: Bool {
+        recorder.recommendedAudioSettings() != nil && microphoneSession.isRunning && !microphoneSession.isInterrupted
+    }
+
+    /// The microphone is off during the launch sound and playback, and stops after an interruption.
+    /// A press can arrive before it is restored, so reclaim it here. The preroll keeps the opening frames.
+    private func prepareMicrophoneForRecording() {
+        guard hasCall || !microphoneReady else { return }
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            microphoneDesired.withLock { $0 = true }
+            wantsMicrophone = true
+        }
+        refreshAudio()
+        guard wantsMicrophone, !isVideoOnly, !microphoneReady else { return }
+        // An interrupted session can still say that it is running. Restart it.
+        microphoneSession.stopRunning()
+        updateMicrophoneCapture()
     }
 
     private func finishedSilentRecording(_ url: URL) {

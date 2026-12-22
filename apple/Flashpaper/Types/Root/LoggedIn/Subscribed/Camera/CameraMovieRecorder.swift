@@ -133,8 +133,20 @@ nonisolated enum CameraOrientationPolicy {
 
 /// Shared timeline alignment math for encoding, music overlay mixing, and gapless replay looping.
 nonisolated enum MovieTimelineAlignment {
+    static let maximumTrim = CMTime(value: 1, timescale: 2)
+
+    /// Copies only the part of `range` that has sound, keeping it in sync with the picture inserted at `start`.
+    static func insertAudio(_ range: CMTimeRange, of source: AVAssetTrack,
+                            into track: AVMutableCompositionTrack, at start: CMTime) async throws {
+        // `timeRange` counts a silent lead-in as part of the track, which would move the sound to the start.
+        let audible = try await activeTrackRange(for: source).intersection(range)
+        guard audible.isValid, !audible.isEmpty else { return }
+        try track.insertTimeRange(audible, of: source, at: start + (audible.start - range.start))
+    }
+
     /// Computes the exact overlapping range where BOTH video and audio (when present) are active,
     /// eliminating frozen last frames and silent tails caused by AAC priming/padding or track skew.
+    /// A microphone that started late or stopped early never cuts away more than `maximumTrim` of picture.
     static func alignedTimeRange(
         videoRange: CMTimeRange,
         audioRange: CMTimeRange?,
@@ -154,8 +166,8 @@ nonisolated enum MovieTimelineAlignment {
             let overlapStart = max(start, max(.zero, audioRange.start))
             let overlapEnd = min(end, audioRange.end)
             guard overlapEnd > overlapStart else { return .invalid }
-            start = overlapStart
-            end = overlapEnd
+            if overlapStart - start <= maximumTrim { start = overlapStart }
+            if end - overlapEnd <= maximumTrim { end = overlapEnd }
         }
 
         let duration = end - start
@@ -685,8 +697,10 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
                 if drainID != nil { finishRecording() }
                 let buffered = preroll
                 preroll = nil
+                // A clip whose release never arrived must not block the next one.
+                if recording != nil { finishRecording() }
                 do {
-                    guard recording == nil, source != nil else { throw RecordingError.unavailable }
+                    // During a lens change frames resume once the new camera is bound.
                     if let buffered {
                         try buffered.drain(into: movie, startingAt: overrideStart)
                     } else if let overrideStart {
@@ -746,7 +760,12 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
             // Stabilization can deliver frames after finger-up. Bound the wait for an interrupted camera.
             queue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
                 guard let self, self.drainID == id else { return }
-                self.finishRecording()
+                if self.recording?.hasPicture == true { return self.finishRecording() }
+                // A short clip can end before its first stabilized frame. Allow it more time to arrive.
+                self.queue.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
+                    guard let self, self.drainID == id else { return }
+                    self.finishRecording()
+                }
             }
         }
     }
@@ -779,7 +798,14 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
         guard recording != nil || preroll != nil else { return }
         do {
             // Release the microphone capture pool promptly, even during a slow camera handoff.
-            let sample = isVideo ? sampleBuffer : try sampleBuffer.copyMicrophoneData(from: audioClock, to: videoClock)
+            let sample: CMSampleBuffer
+            if isVideo {
+                sample = sampleBuffer
+            } else {
+                // One unusable microphone buffer is a few milliseconds of sound, never a reason to lose the video.
+                guard let copy = try? sampleBuffer.copyMicrophoneData(from: audioClock, to: videoClock) else { return }
+                sample = copy
+            }
             preroll?.capture(sample, isVideo: isVideo, rotation: residualRotation)
             guard let recording else { return }
             try recording.append(sample, isVideo: isVideo, residualRotationDegrees: residualRotation)
@@ -798,8 +824,17 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
     }
 }
 
-nonisolated enum RecordingError: Error {
+nonisolated enum RecordingError: Error, LocalizedError {
     case unavailable, noFrames, noAudio, writeFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: "The camera wasn’t ready."
+        case .noFrames: "The camera didn’t send a picture."
+        case .noAudio: "The microphone wasn’t ready."
+        case .writeFailed: "The video couldn’t be saved."
+        }
+    }
 }
 
 nonisolated protocol MovieSampleReceiver: AnyObject {
@@ -810,8 +845,8 @@ nonisolated protocol MovieSampleReceiver: AnyObject {
 nonisolated extension AVAssetWriterInput.SampleBufferReceiver: MovieSampleReceiver {}
 
 /// Serialize each encoder input independently. The initial burst of buffered frames
-/// can exceed the encoder's immediate capacity. Never block the capture delegate
-/// or silently drop a frame when the encoder needs time to catch up.
+/// can exceed the encoder's immediate capacity. Never block the capture delegate.
+/// If the encoder stalls until the queue is full, lose that sample instead of the recording.
 nonisolated final class MovieTrack: Sendable {
     private typealias Sample = CMReadySampleBuffer<CMSampleBuffer.DynamicContent>
     private let samples: AsyncStream<Sample>.Continuation
@@ -837,11 +872,15 @@ nonisolated final class MovieTrack: Sendable {
         }
     }
 
-    func append(_ sample: CMSampleBuffer) throws {
+    /// Returns false when the encoder is behind and the sample was skipped. Throws once the encoder has stopped.
+    @discardableResult
+    func append(_ sample: CMSampleBuffer) throws -> Bool {
         // Capture and normalization both deliver ready, immutable buffers.
         nonisolated(unsafe) let buffer = sample
-        guard case .enqueued = samples.yield(Sample(unsafeBuffer: buffer)) else {
-            throw RecordingError.writeFailed
+        switch samples.yield(Sample(unsafeBuffer: buffer)) {
+        case .enqueued: return true
+        case .dropped: return false
+        default: throw RecordingError.writeFailed
         }
     }
 
@@ -955,6 +994,8 @@ nonisolated final class MovieRecording {
         cutoff = min(time, cutoff ?? time)
     }
 
+    var hasPicture: Bool { sessionStart != nil }
+
     var hasReachedRelease: Bool {
         guard let cutoff, let observedVideo, observedVideo >= cutoff else { return false }
         return audio == nil || (observedAudio.map { $0 >= cutoff } ?? false)
@@ -983,7 +1024,7 @@ nonisolated final class MovieRecording {
                 writer.startSession(atSourceTime: time)
                 sessionStart = time
             }
-            try video.append(ready)
+            guard try video.append(ready) else { return }
             // Keep just the last accepted portrait buffer, without rendering on the sample queue.
             lastFrame = ready.imageBuffer
             switchingLens = false
@@ -1021,8 +1062,7 @@ nonisolated final class MovieRecording {
             let time = sample.presentationTimeStamp
             guard time >= sessionStart else { continue }
             guard lastAudioTime.map({ time > $0 }) ?? true else { continue }
-            try audio.append(sample)
-            lastAudioTime = time
+            if try audio.append(sample) { lastAudioTime = time }
         }
     }
 
@@ -1114,22 +1154,15 @@ nonisolated final class MovieRecording {
             }
             return
         }
-        guard audio == nil || lastAudioTime != nil else {
-            let cancelled = cancel()
-            Task {
-                await cancelled.value
-                completion(.failure(RecordingError.noAudio))
-            }
-            return
-        }
         if let onLastFrame, let buffer = lastFrame {
             let frame = CIImage(cvPixelBuffer: buffer)
             lastFrame = nil
             Task { @MainActor in onLastFrame(frame) }
         }
         let finalSegments = recordedSegments
-        // Keep the writer's intended mode even if the call ends before export.
-        let audioMode: RecordedMovie.AudioMode = audio == nil ? .videoOnly : .microphone
+        // Keep the writer's actual mode even if the call ends before export. A microphone that
+        // delivered nothing leaves a silent video, which the camera reports instead of discarding it.
+        let audioMode: RecordedMovie.AudioMode = lastAudioTime == nil ? .videoOnly : .microphone
         // Never let microphone packets or the music mix extend the final image.
         let picture = video.finish()
         let sound = audio?.finish()

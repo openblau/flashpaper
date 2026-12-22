@@ -44,6 +44,7 @@
 		ED82F2172468DF64005070E7 /* CKContainer+Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1932468DF63005070E7 /* CKContainer+Extensions.swift */; };
 		ED82F2182468DF64005070E7 /* CKContainer+Groups.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1942468DF63005070E7 /* CKContainer+Groups.swift */; };
 		E31AAC2F3509827FA822BA82 /* GroupInvitation.swift in Sources */ = {isa = PBXBuildFile; fileRef = E31AAC2F3509827FA822BA83 /* GroupInvitation.swift */; };
+		FBA2000000000000000000C1 /* CloudRetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBA2000000000000000000C0 /* CloudRetry.swift */; };
 		ED82F2192468DF64005070E7 /* CKContainer+Messages.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED82F1952468DF63005070E7 /* CKContainer+Messages.swift */; };
 		D9C74C1B9CC043768FC7C9D0 /* VideoEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = C679DB78CD10439AAC6CCCB0 /* VideoEnvelope.swift */; };
 		9FB8F2C8AECA4C5CA0B6D461 /* MovieSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 601E20D5C1854E8EA9D5E7D8 /* MovieSender.swift */; };
@@ -271,6 +272,7 @@
 		ED82F1932468DF63005070E7 /* CKContainer+Extensions.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CKContainer+Extensions.swift"; sourceTree = "<group>"; };
 		ED82F1942468DF63005070E7 /* CKContainer+Groups.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CKContainer+Groups.swift"; sourceTree = "<group>"; };
 		E31AAC2F3509827FA822BA83 /* GroupInvitation.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "GroupInvitation.swift"; sourceTree = "<group>"; };
+		FBA2000000000000000000C0 /* CloudRetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudRetry.swift; sourceTree = "<group>"; };
 		ED82F1952468DF63005070E7 /* CKContainer+Messages.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "CKContainer+Messages.swift"; sourceTree = "<group>"; };
 		C679DB78CD10439AAC6CCCB0 /* VideoEnvelope.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "VideoEnvelope.swift"; sourceTree = "<group>"; };
 		601E20D5C1854E8EA9D5E7D8 /* MovieSender.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = "MovieSender.swift"; sourceTree = "<group>"; };
@@ -576,6 +578,7 @@
 				ED82F1932468DF63005070E7 /* CKContainer+Extensions.swift */,
 				ED82F1942468DF63005070E7 /* CKContainer+Groups.swift */,
 				E31AAC2F3509827FA822BA83 /* GroupInvitation.swift */,
+				FBA2000000000000000000C0 /* CloudRetry.swift */,
 				ED82F1952468DF63005070E7 /* CKContainer+Messages.swift */,
 				C679DB78CD10439AAC6CCCB0 /* VideoEnvelope.swift */,
 				601E20D5C1854E8EA9D5E7D8 /* MovieSender.swift */,
@@ -1167,6 +1170,7 @@
 				ED82F26C2468DF64005070E7 /* MyGroupsDiffableDataSource.swift in Sources */,
 				ED82F2182468DF64005070E7 /* CKContainer+Groups.swift in Sources */,
 				E31AAC2F3509827FA822BA82 /* GroupInvitation.swift in Sources */,
+				FBA2000000000000000000C1 /* CloudRetry.swift in Sources */,
 				ED82F22F2468DF64005070E7 /* UNNotificationRequest+Extensions.swift in Sources */,
 				ED82F22C2468DF64005070E7 /* EXIFData+Extensions.swift in Sources */,
 				AF76DDC069A94D1C8D04A2DF /* PlaybackCardStack.swift in Sources */,

@@ -2229,6 +2229,45 @@ struct CloudKitRoutingTests {
         #expect(Array(0..<123).chunked(into: 50).map(\.count) == [50, 50, 23])
     }
 
+    @Test("Uploads retry brief failures, accept a save whose reply was lost and stop on permanent errors")
+    func uploadRetries() async throws {
+        let records = (0 ..< 3).map { CKRecord(recordType: "Message", recordID: CKRecord.ID(recordName: "r\($0)")) }
+        let pauses = Mutex<[Duration]>([])
+        let pause: @Sendable (Duration) async throws -> Void = { delay in pauses.withLock { $0.append(delay) } }
+        let calls = Mutex<[[String]]>([])
+
+        // Offline, then a reply that is lost for one record, then success for the other.
+        let recovered = await CKContainer.uploadInChunks(records, pause: pause) { pending in
+            let attempt = calls.withLock { $0.append(pending.map(\.recordID.recordName)); return $0.count }
+            if attempt == 1 { throw CKError(.networkFailure) }
+            return Dictionary(uniqueKeysWithValues: pending.map { record in
+                let name = record.recordID.recordName
+                if name == "r0" { return (record.recordID, Result<CKRecord, Error>.failure(CKError(.serverRecordChanged))) }
+                if name == "r1", attempt == 2 { return (record.recordID, .failure(CKError(.zoneBusy))) }
+                return (record.recordID, .success(record))
+            })
+        }
+        #expect(recovered.savedCount == 3 && recovered.firstError == nil)
+        #expect(calls.withLock { $0 } == [["r0", "r1", "r2"], ["r0", "r1", "r2"], ["r1"]])
+        #expect(pauses.withLock { $0 } == [.seconds(0.5), .seconds(1)])
+
+        let attempts = Mutex(0)
+        let rejected = await CKContainer.uploadInChunks(records, pause: pause) { _ in
+            attempts.withLock { $0 += 1 }
+            throw CKError(.quotaExceeded)
+        }
+        #expect(rejected.savedCount == 0 && (rejected.firstError as? CKError)?.code == .quotaExceeded)
+        #expect(attempts.withLock { $0 } == 1)
+
+        attempts.withLock { $0 = 0 }
+        await #expect(throws: CKError.self) {
+            try await CloudRetry.run(pause: pause) { attempts.withLock { $0 += 1 }; throw CKError(.networkUnavailable) }
+        }
+        #expect(attempts.withLock { $0 } == CloudRetry.maximumAttempts)
+        #expect(CloudRetry.isTransient(PushError.rejected(503)) && !CloudRetry.isTransient(PushError.rejected(400)))
+        #expect(CloudRetry.delay(for: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 60]), attempt: 0) == nil)
+    }
+
     @Test("Local rescans cannot end the last remote inbox refresh")
     @MainActor
     func inboxLoadState() {

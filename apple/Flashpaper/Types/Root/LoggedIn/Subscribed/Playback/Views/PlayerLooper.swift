@@ -105,7 +105,7 @@ final class PlayerLooper {
         for _ in 0 ..< repeatCount {
             try videoTrack.insertTimeRange(alignedRange, of: sourceVideo, at: cursor)
             if let sourceAudio, let audioTrack {
-                try audioTrack.insertTimeRange(alignedRange, of: sourceAudio, at: cursor)
+                try await MovieTimelineAlignment.insertAudio(alignedRange, of: sourceAudio, into: audioTrack, at: cursor)
             }
             cursor = cursor + alignedRange.duration
         }

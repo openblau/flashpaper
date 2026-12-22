@@ -1111,6 +1111,7 @@ extension CameraViewController: ViewBootstrappable {
                         }
                     }
                     self.recording = (sendID, syncMusic, monitorPlayer)
+                    let expectedSilence = self.cameraSession.isVideoOnly
                     overlay.recordingProgressView.musicStartHostTime = musicStartHostTime
                     self.cameraSession.startRecording(
                         url: url, metadata: { metadata.items }, startAtHostTime: musicStartHostTime,
@@ -1122,12 +1123,16 @@ extension CameraViewController: ViewBootstrappable {
                         guard let self else { return }
                         switch result {
                         case let .success(movie):
+                            if movie.audioMode == .videoOnly, !expectedSilence, self.isSendPending(sendID) {
+                                self.showSendError("Microphone unavailable. Recorded without sound.", feedback: .warning)
+                            }
                             Task {
                                 await self.finishRecording(movie, metadata: metadata, watermark: watermark,
                                                            group: group, sendID: sendID)
                             }
                         case let .failure(error):
                             AppLogger.avFoundation.error("Video recording failed: \(error.localizedDescription, privacy: .public)")
+                            let reason = (error as? RecordingError)?.errorDescription.map { " " + $0 } ?? ""
                             if self.recording?.sendID == sendID {
                                 self.recording?.monitorPlayer?.stop()
                                 self.recording = nil
@@ -1136,9 +1141,9 @@ extension CameraViewController: ViewBootstrappable {
                                 if syncMusic { MPMusicPlayerController.systemMusicPlayer.pause() }
                                 SpotifyClient.shared.finishPreview()
                                 Current.mediaActionSubject.send(.none)
-                                self.showSendError("Couldn’t record video.")
+                                self.showSendError("Couldn’t record video.\(reason)")
                             } else {
-                                self.handlePreparedMessages(.failed("Couldn’t record video."), for: sendID)
+                                self.handlePreparedMessages(.failed("Couldn’t record video.\(reason)"), for: sendID)
                             }
                             self.cleanUp(url: url)
                         }

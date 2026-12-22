@@ -769,6 +769,11 @@ extension CKContainer {
 
     /// Resolve fresh membership and keys for this capture while the movie is being finalized.
     func resolveRecipients(for group: CKRecord) async -> Result<MessageRecipients, Error> {
+        do { return .success(try await CloudRetry.run { try await self.lookUpRecipients(for: group).get() }) }
+        catch { return .failure(error) }
+    }
+
+    private func lookUpRecipients(for group: CKRecord) async -> Result<MessageRecipients, Error> {
         let start = ContinuousClock.now
         defer { AppLogger.cloudKit.info("Recipient lookup took \(String(describing: start.duration(to: .now)), privacy: .public)") }
         let groupName = (group[GroupKey.name] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Group"
@@ -877,26 +882,48 @@ extension CKContainer {
     }
 
     /// Uploads independent records in chunks below CloudKit's per-request limit. A failed chunk is
-    /// recorded and the remaining chunks are still attempted.
+    /// recorded and the remaining chunks are still attempted. Brief network and server failures are retried.
     nonisolated static func uploadInChunks(_ records: [CKRecord], chunkSize: Int = 50,
+                                           pause: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                                            modify: ([CKRecord]) async throws -> [CKRecord.ID: Result<CKRecord, Error>])
         async -> (savedCount: Int, firstError: Error?) {
         var savedCount = 0
         var firstError: Error?
         for chunk in records.chunked(into: chunkSize) {
-            do {
-                for (recordID, saveResult) in try await modify(chunk) {
-                    switch saveResult {
-                    case .success:
-                        savedCount += 1
-                    case let .failure(error):
-                        AppLogger.cloudKit.error("Failed saving message \(recordID.recordName, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                        if firstError == nil { firstError = error }
+            var pending = chunk
+            var attempt = 0
+            while !pending.isEmpty {
+                var failures = [CKRecord.ID: Error]()
+                do {
+                    for (recordID, saveResult) in try await modify(pending) {
+                        switch saveResult {
+                        case .success:
+                            savedCount += 1
+                        case let .failure(error) where attempt > 0 && (error as? CKError)?.code == .serverRecordChanged:
+                            // Record names are random, so only an earlier attempt whose reply was lost can have saved it.
+                            savedCount += 1
+                        case let .failure(error):
+                            failures[recordID] = error
+                        }
                     }
+                } catch {
+                    for record in pending { failures[record.recordID] = error }
                 }
-            } catch {
-                AppLogger.cloudKit.error("Failed uploading outbox chunk: \(error.localizedDescription, privacy: .public)")
-                if firstError == nil { firstError = error }
+                let delay = failures.values.lazy.compactMap { CloudRetry.delay(for: $0, attempt: attempt) }.max()
+                let retryable = failures.filter {
+                    CloudRetry.isTransient($0.value) || (delay != nil && ($0.value as? CKError)?.code == .batchRequestFailed)
+                }
+                for (recordID, error) in failures where delay == nil || retryable[recordID] == nil {
+                    AppLogger.cloudKit.error("Failed saving message \(recordID.recordName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    if firstError == nil { firstError = error }
+                }
+                guard let delay, !retryable.isEmpty else { break }
+                pending = pending.filter { retryable[$0.recordID] != nil }
+                attempt += 1
+                do { try await pause(delay) } catch {
+                    if firstError == nil { firstError = error }
+                    break
+                }
             }
         }
         return (savedCount, firstError)
@@ -906,7 +933,19 @@ extension CKContainer {
 
     @discardableResult
     func sendMessages(_ batch: OutgoingMessageBatch, modifyRecords: ModifyRecords? = nil) async -> SendUploadResult {
-        let phoneCount = batch.phonePayload?.targets.count ?? 0
+        // A member can leave or get a new title between capture and upload. Send to everyone who is still there.
+        let phonePayload: PhonePayload? = await MainActor.run {
+            guard let payload = batch.phonePayload else { return nil }
+            let members = PeerPush.shared.memberships()
+            let current = payload.targets.compactMap { target in
+                members.first {
+                    $0.state == .member && $0.group == target.group && $0.peer == target.peer && $0.owned == target.owned
+                }
+            }
+            return current.isEmpty ? payload
+                : PhonePayload(bytes: payload.bytes, type: payload.type, targets: current, sender: payload.sender)
+        }
+        let phoneCount = phonePayload?.targets.count ?? 0
         let expectedCount = batch.records.count + phoneCount
         var deliveredCount = 0
         var savedCloudCount = 0
@@ -916,7 +955,7 @@ extension CKContainer {
             cleanUpAssetFiles(for: batch.records)
         }
 
-        if let payload = batch.phonePayload {
+        if let payload = phonePayload {
             do {
                 try await PhoneMedia.shared.enqueue(payload)
                 deliveredCount += phoneCount
