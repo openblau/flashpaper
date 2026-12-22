@@ -41,7 +41,7 @@ class MessagesManifestTest {
         }
 
         val canonical = dataElements.single { (_, data) ->
-            data.getAttribute("android:host") == "flashpaper.app" &&
+            data.getAttribute("android:host") == "flashpaper.joeblau.com" &&
                 data.getAttribute("android:scheme") == "https"
         }
         assertEquals("true", (canonical.first as Element).getAttribute("android:autoVerify"))

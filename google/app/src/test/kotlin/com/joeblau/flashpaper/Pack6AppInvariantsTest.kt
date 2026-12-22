@@ -192,7 +192,7 @@ class Pack6AppInvariantsTest {
         override suspend fun leaveGroup(groupId: String) = Result.success(Unit)
         override suspend fun removeMember(groupId: String, memberUid: String) = Result.success(Unit)
         override suspend fun saveGroupOrder(orderIds: List<String>) = Unit
-        override suspend fun ensureShareUrl(groupId: String) = Result.success("https://flashpaper.app/invite/$groupId")
+        override suspend fun ensureShareUrl(groupId: String) = Result.success("https://flashpaper.joeblau.com/invite/$groupId")
         override suspend fun acceptInvitation(inviteUrl: String) = error("unused")
         override suspend fun enqueuePendingInvite(inviteUrl: String) = Unit
         override suspend fun processPendingInvites() = 0

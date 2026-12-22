@@ -88,7 +88,7 @@ class GroupRepositoryFirestoreCallSiteTest {
             ownerUid = "alice",
             isOwned = true,
             members = listOf(GroupMember("alice", "Alice", isOwner = true), GroupMember("bob", "Bob")),
-            shareUrl = "https://flashpaper.app/invite/$token",
+            shareUrl = "https://flashpaper.joeblau.com/invite/$token",
         )
         withRepository(shared) { h ->
             val updated = h.groups.updateGroup(shared.id, "Renamed", shared.iconSpec, null).getOrThrow()

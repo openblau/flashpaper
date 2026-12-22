@@ -1,5 +1,8 @@
 package com.joeblau.flashpaper.feature.groups
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.Checkbox
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -76,9 +79,12 @@ internal fun groupRoster(
 internal fun PhoneInviteDialog(
     groupName: String,
     invitees: Map<String, String>,
-    onInvite: (String) -> Unit,
+    onInvite: (List<String>) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val people = invitees.entries.sortedBy { it.value.lowercase() }
+    var chosen by remember { mutableStateOf(emptySet<String>()) }
+    val selected = people.map { it.key }.filter { it in chosen }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Invite to $groupName") },
@@ -87,17 +93,46 @@ internal fun PhoneInviteDialog(
                 if (invitees.isEmpty()) {
                     Text("No more paired phones to invite. Use Tap to Pair Nearby to add someone new.")
                 }
-                for ((peer, name) in invitees.entries.sortedBy { it.value.lowercase() }) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (people.size > 1) {
+                    val all = selected.size == people.size
+                    TextButton(onClick = { chosen = if (all) emptySet() else invitees.keys.toSet() }) {
+                        Text(if (all) "Deselect All" else "Select All")
+                    }
+                }
+                for ((peer, name) in people) {
+                    Row(
+                        Modifier.fillMaxWidth().toggleable(value = peer in chosen, role = Role.Checkbox) { on ->
+                            chosen = if (on) chosen + peer else chosen - peer
+                        },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = peer in chosen, onCheckedChange = null, modifier = Modifier.padding(12.dp))
                         Text(name, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { onInvite(peer) }) { Text("Invite") }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        confirmButton = {
+            TextButton(enabled = selected.isNotEmpty(), onClick = { onInvite(selected) }) {
+                Text(if (selected.size > 1) "Invite ${selected.size}" else "Invite")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
+
+/** Invites every phone and returns those that could not be reached, so one failure never blocks the rest. */
+internal suspend fun invitePhones(peers: List<String>, invite: suspend (String) -> Unit): List<String> =
+    peers.filter { peer ->
+        try {
+            invite(peer)
+            false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            true
+        }
+    }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

@@ -44,6 +44,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -55,6 +56,26 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class GroupsAndPairingUiTest {
+
+    @Test
+    fun batchInvitesMakeOneLinkEachAndKeepTheLinksMadeBeforeAFailure() = runBlocking {
+        var made = 0
+        assertEquals(5, createInviteLinks(5) { "link-${++made}" }.toSet().size)
+        assertEquals(MAX_BATCH_INVITE_LINKS, createInviteLinks(500) { "link-${++made}" }.size)
+        made = 0
+        assertEquals(3, createInviteLinks(5) { if (made == 3) error("429") else "link-${++made}" }.size)
+        assertTrue(runCatching { createInviteLinks(2) { error("offline") } }.isFailure)
+        val text = GroupShareLinkFormatter.formatBatchShareText("Ski Trip", listOf("https://a/1", "https://a/2"))
+        assertTrue(text.contains("1. https://a/1") && text.contains("2. https://a/2"))
+    }
+
+    @Test
+    fun invitingSeveralPairedPhonesReportsOnlyTheOnesThatFailed() = runBlocking {
+        val invited = mutableListOf<String>()
+        val failed = invitePhones(listOf("sam", "june", "ada")) { if (it == "june") error("offline") else invited += it }
+        assertEquals(listOf("june"), failed)
+        assertEquals(listOf("sam", "ada"), invited)
+    }
 
     private val testDispatcher = StandardTestDispatcher()
 
@@ -378,14 +399,14 @@ class GroupsAndPairingUiTest {
         )
         val vm = ContactSearchViewModel(
             userRepository = userRepo, groupRepository = groupRepo,
-            createInviteLink = { "https://flashpaper.app/invite/group-" + it.id },
+            createInviteLink = { "https://flashpaper.joeblau.com/invite/group-" + it.id },
         )
         advanceUntilIdle()
 
         var invite: String? = null
         vm.prepareGroupInvite(group) { _, url -> invite = url }
         advanceUntilIdle()
-        assertEquals("https://flashpaper.app/invite/group-g1", invite)
+        assertEquals("https://flashpaper.joeblau.com/invite/group-g1", invite)
 
         assertEquals(2, vm.uiState.value.filteredFriends.size)
         assertFalse(vm.uiState.value.isEmptyVisible)
@@ -724,7 +745,7 @@ class GroupsAndPairingUiTest {
                 state = PairingState.SEARCHING,
                 groupName = "Ski Trip",
                 uwbAvailable = false,
-                shareUrl = "https://flashpaper.app/invite/abc123",
+                shareUrl = "https://flashpaper.joeblau.com/invite/abc123",
             ),
             selectedMode = PairingMode.SHARE,
             hasAvailableGroups = true,
@@ -744,7 +765,7 @@ class GroupsAndPairingUiTest {
                 peer = PairingPeerSummary(peerKey = "p1", displayName = "Alex", uwbAvailable = false),
                 uwbAvailable = false,
                 isPeerConnected = true,
-                shareUrl = "https://flashpaper.app/invite/abc123",
+                shareUrl = "https://flashpaper.joeblau.com/invite/abc123",
             ),
             selectedMode = PairingMode.SHARE,
             hasAvailableGroups = true,
@@ -827,7 +848,7 @@ class GroupsAndPairingUiTest {
 
     @Test
     fun groupShareLinkFormatterValidatesUrlsAndSortsParticipants() {
-        assertTrue(GroupShareLinkFormatter.isValidShareUrl("https://flashpaper.app/invite/token_123"))
+        assertTrue(GroupShareLinkFormatter.isValidShareUrl("https://flashpaper.joeblau.com/invite/token_123"))
         assertFalse(GroupShareLinkFormatter.isValidShareUrl("http://evil.example/invite/token_123"))
         assertFalse(GroupShareLinkFormatter.isValidShareUrl(null))
 
@@ -836,8 +857,8 @@ class GroupsAndPairingUiTest {
             GroupShareLinkFormatter.formatShareSubject("Ski Trip"),
         )
         assertEquals(
-            "Join my Flashpaper group \"Ski Trip\": https://flashpaper.app/invite/tok",
-            GroupShareLinkFormatter.formatShareText("Ski Trip", "https://flashpaper.app/invite/tok"),
+            "Join my Flashpaper group \"Ski Trip\": https://flashpaper.joeblau.com/invite/tok",
+            GroupShareLinkFormatter.formatShareText("Ski Trip", "https://flashpaper.joeblau.com/invite/tok"),
         )
 
         val sorted = GroupShareLinkFormatter.sortParticipants(
@@ -972,7 +993,7 @@ class GroupsAndPairingUiTest {
         assertEquals(raw, validatedGroupInviteUrl(raw, canonicalizer))
         assertNull(validatedGroupInviteUrl("https://evil.example/#synthetic-token", canonicalizer))
         assertFalse(GroupShareLinkFormatter.isValidShareUrl("https://evil.example/#synthetic-token", canonicalizer))
-        assertTrue(GroupShareLinkFormatter.isValidShareUrl("https://flashpaper.app/invite/cloud-token", canonicalizer))
+        assertTrue(GroupShareLinkFormatter.isValidShareUrl("https://flashpaper.joeblau.com/invite/cloud-token", canonicalizer))
     }
 
     // -------------------------------------------------------------------------
@@ -1145,7 +1166,7 @@ class GroupsAndPairingUiTest {
         }
 
         override suspend fun ensureShareUrl(groupId: String): Result<String> =
-            Result.success("https://flashpaper.app/invite/$groupId")
+            Result.success("https://flashpaper.joeblau.com/invite/$groupId")
 
         override suspend fun acceptInvitation(inviteUrl: String): Result<FlashGroup> =
             Result.failure(UnsupportedOperationException())

@@ -49,7 +49,7 @@ import java.util.UUID
  *    `content://` URI with `FLAG_GRANT_READ_URI_PERMISSION`.
  * 2. Direct Compose & Share (`Intent.ACTION_SEND`) — captures an ephemeral flash and hands it off
  *    via Android Sharesheet / Direct Share into Google Messages or any messaging app.
- * 3. Incoming verified App Link / Custom Scheme viewer (`https://flashpaper.app/flash/v1/<id>`,
+ * 3. Incoming verified App Link / Custom Scheme viewer (`https://flashpaper.joeblau.com/flash/v1/<id>`,
  *    `flashpaper://flash?v=1&id=<id>`, or Apple-compatible `https://flashpaper.joeblau.com/#flash/1/<ID>`)
  *    opening directly into [FlashViewerScreen] with the `"Flash back"` reply flow.
  */

@@ -186,6 +186,22 @@ struct PhoneProfileCache {
         } catch { return false }
     }
 
+    func picture(_ row: PhoneMembership, local: Data) -> Data? {
+        guard !row.owned, row.state == .member else { return nil }
+        return try? Data(contentsOf: url(row, local: local).appendingPathExtension("picture"))
+    }
+
+    /// `picture` must already be a sanitized `PhoneGroupPicture`.
+    func update(picture: Data, row: PhoneMembership, local: Data) -> Bool {
+        guard !row.owned, row.state == .member, self.picture(row, local: local) != picture else { return false }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try picture.write(to: url(row, local: local).appendingPathExtension("picture"),
+                              options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch { return false }
+    }
+
     func migrate(_ row: PhoneMembership, local: Data, to updated: PhoneMembership, newLocal: Data) {
         guard url(row, local: local) != url(updated, local: newLocal) else { return }
         if let profile = read(row, local: local) {
@@ -193,6 +209,9 @@ struct PhoneProfileCache {
         }
         if let snapshot = roster(row, local: local) {
             _ = update(snapshot, row: updated, local: newLocal)
+        }
+        if let picture = picture(row, local: local) {
+            _ = update(picture: picture, row: updated, local: newLocal)
         }
         remove(row, local: local)
     }
@@ -205,6 +224,7 @@ struct PhoneProfileCache {
         let base = url(for: key)
         try? FileManager.default.removeItem(at: base)
         try? FileManager.default.removeItem(at: base.appendingPathExtension("roster"))
+        try? FileManager.default.removeItem(at: base.appendingPathExtension("picture"))
     }
 }
 
@@ -221,6 +241,26 @@ extension PeerPush {
     func roster(for row: PhoneMembership) -> PhoneRoster? {
         guard let local = localKey(for: row)?.publicKey.rawRepresentation else { return nil }
         return profiles.roster(row, local: local)
+    }
+
+    /// The picture the owner chose for a joined group. A member grid is drawn from the roster instead.
+    func groupPicture(for row: PhoneMembership) -> UIImage? {
+        guard let local = localKey(for: row)?.publicKey.rawRepresentation,
+              profiles.roster(row, local: local)?.showMembers != true else { return nil }
+        return profiles.picture(row, local: local).flatMap { UIImage(data: $0) }
+    }
+
+    func remember(picture: Data, for row: PhoneMembership, local: Data) {
+        guard local == localKey(for: row)?.publicKey.rawRepresentation, memberships().contains(row),
+              profiles.update(picture: picture, row: row, local: local) else { return }
+        groupChanges.send()
+    }
+
+    /// Asks the owner once per launch when this phone has no artwork for a joined group,
+    /// for example after joining on an older version or after iOS cleared the cache.
+    func requestMissingGroupPicture(_ row: PhoneMembership) {
+        guard PhoneGroupPicture.requested.insert(row.id).inserted else { return }
+        requestPhoneRoster(row)
     }
 
     func remember(_ roster: PhoneRoster, for row: PhoneMembership, local: Data) {
@@ -381,5 +421,59 @@ nonisolated struct PhoneRoster: Codable, Sendable, Equatable {
         var data = Data([showMembers ? 1 : 0, UInt8(writtenCount >> 8), UInt8(truncatingIfNeeded: writtenCount)])
         data.append(body)
         return data
+    }
+}
+
+/// The owner's chosen group picture, sent to phones that joined without iCloud. Shared format with
+/// Android `PhoneGroupPicture.kt`: one square JPEG, at most 512 pixels a side and 128 KiB.
+nonisolated enum PhoneGroupPicture {
+    static let side = 512
+    @MainActor static var requested = Set<PhoneMembership.ID>()
+
+    @MainActor static func snapshot(for row: PhoneMembership) async -> Data? {
+        guard row.owned, row.state == .member,
+              let group = Current.cloudKitGroupsSubject.value?.first(where: {
+                  $0.isOwnedByCurrentUser && UUID(uuidString: $0.recordID.recordName) == row.group
+              }) else { return nil }
+        return await payload(for: group)
+    }
+
+    @concurrent private static func payload(for group: CKRecord) async -> Data? {
+        GroupAvatarCache.avatarData(for: group).flatMap(encode)
+    }
+
+    /// Nil for the member grid, which every phone draws from its own roster.
+    static func encode(_ avatar: Data) -> Data? {
+        guard GroupIcon.read(from: avatar)?.mark != .members, let image = UIImage(data: avatar),
+              image.size.width > 0, image.size.height > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let side = CGFloat(side)
+        let scale = side / min(image.size.width, image.size.height)
+        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let square = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
+            image.draw(in: CGRect(x: (side - size.width) / 2, y: (side - size.height) / 2,
+                                  width: size.width, height: size.height))
+        }
+        for quality in [0.8, 0.6, 0.4, 0.2] {
+            if let jpeg = square.jpegData(compressionQuality: quality), jpeg.count <= PhoneRoster.maxPayloadBytes { return jpeg }
+        }
+        return nil
+    }
+
+    /// Re-encodes another phone's JPEG so none of its original bytes or metadata are kept.
+    @concurrent static func decode(_ payload: Data) async -> Data? {
+        guard (1 ... PhoneRoster.maxPayloadBytes).contains(payload.count),
+              let source = CGImageSourceCreateWithData(payload as CFData, nil),
+              CGImageSourceGetType(source) as String? == "public.jpeg",
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let width = info[kCGImagePropertyPixelWidth as String] as? Int, (1 ... side).contains(width),
+              let height = info[kCGImagePropertyPixelHeight as String] as? Int, (1 ... side).contains(height),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let clean = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(clean, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+        return CGImageDestinationFinalize(destination) ? clean as Data : nil
     }
 }

@@ -667,7 +667,7 @@ class AuthAndOnboardingTest {
         override suspend fun removeMember(groupId: String, memberUid: String): Result<Unit> = error("Unexpected removal")
         override suspend fun leaveGroup(groupId: String): Result<Unit> = Result.success(Unit)
         override suspend fun saveGroupOrder(orderIds: List<String>) = Unit
-        override suspend fun ensureShareUrl(groupId: String): Result<String> = Result.success("https://flashpaper.app/invite/1")
+        override suspend fun ensureShareUrl(groupId: String): Result<String> = Result.success("https://flashpaper.joeblau.com/invite/1")
         override suspend fun acceptInvitation(inviteUrl: String): Result<FlashGroup> =
             Result.failure(UnsupportedOperationException())
 

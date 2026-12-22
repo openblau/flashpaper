@@ -50,6 +50,93 @@ private struct PhoneInviteSheet: Identifiable, UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
+/// One row per single-use link, so each person can be sent a different one.
+private struct InviteLinksView: View {
+    struct Batch: Identifiable {
+        let id = UUID()
+        let group: String
+        let links: [URL]
+        var message: String {
+            "Join my Flashpaper group “\(group)”. Each link works for one person, so take one nobody else has used:\n\n"
+                + links.enumerated().map { "\($0.offset + 1). \($0.element.absoluteString)" }.joined(separator: "\n\n")
+        }
+    }
+
+    let batch: Batch
+    @Environment(\.dismiss) private var dismiss
+    @State private var shared = Set<URL>()
+    @State private var sharing: PhoneInviteSheet?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(Array(batch.links.enumerated()), id: \.element) { index, link in
+                        Button {
+                            shared.insert(link)
+                            sharing = PhoneInviteSheet(url: link)
+                        } label: {
+                            Label("Link \(index + 1)", systemImage: shared.contains(link) ? "checkmark.circle.fill" : "square.and.arrow.up")
+                        }
+                    }
+                } footer: {
+                    Text("Send a different link to each person. Every link works once and expires in 24 hours. A checkmark shows the links you’ve opened.")
+                }
+                Section {
+                    ShareLink(item: batch.message) { Label("Share All in One Message", systemImage: "list.number") }
+                } footer: {
+                    Text("Useful for a group chat. Each person takes one link.")
+                }
+            }
+            .sheet(item: $sharing) { $0 }
+            .navigationTitle("\(batch.links.count) Invite Links")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+}
+
+private struct InvitePhonesView: View {
+    let phones: [(peer: Data, name: String)]
+    let invite: ([Data]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var chosen = Set<Data>()
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Button(chosen.count == phones.count ? "Deselect All" : "Select All") {
+                    chosen = chosen.count == phones.count ? [] : Set(phones.map(\.peer))
+                }
+                ForEach(phones, id: \.peer) { phone in
+                    Button {
+                        if chosen.remove(phone.peer) == nil { chosen.insert(phone.peer) }
+                    } label: {
+                        HStack {
+                            Text(phone.name).foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: chosen.contains(phone.peer) ? "checkmark.circle.fill" : "circle")
+                        }
+                    }
+                    .accessibilityAddTraits(chosen.contains(phone.peer) ? .isSelected : [])
+                }
+            }
+            .navigationTitle("Invite Paired Phones")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(chosen.isEmpty ? "Invite" : "Invite \(chosen.count)") {
+                        dismiss()
+                        invite(phones.map(\.peer).filter(chosen.contains))
+                    }
+                    .disabled(chosen.isEmpty)
+                }
+            }
+        }
+    }
+}
+
 struct PhoneGroupsView: View {
     let selection: GroupMemberSelection
     let openSharing: (CKRecord) async -> Void
@@ -67,6 +154,8 @@ struct PhoneGroupsView: View {
     @State private var cloudFailed = false
     @State private var pairing = false
     @State private var inviteSheet: PhoneInviteSheet?
+    @State private var linkBatch: InviteLinksView.Batch?
+    @State private var choosingPhones = false
     @State private var busy = false
     @State private var status = ""
     @State private var ending: PhoneMembership?
@@ -121,6 +210,14 @@ struct PhoneGroupsView: View {
                 if let group { PairPhones(group: group) }
             }
             .sheet(item: $inviteSheet) { $0 }
+            .sheet(item: $linkBatch) { InviteLinksView(batch: $0) }
+            .sheet(isPresented: $choosingPhones) {
+                if let group, let id = UUID(uuidString: group.recordID.recordName) {
+                    InvitePhonesView(phones: selection.inviteCandidates(phones: contacts.phones, memberships: rows).map {
+                        ($0, contacts.names[$0] ?? "Phone")
+                    }) { invite($0, to: id) }
+                }
+            }
             .confirmationDialog(confirmationTitle, isPresented: Binding(get: { ending != nil }, set: {
                 if !$0 { ending = nil }
             }), titleVisibility: .visible, presenting: ending) { row in
@@ -164,6 +261,8 @@ struct PhoneGroupsView: View {
                     if group == nil {
                         pairing = false
                         inviteSheet = nil
+                        linkBatch = nil
+                        choosingPhones = false
                         ending = nil
                         confirmingDeleteGroup = false
                         deleteConfirmationText = ""
@@ -240,12 +339,8 @@ struct PhoneGroupsView: View {
             Section {
                 let candidates = selection.inviteCandidates(phones: contacts.phones, memberships: rows)
                 if !candidates.isEmpty {
-                    Menu {
-                        ForEach(candidates, id: \.self) { peer in
-                            Button(contacts.names[peer] ?? "Phone") { invite(peer, to: id) }
-                        }
-                    } label: {
-                        Label("Invite a Paired Phone", systemImage: "person.badge.plus")
+                    Button { choosingPhones = true } label: {
+                        Label("Invite Paired Phones", systemImage: "person.badge.plus")
                     }
                 }
                 Button {
@@ -254,6 +349,13 @@ struct PhoneGroupsView: View {
                     }
                 } label: {
                     Label("Invite Link", systemImage: "link.badge.plus")
+                }
+                Menu {
+                    ForEach([2, 3, 5, 10, PeerPush.maximumBatchLinks], id: \.self) { count in
+                        Button("\(count) people") { createLinks(count, for: group) }
+                    }
+                } label: {
+                    Label("Invite Several People", systemImage: "person.3")
                 }
                 Button { pairing = true } label: {
                     Label("Share Nearby", systemImage: "iphone.gen3.radiowaves.left.and.right")
@@ -266,7 +368,7 @@ struct PhoneGroupsView: View {
             } header: {
                 Text("Android & Cross-Platform")
             } footer: {
-                Text("Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. Cross-platform flashes are encrypted before upload to iCloud or Google Drive. " + PeerStorage.disclosure)
+                Text("Each link works once on iPhone or Android and expires in 24 hours. Invite Several People creates a separate link for each person. Cross-platform flashes are encrypted before upload to iCloud or Google Drive. " + PeerStorage.disclosure)
             }
 
         }
@@ -388,6 +490,32 @@ struct PhoneGroupsView: View {
 
     private func invite(_ peer: Data, to id: UUID) {
         run("Invitation sent.") { try await push.invitePhone(to: id, peer: peer) }
+    }
+
+    private func invite(_ peers: [Data], to id: UUID) {
+        guard !busy else { return }
+        busy = true
+        status = ""
+        Task {
+            let failed = await push.invitePhones(to: id, peers: peers)
+            let sent = peers.count - failed.count
+            if failed.isEmpty {
+                status = sent == 1 ? "Invitation sent." : "\(sent) invitations sent."
+            } else {
+                let names = failed.map { contacts.names[$0] ?? "Phone" }.formatted()
+                status = "Sent \(sent) of \(peers.count). Couldn’t reach \(names). Try again."
+            }
+            Haptics.confirm(failed.isEmpty)
+            busy = false
+            reload()
+        }
+    }
+
+    private func createLinks(_ count: Int, for group: CKRecord) {
+        run("", failure: "Couldn’t create the links. Check your connection and notification settings, then try again.") {
+            let links = try await push.createLinks(for: group, count: count)
+            linkBatch = .init(group: GroupInvitation.name(of: group), links: links)
+        }
     }
 
     private func tap(_ row: PhoneMembership) {

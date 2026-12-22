@@ -194,7 +194,7 @@ cd google
 
 `FlashMessagesActivity` is a completely standalone, zero-authentication companion mirroring `apple/FlashpaperMessages`:
 
-- **Entrypoints**: Launched directly from Google Messages / Android RCS attachment pickers (`ACTION_GET_CONTENT` / `ACTION_PICK` for `image/*` and `video/*`), via Android Sharesheet / Direct Share (`ACTION_SEND`), or when opening incoming ephemeral Flash links (`https://flashpaper.app/flash/v1/<uuid>`, `flashpaper://flash?v=1&id=<uuid>`, or cross-platform Apple `https://flashpaper.joeblau.com/#flash/1/<UUID>`).
+- **Entrypoints**: Launched directly from Google Messages / Android RCS attachment pickers (`ACTION_GET_CONTENT` / `ACTION_PICK` for `image/*` and `video/*`), via Android Sharesheet / Direct Share (`ACTION_SEND`), or when opening incoming ephemeral Flash links (`https://flashpaper.joeblau.com/flash/v1/<uuid>`, `flashpaper://flash?v=1&id=<uuid>`, or cross-platform Apple `https://flashpaper.joeblau.com/#flash/1/<UUID>`).
 - **Strict privacy isolation**: Declares only `CAMERA`, `RECORD_AUDIO`, and `VIBRATE`. Requires no Google Sign-In, touches no Flashpaper groups, and never embeds GPS location, motion activity, or weather metadata.
 - **Capture & editor**: Compact circular shutter or expanded 34dp-rounded capture card; 250ms tap-vs-hold for photo or up to 10s portrait video with hold-and-slide zoom; `36sp` (4-line cap) caption overlay, freehand ink drawing, and zero-auth `FlashMusicPanel` (top-center on photos, bottom-center on videos).
 - **Draft storage**: Writes isolated drafts to `cacheDir/FlashpaperDrafts/<UUID>/`, shared strictly via `FlashMessagesFileProvider` (`${applicationId}.messages.fileprovider`) with `FLAG_GRANT_READ_URI_PERMISSION` and automatic 24-hour pruning.
@@ -238,7 +238,7 @@ Enable the Google Drive API for the Google Cloud project that owns the Android O
 The **only** cloud code in [google/cloud/](cloud) is:
 1. Security rules (`firestore.rules`, `firestore.indexes.json`, `storage.rules`) enforcing anti-spoofing ownership, group membership ACLs, direct `invites/{token}` acceptance, and video-flush protection.
 2. Two [Firestore triggers](cloud/functions/src/index.ts) notify Android group members on message or video creation. The separate [paired notification endpoint](cloud/functions/src/peerPush.ts) accepts authenticated registration, revocation and encrypted notification requests from both platforms.
-3. Static Firebase Hosting serving `https://flashpaper.app/.well-known/assetlinks.json` for verified Android App Links.
+3. Static Firebase Hosting serving `https://flashpaper.joeblau.com/.well-known/assetlinks.json` for verified Android App Links.
 
 ```text
 google/cloud/
@@ -271,7 +271,7 @@ Only the backend is per-environment. The apps are production-only, with client e
 
 ### 2. Android App Links Verification (`assetlinks.json`)
 
-Update `google/cloud/public/.well-known/assetlinks.json` with your Google Play App Signing SHA-256 certificate fingerprint (plus local debug/release upload certificate fingerprints when testing staging) and deploy via `firebase deploy --only hosting` so `https://flashpaper.app/.well-known/assetlinks.json` serves:
+Update `google/cloud/public/.well-known/assetlinks.json` with your Google Play App Signing SHA-256 certificate fingerprint (plus local debug/release upload certificate fingerprints when testing staging) and deploy via `firebase deploy --only hosting` so `https://flashpaper.joeblau.com/.well-known/assetlinks.json` serves:
 
 ```json
 [
@@ -293,7 +293,7 @@ adb shell pm verify-app-links --re-verify com.joeblau.flashpaper
 adb shell pm get-app-links com.joeblau.flashpaper
 ```
 
-Confirm `flashpaper.app: verified` for both group invites (`https://flashpaper.app/invite/*` → `MainActivity`) and ephemeral messaging flashes (`https://flashpaper.app/flash/*` → `FlashMessagesActivity`).
+Confirm `flashpaper.joeblau.com: verified` for both group invites (`https://flashpaper.joeblau.com/invite/*` → `MainActivity`) and ephemeral messaging flashes (`https://flashpaper.joeblau.com/flash/*` → `FlashMessagesActivity`).
 
 ---
 

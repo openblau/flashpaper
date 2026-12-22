@@ -36,7 +36,7 @@ import kotlin.math.roundToInt
  * Never carries a file path, caption, or Flashpaper account ID.
  */
 enum class FlashLinkFormat {
-    /** Canonical Android App Link: `https://flashpaper.app/flash/v1/<uuid>` */
+    /** Canonical Android App Link: `https://flashpaper.joeblau.com/flash/v1/<uuid>` */
     ANDROID_APP_LINK,
 
     /** Custom scheme deep link: `flashpaper://flash?v=1&id=<uuid>` */
@@ -142,7 +142,7 @@ object FlashMessageLink {
         "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
     )
 
-    /** Encodes the canonical Android App Link: `https://flashpaper.app/flash/v1/<uuid>`. */
+    /** Encodes the canonical Android App Link: `https://flashpaper.joeblau.com/flash/v1/<uuid>`. */
     fun encodeAppLink(id: UUID = UUID.randomUUID()): String =
         "https://$CANONICAL_HOST${CANONICAL_PATH_PREFIX}v$FORMAT_VERSION/$id"
 
@@ -220,7 +220,9 @@ object FlashMessageLink {
 
     private fun parseHttpsLink(rawUrl: String, uri: URI): ParsedFlashLink? {
         val host = uri.host?.lowercase(Locale.US) ?: return null
-        if (host == CANONICAL_HOST) {
+        // iPhone links share the host but carry the ID in the fragment. Links sent by build 33 use the legacy host.
+        val isAppLinkPath = uri.rawPath?.startsWith(CANONICAL_PATH_PREFIX) == true
+        if (isAppLinkPath && (host == CANONICAL_HOST || host == Constants.LEGACY_INVITE_HOST)) {
             if (uri.rawQuery != null || uri.rawFragment != null) return null
             val rawPath = uri.rawPath ?: return null
             val prefix = "${CANONICAL_PATH_PREFIX}v$FORMAT_VERSION/"
@@ -429,7 +431,7 @@ object FlashIncomingIntentRouter {
     /**
      * Returns the external `https://` URI to forward back to a browser when an `ACTION_VIEW`
      * intent arrived with a web URL that is NOT a valid ephemeral Flash link or local media URI
-     * (e.g., `https://flashpaper.joeblau.com/` or `https://flashpaper.app/privacy`).
+     * (e.g., `https://flashpaper.joeblau.com/` or `https://flashpaper.joeblau.com/privacy/`).
      */
     fun browserFallbackUrl(
         action: String?,

@@ -602,7 +602,7 @@ class NotificationStackingAndSyncTest {
                 alertNewArrival = true,
             )
             helper.showGroupEventNotification("Crew", "A new member joined your group.", "group-a")
-            helper.showInviteNotification("Crew", "https://flashpaper.app/invite/synthetic-token-1234567890")
+            helper.showInviteNotification("Crew", "https://flashpaper.joeblau.com/invite/synthetic-token-1234567890")
             helper.scheduleNoConnectivityAlert(delayMs = 0L)
 
             val active = manager.activeNotifications.toList()

@@ -103,7 +103,7 @@ class GroupMembershipTest {
 
     @Test
     fun editorNeverReusesAnOldAndroidOnlyLink() {
-        val url = "https://flashpaper.app/invite/existing_123"
+        val url = "https://flashpaper.joeblau.com/invite/existing_123"
         openEditor(groups.groups.value.first().copy(shareUrl = url))
         compose.onNodeWithText(url).assertDoesNotExist()
         compose.onNodeWithText("Invite Link").performScrollTo().performClick()
@@ -288,9 +288,10 @@ class GroupMembershipTest {
         compose.onNodeWithText("Owner · 3 members").assertIsDisplayed()
         compose.onNodeWithContentDescription("Options for Owner").assertDoesNotExist()
         compose.onNodeWithText("June").assertDoesNotExist()
-        compose.onNodeWithText("Invite a Paired Phone").performClick()
+        compose.onNodeWithText("Invite Paired Phones").performClick()
         compose.onNodeWithText("Invite to Alpha").assertIsDisplayed()
-        compose.onNodeWithText("June").assertIsDisplayed()
+        compose.onNodeWithText("Invite").assertIsNotEnabled()
+        compose.onNodeWithText("June").assertIsDisplayed().performClick()
         compose.onNodeWithText("Invite").performClick()
         compose.onNodeWithText("Invited").performScrollTo().assertIsDisplayed()
         compose.onNodeWithContentDescription("Options for Sam").performScrollTo().performClick()
@@ -369,7 +370,7 @@ class GroupMembershipTest {
         compose.onAllNodesWithText("Manage")[1].performClick()
         compose.onNodeWithText("Owner · June").assertIsDisplayed()
         compose.onNodeWithText("Owner · Sam").assertDoesNotExist()
-        compose.onNodeWithText("Invite a Paired Phone").assertDoesNotExist()
+        compose.onNodeWithText("Invite Paired Phones").assertDoesNotExist()
         compose.onNodeWithText("Leave Group").performClick()
         compose.onNode(hasText("Leave Group") and hasAnyAncestor(hasAnyDescendant(hasText("Leave Group?"))))
             .performClick()
@@ -411,7 +412,7 @@ class GroupMembershipTest {
         val linkRequests = mutableListOf<String>()
         override suspend fun ensureShareUrl(groupId: String): Result<String> {
             linkRequests.add(groupId)
-            return Result.success("https://flashpaper.app/invite/${groupId}_123")
+            return Result.success("https://flashpaper.joeblau.com/invite/${groupId}_123")
         }
         override suspend fun acceptInvitation(inviteUrl: String) = error("accept")
         override suspend fun enqueuePendingInvite(inviteUrl: String) = error("enqueue")

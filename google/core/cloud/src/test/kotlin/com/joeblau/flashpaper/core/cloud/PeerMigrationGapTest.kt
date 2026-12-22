@@ -666,7 +666,7 @@ class PeerMigrationGapTest {
             )
             assertFalse(receivedGroup.hasCloudGroupDocument())
             assertFalse(ownedGroup.hasCloudGroupDocument())
-            assertTrue(ownedGroup.copy(shareUrl = "https://flashpaper.app/join/abc").hasCloudGroupDocument())
+            assertTrue(ownedGroup.copy(shareUrl = "https://flashpaper.joeblau.com/join/abc").hasCloudGroupDocument())
             assertTrue(
                 ownedGroup.copy(
                     members = ownedGroup.members + GroupMember("other-android", "Friend", isOwner = false, isAccepted = true),

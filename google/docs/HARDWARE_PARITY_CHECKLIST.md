@@ -18,7 +18,7 @@
 ### Pre-Flight Environment Setup
 
 - [ ] Release-signed or staging-signed APK/AAB installed with real `MAPS_API_KEY`, Android-restricted `WEATHER_API_KEY`, `SPOTIFY_CLIENT_ID`, and `google-services.json` (with Firestore/Storage rules, the Firestore-to-FCM push trigger `google/cloud/functions/src/index.ts`, and static `assetlinks.json` Hosting deployed via `firebase deploy`).
-- [ ] App Links verified on test devices (`adb shell pm get-app-links com.joeblau.flashpaper` reports `flashpaper.app: verified`).
+- [ ] App Links verified on test devices (`adb shell pm get-app-links com.joeblau.flashpaper` reports `flashpaper.joeblau.com: verified`).
 - [ ] Two Google test accounts configured.
 - [ ] Wired or Bluetooth headphones on hand for 3D binaural spatial audio inspection.
 - [ ] YouTube Music and Spotify apps installed on D1/D2; one device also tested *without* Spotify installed for Chrome Custom Tabs PKCE fallback.
@@ -150,9 +150,9 @@ All 9 bundled mono stems (`Strike`, `Fuse`, `Flame`, `FlameLeft`, `FlameRight`, 
 | ID | Transport Path | Devices | Steps | Expected Result | Pass |
 | --- | --- | --- | --- | --- | :-: |
 | `PR-01` | **Nearby + UWB Physical Tap** | D1 (Host: Share Group) + D2 (Joiner: Join Group) | Open **Tap to Pair** on both phones; slowly bring top/back antennas together from ~1m → 0.65m → 0.45m → 0.15m → touch (≤ 0.13m). | Nearby Connections (`com.joeblau.flashpaper.pair`, UKEY2) connects automatically; UWB ranging animates outer bloom at `0.65m`, steps haptics at `0.45` and `0.78` closeness (`PAIRING_PROXIMITY_PULSE`), triggers instant tap at `≤ 0.13m` (or 2 consecutive readings `≤ 0.18m` within 1200ms), exchanges invite URL, joins group, and triggers post-join PKI/groups/inbox sync with `HapticCue.SUCCESS`. Moving back past `0.35m` re-arms hysteresis. | [ ] |
-| `PR-02` | **Non-UWB NFC HCE Tap** | D3 (Non-UWB Host) + D1/D2 (NFC Reader) | Open Tap-to-Pair Share on D3 and Join on D1; hold NFC antennas back-to-back. | `FlashpaperNfcHceService` selects AID `F0464C4153485041504552` (`90 00`), streams `NfcInvitePayload` JSON via `READ BINARY`, validates `https://flashpaper.app/invite/...`, and joins group automatically. Leaving the Share screen causes HCE to reply `69 85` (refuses stale reads). | [ ] |
+| `PR-02` | **Non-UWB NFC HCE Tap** | D3 (Non-UWB Host) + D1/D2 (NFC Reader) | Open Tap-to-Pair Share on D3 and Join on D1; hold NFC antennas back-to-back. | `FlashpaperNfcHceService` selects AID `F0464C4153485041504552` (`90 00`), streams `NfcInvitePayload` JSON via `READ BINARY`, validates `https://flashpaper.joeblau.com/invite/...`, and joins group automatically. Leaving the Share screen causes HCE to reply `69 85` (refuses stale reads). | [ ] |
 | `PR-03` | **Manual Nearby Invite Fallback** | D3 (Non-UWB Host) + D1 (Joiner) | With NFC off on D3, connect via Nearby Connections and tap **Send Invite Now** on Host. | Invite URL transmits over encrypted Nearby payload without requiring UWB tap. | [ ] |
-| `PR-04` | **ZXing QR Code Fallback** | D1 (Host) + D3 (Joiner) | Display group QR code on Host; scan using Joiner camera QR scanner. | Valid `https://flashpaper.app/invite/<token>` link decodes and completes group join; malformed/foreign URLs are rejected safely. | [ ] |
+| `PR-04` | **ZXing QR Code Fallback** | D1 (Host) + D3 (Joiner) | Display group QR code on Host; scan using Joiner camera QR scanner. | Valid `https://flashpaper.joeblau.com/invite/<token>` link decodes and completes group join; malformed/foreign URLs are rejected safely. | [ ] |
 | `PR-05` | Device pairing | Android and iPhone | On Android choose **iPhone**. On iPhone choose **Android**. Check the same verification code appears and confirm on both. | Both show paired. Repeat to verify recognition. Neither phone joins a cloud group. |
 | `PR-06` | Cancel verification | Android and iPhone | Close either screen before confirming. | Neither device records a new paired key. Returning to the tab allows another attempt. |
 | `PR-07` | Permission denial | Android 12 and 16 | Deny discovery and return from Settings after granting access. | No radio discovery begins without access. Android group QR remains available. Search starts on return. |
@@ -186,7 +186,7 @@ All 9 bundled mono stems (`Strike`, `Fuse`, `Flame`, `FlameLeft`, `FlameRight`, 
 - [ ] `MSG-02` **Compact vs Expanded Capture, Editing & Opposite-Edge Song Placement**: Toggle compact circular shutter ↔ expanded 34dp card; test 250ms tap photo & hold 10s video with vertical slide zoom; add drawing + 36sp caption + zero-auth `FlashMusicPanel` song. **Pass**: Song overlay renders **top-center** on photos and **bottom-center** on videos; edited export matches live crop; video preserves mic audio.
 - [ ] `MSG-03` **FileProvider Handoff & Strict Metadata Stripping**: Confirm capture returns to Google Messages draft as a single attachment via `FlashMessagesFileProvider` (`${applicationId}.messages.fileprovider`, `FLAG_GRANT_READ_URI_PERMISSION`). Inspect sent photo/video metadata on recipient device. **Pass**: Contains **zero** GPS coordinates, **zero** weather grid cell, and **zero** motion activity tag; draft lives under `cacheDir/FlashpaperDrafts/<UUID>/`.
 - [ ] `MSG-04` **Incoming App Links & Cross-Platform Apple Link → Flash-Back Flow**: Send and tap all 3 link formats inside Google Messages:
-  1. `https://flashpaper.app/flash/v1/<uuid>` (Verified Android App Link)
+  1. `https://flashpaper.joeblau.com/flash/v1/<uuid>` (Verified Android App Link)
   2. `flashpaper://flash?v=1&id=<uuid>` (Custom scheme fallback)
   3. `https://flashpaper.joeblau.com/#flash/1/<UUID>` (Cross-platform iOS Flashpaper link)
   **Pass**: Each opens `FlashViewerScreen` directly in forced-dark aspect-fit mode with expiry hint pill; videos start **paused**, respect the 10s cap, seek to `0` on end, and pause immediately on app background; tapping **Flash back** opens the capture composer for an immediate reply.

@@ -2797,6 +2797,142 @@ struct Pack3DeliveryAndMediaTests {
         #expect(deleted.withLock { $0 }.contains(secondFileID))
     }
 
+    @Test("The owner's group picture reaches a joined phone, updates when it changes and is resent on request")
+    func groupPictureReachesJoinedPhone() async throws {
+        let ownerKey = Curve25519.KeyAgreement.PrivateKey()
+        let memberKey = Curve25519.KeyAgreement.PrivateKey()
+        let owner = try makeHarness(identity: ownerKey), member = try makeHarness(identity: memberKey)
+        defer { owner.cleanup(); member.cleanup() }
+        let ownerPeer = ownerKey.publicKey.rawRepresentation, memberPeer = memberKey.publicKey.rawRepresentation
+        pair(owner.defaults, local: ownerKey, peer: memberPeer)
+        pair(member.defaults, local: memberKey, peer: ownerPeer)
+        let nowMS: Int64 = 1_800_000_000_000
+        let group = UUID()
+        let ownedRow = PhoneMembership(group: group, title: "Trip", peer: memberPeer, owned: true, generation: nowMS, state: .member)
+        let joinedRow = PhoneMembership(group: group, title: "Trip", peer: ownerPeer, owned: false, generation: nowMS, state: .member)
+        _ = owner.push.put(ownedRow, key: ownerKey)
+        _ = member.push.put(joinedRow, key: memberKey)
+
+        let blobs = Mutex<[String: Data]>([:])
+        let transport = PeerDeliveryTransport(
+            upload: { data in let id = "cks_\(UUID().uuidString)_picture"; blobs.withLock { $0[id] = data }; return id },
+            download: { id, _ in
+                guard let data = blobs.withLock({ $0[id] }) else { throw PeerStorage.Failure.notFound }
+                return data
+            },
+            delete: { id, _ in _ = blobs.withLock { $0.removeValue(forKey: id) } },
+            sweepExpired: { _, _, _ in 0 },
+            purgeAll: { _ in }
+        )
+        let avatar = LockedBox(try #require(makeSolidImage(size: CGSize(width: 800, height: 600), color: .red).pngData()))
+        func media(_ h: IsolatedHarness, picture: PhoneMedia.RosterSnapshotProvider?) -> PhoneMedia {
+            PhoneMedia(push: h.push, transport: transport, notifications: h.notifications, account: h.account,
+                       nowMS: { nowMS }, inboxDirectory: h.inbox, loadInbox: {}, cloudBridge: { _, _, _, _ in },
+                       rosterSnapshot: { _ in nil }, pictureSnapshot: picture, profilePayload: { nil })
+        }
+        let sender = media(owner, picture: { _ in PhoneGroupPicture.encode(avatar.withLock { $0 }) })
+        let receiver = media(member, picture: nil)
+        func snapshots() throws -> [PeerDriveSnapshot] {
+            try decodeSentPackets(owner.sentPayloads.withLock { $0 }, local: ownerKey, peer: memberKey)
+                .compactMap { try? PeerDriveSnapshot.decode($0, now: nowMS) }
+        }
+
+        sender.refresh()
+        await sender.waitForSyncForTesting()
+        let first = try #require(try snapshots().last)
+        #expect(first.kind == PeerDriveSnapshot.pictureKind && !first.toOwner)
+        #expect(await receiver.handleIncomingSnapshot(first, peer: ownerPeer) == .newData)
+        let red = try #require(member.push.groupPicture(for: joinedRow))
+        #expect(red.size == CGSize(width: 512, height: 512))
+
+        // Nothing changed, so nothing is sent again.
+        sender.refresh()
+        await sender.waitForSyncForTesting()
+        #expect(try snapshots().count == 1)
+
+        avatar.withLock { $0 = makeSolidImage(size: CGSize(width: 512, height: 512), color: .blue).pngData()! }
+        sender.groupsDidChange()
+        while try snapshots().count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        await sender.waitForSyncForTesting()
+        let second = try #require(try snapshots().last)
+        _ = await receiver.handleIncomingSnapshot(second, peer: ownerPeer)
+        #expect(member.push.groupPicture(for: joinedRow)?.pngData() != red.pngData())
+
+        let request = PeerDriveAck(kind: .rosterRequest, group: group, generation: nowMS, toOwner: true, id: UUID(), sent: nowMS)
+        _ = await sender.handleAck(request, peer: memberPeer)
+        #expect(try snapshots().count == 3)
+
+        // A member grid takes over from the picture, and only an owner may describe the group.
+        let grid = try #require(PhoneRoster.encode([.init(name: "Joe", photo: nil)], showMembers: true))
+        member.push.storeRoster(grid, sent: nowMS, for: joinedRow, local: memberPeer)
+        #expect(member.push.groupPicture(for: joinedRow) == nil)
+        #expect(PhoneGroupPicture.encode(try GroupIcon(mark: .members).pngData()) == nil)
+        #expect(PhoneGroupPicture.encode(try GroupIcon(mark: .emoji("🔥")).pngData()) != nil)
+        #expect(await PhoneGroupPicture.decode(Data("not a picture".utf8)) == nil)
+        #expect(throws: (any Error).self) {
+            try PeerDriveSnapshot(kind: PeerDriveSnapshot.pictureKind, group: group, generation: nowMS, toOwner: true, id: UUID(),
+                                  sent: nowMS, size: 10, contentKey: Data(count: 32), fileID: "cks_x").encode()
+        }
+    }
+
+    @Test("Inviting several people makes one link each and keeps the links made before a failure")
+    func batchInviteLinks() async throws {
+        var made = 0
+        func link() throws -> URL { made += 1; return URL(string: "https://example.com/\(made)")! }
+        #expect(Set(try await PeerPush.collectLinks(count: 5) { try link() }).count == 5)
+        #expect(try await PeerPush.collectLinks(count: 500) { try link() }.count == PeerPush.maximumBatchLinks)
+        made = 0
+        let partial = try await PeerPush.collectLinks(count: 5) {
+            if made == 3 { throw PushError.rejected(429) }
+            return try link()
+        }
+        #expect(partial.count == 3)
+        await #expect(throws: PushError.self) { _ = try await PeerPush.collectLinks(count: 2) { throw PushError.unavailable } }
+    }
+
+    @Test("A failed push to the only recipient keeps the uploaded video and delivers it later")
+    func singleRecipientPushFailureIsRetried() async throws {
+        let local = Curve25519.KeyAgreement.PrivateKey()
+        let peerKey = Curve25519.KeyAgreement.PrivateKey()
+        let peer = peerKey.publicKey.rawRepresentation
+        let failRoutes = LockedBox<Set<String>>([try PeerChannel(local: local, peer: peer).destination])
+        let h = try makeHarness(identity: local, failForRoutes: failRoutes)
+        defer { h.cleanup() }
+        pair(h.defaults, local: local, peer: peer)
+        let nowMS: Int64 = 1_800_000_000_000
+        let row = PhoneMembership(group: UUID(), title: "Duo", peer: peer, owned: true, generation: nowMS, state: .member)
+        _ = h.push.put(row, key: local)
+        let deleted = Mutex<[String]>([])
+        let media = PhoneMedia(
+            push: h.push,
+            transport: PeerDeliveryTransport(
+                upload: { _ in "cks_\(UUID().uuidString)_single" },
+                download: { _, _ in throw PeerStorage.Failure.unavailable },
+                delete: { id, _ in deleted.withLock { $0.append(id) } },
+                sweepExpired: { _, _, _ in 0 },
+                purgeAll: { _ in }
+            ),
+            notifications: h.notifications,
+            account: h.account,
+            nowMS: { nowMS },
+            inboxDirectory: h.inbox,
+            loadInbox: {},
+            cloudBridge: { _, _, _, _ in }
+        )
+        let id = UUID()
+        try await media.enqueue(PhonePayload(bytes: Data([1, 2, 3]), type: 3, targets: [row], sender: "Owner"), id: id)
+        #expect(media.outboundPointerCountForTesting == 1)
+        #expect(deleted.withLock { $0 }.isEmpty)
+
+        failRoutes.withLock { $0.removeAll() }
+        media.refresh()
+        await media.waitForSyncForTesting()
+        #expect(media.outboundPointerCountForTesting == 0)
+        let sent = try decodeSentPackets(h.sentPayloads.withLock { $0 }, local: local, peer: peerKey)
+            .compactMap { try? PeerDriveMedia.decode($0, now: nowMS) }
+        #expect(sent.map(\.id) == [id])
+    }
+
     @Test("F076, F168: Photo-only profile decodes cleanly and corrupt FPD3 snapshots are discarded without sending FPD2 ACK")
     func photoOnlyProfileAndCorruptFPD3NoAck() async throws {
         let owner = Curve25519.KeyAgreement.PrivateKey()

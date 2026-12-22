@@ -2292,7 +2292,7 @@ private fun JoinQrFallbackSheet(
                     linkInput = it
                     errorMessage = null
                 },
-                placeholder = { Text("https://flashpaper.app/invite/...") },
+                placeholder = { Text("https://flashpaper.joeblau.com/invite/...") },
                 singleLine = true,
                 isError = errorMessage != null,
                 supportingText = errorMessage?.let { msg ->

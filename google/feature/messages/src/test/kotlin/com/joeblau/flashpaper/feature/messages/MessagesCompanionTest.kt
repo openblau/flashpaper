@@ -33,7 +33,7 @@ class MessagesCompanionTest {
         val id = UUID.fromString("123e4567-e89b-12d3-a456-426614174000")
         val encoded = FlashMessageLink.encodeAppLink(id)
 
-        assertEquals("https://flashpaper.app/flash/v1/123e4567-e89b-12d3-a456-426614174000", encoded)
+        assertEquals("https://flashpaper.joeblau.com/flash/v1/123e4567-e89b-12d3-a456-426614174000", encoded)
 
         val parsed = FlashMessageLink.parse(encoded)
         assertNotNull(parsed)
@@ -67,6 +67,14 @@ class MessagesCompanionTest {
     }
 
     @Test
+    fun flashLinksSentByBuild33OnTheOldHostStillOpen() {
+        val id = UUID.randomUUID()
+        val parsed = FlashMessageLink.parse("https://flashpaper.app/flash/v1/$id")
+        assertEquals(id, parsed?.id)
+        assertEquals("https://flashpaper.joeblau.com/flash/v1/$id", parsed?.canonicalAppLink)
+    }
+
+    @Test
     fun flashMessageLinkEncodesAndParsesAppleCrossPlatformFragmentUrl() {
         val id = UUID.randomUUID()
         val appleUrl = FlashMessageLink.encodeAppleCanonicalLink(id)
@@ -92,15 +100,15 @@ class MessagesCompanionTest {
             "https://example.com/#flash/1/$validId",
             "http://flashpaper.app/flash/v1/$validId", // Non-HTTPS rejected
             "file:///private/video.mov",
-            "https://flashpaper.app/flash/v2/$validId", // Unsupported version
-            "https://flashpaper.app/flash/v0/$validId",
-            "https://flashpaper.app/flash/v1/bad",
-            "https://flashpaper.app/flash/v1/1-2-3-4-5", // Non-36-char UUID rejected
-            "https://flashpaper.app/flash/v1/$validId/extra",
-            "https://flashpaper.app/flash/v1/$validId?caption=secret",
-            "https://flashpaper.app/flash/v1/$validId#fragment",
+            "https://flashpaper.joeblau.com/flash/v2/$validId", // Unsupported version
+            "https://flashpaper.joeblau.com/flash/v0/$validId",
+            "https://flashpaper.joeblau.com/flash/v1/bad",
+            "https://flashpaper.joeblau.com/flash/v1/1-2-3-4-5", // Non-36-char UUID rejected
+            "https://flashpaper.joeblau.com/flash/v1/$validId/extra",
+            "https://flashpaper.joeblau.com/flash/v1/$validId?caption=secret",
+            "https://flashpaper.joeblau.com/flash/v1/$validId#fragment",
             "https://user@flashpaper.app/flash/v1/$validId",
-            "https://flashpaper.app:8443/flash/v1/$validId",
+            "https://flashpaper.joeblau.com:8443/flash/v1/$validId",
             "https://flashpaper.joeblau.com/#flash/1/bad",
             "https://flashpaper.joeblau.com/extra/#flash/1/$validId",
             "https://flashpaper.joeblau.com/#flash/2/$validId",
@@ -109,7 +117,7 @@ class MessagesCompanionTest {
             "flashpaper://flash?v=1&id=$validId&uid=leaked_account",
             "flashpaper://other?v=1&id=$validId",
             "flashpaper://flash/path?v=1&id=$validId",
-            " https://flashpaper.app/flash/v1/$validId ",
+            " https://flashpaper.joeblau.com/flash/v1/$validId ",
         )
 
         for (candidate in invalidUrls) {
@@ -134,7 +142,7 @@ class MessagesCompanionTest {
             assertEquals("Photo flash · Tap to open", photoPayload.caption)
             assertEquals("Flashpaper photo. Tap to open or reply.", photoPayload.accessibilityLabel)
             assertEquals("image/jpeg", photoPayload.mimeType)
-            assertEquals("https://flashpaper.app/flash/v1/$id", photoPayload.linkUrl)
+            assertEquals("https://flashpaper.joeblau.com/flash/v1/$id", photoPayload.linkUrl)
             assertFalse(photoPayload.linkUrl.contains(draft.photoFile.name))
 
             val secondPayload = FlashMessageLink.makePayload(FlashMedia.Photo(draft.photoFile, draft))

@@ -342,7 +342,7 @@ class Pack6GroupsInvariantsTest {
         }
 
         override suspend fun ensureShareUrl(groupId: String): Result<String> =
-            Result.success("https://flashpaper.app/invite/$groupId")
+            Result.success("https://flashpaper.joeblau.com/invite/$groupId")
 
         override suspend fun acceptInvitation(inviteUrl: String): Result<FlashGroup> =
             Result.failure(UnsupportedOperationException())

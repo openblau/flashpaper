@@ -47,6 +47,8 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import com.joeblau.flashpaper.core.model.GroupIconMark
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -1042,6 +1044,115 @@ class Pack4PhoneMediaAndDriveInvariantsTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    /** The owner's group picture reaches a joined phone, updates when it changes and is resent on request. */
+    @Test
+    fun groupPictureReachesJoinedPhoneAndUpdates() = runBlocking {
+        val ownerKey = PublicKeyCryptography.generateAgreementKeyPair()
+        val memberKey = PublicKeyCryptography.generateAgreementKeyPair()
+        val ownerId = ownerKey.publicKey.web64()
+        val memberId = memberKey.publicKey.web64()
+        val groupId = UUID.randomUUID().toString()
+        val nowMs = 1_800_000_000_000L
+        val icon = File(tempFolder.root, "$groupId.png").apply { writeBytes(solidPng(android.graphics.Color.RED)) }
+        var owned = FlashGroup(groupId, "Trip", "alice", isOwned = true, iconUrl = icon.toURI().toString())
+        val drive = FakePeerDriveTransport()
+        val posts = CopyOnWriteArrayList<Map<String, String>>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        fun phone(user: String, key: AgreementKeyPair) = PeerPush(
+            authState = MutableStateFlow(AuthState.SignedIn(FlashUser(user, user, "$user@example.com"), needsProfileSetup = false)),
+            context = app,
+            keyStore = InMemorySecretKeyStore().apply {
+                storeAgreementKeyPair(key)
+                storeKey("pairing.$user", key.publicKey)
+            },
+            notifications = NotificationHelper(app, isAppInForeground = { true }),
+            scope = scope,
+            ownedGroup = { owned.takeIf { user == "alice" } },
+            onInbox = {},
+            driveTransport = drive,
+            postForResponseOverride = { _, fields -> posts += fields; 204 to "" },
+            uid = { user },
+            clockMs = { nowMs },
+        )
+        fun store(key: AgreementKeyPair, row: PhoneMembership) = app.getSharedPreferences("peer_push_v1", Context.MODE_PRIVATE)
+            .edit().putString("groups.${key.publicKey.web64()}", phoneMembershipJson.encodeToString(listOf(row))).commit()
+        try {
+            pair(ownerKey, memberKey.publicKey)
+            pair(memberKey, ownerKey.publicKey)
+            val ownedRow = PhoneMembership(groupId, "Trip", memberId, owned = true, generation = nowMs, state = State.MEMBER)
+            val joinedRow = PhoneMembership(groupId, "Trip", ownerId, owned = false, generation = nowMs, state = State.MEMBER)
+            store(ownerKey, ownedRow)
+            store(memberKey, joinedRow)
+            val alice = phone("alice", ownerKey)
+            val bob = phone("bob", memberKey)
+            val toBob = PeerChannel(ownerKey, memberKey.publicKey).destination
+            val bobChannel = PeerChannel(memberKey, ownerKey.publicKey)
+            fun pictures() = posts.filter { it["route"] == toBob && it["box"] != null }.filter { post ->
+                runCatching { PeerDriveSnapshot.decode(bobChannel.decrypt(post.getValue("box")), nowMs) }
+                    .getOrNull()?.kind == PeerDriveSnapshot.PICTURE_KIND
+            }
+            suspend fun awaitPictures(count: Int) = withTimeout(10_000L) { while (pictures().size < count) delay(20) }
+            suspend fun deliver(post: Map<String, String>) {
+                val received = bob.receive(mapOf("route" to post.getValue("route"), "box" to post.getValue("box")))
+                assertTrue(received.handled)
+                received.followUps.forEach { it() }
+            }
+
+            alice.media.refresh()
+            awaitPictures(1)
+            deliver(pictures().last())
+            val red = requireNotNull(bob.phonePicture(joinedRow))
+            val redBytes = red.readBytes()
+            android.graphics.BitmapFactory.decodeByteArray(redBytes, 0, redBytes.size).let {
+                assertEquals(512, it.width)
+                assertEquals(512, it.height)
+                assertTrue(android.graphics.Color.red(it.getPixel(256, 256)) > 240)
+            }
+
+            // Nothing changed, so nothing is sent again.
+            alice.media.refreshAfterCurrent()
+            delay(500)
+            assertEquals(1, pictures().size)
+
+            icon.writeBytes(solidPng(android.graphics.Color.BLUE))
+            alice.ownedGroupsChanged()
+            awaitPictures(2)
+            deliver(pictures().last())
+            assertFalse(redBytes.contentEquals(requireNotNull(bob.phonePicture(joinedRow)).readBytes()))
+
+            alice.media.handleAck(
+                "alice",
+                memberId,
+                PeerDriveAck(PeerDriveAck.Kind.ROSTER_REQUEST, groupId, nowMs, toOwner = true, id = UUID.randomUUID(), sent = nowMs),
+            )
+            assertEquals(3, pictures().size)
+
+            // A member grid is drawn from the roster, and only the owner may describe the group.
+            owned = owned.copy(iconSpec = owned.iconSpec.copy(mark = GroupIconMark.Members))
+            assertNull(alice.pictureSnapshot("alice", ownedRow))
+            assertNull(alice.pictureSnapshot("alice", joinedRow))
+            assertFalse(bob.storePicture("bob", joinedRow, "not a picture".encodeToByteArray()))
+            assertTrue(
+                runCatching {
+                    PeerDriveSnapshot(
+                        kind = PeerDriveSnapshot.PICTURE_KIND, group = groupId, generation = nowMs, toOwner = true,
+                        id = UUID.randomUUID(), sent = nowMs, size = 10, contentKey = ByteArray(32), fileId = "file-id-123",
+                    ).encode()
+                }.isFailure,
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun solidPng(color: Int): ByteArray {
+        val bitmap = android.graphics.Bitmap.createBitmap(800, 600, android.graphics.Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(color)
+        return java.io.ByteArrayOutputStream().also {
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+        }.toByteArray()
     }
 
     // -------------------------------------------------------------------------

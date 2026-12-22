@@ -298,7 +298,16 @@ final class GroupAvatarView: UIImageView {
             let push = PeerPush.shared
             guard let row = push.memberships().first(where: {
                 !$0.owned && $0.state == .member && $0.cameraID == record.recordID.recordName
-            }), let roster = push.roster(for: row), roster.showMembers else { return }
+            }) else { return }
+            guard let roster = push.roster(for: row), roster.showMembers else {
+                if let picture = push.groupPicture(for: row) {
+                    contentMode = .scaleAspectFill
+                    display(picture)
+                } else {
+                    push.requestMissingGroupPicture(row)
+                }
+                return
+            }
             avatarTask = Task { [weak self, isThumbnail] in
                 let people = roster.people.prefix(GroupMemberGrid.capacity).map(\.portrait)
                 let images = await GroupMemberImage.Images.render(people)

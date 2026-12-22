@@ -350,14 +350,14 @@ class CloudSyncAndFlushTest {
     fun inviteLinkParserValidatesAndCanonicalizesAppLinks() {
         assertEquals(
             "AbCd1234_-xyz",
-            InviteLinkParser.parseInviteToken("https://flashpaper.app/invite/AbCd1234_-xyz?utm=1#frag"),
+            InviteLinkParser.parseInviteToken("https://flashpaper.joeblau.com/invite/AbCd1234_-xyz?utm=1#frag"),
         )
         assertEquals(
-            "https://flashpaper.app/invite/AbCd1234_-xyz",
+            "https://flashpaper.joeblau.com/invite/AbCd1234_-xyz",
             InviteLinkParser.canonicalizeInviteUrl("  https://FLASHPAPER.APP/invite/AbCd1234_-xyz/  "),
         )
         assertEquals(
-            "https://flashpaper.app/invite/AbCd1234_-xyz",
+            "https://flashpaper.joeblau.com/invite/AbCd1234_-xyz",
             InviteLinkParser.canonicalizeInviteUrl("https://flashpaper.joeblau.com/invite/AbCd1234_-xyz"),
         )
         assertNull(InviteLinkParser.parseInviteToken("https://flashpaper-app.web.app/invite/AbCd1234_-xyz"))
@@ -365,18 +365,18 @@ class CloudSyncAndFlushTest {
         // Reject untrusted hosts, http scheme, short tokens, nested paths, userinfo
         assertNull(InviteLinkParser.parseInviteToken("http://flashpaper.app/invite/AbCd123456"))
         assertNull(InviteLinkParser.parseInviteToken("https://evil-flashpaper.app/invite/AbCd123456"))
-        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper.app/invite/short"))
-        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper.app/invite/abc12345/extra"))
+        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper.joeblau.com/invite/short"))
+        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper.joeblau.com/invite/abc12345/extra"))
         assertNull(InviteLinkParser.parseInviteToken("https://user@flashpaper.app/invite/AbCd123456"))
-        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper.app/other/AbCd123456"))
+        assertNull(InviteLinkParser.parseInviteToken("https://flashpaper.joeblau.com/other/AbCd123456"))
 
         // Single-message formatter parity
         val formatted = GroupInvitationFormatter.formatMessage(
             groupName = "Weekend Crew",
-            inviteUrl = "https://flashpaper.app/invite/AbCd123456",
+            inviteUrl = "https://flashpaper.joeblau.com/invite/AbCd123456",
             installLink = "https://play.google.com/store/apps/details?id=com.joeblau.flashpaper",
         )
-        assertTrue(formatted.startsWith("Join \u201CWeekend Crew\u201D on Flashpaper\nhttps://flashpaper.app/invite/AbCd123456"))
+        assertTrue(formatted.startsWith("Join \u201CWeekend Crew\u201D on Flashpaper\nhttps://flashpaper.joeblau.com/invite/AbCd123456"))
         assertTrue(formatted.contains("https://play.google.com/store/apps/details?id=com.joeblau.flashpaper"))
     }
 
@@ -443,11 +443,11 @@ class CloudSyncAndFlushTest {
             name = "Friends",
             ownerUid = "owner-1",
             isOwned = false,
-            shareUrl = "https://flashpaper.app/invite/TokenOne12345",
+            shareUrl = "https://flashpaper.joeblau.com/invite/TokenOne12345",
         )
         val alreadyGroup = dummyGroup.copy(
             id = "g-2",
-            shareUrl = "https://flashpaper.app/invite/TokenTwo12345",
+            shareUrl = "https://flashpaper.joeblau.com/invite/TokenTwo12345",
         )
 
         val inbox1 = GroupInvitationInbox(
@@ -466,12 +466,12 @@ class CloudSyncAndFlushTest {
         )
 
         // Enqueue while signed out (with duplicate + invalid URL ignored)
-        assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenOne12345"))
+        assertTrue(inbox1.enqueue("https://flashpaper.joeblau.com/invite/TokenOne12345"))
         assertFalse(inbox1.hasOpenedInvite.value)
-        assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenOne12345?dup=true", opened = true))
+        assertTrue(inbox1.enqueue("https://flashpaper.joeblau.com/invite/TokenOne12345?dup=true", opened = true))
         assertTrue(inbox1.hasOpenedInvite.value)
-        assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenTwo12345"))
-        assertTrue(inbox1.enqueue("https://flashpaper.app/invite/TokenBad12345"))
+        assertTrue(inbox1.enqueue("https://flashpaper.joeblau.com/invite/TokenTwo12345"))
+        assertTrue(inbox1.enqueue("https://flashpaper.joeblau.com/invite/TokenBad12345"))
         assertFalse(inbox1.enqueue("https://evil.example/invite/TokenEvil1234"))
         assertEquals(3, inbox1.pendingCount())
 

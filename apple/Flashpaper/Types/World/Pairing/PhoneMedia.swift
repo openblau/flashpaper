@@ -260,11 +260,16 @@ nonisolated struct PeerDriveAck: Equatable, Sendable {
 }
 
 /// Shared wire format with Android `PhoneMedia.kt` (`FPD3`).
-/// Encrypted Google Drive pointer for member profile photo (`kind = 6`) or owner group roster (`kind = 7`).
+/// Encrypted pointer for a member profile photo (`kind = 6`), the owner's group roster (`kind = 7`) or the owner's
+/// group picture (`kind = 8`). Versions before build 34 ignore kind 8.
 nonisolated struct PeerDriveSnapshot: Codable, Equatable, Sendable {
     static let magic = Data("FPD3".utf8)
     static let profileKind: UInt8 = 6
     static let rosterKind: UInt8 = 7
+    static let pictureKind: UInt8 = 8
+
+    /// Only a group's owner describes the group itself.
+    static func isOwnerKind(_ kind: UInt8) -> Bool { kind == rosterKind || kind == pictureKind }
 
     let kind: UInt8
     let group: UUID
@@ -293,7 +298,7 @@ nonisolated struct PeerDriveSnapshot: Codable, Equatable, Sendable {
 
     func encode() throws -> Data {
         let fileBytes = Data(fileID.utf8)
-        guard kind == Self.profileKind || (kind == Self.rosterKind && !toOwner),
+        guard kind == Self.profileKind || (Self.isOwnerKind(kind) && !toOwner),
               (1...PhoneMembership.maxGeneration).contains(generation),
               (1...PhoneRoster.maxPayloadBytes).contains(size),
               contentKey.count == 32,
@@ -321,7 +326,7 @@ nonisolated struct PeerDriveSnapshot: Codable, Equatable, Sendable {
         let group = data.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(fromByteOffset: 5, as: uuid_t.self)) }
         let generation = data.withUnsafeBytes { Int64(bigEndian: $0.loadUnaligned(fromByteOffset: 21, as: Int64.self)) }
         let flags = data[29]
-        guard flags <= 1, kind == profileKind || (kind == rosterKind && flags == 0) else { throw PushError.invalid }
+        guard flags <= 1, kind == profileKind || (isOwnerKind(kind) && flags == 0) else { throw PushError.invalid }
         let id = data.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(fromByteOffset: 30, as: uuid_t.self)) }
         let sent = data.withUnsafeBytes { Int64(bigEndian: $0.loadUnaligned(fromByteOffset: 46, as: Int64.self)) }
         guard (1...PhoneMembership.maxGeneration).contains(generation),
@@ -426,6 +431,9 @@ private nonisolated struct ActiveTransferKey: Hashable, Sendable {
         case media = 1
         case profile = 6
         case roster = 7
+        case picture = 8
+
+        init(snapshot: UInt8) { self = Kind(rawValue: snapshot) ?? .profile }
     }
 
     let route: String
@@ -604,6 +612,7 @@ final class PhoneMedia {
     private let loadInboxAction: @MainActor () async -> Void
     private let cloudBridge: CloudBridgeHandler
     private let rosterSnapshotProvider: RosterSnapshotProvider
+    private let pictureSnapshotProvider: RosterSnapshotProvider
     private let profilePayloadProvider: ProfilePayloadProvider
     private let log = Logger(subsystem: "com.joeblau.flashpaper", category: "PhoneMedia")
 
@@ -618,6 +627,7 @@ final class PhoneMedia {
     private var inFlightDeletions = Set<String>()
     private var lastProfileDigest = [SnapshotCacheKey: Data]()
     private var lastRosterDigest = [SnapshotCacheKey: Data]()
+    private var lastPictureDigest = [SnapshotCacheKey: Data]()
     private var lastRosterRequest = [PhoneMembership.ID: ContinuousClock.Instant]()
     private var lastDuplicateAck = [ActiveTransferKey: ContinuousClock.Instant]()
 
@@ -633,6 +643,7 @@ final class PhoneMedia {
         loadInbox: (@MainActor () async -> Void)? = nil,
         cloudBridge: CloudBridgeHandler? = nil,
         rosterSnapshot: RosterSnapshotProvider? = nil,
+        pictureSnapshot: RosterSnapshotProvider? = nil,
         profilePayload: ProfilePayloadProvider? = nil
     ) {
         self.pushOverride = push
@@ -651,6 +662,7 @@ final class PhoneMedia {
                 expectedAccount: expectedAccount
             )
         }
+        self.pictureSnapshotProvider = pictureSnapshot ?? { row in await PhoneGroupPicture.snapshot(for: row) }
         self.rosterSnapshotProvider = rosterSnapshot ?? { row in await PhoneRoster.snapshot(for: row) }
         self.profilePayloadProvider = profilePayload ?? {
             guard let alias = Current.cloudKitUserSubject.value else { return nil }
@@ -718,6 +730,7 @@ final class PhoneMedia {
         inFlightDeletions.removeAll()
         lastProfileDigest.removeAll()
         lastRosterDigest.removeAll()
+        lastPictureDigest.removeAll()
         lastRosterRequest.removeAll()
         lastDuplicateAck.removeAll()
     }
@@ -850,6 +863,7 @@ final class PhoneMedia {
         inFlightDeletions.removeAll()
         lastProfileDigest.removeAll()
         lastRosterDigest.removeAll()
+        lastPictureDigest.removeAll()
         lastRosterRequest.removeAll()
         lastDuplicateAck.removeAll()
     }
@@ -870,6 +884,14 @@ final class PhoneMedia {
             saveTrackedUploads(remaining, account: account)
             let outbound = loadOutboundPointers(account: account).filter { !removedFileIDs.contains($0.fileID) }
             saveOutboundPointers(outbound, account: account)
+        }
+    }
+
+    /// Owned groups loaded or were edited. Publish their new roster and picture, even if a sync is already running.
+    func groupsDidChange() {
+        Task { [weak self] in
+            await self?.syncTask?.value
+            self?.refresh()
         }
     }
 
@@ -931,13 +953,12 @@ final class PhoneMedia {
 
     /// Sends a rate-limited `FPD2` ACK for an already-processed duplicate `FPD3` snapshot (F080).
     func sendDuplicateSnapshotAck(for pointer: PeerDriveSnapshot, peer: Data, route: String) async {
-        let kind: ActiveTransferKey.Kind = pointer.kind == PeerDriveSnapshot.rosterKind ? .roster : .profile
-        let key = ActiveTransferKey(route: route, kind: kind, id: pointer.id)
+        let key = ActiveTransferKey(route: route, kind: .init(snapshot: pointer.kind), id: pointer.id)
         let now = monotonicNow()
         if let prev = lastDuplicateAck[key], now - prev < .seconds(5) { return }
         lastDuplicateAck[key] = now
         await sendAck(
-            kind: pointer.kind == PeerDriveSnapshot.rosterKind ? .roster : .profile,
+            kind: PeerDriveSnapshot.isOwnerKind(pointer.kind) ? .roster : .profile,
             group: pointer.group,
             generation: pointer.generation,
             toOwner: !pointer.toOwner,
@@ -986,7 +1007,7 @@ final class PhoneMedia {
                 type: payload.type,
                 id: transferID
             )
-            let fileID = try await transport.upload(sealed.ciphertext)
+            let fileID = try await CloudRetry.run { try await self.transport.upload(sealed.ciphertext) }
 
             // Re-verify active account and active memberships after upload suspension (F016, F081).
             guard resolvedAccount() == account else {
@@ -1067,7 +1088,9 @@ final class PhoneMedia {
                     senderName: payload.sender ?? ""
                 )
                 do {
-                    try await push.sendMediaPointer(to: row.peer, pointer: pointer)
+                    try await CloudRetry.run(attempts: 3) {
+                        try await self.push.sendMediaPointer(to: row.peer, pointer: pointer)
+                    }
                     sentCount += 1
                 } catch is CancellationError {
                     if sentCount > 0 {
@@ -1119,7 +1142,8 @@ final class PhoneMedia {
                 removePendingPeers(permanentlyPrunedPeers, fromFileID: fileID, account: account)
             }
 
-            if sentCount == 0 {
+            // The media is safely uploaded. A push that keeps failing is retried later, even for a single recipient.
+            if sentCount == 0, retryablePointers.isEmpty {
                 removeOutboundPointers(forFileID: fileID, account: account)
                 await deleteDelivery(fileID, account: account)
                 throw PeerDriveError.deliveryFailed
@@ -1127,6 +1151,10 @@ final class PhoneMedia {
 
             if !retryablePointers.isEmpty {
                 enqueueOutboundPointers(retryablePointers, account: account)
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(15))
+                    self?.refresh()
+                }
             }
         }
     }
@@ -1211,6 +1239,7 @@ final class PhoneMedia {
             }
             lastRosterRequest[row.id] = now
             await publishRoster(for: row, force: true)
+            await publishPicture(for: row, force: true)
             return .newData
         }
 
@@ -1494,8 +1523,7 @@ final class PhoneMedia {
         guard let account = resolvedAccount() else { return }
         let pointer = item.pointer
         let canonicalID = pointer.id.uuidString.lowercased()
-        let kind: ActiveTransferKey.Kind = pointer.kind == PeerDriveSnapshot.rosterKind ? .roster : .profile
-        let transferKey = ActiveTransferKey(route: item.scopeKey, kind: kind, id: pointer.id)
+        let transferKey = ActiveTransferKey(route: item.scopeKey, kind: .init(snapshot: pointer.kind), id: pointer.id)
         guard !activeDownloads.contains(transferKey) else { return }
 
         guard let row = push.memberships().first(where: { $0.peer == item.peer && pointer.matches($0, inbound: true) }),
@@ -1520,6 +1548,13 @@ final class PhoneMedia {
                     return
                 }
                 push.remember(roster, for: row, local: local)
+            } else if pointer.kind == PeerDriveSnapshot.pictureKind {
+                guard !row.owned, let picture = await PhoneGroupPicture.decode(plaintext) else {
+                    log.error("Rejected corrupt FPD3 group picture")
+                    removePendingSnapshot(scopeKey: item.scopeKey, kind: pointer.kind, id: pointer.id, account: account)
+                    return
+                }
+                push.remember(picture: picture, for: row, local: local)
             } else if pointer.kind == PeerDriveSnapshot.profileKind {
                 guard let profile = PhoneProfile(payload: plaintext, sent: pointer.sent) else {
                     // Reject corrupt profile payloads explicitly instead of silently ACKing them (F168).
@@ -1542,7 +1577,7 @@ final class PhoneMedia {
             }
             removePendingSnapshot(scopeKey: item.scopeKey, kind: pointer.kind, id: pointer.id, account: account)
             await sendAck(
-                kind: pointer.kind == PeerDriveSnapshot.rosterKind ? .roster : .profile,
+                kind: PeerDriveSnapshot.isOwnerKind(pointer.kind) ? .roster : .profile,
                 group: pointer.group,
                 generation: pointer.generation,
                 toOwner: !pointer.toOwner,
@@ -1592,7 +1627,23 @@ final class PhoneMedia {
             }
             if row.owned {
                 await publishRoster(for: row, force: false, generation: generation)
+                await publishPicture(for: row, force: false, generation: generation)
             }
+        }
+    }
+
+    /// Sends the owner's group picture when it is new to this member. The roster says when to draw a member grid instead.
+    private func publishPicture(for row: PhoneMembership, force: Bool, generation: UInt64? = nil) async {
+        guard row.owned, row.state == .member,
+              let local = push.localKey(for: row)?.publicKey.rawRepresentation,
+              let picture = await pictureSnapshotProvider(row) else { return }
+        guard generation == nil || syncGeneration == generation else { return }
+        let cacheKey = SnapshotCacheKey(row: row, local: local)
+        let digest = Data(SHA256.hash(data: picture))
+        guard force || lastPictureDigest[cacheKey] != digest else { return }
+        if await uploadAndSendSnapshot(plaintext: picture, kind: PeerDriveSnapshot.pictureKind, row: row, toOwner: false) {
+            guard generation == nil || syncGeneration == generation else { return }
+            lastPictureDigest[cacheKey] = digest
         }
     }
 

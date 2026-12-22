@@ -415,7 +415,7 @@ object NfcPairingReader {
 
 /**
  * QR code generator, decoder, and strict URL validator for Flashpaper group invite URLs
- * (`https://flashpaper.app/invite/{token}`).
+ * (`https://flashpaper.joeblau.com/invite/{token}`).
  */
 object PairingQrCodec {
     const val DEFAULT_QR_SIZE_PX: Int = 512
@@ -427,7 +427,7 @@ object PairingQrCodec {
 
     /**
      * Strictly validates that [rawUrl] is an HTTPS Flashpaper invite link
-     * (`https://flashpaper.app/invite/{token}`) with no phishing host, userinfo,
+     * (`https://flashpaper.joeblau.com/invite/{token}`) with no phishing host, userinfo,
      * non-standard port, whitespace, or path traversal.
      */
     fun isValidInviteUrl(rawUrl: String): Boolean = extractInviteToken(rawUrl) != null
@@ -461,7 +461,7 @@ object PairingQrCodec {
     }
 
     /**
-     * Builds a canonical `https://flashpaper.app/invite/{token}` invite URL.
+     * Builds a canonical `https://flashpaper.joeblau.com/invite/{token}` invite URL.
      */
     fun buildInviteUrl(token: String): String {
         val clean = token.trim()

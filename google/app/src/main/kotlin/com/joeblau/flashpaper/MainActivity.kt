@@ -36,7 +36,7 @@ import kotlinx.coroutines.launch
 /**
  * Primary launcher [ComponentActivity] hosting Flashpaper's edge-to-edge Compose UI:
  * - Installs Android 12+ SplashScreen and hands off seamlessly to [FlashpaperLaunchBurnOverlay].
- * - Handles verified Android App Links (`https://flashpaper.app/invite/{token}`), Spotify PKCE OAuth
+ * - Handles verified Android App Links (`https://flashpaper.joeblau.com/invite/{token}`), Spotify PKCE OAuth
  *   callbacks (`com.joeblau.flashpaper.spotify://callback`), and tap-notification inbox deep links.
  * - Wraps the entire app in [FlashpaperTheme] -> [TouchVisualizerOverlay] -> [FlashpaperAppRoot]
  *   with [FlashpaperLaunchBurnOverlay] layered cleanly on top.
@@ -244,7 +244,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        // 2. Verified App Links or invite notification deep link (`https://flashpaper.app/invite/{token}`)
+        // 2. Verified App Links or invite notification deep link (`https://flashpaper.joeblau.com/invite/{token}`)
         val canonicalInvite = InviteLinkParser.canonicalizeInviteUrl(inviteCandidate)
         if (canonicalInvite != null) {
             intent.removeExtra(NotificationHelper.EXTRA_INVITE_URL)

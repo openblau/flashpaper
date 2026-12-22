@@ -126,7 +126,7 @@ class ProximityPairingViewModelTest {
             advanceUntilIdle()
             val first = fixture.deviceFactory.devices.single()
 
-            assertTrue(fixture.viewModel.acceptScannedInvite("https://flashpaper.app/invite/qr_synthetic"))
+            assertTrue(fixture.viewModel.acceptScannedInvite("https://flashpaper.joeblau.com/invite/qr_synthetic"))
             advanceUntilIdle()
             assertEquals(1, first.stopCount)
             assertEquals(1, fixture.cloud.acceptCount)
@@ -134,7 +134,7 @@ class ProximityPairingViewModelTest {
             first.emit(PhonePairingState.Paired(null))
             assertFalse(fixture.viewModel.phone.value is PhonePairingState.Paired)
 
-            assertTrue(fixture.viewModel.acceptScannedInvite("https://flashpaper.app/invite/qr_synthetic"))
+            assertTrue(fixture.viewModel.acceptScannedInvite("https://flashpaper.joeblau.com/invite/qr_synthetic"))
             advanceUntilIdle()
             assertEquals(1, fixture.cloud.acceptCount)
 
@@ -142,7 +142,7 @@ class ProximityPairingViewModelTest {
             advanceUntilIdle()
             val second = fixture.deviceFactory.devices.last()
             val nfc = NfcInvitePayload(
-                inviteUrl = "https://flashpaper.app/invite/nfc_synthetic",
+                inviteUrl = "https://flashpaper.joeblau.com/invite/nfc_synthetic",
                 groupName = "NFC Group",
                 hostName = "NFC Host",
             )
@@ -171,7 +171,7 @@ class ProximityPairingViewModelTest {
 
             // A legacy QR join is still exchanging when the phone link is read.
             fixture.cloud.acceptGate = CompletableDeferred()
-            assertTrue(fixture.viewModel.acceptScannedInvite("https://flashpaper.app/invite/qr_synthetic"))
+            assertTrue(fixture.viewModel.acceptScannedInvite("https://flashpaper.joeblau.com/invite/qr_synthetic"))
             advanceUntilIdle()
             assertEquals(PairingState.EXCHANGING, fixture.viewModel.pairingState.value.state)
 
@@ -521,7 +521,7 @@ class ProximityPairingViewModelTest {
         var acceptGate: CompletableDeferred<Unit>? = null
         private val group = FlashGroup("grp-external", "", "host", isOwned = false)
         override suspend fun generateInviteUrl(groupId: String): Result<String> =
-            Result.success("https://flashpaper.app/invite/$groupId")
+            Result.success("https://flashpaper.joeblau.com/invite/$groupId")
 
         override suspend fun acceptTapToPairInvite(inviteUrl: String): Result<FlashGroup> {
             acceptCount += 1
@@ -670,7 +670,7 @@ class ProximityPairingViewModelTest {
     }
 
     private companion object {
-        const val SYNTHETIC_PHONE_LINK = "https://flashpaper.app/p/synthetic-link"
+        const val SYNTHETIC_PHONE_LINK = "https://flashpaper.joeblau.com/p/synthetic-link"
     }
 
     private class FakeGroupRepository : GroupRepository {

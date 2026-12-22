@@ -238,7 +238,7 @@ class ProximityPairingTest {
 
     @Test
     fun pairingWireMessageJsonRoundTripsAllSubclasses() {
-        val inviteUrl = "https://flashpaper.app/invite/crew-token-0123456789"
+        val inviteUrl = "https://flashpaper.joeblau.com/invite/crew-token-0123456789"
         val messages: List<PairingWireMessage> = listOf(
             PairingWireMessage.Hello(
                 displayName = "Joe",
@@ -336,7 +336,7 @@ class ProximityPairingTest {
         assertArrayEquals(FlashpaperNfcProtocol.AID_BYTES, selectApdu.copyOfRange(5, 16))
 
         val offer = NfcInvitePayload(
-            inviteUrl = "https://flashpaper.app/invite/nfcToken_ABC123456789",
+            inviteUrl = "https://flashpaper.joeblau.com/invite/nfcToken_ABC123456789",
             groupName = "Surf Squad",
             hostName = "Joe",
         )
@@ -410,12 +410,12 @@ class ProximityPairingTest {
     @Test
     fun nfcReadSessionKeepsSelectedPayloadStableAcrossChunks() {
         val first = NfcInvitePayload(
-            inviteUrl = "https://flashpaper.app/invite/first_synthetic_offer",
+            inviteUrl = "https://flashpaper.joeblau.com/invite/first_synthetic_offer",
             groupName = "First Group",
             hostName = "First Host",
         )
         val second = NfcInvitePayload(
-            inviteUrl = "https://flashpaper.app/invite/second_synthetic_offer",
+            inviteUrl = "https://flashpaper.joeblau.com/invite/second_synthetic_offer",
             groupName = "Second Group",
             hostName = "Second Host",
         )
@@ -447,36 +447,36 @@ class ProximityPairingTest {
     @Test
     fun qrCodecValidatesInviteUrlsStrictly() {
         val validUrls = listOf(
-            "https://flashpaper.app/invite/abc123XYZ",
-            "https://flashpaper.app/invite/tok_0123-45_67",
+            "https://flashpaper.joeblau.com/invite/abc123XYZ",
+            "https://flashpaper.joeblau.com/invite/tok_0123-45_67",
             "https://FLASHPAPER.APP/invite/CaseToken99",
             "https://flashpaper.joeblau.com/invite/legacyHost99",
-            "https://flashpaper.app/invite/trailingSlashToken/",
+            "https://flashpaper.joeblau.com/invite/trailingSlashToken/",
         )
         for (url in validUrls) {
             assertTrue("Expected valid invite URL: $url", PairingQrCodec.isValidInviteUrl(url))
             assertNotNull(PairingQrCodec.extractInviteToken(url))
         }
-        assertEquals("abc123XYZ", PairingQrCodec.extractInviteToken("https://flashpaper.app/invite/abc123XYZ"))
-        assertEquals("https://flashpaper.app/invite/myToken_1", PairingQrCodec.buildInviteUrl("myToken_1"))
+        assertEquals("abc123XYZ", PairingQrCodec.extractInviteToken("https://flashpaper.joeblau.com/invite/abc123XYZ"))
+        assertEquals("https://flashpaper.joeblau.com/invite/myToken_1", PairingQrCodec.buildInviteUrl("myToken_1"))
 
         val invalidUrls = listOf(
             "",
             "http://flashpaper.app/invite/abc123",
             "https://evil.com/invite/abc123",
-            "https://flashpaper.app.evil.com/invite/abc123",
-            "https://flashpaper.app@evil.com/invite/abc123",
-            "https://flashpaper.app:8443/invite/abc123",
-            "https://flashpaper.app:443/invite/port443token",
-            "https://flashpaper.app/invite/tok_01.23-45~67",
-            "https://flashpaper.app/invite/short",
-            "https://flashpaper.app/flash/abc123",
-            "https://flashpaper.app/invite/",
-            "https://flashpaper.app/invite/..",
-            "https://flashpaper.app/invite/a..b",
-            "https://flashpaper.app/invite/a/b",
-            "https://flashpaper.app/invite/abc%2F..%2Fadmin",
-            "https://flashpaper.app/invite/abc 123",
+            "https://flashpaper.joeblau.com.evil.com/invite/abc123",
+            "https://flashpaper.joeblau.com@evil.com/invite/abc123",
+            "https://flashpaper.joeblau.com:8443/invite/abc123",
+            "https://flashpaper.joeblau.com:443/invite/port443token",
+            "https://flashpaper.joeblau.com/invite/tok_01.23-45~67",
+            "https://flashpaper.joeblau.com/invite/short",
+            "https://flashpaper.joeblau.com/flash/abc123",
+            "https://flashpaper.joeblau.com/invite/",
+            "https://flashpaper.joeblau.com/invite/..",
+            "https://flashpaper.joeblau.com/invite/a..b",
+            "https://flashpaper.joeblau.com/invite/a/b",
+            "https://flashpaper.joeblau.com/invite/abc%2F..%2Fadmin",
+            "https://flashpaper.joeblau.com/invite/abc 123",
             "javascript:alert(1)",
         )
         for (url in invalidUrls) {
@@ -585,7 +585,7 @@ class ProximityPairingTest {
             ownerUid = "uid-joe",
             isOwned = true,
         )
-        val inviteUrl = "https://flashpaper.app/invite/uwb_token_777"
+        val inviteUrl = "https://flashpaper.joeblau.com/invite/uwb_token_777"
         val cloudRepo = FakePairingCloudRepository(
             generatedUrl = inviteUrl,
             acceptedGroup = targetGroup,
@@ -700,7 +700,7 @@ class ProximityPairingTest {
         val noUwb = FakeUwbRangingEngine(hardwareSupported = false)
         val targetGroup = FlashGroup(id = "grp-1", name = "Family", ownerUid = "u1", isOwned = true)
         val cloudRepo = FakePairingCloudRepository(
-            generatedUrl = "https://flashpaper.app/invite/manual_fallback_001",
+            generatedUrl = "https://flashpaper.joeblau.com/invite/manual_fallback_001",
             acceptedGroup = targetGroup,
         )
 
@@ -754,7 +754,7 @@ class ProximityPairingTest {
         val joinerUwb = FakeUwbRangingEngine(hardwareSupported = true, localAddr = byteArrayOf(0x0C, 0x0D))
         val targetGroup = FlashGroup(id = "grp-2", name = "Designers", ownerUid = "u1", isOwned = true)
         val cloudRepo = FakePairingCloudRepository(
-            generatedUrl = "https://flashpaper.app/invite/joiner_tap_confirm_42",
+            generatedUrl = "https://flashpaper.joeblau.com/invite/joiner_tap_confirm_42",
             acceptedGroup = targetGroup,
         )
 
@@ -810,7 +810,7 @@ class ProximityPairingTest {
         val fabric = InMemoryTransportFabric()
         val gate = CompletableDeferred<Unit>()
         val targetGroup = FlashGroup(id = "grp-once", name = "One Join", ownerUid = "u1", isOwned = true)
-        val inviteUrl = "https://flashpaper.app/invite/one_join_only"
+        val inviteUrl = "https://flashpaper.joeblau.com/invite/one_join_only"
         val cloudRepo = FakePairingCloudRepository(inviteUrl, targetGroup, acceptGate = gate)
         val noUwb = FakeUwbRangingEngine(hardwareSupported = false)
         val host = ProximityPairingCoordinator(cloudRepo, { fabric.createHostTransport(it) }, noUwb, dispatcher = dispatcher)
@@ -848,7 +848,7 @@ class ProximityPairingTest {
         val fabric = InMemoryTransportFabric()
         val targetGroup = FlashGroup(id = "grp-retry", name = "Retry Group", ownerUid = "u1", isOwned = true)
         val cloudRepo = FakePairingCloudRepository(
-            "https://flashpaper.app/invite/retry_after_failure",
+            "https://flashpaper.joeblau.com/invite/retry_after_failure",
             targetGroup,
             failuresBeforeSuccess = 1,
         )
@@ -887,7 +887,7 @@ class ProximityPairingTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val fabric = InMemoryTransportFabric()
         val targetGroup = FlashGroup(id = "grp-delivery", name = "Delivery Group", ownerUid = "u1", isOwned = true)
-        val cloudRepo = FakePairingCloudRepository("https://flashpaper.app/invite/delivery_retry", targetGroup)
+        val cloudRepo = FakePairingCloudRepository("https://flashpaper.joeblau.com/invite/delivery_retry", targetGroup)
         val noUwb = FakeUwbRangingEngine(hardwareSupported = false)
         val host = ProximityPairingCoordinator(cloudRepo, { fabric.createHostTransport(it) }, noUwb, dispatcher = dispatcher)
         val joiner = ProximityPairingCoordinator(cloudRepo, { fabric.createJoinerTransport(it) }, noUwb, dispatcher = dispatcher)
@@ -930,7 +930,7 @@ class ProximityPairingTest {
         val hostUwb = FakeUwbRangingEngine(true, byteArrayOf(0x0A, 0x0B))
         val joinerUwb = FakeUwbRangingEngine(true, byteArrayOf(0x0C, 0x0D))
         val targetGroup = FlashGroup(id = "grp-fresh", name = "Fresh Group", ownerUid = "u1", isOwned = true)
-        val cloudRepo = FakePairingCloudRepository("https://flashpaper.app/invite/fresh_distance", targetGroup)
+        val cloudRepo = FakePairingCloudRepository("https://flashpaper.joeblau.com/invite/fresh_distance", targetGroup)
         var clock = 10_000L
         val host = ProximityPairingCoordinator(
             cloudRepo,
@@ -999,7 +999,7 @@ class ProximityPairingTest {
         val existingGroup = FlashGroup(id = "grp-existing", name = "Hiking", ownerUid = "u1", isOwned = false)
         val groupRepo = FakeGroupRepository(initialGroups = listOf(existingGroup))
         val cloudRepo = FakePairingCloudRepository(
-            generatedUrl = "https://flashpaper.app/invite/hiking_999",
+            generatedUrl = "https://flashpaper.joeblau.com/invite/hiking_999",
             acceptedGroup = existingGroup,
         )
 
@@ -1022,7 +1022,7 @@ class ProximityPairingTest {
             // Valid NFC payload for a group the user already belongs to -> JOINED(alreadyMember = true)
             coordinator.acceptNfcPayload(
                 NfcInvitePayload(
-                    inviteUrl = "https://flashpaper.app/invite/hiking_999",
+                    inviteUrl = "https://flashpaper.joeblau.com/invite/hiking_999",
                     groupName = "Hiking",
                     hostName = "Joe",
                 ),

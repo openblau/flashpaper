@@ -242,6 +242,7 @@ extension CKContainer {
         }
         if AccountScope.current() == accountScope {
             Self.mergeSavedGroupIntoSnapshot(saved, account: Current.cloudKitUserSubject.value?.recordID)
+            PhoneMedia.shared.groupsDidChange()
         }
         return Current.cloudKitGroupsSubject.value?.first { $0.recordID == saved.recordID } ?? saved
     }
@@ -659,6 +660,8 @@ extension CKContainer {
             }
             Self.groupSnapshotAccount = account
             Current.cloudKitGroupsSubject.send(groups)
+            // Phones that joined without iCloud get the roster and picture from this snapshot.
+            PhoneMedia.shared.groupsDidChange()
         }.value
     }
 

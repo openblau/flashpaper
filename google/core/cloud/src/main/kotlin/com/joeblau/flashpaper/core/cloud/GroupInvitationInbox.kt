@@ -27,8 +27,8 @@ import java.net.URI
 import java.util.Locale
 
 /**
- * Verified Android App Links parser for Flashpaper group invitations (`https://flashpaper.app/invite/{token}`)
- * and Flash Links (`https://flashpaper.app/flash/{id}`).
+ * Verified Android App Links parser for Flashpaper group invitations (`https://flashpaper.joeblau.com/invite/{token}`)
+ * and Flash Links (`https://flashpaper.joeblau.com/flash/{id}`).
  *
  * Uses `java.net.URI` rather than `android.net.Uri` so validation works identically in Android runtime
  * and plain JVM unit tests.
@@ -52,7 +52,7 @@ object InviteLinkParser {
     /**
      * Strictly validates an incoming group invitation App Link:
      * - Scheme MUST be `https`
-     * - Host MUST be `flashpaper.app` (case-insensitive, no port override, no userinfo)
+     * - Host MUST be in [Constants.ACCEPTED_INVITE_HOSTS] (case-insensitive, no port override, no userinfo)
      * - Path MUST be `/invite/{token}` with a single valid `[A-Za-z0-9_-]{6,128}` token segment
      *
      * Returns the extracted token or `null` if invalid or untrusted.
@@ -73,7 +73,7 @@ object InviteLinkParser {
     }
 
     /**
-     * Canonicalizes a valid invite URL to `https://flashpaper.app/invite/{token}`, stripping
+     * Canonicalizes a valid invite URL to `https://flashpaper.joeblau.com/invite/{token}`, stripping
      * stray query parameters/fragments/trailing slashes. Returns `null` if invalid.
      */
     fun canonicalizeInviteUrl(rawUrl: String?): String? =
@@ -100,7 +100,7 @@ object InviteLinkParser {
  * a single text item never drop either link.
  */
 object GroupInvitationFormatter {
-    private val PLAY_STORE_HOSTS = setOf("play.google.com", "flashpaper.app", "flashpaper.joeblau.com")
+    private val PLAY_STORE_HOSTS = setOf("play.google.com", "flashpaper.joeblau.com")
 
     fun groupDisplayName(group: FlashGroup): String =
         group.name.trim().takeIf { it.isNotEmpty() } ?: "Group"

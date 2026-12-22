@@ -61,7 +61,7 @@ final class MyGroupsDiffableDataSource: UICollectionViewDiffableDataSource<MyGro
                     let status = row.state == .member ? "Joined" : row.state == .joining ? "Connecting…" : "Invitation"
                     let person = PeerPush.shared.profile(for: row)?.portrait
                     let name = PeerPush.shared.customLabel(row.peer) ?? person?.name ?? PeerPush.shared.contacts().names[row.peer] ?? "Paired phone"
-                    if let photo = person?.photo {
+                    if let photo = PeerPush.shared.groupPicture(for: row) ?? person?.photo {
                         content.image = photo
                         content.imageProperties.maximumSize = CGSize(width: 32, height: 32)
                         content.imageProperties.cornerRadius = 16

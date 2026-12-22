@@ -46,7 +46,7 @@ class Pack2MenuAutoFlushTest {
         val flushInvocations = mutableListOf<Boolean>()
 
         val controller = MenuController(
-            createInviteLink = { "https://flashpaper.app/invite/test" },
+            createInviteLink = { "https://flashpaper.joeblau.com/invite/test" },
             appPreferences = StubAppPreferencesRepository(),
             userRepository = StubUserRepository(),
             groupRepository = StubGroupRepository(),
@@ -91,7 +91,7 @@ class Pack2MenuAutoFlushTest {
         val persistGate = CompletableDeferred<Unit>()
 
         val controller = MenuController(
-            createInviteLink = { "https://flashpaper.app/invite/test" },
+            createInviteLink = { "https://flashpaper.joeblau.com/invite/test" },
             appPreferences = StubAppPreferencesRepository(),
             userRepository = StubUserRepository(),
             groupRepository = StubGroupRepository(),
@@ -126,7 +126,7 @@ class Pack2MenuAutoFlushTest {
         var caughtCancellation = false
 
         val controller = MenuController(
-            createInviteLink = { "https://flashpaper.app/invite/test" },
+            createInviteLink = { "https://flashpaper.joeblau.com/invite/test" },
             appPreferences = StubAppPreferencesRepository(),
             userRepository = StubUserRepository(),
             groupRepository = StubGroupRepository(),
@@ -195,7 +195,7 @@ class Pack2MenuAutoFlushTest {
         override suspend fun leaveGroup(groupId: String): Result<Unit> = Result.success(Unit)
         override suspend fun removeMember(groupId: String, memberUid: String): Result<Unit> = Result.success(Unit)
         override suspend fun saveGroupOrder(orderIds: List<String>) = Unit
-        override suspend fun ensureShareUrl(groupId: String): Result<String> = Result.success("https://flashpaper.app/invite/x")
+        override suspend fun ensureShareUrl(groupId: String): Result<String> = Result.success("https://flashpaper.joeblau.com/invite/x")
         override suspend fun acceptInvitation(inviteUrl: String): Result<FlashGroup> = Result.failure(UnsupportedOperationException())
         override suspend fun enqueuePendingInvite(inviteUrl: String) = Unit
         override suspend fun processPendingInvites(): Int = 0

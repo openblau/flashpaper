@@ -26,7 +26,7 @@ class GroupInviteAndMembershipWritesTest {
             GroupMember("owner", "Owner", isOwner = true, isAccepted = true),
             GroupMember("alice", "Alice", isAccepted = true),
         ),
-        shareUrl = "https://flashpaper.app/invite/$token",
+        shareUrl = "https://flashpaper.joeblau.com/invite/$token",
         hasActiveInvite = true,
     )
     private val groupPayload = mapOf<String, Any?>("name" to "Renamed", "ownerUid" to "owner")

@@ -72,7 +72,7 @@ import java.util.concurrent.ConcurrentHashMap
  * - Full owned & shared group CRUD with read-write membership ACL enforcement directly against Firestore.
  * - Per-account group ordering persisted in DataStore under `"camera.groupOrder.<uid>"`
  *   (partial fetches never erase saved tile positions).
- * - Verified Android App Link invite generation & acceptance (`https://flashpaper.app/invite/{token}`)
+ * - Verified Android App Link invite generation & acceptance (`https://flashpaper.joeblau.com/invite/{token}`)
  *   backed by Firestore `invites/{token}` and atomic batched membership writes.
  * - Encrypted persistent [GroupInvitationInbox] queue with automatic retry.
  * - Works cleanly both with live Firebase/GCP credentials AND in offline/demo/emulator/JVM mode.
@@ -133,8 +133,16 @@ class CloudGroupRepository(
             .map {
                 val roster = peerPush.phoneRoster(it)
                 val group = FlashGroup(it.cameraId, it.title, "phone." + it.peer, isOwned = false, phoneRoster = roster)
-                if (roster?.showMembers == true) group.copy(iconSpec = group.iconSpec.copy(mark = GroupIconMark.Members))
-                else group
+                val picture = if (roster?.showMembers == true) null else peerPush.phonePicture(it)
+                when {
+                    roster?.showMembers == true -> group.copy(iconSpec = group.iconSpec.copy(mark = GroupIconMark.Members))
+                    // The time is part of the image cache key, so a replaced picture is redrawn.
+                    picture != null -> group.copy(
+                        iconUrl = picture.toURI().toString(),
+                        updatedAtEpochMs = picture.lastModified(),
+                    )
+                    else -> group
+                }
             }
     }
 
@@ -1480,7 +1488,9 @@ class CloudGroupRepository(
             }
             if (authRepository.currentUidOrNull() != uid) throw CloudSyncError.AccountUnavailable()
             loadedAccountUid = uid
+            val changed = _groups.value != groups
             _groups.value = groups
+            if (changed) peerPush?.ownedGroupsChanged()
         }
     }
 

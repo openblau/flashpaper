@@ -121,7 +121,7 @@ class AppParityIntegrationTest {
     @Test
     fun buildConfigAndCoreConstantsMatchProductionContract() {
         assertEquals("com.joeblau.flashpaper", Constants.APP_PACKAGE)
-        assertEquals("flashpaper.app", Constants.INVITE_HOST)
+        assertEquals("flashpaper.joeblau.com", Constants.INVITE_HOST)
         assertEquals("com.joeblau.flashpaper.spotify://callback", Constants.SPOTIFY_CALLBACK_URI)
         assertNotNull(BuildConfig.SPOTIFY_CLIENT_ID)
         assertNotNull(BuildConfig.WEATHER_API_KEY)
@@ -143,7 +143,7 @@ class AppParityIntegrationTest {
         assertNotNull("Could not locate the Google project from ${File(".").absolutePath}", googleRoot)
         val root = requireNotNull(googleRoot)
         val generatedInvite = InviteLinkParser.buildInviteUrl("Default123")
-        assertTrue(generatedInvite.startsWith("https://flashpaper.app/invite/"))
+        assertTrue(generatedInvite.startsWith("https://flashpaper.joeblau.com/invite/"))
 
         val association = File(root, "cloud/hosting/public/.well-known/assetlinks.json").readText()
         assertTrue(association.contains("delegate_permission/common.handle_all_urls"))
@@ -153,11 +153,11 @@ class AppParityIntegrationTest {
         fun hasVerifiedFilter(manifest: String, host: String, pathPrefix: String): Boolean =
             SourceManifests.hasVerifiedFilter(File(root, manifest), host, pathPrefix)
         val appManifest = "app/src/main/AndroidManifest.xml"
-        assertTrue(hasVerifiedFilter(appManifest, "flashpaper.app", "/invite/"))
+        assertTrue(hasVerifiedFilter(appManifest, "flashpaper.joeblau.com", "/invite/"))
         val messagesManifest = "feature/messages/src/main/AndroidManifest.xml"
         // #104 C0502 narrows the verified Flash filter to the canonical v1 route
-        // (`https://flashpaper.app/flash/v1/<uuid>`); it must stay auto-verified (#89 C0230).
-        assertTrue(hasVerifiedFilter(messagesManifest, "flashpaper.app", "/flash/v1/"))
+        // (`https://flashpaper.joeblau.com/flash/v1/<uuid>`); it must stay auto-verified (#89 C0230).
+        assertTrue(hasVerifiedFilter(messagesManifest, "flashpaper.joeblau.com", "/flash/v1/"))
     }
 
     @Test

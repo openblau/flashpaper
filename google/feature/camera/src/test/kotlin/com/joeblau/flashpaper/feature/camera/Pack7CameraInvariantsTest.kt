@@ -611,7 +611,7 @@ class Pack7CameraInvariantsTest {
         override suspend fun removeMember(groupId: String, memberUid: String) = Result.success(Unit)
         override suspend fun leaveGroup(groupId: String) = Result.success(Unit)
         override suspend fun saveGroupOrder(orderIds: List<String>) { _orderIds.value = orderIds }
-        override suspend fun ensureShareUrl(groupId: String) = Result.success("https://flashpaper.app/invite/$groupId")
+        override suspend fun ensureShareUrl(groupId: String) = Result.success("https://flashpaper.joeblau.com/invite/$groupId")
         override suspend fun acceptInvitation(inviteUrl: String) = Result.failure<FlashGroup>(UnsupportedOperationException())
         override suspend fun enqueuePendingInvite(inviteUrl: String) = Unit
         override suspend fun processPendingInvites(): Int = 0

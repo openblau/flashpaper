@@ -407,7 +407,8 @@ internal data class PeerDriveAck(
 
 /**
  * Shared wire format with iOS `PhoneMedia.swift` (`FPD3`).
- * Encrypted Google Drive pointer for member profile photo (`kind = 6`) or owner group roster (`kind = 7`).
+ * Encrypted pointer for a member profile photo (`kind = 6`), the owner's group roster (`kind = 7`) or the owner's
+ * group picture (`kind = 8`). Versions before build 34 ignore kind 8.
  */
 internal data class PeerDriveSnapshot(
     val kind: Int,
@@ -431,7 +432,7 @@ internal data class PeerDriveSnapshot(
     fun encode(): ByteArray {
         val fileBytes = fileId.encodeToByteArray()
         require(
-            (kind == PROFILE_KIND || (kind == ROSTER_KIND && !toOwner)) &&
+            (kind == PROFILE_KIND || (isOwnerKind(kind) && !toOwner)) &&
                 generation in 1L..PhoneMembership.MAX_GENERATION &&
                 size in 1..PHONE_ROSTER_MAX_PAYLOAD_BYTES &&
                 contentKey.size == PublicKeyCryptography.KEY_SIZE_BYTES &&
@@ -494,6 +495,11 @@ internal data class PeerDriveSnapshot(
         const val MAGIC: Int = 0x46504433 // "FPD3"
         const val PROFILE_KIND: Int = 6
         const val ROSTER_KIND: Int = 7
+        const val PICTURE_KIND: Int = 8
+
+        /** Only a group's owner describes the group itself. */
+        fun isOwnerKind(kind: Int): Boolean = kind == ROSTER_KIND || kind == PICTURE_KIND
+
         private val AAD_PREFIX = "Flashpaper/drive-meta/v1\u0000".encodeToByteArray()
 
         fun isPacket(bytes: ByteArray): Boolean =
@@ -527,7 +533,7 @@ internal data class PeerDriveSnapshot(
             val group = UUID(buf.long, buf.long).toString()
             val generation = buf.long
             val flags = buf.get().toInt() and 0xFF
-            require(flags in 0..1 && (kind == PROFILE_KIND || (kind == ROSTER_KIND && flags == 0)))
+            require(flags in 0..1 && (kind == PROFILE_KIND || (isOwnerKind(kind) && flags == 0)))
             val id = UUID(buf.long, buf.long)
             val sent = buf.long
             require(generation in 1L..PhoneMembership.MAX_GENERATION && PeerPacketClock.isValidMilliseconds(sent, now))
@@ -850,6 +856,7 @@ internal class PhoneMedia(
     private val backgroundWaiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private val lastProfileDigest = ConcurrentHashMap<String, String>()
     private val lastRosterDigest = ConcurrentHashMap<String, String>()
+    private val lastPictureDigest = ConcurrentHashMap<String, String>()
     private val lastRosterRequestMs = ConcurrentHashMap<String, Long>()
     private val lastDuplicateAckMs = ConcurrentHashMap<String, Long>()
     @Volatile
@@ -898,6 +905,7 @@ internal class PhoneMedia(
         inFlightDeletions.clear()
         lastProfileDigest.clear()
         lastRosterDigest.clear()
+        lastPictureDigest.clear()
         lastRosterRequestMs.clear()
         lastDuplicateAckMs.clear()
         lastDrivePruneMonotonicMs = null
@@ -935,6 +943,15 @@ internal class PhoneMedia(
             ) { "Account peer transfer queues were not cleared." }
         }
         return trackedFileIds
+    }
+
+    /** Like [refresh], but a sync that already read the old data doesn't make this one a no-op. */
+    fun refreshAfterCurrent() {
+        val current = synchronized(this) { syncJob }
+        scope.launch(Dispatchers.IO) {
+            current?.join()
+            refresh()
+        }
     }
 
     @Synchronized
@@ -1607,6 +1624,7 @@ internal class PhoneMedia(
             if (prev != null && nowMono - prev < ROSTER_REQUEST_THROTTLE_MS) return@withContext
             lastRosterRequestMs[key] = nowMono
             publishRoster(user, row, force = true)
+            publishPicture(user, row, force = true)
             return@withContext
         }
 
@@ -1968,7 +1986,7 @@ internal class PhoneMedia(
             return
         }
 
-        val kindTag = if (pointer.kind == PeerDriveSnapshot.ROSTER_KIND) "roster" else "profile"
+        val kindTag = if (PeerDriveSnapshot.isOwnerKind(pointer.kind)) "roster" else "profile"
         val key = activeKey(item.scopeKey, kindTag, canonicalId)
         if (key in activeDownloads.value) return
         activeDownloads.update { it + key }
@@ -1986,6 +2004,12 @@ internal class PhoneMedia(
                 if (row.owned || !push.storeRoster(user, row, pointer.sent, plaintext)) {
                     // Reject corrupt roster payloads explicitly instead of silently ACKing them (F168).
                     FirebaseRuntime.safeLogWarn("PeerMedia", "Rejected corrupt FPD3 roster snapshot")
+                    removePendingSnapshot(user, item.scopeKey, item.kind, canonicalId)
+                    return
+                }
+            } else if (pointer.kind == PeerDriveSnapshot.PICTURE_KIND) {
+                if (row.owned || !push.storePicture(user, row, plaintext)) {
+                    FirebaseRuntime.safeLogWarn("PeerMedia", "Rejected corrupt FPD3 group picture")
                     removePendingSnapshot(user, item.scopeKey, item.kind, canonicalId)
                     return
                 }
@@ -2011,7 +2035,7 @@ internal class PhoneMedia(
             }
             removePendingSnapshot(user, item.scopeKey, item.kind, canonicalId)
             val ack = PeerDriveAck(
-                kind = if (pointer.kind == PeerDriveSnapshot.ROSTER_KIND) PeerDriveAck.Kind.ROSTER else PeerDriveAck.Kind.PROFILE,
+                kind = if (PeerDriveSnapshot.isOwnerKind(pointer.kind)) PeerDriveAck.Kind.ROSTER else PeerDriveAck.Kind.PROFILE,
                 group = pointer.group,
                 generation = pointer.generation,
                 toOwner = !pointer.toOwner,
@@ -2081,7 +2105,29 @@ internal class PhoneMedia(
             }
             if (row.owned) {
                 publishRoster(user, row, force = false, generation = generation)
+                publishPicture(user, row, force = false, generation = generation)
             }
+        }
+    }
+
+    /** Sends the owner's group picture when it is new to this member. The roster says when to draw a member grid instead. */
+    private suspend fun publishPicture(
+        user: String,
+        row: PhoneMembership,
+        force: Boolean,
+        generation: Long? = null,
+    ) {
+        if (!row.owned || row.state != MEMBER || user != uid()) return
+        val transport = drive ?: return
+        val picture = push.pictureSnapshot(user, row) ?: return
+        if (generation != null && syncGeneration.get() != generation) return
+        val digest = sha256Hex(picture)
+        val key = "${membershipGroupId(row.group)}:${row.peer}:${row.generation}"
+        if (!force && lastPictureDigest[key] == digest) return
+        if (uploadAndSendSnapshot(user, transport, picture, PeerDriveSnapshot.PICTURE_KIND, row, toOwner = false) &&
+            (generation == null || syncGeneration.get() == generation)
+        ) {
+            lastPictureDigest[key] = digest
         }
     }
 
@@ -2138,7 +2184,7 @@ internal class PhoneMedia(
                 recipients = emptySet(),
                 ciphertext = ciphertext,
                 transferId = canonicalId,
-                kind = if (kind == PeerDriveSnapshot.ROSTER_KIND) "roster" else "profile",
+                kind = if (PeerDriveSnapshot.isOwnerKind(kind)) "roster" else "profile",
             )
             uploadedFileId = fileId
             recordTrackedUpload(

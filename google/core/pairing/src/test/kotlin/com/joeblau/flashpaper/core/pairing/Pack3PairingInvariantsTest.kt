@@ -206,7 +206,7 @@ class Pack3PairingInvariantsTest {
 
         // Close while createPairingInvite is still suspended.
         coordinator.close()
-        inviteGate.complete(Result.success("https://flashpaper.app/invite/stale_after_close"))
+        inviteGate.complete(Result.success("https://flashpaper.joeblau.com/invite/stale_after_close"))
         advanceUntilIdle()
 
         assertNull("Closed coordinator must never publish NFC offer", FlashpaperNfcHceRegistry.currentOffer())
@@ -242,7 +242,7 @@ class Pack3PairingInvariantsTest {
         val group = FlashGroup(id = groupId, name = "Crew", ownerUid = "u1", isOwned = true)
         val cloudRepo = object : PairingCloudRepository {
             override suspend fun generateInviteUrl(groupId: String): Result<String> =
-                Result.success("https://flashpaper.app/invite/monotonic_ok")
+                Result.success("https://flashpaper.joeblau.com/invite/monotonic_ok")
             override suspend fun acceptTapToPairInvite(inviteUrl: String): Result<FlashGroup> =
                 Result.success(group)
         }

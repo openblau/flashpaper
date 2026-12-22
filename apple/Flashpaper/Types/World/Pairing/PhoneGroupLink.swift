@@ -262,6 +262,34 @@ extension PeerPush {
         return groups
     }
 
+    /// The relay accepts 90 requests a minute from one phone. This leaves room for everything else it sends.
+    static let maximumBatchLinks = 20
+
+    /// Creates one single-use link for each person. A failure keeps and returns the links that already exist.
+    func createLinks(for record: CKRecord, count: Int) async throws -> [URL] {
+        try await Self.collectLinks(count: count) { try await self.createLink(for: record) }
+    }
+
+    static func collectLinks(count: Int, create: () async throws -> URL) async throws -> [URL] {
+        var links = [URL]()
+        for _ in 0 ..< min(max(count, 1), maximumBatchLinks) {
+            do { links.append(try await create()) } catch {
+                if links.isEmpty || error is CancellationError { throw error }
+                break
+            }
+        }
+        return links
+    }
+
+    /// Invites every phone and returns those that could not be reached, so one failure never blocks the rest.
+    func invitePhones(to group: UUID, peers: [Data]) async -> [Data] {
+        var failed = [Data]()
+        for peer in peers {
+            do { try await invitePhone(to: group, peer: peer) } catch { failed.append(peer) }
+        }
+        return failed
+    }
+
     func createLink(for record: CKRecord) async throws -> URL {
         guard let key = identity(), let token, let group = UUID(uuidString: record.recordID.recordName),
               let saved = ownedRecord(group), saved.recordID == record.recordID else { throw PushError.unavailable }

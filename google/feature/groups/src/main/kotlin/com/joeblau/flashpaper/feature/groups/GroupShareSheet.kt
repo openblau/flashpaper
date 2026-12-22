@@ -134,11 +134,21 @@ object GroupShareLinkFormatter {
         return "Join my Flashpaper group \"$cleanName\": $inviteUrl"
     }
 
-    fun createShareChooserIntent(groupName: String, inviteUrl: String): Intent {
+    /** One message for a group chat, with a numbered single-use link for each person. */
+    fun formatBatchShareText(groupName: String, inviteUrls: List<String>): String {
+        val cleanName = groupName.trim().ifEmpty { "Flashpaper Group" }
+        return "Join my Flashpaper group \"$cleanName\". Each link works for one person, so take one nobody else has used:\n\n" +
+            inviteUrls.withIndex().joinToString("\n\n") { (index, url) -> "${index + 1}. $url" }
+    }
+
+    fun createShareChooserIntent(groupName: String, inviteUrl: String): Intent =
+        createTextChooserIntent(groupName, formatShareText(groupName, inviteUrl))
+
+    fun createTextChooserIntent(groupName: String, text: String): Intent {
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, formatShareSubject(groupName))
-            putExtra(Intent.EXTRA_TEXT, formatShareText(groupName, inviteUrl))
+            putExtra(Intent.EXTRA_TEXT, text)
         }
         return Intent.createChooser(sendIntent, "Share Group Invite").apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -151,6 +161,25 @@ object GroupShareLinkFormatter {
                 .thenByDescending { it.isAccepted }
                 .thenBy { it.displayName.lowercase() },
         )
+}
+
+/** The relay accepts 90 requests a minute from one phone. This leaves room for everything else it sends. */
+internal const val MAX_BATCH_INVITE_LINKS = 20
+
+/** Creates one single-use link for each person. A failure keeps and returns the links that already exist. */
+internal suspend fun createInviteLinks(count: Int, create: suspend () -> String): List<String> {
+    val links = mutableListOf<String>()
+    repeat(count.coerceIn(1, MAX_BATCH_INVITE_LINKS)) {
+        try {
+            links += create()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (links.isEmpty()) throw error
+            return links
+        }
+    }
+    return links
 }
 
 /** Member management, nearby pairing and single-use group invitations. */
@@ -339,6 +368,30 @@ fun GroupShareSheetContent(
         }
     }
 
+    fun invite(peers: List<String>) {
+        if (phones == null || isMutating) return
+        peers.singleOrNull()?.let { return invite(it) }
+        pickingPhone = false
+        isMutating = true
+        feedback = null
+        actionError = null
+        scope.launch {
+            try {
+                var failed = emptyList<String>()
+                completeMembershipOperation { failed = invitePhones(peers) { phones.invitePhone(group, it) } }
+                haptics?.play(if (failed.isEmpty()) HapticCue.SUCCESS else HapticCue.ERROR)
+                if (failed.isEmpty()) {
+                    feedback = "${peers.size} invitations sent."
+                } else {
+                    val missed = failed.joinToString { names[it] ?: "Paired phone" }
+                    actionError = "Sent ${peers.size - failed.size} of ${peers.size}. Couldn’t reach $missed. Try again."
+                }
+            } finally {
+                isMutating = false
+            }
+        }
+    }
+
     if (pickingPhone && phones != null) {
         PhoneInviteDialog(displayTitle, roster.invitees, onInvite = ::invite, onDismiss = { pickingPhone = false })
     }
@@ -453,7 +506,7 @@ fun GroupShareSheetContent(
                 onClick = { pickingPhone = true },
                 enabled = !isMutating,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Invite a Paired Phone") }
+            ) { Text("Invite Paired Phones") }
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -825,6 +878,80 @@ internal fun GroupInviteLink(
     var loading by remember(group.id) { mutableStateOf(false) }
     var error by remember(group.id) { mutableStateOf<String?>(null) }
     var invitation by remember(group.id) { mutableStateOf<String?>(null) }
+    var batch by remember(group.id) { mutableStateOf(emptyList<String>()) }
+    var opened by remember(group.id) { mutableStateOf(emptySet<String>()) }
+    var choosingCount by remember(group.id) { mutableStateOf(false) }
+
+    fun share(text: String) {
+        haptics?.play(HapticCue.TAP)
+        runCatching {
+            context.startActivity(GroupShareLinkFormatter.createTextChooserIntent(group.name, text))
+        }.onFailure {
+            haptics?.play(HapticCue.ERROR)
+            error = "Unable to open Android share sheet."
+        }
+    }
+
+    fun create(count: Int) {
+        if (loading) return
+        loading = true
+        onLoading(true)
+        error = null
+        scope.launch {
+            try {
+                val links = createInviteLinks(count) {
+                    validatedGroupInviteUrl(createInviteLink(group), canonicalPhoneLink)
+                        ?: error("The invitation could not be validated.")
+                }
+                opened = emptySet()
+                if (count == 1) invitation = links.single() else batch = links
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                haptics?.play(HapticCue.ERROR)
+                error = if (count == 1) "Couldn’t create the link. Check your connection and try again."
+                    else "Couldn’t create the links. Check your connection and try again."
+            } finally {
+                loading = false
+                onLoading(false)
+            }
+        }
+    }
+
+    if (batch.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { batch = emptyList() },
+            title = { Text("${batch.size} one-time invites") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Send a different link to each person. A checkmark shows the links you’ve opened.")
+                    batch.forEachIndexed { index, url ->
+                        TextButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                opened = opened + url
+                                share(GroupShareLinkFormatter.formatShareText(group.name, url))
+                            },
+                        ) {
+                            Icon(
+                                if (url in opened) Icons.Filled.Check else Icons.Filled.Share,
+                                contentDescription = if (url in opened) "Opened" else null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Link ${index + 1}", modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { share(GroupShareLinkFormatter.formatBatchShareText(group.name, batch)) }) {
+                    Text("Share All")
+                }
+            },
+            confirmButton = { TextButton(onClick = { batch = emptyList() }) { Text("Done") } },
+        )
+    }
 
     invitation?.let { url ->
         AlertDialog(
@@ -860,27 +987,7 @@ internal fun GroupInviteLink(
         Button(
             enabled = enabled && !loading,
             modifier = Modifier.fillMaxWidth(),
-            onClick = {
-                if (loading) return@Button
-                loading = true
-                onLoading(true)
-                error = null
-                scope.launch {
-                    try {
-                        val createdUrl = createInviteLink(group)
-                        invitation = validatedGroupInviteUrl(createdUrl, canonicalPhoneLink)
-                            ?: error("The invitation could not be validated.")
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        haptics?.play(HapticCue.ERROR)
-                        error = "Couldn’t create the link. Check your connection and try again."
-                    } finally {
-                        loading = false
-                        onLoading(false)
-                    }
-                }
-            },
+            onClick = { create(1) },
         ) {
             if (loading) {
                 CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -890,8 +997,30 @@ internal fun GroupInviteLink(
             Spacer(Modifier.width(8.dp))
             Text(if (loading) "Creating link…" else "Invite Link")
         }
+        Box(Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                enabled = enabled && !loading,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { choosingCount = true },
+            ) { Text("Invite Several People") }
+            DropdownMenu(
+                expanded = choosingCount,
+                onDismissRequest = { choosingCount = false },
+                modifier = Modifier.visualizePopupTouches(),
+            ) {
+                for (count in listOf(2, 3, 5, 10, MAX_BATCH_INVITE_LINKS)) {
+                    DropdownMenuItem(
+                        text = { Text("$count people") },
+                        onClick = {
+                            choosingCount = false
+                            create(count)
+                        },
+                    )
+                }
+            }
+        }
         Text(
-            "Each link works once on iPhone or Android and expires in 24 hours. Create a separate link for each person. Encrypted flashes use iCloud or Google Drive. Anyone with the storage link can download ciphertext. Only members receive the key.",
+            "Each link works once on iPhone or Android and expires in 24 hours. Invite Several People creates a separate link for each person. Encrypted flashes use iCloud or Google Drive. Anyone with the storage link can download ciphertext. Only members receive the key.",
             style = MaterialTheme.typography.bodySmall,
             color = Color.White.copy(alpha = 0.7f),
         )

@@ -70,7 +70,7 @@ class AppLinkManifestTest {
     private val appManifest = "app/src/main/AndroidManifest.xml"
 
     @Test
-    fun everyInviteHostTheParsersAcceptHasExactlyOneVerifiedHttpsAppLinkFilter() {
+    fun onlyTheOwnedInviteHostHasAVerifiedHttpsAppLinkFilter() {
         val inviteFilters = SourceManifests.intentFilters(appManifest)
             .filter { Constants.INVITE_PATH_PREFIX in it.pathPrefixes }
         assertTrue("The app must declare invite App Link filters", inviteFilters.isNotEmpty())
@@ -88,9 +88,13 @@ class AppLinkManifestTest {
         }
         val manifestHosts = inviteFilters.flatMap { it.hosts }
         assertEquals("Each invite host needs one filter", manifestHosts.toSet().size, manifestHosts.size)
-        assertEquals(Constants.ACCEPTED_INVITE_HOSTS, manifestHosts.toSet())
+        // Android 11 and earlier open no link directly when any claimed host fails verification, so a domain
+        // Flashpaper doesn't own must never come back here.
+        assertEquals(setOf(Constants.INVITE_HOST), manifestHosts.toSet())
 
-        for (host in manifestHosts) {
+        // Links that build 33 generated still parse when scanned or pasted inside the app.
+        assertEquals(setOf(Constants.INVITE_HOST, Constants.LEGACY_INVITE_HOST), Constants.ACCEPTED_INVITE_HOSTS)
+        for (host in Constants.ACCEPTED_INVITE_HOSTS) {
             val link = "https://$host/invite/Default123"
             assertEquals("Default123", InviteLinkParser.parseInviteToken(link))
             assertEquals("Default123", PairingQrCodec.extractInviteToken(link))
@@ -102,7 +106,7 @@ class AppLinkManifestTest {
 
     @Test
     fun verifiedFilterCheckDoesNotMatchAcrossFilterBoundaries() {
-        // The pre-fix layout: a verified joeblau.com invite filter followed by an UNVERIFIED flashpaper.app one.
+        // The pre-fix layout: a verified joeblau.com invite filter followed by an UNVERIFIED one for another host.
         val manifest = File.createTempFile("manifest", ".xml").apply {
             deleteOnExit()
             writeText(
@@ -114,13 +118,13 @@ class AppLinkManifestTest {
                   </intent-filter>
                   <intent-filter>
                     <action android:name="android.intent.action.VIEW" />
-                    <data android:host="flashpaper.app" android:pathPrefix="/invite/" android:scheme="https" />
+                    <data android:host="unverified.example" android:pathPrefix="/invite/" android:scheme="https" />
                   </intent-filter>
                 </activity></application></manifest>
                 """.trimIndent(),
             )
         }
-        assertFalse(SourceManifests.hasVerifiedFilter(manifest, "flashpaper.app", "/invite/"))
+        assertFalse(SourceManifests.hasVerifiedFilter(manifest, "unverified.example", "/invite/"))
         assertTrue(SourceManifests.hasVerifiedFilter(manifest, "flashpaper.joeblau.com", "/invite/"))
     }
 }

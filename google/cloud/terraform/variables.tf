@@ -35,7 +35,7 @@ variable "app_package_name" {
 variable "invite_host" {
   description = "Verified Android App Links domain for Flashpaper group invitations."
   type        = string
-  default     = "flashpaper.app"
+  default     = "flashpaper.joeblau.com"
 }
 
 variable "orphaned_envelope_retention_days" {

@@ -854,7 +854,7 @@ class PeerPush internal constructor(
             for (row in rows(legacy)) {
                 changes.remove(profileSlot(legacy, row))
                 changes.remove(pendingLinkJoinSlot(legacy, row))
-                runCatching { rosterFile(legacy, row).delete() }
+                deleteRosterFiles(legacy, row)
             }
             changes.remove("groups." + legacy.publicKey.web64())
                 .remove("departures." + legacy.publicKey.web64())
@@ -933,13 +933,7 @@ class PeerPush internal constructor(
         val updated = existingRows.map { row ->
             if (row.peer == oldId) {
                 val migrated = row.copy(peer = newId)
-                val oldRoster = rosterFile(localKey, row)
-                if (oldRoster.isFile) {
-                    runCatching {
-                        MediaStoragePaths.writeAtomically(rosterFile(localKey, migrated), oldRoster.readBytes())
-                        oldRoster.delete()
-                    }
-                }
+                moveRosterFiles(localKey, row, localKey, migrated)
                 val oldProfileSlot = profileSlot(localKey, row)
                 val newProfileSlot = profileSlot(localKey, migrated)
                 prefs.getString(oldProfileSlot, null)?.let { storedProfile ->
@@ -1080,13 +1074,7 @@ class PeerPush internal constructor(
         val legacyRows = rows(fromLegacy)
         val (moving, staying) = legacyRows.partition { it.peer == peerId }
         val targetRows = rows(toCurrent) + moving.map { row ->
-            val oldRoster = rosterFile(fromLegacy, row)
-            if (oldRoster.isFile) {
-                runCatching {
-                    MediaStoragePaths.writeAtomically(rosterFile(toCurrent, row), oldRoster.readBytes())
-                    oldRoster.delete()
-                }
-            }
+            moveRosterFiles(fromLegacy, row, toCurrent, row)
             val oldProfileSlot = profileSlot(fromLegacy, row)
             val newProfileSlot = profileSlot(toCurrent, row)
             prefs.getString(oldProfileSlot, null)?.let { storedProfile ->
@@ -1311,7 +1299,7 @@ class PeerPush internal constructor(
                         for (row in keyRows.filter { it.peer == id }) {
                             prefChanges.remove(profileSlot(key, row))
                             prefChanges.remove(pendingLinkJoinSlot(key, row))
-                            runCatching { rosterFile(key, row).delete() }
+                            deleteRosterFiles(key, row)
                         }
                         cleanupPeerMetadataLocked(ownerId, id, prefChanges)
                         if (hasDepartures) {
@@ -1881,13 +1869,7 @@ class PeerPush internal constructor(
                         val canonicalGroup = membershipGroupId(rawRow.group)
                         if (canonicalGroup != rawRow.group) {
                             val canonicalRow = rawRow.copy(group = canonicalGroup)
-                            val oldRoster = rosterFile(key, rawRow)
-                            if (oldRoster.isFile) {
-                                runCatching {
-                                    MediaStoragePaths.writeAtomically(rosterFile(key, canonicalRow), oldRoster.readBytes())
-                                    oldRoster.delete()
-                                }
-                            }
+                            moveRosterFiles(key, rawRow, key, canonicalRow)
                             val oldProfile = profileSlot(key, rawRow)
                             val newProfile = profileSlot(key, canonicalRow)
                             prefs.getString(oldProfile, null)?.let { profileValue ->
@@ -1920,6 +1902,78 @@ class PeerPush internal constructor(
         val id = key.publicKey.web64() + "." + row.cameraId + "." + row.generation
         return File(rosterDirectory, id.fingerprint())
     }
+
+    /** The owner's group picture, kept beside the roster for as long as the membership. */
+    private fun pictureFile(key: AgreementKeyPair, row: PhoneMembership): File =
+        rosterFile(key, row).let { File(it.parentFile, it.name + ".jpg") }
+
+    private fun deleteRosterFiles(key: AgreementKeyPair, row: PhoneMembership) {
+        runCatching { rosterFile(key, row).delete() }
+        runCatching { pictureFile(key, row).delete() }
+    }
+
+    private fun moveRosterFiles(
+        fromKey: AgreementKeyPair,
+        from: PhoneMembership,
+        toKey: AgreementKeyPair,
+        to: PhoneMembership,
+    ) {
+        val moves = listOf(
+            rosterFile(fromKey, from) to rosterFile(toKey, to),
+            pictureFile(fromKey, from) to pictureFile(toKey, to),
+        )
+        for ((old, new) in moves) {
+            if (!old.isFile || old == new) continue
+            runCatching {
+                MediaStoragePaths.writeAtomically(new, old.readBytes())
+                old.delete()
+            }
+        }
+    }
+
+    private val requestedPictures: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /**
+     * The picture the owner chose for a joined group. When there is none, for example after joining on an
+     * older version or after Android cleared the cache, asks the owner for it once per launch.
+     */
+    internal suspend fun phonePicture(row: PhoneMembership): File? = withContext(Dispatchers.IO) {
+        if (row.owned || row.state != State.MEMBER) return@withContext null
+        val user = uid() ?: return@withContext null
+        val key = localKeyForPeer(user, row.peer) ?: return@withContext null
+        val file = pictureFile(key, row)
+        if (file.isFile) return@withContext file
+        if (requestedPictures.add(file.name)) requestPhoneRoster(row)
+        null
+    }
+
+    internal fun storePicture(user: String, row: PhoneMembership, payload: ByteArray): Boolean {
+        if (row.owned || row.state != State.MEMBER || user != uid()) return false
+        val picture = PhoneGroupPicture.sanitize(payload) ?: return false
+        val key = localKeyForPeer(user, row.peer) ?: return false
+        return synchronized(this) {
+            if (user != uid() || row !in rows(key)) return@synchronized false
+            val file = pictureFile(key, row)
+            if (runCatching { file.readBytes() }.getOrNull()?.contentEquals(picture) == true) return@synchronized true
+            if (runCatching { MediaStoragePaths.writeAtomically(file, picture) }.isFailure) return@synchronized false
+            groupChanges.update { it + 1 }
+            true
+        }
+    }
+
+    /** Null for the member grid, which every phone draws from its own roster. */
+    internal suspend fun pictureSnapshot(user: String, row: PhoneMembership): ByteArray? = withContext(Dispatchers.IO) {
+        if (user != uid() || !row.owned || row.state != State.MEMBER) return@withContext null
+        val group = ownedGroup(membershipGroupId(row.group))?.takeIf { it.isOwned && it.ownerUid == user }
+            ?: return@withContext null
+        if (group.iconSpec.mark is GroupIconMark.Members) return@withContext null
+        val icon = group.iconUrl?.let { runCatching { File(java.net.URI(it)) }.getOrNull() }?.takeIf(File::isFile)
+            ?: return@withContext null
+        runCatching { PhoneGroupPicture.encode(icon.readBytes()) }.getOrNull()
+    }
+
+    /** Owned groups loaded or were edited, so joined phones may need a new roster or picture. */
+    internal fun ownedGroupsChanged() = media.refreshAfterCurrent()
 
     override fun requestPhoneRoster(row: PhoneMembership) = media.requestRoster(row)
 
@@ -2090,7 +2144,7 @@ class PeerPush internal constructor(
         if (consumedInvite != null) changes.remove(consumedInvite).remove("deferred." + consumedInvite)
         appendOutboxToEditorLocked(changes, outboxFollowUps)
         check(changes.commit())
-        removed.forEach { rosterFile(key, it).delete() }
+        removed.forEach { deleteRosterFiles(key, it) }
         membershipsCache = null
         groupChanges.update { it + 1 }
         media.refresh()
@@ -2550,7 +2604,7 @@ class PeerPush internal constructor(
                         for (row in keyRows) {
                             ownedSlots += profileSlot(key, row)
                             ownedSlots += pendingLinkJoinSlot(key, row)
-                            runCatching { rosterFile(key, row).delete() }
+                            deleteRosterFiles(key, row)
                         }
                         ownedPrefixes += listOf(
                             "name.$owner.",
