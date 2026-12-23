@@ -1115,6 +1115,7 @@ extension CameraViewController: ViewBootstrappable {
                     overlay.recordingProgressView.musicStartHostTime = musicStartHostTime
                     self.cameraSession.startRecording(
                         url: url, metadata: { metadata.items }, startAtHostTime: musicStartHostTime,
+                        watermark: watermark?.cgImage,
                         onLastFrame: { [weak self, recipient = group?.recordID] frame in
                             guard let recipient else { return }
                             self?.animateCapture(.video(frame), watermark: watermark, recipient: recipient, sendID: sendID)

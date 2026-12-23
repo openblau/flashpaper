@@ -234,6 +234,8 @@ nonisolated struct RecordedMovie: Equatable, Sendable {
     let url: URL
     let segments: [RecordedTimelineSegment]
     let audioMode: AudioMode
+    /// The caption and drawing are already in the encoded picture, so preparation must not add them again.
+    var includesWatermark = false
 }
 
 nonisolated enum RecordingAudioSettings {
@@ -509,6 +511,99 @@ nonisolated final class VideoFrameNormalizer {
     }
 }
 
+/// Composites the frozen caption and drawing onto each frame before its only encode, so an
+/// edited clip needs no second decode-and-encode pass after release. The geometry matches
+/// `AVVideoComposition.overlay`.
+/// Confined to the video track's consumer task, so a slow render never blocks the camera queue.
+nonisolated final class FrameWatermark: @unchecked Sendable {
+    private let overlay: CIImage
+    private let bounds: CGRect
+    typealias Renderer = (CIImage, CGRect, CIRenderDestination) throws -> Void
+    /// iOS refuses GPU work once the app is in the background, so the CPU finishes a clip still being encoded then.
+    private var renderers: [Renderer]
+    private var pool: CVPixelBufferPool?
+    private var poolFormat: OSType?
+
+    init?(_ image: CGImage, size: CGSize, renderers: [Renderer]? = nil) {
+        guard image.width > 0, image.height > 0, size.width > 0, size.height > 0,
+              let device = MTLCreateSystemDefaultDevice() else { return nil }
+        let context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+        self.renderers = renderers ?? [
+            Self.renderer { context },
+            Self.renderer { CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false]) },
+        ]
+        bounds = CGRect(origin: .zero, size: size)
+        let source = CIImage(cgImage: image)
+        let scale = min(size.width / source.extent.width, size.height / source.extent.height)
+        let positioned = source
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            .transformed(by: CGAffineTransform(translationX: (size.width - source.extent.width * scale) / 2,
+                                               y: (size.height - source.extent.height * scale) / 2))
+            .cropped(to: bounds)
+        // Scale once here, not on every frame.
+        guard let space = CGColorSpace(name: CGColorSpace.extendedSRGB),
+              let scaled = context.createCGImage(positioned, from: bounds, format: .RGBAh, colorSpace: space) else { return nil }
+        overlay = CIImage(cgImage: scaled)
+    }
+
+    private static func renderer(_ make: @escaping () -> CIContext) -> Renderer {
+        var context: CIContext?
+        return { image, bounds, destination in
+            let ready = context ?? make()
+            context = ready
+            _ = try ready.startTask(toRender: image, from: bounds, to: destination, at: .zero).waitUntilCompleted()
+        }
+    }
+
+    /// Stays with the renderer that worked, so a refused GPU isn't asked again for every remaining frame.
+    private func render(_ image: CIImage, to destination: CIRenderDestination) throws {
+        while let renderer = renderers.first {
+            do { return try renderer(image, bounds, destination) } catch {
+                guard renderers.count > 1 else { throw error }
+                renderers.removeFirst()
+            }
+        }
+        throw RecordingError.writeFailed
+    }
+
+    func apply(to sample: CMSampleBuffer) throws -> CMSampleBuffer {
+        guard let source = sample.imageBuffer, let output = dequeue(like: source) else { throw RecordingError.writeFailed }
+        CVBufferPropagateAttachments(source, output)
+        let frame = overlay.composited(over: CIImage(cvPixelBuffer: source)).cropped(to: bounds)
+        let destination = CIRenderDestination(pixelBuffer: output)
+        if let attachments = CVBufferCopyAttachments(output, .shouldPropagate),
+           let space = CVImageBufferCreateColorSpaceFromAttachments(attachments)?.takeRetainedValue() {
+            destination.colorSpace = space
+        }
+        try render(frame, to: destination)
+        let timing = CMSampleTimingInfo(duration: sample.duration, presentationTimeStamp: sample.presentationTimeStamp,
+                                        decodeTimeStamp: sample.decodeTimeStamp)
+        return try CMSampleBuffer(imageBuffer: output, dataReady: true,
+                                  formatDescription: CMVideoFormatDescription(imageBuffer: output),
+                                  sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+    }
+
+    private func dequeue(like source: CVPixelBuffer) -> CVPixelBuffer? {
+        let format = CVPixelBufferGetPixelFormatType(source)
+        if pool == nil || poolFormat != format {
+            let attributes: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: format,
+                kCVPixelBufferWidthKey: Int(bounds.width),
+                kCVPixelBufferHeightKey: Int(bounds.height),
+                kCVPixelBufferMetalCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any],
+            ]
+            pool = nil
+            CVPixelBufferPoolCreate(nil, [kCVPixelBufferPoolMinimumBufferCountKey: 4] as CFDictionary,
+                                    attributes as CFDictionary, &pool)
+            poolFormat = format
+        }
+        guard let pool else { return nil }
+        var buffer: CVPixelBuffer?
+        return CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess ? buffer : nil
+    }
+}
+
 /// Own the short interval while UIKit distinguishes a photo tap from a video hold.
 /// Never retain camera pool surfaces, record an idle preview, or create a file for a tap.
 nonisolated final class CapturePreroll {
@@ -686,12 +781,14 @@ nonisolated final class CameraMovieRecorder: NSObject, AVCaptureVideoDataOutputS
                audioSettings: [String: Any]?,
                startAt overrideStart: CMTime? = nil,
                metadata: [AVMetadataItem],
+               watermark: CGImage? = nil,
                onLastFrame: MovieRecording.LastFrameHandler? = nil,
                completion: @escaping @MainActor @Sendable (Result<RecordedMovie, Error>) -> Void) {
         do {
             guard let videoSettings else { throw RecordingError.unavailable }
             nonisolated(unsafe) let movie = try MovieRecording(url: url, videoSettings: videoSettings,
                                                                audioSettings: audioSettings, metadata: metadata,
+                                                               watermark: watermark,
                                                                onLastFrame: onLastFrame)
             queue.async { [self] in
                 if drainID != nil { finishRecording() }
@@ -852,14 +949,24 @@ nonisolated final class MovieTrack: Sendable {
     private let samples: AsyncStream<Sample>.Continuation
     private let consumer: Task<Void, Error>
 
-    init(_ receiver: sending some MovieSampleReceiver, capacity: Int) {
+    init(_ receiver: sending some MovieSampleReceiver, capacity: Int, watermark: FrameWatermark? = nil) {
         let (stream, continuation) = AsyncStream<Sample>.makeStream(bufferingPolicy: .bufferingOldest(capacity))
         samples = continuation
         consumer = Task(priority: .userInitiated) {
             do {
                 for await sample in stream {
                     try Task.checkCancellation()
-                    try await receiver.append(sample)
+                    if let watermark {
+                        nonisolated(unsafe) var edited: CMSampleBuffer?
+                        // A frame that can't be drawn is lost instead of the recording. It is never written
+                        // without its edits, because the drawing may be covering something.
+                        sample.withUnsafeSampleBuffer { edited = try? watermark.apply(to: $0) }
+                        guard let edited else { continue }
+                        nonisolated(unsafe) let ready = edited
+                        try await receiver.append(Sample(unsafeBuffer: ready))
+                    } else {
+                        try await receiver.append(sample)
+                    }
                 }
                 try Task.checkCancellation()
             } catch is CancellationError {
@@ -910,6 +1017,7 @@ nonisolated final class MovieRecording {
     private let video: MovieTrack
     private let audio: MovieTrack?
     private let normalizer: VideoFrameNormalizer
+    private let includesWatermark: Bool
     static let maximumDuration = CMTime(seconds: 10, preferredTimescale: 600)
     private var pressedAt: CMTime?
     private var cutoff: CMTime?
@@ -931,6 +1039,7 @@ nonisolated final class MovieRecording {
          videoSettings: [String: Any],
          audioSettings: [String: Any]?,
          metadata: [AVMetadataItem],
+         watermark: CGImage? = nil,
          onLastFrame: LastFrameHandler? = nil) throws {
         self.onLastFrame = onLastFrame
         let normalizedVideoSettings = CameraOrientationPolicy.portraitVideoSettings(from: videoSettings)
@@ -939,6 +1048,9 @@ nonisolated final class MovieRecording {
               width > 0, height > 0 else { throw RecordingError.unavailable }
         targetVideoSize = CGSize(width: width, height: height)
         normalizer = VideoFrameNormalizer(targetWidth: width, targetHeight: height)
+        // Without a compositor the movie stays clean and the export adds the edits afterwards.
+        let frameWatermark = watermark.flatMap { FrameWatermark($0, size: CGSize(width: width, height: height)) }
+        includesWatermark = frameWatermark != nil
 
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         self.writer = writer
@@ -972,7 +1084,7 @@ nonisolated final class MovieRecording {
                      "Video track capacity must exceed CapturePreroll.maxVideoFrames")
         precondition(Self.audioTrackCapacity >= CapturePreroll.maxTotalFrames,
                      "Audio track capacity must cover CapturePreroll.maxTotalFrames")
-        video = MovieTrack(videoReceiver, capacity: Self.videoTrackCapacity)
+        video = MovieTrack(videoReceiver, capacity: Self.videoTrackCapacity, watermark: frameWatermark)
         if let audioReceiver {
             audio = MovieTrack(audioReceiver, capacity: Self.audioTrackCapacity)
         } else {
@@ -1163,6 +1275,7 @@ nonisolated final class MovieRecording {
         // Keep the writer's actual mode even if the call ends before export. A microphone that
         // delivered nothing leaves a silent video, which the camera reports instead of discarding it.
         let audioMode: RecordedMovie.AudioMode = lastAudioTime == nil ? .videoOnly : .microphone
+        let includesWatermark = self.includesWatermark
         // Never let microphone packets or the music mix extend the final image.
         let picture = video.finish()
         let sound = audio?.finish()
@@ -1174,7 +1287,8 @@ nonisolated final class MovieRecording {
                 writer.endSession(atSourceTime: end)
                 await writer.finishWriting()
                 guard writer.status == .completed else { throw writer.error ?? RecordingError.writeFailed }
-                completion(.success(RecordedMovie(url: writer.outputURL, segments: finalSegments, audioMode: audioMode)))
+                completion(.success(RecordedMovie(url: writer.outputURL, segments: finalSegments, audioMode: audioMode,
+                                                  includesWatermark: includesWatermark)))
             } catch {
                 await Self.cancelWriting(after: [picture] + (sound.map { [$0] } ?? [])) {
                     if writer.status == .writing { writer.cancelWriting() }
