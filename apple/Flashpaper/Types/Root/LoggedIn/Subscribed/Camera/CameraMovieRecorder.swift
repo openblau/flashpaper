@@ -90,26 +90,6 @@ nonisolated enum CameraOrientationPolicy {
         return normalizedAngle(previewAngle + offset)
     }
 
-    /// Ensures a candidate capture rotation angle yields upright portrait (`width <= height`)
-    /// output for the active sensor dimensions (F103).
-    static func resolvedPortraitAngle(
-        candidateAngle: CGFloat,
-        sensorWidth: Int,
-        sensorHeight: Int,
-        fallbackAngle: CGFloat = 90
-    ) -> CGFloat {
-        let normalized = normalizedAngle(candidateAngle)
-        guard sensorWidth > 0, sensorHeight > 0 else { return normalized }
-        if isPortraitFrame(width: sensorWidth, height: sensorHeight, residualAngle: normalized) {
-            return normalized
-        }
-        let preferredFallback = sensorWidth > sensorHeight ? normalizedAngle(fallbackAngle) : 0
-        if isPortraitFrame(width: sensorWidth, height: sensorHeight, residualAngle: preferredFallback) {
-            return preferredFallback
-        }
-        return sensorWidth > sensorHeight ? 90 : 0
-    }
-
     /// Computes how many clockwise degrees (in `{0, 90, 180, 270}`) a delivered pixel buffer still needs
     /// to rotate when the capture connection's current rotation differs from the target portrait angle.
     static func residualRotationAngle(
@@ -274,6 +254,10 @@ nonisolated final class VideoFrameNormalizer {
     private var intermediateSize: (width: Int, height: Int, format: OSType)?
     private var outputPool: CVPixelBufferPool?
     private var outputPoolFormat: OSType?
+    /// A few sideways frames are left over from a lens change. A steady stream of them is the camera's real
+    /// shape, and is cropped to portrait: a badly framed video is better than none.
+    static let maximumSidewaysFrames = 5
+    private var sidewaysFrames = 0
 
     init(targetWidth: Int, targetHeight: Int) {
         self.targetWidth = max(2, targetWidth)
@@ -307,8 +291,16 @@ nonisolated final class VideoFrameNormalizer {
 
         let srcWidth = CVPixelBufferGetWidth(sourceBuffer)
         let srcHeight = CVPixelBufferGetHeight(sourceBuffer)
-        guard CameraOrientationPolicy.isPortraitFrame(width: srcWidth, height: srcHeight,
-                                                      residualAngle: residualRotationDegrees) else { return nil }
+        if CameraOrientationPolicy.isPortraitFrame(width: srcWidth, height: srcHeight,
+                                                   residualAngle: residualRotationDegrees) {
+            sidewaysFrames = 0
+        } else {
+            sidewaysFrames += 1
+            guard sidewaysFrames > Self.maximumSidewaysFrames else { return nil }
+            if sidewaysFrames == Self.maximumSidewaysFrames + 1 {
+                AppLogger.avFoundation.error("Camera frames stay sideways, cropping them: \(srcWidth, privacy: .public)x\(srcHeight, privacy: .public), rotation \(Double(residualRotationDegrees), privacy: .public)")
+            }
+        }
         let srcFormat = CVPixelBufferGetPixelFormatType(sourceBuffer)
         let targetFormat = canonicalPixelFormat ?? srcFormat
         canonicalPixelFormat = targetFormat

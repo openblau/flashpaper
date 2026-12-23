@@ -637,7 +637,7 @@ struct MovieRecordingTests {
         #expect(luma > 160)
     }
 
-    @Test("CameraOrientationPolicy normalizes iOS 26 preview angles and validates sensor portrait geometry (F103)")
+    @Test("CameraOrientationPolicy normalizes iOS 26 preview angles for every sensor mounting (F103)")
     func portraitAngleFromPreviewAcrossOrientationsAndSensors() {
         // Standard landscape-mounted back camera (native portrait = 90°):
         #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 90, interfaceOrientation: .portrait, position: .back) == 90)
@@ -657,13 +657,8 @@ struct MovieRecordingTests {
         #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 0, interfaceOrientation: .landscapeRight, position: .front) == 270)
         #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 180, interfaceOrientation: .landscapeLeft, position: .front) == 270)
 
-        // Sensor-dimension guard rejects corrupted landscape angles on landscape sensors and preserves valid portrait angles:
-        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 0, sensorWidth: 1920, sensorHeight: 1080) == 90)
-        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 180, sensorWidth: 1920, sensorHeight: 1080) == 90)
-        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 270, sensorWidth: 1920, sensorHeight: 1080) == 270)
-        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 90, sensorWidth: 1080, sensorHeight: 1920) == 0)
-        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 0, sensorWidth: 1080, sensorHeight: 1920) == 0)
-        #expect(CameraOrientationPolicy.resolvedPortraitAngle(candidateAngle: 180, sensorWidth: 1920, sensorHeight: 1920) == 180)
+        // Upright front camera (iPhone 17 and iPhone Air, native portrait = 0°):
+        #expect(CameraOrientationPolicy.portraitAngle(fromPreviewAngle: 0, interfaceOrientation: .portrait, position: .front) == 0)
     }
 
     @Test("CameraSessionController clamps maxPhotoDimensions across lens changes and guards inactive capturePhoto (F104)")
@@ -923,6 +918,30 @@ struct CameraOrientationAndZoomTests {
         #expect(CameraOrientationPolicy.residualRotationAngle(expectedPortraitAngle: 90, connectionAngle: 90) == 0)
         #expect(CameraOrientationPolicy.residualRotationAngle(expectedPortraitAngle: 90, connectionAngle: 0) == 90)
         #expect(CameraOrientationPolicy.residualRotationAngle(expectedPortraitAngle: 0, connectionAngle: 90) == 270)
+    }
+
+    @Test("Leftover sideways frames are skipped, but a camera that only sends sideways frames is still recorded")
+    func steadySidewaysFramesAreCropped() throws {
+        func frame(_ width: Int, _ height: Int) throws -> CMSampleBuffer {
+            var storage: CVPixelBuffer?
+            try #require(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, cameraPixelAttributes, &storage) == kCVReturnSuccess)
+            let pixels = try #require(storage)
+            let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30), presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+            return try CMSampleBuffer(imageBuffer: pixels, dataReady: true,
+                                      formatDescription: CMVideoFormatDescription(imageBuffer: pixels),
+                                      sampleTiming: timing, makeDataReadyHandler: { _ in noErr })
+        }
+        let normalizer = VideoFrameNormalizer(targetWidth: 180, targetHeight: 320)
+        for _ in 0 ..< 2 {
+            for _ in 0 ..< VideoFrameNormalizer.maximumSidewaysFrames {
+                #expect(normalizer.normalize(try frame(320, 180)) == nil)
+            }
+            // A correct frame starts the count again.
+            #expect(normalizer.normalize(try frame(180, 320)) != nil)
+        }
+        for _ in 0 ..< VideoFrameNormalizer.maximumSidewaysFrames { _ = normalizer.normalize(try frame(320, 180)) }
+        let cropped = try #require(normalizer.normalize(try frame(320, 180))?.imageBuffer)
+        #expect(CVPixelBufferGetWidth(cropped) == 180 && CVPixelBufferGetHeight(cropped) == 320)
     }
 
     @Test("VideoFrameNormalizer rotates landscape pixels 90° clockwise into upright portrait pixels")

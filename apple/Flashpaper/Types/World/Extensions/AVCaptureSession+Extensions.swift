@@ -237,12 +237,9 @@ private final class CameraRotationBridge {
         } else {
             raw = 90
         }
-        let dimensions = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
-        return CameraOrientationPolicy.resolvedPortraitAngle(
-            candidateAngle: raw,
-            sensorWidth: Int(dimensions.width),
-            sensorHeight: Int(dimensions.height)
-        )
+        // Never second-guess this from the format's dimensions. The upright front sensor of iPhone 17 and
+        // iPhone Air also lists 1920 x 1080, but needs no rotation.
+        return CameraOrientationPolicy.normalizedAngle(raw)
     }
 
     private static func interfaceOrientation(for previewLayer: AVCaptureVideoPreviewLayer) -> UIInterfaceOrientation {
@@ -783,22 +780,11 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             guard let input = prepareInput(position), session.canAddInput(input) else { continue }
             session.addInput(input)
             current = input
-            let dimensions = CMVideoFormatDescriptionGetDimensions(input.device.activeFormat.formatDescription)
+            // On iOS 26 keep the current angle until `reconcilePortraitAngle(for:)` measures it in the preview scene.
             if #available(iOS 27.0, *) {
                 let rotation = AVCaptureDevice.RotationCoordinator(device: input.device, previewLayer: nil)
-                let candidate = rotation.videoRotationAngleRelative(toDeviceOrientation: .portrait)
-                activePortraitAngle = CameraOrientationPolicy.resolvedPortraitAngle(
-                    candidateAngle: candidate,
-                    sensorWidth: Int(dimensions.width),
-                    sensorHeight: Int(dimensions.height)
-                )
-            } else {
-                // Immediately guarantee a portrait-producing angle for the installed sensor on iOS 26;
-                // `reconcilePortraitAngle(for:)` refines exact upright orientation via the preview scene.
-                activePortraitAngle = CameraOrientationPolicy.resolvedPortraitAngle(
-                    candidateAngle: activePortraitAngle,
-                    sensorWidth: Int(dimensions.width),
-                    sensorHeight: Int(dimensions.height)
+                activePortraitAngle = CameraOrientationPolicy.normalizedAngle(
+                    rotation.videoRotationAngleRelative(toDeviceOrientation: .portrait)
                 )
             }
             return
@@ -814,14 +800,8 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
             let measured = self.rotationBridge.portraitAngle(for: targetDevice)
             self.queue.async { [weak self] in
                 guard let self, self.current === targetInput else { return }
-                let dimensions = CMVideoFormatDescriptionGetDimensions(targetDevice.activeFormat.formatDescription)
-                let validated = CameraOrientationPolicy.resolvedPortraitAngle(
-                    candidateAngle: measured,
-                    sensorWidth: Int(dimensions.width),
-                    sensorHeight: Int(dimensions.height)
-                )
-                guard validated != self.activePortraitAngle else { return }
-                self.activePortraitAngle = validated
+                guard measured != self.activePortraitAngle else { return }
+                self.activePortraitAngle = measured
                 self.configureActiveInput(targetInput)
             }
         }
@@ -908,12 +888,6 @@ nonisolated final class CameraSessionController: NSObject, CXCallObserverDelegat
 
     private func configureActiveInput(_ input: AVCaptureDeviceInput,
                                       firstFrame: AsyncStream<Void>.Continuation? = nil) {
-        let dimensions = CMVideoFormatDescriptionGetDimensions(input.device.activeFormat.formatDescription)
-        activePortraitAngle = CameraOrientationPolicy.resolvedPortraitAngle(
-            candidateAngle: activePortraitAngle,
-            sensorWidth: Int(dimensions.width),
-            sensorHeight: Int(dimensions.height)
-        )
         configureDynamicAspectRatio(for: input.device, portraitAngle: activePortraitAngle)
         configureConnections(for: input.device, captureAngle: activePortraitAngle)
         configurePhotoDimensions()
