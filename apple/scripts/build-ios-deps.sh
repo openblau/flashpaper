@@ -72,6 +72,8 @@ git -C "$WORK/nearby" init -q
 git -C "$WORK/nearby" remote add origin https://github.com/google/nearby.git
 git -C "$WORK/nearby" fetch --depth 1 origin "$NEARBY_REVISION"
 git -C "$WORK/nearby" checkout -q FETCH_HEAD
+# Nearby's Swift package references sources in its pinned third_party submodules.
+git -C "$WORK/nearby" submodule update --init --depth 1 --jobs 4
 
 build_nearby_slice() {
   local destination="$1"
