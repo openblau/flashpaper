@@ -4081,6 +4081,23 @@ struct InboxNotificationReconcilerTests {
 
 @Suite("Notification delegate completions", .serialized, .simulatorExclusive, .timeLimit(.minutes(1)))
 struct NotificationDelegateTests {
+    @Test("CloudKit account changes posted on a background queue reach the main actor")
+    func backgroundAccountChange() async {
+        let app = AppDelegate()
+        let center = NotificationCenter()
+        defer { withExtendedLifetime(app) {} }
+
+        let onMain = await withCheckedContinuation { continuation in
+            app.observeAccountChanges(in: center) {
+                continuation.resume(returning: Thread.isMainThread)
+            }
+            DispatchQueue.global().async {
+                center.post(name: .CKAccountChanged, object: nil)
+            }
+        }
+        #expect(onMain)
+    }
+
     // These system types have no public initializer. Use their coding initializers
     // so the test exercises the same Objective-C delegate callbacks as UIKit.
     private nonisolated static func fixture<T: NSObject & NSSecureCoding>(
@@ -4117,6 +4134,7 @@ struct NotificationDelegateTests {
             ])
             try #require(response.notification.request.identifier == request.identifier)
             let tapOnMain: Bool = await withCheckedContinuation { continuation in
+                #expect(!Thread.isMainThread)
                 delegate.userNotificationCenter?(.current(), didReceive: response, withCompletionHandler: {
                     continuation.resume(returning: Thread.isMainThread)
                 })

@@ -136,12 +136,19 @@ nonisolated extension ProcessInfo {
 }
 
 extension AppDelegate: ViewBootstrappable {
-    func configureStreams() {
-        NotificationCenter.default.publisher(for: .CKAccountChanged)
-            .sink { _ in
-                Task { await CKContainer.flashpaper.handleAccountChange() }
-            }
+    func observeAccountChanges(in center: NotificationCenter, onChange: @escaping @MainActor () -> Void) {
+        // CloudKit posts on a worker queue. The sink itself is main-actor isolated,
+        // so scheduling only the refresh task inside it is too late.
+        center.publisher(for: .CKAccountChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in onChange() }
             .store(in: &cancellables)
+    }
+
+    func configureStreams() {
+        observeAccountChanges(in: .default) {
+            Task { await CKContainer.flashpaper.handleAccountChange() }
+        }
 
         Current.cloudKitUserSubject
             .compactMap { $0 }
