@@ -1048,53 +1048,58 @@ struct PlaybackCardTests {
         looper.start(in: host)
         defer { looper.stop() }
 
-        let startDeadline = ContinuousClock.now + .seconds(5)
-        while (looper.activePlayer?.rate ?? 0) == 0, ContinuousClock.now < startDeadline {
-            try await Task.sleep(for: .milliseconds(20))
-        }
         let player = try #require(looper.activePlayer)
-        try #require(player.rate > 0)
+
+        // play() can set rate before the item is ready. Don't simulate another pause
+        // until this resume has prepared audio and the playback clock has advanced.
+        func playbackAdvances(after previousCalls: Int) async throws -> Bool {
+            let deadline = ContinuousClock.now + .seconds(5)
+            var playingSince: CMTime?
+            while ContinuousClock.now < deadline {
+                if audioPrepCalls.withLock({ $0 }) > previousCalls, player.currentItem?.status == .readyToPlay,
+                   player.timeControlStatus == .playing, player.rate > 0 {
+                    let time = player.currentTime()
+                    if let playingSince, time > playingSince { return true }
+                    playingSince = time
+                } else {
+                    playingSince = nil
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return false
+        }
+        try #require(await playbackAdvances(after: 0))
 
         // Simulate iOS pausing AVQueuePlayer on backgrounding while !looper.isPaused.
         player.pause()
         #expect(player.rate == 0 && !looper.isPaused)
         let beforeForeground = audioPrepCalls.withLock { $0 }
         center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
-        let fgDeadline = ContinuousClock.now + .seconds(5)
-        while player.rate == 0, ContinuousClock.now < fgDeadline {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(player.rate > 0)
-        #expect(audioPrepCalls.withLock { $0 } > beforeForeground)
+        try #require(await playbackAdvances(after: beforeForeground))
 
         // Simulate audio interruption ending while !looper.isPaused.
         player.pause()
         #expect(player.rate == 0)
+        let beforeInterruption = audioPrepCalls.withLock { $0 }
         center.post(
             name: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(),
             userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue]
         )
-        let intDeadline = ContinuousClock.now + .seconds(5)
-        while player.rate == 0, ContinuousClock.now < intDeadline {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(player.rate > 0)
+        try #require(await playbackAdvances(after: beforeInterruption))
 
         // Single-tap togglePlayback resumes an externally paused player instead of requiring two taps.
         player.pause()
         #expect(player.rate == 0 && !looper.isPaused)
+        let beforeTap = audioPrepCalls.withLock { $0 }
         let pausedAfterTap = looper.togglePlayback()
         #expect(!pausedAfterTap && !looper.isPaused)
-        let tapDeadline = ContinuousClock.now + .seconds(5)
-        while player.rate == 0, ContinuousClock.now < tapDeadline {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(player.rate > 0)
+        try #require(await playbackAdvances(after: beforeTap))
 
         // User-initiated pause must NOT auto-resume on foreground or interruption end.
         looper.isPaused = true
         #expect(player.rate == 0)
+        let whilePaused = audioPrepCalls.withLock { $0 }
         center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
         center.post(
             name: AVAudioSession.interruptionNotification,
@@ -1103,6 +1108,7 @@ struct PlaybackCardTests {
         )
         try await Task.sleep(for: .milliseconds(150))
         #expect(player.rate == 0 && looper.isPaused)
+        #expect(audioPrepCalls.withLock { $0 } == whilePaused)
     }
 
     @Test("Card dissolve started while already suspended completes promptly upon resume (F196)")
